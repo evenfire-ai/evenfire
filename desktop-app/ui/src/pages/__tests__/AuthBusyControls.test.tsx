@@ -24,6 +24,8 @@ const makeAuthValue = (overrides: Partial<AuthContextValue> = {}) =>
   ({
     busy: false,
     isAuthenticated: false,
+    browserSignIn: { attemptId: null, phase: 'idle' },
+    loginScreen: { kind: 'methods', provider: null, password: true },
     email: '',
     password: '',
     runtimeConfigSetupName: '',
@@ -44,6 +46,7 @@ const makeAuthValue = (overrides: Partial<AuthContextValue> = {}) =>
     setRuntimeConfigSetupName: vi.fn(),
     setRuntimeConfigSetupExternalRestApiBaseUrl: vi.fn(),
     setStatus: vi.fn(),
+    refreshLoginMethods: vi.fn(),
     handlePasswordLogin: vi.fn().mockResolvedValue(undefined),
     handleSwitchLoginBackend: vi.fn().mockResolvedValue(undefined),
     handleSaveRuntimeConfig: vi.fn().mockResolvedValue(null),

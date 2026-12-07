@@ -248,7 +248,16 @@ export class DualConversationStore implements ConversationStore {
     // keeps divergence observability intact.
     const bySessionKey = new Map<string, PersistedSessionListing>()
     for (const entry of sqlList) bySessionKey.set(entry.sessionKey, entry)
-    for (const entry of memList) bySessionKey.set(entry.sessionKey, entry)
+    for (const entry of memList) {
+      const durable = bySessionKey.get(entry.sessionKey)
+      bySessionKey.set(entry.sessionKey, {
+        ...durable,
+        ...entry,
+        channelType: entry.channelType ?? durable?.channelType,
+        sourceMessage: entry.sourceMessage ?? durable?.sourceMessage,
+        expiresAt: entry.expiresAt ?? durable?.expiresAt,
+      })
+    }
     return Array.from(bySessionKey.values())
   }
 
@@ -278,10 +287,10 @@ export class DualConversationStore implements ConversationStore {
     ])
   }
 
-  async persistTurnStart(conv: Conversation, userInput: string): Promise<void> {
+  async persistTurnStart(conv: Conversation, userInput: string, autoTitle?: string): Promise<void> {
     await Promise.all([
-      Promise.resolve(this.memory.persistTurnStart(conv, userInput)),
-      Promise.resolve(this.sqlite.persistTurnStart(conv, userInput)),
+      Promise.resolve(this.memory.persistTurnStart(conv, userInput, autoTitle)),
+      Promise.resolve(this.sqlite.persistTurnStart(conv, userInput, autoTitle)),
     ])
   }
 
@@ -371,6 +380,71 @@ export class DualConversationStore implements ConversationStore {
       this.memory.persistApprovalResolved(conv, requestId, decision),
       this.sqlite.persistApprovalResolved(conv, requestId, decision),
     ])
+  }
+
+  async insertChannelAttachment(
+    row: import('../../../db/worker/protocol').RetainedChannelAttachmentRow
+  ) {
+    if (!this.sqlite.insertChannelAttachment) {
+      throw new Error('SQLite store does not support insertChannelAttachment')
+    }
+    return this.sqlite.insertChannelAttachment(row)
+  }
+
+  async listActiveChannelAttachments(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch?: number
+  ) {
+    return (
+      (await this.sqlite.listActiveChannelAttachments?.(
+        sessionKey,
+        linkedUserId,
+        limit,
+        nowEpoch
+      )) ?? []
+    )
+  }
+
+  async getChannelAttachmentForOwner(
+    attachmentId: string,
+    sessionKey: string,
+    linkedUserId: string,
+    nowEpoch?: number
+  ) {
+    return (
+      (await this.sqlite.getChannelAttachmentForOwner?.(
+        attachmentId,
+        sessionKey,
+        linkedUserId,
+        nowEpoch
+      )) ?? null
+    )
+  }
+
+  async sweepExpiredChannelAttachments(nowEpoch?: number, limit?: number) {
+    return (await this.sqlite.sweepExpiredChannelAttachments?.(nowEpoch, limit)) ?? []
+  }
+
+  // X703: delegates to SQLite and fails loud when SQLite lacks the method, as
+  // insertChannelAttachment does. An empty inventory would count no stored
+  // blob, so it is never substituted for a missing reader.
+  async listChannelAttachmentInventory() {
+    if (!this.sqlite.listChannelAttachmentInventory) {
+      throw new Error('SQLite store does not support listChannelAttachmentInventory')
+    }
+    return this.sqlite.listChannelAttachmentInventory()
+  }
+
+  async endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }) {
+    await this.memory.endObsoleteApprovalSession(params)
+    return this.sqlite.endObsoleteApprovalSession(params)
   }
 
   async shutdown(): Promise<void> {

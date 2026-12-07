@@ -1214,6 +1214,8 @@ export class WorkflowRecipeReconciler {
         enableSnippetRuntime: this.config.enableSnippetRuntime,
         pluginWorkloadSdkEnabled: this.config.pluginWorkloadSdkEnabled,
         grokSubscriptionEnabled: this.config.grokSubscriptionEnabled,
+        profileUiBaseUrl: this.config.profileUiBaseUrl,
+        allowLoopbackProfileUi: this.config.allowLoopbackProfileUi,
         maxWorkflowSteps: this.config.maxWorkflowSteps,
         allowedCoordinatorImagePrefixes: this.config.allowedCoordinatorImagePrefixes,
         requireCoordinatorImageDigest: this.config.requireCoordinatorImageDigest,
@@ -2742,7 +2744,8 @@ export class WorkflowRecipeReconciler {
       // (preserving message/steps/conditions) so it retries infrastructure
       // instead of reading the stale `failed` state and re-confirming it.
       const existingExecution = recipe.status?.workflowExecution as
-        import('../workflow/types').WorkflowExecutionStatus | undefined
+        | import('../workflow/types').WorkflowExecutionStatus
+        | undefined
       const inboundStatus = recipe.status
         ? {
             workflowExecution:

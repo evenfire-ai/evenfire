@@ -96,14 +96,7 @@ function Harness() {
                         ) : null}
                         <section
                           data-testid="evendrive-reference"
-                          style={{
-                            position: 'fixed',
-                            top: 8,
-                            left: 8,
-                            width: 34,
-                            height: 34,
-                            zIndex: 10000,
-                          }}
+                          className="production-composer-menu-reference"
                         >
                           <GfsResourceMenu
                             resourceName="QA reference file"
@@ -115,8 +108,7 @@ function Harness() {
                         {context === 'drawer' ? (
                           <aside
                             data-testid="drawer-composer"
-                            className="right-rail-shell"
-                            style={{ width: 'min(360px, calc(100vw - 16px))', top: 80 }}
+                            className="right-rail-shell production-composer-menu-drawer"
                           >
                             <ChatDrawer
                               header={<span>Conversation</span>}
@@ -131,7 +123,7 @@ function Harness() {
                               resizing={false}
                             >
                               <div className="chat-thread">
-                                <div style={{ height: 80 }}>History</div>
+                                <div className="production-composer-menu-history">History</div>
                                 <div className="agent-chat-composer-dock">
                                   <ComposerPanel />
                                 </div>

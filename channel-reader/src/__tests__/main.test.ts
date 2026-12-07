@@ -1,7 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { TeamsAdapter } from '../channels/teams'
 import type { TeamsMessageHandoff } from '../handoffServer'
-import { ChannelReader, type ChannelReaderOptions, profileSocialChannelUrl } from '../main'
+import {
+  ChannelReader,
+  type ChannelReaderOptions,
+  RESTART_QUEUE_DRAIN_TIMEOUT_MS,
+  profileSocialChannelUrl,
+} from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
 import type { ChannelAdapter, Message } from '../types'
@@ -82,11 +87,12 @@ describe('ChannelReader provider event idempotency', () => {
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
 
-  it('drops a Telegram event refused with an authorization error and ignores its redelivery', async () => {
+  it('drops a Telegram event refused with a transient authorization error without caching dedupe so retries succeed', async () => {
     const rpc = rpcClient()
     rpc.authorizeProviderMessage = vi
       .fn()
       .mockResolvedValueOnce({ authorized: false, reason: 'error' })
+      .mockResolvedValueOnce({ authorized: true })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
@@ -94,19 +100,21 @@ describe('ChannelReader provider event idempotency', () => {
     })
     const message = telegramMessage()
 
-    await reader.handleMessages([message, message])
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
     await reader.handleMessages([message])
-
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
+
+    await reader.handleMessages([message])
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    expect(rpc.sendMessage).toHaveBeenCalledOnce()
   })
 
-  it('records denied provider events so duplicate redelivery does not reauthorize', async () => {
+  it('records unresolved provider events so duplicate redelivery does not reauthorize', async () => {
     const rpc = rpcClient()
     rpc.authorizeProviderMessage = vi
       .fn()
-      .mockResolvedValueOnce({ authorized: false })
+      .mockResolvedValueOnce({ authorized: false, reason: 'unresolved' })
       .mockResolvedValueOnce({ authorized: true })
     const reader = new ChannelReader({
       rpcClient: rpc,
@@ -417,22 +425,24 @@ describe('ChannelReader Teams handoff', () => {
   it('turns an exact-run Teams download action into a personal-chat file consent card', async () => {
     const workflowRunId = '11111111-2222-4333-8444-555555555555'
     const rpc = rpcClient()
-    rpc.downloadWorkflowResultByRun = vi.fn(async (): Promise<MessageResponse> => ({
-      success: true,
-      status: 'completed',
-      response: 'Result ready.',
-      attachments: [
-        {
-          id: 'artifact-1',
-          kind: 'file',
-          mimeType: 'application/pdf',
-          encoding: 'base64',
-          dataBase64: Buffer.from('pdf bytes').toString('base64'),
-          filename: 'result.pdf',
-          sourceTool: 'workflow_result',
-        },
-      ],
-    }))
+    rpc.downloadWorkflowResultByRun = vi.fn(
+      async (): Promise<MessageResponse> => ({
+        success: true,
+        status: 'completed',
+        response: 'Result ready.',
+        attachments: [
+          {
+            id: 'artifact-1',
+            kind: 'file',
+            mimeType: 'application/pdf',
+            encoding: 'base64',
+            dataBase64: Buffer.from('pdf bytes').toString('base64'),
+            filename: 'result.pdf',
+            sourceTool: 'workflow_result',
+          },
+        ],
+      })
+    )
     const adapter = new TeamsAdapter()
     const sendFileConsent = vi.spyOn(adapter, 'sendFileConsent').mockResolvedValue('consent-1')
     const reader = new ChannelReader({
@@ -482,22 +492,24 @@ describe('ChannelReader Teams handoff', () => {
   it('uploads the exact artifact after Teams file consent is accepted', async () => {
     const workflowRunId = '11111111-2222-4333-8444-555555555555'
     const rpc = rpcClient()
-    rpc.downloadWorkflowResultByRun = vi.fn(async (): Promise<MessageResponse> => ({
-      success: true,
-      status: 'completed',
-      response: 'Result ready.',
-      attachments: [
-        {
-          id: 'artifact-1',
-          kind: 'file',
-          mimeType: 'application/pdf',
-          encoding: 'base64',
-          dataBase64: Buffer.from('pdf bytes').toString('base64'),
-          filename: 'result.pdf',
-          sourceTool: 'workflow_result',
-        },
-      ],
-    }))
+    rpc.downloadWorkflowResultByRun = vi.fn(
+      async (): Promise<MessageResponse> => ({
+        success: true,
+        status: 'completed',
+        response: 'Result ready.',
+        attachments: [
+          {
+            id: 'artifact-1',
+            kind: 'file',
+            mimeType: 'application/pdf',
+            encoding: 'base64',
+            dataBase64: Buffer.from('pdf bytes').toString('base64'),
+            filename: 'result.pdf',
+            sourceTool: 'workflow_result',
+          },
+        ],
+      })
+    )
     const adapter = new TeamsAdapter()
     const uploadConsentedFile = vi
       .spyOn(adapter, 'uploadConsentedFile')
@@ -908,9 +920,15 @@ describe('ChannelReader Teams final delivery', () => {
         'conversation-1',
         'teams-status-message',
         'Final answer',
-        undefined
+        { runId: 'teams-task-1' }
       )
-      expect(sendMessage).toHaveBeenLastCalledWith('conversation-1', 'Final answer', 'activity-1')
+      expect(sendMessage).toHaveBeenLastCalledWith(
+        'conversation-1',
+        'Final answer',
+        'activity-1',
+        undefined,
+        { runId: 'teams-task-1' }
+      )
       expect(closeStream).toHaveBeenCalledOnce()
     } finally {
       consoleError.mockRestore()
@@ -1636,7 +1654,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     expect(statusSend).toHaveBeenCalledOnce()
     await expect(statusSend.mock.results[0]?.value).rejects.toThrow('status message failed')
     expect(
-      errorLog.mock.calls.some(([line]) => String(line).includes('Progress flow failed'))
+      errorLog.mock.calls.some(([line]) => String(line).includes('progress_flow_failed'))
     ).toBe(true)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
@@ -1663,5 +1681,72 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
     expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
+  })
+})
+
+describe('ChannelReader stop with a stuck queue job', () => {
+  it('T-M4-b · stop() bounds the queue drain, warns timed_out and still shuts the adapters down (R1-M4)', async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    // The queue job enters authorization and never comes back.
+    const authorize = vi.fn(() => new Promise<{ authorized: boolean }>(() => undefined))
+    rpc.authorizeProviderMessage = authorize as NonNullable<typeof rpc.authorizeProviderMessage>
+    const teamsAdapter = {
+      sendMessage: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['teams', teamsAdapter as unknown as ChannelAdapter]]),
+    })
+    const shutdownAdapters = vi.spyOn(reader, 'shutdownAdapters')
+
+    const handoff: TeamsMessageHandoff = {
+      kind: 'teams.message',
+      content: 'stuck work',
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerConversationId: '19:channel-1@thread.tacv2;messageid=post-9',
+      providerReplyToMessageId: 'post-9',
+      providerChannelType: 'channel',
+      providerEventId: 'teams:tenant-1:post-9:activity-9',
+      providerMessageId: 'activity-9',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: 'chatllm',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-channel',
+      },
+    }
+    expect(await reader.handleTeamsHandoff(handoff)).toEqual({ ok: true })
+    await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(1))
+
+    let stopped = false
+    const stopPromise = reader.stop().then(() => {
+      stopped = true
+    })
+
+    await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS - 100)
+    expect(stopped).toBe(false)
+    expect(shutdownAdapters).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(100)
+    // Assert before awaiting, so an unbounded drain fails here instead of hanging.
+    expect(stopped).toBe(true)
+    await stopPromise
+    expect(shutdownAdapters).toHaveBeenCalledTimes(1)
+    expect(teamsAdapter.disconnect).toHaveBeenCalledTimes(1)
+    expect(
+      warn.mock.calls.some(
+        call =>
+          typeof call[0] === 'string' &&
+          call[0].includes('timed_out') &&
+          call[0].includes('1 queue(s)')
+      )
+    ).toBe(true)
+    warn.mockRestore()
   })
 })

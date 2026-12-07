@@ -527,8 +527,11 @@ describe('AgentWorkspace chat — conversation header', () => {
       renderChat()
       const dialog = await requestDelete()
       const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
-      const confirm = within(dialog).getByRole('button', { name: /Delete$/ })
-      expect(document.activeElement).toBe(cancel)
+      const confirm = within(dialog).getByRole('button', { name: 'Delete' })
+      // The dialog focuses Cancel and installs its Tab trap in one effect,
+      // which can run after the wait for the dialog returns. Waiting for focus
+      // also waits for the trap.
+      await waitFor(() => expect(document.activeElement).toBe(cancel))
       fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })
       expect(document.activeElement).toBe(confirm)
       fireEvent.keyDown(confirm, { key: 'Tab' })
@@ -613,7 +616,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       expect(overlayReported(true)).toBe(0)
 
       const dialog = await requestDelete()
-      expect(overlayReported(true)).toBe(1)
+      // The report runs in an effect after the dialog renders. The dialog
+      // being on screen does not mean that effect has run yet: on a busy
+      // runner the wait for the dialog can return first.
+      await waitFor(() => expect(overlayReported(true)).toBe(1))
       expect(overlayReported(false)).toBe(0)
 
       fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
@@ -657,14 +663,14 @@ describe('AgentWorkspace chat — conversation header', () => {
     expect(within(breadcrumb()).getByText('Launch plan')).toBeTruthy()
   })
 
-  it('keeps the plain Chat root on the new-chat landing', () => {
+  it('uses the new-chat greeting as the title without a separate breadcrumb', () => {
     chatMock.activeChatId = null
     chatMock.chatList = []
 
     renderChat()
 
-    const trail = within(breadcrumb())
-    expect(trail.getByRole('button', { name: 'Chat' })).toBeTruthy()
+    expect(screen.getByRole('heading', { name: 'Start a new conversation with:' })).toBeTruthy()
+    expect(screen.queryByRole('navigation', { name: 'Chat breadcrumb' })).toBeNull()
     expect(screen.queryByRole('button', { name: /Conversation actions for/ })).toBeNull()
   })
 })

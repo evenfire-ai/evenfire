@@ -5,92 +5,134 @@ to read before you upgrade.
 
 ## Version numbers
 
-evenfire uses two kinds of version number. They mean different things.
+evenfire uses three version numbers, in two kinds: the release (which the Desktop App shares) and the per-service counter. They mean different things.
 
-| Version                     | Where it lives                                                                                  | What it means                                                                                                                                   |
-| --------------------------- | ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Release** `vX.Y.Z`        | Git tag, image tag `ghcr.io/evenfire-ai/<image>:vX.Y.Z`                                         | The repository release. Released images, the Desktop App, and the ghcr image pin all carry this one number.                                     |
-| **Desktop App** `X.Y.Z`     | `desktop-app/package.json`                                                                      | Always equal to the release version. Only the release script writes it.                                                                         |
-| **Service counter** `0.1.N` | `version` in each service's `package.json` (`external-rest-api`, `rpc-proxy`, `control-api`, …) | A per-service change counter. The pre-commit hook bumps the patch number on every commit that touches that service. It is not a release number. |
+| Version                     | Where it lives                                                                                  | What it means                                                                                                                               |
+| --------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Release** `vX.Y.Z`        | Git tag, image tag `ghcr.io/evenfire-ai/<image>:vX.Y.Z`                                         | The repository release. Released images, the Desktop App, and the ghcr image pin all carry this one number.                                 |
+| **Desktop App** `X.Y.Z`     | `desktop-app/package.json`                                                                      | Always equal to the release version. Only the release script writes it.                                                                     |
+| **Service counter** `0.1.N` | `version` in each service's `package.json` (`external-rest-api`, `rpc-proxy`, `control-api`, …) | A per-service counter, raised once per release for every service whose code changed since the previous release. It is not a release number. |
 
-So `v0.10.0` is a release, and `external-rest-api` `0.1.100` only means that
-service has changed about a hundred times. Do not compare service counters
-across services, and do not use them to pick a release.
+So `v0.10.0` is a release, and `external-rest-api` `0.1.100` is only that
+service's counter, raised in a release that changed the service. A counter
+can repeat across releases: a release that leaves the service's code alone does
+not raise it, and a patch release cut from `main` (prepared with
+`--no-service-counters`) raises none. Do not compare
+service counters across services, and do not use them to pick a release. A
+build is identified by the release ID and by the `<counter>+<sha7>` version
+below, not by the counter alone.
 
 ### How service counters are bumped
 
-The tracked pre-commit hook (`.githooks/pre-commit`) runs
-`npm run version:staged`. For every package root that has staged changes and
-whose `package.json` version still equals `HEAD`, it raises the patch number by
-one and stages `package.json` and `package-lock.json`. Run
-`make install-git-hooks` (or `npm run install-git-hooks`) once to enable the
-hook.
+Feature branches never change them. The release preparation raises them:
+`scripts/release/prepare-release.mjs` first runs
+[`bump-service-counters.mjs`](../../scripts/release/bump-service-counters.mjs),
+which raises the patch number (keeping any prerelease suffix) of every counter
+root with code changes since the previous release. It syncs each
+`package-lock.json` and regenerates `external-rest-api/src/releaseManifest.ts`,
+so one change carries the counters and the Desktop version. The roots are the
+`packageRoots` in `scripts/prettier/paths.mjs`, and a change counts only for its
+innermost root. A shared runtime package (`packages/jwt-key-policy/`,
+`packages/desktop-app-links/`, the `SHARED_RUNTIME_PACKAGES` in
+`scripts/release/service-counter-roots.mjs`) counts for the roots that declare
+it as a `file:` dependency. Rerunning it for the same release bumps nothing more.
+
+A release `X.Y.0` runs this step unless you pass `--no-service-counters`. The
+version alone does not say where a patch release (`X.Y.Z`, Z > 0) is cut, so
+`prepare-release.mjs` refuses one until you name its lane:
+
+- A patch release cut from `main` (the hotfix lane) passes
+  `--no-service-counters`. It ships `main`'s tree under the counters it finds,
+  and the script prints that it bumped none.
+- A patch release prepared on `dev` passes `--service-counters` and bumps like
+  an `X.Y.0` release.
+
+`--since` names the base of the bump, so it cannot be combined with
+`--no-service-counters`.
+
+The previous release is the highest `vX.Y.Z` tag by version in your clone;
+pre-release tags such as `v1.0.0-rc.1` do not count. The script warns if that
+tag is not merged into `HEAD` and stops with `no v* release tag found; pass
+--since <ref>` if there is none. Pass `--since <ref>` to
+`prepare-release.mjs` (or to `bump-service-counters.mjs`) to name another base.
+Both print the base they used and the commit it names.
+
+Release tags sit on `main`, so a clone that fetched only `dev` can lack the
+newest one, and an older base would hide what that release raised. So, without
+`--since`, `prepare-release.mjs` stops before writing anything if the tag of the
+release it follows, `v<committed Desktop App version>`, is not in your clone.
+Run `git fetch origin --tags`, or pass `--since <ref>`.
+The pre-commit hook does not bump versions; `make install-git-hooks` only
+enables Prettier and the style rules.
 
 Two counters are also published to clients. `external-rest-api/src/releaseManifest.ts`
-declares `externalRestApiVersion` and `rpcProxyVersion`, so the hook regenerates
-and stages that file when either package is bumped. CI checks both rules on
+declares `externalRestApiVersion` and `rpcProxyVersion`. CI checks both rules on
 every pull request:
 
 - `update-desktop-release-manifest.mjs --validate-only` fails if the manifest
   disagrees with the package versions.
-- `validate-release-version-bumps.mjs` fails if a file under `external-rest-api/` or
-  `rpc-proxy/`, or the `packages/jwt-key-policy/` they both ship, changed but that
-  package's version did not. It counts the same files for those two services as the
-  required check below does. Bump that package's version to fix it.
+- `validate-release-version-bumps.mjs` fails if a counter goes down.
 
-On pull requests into `dev`, the required check `Repo hygiene (no internal working
-artifacts)` runs the same script with `--all-services` against the merge result.
-`dev` requires branches to be up to date, so that result contains `dev`'s tip. A
-version line that merged cleanly into the same number on both sides fails, and so
-does a version below the base; the hook bumps only a version equal to `HEAD`, so
-set a lower one above the base by hand. A service the base does not have yet passes,
-so one pull request can add or rename a service and list it.
+Once `dev`'s merge queue is switched on, a pull request into `dev` merges
+through the queue by default. Merging past the queue with the admin bypass is
+kept for a hotfix and for a queue that is broken.
 
-The check covers `channel-reader`, `control-api`, `control-ui`, `external-rest-api`,
-`host-context-controller`, `mcp-host`, `mcp-proxy`, `mcp-servers/doc-generator`,
-`mcp-servers/web-search`, `profile-ui`, `rpc-proxy`, `stdio-bridge` and
-`workflow-recipes`. Like the hook, it looks at every file under a service's directory,
-and at `packages/jwt-key-policy/` for the three services that declare it (`control-api`,
-`external-rest-api`, `rpc-proxy`), and it leaves out
-`external-rest-api/src/releaseManifest.ts`, which the release script writes. Unlike the
-hook, it counts both sides of a rename, so a file moved out of a service with nothing
-else changed there fails the check with no hook bump: set that service's version by
-hand. The same holds for a file whose path git would quote (a double quote, a backslash,
-a control character such as a tab or a newline, or, with git's default `core.quotePath`,
-a non-ASCII character), which the hook does not match to its service. It also leaves out what a running service does not load: test code (`test/`,
-`tests/` and `e2e/` at the service's root, `__tests__/`, JavaScript and TypeScript files
-named `*.test.*` or `*.spec.*`, `*.testFixtures.ts`), Markdown, the dev-only files
-`Makefile`, `makefile`, `vitest.config.*` and `.env.example` at the service's root, and
-`scripts/` in `control-api`, `mcp-host` and `workflow-recipes`. The same names lower down
-still count, and so does `scripts/` in any other service. `channel-reader` and
-`external-rest-api` compile the test files under `src/` into `dist/`, so for those two one
-version can name two `dist/` trees that differ only in test modules no production module
-imports.
-
-It covers nothing else, so a change elsewhere can still leave one version on two
-trees: services the hook does not bump (`workflow-approval-request-reader`,
-`gfs-controller`, `workspace-files-controller`, `webhook-gateway`, `webhook-proxy`,
-`codex-llm-proxy`, `grok-llm-proxy`), images with no `package.json`
-(`nginx-egress-proxy`, `hooks/reference-guardrail-hook`), `packages/**` other than
-`packages/jwt-key-policy/`, and `mcp-servers/` outside the two services above. A pull
-request retargeted to `dev` after its last push also has no run of the check, because
-GitHub starts no run when the base changes: close and reopen it, or push a commit.
-
-**A `stayed at` failure means a service changed with no bump.** The usual cause is
-a commit made without the hook: `--no-verify`, a web edit, or a clone where
-`make install-git-hooks` never ran. Make a commit in that service with the hook on,
-or set its version above the base's with the `npm version` command below.
-
-**A revert fails this check on purpose.** `git revert` and GitHub's Revert button run
-no hook, so a revert lowers every version it touches and the check reports `went down`.
-The next hook bump would otherwise issue a number that already named the reverted code.
-In the revert pull request, set each package the error names above the base's version:
+On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
+hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
+--all-services` against the merge result's first parent. In the merge queue that
+result is the commit `dev` moves to, built on `dev`'s tip or on the pull request
+queued ahead of it. That relies on two queue settings in `dev`'s ruleset: merge
+commits (or squash), and every entry must pass. A rebase can make the first parent
+one of the pull request's own commits, and a queue that requires only its last entry
+to pass can merge an entry whose check failed. With `--all-services`, a counter may
+change only in a release preparation, that is, a change that raises
+`desktop-app/package.json`'s version. Any other change to a counter fails with
+`version changed … outside a release preparation`. To fix it, reset the version and
+do not bump it:
 
 ```bash
-(cd <service> && npm version --no-git-tag-version --ignore-scripts <version above the base>)
-git add <service>/package.json <service>/package-lock.json
-git commit -m "chore: set versions above the base after the revert"
+(cd <service> && npm version --no-git-tag-version <version on the base>)
+git checkout <base sha> -- external-rest-api/src/releaseManifest.ts   # external-rest-api and rpc-proxy only
 ```
+
+What counts as a code change is the same for the bump script and for the check: every file under a root, except what a running service does not
+load. That is test code (`test/`, `tests/` and `e2e/` at the root,
+`__tests__/`, JavaScript and TypeScript files named `*.test.*` or `*.spec.*`,
+`*.testFixtures.ts`), Markdown, the dev-only files `Makefile`, `makefile`,
+`vitest.config.*` and `.env.example` at the root, and `scripts/` in
+`control-api`, `mcp-host` and `workflow-recipes`. The same names lower down
+still count, and so does `scripts/` in any other service. `external-rest-api/src/releaseManifest.ts` is not a change either, because the release script writes it.
+`channel-reader` and `external-rest-api` compile the test files under `src/`
+into `dist/`, so for those two one counter can name two `dist/` trees that
+differ only in test modules no production module imports.
+
+Services without a counter (`workflow-approval-request-reader`,
+`gfs-controller`, `workspace-files-controller`, `webhook-gateway`,
+`webhook-proxy`, `codex-llm-proxy`, `grok-llm-proxy`), and images with no
+`package.json` (for example `nginx-egress-proxy`, `hooks/reference-guardrail-hook`,
+`mcp-servers/airtable` and `mcp-servers/playwright`), are not
+covered.
+
+#### Service version in an image
+
+Each image is built with `EVENFIRE_SERVICE_VERSION=<counter>+<sha7>`: the
+counter in the service's `package.json` at the built revision, plus the first
+seven characters of that revision (resolved by
+`scripts/ci/resolve-package-version.cjs <package.json> <revision>`). Local
+minikube builds add `.dirty` when the tree has uncommitted changes. Because the
+counter alone repeats across builds between releases, the `+<sha7>` part is
+what names the build.
+
+The `serviceVersion` of each row in `CONTROL_API_PR2_BUILD_EVIDENCE_RECORD` must
+equal the `EVENFIRE_SERVICE_VERSION` of the image it describes, read from that
+image. The repository does not produce this record.
+
+**A revert fails this check on purpose.** `git revert` and GitHub's Revert button
+can lower a counter that a release raised, and the check reports `service counters never go down`. A revert that
+changes a counter at all also fails the check on a pull request into `dev`, so in the
+revert pull request set each package the error names back to exactly the base's
+version, with the `npm version --no-git-tag-version` command above, and for
+`external-rest-api` and `rpc-proxy` restore the release manifest as the error says.
 
 **If the check itself is wrong**, fix it in the pull request that needs it. The check
 runs from the merge result, workflow and script included, so a corrected
@@ -101,15 +143,16 @@ required checks and the approval still apply. Removing only the first step turns
 second one red, and removing or renaming the job leaves the required status missing, so
 that pull request cannot merge until the ruleset changes.
 
-`desktop-app` is not a hook package root, so the hook never bumps it. See
-[CONTRIBUTING.md](../../CONTRIBUTING.md#the-pre-commit-hook-may-edit-your-commit)
-for what the hook does to your commits.
+`desktop-app` has no service counter: its version is the release version, set only
+by `scripts/release/prepare-release.mjs`. Raising it is what makes a change a release
+preparation.
 
 ## How a release is made
 
-Images are built by `build-publish.yml`: automatically on every push to `dev`,
-or when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
-with `build_all`). A release never rebuilds them. It copies images that were
+Images are built by `build-publish.yml`: automatically on pushes to `dev`, or
+when a maintainer runs that workflow by hand (`workflow_dispatch`, optionally
+with `build_all`). It runs one at a time on a branch, so a push whose run is
+replaced while waiting builds nothing; the next push's run builds its images. A release never rebuilds them. It copies images that were
 already built to the release tag.
 
 ```text
@@ -122,22 +165,64 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
                                      release-images.yml ──► :vX.Y.Z (and :stable)
 ```
 
-1. **Continuous builds.** On every push to `dev`,
+1. **Continuous builds.** On a push to `dev`,
    [`build-publish.yml`](../../.github/workflows/build-publish.yml) rebuilds only
-   the images whose source paths changed. Each image is built natively for
+   the images whose source paths changed since the last push whose run succeeded. Each image is built natively for
    `linux/amd64` and `linux/arm64` and merged into one manifest list tagged
    `sha-<7 chars>` and `latest`. The manifest list records the commit it was
    built from in the `org.opencontainers.image.revision` annotation. Pushes to
    `main` do not build images.
+
+   Because runs on a branch wait for each other, every job has a time limit:
+   10 minutes to detect changed images, 45 for each per-architecture build, 15
+   for each manifest merge, 10 for the infra dispatch and 5 for the failure
+   message (see [Failed push runs](#failed-push-runs)). A job that reaches
+   its limit is cancelled and the run does not succeed, so the next push's run
+   builds its images again.
+   - **Superseded runs.** A run on `dev` is superseded when a push run that
+     succeeded has already published a newer commit that contains this run's
+     commit. It does not move `:latest` or dispatch the infra deploy, so the
+     dev pins stay on the newer build. A first run, or a re-run of all
+     jobs, ends green without building anything; its "Resolve build mode"
+     step names the newer run. "Re-run failed jobs" and a single-job re-run
+     do not run that step again unless detect itself is re-run, so each manifest merge and the infra
+     dispatch check again: the failed legs still rebuild, each manifest
+     merge still pushes `sha-<7 chars>` but not `:latest`, and the dispatch
+     is skipped. So do not re-run a replaced or older run: once a newer run
+     has succeeded, the re-run does not move `:latest` or the dev pins, and
+     while it waits it can replace the waiting run for `dev`'s tip. Push
+     again, or run the workflow on `dev` with `build_all`.
+     If the check cannot decide, for example on a GitHub API error, it prints
+     a warning and each job goes on as if the run were not superseded:
+     - On a push run, "Resolve build mode" goes on to look up the last push
+       run that succeeded, which also calls the GitHub API. If that lookup
+       fails, the run fails before it builds anything, and the next push's
+       run builds its images. A manual run makes no lookup and builds every
+       image.
+     - Each manifest merge pushes `:latest` as well as `sha-<7 chars>`.
+     - The infra dispatch is sent, so a superseded re-run dispatches its older
+       commit. It uses `INFRA_DISPATCH_TOKEN`, not the token the check uses, so
+       it can succeed while the check fails; in a full GitHub API outage it
+       fails too and the run does not succeed.
+   - **A stuck run.** A normal run takes under 20 minutes. If a Build & Publish
+     run has waited more than about 30 minutes behind another, the running one
+     is stuck: cancel it, and the waiting run starts.
+
 2. **Cut the release.** A maintainer runs:
 
    ```bash
    node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
-     [--minimum-desktop-version A.B.C]
+     [--minimum-desktop-version A.B.C] \
+     [--service-counters | --no-service-counters] [--since <ref>]
    ```
 
    It refuses a version that is not greater than the last committed Desktop App
-   version. It writes every release coordinate (listed in
+   version, and a patch version that names no lane. First, unless you pass
+   `--no-service-counters`, it raises the service counters (see
+   [How service counters are bumped](#how-service-counters-are-bumped)) for every
+   service that changed since the highest `vX.Y.Z` tag; it stops if there is no
+   such tag, or if the previous release's tag is not in your clone, unless you
+   pass `--since <ref>`. Then it writes every release coordinate (listed in
    [`release-coordinates.mjs`](../../scripts/release/release-coordinates.mjs)):
 
    | Coordinate                                                   | Rule                                                                               |
@@ -146,7 +231,7 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
    | `releaseManifest.desktopVersion`                             | Equals `X.Y.Z`                                                                     |
    | `releaseManifest.releaseId`                                  | Set explicitly (never `local`)                                                     |
    | `releaseManifest.minimumDesktopVersion`                      | A floor, at most `X.Y.Z`. Changes only when `--minimum-desktop-version` is passed. |
-   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters                                            |
+   | `releaseManifest.externalRestApiVersion` / `rpcProxyVersion` | Equal their own `package.json` counters, as this release leaves them               |
    | `newTag` of every row in `deploy/components/ghcr-images`     | Equals `vX.Y.Z`                                                                    |
 
    `node scripts/release/validate-release-tag.mjs --version X.Y.Z` checks that
@@ -187,6 +272,31 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
 The hosted evenfire service deploys from these same images through a separate,
 private pipeline. That pipeline is not part of this repository.
+
+### Failed push runs
+
+A push run on `dev` or `main` of Build & Publish, or of one of the side
+workflows (Node image runtime, Next.js supply chain, Egress proxy TLS), that
+has a failed or cancelled job posts one message to the deploy Telegram
+channel. Each of these workflows ends with a `notify-failure` job that needs
+every other job and calls
+[`notify-push-failure.yml`](../../.github/workflows/notify-push-failure.yml).
+The message names the workflow, the branch, the short commit and its subject,
+the jobs that failed, were cancelled or timed out, and links to the run.
+Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
+
+- A job that reached its time limit counts: GitHub reports it as cancelled.
+  So a run someone cancels by hand while its jobs run posts too.
+- Pull request runs and manual runs (`workflow_dispatch`) post nothing.
+- Re-running a failed run re-runs `notify-failure`, so a re-run that fails
+  again posts again.
+- The job reads the `TELEGRAM_DEPLOY_BOT_TOKEN` and `TELEGRAM_DEPLOY_CHAT_ID`
+  repository secrets, the ones merge announcements use. Without them it prints
+  the message as a warning in the run log and posts nothing.
+
+Once `dev`'s merge queue is on, push runs on `dev` belong to
+`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
+this message is the report.
 
 ### What is fixed and what moves
 
@@ -323,24 +433,25 @@ Read the notes for every release you skip over, not only the target release.
 
 ### Feature-specific notes
 
-| Note                                                                               | Read it when                                                                                                                                                                                                                                                                                                                  |
-| ---------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                      | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                    |
-| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md) | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                          |
-| [GFS permission-store credential lifecycle](gfs-permission-store.md)               | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                             |
-| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                              | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                   |
-| [Snippet runner Node permissions](#snippet-runner-node-permissions)                | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                     |
-| [rpc-proxy default changes](#rpc-proxy-default-changes)                            | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                              |
-| [User access foundation upgrade](user-access-foundation-upgrade.md)                | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                |
-| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)          | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                      |
-| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)              | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                      |
-| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change. |
-| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                               |
-| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                  |
-| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
-| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
-| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
-| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
+| Note                                                                               | Read it when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                      | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md) | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| [GFS permission-store credential lifecycle](gfs-permission-store.md)               | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                              | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| [Snippet runner Node permissions](#snippet-runner-node-permissions)                | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                                                                                                                                                                                                                                            |
+| [rpc-proxy default changes](#rpc-proxy-default-changes)                            | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| [User access foundation upgrade](user-access-foundation-upgrade.md)                | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)          | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                                                                                             |
+| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)              | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                                                                                                                                                                                                                                             |
+| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                                                                                                        |
+| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                                                                                                      |
+| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                                                                                             |
+| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                                                                |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                                                                  |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 
 #### Snippet runner Node permissions
 
@@ -718,6 +829,9 @@ node scripts/release/prepare-release.mjs --version X.Y.Z --release-id vX.Y.Z \
   --minimum-desktop-version X.Y.Z
 ```
 
+For a patch release, also pass `--service-counters` or `--no-service-counters`
+(see [How service counters are bumped](#how-service-counters-are-bumped)).
+
 You cannot raise the floor ahead of the release in a feature branch. The script
 refuses a floor above `--version`, and it refuses a `--version` that is not
 greater than the Desktop App version already committed.
@@ -725,6 +839,72 @@ greater than the Desktop App version already committed.
 Before that release is cut, only a cluster deployed from `dev` serves the new
 routes. Older Desktop Apps pointed at such a cluster lose live updates in the
 same way.
+
+### Channel attachments rollout order
+
+Roll the images in this order:
+
+1. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
+   until every Host pod runs it.
+2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE`), and wait until every
+   `channel-reader-<host>` Deployment has rolled.
+3. workflow-approval-request-reader.
+
+Out of order, file messages degrade only during the window. With a new
+workflow-approval-request-reader and an old channel-reader, Slack and Teams file
+messages get the "attachments are temporarily unavailable" notice. With a new
+channel-reader and an old mcp-host, a message whose files all fail before
+upload loses the per-file failure notice. Text-only messages are unaffected by
+the image order.
+
+During the rollout in the order above there are two short-lived effects.
+Between the mcp-host and channel-reader rollouts, if control-api becomes
+unreachable between the authorization of a channel message and its admission,
+the old channel-reader drops that message with no reply (its log shows
+`Failed to process message: HTTP 503`); the user resends it. Between the
+channel-reader and workflow-approval-request-reader rollouts, an old
+result-download button (posted by a release built before mid-July 2026)
+accepts one click per message for 10 minutes; another person's click in that
+time is ignored and can be repeated after the rollout.
+
+This release changes which messages share an agent session, and sessions are
+not migrated. A conversation in progress in a Slack direct message with
+`replyInThreads: true`, a Teams personal or group chat, a thread in a Slack
+channel, private channel or group DM with `replyInThreads` false or unset, or a
+Teams channel thread continues in a new session, without its earlier turns.
+Slack direct messages with `replyInThreads` false or unset keep their session.
+
+- Slack direct messages and Teams personal or group chats: one session per
+  sender for the whole chat. Before, in Teams chats and in Slack direct
+  messages with `replyInThreads: true`, the session followed the message's
+  reply target, so a new message could start a session of its own (in Slack,
+  every new top-level message did). Slack direct messages with
+  `replyInThreads` false or unset already had one session per sender.
+- Slack channels, private channels and group DMs with `replyInThreads` false or
+  unset: a message inside a thread uses that thread's own session, and the
+  agent's reply is posted in that thread. Before, it shared the sender's channel
+  session. Workflow-approval decision notices still post at the top level.
+- Teams channels: one session per sender and thread, keyed by the thread's root
+  post.
+
+The Teams channel change starts when mcp-host rolls (step 1): from then on a
+Teams channel thread continues in a new session. The Slack direct message and
+Teams personal or group chat changes start when channel-reader rolls (step 2).
+The Slack channel thread change starts when workflow-approval-request-reader
+rolls (step 3).
+
+A Slack app installed before this release lacks the `files:read` bot scope:
+add it and reinstall the app (see "Upgrading to file attachments" in the Slack
+how-to). Until then text messages work and every shared file is reported to the
+user as not readable.
+While workflow-approval-request-reader itself rolls to this release, a Slack
+post with a file that a pod of the previous release receives can be answered
+without its files, because that release does not read Slack files; resend it.
+
+`clerum-channel-reader-config` gets `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` and
+`CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` before, or together with, the new
+channel-reader image. A channel-reader pod that starts without them exits at
+config load and restarts until they arrive.
 
 ### File-read hooks and `json_transform`
 

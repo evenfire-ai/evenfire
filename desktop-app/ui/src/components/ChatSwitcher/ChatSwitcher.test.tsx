@@ -167,7 +167,7 @@ describe('ChatSwitcher', () => {
 
     // The badge shows in the collapsed trigger for the active chat.
     const running = screen.getByRole('status', { name: 'Running' })
-    expect(running.querySelector('.ant-badge-status-dot')).toBeTruthy()
+    expect(running.querySelector('.ant-spin-dot')).toBeTruthy()
     expect(running.textContent).toBe('')
     await userEvent.setup().hover(running)
     expect((await screen.findByRole('tooltip')).textContent).toContain('Running')

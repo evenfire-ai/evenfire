@@ -101,14 +101,14 @@ async function rowVisuals(row: Locator, surface: number[]) {
     const alpha = channels[4] === undefined ? 1 : Number(channels[4])
     const fg = channels
       .slice(1, 4)
-      .map((value, index) => Number(value) * alpha + background[index] * (1 - alpha))
+      .map((value, index) => Number(value) * alpha + (background[index] ?? 0) * (1 - alpha))
     const luminance = (rgb: number[]) =>
       rgb
         .map(channel => {
           const value = channel / 255
           return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
         })
-        .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0)
+        .reduce((sum, value, index) => sum + value * ([0.2126, 0.7152, 0.0722][index] ?? 0), 0)
     const a = luminance(fg),
       b = luminance(background)
     const box = (node: Element | null) => {
@@ -255,17 +255,19 @@ describe('production ComposerPanel menu presentation', () => {
       await trigger.focus()
       await page.keyboard.press('Tab')
       await page.keyboard.press('ArrowDown')
-      expect(
-        await menu.evaluate(element => {
-          const active = document.activeElement
-          return (
-            !!active &&
-            element.contains(active) &&
-            active.getAttribute('role') === 'menuitem' &&
-            active.matches(':focus-visible')
-          )
-        })
-      ).toBe(true)
+      await expect
+        .poll(() =>
+          menu.evaluate(element => {
+            const active = document.activeElement
+            return (
+              !!active &&
+              element.contains(active) &&
+              active.getAttribute('role') === 'menuitem' &&
+              active.matches(':focus-visible')
+            )
+          })
+        )
+        .toBe(true)
 
       for (const item of [
         { name: 'Plugins', long: LONG_PLUGIN_LABEL, short: 'short-plugin' },

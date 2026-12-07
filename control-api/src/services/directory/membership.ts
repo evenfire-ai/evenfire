@@ -621,7 +621,8 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
   )
   const user =
     (userResult.rows[0] as
-      { id: string; email: string; password_hash: string | null } | undefined) || null
+      | { id: string; email: string; password_hash: string | null }
+      | undefined) || null
   if (!user) {
     return { error: 'not_found' as const }
   }
@@ -685,7 +686,8 @@ export async function softDeleteMember(teamId: string, userId: string, operatorS
     )
     const deleted =
       (result.rows[0] as
-        { team_id: string; user_id: string; role: TeamRole; status: string } | undefined) ?? null
+        | { team_id: string; user_id: string; role: TeamRole; status: string }
+        | undefined) ?? null
     if (deleted) {
       await appendControlApiPermissionEventsInTransaction(db, {
         operatorSub,
@@ -857,7 +859,8 @@ export async function getInvitationByToken(token: string) {
 }
 
 type InvitationAcceptanceLookup =
-  { by: 'token_or_id'; token: string; invitationId: string } | { by: 'id'; invitationId: string }
+  | { by: 'token_or_id'; token: string; invitationId: string }
+  | { by: 'id'; invitationId: string }
 
 type InvitationAcceptanceRefusal = 'not_found' | 'forbidden' | 'not_pending' | 'expired'
 
@@ -884,6 +887,9 @@ function invitationAcceptanceRefusal(
   return null
 }
 
+/** Taken before an acceptance can insert the invitee; see acceptInvitationInTransaction. */
+const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
+
 /**
  * Accepts an invitation for `email` inside the caller's transaction.
  *
@@ -896,6 +902,12 @@ function invitationAcceptanceRefusal(
  * spares the user insert on an obviously refused call: every refusal is
  * decided again on the locked invitation row, and the lifecycle decision, the
  * response and session issuance use the locked user row.
+ *
+ * Every refusal decided after ensureInvitationUser rolls back to a savepoint
+ * taken before it, so the user and profile rows inserted for a refused call
+ * are not committed with the refusal (#1541). Both callers run inside a
+ * transaction. An error propagates with the savepoint still open; the caller's
+ * transaction is then rolled back whole.
  */
 async function acceptInvitationInTransaction(
   db: Pick<DbClient, 'query'>,
@@ -907,6 +919,13 @@ async function acceptInvitationInTransaction(
   const candidateRefusal = invitationAcceptanceRefusal(candidate, email)
   if (candidateRefusal) return { error: candidateRefusal }
 
+  await db.query(`SAVEPOINT ${ACCEPTANCE_USER_SAVEPOINT}`)
+  const refused = async <E extends string>(error: E) => {
+    await db.query(`ROLLBACK TO SAVEPOINT ${ACCEPTANCE_USER_SAVEPOINT}`)
+    await db.query(`RELEASE SAVEPOINT ${ACCEPTANCE_USER_SAVEPOINT}`)
+    return { error }
+  }
+
   // ensureInvitationUser locks the user before the profile insert (users ->
   // profiles, the order Google login uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
@@ -916,26 +935,25 @@ async function acceptInvitationInTransaction(
     [ensured.id]
   )
   const user = locked.rows[0] as InvitationUserRow | undefined
-  if (!user) return { error: 'not_found' as const }
+  if (!user) return refused('not_found' as const)
   // A retirement that committed while this transaction waited on the lock wins
   // before any invitation or membership write.
-  if (user.lifecycle_state !== 'active') return { error: 'user_retired' as const }
+  if (user.lifecycle_state !== 'active') return refused('user_retired' as const)
 
   const invitation = await readInvitationForAcceptance(db, lookup, true)
-  if (!invitation) return { error: 'not_found' as const }
+  if (!invitation) return refused('not_found' as const)
   const refusal = invitationAcceptanceRefusal(invitation, email)
-  if (refusal) return { error: refusal }
+  if (refusal) return refused(refusal)
 
   const acceptance = await applyInvitationAcceptance(db, invitation, user.id)
-  if (acceptance && 'error' in acceptance) return acceptance
+  if (acceptance && 'error' in acceptance) return refused(acceptance.error)
   const replay = acceptance?.replay === true
 
   const refreshed = await getInvitationRecordByToken(db, invitation.token)
-  if (!refreshed) {
-    return { error: 'not_found' as const }
-  }
+  if (!refreshed) return refused('not_found' as const)
   const teams = await loadInvitationTeams(db, refreshed.id, refreshed)
   const payload = invitationResponse(refreshed, user, teams)
+  await db.query(`RELEASE SAVEPOINT ${ACCEPTANCE_USER_SAVEPOINT}`)
 
   return {
     data: {

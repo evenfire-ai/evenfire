@@ -176,6 +176,14 @@ export interface Config {
   // diagram this is the "nginx (only /mcp-host)" allowlist-proxy.
   mcpHostGatewayUrl: string
 
+  // profile-ui origin forwarded to 1st-party mcp-host pods as
+  // MCP_HOST_PROFILE_UI_BASE_URL, and whether a loopback origin may be used.
+  // HCC only forwards both values and validates neither: checking the origin,
+  // and refusing a loopback one unless the flag reaches it too, is left to the
+  // consumer in the pod.
+  mcpHostProfileUiBaseUrl: string | undefined
+  mcpHostAllowLoopbackProfileUi: boolean
+
   // Periodic Host fullReconcile interval (seconds). Guards against silent
   // event drops on long K8s watch disconnects. 0 disables.
   hostResyncIntervalSec: number
@@ -829,11 +837,18 @@ export const config: Config = {
     'us-central1-docker.pkg.dev/your-gcp-project/clerum/mcp-host:0.6.0'
   )!,
   hostImagePullPolicy: getEnv('CONTEXT_MAPPER_HOST_IMAGE_PULL_POLICY', 'Always') as
-    'Always' | 'IfNotPresent' | 'Never',
+    | 'Always'
+    | 'IfNotPresent'
+    | 'Never',
   statelessImagePullPolicy: getEnv('CONTEXT_MAPPER_STATELESS_IMAGE_PULL_POLICY', '') as
-    '' | 'Always' | 'IfNotPresent' | 'Never',
+    | ''
+    | 'Always'
+    | 'IfNotPresent'
+    | 'Never',
   mcpServerImagePullPolicy: getEnv('CONTEXT_MAPPER_MCPSERVER_IMAGE_PULL_POLICY', 'IfNotPresent') as
-    'Always' | 'IfNotPresent' | 'Never',
+    | 'Always'
+    | 'IfNotPresent'
+    | 'Never',
   hostImagePullSecretName: getEnv('CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET', '')!,
   hostPort: getEnvInt('CONTEXT_MAPPER_HOST_PORT', 8080),
   hostConfigMapName: getEnv('CONTEXT_MAPPER_HOST_CONFIGMAP_NAME', 'mcp-host-config')!,
@@ -903,7 +918,9 @@ export const config: Config = {
     'us-central1-docker.pkg.dev/your-gcp-project/clerum/workspace-files-controller:0.1.0'
   )!,
   wfcImagePullPolicy: getEnv('CONTEXT_MAPPER_WFC_IMAGE_PULL_POLICY', 'IfNotPresent') as
-    'Always' | 'IfNotPresent' | 'Never',
+    | 'Always'
+    | 'IfNotPresent'
+    | 'Never',
   wfcImagePullSecretName: getEnv('CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET', '')!,
   wfcPort: getEnvInt('CONTEXT_MAPPER_WFC_PORT', 8086),
   wfcInitImage: getEnv('CONTEXT_MAPPER_WFC_INIT_IMAGE', 'busybox:1.36')!,
@@ -954,6 +971,11 @@ export const config: Config = {
     'MCP_HOST_GATEWAY_URL',
     'http://nginx-workflow-approval-gateway.control-plane.svc.cluster.local:8092'
   )!,
+  mcpHostProfileUiBaseUrl: getEnv('HCC_MCP_HOST_PROFILE_UI_BASE_URL')?.trim() || undefined,
+  // Exactly "true", surrounding whitespace ignored: the flag lets loopback
+  // links out of the cluster, so a looser spelling must not turn it on.
+  mcpHostAllowLoopbackProfileUi:
+    getEnv('HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI')?.trim() === 'true',
 
   // Periodic Host resync (default 5 min). 0 disables watches-only self-heal
   // for runtime-auth degraded mcp-host pods; use only for diagnostic runs.

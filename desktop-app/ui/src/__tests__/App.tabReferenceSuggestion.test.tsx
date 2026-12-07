@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { GFS_WATCH_DEBOUNCE_MS } from '@constants/gfsWatch'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
@@ -250,11 +251,22 @@ async function openFilesOnFile(
   bridge.gfs.listGrants = vi.fn(async () => grantsListPage([]))
   bridge.gfs.listShares = vi.fn(async () => sharesListPage([]))
   await bridge.open(await openGfsResourcePayload(folder))
-  fireEvent.click(await screen.findByRole('button', { name: `Share ${file.name}` }))
   await waitFor(() =>
     expect(
       screen.getByRole('navigation', { name: 'File location', hidden: true }).textContent
-    ).toContain(file.name)
+    ).toContain(folder.name)
+  )
+  const shareButton = (await screen.findByRole('button', {
+    name: `Share ${file.name}`,
+  })) as HTMLButtonElement
+  await waitFor(() => expect(shareButton.disabled).toBe(false))
+  await userEvent.click(shareButton)
+  await waitFor(
+    () =>
+      expect(
+        screen.getByRole('navigation', { name: 'File location', hidden: true }).textContent
+      ).toContain(file.name),
+    { timeout: 5_000 }
   )
 }
 
@@ -566,7 +578,7 @@ describe('App — the drawer suggests the file of the active tab', () => {
       expect(
         await screen.findByRole('button', { name: 'Reference contract-signed.bin in this message' })
       ).toBeTruthy()
-      expect(chip('contract.bin')).toBeNull()
+      await waitFor(() => expect(chip('contract.bin')).toBeNull(), { timeout: 5_000 })
     } finally {
       await source.stop()
     }

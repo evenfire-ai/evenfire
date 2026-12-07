@@ -6,6 +6,7 @@ import {
   createExternalClientRateLimiters,
   externalClientIp,
 } from '../../middleware/externalClientIdentity.js'
+import { LogThrottle } from '../../observability/logThrottle.js'
 import { rootLogger } from '../../observability/logger.js'
 import {
   insertDesktopSignInContext,
@@ -64,6 +65,8 @@ export type ExternalOidcProfileFlowDependencies = Readonly<{
   getProvider?: () => Provider | undefined
   createEngine?: (provider: Provider) => Engine
   signInMember?: SignInMember
+  /** The clock of the refusal-log throttle, in milliseconds; defaults to `Date.now`. */
+  now?: () => number
   /** Records a Desktop sign-in attempt's code challenge; defaults to the service pool. */
   writeDesktopSignInContext?: (attemptId: string, codeChallenge: string) => Promise<void>
   /**
@@ -229,42 +232,24 @@ export function logConfigurationFailure(error: unknown): void {
   )
 }
 
-function safeFailure(error: unknown, res: Response, includeRetryability = false): void {
-  if (error instanceof OidcAttemptRejectedError) {
-    res.status(400).json({ error: 'oidc_attempt_rejected' })
-    return
-  }
-  if (error instanceof OidcCredentialConfigurationError) {
-    res.status(503).json({ error: 'oidc_configuration_unavailable' })
-    return
-  }
-  if (error instanceof OidcProviderUnavailableError) {
-    res.status(503).json({
-      error: 'oidc_provider_unavailable',
-      ...(includeRetryability ? { retrySameAttempt: error.retrySameAttempt } : {}),
-    })
-    return
-  }
-  if (error instanceof OidcProviderIncompatibleError) {
-    res.status(503).json({ error: 'oidc_provider_incompatible' })
-    return
-  }
-  if (error instanceof OidcPersistenceFailure) {
-    res.status(503).json({
-      error: 'oidc_storage_unavailable',
-      ...(includeRetryability ? { retrySameAttempt: error.retrySameAttempt } : {}),
-    })
-    return
-  }
-  if (error instanceof OidcCallerCancelledError) {
-    res.status(503).json({
-      error: 'oidc_operation_cancelled',
-      retrySameAttempt: !error.consumedAttempt,
-    })
-    return
-  }
-  res.status(503).json({ error: 'oidc_unavailable' })
+/**
+ * A short identifier of one sign-in attempt for the log: the first 16 hex
+ * characters of the state's SHA-256. The state itself is never logged, and the
+ * digest cannot be reversed into it.
+ */
+export function oidcAttemptFingerprint(state: string): string {
+  return createHash('sha256').update(state).digest('hex').slice(0, 16)
 }
+
+/** What a refused request tells the log; only the fields below are ever written. */
+type RefusalContext = Readonly<{
+  registrationId: string
+  requestId: string | undefined
+  /** Only a state that passed the route's own check. */
+  state?: string
+}>
+
+const REFUSAL_LOG_INTERVAL_MS = 60_000
 
 function oidcOperationSignal(req: { get(name: string): string | undefined }): AbortSignal {
   const requested = Number(req.get('x-oidc-operation-deadline-ms'))
@@ -341,6 +326,102 @@ export function createExternalOidcProfileFlowRouter(
   const writeInvitationSignInContext =
     dependencies.writeInvitationSignInContext ?? defaultWriteInvitationSignInContext
   const router = Router()
+
+  // One throttle per router: a refused request is logged at most once a minute
+  // per cause, and the next line carries how many were skipped.
+  const refusalThrottle = new LogThrottle(REFUSAL_LOG_INTERVAL_MS, dependencies.now ?? Date.now)
+
+  /**
+   * Writes one value-free line for a refusal the response alone does not
+   * explain. Fields are picked one by one: the message is written only for a
+   * provider incompatibility, whose messages are fixed text, never for an
+   * attempt rejection, whose message can carry provider values.
+   */
+  function logRefusal(error: unknown, context: RefusalContext): void {
+    if (!(error instanceof OidcProviderIncompatibleError)) return
+    const common = {
+      registrationId: context.registrationId,
+      ...(context.requestId !== undefined ? { requestId: context.requestId } : {}),
+    }
+    if (error instanceof OidcAttemptRejectedError) {
+      const suppressed = refusalThrottle.admit(
+        JSON.stringify(['oidc_attempt_rejected', error.attemptReason])
+      )
+      if (suppressed === undefined) return
+      logger.warn(
+        {
+          event: 'oidc_attempt_rejected',
+          ...common,
+          attemptReason: error.attemptReason,
+          ...(context.state !== undefined
+            ? { attemptFingerprint: oidcAttemptFingerprint(context.state) }
+            : {}),
+          ...(suppressed > 0 ? { suppressed } : {}),
+        },
+        'OIDC sign-in attempt rejected'
+      )
+      return
+    }
+    const suppressed = refusalThrottle.admit(
+      JSON.stringify(['oidc_provider_incompatible', error.reason, error.message, error.name])
+    )
+    if (suppressed === undefined) return
+    logger.error(
+      {
+        event: 'oidc_provider_incompatible',
+        ...common,
+        errorClass: error.name,
+        reason: error.reason,
+        detail: error.message,
+        ...(suppressed > 0 ? { suppressed } : {}),
+      },
+      'OIDC provider refused as incompatible'
+    )
+  }
+
+  function safeFailure(
+    error: unknown,
+    res: Response,
+    context: RefusalContext,
+    includeRetryability = false
+  ): void {
+    logRefusal(error, context)
+    if (error instanceof OidcAttemptRejectedError) {
+      res.status(400).json({ error: 'oidc_attempt_rejected' })
+      return
+    }
+    if (error instanceof OidcCredentialConfigurationError) {
+      res.status(503).json({ error: 'oidc_configuration_unavailable' })
+      return
+    }
+    if (error instanceof OidcProviderUnavailableError) {
+      res.status(503).json({
+        error: 'oidc_provider_unavailable',
+        ...(includeRetryability ? { retrySameAttempt: error.retrySameAttempt } : {}),
+      })
+      return
+    }
+    if (error instanceof OidcProviderIncompatibleError) {
+      res.status(503).json({ error: 'oidc_provider_incompatible' })
+      return
+    }
+    if (error instanceof OidcPersistenceFailure) {
+      res.status(503).json({
+        error: 'oidc_storage_unavailable',
+        ...(includeRetryability ? { retrySameAttempt: error.retrySameAttempt } : {}),
+      })
+      return
+    }
+    if (error instanceof OidcCallerCancelledError) {
+      res.status(503).json({
+        error: 'oidc_operation_cancelled',
+        retrySameAttempt: !error.consumedAttempt,
+      })
+      return
+    }
+    res.status(503).json({ error: 'oidc_unavailable' })
+  }
+
   const edgeRateLimits = createExternalClientRateLimiters(
     'oidc_profile_flow',
     config.approvalRlExternalClientIpPerMin,
@@ -418,7 +499,10 @@ export function createExternalOidcProfileFlowRouter(
         expiresAt: result.expiresAt.toISOString(),
       }
     } catch (error) {
-      return safeFailure(error, res)
+      return safeFailure(error, res, {
+        registrationId: provider.registrationId,
+        requestId: req.get('x-request-id'),
+      })
     }
     // The claim reads the context in its own statement, so an attempt whose
     // context is missing would complete as a plain Profile sign-in. The
@@ -479,7 +563,16 @@ export function createExternalOidcProfileFlowRouter(
         { signal: oidcOperationSignal(req) }
       )
     } catch (error) {
-      return safeFailure(error, res, true)
+      return safeFailure(
+        error,
+        res,
+        {
+          registrationId: provider.registrationId,
+          requestId: req.get('x-request-id'),
+          state,
+        },
+        true
+      )
     }
     if (!provider.memberAuthenticationActivated) {
       return res.status(200).json({
@@ -605,7 +698,16 @@ export function createExternalOidcProfileFlowRouter(
       if (!cancelled) return res.status(400).json({ error: 'oidc_attempt_rejected' })
       return res.status(200).json({ outcome: 'attempt_cancelled' })
     } catch (error) {
-      safeFailure(error, res, true)
+      safeFailure(
+        error,
+        res,
+        {
+          registrationId: provider.registrationId,
+          requestId: req.get('x-request-id'),
+          state,
+        },
+        true
+      )
     }
   })
 

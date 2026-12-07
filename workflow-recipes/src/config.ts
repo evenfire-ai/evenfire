@@ -58,6 +58,14 @@ export interface OperatorConfig {
    */
   pluginWorkloadSdkEnabled: boolean
   grokSubscriptionEnabled: boolean
+  /**
+   * profile-ui origin forwarded to workflow pods for EvenDrive web links, and
+   * whether a loopback origin may be used. WRC only forwards both values and
+   * validates neither: checking the origin, and refusing a loopback one
+   * without the flag, is left to the consumer in the pod.
+   */
+  profileUiBaseUrl: string | undefined
+  allowLoopbackProfileUi: boolean
   maxWorkflowSteps: number
   workflowMaxWorkloadsPerRecipe: number
   workflowUiEgressInternalMaxItems: number
@@ -341,10 +349,12 @@ export function loadConfig(): OperatorConfig {
   // lets the persisted window lapse before it is refreshed (reopening the drift
   // window); a floor above the interval is incoherent. Fail loud rather than run
   // with an unsafe window.
-  if (!(
-    externalEgressRefreshFloorSeconds <= externalEgressRefreshIntervalSeconds &&
-    externalEgressRefreshIntervalSeconds * 2 <= externalEgressOverlapSeconds
-  )) {
+  if (
+    !(
+      externalEgressRefreshFloorSeconds <= externalEgressRefreshIntervalSeconds &&
+      externalEgressRefreshIntervalSeconds * 2 <= externalEgressOverlapSeconds
+    )
+  ) {
     throw new Error(
       'Invalid external egress accumulator configuration: require floor <= interval <= overlap/2 ' +
         `(got floor=${externalEgressRefreshFloorSeconds}s, interval=${externalEgressRefreshIntervalSeconds}s, ` +
@@ -367,6 +377,10 @@ export function loadConfig(): OperatorConfig {
     enableSnippetRuntime: getEnvBool('WRC_ENABLE_SNIPPET_RUNTIME', false),
     pluginWorkloadSdkEnabled: getEnvBool('PLUGIN_WORKLOAD_SDK_ENABLED', false),
     grokSubscriptionEnabled: getEnvBool('WRC_GROK_SUBSCRIPTION_ENABLED', false),
+    profileUiBaseUrl: process.env.WRC_PROFILE_UI_BASE_URL?.trim() || undefined,
+    // Exactly "true", surrounding whitespace ignored: the flag lets loopback
+    // links out of the cluster, so a looser spelling must not turn it on.
+    allowLoopbackProfileUi: process.env.WRC_ALLOW_LOOPBACK_PROFILE_UI?.trim() === 'true',
     maxWorkflowSteps: workflowMaxSteps,
     workflowMaxWorkloadsPerRecipe,
     workflowUiEgressInternalMaxItems,

@@ -20,8 +20,43 @@ Queries and fragments are intentionally excluded because they can contain OAuth 
 tokens, or other ephemeral browser state. Apps that need durable shared state should encode a
 non-sensitive identifier in the pathname and fetch the corresponding data after opening.
 
-Browser handoff links require a root-mounted HTTP(S) Profile UI and use `/open/apps/...`. A Profile
-UI deployed below a path prefix is not compatible with this contract.
+Browser handoff links require a root-mounted HTTP(S) Profile UI (any base that
+`normalizeProfileUiOrigin` accepts) and use `/open/apps/...`. A Profile UI deployed below a path
+prefix is not compatible with this contract.
+
+## EvenDrive resource links
+
+A shareable EvenDrive link opens a `gfs://<drive>/<rid>` resource. It is not a credential: access is
+checked when the desktop resolves the resource.
+
+```text
+https://<profile-ui>/open/files?uri=gfs%3A%2F%2F<drive>%2F<rid>
+evenfire://files?uri=gfs%3A%2F%2F<drive>%2F<rid>
+```
+
+| Export                                           | Purpose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `normalizeProfileUiOrigin(raw)`                  | Returns the origin of a root-mounted HTTP(S) Profile UI (lower-case host, no default port, no trailing slash), or `null` for anything else: blank strings, or a parsed URL with userinfo, a path other than `/`, a query or a fragment. The check runs on the parsed URL, so empty markers (`https://@p`, `https://p/?`, `https://p/#`) and dot segments that resolve to the root (`https://p/..`, `https://p/%2e`) are accepted as `https://p`. It is a structural check only.                                                                                                                                                                                                                                      |
+| `isLoopbackProfileUiOrigin(raw)`                 | `true` when `raw` normalizes to an origin on `localhost`, `127.0.0.1` or `[::1]`, the set the desktop trusts. Classification only. Use it to **allow** a loopback base; it is too narrow to deny one. It is also `false` when `raw` does not normalize (`http://localhost/api`, `http://user@127.0.0.1`), so `false` does not mean the host is remote.                                                                                                                                                                                                                                                                                                                                                               |
+| `isLocalOnlyProfileUiOrigin(raw)`                | `true` when `raw` normalizes to an origin that only reaches the machine opening the link: `localhost`, `*.localhost` (trailing dot or not), the stock `/etc/hosts` loopback aliases (`localhost.localdomain`, `localhost6`, `localhost6.localdomain6`, `ip6-localhost`, `ip6-loopback`), `127.0.0.0/8`, `0.0.0.0/8`, `[::1]`, `[::]` and IPv4-mapped IPv6 in those ranges. IPv4-compatible IPv6 such as `[::127.0.0.1]` (written `[::7f00:1]`) is left out on purpose: RFC 4291 deprecates it and IP stacks do not route it to loopback. A superset of `isLoopbackProfileUiOrigin`. Producers use it to **refuse** a base unless their explicit allow flag is set. It is also `false` when `raw` does not normalize. |
+| `buildGfsResourceLinks(profileUiBaseUrl, uri)`   | Returns `{ webLink, deepLink }` for a GFS URI. Throws the same errors as `buildGfsResourceWebLink`. The links carry no resource kind.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `buildGfsResourceWebLink(profileUiBaseUrl, uri)` | Builds the `/open/files` link. Accepts exactly the bases that `normalizeProfileUiOrigin` accepts.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `parseGfsResourceLink(rawLink)`                  | Accepts a canonical GFS URI, an `evenfire://files` link or an `/open/files` link from any origin, and returns `{ uri }` with the canonical URI, or `null`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+
+Call `normalizeProfileUiOrigin` first and treat `null` as a rejection, then classify the returned
+origin. Neither predicate can tell "not local" from "not a valid base": a gate such as
+`if (!isLoopbackProfileUiOrigin(raw)) publish(raw)` lets an unnormalized value through.
+
+`normalizeProfileUiOrigin` does not judge loopback hosts or plain `http:`. Whether a value may be
+published or stored depends on where it came from, so that policy belongs to each consumer. A
+consumer applies that policy to the returned origin and keeps only that value, never the raw input:
+the parser rewrites hex or short IPv4 (`https://0x7f.1` becomes `https://127.0.0.1`), IPv4-mapped
+IPv6 and IDN hosts (to punycode). A trailing-dot host stays a distinct origin.
+
+`buildGfsResourceWebLink` and `buildSandboxUiWebLink` both delegate their base check to
+`normalizeProfileUiOrigin`, so they accept the same bases. They reject a non-string base such as a
+`URL` instance, which earlier versions stringified, and `buildSandboxUiWebLink` rejects a base with
+a fragment, which earlier versions dropped.
 
 ## Desktop environment and setup handoffs
 
