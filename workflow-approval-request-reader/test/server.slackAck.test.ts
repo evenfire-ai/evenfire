@@ -93,15 +93,14 @@ const ENROLLMENT_ADAPTER_UNAVAILABLE = channelReaderAnswer(
     import.meta.url
   )
 )
-// A full conversation queue (R202). No fixture file carries it: the body is the one the
-// hand-off server writes for every refusal (`{ ok: false, error }` with the result's
-// status, channel-reader/src/handoffServer.ts:195-196) for the result
-// `{ ok: false, status: 429, error: 'conversation_queue_saturated' }`
-// (channel-reader/src/main.ts:1615, :1637).
-const QUEUE_SATURATED: FakeResponse = {
-  status: 429,
-  body: { ok: false, error: 'conversation_queue_saturated' },
-}
+// A full conversation queue (R202): the 429 channel-reader answers a sender whose
+// per-key queue is full.
+const QUEUE_SATURATED = channelReaderAnswer(
+  new URL(
+    '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-conversation-queue-saturated.json',
+    import.meta.url
+  )
+)
 const OK: FakeResponse = { status: 200, body: { ok: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }

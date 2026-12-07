@@ -800,7 +800,7 @@ type AckKind = 'message' | 'twin' | 'click' | 'enrollment'
 const ACK_ANSWERS: readonly AckAnswer[] = ['ok', 'definitive', 'saturated', 'unavailable', 'drop']
 const ACK_RETRYABLE = new Set<AckAnswer>(['unavailable', 'drop'])
 
-// channel-reader's own 503 answers, produced by its real hand-off server
+// channel-reader's own 503 and 429 answers, produced by its real hand-off server
 // (channel-reader/src/__tests__/handoffResponseFixtures.test.ts).
 const MESSAGE_ADAPTER_UNAVAILABLE = JSON.parse(
   readFileSync(
@@ -815,6 +815,15 @@ const ENROLLMENT_ADAPTER_UNAVAILABLE = JSON.parse(
   readFileSync(
     new URL(
       '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-enrollment-adapter-unavailable.json',
+      import.meta.url
+    ),
+    'utf8'
+  )
+) as { status: number; body: unknown }
+const QUEUE_SATURATED = JSON.parse(
+  readFileSync(
+    new URL(
+      '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-conversation-queue-saturated.json',
       import.meta.url
     ),
     'utf8'
@@ -1130,7 +1139,7 @@ describe('slack ack and marks', () => {
                       ? ENROLLMENT_ADAPTER_UNAVAILABLE
                       : MESSAGE_ADAPTER_UNAVAILABLE
                     : answer === 'saturated' && !enrollment
-                      ? { status: 429, body: { ok: false, error: 'conversation_queue_saturated' } }
+                      ? QUEUE_SATURATED
                       : { status: 400, body: { ok: false, error: 'invalid_handoff' } }
             return scheduler.schedule(Promise.resolve(response), `answer ${answer}`)
           })
