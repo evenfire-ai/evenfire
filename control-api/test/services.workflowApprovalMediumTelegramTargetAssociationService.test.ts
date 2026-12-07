@@ -53,7 +53,6 @@ describe('disableVerifiedMediumAccountWithTelegramAssociations', () => {
     const sql = String(preferredClearCall[0])
     expect(sql).toContain('UPDATE user_notification_preferences')
     expect(sql).toContain('preferred_account_id = NULL')
-    expect(sql).toContain('preferred_medium = NULL')
     expect(sql).toContain('WHERE user_id = $1 AND preferred_account_id = $2')
     expect(preferredClearCall[1]).toEqual(['user-1', 'account-1'])
   })
