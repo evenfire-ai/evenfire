@@ -100,6 +100,7 @@ vi.mock('../src/gfsHostBinding', () => ({
 
 const H = 'alpha-host'
 const READER = `channel-reader-${H}`
+const H2 = 'beta-host'
 const NS = 'channels'
 const MANAGED = {
   'clerum.io/managed-by': 'host-context-controller',
@@ -159,7 +160,11 @@ function createWorld() {
       mock[method].mockImplementation(async (req: Obj, ...rest: unknown[]) => {
         const name: string | undefined = req.name ?? req.body?.metadata?.name
         const namespace: string | undefined = req.namespace
-        if (namespace !== NS || !name?.startsWith(READER) || name.endsWith('-runtime-auth')) {
+        if (
+          namespace !== NS ||
+          !name?.startsWith('channel-reader-') ||
+          name.endsWith('-runtime-auth')
+        ) {
           return original ? original(req, ...rest) : {}
         }
         const key = `${kind}/${name}`
@@ -302,7 +307,14 @@ function createWorld() {
       .map(cc => ({ name: cc.metadata.name, namespace: NS, spec: structuredClone(cc.spec) }))
   )
   const host = makeHost()
-  reconciler.setResolveCurrentHost(name => (name === H ? host : undefined))
+  // A second admitted Host, for channels that move between Hosts.
+  const host2: HostCRD = {
+    ...makeHost(),
+    name: H2,
+    uid: 'beta-host-uid',
+    spec: { ...makeHost().spec, host: H2 },
+  }
+  reconciler.setResolveCurrentHost(name => (name === H ? host : name === H2 ? host2 : undefined))
   reconciler.setHostWatchAuthority(() => ({ known: true, generation: 1 }))
 
   function addChannel(name: string, secretName?: string, hostRef = H) {
@@ -324,6 +336,7 @@ function createWorld() {
     secrets,
     channels,
     host,
+    host2,
     reconciler,
     appsApi,
     coreApi,
@@ -972,6 +985,41 @@ describe('CommunicationChannel SecretResolved condition', () => {
       expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
       expect(await gauge()).toBe(1)
     }
+  })
+
+  it('a deleted or moved CC', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-missing')
+    w.addChannel('c2', 'cred-missing')
+    await w.reconciler.reconcile(w.host)
+    expect(await gauge(H)).toBe(2)
+
+    // Deleted: the Host's next turn makes no status call for it and recounts.
+    w.channels.delete('c2')
+    w.calls.length = 0
+    await w.reconciler.reconcile(w.host)
+    expect(w.calls).toContain('get status CommunicationChannel/c1')
+    expect(w.calls.filter(c => c.endsWith(' status CommunicationChannel/c2'))).toEqual([])
+    expect(await gauge(H)).toBe(1)
+
+    // Moved: the old Host recounts without it, the new Host writes its condition.
+    w.channels.get('c1')!.spec.hostRef = H2
+    w.channels.get('c1')!.metadata.resourceVersion = '900'
+    w.calls.length = 0
+    await w.reconciler.reconcile(w.host)
+    expect(w.calls).toContain(`read Role/${READER}`)
+    expect(w.calls.filter(c => c.includes(' status CommunicationChannel/'))).toEqual([])
+    expect(await gauge(H)).toBe(0)
+
+    await w.reconciler.reconcile(w.host2)
+    expect(w.calls).toContain(`create Role/channel-reader-${H2}`)
+    expect(w.condition('c1')).toMatchObject({
+      status: 'False',
+      reason: 'SecretNotFound',
+      message: `Secret "${NS}/cred-missing" was not found for Host "${H2}".`,
+    })
+    expect(await gauge(H2)).toBe(1)
+    expect(await gauge(H)).toBe(0)
   })
 
   it('a newer CC spec wins', async () => {
