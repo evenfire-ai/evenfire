@@ -75,21 +75,24 @@ const TARGET_CAPTURE_TWINS: FakeSlackTarget = {
 
 // channel-reader's own hand-off answers, produced by its real hand-off server in
 // channel-reader/src/__tests__/handoffResponseFixtures.test.ts; the reader keeps no copy.
-function channelReaderAnswer(name: string): FakeResponse {
-  return JSON.parse(
-    readFileSync(
-      new URL(
-        `../../channel-reader/src/__tests__/fixtures/slack-handoff-response-${name}.json`,
-        import.meta.url
-      ),
-      'utf8'
-    )
-  ) as FakeResponse
+function channelReaderAnswer(fixture: URL): FakeResponse {
+  return JSON.parse(readFileSync(fixture, 'utf8')) as FakeResponse
 }
 
-const TRANSIENT = channelReaderAnswer('transient')
-const IN_FLIGHT = channelReaderAnswer('in-flight')
-const ENROLLMENT_ADAPTER_UNAVAILABLE = channelReaderAnswer('enrollment-adapter-unavailable')
+// The only 503 channel-reader gives a message or a click hand-off before accepting it:
+// no Slack adapter that can deliver and no rebuild in progress (X205).
+const MESSAGE_ADAPTER_UNAVAILABLE = channelReaderAnswer(
+  new URL(
+    '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-message-adapter-unavailable.json',
+    import.meta.url
+  )
+)
+const ENROLLMENT_ADAPTER_UNAVAILABLE = channelReaderAnswer(
+  new URL(
+    '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-enrollment-adapter-unavailable.json',
+    import.meta.url
+  )
+)
 const OK: FakeResponse = { status: 200, body: { ok: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
@@ -302,7 +305,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
     expect(channelReader.handoffs).toHaveLength(1)
 
-    // A Slack retry of it is forwarded; channel-reader answers 200 as for a done key.
+    // A Slack retry of it is forwarded; channel-reader queues it and answers 200 (R207).
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
     const handoffs = await handoffCount(2)
     expect(handoffs).toHaveLength(2)
@@ -354,10 +357,11 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
   })
 
-  // S3 (R4, R6, R38 reader half).
-  it('a transient handoff answers 503 and the retry is handed off', async () => {
-    // R4: channel-reader answers 503 transient.
-    channelReader.setResponder((_handoff, index) => (index === 0 ? TRANSIENT : OK))
+  // r3 S3 reader half (r8 C6:65; R6, R38, L-1, L-2, L-203). channel-reader answers a
+  // message 503 only before acceptance, when it has no Slack adapter that can deliver.
+  it('a 503 before acceptance answers 503 and the retry is handed off', async () => {
+    // L-203: channel-reader refuses the message with 503 `slack_adapter_unavailable`.
+    channelReader.setResponder((_handoff, index) => (index === 0 ? MESSAGE_ADAPTER_UNAVAILABLE : OK))
     const event = humanMessage()
     expect(await deliver(TARGET_OPEN, event)).toEqual(RETRY_ANSWER)
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
@@ -365,7 +369,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(handoffs).toHaveLength(2)
     expect(handoffs.map(handoff => handoff.body.slackRetryNum)).toEqual([0, 1])
     expect(warnEntries('slack_handoff_transient')).toEqual([
-      expect.objectContaining({ status: 503, error: 'transient' }),
+      expect.objectContaining({ status: 503, error: 'slack_adapter_unavailable' }),
     ])
 
     // R6: channel-reader drops the connection. The attempt's entry is deleted, so the
@@ -409,15 +413,16 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     })
   })
 
-  // S4 (R5, R12, R78, R79), reader half.
-  it('a retry of an in-flight event is forwarded and answers 503', async () => {
+  // S4 reader half (R12 reader half, R79; r8 R207). channel-reader queues a forwarded
+  // retry and answers 200; its mark decides the duplicate inside the job.
+  it('a retry of an in-flight event is forwarded and answers 200', async () => {
     // R12: the retry arrives while the first handoff is pending.
     const release = deferred<FakeResponse>()
-    channelReader.setResponder((_handoff, index) => (index === 0 ? release.promise : IN_FLIGHT))
+    channelReader.setResponder((_handoff, index) => (index === 0 ? release.promise : OK))
     const event = humanMessage()
     const first = track(deliver(TARGET_OPEN, event))
     await handoffCount(1)
-    expect(await deliver(TARGET_OPEN, event, '1')).toEqual(RETRY_ANSWER)
+    expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
     const handoffs = await handoffCount(2)
     expect(handoffs[1]!.body).toMatchObject({
       providerEventId: handoffs[0]!.body.providerEventId,
@@ -426,31 +431,9 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(first.settled()).toBe(false)
     release.resolve(OK)
     expect(await first.done).toEqual(ACCEPTED)
-    // The retry's 503 left the first attempt's entry in place.
+    // The forwarded retry left the first attempt's entry in place.
     expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
     expect(channelReader.handoffs).toHaveLength(2)
-
-    // R5: an attempt that owns its entry and is refused in flight leaves no entry.
-    channelReader.handoffs.length = 0
-    channelReader.setResponder((_handoff, index) => (index === 0 ? IN_FLIGHT : OK))
-    const owned = humanMessage()
-    expect(await deliver(TARGET_OPEN, owned, '1')).toEqual(RETRY_ANSWER)
-    expect(await deliver(TARGET_OPEN, owned)).toEqual(ACCEPTED)
-    expect(await handoffCount(2)).toHaveLength(2)
-
-    // R78: the forwarded retry succeeds while the first is held; the first then ends
-    // transient and deletes its own entry, so the next delivery is handed off.
-    channelReader.handoffs.length = 0
-    const held = deferred<FakeResponse>()
-    channelReader.setResponder((_handoff, index) => (index === 0 ? held.promise : OK))
-    const raced = humanMessage()
-    const owner = track(deliver(TARGET_OPEN, raced))
-    await handoffCount(1)
-    expect(await deliver(TARGET_OPEN, raced, '1')).toEqual(ACCEPTED)
-    held.resolve(TRANSIENT)
-    expect(await owner.done).toEqual(RETRY_ANSWER)
-    expect(await deliver(TARGET_OPEN, raced)).toEqual(ACCEPTED)
-    expect(await handoffCount(3)).toHaveLength(3)
 
     // R79: the forwarded retry meets a refused connection; the first attempt's entry
     // stays as it was.
@@ -605,7 +588,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
   it('twin envelopes never answer non-2xx', async () => {
     // Capture #4: Slack sent an app_mention and a message for one post, each with its
     // own event_id and the same client_msg_id.
-    channelReader.setResponder((_handoff, index) => (index === 0 ? TRANSIENT : OK))
+    channelReader.setResponder((_handoff, index) => (index === 0 ? MESSAGE_ADAPTER_UNAVAILABLE : OK))
     expect(await deliver(TARGET_CAPTURE_TWINS, CAPTURE_A_SHARE_COMMENT_APP_MENTION)).toEqual(
       RETRY_ANSWER
     )
@@ -634,9 +617,10 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(enrollments[0]!.body.kind).toBe('slack.enrollment')
   })
 
-  // S10 (R31, R32).
-  it('a click answers 503 on a transient handoff and a second click is handed off', async () => {
-    channelReader.setResponder((_handoff, index) => (index === 0 ? TRANSIENT : OK))
+  // r3 S10 reader half (r8 C6:65; L-1, L-203). A click is a message hand-off, so
+  // channel-reader refuses it with the same 503 before acceptance.
+  it('a click answers 503 when refused before acceptance and a second click is handed off', async () => {
+    channelReader.setResponder((_handoff, index) => (index === 0 ? MESSAGE_ADAPTER_UNAVAILABLE : OK))
     const action = 'tool:a:ackClickTransnt1'
     expect(await click(TARGET_OPEN, 'trigger-ack-1', action)).toEqual(RETRY_ANSWER)
     expect(await click(TARGET_OPEN, 'trigger-ack-2', action)).toEqual(ACCEPTED)
