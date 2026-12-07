@@ -1203,17 +1203,24 @@ describe('S206 · R211 (a) · a file message hand-off on the merged reader', () 
     const authorizeHeld = new Promise<{ authorized: true }>(resolve => {
       releaseAuthorize = () => resolve({ authorized: true })
     })
+    // The hand-off body is the reader's canonical file message vector, kept to
+    // its first descriptor: one file, one download.
+    const { messageWithFilesStrippedMention: vector } = contractVectors()
+    expect(vector.kind).toBe('slack.attachment-message.v1')
+    const [descriptor] = vector.attachments ?? []
+    if (!descriptor) throw new Error('the file message vector has no descriptor')
+    const handoff: SlackMessageHandoff = { ...vector, attachments: [descriptor] }
+
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_TOKEN })
     // The provider download is faked at the adapter boundary.
-    const fileBytes = Buffer.from('%PDF-1.7 queued file')
     const download = vi
       .spyOn(adapter, 'downloadAttachment')
-      .mockImplementation(async descriptor => ({
+      .mockImplementation(async requested => ({
         ok: true as const,
-        bytes: fileBytes,
-        filename: descriptor.filename,
-        declaredMediaType: descriptor.declaredMediaType,
+        bytes: Buffer.alloc(requested.reportedSizeBytes ?? 0, 0x61),
+        filename: requested.filename,
+        declaredMediaType: requested.declaredMediaType,
       }))
     const rpc = makeRpc({ authorizeProviderMessage: vi.fn(() => authorizeHeld) })
     const reader = new ChannelReader({
@@ -1221,33 +1228,6 @@ describe('S206 · R211 (a) · a file message hand-off on the merged reader', () 
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    const handoff: SlackMessageHandoff = {
-      kind: 'slack.attachment-message.v1',
-      mentionedTargetBot: false,
-      content: 'read this queued file',
-      providerUserId: 'U123',
-      providerWorkspaceId: 'T123',
-      providerChannelId: 'C123',
-      providerEventId: 'slack:T123:C123:EvS206',
-      providerMessageTs: '1700020601.000100',
-      threadTs: null,
-      responseThreadTs: null,
-      slackEventKind: 'event_callback',
-      attachments: [
-        {
-          providerAttachmentId: 'F_S206',
-          filename: 'queued.pdf',
-          declaredMediaType: 'application/pdf',
-          reportedSizeBytes: fileBytes.byteLength,
-          downloadRef: {
-            provider: 'slack',
-            fileId: 'F_S206',
-            urlPrivateDownload: 'https://files.slack.com/files-pri/T123-F_S206/queued.pdf',
-          },
-        },
-      ],
-      providerTarget: PROVIDER_TARGET,
-    }
 
     // The file kind is accepted at enqueue (not 400 unsupported_handoff_kind),
     // while its job has not passed authorize.
@@ -1263,12 +1243,12 @@ describe('S206 · R211 (a) · a file message hand-off on the merged reader', () 
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(download).toHaveBeenCalledTimes(1)
-    expect(download.mock.calls[0]?.[0].providerAttachmentId).toBe('F_S206')
+    expect(download.mock.calls[0]?.[0].providerAttachmentId).toBe(descriptor.providerAttachmentId)
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     const sentMsg = (vi.mocked(rpc.sendMessage).mock.calls[0] as unknown as [Message])[0]
-    expect(sentMsg.messageId).toBe('1700020601.000100')
-    expect(sentMsg.channelAttachmentIds).toEqual(['att-F_S206'])
+    expect(sentMsg.messageId).toBe(vector.providerMessageTs)
+    expect(sentMsg.channelAttachmentIds).toEqual([`att-${descriptor.providerAttachmentId}`])
   })
 })
 
