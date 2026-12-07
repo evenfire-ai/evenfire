@@ -202,6 +202,7 @@ const witness = {
   secretRefEventTurns: { P1: 0, P2: 0 },
   injectedErrorsFired: 0,
   preSettleChecks: 0,
+  deploymentWritesByReplicas: { 0: 0, 1: 0 } as Record<number, number>,
 }
 
 /**
@@ -741,6 +742,17 @@ function createSystem(scheduler: fc.Scheduler) {
         for (const name of snapshot.secretNames) {
           if (!granted.includes(name)) {
             world.violations.push(`Deployment ${verb} of ${host} before Secret ${name} is granted`)
+          }
+        }
+        // The Deployment body is derived from the turn's snapshot alone: a
+        // second cache read after the turn's awaits may see another count.
+        if (verb === 'create' || verb === 'replace') {
+          const expected = snapshot.ccCount > 0 ? 1 : 0
+          witness.deploymentWritesByReplicas[expected] += 1
+          if (body?.spec?.replicas !== expected) {
+            world.violations.push(
+              `Deployment ${verb} of ${host} with replicas ${body?.spec?.replicas}, snapshot counts ${snapshot.ccCount}`
+            )
           }
         }
       }
@@ -1380,6 +1392,8 @@ describe('channel-reader RBAC model', () => {
     expect(witness.injectedErrorsFired).toBeGreaterThan(0)
     expect(witness.skippableEvents).toBeGreaterThan(0)
     expect(witness.preSettleChecks).toBeGreaterThan(0)
+    expect(witness.deploymentWritesByReplicas[0]).toBeGreaterThan(0)
+    expect(witness.deploymentWritesByReplicas[1]).toBeGreaterThan(0)
     expect(witness.secretRefEventTurns.P1).toBeGreaterThan(0)
     expect(witness.secretRefEventTurns.P2).toBeGreaterThan(0)
   }, 120_000)
