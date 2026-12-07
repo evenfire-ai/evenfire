@@ -149,12 +149,20 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           return work(client)
         }),
     }))
-    const [{ adminDeleteTeam }, { adminDeleteUser }] = await Promise.all([
+    const [{ adminDeleteTeam }, { retireDesktopUser }] = await Promise.all([
       import('../src/services/directory/teams.js'),
       import('../src/services/directory/users.js'),
     ])
 
-    expect(await adminDeleteUser(userId)).toEqual({ ok: true, id: userId })
+    expect(
+      await retireDesktopUser(
+        { kind: 'control_admin', controlAdminId: randomUUID() },
+        userId,
+        'runtime role delete',
+        `runtime-delete-${userId}`,
+        `runtime-delete-request-${userId}`
+      )
+    ).toMatchObject({ id: userId, outcome: 'deleted' })
     expect(await adminDeleteTeam(teamId)).toEqual({ ok: true, id: teamId })
     expect(await databasePool.query(`SELECT 1 FROM users WHERE id = $1`, [userId])).toMatchObject({
       rowCount: 0,

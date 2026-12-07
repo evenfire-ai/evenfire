@@ -6,7 +6,6 @@ import { createAdminRouter as createAuthenticatedAdminRouter } from '../src/rout
 
 const svc = vi.hoisted(() => ({
   adminDeleteTeam: vi.fn(),
-  adminDeleteUser: vi.fn(),
   createInvitation: vi.fn(),
   createInvitationForTeams: vi.fn(),
   createPasswordSetupInvitationForUser: vi.fn(),

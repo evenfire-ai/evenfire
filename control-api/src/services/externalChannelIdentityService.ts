@@ -1,6 +1,7 @@
 import { type DbClient, pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
+import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
 import { slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
 import type { ProviderTargetBindingInput } from './workflowApprovalMediumOperationalIdentityService.js'
 import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOperationalIdentityService.js'
@@ -87,7 +88,8 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * identity-only account lookup, the account's channel ref equal to the
  * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
- * (2b) a key blocked by a user or admin unlink, (3) an unmatched row of the
+ * (2b) a key blocked by a user or admin unlink, then the receiving channel's
+ * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) an unmatched row of the
  * receiving channel looked up in the last day, (4) the Slack email lookup and
  * match, (5) the access check for the receiving channel and the projection of
  * an account row for it.
@@ -143,10 +145,20 @@ export async function resolveExternalChannelSender(
   if (identityUserId) return finishResolve(input, deps, identityUserId, null)
   if (await isBlockedKey(pool, key)) return NOT_FOUND
   if (!channel) return NOT_FOUND
-
+  // The receiving channel must belong to the Host the caller named before any
+  // row of that channel is written or its credentials are read.
+  if (
+    !(await hostOwnsCommunicationChannel({
+      gateway: deps.gateway,
+      hostRef,
+      communicationChannelRef: channel.ref,
+    }))
+  ) {
+    return ACCESS_DENIED
+  }
   if (await countRecentUnmatchedSender(channel.ref, key)) return NOT_FOUND
 
-  const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId)
+  const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId, scopeId)
   if (!lookup.ok) return lookup.result
   const matchedUserId = lookup.email ? await matchActiveUserByEmail(pool, lookup.email) : null
   if (!matchedUserId) {
@@ -277,14 +289,16 @@ type SlackLookup =
   | { ok: false; result: ResolveExternalChannelSenderResult }
 
 /**
- * Step 4: the bot token of the receiving channel, `auth.test` for its scopes
- * and team, then `users.info` for the sender's email. Each failure is logged
- * with its provider error code only.
+ * Step 4: the bot token of the receiving channel, `auth.test` for its team and
+ * scopes (the team must equal the message's workspace `providerScopeId` before
+ * `users.info` is called), then `users.info` for the sender's email. Each
+ * failure is logged with its provider error code only.
  */
 async function lookupSlackSenderEmail(
   gateway: K8sGateway,
   channel: ReceivingChannel,
-  providerUserId: string
+  providerUserId: string,
+  providerScopeId: string
 ): Promise<SlackLookup> {
   const failed = (reason: string, err?: unknown): SlackLookup => {
     log.warn(
@@ -311,6 +325,13 @@ async function lookupSlackSenderEmail(
     return failed('auth_test_network_error', err)
   }
   if (!auth.ok) return failed(auth.providerError)
+  if (auth.teamId !== providerScopeId) {
+    log.warn(
+      { communicationChannelRef: channel.ref, workspaceMatch: false },
+      'slack message workspace differs from the bot team'
+    )
+    return { ok: false, result: NOT_FOUND }
+  }
   if (!auth.scopes?.includes(SLACK_EMAIL_SCOPE)) {
     return { ok: false, result: PERMISSION_MISSING }
   }
@@ -321,7 +342,7 @@ async function lookupSlackSenderEmail(
     return failed('users_info_network_error', err)
   }
   if (!info.ok) return failed(info.providerError)
-  if (!info.teamId || !auth.teamId || info.teamId !== auth.teamId) {
+  if (!info.teamId || info.teamId !== auth.teamId) {
     log.warn(
       { communicationChannelRef: channel.ref, teamMatch: false },
       'slack sender team differs from the bot team'

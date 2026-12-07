@@ -12,7 +12,6 @@ import {
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
-import type { AdminDeleteUserResult } from './types.js'
 import { normalizeChannels } from './types.js'
 
 export type DesktopUserRetirementActor = GfsDesktopOperatorLifecycleActor
@@ -763,72 +762,4 @@ export async function retireDesktopUserInTransaction(
     input.requestId,
     { db, retainWithoutLinkHistory: input.retainWithoutLinkHistory === true }
   )
-}
-
-/**
- * Retire a user account through the existing account-management contract.
- * Teams are retained even when this leaves them with zero active members.
- * Accounts with retained operator-link or OIDC-link history are intentionally
- * not purged.
- */
-export async function adminDeleteUser(userId: string): Promise<AdminDeleteUserResult> {
-  return withTransaction(async db => {
-    const exists = await db.query(`SELECT 1 FROM users WHERE id = $1 LIMIT 1`, [userId])
-    if ((exists.rowCount ?? 0) === 0) {
-      return { error: 'not_found' }
-    }
-
-    // Operator-link generations are retained for audit and are protected by
-    // ON DELETE RESTRICT. Refuse the legacy hard-delete operation explicitly
-    // rather than relying on a late FK error or silently erasing the lifecycle
-    // history. A future actor-aware account-retirement flow must revoke the
-    // active generation and use the governed retention process before purge.
-    const operatorLinkHistory = await db.query(
-      `SELECT 1
-         FROM gfs_desktop_operator_links
-        WHERE user_id = $1
-        LIMIT 1`,
-      [userId]
-    )
-    if ((operatorLinkHistory.rowCount ?? 0) > 0) {
-      return { error: 'gfs_operator_link_history_retained' }
-    }
-
-    // An OIDC link is identity history: user_oidc_links.user_id is ON DELETE
-    // RESTRICT. Refuse the hard delete; a linked member can only be retired
-    // through retireDesktopUser, which keeps the row.
-    const oidcLink = await db.query(
-      `SELECT 1
-         FROM user_oidc_links
-        WHERE user_id = $1
-        LIMIT 1`,
-      [userId]
-    )
-    if ((oidcLink.rowCount ?? 0) > 0) {
-      return { error: 'linked_identity' }
-    }
-
-    await db.query(
-      `UPDATE workflow_approval_medium_accounts
-          SET disabled_at = COALESCE(disabled_at, NOW()),
-              updated_at = NOW()
-        WHERE user_id = $1
-          AND disabled_at IS NULL`,
-      [userId]
-    )
-    await db.query(
-      `UPDATE workflow_approval_medium_challenges
-          SET consumed_at = COALESCE(consumed_at, NOW()),
-              expires_at = LEAST(expires_at, NOW())
-        WHERE user_id = $1
-          AND consumed_at IS NULL`,
-      [userId]
-    )
-
-    const del = await db.query(`DELETE FROM users WHERE id = $1 RETURNING id`, [userId])
-    if ((del.rowCount ?? 0) === 0) {
-      return { error: 'not_found' }
-    }
-    return { ok: true, id: userId }
-  })
 }

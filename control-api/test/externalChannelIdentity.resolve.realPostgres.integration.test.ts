@@ -77,7 +77,7 @@ type SlackFake = {
   usersInfoCalls: number
 }
 
-type ChannelFixture = { users: string[] }
+type ChannelFixture = { users: string[]; hostRef: string }
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -107,17 +107,19 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
   }
   const channels = new Map<string, ChannelFixture>()
   let tokenPresent = true
-  const gatewayReads = { getResource: 0 }
+  const gatewayReads = { getResource: 0, getSecret: 0 }
+  let channelReadFailure: unknown = null
 
   const gateway = {
     async getResource(plural: string, name: string, namespace: string) {
       gatewayReads.getResource += 1
+      if (channelReadFailure) throw channelReadFailure
       const channel = channels.get(`${namespace}/${name}`)
       if (plural !== 'communicationchannels' || !channel) throw notFound()
       return {
         metadata: { name, namespace },
         spec: {
-          hostRef: HOST,
+          hostRef: channel.hostRef,
           credentialsSecretRef: { name: `cc-${name}-credentials` },
           slackSettings: { workspaceId: WORKSPACE },
           access: { users: channel.users },
@@ -125,6 +127,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       }
     },
     async getSecret() {
+      gatewayReads.getSecret += 1
       if (!tokenPresent) throw notFound()
       return { data: { 'slack-bot-token': Buffer.from(BOT_TOKEN).toString('base64') } }
     },
@@ -210,6 +213,8 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     channels.clear()
     tokenPresent = true
     gatewayReads.getResource = 0
+    gatewayReads.getSecret = 0
+    channelReadFailure = null
   })
 
   async function insertUser(email: string): Promise<string> {
@@ -244,17 +249,20 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     return id
   }
 
-  function addChannel(name: string, users: string[]): string {
-    channels.set(`${NS}/${name}`, { users })
+  function addChannel(name: string, users: string[], hostRef = HOST): string {
+    channels.set(`${NS}/${name}`, { users, hostRef })
     return `${NS}/${name}`
   }
 
-  function resolve(channelName: string, options: { hostRefs?: string[]; conv?: string } = {}) {
+  function resolve(
+    channelName: string,
+    options: { hostRefs?: string[]; conv?: string; workspaceId?: string } = {}
+  ) {
     return resolveExternalChannelSender(
       {
         callerHostRefs: options.hostRefs ?? [HOST],
         providerUserId: SENDER,
-        providerWorkspaceId: WORKSPACE,
+        providerWorkspaceId: options.workspaceId ?? WORKSPACE,
         providerChannelId: options.conv ?? CONV,
         providerChannelType: 'im',
         providerTarget: {
@@ -496,12 +504,118 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.authCalls).toBe(0)
   })
 
+  it('T56 (site A): a CommunicationChannel read error propagates through the resolve; a missing channel is still refused', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    await insertIdentity(ana, 'code')
+
+    // a: the channel read fails with an apiserver 500: the resolve rejects, nothing is projected.
+    gatewayReads.getResource = 0
+    channelReadFailure = Object.assign(new Error('apiserver unavailable'), { statusCode: 500 })
+    await expect(resolve('slack-a')).rejects.toMatchObject({ statusCode: 500 })
+    expect(gatewayReads.getResource).toBe(1)
+    expect(await accounts()).toEqual([])
+
+    // b: the channel does not exist (404): the refusal of the base is kept.
+    gatewayReads.getResource = 0
+    channelReadFailure = null
+    channels.delete('channels/slack-a')
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 403,
+      error: 'communication_channel_access_denied',
+    })
+    expect(gatewayReads.getResource).toBe(1)
+
+    // c: witness: the same sender resolves when the read works.
+    gatewayReads.getResource = 0
+    addChannel('slack-a', [ana])
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+  })
+
+  it('T61 (A02): a channel of another Host is refused before its credentials are read', async () => {
+    const ana = await insertUser('ana@example.test')
+    slack.email = 'ana@example.test'
+    addChannel('slack-b', [ana], 'host-b')
+    const refused = { ok: false, status: 403, error: 'communication_channel_access_denied' }
+
+    // a: a channel that does not exist is refused after one read; no Secret, no Slack call.
+    await expect(resolve('slack-missing')).resolves.toEqual(refused)
+    expect(gatewayReads.getResource).toBe(1)
+    expect(gatewayReads.getSecret).toBe(0)
+    expect(slack.authCalls).toBe(0)
+
+    // b: a channel of another Host is refused; the ownership read is the only channel read.
+    gatewayReads.getResource = 0
+    await expect(resolve('slack-b')).resolves.toEqual(refused)
+    expect(gatewayReads.getResource).toBe(1)
+    expect(gatewayReads.getSecret).toBe(0)
+    expect(slack.authCalls).toBe(0)
+    expect(slack.usersInfoCalls).toBe(0)
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+    expect(await unmatched()).toEqual([])
+
+    // c: control: the same sender links through a channel of the caller's Host.
+    addChannel('slack-a', [ana])
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.authCalls).toBe(1)
+    expect(slack.usersInfoCalls).toBe(1)
+
+    // d: a channel read that fails with something other than a 404 propagates.
+    await pool.query(
+      `TRUNCATE external_channel_identities, workflow_approval_medium_accounts CASCADE`
+    )
+    channelReadFailure = Object.assign(new Error('apiserver unavailable'), { statusCode: 500 })
+    await expect(resolve('slack-a')).rejects.toMatchObject({ statusCode: 500 })
+    expect(slack.authCalls).toBe(1)
+  })
+
+  it("T62 (A01): a message whose workspace is not the bot's team links nothing", async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    const notFound = { ok: false, status: 404, error: 'medium_account_not_found' }
+
+    // a: a workspace the bot is not in: the lookup stops at auth.test and nothing is written.
+    await expect(resolve('slack-a', { workspaceId: 'T0FAKE1' })).resolves.toEqual(notFound)
+    expect(slack.authCalls).toBe(1)
+    expect(slack.usersInfoCalls).toBe(0)
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+    expect(await unmatched()).toEqual([])
+
+    // b: control: the bot's own workspace links the same sender.
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+
+    // c: after a user unlink, a fake workspace cannot link the account again.
+    await pool.query(
+      `UPDATE external_channel_identities SET disabled_at = now(), disabled_reason = 'user_unlink'`
+    )
+    await pool.query(`TRUNCATE workflow_approval_medium_accounts CASCADE`)
+    const authCallsBefore = slack.authCalls
+    await expect(resolve('slack-a', { workspaceId: 'T0FAKE1' })).resolves.toEqual(notFound)
+    expect(slack.authCalls).toBe(authCallsBefore + 1)
+    const fake = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM external_channel_identities WHERE provider_scope_id = 'T0FAKE1'`
+    )
+    expect(fake.rows[0]!.n).toBe(0)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'user_unlink', active: false },
+    ])
+    expect(slack.usersInfoCalls).toBe(1)
+  })
+
   it('T08: a recent unmatched row answers 404 without a lookup; after a day the lookup runs again', async () => {
     addChannel('slack-a', [])
     slack.email = 'late@example.test'
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     const late = await insertUser('late@example.test')
-    channels.set('channels/slack-a', { users: [late] })
+    channels.set('channels/slack-a', { users: [late], hostRef: HOST })
 
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(1)

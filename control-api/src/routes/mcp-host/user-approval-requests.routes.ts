@@ -7,11 +7,13 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
+import { hostOwnsCommunicationChannel } from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
 import {
   acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
   failNotificationDelivery,
+  normalizeNotificationDeliveryMedium,
   resolvePendingWorkflowApprovalDelivery,
 } from '../../services/notificationDeliveryQueueService.js'
 import type { DirectRunAttributionBindingService } from '../../services/tracing/directRunAttributionBindingService.js'
@@ -318,7 +320,9 @@ function parseProviderIdentityFromBody(
   }
 
   const identity = providerIdentity as Record<string, unknown>
-  const medium = typeof identity.medium === 'string' ? identity.medium : ''
+  // The routes that read this value and the services they call compare the
+  // trimmed, lower-case medium, so the body's spelling is reduced to it once.
+  const medium = typeof identity.medium === 'string' ? identity.medium.trim().toLowerCase() : ''
   const providerUserId = typeof identity.providerUserId === 'string' ? identity.providerUserId : ''
   const providerWorkspaceId =
     typeof identity.providerWorkspaceId === 'string' ? identity.providerWorkspaceId : null
@@ -985,11 +989,28 @@ export function createUserApprovalRequestsRoutes(
           const callerKey = getMcpHostCallerKey(caller.claims)
           if (!(await enforceMediumResolve(req, res, callerKey))) return
 
+          // A Slack plugin delivery is addressed to a user, not to a Host: only the
+          // CommunicationChannel records its owner Host, so the caller must own the
+          // polled channel before any delivery of it is claimed.
+          const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
+          if (
+            normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
+            communicationChannelRef !== null &&
+            !(await hostOwnsCommunicationChannel({
+              gateway,
+              hostRef: callerKey,
+              communicationChannelRef,
+            }))
+          ) {
+            res.status(403).json({ error: 'communication_channel_access_denied' })
+            return
+          }
+
           const deliveries = await claimNotificationDeliveries({
             medium: req.query.medium,
             providerChannelIds: providerChannelIds(req.query.providerChannelId),
             providerWorkspaceId: singleQueryString(req.query.providerWorkspaceId),
-            communicationChannelRef: singleQueryString(req.query.communicationChannelRef),
+            communicationChannelRef,
             hostRef: callerKey,
             limit: req.query.limit,
           })

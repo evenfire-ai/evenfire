@@ -5,6 +5,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
 import { type DbClient, initDb } from '../src/db.js'
+import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -292,12 +293,12 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     }).token
   }
 
-  function routeApp() {
+  function routeApp(gateway = new MockGateway()) {
     const app = express()
     app.use(express.json())
     app.use(
       createUserApprovalRequestsRoutes(
-        new MockGateway() as never,
+        gateway as never,
         new DirectRunAttributionBindingService(async work => {
           const client = await pool.connect()
           try {
@@ -308,7 +309,21 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
         })
       )
     )
+    // As app.ts mounts it: errors passed to next(err) get the production answer.
+    app.use(clerumErrorHandler)
     return app
+  }
+
+  /** A MockGateway holding the CommunicationChannel of `ref`, owned by `hostRef`. */
+  async function gatewayWithChannel(ref: string, hostRef: string): Promise<MockGateway> {
+    const gateway = new MockGateway()
+    const [namespace, name] = ref.split('/')
+    await gateway.createResource(
+      'communicationchannels',
+      { metadata: { name }, spec: { hostRef } },
+      namespace
+    )
+    return gateway
   }
 
   function scenario() {
@@ -613,7 +628,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
     const failed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
     const token = controlToken(s.hostRef)
-    const app = routeApp()
+    const app = routeApp(await gatewayWithChannel(s.ref, s.hostRef))
 
     const claimedResponse = await request(app)
       .get('/workflow-approval-notifications/deliveries')
@@ -848,7 +863,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
   it('T28: the claim route answers 400 communication_channel_ref_required for a Slack poll without a ref (old mcp-host contract)', async () => {
     const s = scenario()
     const token = controlToken(s.hostRef)
-    const app = routeApp()
+    const app = routeApp(await gatewayWithChannel(s.ref, s.hostRef))
 
     const refused = await request(app)
       .get('/workflow-approval-notifications/deliveries')
@@ -871,5 +886,102 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(refused.body).toMatchObject({ error: 'communication_channel_ref_required' })
     expect(accepted.status).toBe(200)
     expect(accepted.body).toEqual({ deliveries: [] })
+  })
+
+  it('T28 (c): a plugin delivery is claimed only by the Host that owns the polled CommunicationChannel', async () => {
+    const s = scenario()
+    const owner = s.hostRef
+    const foreign = `${SANDBOX_NS}/foreign-${suffix()}`
+    const [namespace, name] = s.ref.split('/')
+    const userId = await createUser()
+    await createAccountRow({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-PLUGIN',
+      channelId: s.channelId,
+      ref: s.ref,
+    })
+    const pluginDelivery = () =>
+      enqueue({
+        eventType: 'plugin_workload_sdk.notification',
+        audience: { userId },
+        payload: { title: 't', body: 'b', recipeName: 'r', callerRef: 'c' },
+      })
+    const id = await pluginDelivery()
+    const gateway = new MockGateway()
+    await gateway.createResource(
+      'communicationchannels',
+      { metadata: { name }, spec: { hostRef: owner } },
+      'channels'
+    )
+    const read = vi.spyOn(gateway, 'getResource')
+    const app = routeApp(gateway)
+    const poll = (input: { hostRef: string; medium?: string; ref?: string }) =>
+      request(app)
+        .get('/workflow-approval-notifications/deliveries')
+        .query({
+          medium: input.medium ?? 'slack',
+          providerWorkspaceId: s.workspaceId,
+          communicationChannelRef: input.ref ?? s.ref,
+        })
+        .set('Authorization', `Bearer ${controlToken(input.hostRef)}`)
+    const row = async (deliveryId: string) => {
+      const { rows } = await pool.query<{ status: string; attempts: number }>(
+        `SELECT status, attempts FROM notification_deliveries WHERE id = $1`,
+        [deliveryId]
+      )
+      return rows[0]
+    }
+
+    // a1: another Host names the owner's channel: refused before the service runs.
+    const a1 = await poll({ hostRef: foreign })
+    expect(a1.status).toBe(403)
+    expect(a1.body).toEqual({ error: 'communication_channel_access_denied' })
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenLastCalledWith('communicationchannels', name, 'channels')
+    expect(await row(id)).toEqual({ status: 'queued', attempts: 0 })
+
+    // a2: the medium in another case is still Slack for the check.
+    const a2 = await poll({ hostRef: foreign, medium: 'SLACK' })
+    expect(a2.status).toBe(403)
+    expect(a2.body).toEqual({ error: 'communication_channel_access_denied' })
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(await row(id)).toEqual({ status: 'queued', attempts: 0 })
+
+    // a3: a ref half with whitespace names no channel: refused with no read.
+    const a3 = await poll({ hostRef: owner, ref: 'channels /cc-a' })
+    expect(a3.status).toBe(403)
+    expect(a3.body).toEqual({ error: 'communication_channel_access_denied' })
+    expect(read).toHaveBeenCalledTimes(2)
+    expect(await row(id)).toEqual({ status: 'queued', attempts: 0 })
+
+    // b: witness: the owner Host claims the row a1, a2 and a3 left queued.
+    const b = await poll({ hostRef: owner })
+    expect(b.status).toBe(200)
+    const deliveries = b.body.deliveries as Array<Record<string, unknown>>
+    expect(deliveries.map(d => d.id)).toEqual([id])
+    expect(deliveries[0]).toMatchObject({
+      eventType: 'plugin_workload_sdk.notification',
+      providerUserId: 'U-PLUGIN',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+    })
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(await row(id)).toEqual({ status: 'retrying', attempts: 1 })
+
+    // c1: a channel that does not exist is refused like a foreign one.
+    const c1 = await poll({ hostRef: owner, ref: `channels/unseeded-${suffix()}` })
+    expect(c1.status).toBe(403)
+    expect(c1.body).toEqual({ error: 'communication_channel_access_denied' })
+    expect(read).toHaveBeenCalledTimes(4)
+
+    // c2: a failed channel read is an error answer and claims nothing.
+    gateway.failGetResource('communicationchannels', { statusCode: 503 })
+    const fresh = await pluginDelivery()
+    const c2 = await poll({ hostRef: owner })
+    expect(c2.status).toBe(500)
+    expect(c2.body.error).toBe('Internal Server Error')
+    expect(await row(fresh)).toEqual({ status: 'queued', attempts: 0 })
+    expect(read).toHaveBeenCalledTimes(5)
   })
 })
