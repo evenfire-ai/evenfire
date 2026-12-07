@@ -1583,6 +1583,14 @@ assert_profile_ui_origin_follows_every_full_apply() {
     [ "$next" = write_external_rest_api_origin ] || problems+="apply at line $line is not followed by the external-rest-api write; "
   done < <(grep -n '^[[:space:]]*\$KC kustomize "\$ACTIVE_MINIKUBE_RENDER_DIR" | \$KC apply -f -$' "$f")
   [ "$n" = 2 ] || problems+="expected 2 full overlay applies, found $n; "
+  # The fenced writer-recovery apply is the third complete apply: its check runs
+  # first, before the recovery phase advances to overlay-applying.
+  awk '/^apply_fenced_recovery_overlay\(\) \{$/ { body = 1; next }
+       body && /^}$/ { exit }
+       body && /^[[:space:]]*#/ { next }
+       body && !seen { seen = 1; ok = ($0 ~ /^[[:space:]]*check_profile_ui_origin_patch \|\| return 1$/) }
+       END { exit !ok }' "$f" \
+    || problems+="apply_fenced_recovery_overlay does not run the patch check before anything else; "
   # Fenced recovery: the write follows the explicit writer restore (its rollout
   # wait must not run with the writers at zero) and still precedes 6d.
   fenced_line="$(grep -n '^[[:space:]]*apply_fenced_recovery_overlay$' "$f" | head -1 | cut -d: -f1)"

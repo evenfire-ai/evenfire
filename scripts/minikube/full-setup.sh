@@ -1759,6 +1759,9 @@ render_fenced_recovery_overlay() {
 }
 
 apply_fenced_recovery_overlay() {
+  # Before the phase moves on: a failed check leaves the recorded phase where
+  # it was, so the resumed run regenerates the patch before trying again.
+  check_profile_ui_origin_patch || return 1
   render_fenced_recovery_overlay || return 1
   writer_recovery_state_phase overlay-applying || return 1
   log "Applying the complete recovery overlay while all control-plane writers remain fenced"
