@@ -279,7 +279,7 @@ describe('reader adapter binding', () => {
         channelId: 'chat-c1',
         originalMessage: telegramMessage(c1, 'm-prompt'),
         createdAt: new Date(),
-        actionToken: 'AAAAAAAAAAAAAAAA',
+        actionToken: 'fixture-token-01',
       })
       await swapExcludingC1(setup)
 
