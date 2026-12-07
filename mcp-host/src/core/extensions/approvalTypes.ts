@@ -68,7 +68,8 @@ export interface ApprovalConfig {
   tools?: Record<string, boolean>
   /**
    * Highest approval mode a session may run. Readers accept only manual, auto,
-   * and allow_all. Absent on a loaded Host is allow_all (`readModeCeiling`);
+   * and allow_all. Absent on a loaded Host is allow_all for a Telegram, Slack
+   * or Teams session and manual for every other channel (`readModeCeiling`);
    * any other present value is manual.
    */
   modeCeiling?: string

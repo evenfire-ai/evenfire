@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as fs from 'node:fs'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import type { ApprovalConfigSnapshot } from '../../core/approval/approvalMode'
 import { ConversationManager } from '../../core/conversation/conversation'
 import {
   type StoreHandle,
@@ -435,14 +436,15 @@ describe('createSessionRouteHandlers — classifier pair while failover serves (
 })
 
 describe('createSessionRouteHandlers — approval mode view', () => {
-  it('a session view reports the allow_all ceiling of a loaded Host that sets none', async () => {
+  it('an rpc session view reports the manual ceiling of a loaded Host that sets none', async () => {
     const convManager = new ConversationManager()
     let hostLoaded = true
+    let hostSpec: ApprovalConfigSnapshot['hostSpec'] = undefined
     const { handleSessionsList } = createSessionRouteHandlers({
       getConversationManager: () => convManager,
       redactToolError: (_toolName, rawError) => rawError,
       redactTitle: rawTitle => rawTitle,
-      approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded }),
+      approvalSnapshot: () => ({ effective: undefined, hostSpec, hostLoaded }),
       sessionModel: noHostModel,
     })
     const conv = await convManager.getOrCreate('user-A:rpc:agent-x:chat-1', {
@@ -451,15 +453,42 @@ describe('createSessionRouteHandlers — approval mode view', () => {
     })
     await convManager.startTurn(conv, 'q', 'task')
     await convManager.completeTurn(conv, 'a')
+    // A row whose channel type is null reads the same manual ceiling.
+    const untyped = await convManager.getOrCreate('user-A:rpc:agent-x:chat-2', {
+      approvalMode: 'auto',
+    })
+    expect(untyped.channel_type).toBeUndefined()
+    await convManager.startTurn(untyped, 'q', 'task')
+    await convManager.completeTurn(untyped, 'a')
 
     const loaded = await handleSessionsList('user-A', {})
-    expect(loaded.items).toHaveLength(1)
-    expect(loaded.items[0]).toMatchObject({
+    expect(loaded.items).toHaveLength(2)
+    for (const item of loaded.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // Witness: the view reads the live snapshot. A present allow_all ceiling
+    // lets the rpc session's stored auto run; the untyped row stays at its
+    // manual cap.
+    hostSpec = { defaultPolicy: 'channel_users', channels: {}, modeCeiling: 'allow_all' }
+    const present = await handleSessionsList('user-A', {})
+    expect(present.items.find(item => item.chatId === 'chat-1')).toMatchObject({
       approvalMode: 'auto',
       modeCeiling: 'allow_all',
       effectiveApprovalMode: 'auto',
     })
+    expect(present.items.find(item => item.chatId === 'chat-2')).toMatchObject({
+      approvalMode: 'auto',
+      modeCeiling: 'allow_all',
+      channelCap: 'manual',
+      effectiveApprovalMode: 'manual',
+    })
 
+    hostSpec = undefined
     hostLoaded = false
     const unread = await handleSessionsList('user-A', {})
     expect(unread.items[0]).toMatchObject({

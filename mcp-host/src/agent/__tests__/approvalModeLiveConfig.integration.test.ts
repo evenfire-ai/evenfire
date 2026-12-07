@@ -8,6 +8,7 @@ import { config as appConfig } from '../../config'
 import type { ApprovalMode } from '../../core/approval/approvalMode'
 import { applyHostChange } from '../../core/approval/hostChange'
 import { createHostEventGate } from '../../core/approval/hostEventGate'
+import { ConversationManager } from '../../core/conversation/conversation'
 import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import { requestPinned } from '../../core/net/ssrf'
 import type { ChatMessage, ToolCall } from '../../core/types'
@@ -19,7 +20,7 @@ import { MessageQueue } from '../../queue'
 import type { Task } from '../../queue/types'
 import type { HostCRD } from '../../types'
 import { AgentStateMachine } from '../stateMachine'
-import { resolveTaskSessionKey } from '../taskExecutor'
+import { TaskExecutor, resolveTaskSessionKey } from '../taskExecutor'
 
 vi.mock('../../core/net/ssrf', async importOriginal => {
   const actual = await importOriginal<typeof import('../../core/net/ssrf')>()
@@ -724,10 +725,15 @@ describe('approval config warnings', () => {
 
 describe('answering a parked card', () => {
   /**
-   * Parks an ordinary http_request card under a manual ceiling, raises the
-   * ceiling to allow_all, and answers the card with always-approve.
+   * Parks an ordinary http_request card under a manual ceiling, replaces the
+   * Host spec with `answeredUnder` (by default an allow_all ceiling), and
+   * answers the card with always-approve.
    */
-  async function parkRaiseAndAnswer(channelType: 'rpc' | 'slack') {
+  async function parkRaiseAndAnswer(
+    channelType: 'rpc' | 'slack',
+    stored: ApprovalMode = 'manual',
+    answeredUnder: ApprovalConfig = policy('allow_all')
+  ) {
     const lifecycle = new TaskLifecycle()
     const queue = new MessageQueue()
     queue.setLifecycle(lifecycle)
@@ -765,7 +771,7 @@ describe('answering a parked card', () => {
       .getOrCreate(resolveTaskSessionKey(parked), {
         userId: 'live-user',
         channelType,
-        approvalMode: 'manual',
+        approvalMode: stored,
       })
     queue.enqueue(parked)
     await agent.executeTask(queue.dequeue()!)
@@ -773,7 +779,7 @@ describe('answering a parked card', () => {
     expect(pending).toEqual([expect.objectContaining({ toolName: 'http_request' })])
     expect(vi.mocked(requestPinned)).not.toHaveBeenCalled()
 
-    agent.setApprovalConfig(policy('allow_all'), policy('allow_all'), true)
+    agent.setApprovalConfig(answeredUnder, answeredUnder, true)
     const info = vi.spyOn(logger, 'info')
     try {
       const answer = await agent.handleApproval(
@@ -810,5 +816,29 @@ describe('answering a parked card', () => {
     expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
     expect(rpc.conversation.auto_approved_tools.has('http_request')).toBe(true)
     expect(rpc.ignored).toEqual([])
+  })
+
+  it('an rpc card answered on a Host with no ceiling resolves at manual', async () => {
+    const resume = vi.spyOn(TaskExecutor.prototype, 'resumeAfterApproval')
+    const approve = vi.spyOn(ConversationManager.prototype, 'approve')
+    try {
+      // The ceiling is removed while the card waits: the spec keeps its
+      // channels and drops modeCeiling.
+      const { modeCeiling: _removed, ...noCeiling } = policy('allow_all')
+      const rpc = await parkRaiseAndAnswer('rpc', 'allow_all', noCeiling)
+      // Witness: the frozen call ran once.
+      expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
+      expect(resume).toHaveBeenCalledTimes(1)
+      expect(resume.mock.calls[0]?.[2]).toMatchObject({ effectiveMode: 'manual' })
+      expect(approve).toHaveBeenCalledTimes(1)
+      expect(approve.mock.calls[0]?.[3]).toMatchObject({ effectiveMode: 'manual' })
+      // The Always answer stores the name grant at manual.
+      expect(rpc.conversation.approval_mode).toBe('allow_all')
+      expect(rpc.conversation.auto_approved_tools.has('http_request')).toBe(true)
+      expect(rpc.ignored).toEqual([])
+    } finally {
+      resume.mockRestore()
+      approve.mockRestore()
+    }
   })
 })

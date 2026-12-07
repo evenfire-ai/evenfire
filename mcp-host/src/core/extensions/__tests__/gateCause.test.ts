@@ -414,7 +414,10 @@ describe('config-arrival sweep', () => {
     const open = policy('allow_all', true)
     agent.setApprovalConfig(open, policy('allow_all', false), true)
     expect(
-      readModeCeiling({ effective: open, hostSpec: policy('allow_all', false), hostLoaded: true })
+      readModeCeiling(
+        { effective: open, hostSpec: policy('allow_all', false), hostLoaded: true },
+        'slack'
+      )
     ).toBe('allow_all')
     expect(
       readChannelCap(

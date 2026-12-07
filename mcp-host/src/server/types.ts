@@ -674,9 +674,11 @@ export interface SessionStateWire {
   /** Stored mode. A choice above the ceiling is still this value. */
   approvalMode: ApprovalMode
   /**
-   * Live Host-spec ceiling. Outside dev mode an env-only policy does not set
-   * it: a loaded Host with no `modeCeiling` reads allow_all, and a Host not
-   * read yet reads manual.
+   * Live Host-spec ceiling for this session's channel. Outside dev mode an
+   * env-only policy does not set it: a loaded Host with no `modeCeiling` reads
+   * allow_all for a Telegram, Slack or Teams session and manual for every
+   * other channel (an rpc session reads manual), and a Host not read yet
+   * reads manual.
    */
   modeCeiling: ApprovalMode
   /**

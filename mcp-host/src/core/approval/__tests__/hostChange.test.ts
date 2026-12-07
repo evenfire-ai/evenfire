@@ -80,7 +80,7 @@ describe('applyHostChange', () => {
   it('keeps the newer ceiling when an older host event finishes last', async () => {
     const raced = await race(policy('allow_all', true), policy('manual', true))
 
-    expect(readModeCeiling(raced.snapshot)).toBe('manual')
+    expect(readModeCeiling(raced.snapshot, 'slack')).toBe('manual')
     expect(raced.currentHost).toBe(raced.e2)
     expect(raced.commitHost.mock.calls.map(call => call[0])).toEqual([raced.e2])
     expect(raced.setApprovalConfig.mock.calls.length).toBe(raced.callsAfterE2)
@@ -94,7 +94,7 @@ describe('applyHostChange', () => {
   it('keeps a channel cap at manual when a newer event turns allowModeChange off', async () => {
     const raced = await race(policy('allow_all', true), policy('allow_all', false))
 
-    expect(readModeCeiling(raced.snapshot)).toBe('allow_all')
+    expect(readModeCeiling(raced.snapshot, 'slack')).toBe('allow_all')
     expect(readChannelCap(raced.snapshot, 'slack', 'user-1')).toBe('manual')
     expect(raced.currentHost).toBe(raced.e2)
     expect(raced.commitHost.mock.calls.map(call => call[0])).toEqual([raced.e2])

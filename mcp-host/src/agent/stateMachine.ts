@@ -754,8 +754,8 @@ export class AgentStateMachine extends EventEmitter {
    */
   private sweepEffectiveApprovalModes(): void {
     const snapshot = this.approvalSnapshot()
-    const ceiling = readModeCeiling(snapshot)
     for (const { conversation } of this.conversationManager.getStore().listByPrefix('')) {
+      const ceiling = readModeCeiling(snapshot, conversation.channel_type ?? undefined)
       const requested = requestedApprovalMode(
         conversation.channel_type ?? undefined,
         conversation.approval_mode
@@ -1529,7 +1529,7 @@ export class AgentStateMachine extends EventEmitter {
     const live = this.approvalSnapshot()
     const effectiveMode = effectiveApprovalMode(
       requestedApprovalMode(conversation?.channel_type, conversation?.approval_mode),
-      readModeCeiling(live),
+      readModeCeiling(live, conversation?.channel_type),
       readChannelCap(live, conversation?.channel_type, conversation?.user_id)
     )
     executor

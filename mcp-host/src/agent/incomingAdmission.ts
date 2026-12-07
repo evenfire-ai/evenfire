@@ -358,7 +358,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
       const live = deps.approvalSnapshot()
       const effective = effectiveApprovalMode(
         requestedApprovalMode(normalizedMessage.channelType, undefined),
-        readModeCeiling(live),
+        readModeCeiling(live, normalizedMessage.channelType),
         readChannelCap(live, normalizedMessage.channelType, normalizedMessage.sender)
       )
       logger.info(
@@ -409,7 +409,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           // this session's owner, decides the effective mode.
           const channelSwitch = readChannelSwitch(live, conversation.channel_type)
           const channelCap = readChannelCap(live, conversation.channel_type, conversation.user_id)
-          const ceiling = readModeCeiling(live)
+          const ceiling = readModeCeiling(live, conversation.channel_type)
           const current = normalizeApprovalMode(conversation.approval_mode)
           const logCommandRefusal = (reason: ApprovalModeRefusal, outcome: string): void => {
             logger.info(
@@ -632,7 +632,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
         sessionLogId = approvalLogId(conversation.id)
         if (!created) return undefined
         const live = deps.approvalSnapshot()
-        const ceiling = readModeCeiling(live)
+        const ceiling = readModeCeiling(live, conversation.channel_type)
         const cap = readChannelCap(live, conversation.channel_type, conversation.user_id)
         const effective = effectiveApprovalMode(requested, ceiling, cap)
         logger.info(

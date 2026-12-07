@@ -2866,7 +2866,8 @@ export class TaskExecutor {
     return {
       storedMode: () =>
         requestedApprovalMode(conversation.channel_type ?? undefined, conversation.approval_mode),
-      ceiling: () => readModeCeiling(this.approvalSnapshot()),
+      ceiling: () =>
+        readModeCeiling(this.approvalSnapshot(), conversation.channel_type ?? undefined),
       channelCap: () =>
         readChannelCap(
           this.approvalSnapshot(),
