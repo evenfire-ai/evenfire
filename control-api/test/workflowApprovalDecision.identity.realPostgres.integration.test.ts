@@ -65,7 +65,7 @@ type Binding = {
   communicationChannelRef?: string
 }
 
-type Audience = { userId: string } | { teamId: string }
+type Audience = { userId: string }
 
 function suffix(): string {
   return randomBytes(4).toString('hex')
@@ -128,28 +128,16 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     hostRef: string
     audience: Audience
     binding: Binding | null
-    status?: string
-    expired?: boolean
   }): Promise<string> {
     const payload = {
       metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
     }
     const result = await pool.query<{ id: string }>(
       `INSERT INTO workflow_approval_requests
-         (recipe_namespace, recipe_name, expires_at, status, target_user_id, target_team_id,
-          payload, idempotency_key)
-       VALUES ($1, 'recipe', CASE WHEN $2 THEN now() - INTERVAL '1 minute' ELSE now() + INTERVAL '1 hour' END,
-               $3, $4, $5, $6, $7)
+         (recipe_namespace, recipe_name, expires_at, status, target_user_id, payload, idempotency_key)
+       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4)
        RETURNING id`,
-      [
-        SANDBOX_NS,
-        input.expired === true,
-        input.status ?? 'pending',
-        'userId' in input.audience ? input.audience.userId : null,
-        'teamId' in input.audience ? input.audience.teamId : null,
-        JSON.stringify(payload),
-        `idem-${suffix()}`,
-      ]
+      [SANDBOX_NS, input.audience.userId, JSON.stringify(payload), `idem-${suffix()}`]
     )
     const approvalRequestId = result.rows[0].id
     await pool.query(
