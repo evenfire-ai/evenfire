@@ -361,10 +361,18 @@ describe('ChannelReader Slack polling', () => {
   it('does not poll Slack CRDs because Slack app messages arrive through webhooks', async () => {
     const rpc = rpcClient()
     const adapter = slackAdapter()
+    const emailAdapter = {
+      channelType: 'email' as const,
+      fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
+      sendMessage: vi.fn(async () => undefined),
+    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter as never]]),
+      adapters: new Map([
+        ['slack', adapter as never],
+        ['email', emailAdapter as unknown as ChannelAdapter],
+      ]),
       channels: [
         {
           name: 'agent-a-slack',
@@ -383,6 +391,8 @@ describe('ChannelReader Slack polling', () => {
                 userIds: ['U123'],
               },
             ],
+            // Liveness witness: the same cycle polls the email group of this CRD.
+            email: [{ channelId: 'inbox-1', emails: ['someone@example.com'] }],
           },
         },
       ],
@@ -390,6 +400,7 @@ describe('ChannelReader Slack polling', () => {
 
     await reader.pollCycle()
 
+    expect(emailAdapter.fetchMessages).toHaveBeenCalledOnce()
     expect(adapter.fetchMessages).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
