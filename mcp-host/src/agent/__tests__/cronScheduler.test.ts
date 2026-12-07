@@ -450,6 +450,10 @@ describe('CronScheduler — setTimeout overflow guard', () => {
 
   beforeEach(() => {
     vi.useFakeTimers()
+    // Pin the clock to 1 March (local time) so "Jan 1 at midnight" is about
+    // ten months away. With the real date these tests fail every December,
+    // when the next Jan 1 is less than 25 days away.
+    vi.setSystemTime(new Date(2026, 2, 1, 12, 0, 0))
     queue = createMockQueue()
     scheduler = new CronScheduler(queue)
   })
@@ -464,7 +468,7 @@ describe('CronScheduler — setTimeout overflow guard', () => {
     scheduler.on('cron:triggered', handler)
 
     // Create a job scheduled for a specific month far in the future
-    // e.g. "0 0 1 1 *" = Jan 1 at midnight — will be ~10 months away
+    // e.g. "0 0 1 1 *" = Jan 1 at midnight — about 10 months from the pinned clock
     const job = scheduler.createJob('far-future', '0 0 1 1 *', 'task')
     scheduler.start()
 

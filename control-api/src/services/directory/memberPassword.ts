@@ -13,6 +13,9 @@ import {
   lockPasswordResetUser,
 } from './invitationStore.js'
 
+/** Taken before first-password setup may insert the invitee; see setInvitationPasswordForUser. */
+const PASSWORD_SETUP_USER_SAVEPOINT = 'invitation_password_user'
+
 async function updateActivePasswordHash(
   db: Pick<DbClient, 'query'>,
   userId: string,
@@ -146,9 +149,28 @@ export async function setInvitationPasswordForUser(
         }
         if (lockedUser.password_hash) return { error: 'password_already_set' as const }
       }
+      // ensureInvitationUser can insert the invitee's users and profiles rows
+      // when the invitation's address no longer names the caller's account. A
+      // refusal decided after it rolls those rows back instead of committing
+      // them (the #1541 defect on this caller).
+      await db.query(`SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
       const user = await ensureInvitationUser(db, invitation.email, invitation.invitee_name)
-      if (invitationUserIsRetired(user)) return { error: 'user_retired' as const }
-      if (user.id !== trimmedUserId) return { error: 'forbidden' as const }
+      const userRefusal: 'user_retired' | 'forbidden' | null = invitationUserIsRetired(user)
+        ? 'user_retired'
+        : user.id !== trimmedUserId
+          ? 'forbidden'
+          : null
+      if (userRefusal) {
+        await db.query(`ROLLBACK TO SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
+        await db.query(`RELEASE SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
+        return { error: userRefusal }
+      }
+      // Releasing before the error returns below is safe: reaching this line
+      // means user.id === trimmedUserId, so ensureInvitationUser resolved the
+      // caller's existing account and inserted no new user (at most that
+      // account's missing profiles row). A new refusal that can follow the
+      // insert of a new user belongs above this release, not below it.
+      await db.query(`RELEASE SAVEPOINT ${PASSWORD_SETUP_USER_SAVEPOINT}`)
       const passwordHash = await bcrypt.hash(trimmedPassword, 12)
       const lifecycleVersion = await updateActivePasswordHash(db, user.id, passwordHash)
       if (lifecycleVersion === null) {

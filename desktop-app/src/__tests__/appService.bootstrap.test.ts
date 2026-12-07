@@ -3,6 +3,14 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
+// AppService asks the active REST for its Profile UI origin on init, switch and login. These hosts
+// are placeholders, so the real request would go out to the network: no server has published one.
+vi.mock('../profileOriginDiscovery.js', () => ({
+  getDiscoveredProfileUiOrigin: () => null,
+  refreshProfileOrigin: vi.fn(async () => undefined),
+  retainProfileOriginsForRestUrls: vi.fn(),
+}))
+
 // The chat store binds to the filesystem (Electron userData). Mock it so
 // passwordLogin can be asserted to bind the env-scoped store without touching
 // real directories.
