@@ -1304,17 +1304,17 @@ This ensures that:
 
 ### RBAC Summary
 
-| Service                     | Namespace       | CRD Permissions                                                        | Resource Permissions                                                                              |
-| --------------------------- | --------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                  | -                                                                                                 |
-| **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                           | `get` Secrets                                                                                     |
-| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets |
+| Service                     | Namespace       | CRD Permissions                                                                                                                       | Resource Permissions                                                                                                                                                                               |
+| --------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only the Secrets its CommunicationChannels name                                                                                                       |
+| **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                                                                                          | `get` Secrets                                                                                                                                                                                      |
+| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `update`, `delete` ServiceAccounts, Roles, RoleBindings |
 
 ### Secret Management
 
 - **LLM API keys**: Stored in mcp-host namespace, referenced by Host CRD's `secretRef`, read by mcp-host via K8s API
 - **MCP server credentials**: Stored in mcp-server namespace, referenced by McpServer CRD's `envSecret`, injected as env vars by host-context-controller, validated before deployment
-- **Channel credentials**: Stored in channels namespace, injected as env vars into channel-reader pod
+- **Channel credentials**: Stored in the channels namespace in the Secret each CommunicationChannel names in `spec.credentialsSecretRef`; read at runtime through the K8s API by its Host's channel-reader, whose Role grants `get` on only those Secrets
 
 ### Token Flows
 
