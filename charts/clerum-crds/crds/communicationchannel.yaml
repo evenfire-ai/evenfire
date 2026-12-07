@@ -317,6 +317,32 @@ spec:
                     replyOnlyWhenMentioned:
                       type: boolean
                       description: If true, process Teams messages only when the bot is mentioned.
+            status:
+              type: object
+              description: Observed state written by host-context-controller.
+              properties:
+                conditions:
+                  type: array
+                  description: Standard K8s conditions reflecting reconciliation state.
+                  items:
+                    type: object
+                    required: [type, status]
+                    properties:
+                      type:
+                        type: string
+                        description: Condition type (e.g. SecretResolved).
+                      status:
+                        type: string
+                        enum: ["True", "False", "Unknown"]
+                      reason:
+                        type: string
+                        description: Machine-readable reason (e.g. NoSecretRef, ReaderAccessNotGranted, SecretNotFound, SecretFound).
+                      message:
+                        type: string
+                        description: Human-readable explanation.
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
       additionalPrinterColumns:
         - name: Host
           type: string
