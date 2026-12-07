@@ -315,10 +315,12 @@ Settings:
   `name`, `nickname`, `preferred_username`, or `given_name`.
 - `CONTROL_API_OIDC_ACCOUNT_CREATION`: what a first sign-in that finds no
   account does. Unset, a non-Entra issuer signs in only existing accounts,
-  with one exception: a sign-in started from a pending member invitation link
-  creates the account that invitation was sent to, when the verified email
-  matches the invited address. The required claim still applies, and that
-  account joins only the teams of the person's pending invitations. The
+  with one exception: a pending member invitation creates the account it was
+  sent to. That happens from a sign-in started from its link when the
+  verified email matches the invited address, or from a plain sign-in when
+  the issuer sends `email_verified: true` for that address. The required
+  claim still applies, and that account joins only the teams of the person's
+  pending invitations. The
   setting is refused for Entra ID, which always creates accounts for the
   pinned tenant. Two values turn creation on for other issuers. With either,
   an account is created only when the ID token has an `email` claim and
