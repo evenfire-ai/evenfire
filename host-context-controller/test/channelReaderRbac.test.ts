@@ -472,6 +472,32 @@ describe('channel-reader RBAC', () => {
     )
   })
 
+  it('a reader ServiceAccount recreated without HCC labels is refused on the next pass', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    w.objects.set(`ServiceAccount/${READER}`, {
+      metadata: { name: READER, namespace: NS, resourceVersion: '77', labels: {} },
+    })
+    w.calls.length = 0
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow(
+      `Failed to converge channel-reader resources for Host "${H}"`
+    )
+
+    expect(w.calls).toContain(`read ServiceAccount/${READER}`)
+    expect(w.reconciler.getStatus(H)?.message).toContain(
+      `channel-reader ServiceAccount "${NS}/${READER}" is not HCC-owned`
+    )
+    for (const kind of ['Role', 'RoleBinding', 'Deployment']) {
+      expect(w.writes(kind)).toEqual([])
+    }
+    expect(w.objects.get(`RoleBinding/${READER}`)?.subjects).toEqual([
+      { kind: 'ServiceAccount', name: READER, namespace: NS },
+    ])
+  })
+
   it('RB with other roleRef refused', async () => {
     const w = createWorld()
     await w.reconciler.reconcile(w.host)
@@ -569,6 +595,25 @@ describe('channel-reader RBAC', () => {
     }
   })
 
+  it('delete collects failures', async () => {
+    const w = createWorld()
+    await w.reconciler.reconcile(w.host)
+    w.calls.length = 0
+    w.reconciler.setResolveCurrentHost(() => undefined)
+    w.failNext(`delete Role/${READER}`, apiError(500))
+
+    await expect(w.reconciler.reconcileDelete(H, 'mcp-host')).rejects.toThrow()
+
+    expect(w.calls.filter(c => c.startsWith('delete '))).toEqual([
+      `delete Deployment/${READER}`,
+      `delete RoleBinding/${READER}`,
+      `delete Role/${READER}`,
+      `delete ServiceAccount/${READER}`,
+    ])
+    expect(w.objects.has(`Role/${READER}`)).toBe(true)
+    expect(w.objects.has(`ServiceAccount/${READER}`)).toBe(false)
+  })
+
   it('existing Host upgrades', async () => {
     const w = createWorld()
     w.addChannel('c1')
@@ -633,6 +678,54 @@ describe('channel-reader revision patch path', () => {
         err: expect.objectContaining({ code }),
       })
     }
+  })
+
+  it('the revision patch path waits for the cache', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    await w.reconciler.reconcile(w.host)
+    w.synced.current = false
+    w.calls.length = 0
+
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(w.syncedSpy).toHaveBeenCalled()
+    expect(w.calls).toEqual([])
+    expect(
+      warnLog.mock.calls.filter(([message]) =>
+        String(message).includes('CommunicationChannel inventory not authoritative')
+      )
+    ).toHaveLength(1)
+  })
+
+  it('a revision patch that answers 404 after reader RBAC resolves', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    w.objects.delete(`Deployment/${READER}`)
+    w.objects.delete(`Role/${READER}`)
+    w.calls.length = 0
+
+    await expect(w.reconciler.patchChannelReaderRevisionAnnotation(H)).resolves.toBeUndefined()
+
+    expect(w.calls).toContain(`patch Deployment/${READER}`)
+    for (const kind of ['ServiceAccount', 'Role', 'RoleBinding']) {
+      expect(w.objects.has(`${kind}/${READER}`)).toBe(true)
+    }
+    expect(w.calls).toContain(`create Role/${READER}`)
+  })
+
+  it('the revision patch path makes no RBAC call for an unadmitted Host', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cred-a')
+    const resolve = vi.fn(() => undefined)
+    w.reconciler.setResolveCurrentHost(resolve)
+
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(resolve).toHaveBeenCalledWith(H)
+    expect(w.calls).toEqual([])
   })
 
   it('a Secret event alone updates the condition', async () => {
