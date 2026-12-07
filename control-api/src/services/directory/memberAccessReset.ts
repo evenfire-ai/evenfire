@@ -6,14 +6,11 @@ import {
   permissionsDetailRef,
 } from '../../gfs/grantAudit.js'
 import { deleteUserOAuthGrantsForUser } from '../../oauth/store.js'
-import { rootLogger } from '../../observability/logger.js'
 import {
   type ControlApiPermissionChange,
   appendControlApiPermissionEventsInTransaction,
 } from '../tracing/controlApiPermissionEvents.js'
 import type { DesktopUserRetirementActor } from './users.js'
-
-const logger = rootLogger.child({ module: 'member-access-reset' })
 
 export type MemberAccessResetActor = DesktopUserRetirementActor
 
@@ -288,23 +285,6 @@ export async function revokeMemberAccessInTransaction(
       resourceRef: `${grant.ownerKind}:${grant.recipeNamespace}/${grant.recipeName}`,
       subject,
     })
-    // The event the admin force-revoke routes log. It is written before the
-    // caller commits; the permission events, which commit with the delete, are
-    // the durable record.
-    logger.info(
-      {
-        event: 'oauth_user_grant_force_revoked',
-        ownerKind: grant.ownerKind,
-        recipeNamespace: grant.recipeNamespace,
-        recipeName: grant.recipeName,
-        oauthClientId: grant.oauthClientId,
-        targetUserId: userId,
-        actorKind: input.actor.kind,
-        actorId: operatorSub,
-        operationId,
-      },
-      'revoked user grant with the member access reset'
-    )
   }
 
   const desktopCodes = await db.query(
