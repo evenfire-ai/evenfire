@@ -158,7 +158,7 @@ export async function resolveExternalChannelSender(
   }
   if (await countRecentUnmatchedSender(channel.ref, key)) return NOT_FOUND
 
-  const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId)
+  const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId, scopeId)
   if (!lookup.ok) return lookup.result
   const matchedUserId = lookup.email ? await matchActiveUserByEmail(pool, lookup.email) : null
   if (!matchedUserId) {
@@ -289,14 +289,16 @@ type SlackLookup =
   | { ok: false; result: ResolveExternalChannelSenderResult }
 
 /**
- * Step 4: the bot token of the receiving channel, `auth.test` for its scopes
- * and team, then `users.info` for the sender's email. Each failure is logged
- * with its provider error code only.
+ * Step 4: the bot token of the receiving channel, `auth.test` for its team and
+ * scopes (the team must equal the message's workspace `providerScopeId` before
+ * `users.info` is called), then `users.info` for the sender's email. Each
+ * failure is logged with its provider error code only.
  */
 async function lookupSlackSenderEmail(
   gateway: K8sGateway,
   channel: ReceivingChannel,
-  providerUserId: string
+  providerUserId: string,
+  providerScopeId: string
 ): Promise<SlackLookup> {
   const failed = (reason: string, err?: unknown): SlackLookup => {
     log.warn(
@@ -323,6 +325,13 @@ async function lookupSlackSenderEmail(
     return failed('auth_test_network_error', err)
   }
   if (!auth.ok) return failed(auth.providerError)
+  if (auth.teamId !== providerScopeId) {
+    log.warn(
+      { communicationChannelRef: channel.ref, workspaceMatch: false },
+      'slack message workspace differs from the bot team'
+    )
+    return { ok: false, result: NOT_FOUND }
+  }
   if (!auth.scopes?.includes(SLACK_EMAIL_SCOPE)) {
     return { ok: false, result: PERMISSION_MISSING }
   }
@@ -333,7 +342,7 @@ async function lookupSlackSenderEmail(
     return failed('users_info_network_error', err)
   }
   if (!info.ok) return failed(info.providerError)
-  if (!info.teamId || !auth.teamId || info.teamId !== auth.teamId) {
+  if (!info.teamId || info.teamId !== auth.teamId) {
     log.warn(
       { communicationChannelRef: channel.ref, teamMatch: false },
       'slack sender team differs from the bot team'

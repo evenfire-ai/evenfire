@@ -254,12 +254,15 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     return `${NS}/${name}`
   }
 
-  function resolve(channelName: string, options: { hostRefs?: string[]; conv?: string } = {}) {
+  function resolve(
+    channelName: string,
+    options: { hostRefs?: string[]; conv?: string; workspaceId?: string } = {}
+  ) {
     return resolveExternalChannelSender(
       {
         callerHostRefs: options.hostRefs ?? [HOST],
         providerUserId: SENDER,
-        providerWorkspaceId: WORKSPACE,
+        providerWorkspaceId: options.workspaceId ?? WORKSPACE,
         providerChannelId: options.conv ?? CONV,
         providerChannelType: 'im',
         providerTarget: {
@@ -566,6 +569,45 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     channelReadFailure = Object.assign(new Error('apiserver unavailable'), { statusCode: 500 })
     await expect(resolve('slack-a')).rejects.toMatchObject({ statusCode: 500 })
     expect(slack.authCalls).toBe(1)
+  })
+
+  it("T62 (A01): a message whose workspace is not the bot's team links nothing", async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    const notFound = { ok: false, status: 404, error: 'medium_account_not_found' }
+
+    // a: a workspace the bot is not in: the lookup stops at auth.test and nothing is written.
+    await expect(resolve('slack-a', { workspaceId: 'T0FAKE1' })).resolves.toEqual(notFound)
+    expect(slack.authCalls).toBe(1)
+    expect(slack.usersInfoCalls).toBe(0)
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+    expect(await unmatched()).toEqual([])
+
+    // b: control: the bot's own workspace links the same sender.
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+
+    // c: after a user unlink, a fake workspace cannot link the account again.
+    await pool.query(
+      `UPDATE external_channel_identities SET disabled_at = now(), disabled_reason = 'user_unlink'`
+    )
+    await pool.query(`TRUNCATE workflow_approval_medium_accounts CASCADE`)
+    const authCallsBefore = slack.authCalls
+    await expect(resolve('slack-a', { workspaceId: 'T0FAKE1' })).resolves.toEqual(notFound)
+    expect(slack.authCalls).toBe(authCallsBefore + 1)
+    const fake = await pool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM external_channel_identities WHERE provider_scope_id = 'T0FAKE1'`
+    )
+    expect(fake.rows[0]!.n).toBe(0)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'user_unlink', active: false },
+    ])
+    expect(slack.usersInfoCalls).toBe(1)
   })
 
   it('T08: a recent unmatched row answers 404 without a lookup; after a day the lookup runs again', async () => {
