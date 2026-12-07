@@ -64,6 +64,7 @@ export function ApprovalChannelsContent() {
   async function loadAll(forceAccess = false) {
     setState('loading')
     setError('')
+    setFallbackError('')
     try {
       const [, nextAccounts, nextPreferences] = await Promise.all([
         refreshApprovalTargets({ force: forceAccess }),

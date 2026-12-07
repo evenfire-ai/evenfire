@@ -339,6 +339,29 @@ describe('Approval channels plugin notification fallback', () => {
     expect(mocks.showToast).not.toHaveBeenCalled()
   })
 
+  it('a successful Refresh clears the fallback error', async () => {
+    mocks.updateNotificationPreferences.mockRejectedValue(
+      new Error('500 Internal Server Error - internal_error')
+    )
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(fallbackCheckbox())
+    // Witness: the failed update showed the error before Refresh.
+    expect(await within(pluginSection()).findByRole('alert')).toHaveTextContent(
+      'Could not update external delivery of plugin notifications.'
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh approval channels' }))
+
+    // Witness: Refresh read the preferences again and the page is ready.
+    await waitFor(() => expect(mocks.getNotificationPreferences).toHaveBeenCalledTimes(2))
+    await screen.findByRole('button', { name: 'Refresh approval channels' })
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    expect(within(pluginSection()).queryByRole('alert')).toBeNull()
+    expect(fallbackCheckbox()).toBeEnabled()
+  })
+
   it('saving the preferred channel sends only the account and its medium', async () => {
     const telegramAccount: WorkflowApprovalMediumAccount = {
       ...slackAccount,
