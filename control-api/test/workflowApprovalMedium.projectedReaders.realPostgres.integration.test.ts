@@ -553,10 +553,8 @@ describeRealPostgres(
       }
     }
 
-    it('Profile and preferences skip the projected row: U keeps its preferred row, V has no Slack medium, W does (T39 c)', async () => {
-      const world = await seedWorld()
-
-      const expectedPreferences = {
+    function expectedVAndWPreferences(world: World) {
+      return {
         vGet: {
           preferredMedium: null,
           preferredAccountId: null,
@@ -590,6 +588,11 @@ describeRealPostgres(
           },
         },
       }
+    }
+
+    it('Profile and preferences skip the projected row: U keeps its preferred row, V has no Slack medium, W does (T39 c)', async () => {
+      const world = await seedWorld()
+      const expectedPreferences = expectedVAndWPreferences(world)
 
       // Without the X09 rows.
       const uWithout = await observeUPreference(world)
@@ -702,8 +705,9 @@ describeRealPostgres(
       return events.map(event => event.id)
     }
 
-    it('targetRef readers skip the projected row: V is not a usable target and gets no stream event, W is and does (T39 d)', async () => {
-      const world = await seedWorld()
+    // V's and W's grants and one queued targetRef notification each; returns the
+    // observation and its expected value (V not a usable target, W one).
+    async function seedTargetRefNotifications(world: World) {
       await insertClientNotificationsGrant('targetref-v', SENDER_V)
       await insertClientNotificationsGrant('targetref-w', SENDER_W)
       const deliveryV = randomUUID()
@@ -731,6 +735,12 @@ describeRealPostgres(
         vStream: [],
         wStream: [deliveryIdOf(SENDER_W)],
       }
+      return { observe, expected }
+    }
+
+    it('targetRef readers skip the projected row: V is not a usable target and gets no stream event, W is and does (T39 d)', async () => {
+      const world = await seedWorld()
+      const { observe, expected } = await seedTargetRefNotifications(world)
 
       expect(await observe()).toEqual(expected)
       await projectX09Rows(world)
@@ -788,6 +798,23 @@ describeRealPostgres(
       const after = await profileItems(world.vSession)
       expect(after.map(item => item.id)).toEqual([x09.v])
       expect(targetsOf(after, x09.v)).toEqual([])
+    })
+
+    // The same world with no projected row: the results the base (afcdd79703)
+    // already gave. This case also runs on the base, where no row is projected.
+    it('without a projected row the readers give the base results (T39 c, T39 d, T29 R81 base)', async () => {
+      const world = await seedWorld()
+      const u = await observeUPreference(world)
+      expect(listedIds(u.admin)).toEqual([world.uCodeRow, world.uTelegramRow].sort())
+      expect(preferredIds(u.admin)).toEqual([world.uTelegramRow])
+      expect(preferredIds(u.external)).toEqual([world.uTelegramRow])
+      expect(await observeVAndWPreferences(world, null)).toEqual(expectedVAndWPreferences(world))
+      const { observe, expected } = await seedTargetRefNotifications(world)
+      expect(await observe()).toEqual(expected)
+      const wItems = await profileItems(world.wSession)
+      expect(wItems.map(item => item.id)).toEqual([world.wCodeRow])
+      expect(targetsOf(wItems, world.wCodeRow)).toEqual([CODE_TARGET])
+      expect(await profileItems(world.vSession)).toEqual([])
     })
   }
 )
