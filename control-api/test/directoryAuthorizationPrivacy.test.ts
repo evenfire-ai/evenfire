@@ -155,6 +155,19 @@ function acceptanceQueries(options: {
       state.membershipWrites += 1
       return { rows: [], rowCount: 1 }
     }
+    // The qualifying-restore reads for a retired user (spec §5.6). No fixture
+    // has a pending restore record, so a retired user is never restored here.
+    if (sql.includes('FROM users') && sql.includes("lifecycle_state = 'retired'")) {
+      return options.lockedUser.lifecycle_state === 'retired'
+        ? { rows: [{ '?column?': 1 }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('FROM invitations') && sql.includes("purpose = 'member_invitation'")) {
+      return state.status === 'pending'
+        ? { rows: [{ id: options.invitation.id }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('FROM user_restoration_operations')) return { rows: [], rowCount: 0 }
     throw new Error(`unexpected query: ${sql.slice(0, 40)}`)
   }
   return { state, query }
@@ -855,6 +868,10 @@ describe('directory privacy and atomic authorization', () => {
       const userLock = statements.findIndex(statement => statement.includes(ACCEPTANCE_USER_LOCK))
       expect(userLock).toBeGreaterThan(0)
       expect(mocks.query.mock.calls[userLock]?.[1]).toEqual([TARGET])
+      // The refusal came after the restore lookup found no restore record.
+      expect(
+        statements.some(statement => statement.includes('FROM user_restoration_operations'))
+      ).toBe(true)
       expect(statements.some(statement => statement.includes('INSERT INTO team_members'))).toBe(
         false
       )

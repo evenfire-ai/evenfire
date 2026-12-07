@@ -713,6 +713,29 @@ export async function findNewestQualifyingRestore(
 }
 
 /**
+ * SQL condition (spec §7, #1219): the accepted invitation `invitation` (a
+ * table alias) of the user `userId` (a SQL expression) counts for the
+ * password setup resend and its pending flag only if it was accepted after
+ * the user's latest completed restore, or is that restore's own invitation,
+ * accepted in the restore's transaction. With no completed restore every
+ * accepted invitation counts; after one, an accepted invitation without an
+ * `accepted_at` never does. Both arguments are SQL text, never user input.
+ */
+export function acceptedSinceLatestRestoreSql(invitation: string, userId: string): string {
+  return `NOT EXISTS (
+                   SELECT 1
+                     FROM user_restoration_operations completed_restore
+                    WHERE completed_restore.target_user_id = ${userId}
+                      AND completed_restore.status = 'completed'
+                      AND completed_restore.invitation_id IS DISTINCT FROM ${invitation}.id
+                      AND (
+                        ${invitation}.accepted_at IS NULL
+                        OR completed_restore.completed_at >= ${invitation}.accepted_at
+                      )
+                 )`
+}
+
+/**
  * Inserts a pending invitation-restore record (spec §5.5); caller's transaction.
  *
  * The user row is read `FOR UPDATE`, so the version and retirement the record

@@ -12,6 +12,7 @@ import {
 import { revokeMemberAccessInTransaction } from './memberAccessReset.js'
 import type { AdminDeleteUserResult } from './types.js'
 import { normalizeChannels } from './types.js'
+import { acceptedSinceLatestRestoreSql } from './userRestoration.js'
 
 export type DesktopUserRetirementActor = GfsDesktopOperatorLifecycleActor
 export type DesktopUserRetirementOutcome = 'retired' | 'deleted'
@@ -223,6 +224,8 @@ const ADMIN_USER_SELECT = `SELECT u.id,
                  AND u.password_hash IS NULL
                  -- Password setup resend refuses an OIDC-linked account, so it is never offered.
                  AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
+                 -- Nor does it copy an invitation accepted before the latest restore.
+                 AND ${acceptedSinceLatestRestoreSql('i', 'u.id')}
             ) AS password_pending_from_accepted_invitation
        FROM users u
   LEFT JOIN profiles p ON p.user_id = u.id
