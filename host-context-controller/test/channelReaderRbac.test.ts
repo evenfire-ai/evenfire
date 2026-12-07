@@ -490,7 +490,7 @@ describe('channel-reader RBAC', () => {
     expect(w.writes('RoleBinding')).toEqual([])
   })
 
-  it('X1 failure blocks the Deployment', async () => {
+  it('a reader RBAC failure leaves the Deployment untouched', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
     w.failNext(`create Role/${READER}`, apiError(500))
@@ -575,7 +575,7 @@ describe('channel-reader RBAC', () => {
 })
 
 describe('channel-reader revision patch path', () => {
-  it('patch path X1 failure', async () => {
+  it('the revision patch path stops when reader RBAC fails', async () => {
     for (const code of [500, 404]) {
       const w = createWorld()
       w.addChannel('c1', 'cred-a')
@@ -694,7 +694,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.condition('c1')?.reason).toBe('SecretNotFound')
   })
 
-  it("X1 failure marks the Host's channels", async () => {
+  it("a reader RBAC failure marks the Host's channels", async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
     w.addChannel('c2')
@@ -720,7 +720,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
   })
 
-  it('a P2 turn alone marks the channels when X1 fails', async () => {
+  it('a revision patch turn alone marks the channels when reader RBAC fails', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
     w.failNext(`create ServiceAccount/${READER}`, apiError(500))
@@ -792,7 +792,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
       )
     ).toHaveLength(1)
 
-    // P2: the error goes to the existing catch and no status call is made.
+    // Revision patch path: the error goes to the existing catch and no status call is made.
     w.calls.length = 0
     w.customApi.getNamespacedCustomObjectStatus.mockClear()
     w.failNext('read Secret/cred-a', apiError(503))
