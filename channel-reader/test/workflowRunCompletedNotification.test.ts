@@ -83,7 +83,7 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient,
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getBoundAdapterForChannel: () => telegram,
       getChannels: () => [telegramChannel()],
       sendReply,
     })
@@ -166,7 +166,6 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['slack', slack]]),
       getBoundAdapterForChannel: () => slack,
       getChannels: () => [
         {
@@ -238,7 +237,7 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getBoundAdapterForChannel: () => telegram,
       getChannels: () => [telegramChannel()],
       sendReply: vi.fn(),
     })

@@ -366,6 +366,7 @@ describe('Telegram inbound attachments (X6)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['telegram', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages(fetched)
 
@@ -477,6 +478,7 @@ describe('Telegram inbound attachments (X6)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['telegram', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
     vi.spyOn(adapter, 'downloadAttachment').mockResolvedValue({
       ok: true,
       bytes: Buffer.from('%PDF-1.4'),
@@ -596,6 +598,7 @@ describe('Telegram inbound attachments (X6)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['telegram', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages(fetched)
     expect(dispatched).toEqual([{ content: 'analyze', ids: ['att-mg-1', 'att-mg-2', 'att-mg-3'] }])
@@ -762,6 +765,7 @@ describe('Telegram inbound attachments (X6)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['telegram', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([
       {
@@ -904,6 +908,7 @@ describe('Telegram inbound attachments (X6)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['telegram', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages(fetched)
 
@@ -1353,3 +1358,22 @@ describe('Telegram reset flushes buffered albums (R1-L8)', () => {
     }
   }
 })
+
+/**
+ * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['agent-a-telegram']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

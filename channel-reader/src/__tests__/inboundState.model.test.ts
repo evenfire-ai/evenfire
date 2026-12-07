@@ -424,6 +424,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
       },
     ],
   } as ChannelReaderOptions)
+  bindChannelsToMediumAdapters(world.reader)
   streams.onCreated = taskId => {
     world.closuresPerTask.set(taskId, (world.closuresPerTask.get(taskId) ?? 0) + 1)
     world.createdWaiters.get(taskId)?.()
@@ -1278,6 +1279,7 @@ function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
     adapters: new Map<string, ChannelAdapter>([['slack', slackAdapter]]),
     channels: [],
   } as unknown as ChannelReaderOptions)
+  bindChannelsToMediumAdapters(w.reader)
   return w
 }
 
@@ -1922,6 +1924,7 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
       },
     ],
   } as ChannelReaderOptions)
+  bindChannelsToMediumAdapters(w.reader)
   return w
 }
 
@@ -2250,3 +2253,22 @@ describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
     expect(qsWitnesses.gatesOpenedBeforeTarget).toBeGreaterThan(0)
   }, 300_000)
 })
+
+/**
+ * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-cc', 'telegram-cc']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

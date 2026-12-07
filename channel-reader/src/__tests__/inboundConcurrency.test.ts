@@ -184,6 +184,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     const baseMsg = (sender: string, eventId: string): Message => ({
       channelType: 'slack',
@@ -234,6 +235,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     const msg: Message = {
       channelType: 'slack',
@@ -305,6 +307,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // Handoff 1 (slow PDF download) returns HTTP 200 immediately once enqueued
     const h1: SlackMessageHandoff = {
@@ -566,6 +569,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([slackAttachmentMessage('U1', 'F1')])
 
@@ -632,6 +636,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // Three conversations, as three queue workers would run them.
     const runs = [
@@ -708,6 +713,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // Download failure: per-file error, the caption is still dispatched.
     await reader.handleMessages([slackAttachmentMessage('UX', 'FX')])
@@ -809,6 +815,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         },
       ],
     })
+    bindChannelsToMediumAdapters(reader)
 
     let unboundedTimer: ReturnType<typeof setTimeout> | undefined
     const outcome = await Promise.race([
@@ -865,6 +872,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // Case A: > 10 attachments rejected explicitly with too_many_attachments (never silently truncated)
     const elevenDescriptors = Array.from({ length: 11 }, (_, i) => sampleDescriptor(`F${i + 1}`))
@@ -997,6 +1005,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([msg])
     expect(adapter.sendMessage).toHaveBeenCalledWith(
@@ -1035,6 +1044,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([
       {
@@ -1112,6 +1122,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     const msg: Message = {
       channelType: 'slack',
@@ -1165,6 +1176,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         notificationDeliveryClient: null,
         adapters: new Map([['telegram', adapter]]),
       })
+      bindChannelsToMediumAdapters(reader)
 
       await reader.handleMessages([
         {
@@ -1348,6 +1360,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         notificationDeliveryClient: null,
         adapters: new Map([['slack', adapter]]),
       })
+      bindChannelsToMediumAdapters(reader)
       ;(reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
         getChannels: vi.fn(() => []),
       }
@@ -1392,6 +1405,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         notificationDeliveryClient: null,
         adapters: new Map([['slack', wedgedAdapter]]),
       })
+      bindChannelsToMediumAdapters(wedgedReader)
       ;(wedgedReader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
         getChannels: vi.fn(() => []),
       }
@@ -1434,6 +1448,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         notificationDeliveryClient: null,
         adapters: new Map([['slack', adapter]]),
       })
+      bindChannelsToMediumAdapters(reader)
       ;(reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
         getChannels: vi.fn(() => []),
       }
@@ -1546,6 +1561,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         notificationDeliveryClient: null,
         adapters: new Map([['slack', adapter]]),
       })
+      bindChannelsToMediumAdapters(reader)
       const makeHandoff = (idx: number): SlackMessageHandoff => ({
         kind: 'slack.message',
         mentionedTargetBot: false,
@@ -1590,6 +1606,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         ['teams', teamsAdapter],
       ]),
     })
+    bindChannelsToMediumAdapters(reader)
     const server = createChannelReaderHandoffServer(reader, 'handoff-secret-token')
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
@@ -1809,6 +1826,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       adapters: new Map([['slack', adapter]]),
       ...(channels ? { channels } : {}),
     })
+    bindChannelsToMediumAdapters(reader)
     /** Enqueue a Slack handoff whose job is held at authorizeProviderMessage. */
     async function enqueueHeld(handoff: SlackMessageHandoff) {
       gate.hold(handoff.providerEventId)
@@ -1926,6 +1944,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
           notificationDeliveryClient: null,
           adapters: new Map([['teams', adapter]]),
         })
+        bindChannelsToMediumAdapters(reader)
         const first = teamsHandoff('activity-1', 'first message')
         gate.hold(first.providerEventId)
         expect(await reader.handleTeamsHandoff(first)).toEqual({ ok: true })
@@ -1995,6 +2014,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
           },
         ],
       })
+      bindChannelsToMediumAdapters(reader)
 
       await reader.pollCycle()
       await gate.waitEntered('telegram:chat-A:601')
@@ -2211,3 +2231,22 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
     })
   })
 })
+
+/**
+ * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-cc', 'teams-cc', 'telegram-cc']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

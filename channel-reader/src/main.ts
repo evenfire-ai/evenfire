@@ -882,12 +882,9 @@ export class ChannelReader {
     this.workflowApprovalCoordinator = new WorkflowApprovalCoordinator({
       rpcClient: this.rpcClient,
       notificationDeliveryClient: this.notificationDeliveryClient,
-      getAdapters: () => this.adapters,
       getChannels: () => this.channels,
-      getAdapterForChannel: (medium, channelRef) =>
-        this.adapterForCommunicationChannelRef(medium, channelRef),
       getBoundAdapterForChannel: (medium, channelRef) =>
-        this.boundAdapterForCommunicationChannelRef(medium, channelRef),
+        this.adapterForCommunicationChannelRef(medium, channelRef),
       sendReply: async (message, content) => {
         await this.sendReply(message, content)
       },
@@ -1285,20 +1282,12 @@ export class ChannelReader {
 
   /**
    * The initialized adapter bound to this CommunicationChannel, or undefined;
-   * never the medium's default adapter. A Slack workflow approval claim takes
-   * its workspace from the adapter that polls it, so the default adapter would
-   * claim with another channel's workspace.
+   * never the medium's default adapter, for every medium. The default adapter
+   * belongs to another channel: it would send with another channel's bot, and a
+   * Slack workflow approval claim, which takes its workspace from the adapter
+   * that polls it, would claim with another channel's workspace. Each caller
+   * makes a miss loud (a skipped poll group, a 503 handoff, a warning).
    */
-  private boundAdapterForCommunicationChannelRef(
-    channelType: ChannelType,
-    channel: CommunicationChannelRef
-  ): ChannelAdapter | undefined {
-    const adapterKey = this.adapterKeysByCommunicationChannel.get(
-      this.communicationChannelAdapterMapKey(channelType, channel)
-    )
-    return adapterKey ? this.adapters.get(adapterKey) : undefined
-  }
-
   private adapterForCommunicationChannelRef(
     channelType: ChannelType,
     channel: CommunicationChannelRef
@@ -1306,20 +1295,7 @@ export class ChannelReader {
     const adapterKey = this.adapterKeysByCommunicationChannel.get(
       this.communicationChannelAdapterMapKey(channelType, channel)
     )
-    if (adapterKey) {
-      const adapter = this.adapters.get(adapterKey)
-      if (adapter) return adapter
-      console.warn(
-        `[Main] Adapter key ${adapterKey} for ${channelType} CommunicationChannel ` +
-          `${this.communicationChannelKey(channel)} is not initialized; using default adapter`
-      )
-    } else {
-      console.warn(
-        `[Main] No ${channelType} adapter key for CommunicationChannel ` +
-          `${this.communicationChannelKey(channel)}; using default adapter`
-      )
-    }
-    return this.adapterForChannelType(channelType)
+    return adapterKey ? this.adapters.get(adapterKey) : undefined
   }
 
   private adapterForChannel(
@@ -1752,6 +1728,16 @@ export class ChannelReader {
     if (request.kind === 'slack.message' || request.kind === 'slack.attachment-message.v1') {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
+      // Refuse before any work: without the CC's own adapter the reply, the
+      // workflow result and the unresolved notice would have no bot to send with.
+      if (
+        !this.adapterForCommunicationChannelRef('slack', {
+          namespace: request.providerTarget.communicationChannelNamespace,
+          name: request.providerTarget.communicationChannelName,
+        })
+      ) {
+        return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+      }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
         return { ok: true }
@@ -1770,6 +1756,15 @@ export class ChannelReader {
     if (request.kind === 'teams.message' || request.kind === 'teams.attachment-message.v1') {
       const message = this.teamsMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_teams_message_handoff' }
+      // Refuse before any work, as for Slack: no bot of this CC to answer with.
+      if (
+        !this.adapterForCommunicationChannelRef('teams', {
+          namespace: request.providerTarget.communicationChannelNamespace,
+          name: request.providerTarget.communicationChannelName,
+        })
+      ) {
+        return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+      }
       this.rememberTeamsConversation(
         request.providerTarget,
         request.providerConversationId,

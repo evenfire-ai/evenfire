@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ChannelAdapter } from '../src/types'
 import {
   ChannelReader,
+  bindChannelAdapter,
   makeChannel,
   makeMessage,
   makeRpcClient,
@@ -108,6 +109,7 @@ describe('CommunicationChannel approval resolution path', () => {
       channels: [makeChannel()],
       sleep: async () => undefined,
     })
+    bindChannelAdapter(reader, 'telegram', makeChannel(), 'telegram')
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])

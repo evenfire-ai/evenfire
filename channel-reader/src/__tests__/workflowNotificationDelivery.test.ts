@@ -86,7 +86,6 @@ function coordinatorFor(params: {
   const coordinator = new WorkflowApprovalCoordinator({
     rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
     notificationDeliveryClient,
-    getAdapters: () => new Map([[params.medium, params.adapter]]),
     getBoundAdapterForChannel: () => params.adapter,
     getChannels: () => channels,
     sendReply: vi.fn(),
@@ -188,7 +187,7 @@ function sdkDelivery(
 }
 
 describe('WorkflowApprovalCoordinator — plugin_workload_sdk.notification poll→send→ack (S6)', () => {
-  it('formats, sends, and acknowledges an SDK notification on the channel fallback path', async () => {
+  it("formats, sends, and acknowledges an SDK notification through the channel's bound adapter", async () => {
     const telegram = adapter('telegram')
     const { coordinator, notificationDeliveryClient } = coordinatorFor({
       delivery: sdkDelivery(),
@@ -534,7 +533,6 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
   })
 
   it('routes notifications through the adapter for the owning CommunicationChannel', async () => {
-    const fallback = adapter('telegram')
     const first = adapter('telegram')
     const second = adapter('telegram')
     const delivery = sdkDelivery({ providerChannelId: 'chat-b' })
@@ -566,8 +564,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', fallback]]),
-      getAdapterForChannel: (_medium, channelRef) =>
+      getBoundAdapterForChannel: (_medium, channelRef) =>
         channelRef.name === 'cc-first'
           ? first
           : channelRef.name === 'cc-second'
@@ -587,7 +584,6 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
       { runId: 'sdk-delivery-1' }
     )
     expect(first.sendMessage).not.toHaveBeenCalled()
-    expect(fallback.sendMessage).not.toHaveBeenCalled()
   })
 
   it('mentions the verified Telegram actor in shared chats with safe HTML', async () => {

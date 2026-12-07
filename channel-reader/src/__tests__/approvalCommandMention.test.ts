@@ -99,6 +99,7 @@ function slackReader(rpc = rpcClient()) {
     notificationDeliveryClient: null,
     adapters: new Map([['slack', adapter]]),
   })
+  bindChannelsToMediumAdapters(reader)
   awaitQueuedHandoffs(reader)
   return { reader, rpc, sent }
 }
@@ -292,6 +293,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
     awaitQueuedHandoffs(reader)
 
     await reader.handleSlackHandoff(slackHandoff('unresolved', '/approve', false))
@@ -623,6 +625,7 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
         notificationDeliveryClient: null,
         adapters: new Map([[channelType, adapter]]),
       })
+      bindChannelsToMediumAdapters(reader)
       awaitQueuedHandoffs(reader)
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
       await deliver(reader, 101, 'run the tool')
@@ -649,6 +652,7 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
         notificationDeliveryClient: null,
         adapters: new Map([['teams', adapter]]),
       })
+      bindChannelsToMediumAdapters(reader)
       awaitQueuedHandoffs(reader)
       // Distinct activity ids: the dedupe key embeds the provider event id.
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
@@ -705,3 +709,22 @@ describe('the hand-off body the approval reader produces', () => {
     expect(notices(sent)).toEqual([])
   })
 })
+
+/**
+ * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-a', 'slack-app', 'teams-a', 'telegram-a']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}
