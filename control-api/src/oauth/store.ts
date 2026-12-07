@@ -705,6 +705,48 @@ export async function deleteOAuthGrantsForServer(
   return result.rowCount ?? 0
 }
 
+/** A personal grant removed by {@link deleteUserOAuthGrantsForUser}. */
+export interface DeletedUserOAuthGrant {
+  ownerKind: string
+  recipeNamespace: string
+  recipeName: string
+  oauthClientId: string
+}
+
+/**
+ * Delete every personal (`grant_kind = 'user'`) grant of one user, across owner
+ * domains and installations, and return the rows removed. Used when the user's
+ * access is reset (removal or restore).
+ *
+ * `shared` grants are left alone: they belong to their Context, and
+ * `bootstrapped_by_user_id` is audit only. `service` grants carry no user.
+ * A refresh in flight holds the row lock, so the DELETE waits for it.
+ */
+export async function deleteUserOAuthGrantsForUser(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<DeletedUserOAuthGrant[]> {
+  const result = await db.query(
+    `DELETE FROM oauth_grants
+      WHERE grant_kind = 'user' AND user_id = $1
+      RETURNING owner_kind, recipe_namespace, recipe_name, oauth_client_id`,
+    [userId]
+  )
+  return (
+    result.rows as Array<{
+      owner_kind: string
+      recipe_namespace: string
+      recipe_name: string
+      oauth_client_id: string
+    }>
+  ).map(row => ({
+    ownerKind: row.owner_kind,
+    recipeNamespace: row.recipe_namespace,
+    recipeName: row.recipe_name,
+    oauthClientId: row.oauth_client_id,
+  }))
+}
+
 /**
  * A database timestamp. Text as Postgres printed it keeps its microseconds; a JS
  * `Date` truncates to milliseconds.

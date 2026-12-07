@@ -734,7 +734,7 @@ function permissionEventSubject(subject: GfsSubject): ControlApiPermissionSubjec
   }
 }
 
-function permissionsDetailRef(permissions: readonly string[]): string {
+export function permissionsDetailRef(permissions: readonly string[]): string {
   return `gfs_permissions/${[...new Set(permissions)].sort().join('.')}`
 }
 
