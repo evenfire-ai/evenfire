@@ -73,6 +73,10 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
+Once `dev`'s merge queue is switched on, a pull request into `dev` merges
+through the queue by default. Merging past the queue with the admin bypass is
+kept for a hotfix and for a queue that is broken.
+
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
 --all-services` against the merge result's first parent. In the merge queue that
@@ -171,7 +175,8 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
    Because runs on a branch wait for each other, every job has a time limit:
    10 minutes to detect changed images, 45 for each per-architecture build, 15
-   for each manifest merge and 10 for the infra dispatch. A job that reaches
+   for each manifest merge, 10 for the infra dispatch and 5 for the failure
+   message (see [Failed push runs](#failed-push-runs)). A job that reaches
    its limit is cancelled and the run does not succeed, so the next push's run
    builds its images again.
    - **Superseded runs.** A run on `dev` is superseded when a push run that
@@ -267,6 +272,31 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
 The hosted evenfire service deploys from these same images through a separate,
 private pipeline. That pipeline is not part of this repository.
+
+### Failed push runs
+
+A push run on `dev` or `main` of Build & Publish, or of one of the side
+workflows (Node image runtime, Next.js supply chain, Egress proxy TLS), that
+has a failed or cancelled job posts one message to the deploy Telegram
+channel. Each of these workflows ends with a `notify-failure` job that needs
+every other job and calls
+[`notify-push-failure.yml`](../../.github/workflows/notify-push-failure.yml).
+The message names the workflow, the branch, the short commit and its subject,
+the jobs that failed, were cancelled or timed out, and links to the run.
+Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
+
+- A job that reached its time limit counts: GitHub reports it as cancelled.
+  So a run someone cancels by hand while its jobs run posts too.
+- Pull request runs and manual runs (`workflow_dispatch`) post nothing.
+- Re-running a failed run re-runs `notify-failure`, so a re-run that fails
+  again posts again.
+- The job reads the `TELEGRAM_DEPLOY_BOT_TOKEN` and `TELEGRAM_DEPLOY_CHAT_ID`
+  repository secrets, the ones merge announcements use. Without them it prints
+  the message as a warning in the run log and posts nothing.
+
+Once `dev`'s merge queue is on, push runs on `dev` belong to
+`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
+this message is the report.
 
 ### What is fixed and what moves
 

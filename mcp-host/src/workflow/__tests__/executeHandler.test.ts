@@ -493,22 +493,6 @@ describe('POST /execute — connection failure', () => {
     })
     expect(result.status).toBe('failed')
   })
-
-  it('calls disconnect in finally block on connection failure', async () => {
-    // disconnect is called inside the StepMcpRouter — tested in stepRouter.test.ts
-    // Here we verify the service doesn't throw uncaught
-    const client = mockMcpClient()
-    ;(client.connect as ReturnType<typeof vi.fn>).mockRejectedValue(new Error('refused'))
-    const llm = mockLlmProvider([])
-    const svc = createConfiguredService(llm, new Map([['bad', client]]))
-
-    const result = await svc.executeStep({
-      stepId: 's1',
-      instruction: 'test',
-      mcpServers: [{ name: 'bad', url: 'http://bad' }],
-    })
-    expect(result.status).toBe('failed')
-  })
 })
 
 describe('POST /execute — SOUL lifecycle', () => {
