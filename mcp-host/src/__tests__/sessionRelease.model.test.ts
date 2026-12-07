@@ -46,6 +46,7 @@ import {
   makeSqliteStore,
 } from '../core/conversation/persistence/__tests__/testHelpers'
 import { SqliteColdStartLoader } from '../core/conversation/persistence/sqliteColdStartLoader'
+import { CronManageTool } from '../core/tools/cronManage'
 import {
   WorkflowBrokerRequestError,
   formatBrokerError,
@@ -79,7 +80,9 @@ vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
 }))
 
 type ChannelLane = 'ch0' | 'ch1' | 'ch0b' | 'sA' | 'sB'
-type CronLane = 'cron0' | 'cron1' | 'cronOrigin'
+/** Cron jobs a task creates through Slack CC A or CC B of one conversation. */
+type CcCronLane = 'cronA' | 'cronB'
+type CronLane = 'cron0' | 'cron1' | 'cronOrigin' | CcCronLane
 type Lane = ChannelLane | 'rpc' | CronLane
 type Plan = 'reply' | 'suspend'
 
@@ -95,7 +98,7 @@ const LANES: readonly Lane[] = [
   'cronOrigin',
 ]
 const CRON_LANES: readonly CronLane[] = ['cron0', 'cron1', 'cronOrigin']
-const MARKER = /l20m-(ch0b|ch0|ch1|sA|sB|rpc|cron0|cron1|cronOrigin)\b/
+const MARKER = /l20m-(ch0b|ch0|ch1|sA|sB|rpc|cron0|cron1|cronOrigin|cronA|cronB)\b/
 /** An origin-less cron turn carries its job id, not the job's task text. */
 const CRON_MARKER = /Scheduled task triggered: ([0-9a-f-]{36})/
 /** Approval-gated for channel and rpc tasks (cron tasks are exempt from the interactive gate). */
@@ -143,6 +146,11 @@ const CRON_ORIGIN = {
     communicationChannelName: 'telegram-bot',
   },
 } as const
+
+/** The Slack conversation whose turns create the jobs of CC A and CC B. */
+const CRON_SLACK = { sender: 'U-l20m-cron', chat: 'C-l20m-cron' }
+const CRON_CC: Record<CcCronLane, string> = { cronA: 'slack-bot', cronB: 'slack-bot-b' }
+const isCcCronLane = (lane: Lane): lane is CcCronLane => lane === 'cronA' || lane === 'cronB'
 
 function identity(lane: ChannelLane): ProviderIdentity {
   return {
@@ -379,6 +387,9 @@ function laneKey(m: Model, lane: Lane): string {
     return `${RPC.sender}:rpc:${RPC.channelId}:default`
   }
   // The origin carries its CommunicationChannel target: the origin CC's session (R141).
+  // A job created through a CC runs in that CC's session of its conversation.
+  if (isCcCronLane(lane))
+    return `${CRON_SLACK.sender}:slack:${CRON_SLACK.chat}|cc=channels/${CRON_CC[lane]}:default`
   if (lane === 'cronOrigin')
     return `${CRON_ORIGIN.sender}:telegram:${CRON_ORIGIN.channelId}|cc=channels/telegram-bot:default`
   const jobId = m.jobs[lane]
@@ -402,6 +413,7 @@ function decisionUser(m: Model, task: ModelTask): string {
   if (isChannelLane(task.lane)) return CHANNELS[task.lane].sender
   if (task.lane === 'rpc') return RPC.sender
   if (task.lane === 'cronOrigin') return CRON_ORIGIN.sender
+  if (isCcCronLane(task.lane)) return CRON_SLACK.sender
   return task.gen === m.gen ? CRON_DECISION_USER : CRON_KEY_USER
 }
 
@@ -842,6 +854,9 @@ function checkAttachmentKeys(m: Model, real: Real): void {
 /** At-rest record comparisons made (witness that the per-task check ran). */
 const recordWitness = { comparisons: 0 }
 
+/** Sessions seen at rest holding the fires of a CC's cron job (witness of the cron check). */
+const cronWitness = { firesInOriginSession: 0 }
+
 /** Runs in which CC A and CC B of one conversation both admitted a turn (C6.3b witness). */
 const x25Witness = { runsWithTwoCcs: 0 }
 
@@ -866,7 +881,9 @@ function checkSessionPerCc(m: Model, real: Real): void {
   for (const turn of db
     .prepare("SELECT session_id, content FROM messages WHERE role = 'user'")
     .all() as Array<{ session_id: string; content: string | null }>) {
-    const lane = turn.content?.match(MARKER)?.[1]
+    // A cron turn is stored with its job id, not its task text.
+    const cronJob = turn.content?.match(CRON_MARKER)?.[1]
+    const lane = turn.content?.match(MARKER)?.[1] ?? (cronJob ? jobLane.get(cronJob) : undefined)
     if (!lane) continue
     const lanes = lanesOfSession.get(turn.session_id) ?? new Set<string>()
     lanes.add(lane)
@@ -894,6 +911,25 @@ function checkSessionPerCc(m: Model, real: Real): void {
     }
   }
   if (ccA && ccB) x25Witness.runsWithTwoCcs++
+  // A cron job runs in the session of the CC its creating turn came through:
+  // its origin keeps that CC, and no session holds the fires of both CCs' jobs.
+  for (const lane of ['cronA', 'cronB'] as const) {
+    const jobId = m.jobs[lane]
+    if (jobId) {
+      expect(
+        real.rt.scheduler.getJob(jobId)?.origin?.providerTarget?.communicationChannelName
+      ).toBe(CRON_CC[lane])
+    }
+  }
+  for (const row of rows) {
+    const lanes = lanesOfSession.get(row.id) ?? new Set<string>()
+    expect(lanes.has('cronA') && lanes.has('cronB')).toBe(false)
+    for (const lane of ['cronA', 'cronB'] as const) {
+      if (!lanes.has(lane)) continue
+      expect(row.channel_id).toBe(`${CRON_SLACK.chat}|cc=channels/${CRON_CC[lane]}`)
+      cronWitness.firesInOriginSession++
+    }
+  }
   // X26 (R134, R132): every session that held a record a reconcile ended is ended.
   for (const key of m.endedKeys) {
     const row = rows.find(r => r.session_key === key)
@@ -938,6 +974,8 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
       if (waiting && waiting.gen !== m.gen) return false
     }
     if (isChannelLane(this.lane) && m.revoked.has(this.lane)) return false
+    // A CC's job fires only after a turn of that CC created it in this runtime.
+    if (isCcCronLane(this.lane) && !m.jobs[this.lane]) return false
     // Only an external-channel message passes the pre-session identity gate.
     return this.plan !== 'identity_fail' || isChannelLane(this.lane)
   }
@@ -970,6 +1008,7 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
       // apart, so two manual fires are kept on different milliseconds.
       await new Promise(resolve => setTimeout(resolve, 2))
     }
+    if (isCcCronLane(lane)) await new Promise(resolve => setTimeout(resolve, 2))
     const expectedKey = laneKey(m, lane)
     keyLane.set(expectedKey, lane)
     if (this.plan !== 'identity_fail') {
@@ -1056,6 +1095,61 @@ class EnqueueCmd implements fc.AsyncCommand<Model, Real> {
   }
   toString(): string {
     return `Enqueue(${this.lane}, ${this.plan}, ${this.attachment})`
+  }
+}
+
+/** A turn of Slack CC A or CC B creates a cron job through the real cron tool. */
+class CronCreateCmd implements fc.AsyncCommand<Model, Real> {
+  constructor(readonly lane: CcCronLane) {}
+  check(m: Model): boolean {
+    return !m.jobs[this.lane]
+  }
+  async run(m: Model, real: Real): Promise<void> {
+    const before = new Set(real.rt.scheduler.getAllJobs().map(job => job.id))
+    const tool = new CronManageTool(real.rt.scheduler, {
+      content: `schedule l20m-${this.lane}`,
+      channelType: 'slack',
+      channelId: CRON_SLACK.chat,
+      sender: CRON_SLACK.sender,
+      timestamp: new Date().toISOString(),
+      messageId: `m-l20m-create-${real.counter++}`,
+      hostRef: 'ns/host-l20m',
+      providerIdentity: {
+        medium: 'slack',
+        providerUserId: CRON_SLACK.sender,
+        providerWorkspaceId: SLACK_WORKSPACE,
+        providerChannelId: CRON_SLACK.chat,
+        providerTarget: {
+          hostRef: 'ns/host-l20m',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: CRON_CC[this.lane],
+        },
+      },
+    })
+    const out = await tool.execute({
+      action: 'create',
+      name: `l20m ${this.lane}`,
+      schedule: '0 * * * *',
+      task: `run l20m-${this.lane}`,
+    })
+    expect(out.is_error).toBe(false)
+    const created = real.rt.scheduler.getAllJobs().filter(job => !before.has(job.id))
+    expect(created).toHaveLength(1)
+    m.jobs[this.lane] = created[0]!.id
+    jobLane.set(created[0]!.id, this.lane)
+  }
+  toString(): string {
+    return `CronCreate(${this.lane})`
+  }
+}
+
+/** Fires the job a CC created; the fire is enqueued like any other turn. */
+class CronFireCmd extends EnqueueCmd {
+  constructor(lane: CcCronLane, plan: Plan) {
+    super(lane, plan)
+  }
+  toString(): string {
+    return `CronFire(${this.lane}, ${this.plan})`
   }
 }
 
@@ -1388,7 +1482,7 @@ class ColdBootCmd implements fc.AsyncCommand<Model, Real> {
     await crashRuntime(real.rt)
     // The reference rule, as on dev: every waiting task survives, queues do not.
     for (const k of m.keys.values()) k.queue = []
-    m.jobs = { cron0: null, cron1: null, cronOrigin: null }
+    m.jobs = { cron0: null, cron1: null, cronOrigin: null, cronA: null, cronB: null }
     // A new process starts with an empty task-result map: nothing is pollable.
     m.replied.clear()
     m.gen++
@@ -1437,7 +1531,7 @@ function createReal(
   real.rt = buildRuntime(real)
   const model: Model = {
     keys: new Map(),
-    jobs: { cron0: null, cron1: null, cronOrigin: null },
+    jobs: { cron0: null, cron1: null, cronOrigin: null, cronA: null, cronB: null },
     gen: 0,
     identityFailures: new Set(),
     cancelled: new Set(),
@@ -1450,6 +1544,78 @@ function createReal(
     attachments: new Map(),
   }
   return { real, model }
+}
+
+/** The key a turn of `ch1` had before sessions were keyed per CC. */
+const BASE_KEY_CH1 = `${CHANNELS.ch1.sender}:telegram:${CHANNELS.ch1.chat}:default`
+/** The seeded task's id, and runs where it was decided and its own session released. */
+const seedWitness = { taskId: null as string | null, released: 0 }
+
+/**
+ * The initial state of a run holds one task paused before sessions were keyed
+ * per CC: a `ch1` task suspends, the process ends, and its session row is
+ * rewritten to the base key and base channel id, as the earlier writer stored
+ * it. The next boot loads it from that row; the model keeps it waiting at the
+ * base key, from an earlier runtime.
+ */
+async function seedBasePausedTask(m: Model, real: Real): Promise<void> {
+  await new EnqueueCmd('ch1', 'suspend').run(m, real)
+  await settle(real)
+  expect(real.suspensions).toBe(1)
+  const perCcKey = laneKey(m, 'ch1')
+  const waiting = m.keys.get(perCcKey)?.waiting
+  expect(waiting).toBeTruthy()
+  await crashRuntime(real.rt)
+  m.keys.get(perCcKey)!.waiting = null
+  modelKey(m, BASE_KEY_CH1).waiting = { ...waiting!, key: BASE_KEY_CH1 }
+  m.taskKeys.set(waiting!.taskId, BASE_KEY_CH1)
+  m.replied.clear()
+  m.gen++
+  real.plans.clear()
+  real.llmPending.clear()
+  keyLane.set(BASE_KEY_CH1, 'ch1')
+  real.rt = buildRuntime(real)
+  expect(
+    real.rt.storeHandle.worker.db
+      .prepare('UPDATE sessions SET session_key = ?, channel_id = ? WHERE session_key = ?')
+      .run(BASE_KEY_CH1, CHANNELS.ch1.chat, perCcKey).changes
+  ).toBe(1)
+  real.inflightDecisions++
+  void real.rt.agent
+    .bootstrap()
+    .catch((error: unknown) => {
+      real.asyncErrors.push(`bootstrap: ${String(error)}`)
+    })
+    .finally(() => {
+      real.inflightDecisions--
+    })
+  await settle(real)
+  checkInvariants(m, real)
+  seedWitness.taskId = waiting!.taskId
+  // The seed's suspension belongs to the earlier process, not to the run.
+  real.suspensions = 0
+}
+
+/**
+ * At the end of a seeded run: while the model keeps the seeded task waiting its
+ * base-key row stays awaiting approval; once the model has ended it, that row
+ * is idle (released by the task's own key) or, after a reconcile ended it, ended.
+ */
+function checkSeedRow(m: Model, real: Real): void {
+  const taskId = seedWitness.taskId
+  if (!taskId) return
+  const row = real.rt.storeHandle.worker.db
+    .prepare('SELECT state FROM sessions WHERE session_key = ?')
+    .get(BASE_KEY_CH1) as { state: string } | undefined
+  expect(row).toBeDefined()
+  if (m.keys.get(BASE_KEY_CH1)?.waiting?.taskId === taskId) {
+    expect(row!.state).toBe('awaiting_approval')
+  } else if (m.endedKeys.has(BASE_KEY_CH1)) {
+    expect(row!.state).toBe('ended')
+  } else {
+    expect(row!.state).toBe('idle')
+    seedWitness.released++
+  }
 }
 
 const enqueueArb = fc
@@ -1490,6 +1656,13 @@ function commandArb(withTimeout: boolean) {
       fc.constant(new UnlinkCmd()),
       fc.constantFrom<Plan>('suspend', 'reply').map(plan => new SameEventCmd(plan)),
       fc.constant(new ColdBootCmd()),
+      fc.constantFrom<CcCronLane>('cronA', 'cronB').map(lane => new CronCreateCmd(lane)),
+      fc
+        .record({
+          lane: fc.constantFrom<CcCronLane>('cronA', 'cronB'),
+          plan: fc.constantFrom<Plan>('suspend', 'reply'),
+        })
+        .map(x => new CronFireCmd(x.lane, x.plan)),
     ],
     { maxCommands: 14 }
   )
@@ -1526,15 +1699,20 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
   async function runModel(
     s: fc.Scheduler,
     cmds: Iterable<fc.AsyncCommand<Model, Real>>,
-    approvalTimeout: number | undefined
+    approvalTimeout: number | undefined,
+    seeded = false
   ): Promise<Real> {
     const dir = await fs.mkdtemp(path.join(tmpRoot, 'run-'))
     const { real, model } = createReal(s, path.join(dir, 'state.db'), approvalTimeout)
+    seedWitness.taskId = null
     try {
+      if (seeded) await seedBasePausedTask(model, real)
       await fc.asyncModelRun(() => ({ model, real }), cmds)
       await settle(real)
       checkInvariants(model, real)
+      checkSeedRow(model, real)
     } finally {
+      seedWitness.taskId = null
       await crashRuntime(real.rt)
       clearMainResults()
     }
@@ -1598,6 +1776,57 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
     expect(attachmentWitness.image).toBeGreaterThan(0)
   })
 
+  it('a cron job created through Slack CC A or CC B fires in the session of that CC', async () => {
+    let ran = 0
+    cronWitness.firesInOriginSession = 0
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async s => {
+        const real = await runModel(
+          s,
+          [
+            new CronCreateCmd('cronA'),
+            new CronCreateCmd('cronB'),
+            new DrainCmd(),
+            new CronFireCmd('cronA', 'suspend'),
+            new CronFireCmd('cronB', 'reply'),
+            new DrainCmd(),
+          ],
+          undefined
+        )
+        // Witness: CC A's job suspended.
+        expect(real.suspensions).toBe(1)
+        ran++
+      }),
+      { numRuns: 3, seed: 16400024 }
+    )
+    expect(ran).toBe(3)
+    expect(cronWitness.firesInOriginSession).toBeGreaterThan(0)
+  })
+
+  it('a task paused before sessions were keyed per CC is loaded, decided and releases its base-key session', async () => {
+    let ran = 0
+    seedWitness.released = 0
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async s => {
+        await runModel(
+          s,
+          [
+            new EnqueueCmd('ch1', 'reply'),
+            new DrainCmd(),
+            new EndWaitingCmd(0, 'approve'),
+            new DrainCmd(),
+          ],
+          undefined,
+          true
+        )
+        ran++
+      }),
+      { numRuns: 3, seed: 16400025 }
+    )
+    expect(ran).toBe(3)
+    expect(seedWitness.released).toBe(3)
+  })
+
   it('an origin-less cron job denied while waiting runs its next fire (the sequence that is red without the fix)', async () => {
     let suspensions = 0
     await fc.assert(
@@ -1632,11 +1861,13 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
       reconcileWitness.endingRecords = 0
       reconcileWitness.revokes = 0
       recordWitness.comparisons = 0
+      cronWitness.firesInOriginSession = 0
+      seedWitness.released = 0
       attachmentWitness.file = 0
       attachmentWitness.image = 0
       await fc.assert(
         fc.asyncProperty(fc.scheduler(), commandArb(false), async (s, cmds) => {
-          const real = await runModel(s, cmds, undefined)
+          const real = await runModel(s, cmds, undefined, true)
           // Vacuity guard: a run in which nothing suspended proves nothing.
           fc.pre(real.suspensions > 0)
           runsWithSuspension++
@@ -1653,6 +1884,10 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
       expect(recordWitness.comparisons).toBeGreaterThan(0)
       expect(attachmentWitness.file).toBeGreaterThan(0)
       expect(attachmentWitness.image).toBeGreaterThan(0)
+      // Witnesses: CCs' cron jobs fired in their origin sessions, and some runs
+      // decided the seeded task and released its base-key session.
+      expect(cronWitness.firesInOriginSession).toBeGreaterThan(0)
+      expect(seedWitness.released).toBeGreaterThan(0)
     }
   )
 
