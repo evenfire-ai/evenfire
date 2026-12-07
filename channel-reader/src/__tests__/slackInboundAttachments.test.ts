@@ -1372,10 +1372,14 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
   }
 
   it('D17-T3 · Message.slackEventKind comes from the handoff key, and from the fallback without it', async () => {
+    // A connected adapter can deliver: a hand-off whose adapter cannot is
+    // refused with 503 before the enqueue (X205, R229).
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: SLACK_TOKEN })
     const reader = new ChannelReader({
       rpcClient: makeRpc(),
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', new SlackAdapter()]]),
+      adapters: new Map([['slack', adapter]]),
     })
     const enqueue = vi
       .spyOn(

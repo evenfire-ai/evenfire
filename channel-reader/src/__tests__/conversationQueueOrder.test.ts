@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
-import type { Message } from '../types'
+import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -37,6 +37,23 @@ function rpcClient(
     getCronResults: vi.fn(async () => []),
     acknowledgeCronResult: vi.fn(async () => undefined),
     authorizeProviderMessage: vi.fn(async () => ({ authorized: true })),
+  }
+}
+
+/**
+ * A Slack adapter that can deliver: a hand-off whose resolved adapter cannot
+ * deliver, or that resolves none, is refused with 503 before the enqueue (X205, R227).
+ */
+function deliverableSlackAdapter(): ChannelAdapter {
+  return {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'status-msg-1'),
+    editMessage: vi.fn(async () => undefined),
+    sendEphemeral: vi.fn(async () => undefined),
   }
 }
 
@@ -76,7 +93,7 @@ describe('per-conversation FIFO queue', () => {
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([['slack', deliverableSlackAdapter()]]),
     })
 
     // Every hand-off returns once queued; the first runs and blocks in mcp-host,
