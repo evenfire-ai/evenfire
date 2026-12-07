@@ -801,7 +801,8 @@ describeRealPostgres(
     })
 
     // The same world with no projected row: the results the base (afcdd79703)
-    // already gave. This case also runs on the base, where no row is projected.
+    // already gave. It needs no projected row, so it can run on the base once the
+    // beforeEach TRUNCATE leaves out the two identity tables the base does not have.
     it('without a projected row the readers give the base results (T39 c, T39 d, T29 R81 base)', async () => {
       const world = await seedWorld()
       const u = await observeUPreference(world)
