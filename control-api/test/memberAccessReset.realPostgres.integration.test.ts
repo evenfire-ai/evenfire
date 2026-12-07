@@ -48,8 +48,21 @@ type SeededMember = {
   activeTeams: Array<{ teamId: string; role: 'member' | 'admin' }>
   deletedTeamId: string
   sharedContextId: string
-  approvalRequestIds: string[]
-  invitations: { member: string; draft: string; reset: string; adminDesktop: string }
+  approvals: {
+    pending: string
+    approved: string
+    denied: string
+    expired: string
+    consumed: string
+    cancelledElsewhere: string
+  }
+  invitations: {
+    member: string
+    draft: string
+    reset: string
+    adminDesktop: string
+    accepted: string
+  }
 }
 
 describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () => {
@@ -147,26 +160,42 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
     })
     expect(shared.inserted).toBe(true)
 
-    const approvalRequestIds = [randomUUID(), randomUUID()]
-    await testPool.query(
-      `INSERT INTO workflow_approval_requests (
-         id, recipe_namespace, recipe_name, expires_at, status, target_user_id,
-         target_team_id, payload, idempotency_key, payload_hash
-       ) VALUES
-         ($1::uuid, $3, $4, NOW() + INTERVAL '1 hour', 'pending', $5::uuid, NULL,
-          '{}'::jsonb, $6, 'fixture-hash'),
-         ($2::uuid, $3, $4, NOW() + INTERVAL '1 hour', 'approved', $5::uuid, NULL,
-          '{}'::jsonb, $7, 'fixture-hash')`,
-      [
-        approvalRequestIds[0],
-        approvalRequestIds[1],
-        RECIPE_NS,
-        RECIPE_NAME,
-        userId,
-        `fixture-idempotency-${randomUUID()}`,
-        `fixture-idempotency-${randomUUID()}`,
-      ]
-    )
+    // Two the reset cancels, and four terminal ones it must leave alone.
+    const approval = async (
+      status: string,
+      cancelled: { by: string; at: string } | null = null
+    ): Promise<string> => {
+      const id = randomUUID()
+      await testPool.query(
+        `INSERT INTO workflow_approval_requests (
+           id, recipe_namespace, recipe_name, expires_at, status, target_user_id,
+           target_team_id, payload, idempotency_key, payload_hash, cancelled_by, cancelled_at
+         ) VALUES ($1::uuid, $2, $3, NOW() + INTERVAL '1 hour', $4, $5::uuid, NULL,
+                   '{}'::jsonb, $6, 'fixture-hash', $7, $8::timestamptz)`,
+        [
+          id,
+          RECIPE_NS,
+          RECIPE_NAME,
+          status,
+          userId,
+          `fixture-idempotency-${randomUUID()}`,
+          cancelled?.by ?? null,
+          cancelled?.at ?? null,
+        ]
+      )
+      return id
+    }
+    const approvals = {
+      pending: await approval('pending'),
+      approved: await approval('approved'),
+      denied: await approval('denied'),
+      expired: await approval('expired'),
+      consumed: await approval('consumed'),
+      cancelledElsewhere: await approval('cancelled', {
+        by: 'workflow-recipe-delete',
+        at: OLD_UPDATED_AT,
+      }),
+    }
 
     await withTransaction(tx =>
       mintDesktopSignInCode(tx, {
@@ -182,7 +211,7 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
     const invitation = async (
       purpose: string,
       teamId: string | null,
-      status: 'pending' | 'draft' = 'pending'
+      status: 'pending' | 'draft' | 'accepted' = 'pending'
     ): Promise<string> => {
       const result = await testPool.query<{ id: string }>(
         `INSERT INTO invitations (team_id, email, role, status, purpose)
@@ -197,6 +226,7 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
       draft: await invitation('member_invitation', activeTeams[1].teamId, 'draft'),
       reset: await invitation('password_reset', null),
       adminDesktop: await invitation('admin_desktop_access', null),
+      accepted: await invitation('member_invitation', activeTeams[0].teamId, 'accepted'),
     }
 
     return {
@@ -205,7 +235,7 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
       activeTeams,
       deletedTeamId,
       sharedContextId,
-      approvalRequestIds,
+      approvals,
       invitations,
     }
   }
@@ -263,7 +293,7 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         [member.userId]
       ),
       approvals: await read(
-        `SELECT id::text, status, cancelled_by FROM workflow_approval_requests
+        `SELECT id::text, status, cancelled_by, cancelled_at FROM workflow_approval_requests
           WHERE target_user_id = $1::uuid ORDER BY id`,
         [member.userId]
       ),
@@ -375,10 +405,29 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
     expect(after.oauthGrants).toEqual([
       { grant_kind: 'shared', context_id: member.sharedContextId },
     ])
-    expect(after.approvals).toHaveLength(2)
-    for (const approval of after.approvals) {
-      expect(approval).toMatchObject({ status: 'cancelled', cancelled_by: 'member-removed' })
+    const approvalById = new Map(
+      after.approvals.map(row => [String(row.id), row as Record<string, unknown>])
+    )
+    for (const id of [member.approvals.pending, member.approvals.approved]) {
+      expect(approvalById.get(id)).toMatchObject({
+        status: 'cancelled',
+        cancelled_by: 'member-removed',
+      })
+      expect(approvalById.get(id)?.cancelled_at).toBeInstanceOf(Date)
     }
+    for (const status of ['denied', 'expired', 'consumed'] as const) {
+      expect(approvalById.get(member.approvals[status])).toMatchObject({
+        status,
+        cancelled_by: null,
+        cancelled_at: null,
+      })
+    }
+    const cancelledElsewhere = approvalById.get(member.approvals.cancelledElsewhere)
+    expect(cancelledElsewhere).toMatchObject({
+      status: 'cancelled',
+      cancelled_by: 'workflow-recipe-delete',
+    })
+    expect((cancelledElsewhere?.cancelled_at as Date).toISOString()).toBe(OLD_UPDATED_AT)
     const invitationStatus = new Map(
       after.invitations.map(row => [String(row.id), String(row.status)])
     )
@@ -386,6 +435,7 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
     expect(invitationStatus.get(member.invitations.draft)).toBe('revoked')
     expect(invitationStatus.get(member.invitations.reset)).toBe('revoked')
     expect(invitationStatus.get(member.invitations.adminDesktop)).toBe('pending')
+    expect(invitationStatus.get(member.invitations.accepted)).toBe('accepted')
 
     const events = await testPool.query<{
       action: string
@@ -398,6 +448,8 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
       source_audit_ref: string | null
       resource_class: string
       status: string
+      detail_ref: string | null
+      count: string | null
     }>(
       `SELECT action,
               operation_id::text AS operation_id,
@@ -408,7 +460,9 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
               namespace,
               source_audit_ref,
               payload_metadata->>'resource_class' AS resource_class,
-              payload_metadata->>'status' AS status
+              payload_metadata->>'status' AS status,
+              payload_metadata->>'detail_ref' AS detail_ref,
+              payload_metadata->>'count' AS count
          FROM administrative_events
         WHERE target_user_id = $1::uuid
         ORDER BY ingest_sequence ASC`,
@@ -449,7 +503,8 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
     expect(triggerAudit.rows[0].after).toContain(coGranteeId)
 
     const gfsAudit = await testPool.query<{ id: string; op: string }>(
-      `SELECT sequence_no::text AS id, op, gfs_uri, outcome, request_id
+      `SELECT sequence_no::text AS id, op, gfs_uri, outcome, request_id,
+              actor_on_behalf_of, desktop_user_id::text AS desktop_user_id, authority_source
          FROM gfs_audit
         WHERE subject = $1
         ORDER BY sequence_no ASC`,
@@ -462,6 +517,10 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         gfs_uri: `gfs://${GFS_DRIVE}/${gfsResourceId}`,
         outcome: 'allowed',
         request_id: 'member-reset-request',
+        // A Control admin acts as the operator, as on the Control UI GFS routes.
+        actor_on_behalf_of: 'operator:',
+        desktop_user_id: null,
+        authority_source: null,
       },
       {
         id: expect.any(String),
@@ -469,10 +528,19 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         gfs_uri: `gfs://${GFS_DRIVE}/${gfsResourceId}`,
         outcome: 'allowed',
         request_id: 'member-reset-request',
+        // A Control admin acts as the operator, as on the Control UI GFS routes.
+        actor_on_behalf_of: 'operator:',
+        desktop_user_id: null,
+        authority_source: null,
       },
     ])
     const grantAuditId = gfsAudit.rows[0].id
     const shareAuditId = gfsAudit.rows[1].id
+    const byRefAndClass = (
+      a: { target_ref: string; resource_class: string },
+      b: { target_ref: string; resource_class: string }
+    ) =>
+      a.target_ref.localeCompare(b.target_ref) || a.resource_class.localeCompare(b.resource_class)
 
     const summary = events.rows
       .map(event => ({
@@ -482,8 +550,10 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         namespace: event.namespace,
         source_audit_ref: event.source_audit_ref,
         status: event.status,
+        detail_ref: event.detail_ref,
+        count: event.count,
       }))
-      .sort((a, b) => a.target_ref.localeCompare(b.target_ref))
+      .sort(byRefAndClass)
     const expected = [
       ...member.activeTeams.map(team => ({
         resource_class: 'team_membership',
@@ -524,6 +594,9 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         namespace: null,
         source_audit_ref: `gfs_audit:${grantAuditId}`,
         status: 'grant_revoked',
+        // Seeded as ['write', 'read']: sorted, de-duplicated bits and their count.
+        detail_ref: 'gfs_permissions/read.write',
+        count: '2',
       },
       {
         resource_class: 'gfs_share',
@@ -532,6 +605,8 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         namespace: null,
         source_audit_ref: `gfs_audit:${shareAuditId}`,
         status: 'share_revoked',
+        detail_ref: 'gfs_permissions/read',
+        count: '1',
       },
       {
         resource_class: 'connector_access',
@@ -541,7 +616,9 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
         source_audit_ref: null,
         status: 'revoked',
       },
-    ].sort((a, b) => a.target_ref.localeCompare(b.target_ref))
+    ]
+      .map(event => ({ detail_ref: null, count: null, ...event }))
+      .sort(byRefAndClass)
     expect(summary).toEqual(expected)
   })
 
@@ -580,6 +657,29 @@ describeRealPostgres('revokeMemberAccessInTransaction on real PostgreSQL', () =>
       [other.userId]
     )
     expect(otherEvents.rowCount).toBe(0)
+  })
+
+  it('matches GFS subjects and connector grants when the caller passes an upper-case id', async () => {
+    const member = await seedMember('upper-case')
+
+    const result = await resetMember(member, { userId: member.userId.toUpperCase() })
+
+    expect(result).toMatchObject({ gfsGrants: 1, gfsShares: 1, connectorGrants: 1, memberships: 2 })
+    const after = await accessSnapshot(member)
+    expect(after.gfsGrants).toEqual([])
+    expect(after.gfsShares).toEqual([])
+    expect(after.oauthGrants).toEqual([
+      { grant_kind: 'shared', context_id: member.sharedContextId },
+    ])
+    const gfsAudit = await testPool.query(`SELECT op FROM gfs_audit WHERE subject = $1`, [
+      `user:${member.userId}`,
+    ])
+    expect(gfsAudit.rowCount).toBe(2)
+    const subjects = await testPool.query<{ target_human_sub: string }>(
+      `SELECT DISTINCT target_human_sub FROM administrative_events WHERE target_user_id = $1::uuid`,
+      [member.userId]
+    )
+    expect(subjects.rows).toEqual([{ target_human_sub: member.userId }])
   })
 
   it('records a team admin reset against the Desktop actor', async () => {
