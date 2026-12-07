@@ -53,6 +53,24 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
   }
 }
 
+/**
+ * Binds an adapter key to a CommunicationChannel the way initializeAdapters
+ * does, so the reader resolves that channel to its own adapter. Production
+ * always binds; a reader built with an `adapters` map binds nothing.
+ */
+function bindCommunicationChannelAdapter(
+  reader: ChannelReader,
+  medium: 'telegram' | 'slack' | 'teams' | 'email',
+  channelRef: string,
+  adapterKey: string
+): void {
+  ;(
+    reader as unknown as {
+      adapterKeysByCommunicationChannel: Map<string, string>
+    }
+  ).adapterKeysByCommunicationChannel.set(`${medium}:${channelRef}`, adapterKey)
+}
+
 function telegramMessage(overrides: Partial<Message> = {}): Message {
   return {
     channelType: 'telegram',
@@ -315,6 +333,7 @@ describe('ChannelReader Telegram polling', () => {
         },
       ],
     })
+    bindCommunicationChannelAdapter(reader, 'telegram', 'channels/agent-a-telegram', 'telegram')
 
     await reader.pollCycle()
 
@@ -598,6 +617,7 @@ describe('ChannelReader Teams handoff', () => {
         },
       ],
     })
+    bindCommunicationChannelAdapter(reader, 'teams', 'channels/teams-channel', 'teams')
     const message: Message = {
       channelType: 'teams',
       channelId: '19:channel-1@thread.tacv2;messageid=post-1',
@@ -1317,6 +1337,7 @@ describe('ChannelReader pollCycle provider guards', () => {
         },
       },
     ]
+    bindCommunicationChannelAdapter(reader, 'email', 'channels/evenfire-teams-jose', 'email')
 
     const messages = await reader.pollCycle()
 
@@ -1362,6 +1383,7 @@ describe('ChannelReader pollCycle provider guards', () => {
         },
       },
     ]
+    bindCommunicationChannelAdapter(reader, 'email', 'channels/all-channels', 'email')
 
     const messages = await reader.pollCycle()
 
@@ -1701,6 +1723,7 @@ describe('ChannelReader stop with a stuck queue job', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['teams', teamsAdapter as unknown as ChannelAdapter]]),
     })
+    bindCommunicationChannelAdapter(reader, 'teams', 'channels/teams-channel', 'teams')
     const shutdownAdapters = vi.spyOn(reader, 'shutdownAdapters')
 
     const handoff: TeamsMessageHandoff = {
@@ -1748,5 +1771,137 @@ describe('ChannelReader stop with a stuck queue job', () => {
       )
     ).toBe(true)
     warn.mockRestore()
+  })
+})
+
+// A10: a handoff for a CommunicationChannel with no initialized adapter of its
+// own is refused at entry; the medium's default adapter belongs to another CC.
+describe('ChannelReader handoff for a CC with no adapter of its own (A10)', () => {
+  function stubAdapter(channelType: 'slack' | 'teams'): ChannelAdapter {
+    return {
+      channelType,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
+      sendMessage: vi.fn(async () => 'sent-1'),
+      editMessage: vi.fn(async () => undefined),
+    }
+  }
+
+  // Adapter A is bound to CC A only; the default adapter is keyed by the
+  // medium name, which is where adapterForChannelType looks.
+  function readerWithBoundAndDefault(medium: 'slack' | 'teams') {
+    const rpc = rpcClient()
+    rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: true }))
+    rpc.confirmSlackLinkSession = vi.fn(async () => ({ ok: true as const }))
+    const adapterA = stubAdapter(medium)
+    const defaultAdapter = stubAdapter(medium)
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([
+        [`${medium}:a`, adapterA],
+        [medium, defaultAdapter],
+      ]),
+    })
+    bindCommunicationChannelAdapter(reader, medium, `channels/${medium}-a`, `${medium}:a`)
+    return { reader, rpc, adapterA, defaultAdapter }
+  }
+
+  function target(name: string) {
+    return {
+      hostRef: 'chatllm',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: name,
+    }
+  }
+
+  it('A10: Slack enrollment for a CC with no adapter of its own returns 503 and confirms nothing', async () => {
+    const { reader, rpc, adapterA, defaultAdapter } = readerWithBoundAndDefault('slack')
+    const enrollment = (name: string, nonce: string) => ({
+      kind: 'slack.enrollment' as const,
+      nonce,
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'D123',
+      providerTarget: target(name),
+    })
+
+    expect(await reader.handleSlackHandoff(enrollment('slack-a', 'nonce-a'))).toEqual({
+      ok: true,
+    })
+    // Witness: CC A's enrollment confirmed the code and posted through adapter A.
+    expect(rpc.confirmSlackLinkSession).toHaveBeenCalledTimes(1)
+    expect(adapterA.sendMessage).toHaveBeenCalledTimes(1)
+
+    expect(await reader.handleSlackHandoff(enrollment('slack-b', 'nonce-b'))).toEqual({
+      ok: false,
+      status: 503,
+      error: 'slack_adapter_unavailable',
+    })
+    expect(rpc.confirmSlackLinkSession).toHaveBeenCalledTimes(1)
+    expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('A10: a slack.message handoff for a CC with no adapter of its own returns 503', async () => {
+    const { reader, rpc, defaultAdapter } = readerWithBoundAndDefault('slack')
+    const message = (name: string, ts: string) => ({
+      kind: 'slack.message' as const,
+      content: 'list workflows',
+      providerUserId: 'U123',
+      providerWorkspaceId: 'T123',
+      providerChannelId: 'D123',
+      providerEventId: `slack:T123:${ts}`,
+      providerMessageTs: ts,
+      mentionedTargetBot: false,
+      providerTarget: target(name),
+    })
+
+    expect(await reader.handleSlackHandoff(message('slack-a', '1700000000.000100'))).toEqual({
+      ok: true,
+    })
+    // Witness: CC A's turn ran and reached mcp-host.
+    await vi.waitFor(() => expect(rpc.sendMessage).toHaveBeenCalledTimes(1))
+
+    expect(await reader.handleSlackHandoff(message('slack-b', '1700000000.000200'))).toEqual({
+      ok: false,
+      status: 503,
+      error: 'slack_adapter_unavailable',
+    })
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
+  })
+
+  it('A10: a teams.message handoff for a CC with no adapter of its own returns 503', async () => {
+    const { reader, rpc, defaultAdapter } = readerWithBoundAndDefault('teams')
+    const message = (name: string, id: string): TeamsMessageHandoff => ({
+      kind: 'teams.message',
+      content: 'list workflows',
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: 'a:personal-chat-1',
+      providerConversationId: 'a:personal-chat-1',
+      providerChannelType: 'personal',
+      providerEventId: `teams:tenant-1:${id}`,
+      providerMessageId: id,
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: target(name),
+    })
+
+    expect(await reader.handleTeamsHandoff(message('teams-a', 'activity-1'))).toEqual({
+      ok: true,
+    })
+    // Witness: CC A's turn ran and reached mcp-host.
+    await vi.waitFor(() => expect(rpc.sendMessage).toHaveBeenCalledTimes(1))
+
+    expect(await reader.handleTeamsHandoff(message('teams-b', 'activity-2'))).toEqual({
+      ok: false,
+      status: 503,
+      error: 'teams_adapter_unavailable',
+    })
+    await reader.flushConversationQueues()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
   })
 })

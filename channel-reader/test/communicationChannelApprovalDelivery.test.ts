@@ -123,6 +123,7 @@ describe('CommunicationChannel approval delivery path', () => {
       channels: [makeChannel()],
       sleep: async () => undefined,
     })
+    bindChannelAdapter(reader, 'telegram', makeChannel(), 'telegram')
 
     await reader.pollCycle()
 
@@ -156,6 +157,7 @@ describe('CommunicationChannel approval delivery path', () => {
               },
             ],
           ],
+          runId: 'delivery-1',
         },
       },
     ])
@@ -235,6 +237,7 @@ describe('CommunicationChannel approval delivery path', () => {
       channels: [makeChannel()],
       sleep: async () => undefined,
     })
+    bindChannelAdapter(reader, 'telegram', makeChannel(), 'telegram')
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
@@ -351,7 +354,7 @@ describe('workflow approval claim groups (T25)', () => {
   function readerFor(params: {
     channels: CommunicationChannelCRD[]
     adapters: Array<[string, ChannelAdapter]>
-    bindings: Array<['slack' | 'teams', CommunicationChannelCRD, string]>
+    bindings: Array<['telegram' | 'slack' | 'teams', CommunicationChannelCRD, string]>
   }) {
     const notificationDeliveryClient = {
       fetchDeliveries: vi.fn(async () => []),
@@ -462,8 +465,11 @@ describe('workflow approval claim groups (T25)', () => {
     )
   })
 
-  // Security finding (automated review): a Slack CC without an initialized
-  // adapter of its own must not claim with the default adapter's workspace.
+  // Security finding (automated review) and A10: a CC without an initialized
+  // adapter of its own is not polled with the medium's default adapter, which
+  // belongs to another CC: for Slack it would claim with another workspace, for
+  // Telegram and Teams it would claim the CC's deliveries and send them with
+  // another CC's bot.
   it.each([
     ['no adapter key', [] as Array<['slack', CommunicationChannelCRD, string]>],
     [
@@ -501,7 +507,7 @@ describe('workflow approval claim groups (T25)', () => {
         expect.objectContaining({
           medium: 'slack',
           communicationChannel: 'channels/slack-b',
-          message: 'Slack CommunicationChannel has no initialized adapter of its own',
+          message: 'CommunicationChannel has no initialized adapter of its own',
         }),
       ])
       expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalledWith(
@@ -511,6 +517,143 @@ describe('workflow approval claim groups (T25)', () => {
         expect.objectContaining({ providerWorkspaceId: 'T-DEFAULT' })
       )
       expect(defaultAdapter.connectedTeamId).not.toHaveBeenCalled()
+    }
+  )
+
+  // A10 (T-A10-1): the same rule for Telegram and Teams, through the real
+  // ChannelReader resolver and coordinator. CC B's group has a queued delivery,
+  // so a claim through the default adapter would also send it.
+  const telegramA: CommunicationChannelCRD = {
+    name: 'telegram-a',
+    namespace: 'channels',
+    spec: { hostRef: 'chatllm', telegram: [{ channelId: 'chat-a', userIds: ['123456'] }] },
+  }
+  const telegramB: CommunicationChannelCRD = {
+    name: 'telegram-b',
+    namespace: 'channels',
+    spec: { hostRef: 'chatllm', telegram: [{ channelId: 'chat-b', userIds: ['123456'] }] },
+  }
+  const teamsA: CommunicationChannelCRD = {
+    name: 'teams-a',
+    namespace: 'channels',
+    spec: {
+      hostRef: 'chatllm',
+      teams: [{ channelId: '19:room-a@thread.tacv2', tenantId: 'tenant-1' }],
+    },
+  }
+  const teamsB: CommunicationChannelCRD = {
+    name: 'teams-b',
+    namespace: 'channels',
+    spec: {
+      hostRef: 'chatllm',
+      teams: [{ channelId: '19:room-b@thread.tacv2', tenantId: 'tenant-1' }],
+    },
+  }
+  function plainAdapter(channelType: 'telegram' | 'teams'): ChannelAdapter {
+    return {
+      channelType,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'sent-1'),
+      editMessage: vi.fn(),
+    }
+  }
+  const mediumRows = [
+    {
+      medium: 'telegram' as const,
+      channelA: telegramA,
+      channelB: telegramB,
+      providerChannelA: 'chat-a',
+      providerChannelB: 'chat-b',
+      providerWorkspaceId: null,
+    },
+    {
+      medium: 'teams' as const,
+      channelA: teamsA,
+      channelB: teamsB,
+      providerChannelA: '19:room-a@thread.tacv2',
+      providerChannelB: '19:room-b@thread.tacv2',
+      providerWorkspaceId: 'tenant-1',
+    },
+  ]
+  it.each(
+    mediumRows.flatMap(row => [
+      { ...row, label: 'no adapter key', bindKeyB: false },
+      { ...row, label: 'an adapter key that is not initialized', bindKeyB: true },
+    ])
+  )(
+    'A10: does not poll a $medium CC with $label through the default adapter',
+    async ({
+      medium,
+      channelA,
+      channelB,
+      providerChannelA,
+      providerChannelB,
+      providerWorkspaceId,
+      bindKeyB,
+    }) => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const adapterA = plainAdapter(medium)
+      const defaultAdapter = plainAdapter(medium)
+      const { reader, notificationDeliveryClient } = readerFor({
+        channels: [channelA, channelB],
+        adapters: [
+          [`${medium}:a`, adapterA],
+          [medium, defaultAdapter],
+        ],
+        bindings: [
+          [medium, channelA, `${medium}:a`],
+          ...(bindKeyB
+            ? ([[medium, channelB, `${medium}:b`]] as Array<
+                ['telegram' | 'teams', CommunicationChannelCRD, string]
+              >)
+            : []),
+        ],
+      })
+      const deliveryB = {
+        id: 'delivery-b',
+        eventType: 'approval.requested' as const,
+        medium,
+        providerUserId: '123456',
+        providerWorkspaceId,
+        providerChannelId: providerChannelB,
+        attempts: 1,
+        payload: {
+          approvalRequestId: '00000000-0000-0000-0000-000000000333',
+          recipeNamespace: 'sandbox-recipes',
+          recipeName: 'due-diligence',
+          title: 'Approve workflow trigger',
+          body: 'Approval requested for sandbox-recipes/due-diligence',
+        },
+      }
+      notificationDeliveryClient.fetchDeliveries.mockImplementation((async (claim: {
+        providerChannelIds: string[]
+      }) => (claim.providerChannelIds.includes(providerChannelB) ? [deliveryB] : [])) as never)
+
+      await reader.pollCycle()
+
+      // Witness: CC A was polled once, with its own group.
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledWith({
+        medium,
+        providerChannelIds: [providerChannelA],
+        providerWorkspaceId,
+        hostRef: 'chatllm',
+        limit: expect.any(Number),
+      })
+      expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+        expect.objectContaining({
+          medium,
+          communicationChannel: `channels/${channelB.name}`,
+          message: 'CommunicationChannel has no initialized adapter of its own',
+        }),
+      ])
+      expect(notificationDeliveryClient.fetchDeliveries).not.toHaveBeenCalledWith(
+        expect.objectContaining({ providerChannelIds: [providerChannelB] })
+      )
+      expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
+      expect(notificationDeliveryClient.acknowledge).not.toHaveBeenCalled()
     }
   )
 

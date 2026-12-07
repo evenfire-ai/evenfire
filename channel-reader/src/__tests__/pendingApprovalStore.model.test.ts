@@ -456,6 +456,7 @@ class Real {
       notificationDeliveryClient: null,
       adapters: new Map<string, ChannelAdapter>(Object.entries(this.adapters)),
     })
+    bindChannelsToMediumAdapters(this.reader)
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
@@ -2172,3 +2173,22 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
     }
   }, 300_000)
 })
+
+/**
+ * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-a', 'teams-a', 'telegram-a', 'telegram-b']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

@@ -42,17 +42,12 @@ function connectedSlackTeamId(adapter: ChannelAdapter): string | null {
 export type WorkflowApprovalCoordinatorOptions = {
   rpcClient: WorkflowApprovalRpcClient
   notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  getAdapters: () => Map<string, ChannelAdapter>
-  getAdapterForChannel?: (
-    medium: NotificationDeliveryMedium,
-    channelRef: { namespace: string; name: string }
-  ) => ChannelAdapter | undefined
   /**
    * The adapter bound to this CommunicationChannel, never a default adapter.
-   * Slack polling uses only this lookup; a Slack channel without one is not
+   * Every medium polls only through this lookup; a channel without one is not
    * polled.
    */
-  getBoundAdapterForChannel?: (
+  getBoundAdapterForChannel: (
     medium: NotificationDeliveryMedium,
     channelRef: { namespace: string; name: string }
   ) => ChannelAdapter | undefined
@@ -78,19 +73,10 @@ function optionalString(value: unknown): string | null {
 export class WorkflowApprovalCoordinator {
   private readonly rpcClient: WorkflowApprovalRpcClient
   private readonly notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  private readonly getAdapters: () => Map<string, ChannelAdapter>
-  private readonly getAdapterForChannel:
-    | ((
-        medium: NotificationDeliveryMedium,
-        channelRef: { namespace: string; name: string }
-      ) => ChannelAdapter | undefined)
-    | null
-  private readonly getBoundAdapterForChannel:
-    | ((
-        medium: NotificationDeliveryMedium,
-        channelRef: { namespace: string; name: string }
-      ) => ChannelAdapter | undefined)
-    | null
+  private readonly getBoundAdapterForChannel: (
+    medium: NotificationDeliveryMedium,
+    channelRef: { namespace: string; name: string }
+  ) => ChannelAdapter | undefined
   private readonly getChannels: () => CommunicationChannelCRD[]
   private readonly sendReply: (message: Message, content: string) => Promise<void>
   private readonly pendingWorkflowApprovals = new WorkflowApprovalPendingApprovals()
@@ -98,9 +84,7 @@ export class WorkflowApprovalCoordinator {
   constructor(options: WorkflowApprovalCoordinatorOptions) {
     this.rpcClient = options.rpcClient
     this.notificationDeliveryClient = options.notificationDeliveryClient
-    this.getAdapters = options.getAdapters
-    this.getAdapterForChannel = options.getAdapterForChannel ?? null
-    this.getBoundAdapterForChannel = options.getBoundAdapterForChannel ?? null
+    this.getBoundAdapterForChannel = options.getBoundAdapterForChannel
     this.getChannels = options.getChannels
     this.sendReply = options.sendReply
   }
@@ -199,25 +183,20 @@ export class WorkflowApprovalCoordinator {
           name: providerChannelGroup.communicationChannelName,
         }
         const communicationChannel = `${channelRef.namespace}/${channelRef.name}`
-        let adapter: ChannelAdapter | undefined
-        if (medium === 'slack') {
-          // The Slack claim's workspace comes from the polling adapter, so only
-          // the adapter bound to this channel may poll it; the medium's default
-          // adapter belongs to another channel and another workspace.
-          adapter = this.getBoundAdapterForChannel?.(medium, channelRef)
-          if (!adapter) {
-            logCaughtError(
-              'warn',
-              'workflow_notification_group_skipped',
-              new Error('Slack CommunicationChannel has no initialized adapter of its own'),
-              { medium, communicationChannel }
-            )
-            continue
-          }
-        } else {
-          adapter =
-            this.getAdapterForChannel?.(medium, channelRef) ?? this.getAdapters().get(medium)
-          if (!adapter) continue
+        // Only the adapter bound to this channel may poll it: the bot that posts
+        // the channel's deliveries must be the channel's own, and a Slack claim
+        // also takes its workspace from the polling adapter. The medium's default
+        // adapter belongs to another channel. The group is skipped before the
+        // claim, so its deliveries stay queued until the channel has its adapter.
+        const adapter = this.getBoundAdapterForChannel(medium, channelRef)
+        if (!adapter) {
+          logCaughtError(
+            'warn',
+            'workflow_notification_group_skipped',
+            new Error('CommunicationChannel has no initialized adapter of its own'),
+            { medium, communicationChannel }
+          )
+          continue
         }
 
         let claim: Parameters<WorkflowApprovalNotificationClient['fetchDeliveries']>[0]
@@ -295,12 +274,15 @@ export class WorkflowApprovalCoordinator {
         communicationChannelRef: `${channelRef.namespace}/${channelRef.name}`,
       })
       const teamsThreadTarget = this.teamsThreadTarget(delivery, channelRef)
+      // The delivery id as runId makes the Slack and Telegram adapters throw on
+      // a send that did not happen (a disconnected bot or client), so the
+      // catch below records fail() instead of acknowledging it.
       await adapter.sendMessage(
         teamsThreadTarget?.conversationId ?? delivery.providerChannelId,
         message.content,
         teamsThreadTarget?.replyToMessageId,
         undefined,
-        message.sendOptions
+        { ...message.sendOptions, runId: delivery.id }
       )
       if (delivery.eventType === 'approval.requested') {
         this.pendingWorkflowApprovals.track(delivery)

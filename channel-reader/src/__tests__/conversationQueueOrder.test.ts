@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
-import type { Message } from '../types'
+import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -37,6 +37,17 @@ function rpcClient(
     getCronResults: vi.fn(async () => []),
     acknowledgeCronResult: vi.fn(async () => undefined),
     authorizeProviderMessage: vi.fn(async () => ({ authorized: true })),
+  }
+}
+
+function stubSlackAdapter(): ChannelAdapter {
+  return {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent-1'),
+    editMessage: vi.fn(async () => undefined),
   }
 }
 
@@ -76,8 +87,13 @@ describe('per-conversation FIFO queue', () => {
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([['slack', stubSlackAdapter()]]),
     })
+    // A10: a Slack hand-off is accepted only for a CommunicationChannel with a Slack adapter of
+    // its own. The reader is built without initialize(), so bind slack-a to the `slack` key.
+    ;(
+      reader as unknown as { adapterKeysByCommunicationChannel: Map<string, string> }
+    ).adapterKeysByCommunicationChannel.set('slack:channels/slack-a', 'slack')
 
     // Every hand-off returns once queued; the first runs and blocks in mcp-host,
     // so the next two wait behind it on the same conversation key.

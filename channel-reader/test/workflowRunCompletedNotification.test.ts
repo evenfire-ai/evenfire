@@ -83,7 +83,7 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient,
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getBoundAdapterForChannel: () => telegram,
       getChannels: () => [telegramChannel()],
       sendReply,
     })
@@ -105,6 +105,7 @@ describe('workflow.run.completed notification delivery', () => {
             },
           ],
         ],
+        runId: 'delivery-1',
       }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-1', {
@@ -165,7 +166,6 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['slack', slack]]),
       getBoundAdapterForChannel: () => slack,
       getChannels: () => [
         {
@@ -195,7 +195,7 @@ describe('workflow.run.completed notification delivery', () => {
       '<@U123> Workflow due-diligence finished with status Failed.',
       undefined,
       undefined,
-      undefined
+      { runId: 'delivery-2' }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-2', {
       medium: 'slack',
@@ -237,7 +237,7 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getBoundAdapterForChannel: () => telegram,
       getChannels: () => [telegramChannel()],
       sendReply: vi.fn(),
     })
