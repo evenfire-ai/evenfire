@@ -772,6 +772,52 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
     expect(await userRow(linked.member.id)).toEqual(activeAt(linked.removedVersion + 1))
   })
 
+  it('a plain sign-in restores a linked member only when the verified claim is the stored address', async () => {
+    const teamId = await seedTeam('other-address')
+    const { member, subject, removedVersion } = await removedLinkedMember(
+      defaultFake,
+      'other-address',
+      [{ teamId, role: 'member' }]
+    )
+    const invitationId = await restoreInvitation(member, [{ teamId, role: 'member' }])
+    const before = await watchedTables()
+
+    // The link finds the member, but the provider now proves another mailbox.
+    const otherMailbox = await defaultFake.signIn({
+      sub: subject,
+      email: `${uniqueLabel('other-address-claim')}@fixture.test`,
+      email_verified: true,
+    })
+    expect(await signIn(defaultFake, otherMailbox)).toEqual({
+      status: 'refused',
+      reason: 'account_disabled',
+    })
+
+    expect(await watchedTables()).toEqual(before)
+    expect(await lifecycleOf(member.id)).toEqual({ state: 'retired', version: removedVersion })
+    expect(await records(member.id)).toEqual([
+      { invitation_id: invitationId, status: 'pending', restored_lifecycle_version: null },
+    ])
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+
+    // Positive control: the same identity proving the stored mailbox is restored.
+    const storedMailbox = await defaultFake.signIn({
+      sub: subject,
+      email: member.email,
+      email_verified: true,
+    })
+    const restored = signedIn(await signIn(defaultFake, storedMailbox))
+    expect(restored.created).toStrictEqual({
+      account: false,
+      link: false,
+      restored: { invitationId },
+    })
+    expect(await userRow(member.id)).toEqual(activeAt(removedVersion + 1))
+  })
+
   it('a restore needs a verified email, also for a linked member from the link', async () => {
     const teamId = await seedTeam('unverified-email')
     const { member, subject, removedVersion } = await removedLinkedMember(
