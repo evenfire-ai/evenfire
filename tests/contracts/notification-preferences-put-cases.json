@@ -1,0 +1,1055 @@
+{
+  "description": "PUT /external/me/notification-preferences case table. Each case runs on one user: create the active accounts, store the row (or none), send the body, and compare. Pinned by O3 (real PostgreSQL), O6 (route statuses), O16 (Profile UI fake) and O22 (Desktop fake).",
+  "conventions": {
+    "accountRefs": "An account value that starts with '@' is a symbolic reference. '@<ref>' names the active account with that ref in 'active'; '@unknown' names a well-formed UUID that is not an active account of the user. Any other string is sent literally.",
+    "stored": "null means the user has no preferences row. Otherwise the row's medium, account and fallback.",
+    "expect": "status 200: the stored row after the request and the GET view the request returns. Status 400 or 409: the error name; the stored row (or its absence) is unchanged.",
+    "view": "verifiedMedia lists the media of the user's active accounts, sorted."
+  },
+  "cases": [
+    {
+      "id": "R1-update",
+      "row": "R1",
+      "description": "Full body, fallback false, over a stored row; the absent account keeps the stored one",
+      "stored": {
+        "medium": "telegram",
+        "account": "@tg1",
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "slack",
+        "channelFallbackEnabled": false
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "slack",
+          "account": "@tg1",
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "slack",
+          "preferredAccountId": "@tg1",
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R1-insert",
+      "row": "R1",
+      "description": "Full body with an account, fallback false, no row",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "preferredAccountId": "@tg1",
+        "channelFallbackEnabled": false
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": "@tg1",
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": "@tg1",
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R2-update",
+      "row": "R2",
+      "description": "Full body, true with the marker, over a stored false",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": true
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R2-insert",
+      "row": "R2",
+      "description": "Full body, true with the marker, no row",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": true
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R3",
+      "row": "R3",
+      "description": "Full body, true without the marker, over a stored true",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "slack",
+        "channelFallbackEnabled": true
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "slack",
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "slack",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R4",
+      "row": "R4",
+      "description": "Full body, true without the marker, over a stored false: nothing written",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "slack",
+        "channelFallbackEnabled": true
+      },
+      "expect": {
+        "status": 409,
+        "error": "channel_fallback_opt_in_required"
+      }
+    },
+    {
+      "id": "R5",
+      "row": "R5",
+      "description": "Full body, true without the marker, no row: no row created",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "channelFallbackEnabled": true
+      },
+      "expect": {
+        "status": 409,
+        "error": "channel_fallback_opt_in_required"
+      }
+    },
+    {
+      "id": "R6-off",
+      "row": "R6",
+      "description": "Fallback false alone keeps the stored medium and account",
+      "stored": {
+        "medium": "telegram",
+        "account": "@tg1",
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": false
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": "@tg1",
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": "@tg1",
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R6-on-marker",
+      "row": "R6",
+      "description": "Fallback true with the marker alone, over a stored false",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": true
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R6-on-no-marker",
+      "row": "R6",
+      "description": "Fallback true without the marker alone, over a stored false: nothing written",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": true
+      },
+      "expect": {
+        "status": 409,
+        "error": "channel_fallback_opt_in_required"
+      }
+    },
+    {
+      "id": "R6-insert",
+      "row": "R6",
+      "description": "Fallback true with the marker alone, no row: the medium is inserted as null",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": true
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": null,
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": null,
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R7-update",
+      "row": "R7",
+      "description": "Medium alone over a stored true keeps the fallback on",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "slack"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "slack",
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "slack",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R7-insert",
+      "row": "R7",
+      "description": "Medium alone, no row: the fallback is inserted as false",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "slack"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "slack",
+          "account": null,
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "slack",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R8",
+      "row": "R8",
+      "description": "A body that names no preference field (both routes turn a missing body into {}): nothing written",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {},
+      "expect": {
+        "status": 400,
+        "error": "invalid_preferred_medium"
+      }
+    },
+    {
+      "id": "R9",
+      "row": "R9",
+      "description": "The marker alone names no preference field: nothing written",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackOptIn": true
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_preferred_medium"
+      }
+    },
+    {
+      "id": "R10-set",
+      "row": "R10",
+      "description": "Account alone sets the account and keeps the medium and the fallback",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredAccountId": "@sl1"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": "@sl1",
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": "@sl1",
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R10-clear",
+      "row": "R10",
+      "description": "Account null alone clears the account and keeps the medium and the fallback",
+      "stored": {
+        "medium": "telegram",
+        "account": "@tg1",
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredAccountId": null
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": null,
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R10-insert",
+      "row": "R10",
+      "description": "Account alone, no row: medium null, fallback false",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredAccountId": "@tg1"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": null,
+          "account": "@tg1",
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": null,
+          "preferredAccountId": "@tg1",
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R11",
+      "row": "R11",
+      "description": "A non-boolean fallback without a medium",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": "x"
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_channel_fallback_enabled"
+      }
+    },
+    {
+      "id": "R12",
+      "row": "R12",
+      "description": "A null fallback with a valid medium named",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "channelFallbackEnabled": null
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_channel_fallback_enabled"
+      }
+    },
+    {
+      "id": "R13",
+      "row": "R13",
+      "description": "Medium null alone clears the medium and keeps the account and the fallback",
+      "stored": {
+        "medium": "telegram",
+        "account": "@tg1",
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": null
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": null,
+          "account": "@tg1",
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": null,
+          "preferredAccountId": "@tg1",
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R14",
+      "row": "R14",
+      "description": "A named medium with no active account",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "teams",
+        "channelFallbackEnabled": false
+      },
+      "expect": {
+        "status": 400,
+        "error": "preferred_medium_not_verified"
+      }
+    },
+    {
+      "id": "R15",
+      "row": "R15",
+      "description": "Fallback alone while the stored medium has no active account: the medium is kept and reported",
+      "stored": {
+        "medium": "slack",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": true
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "slack",
+          "account": null,
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "slack",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R16-marker-medium-named",
+      "row": "R16",
+      "description": "A non-boolean marker with the medium named",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": "x"
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_channel_fallback_opt_in"
+      }
+    },
+    {
+      "id": "R16-account-medium-named",
+      "row": "R16",
+      "description": "An account that is not an active account of the user, with the medium named",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "preferredAccountId": "@unknown",
+        "channelFallbackEnabled": false
+      },
+      "expect": {
+        "status": 400,
+        "error": "preferred_account_not_found"
+      }
+    },
+    {
+      "id": "R16-account-malformed",
+      "row": "R16",
+      "description": "A malformed account alone",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredAccountId": "not-a-uuid"
+      },
+      "expect": {
+        "status": 400,
+        "error": "preferred_account_not_found"
+      }
+    },
+    {
+      "id": "R16-marker-medium-absent",
+      "row": "R16",
+      "description": "A non-boolean marker with the fallback named and the medium absent",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": true,
+        "channelFallbackOptIn": "x"
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_channel_fallback_opt_in"
+      }
+    },
+    {
+      "id": "R17-update",
+      "row": "R17",
+      "description": "Absent fallback, no marker, over a stored false: 200, never 409",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "slack"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "slack",
+          "account": null,
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "slack",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R17-insert",
+      "row": "R17",
+      "description": "Absent fallback, no marker, no row: 200, fallback false",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "telegram",
+        "preferredAccountId": "@tg1"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "telegram",
+          "account": "@tg1",
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "telegram",
+          "preferredAccountId": "@tg1",
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "R53",
+      "row": "R53",
+      "description": "A null fallback without a medium",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "channelFallbackEnabled": null
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_channel_fallback_enabled"
+      }
+    },
+    {
+      "id": "R54",
+      "row": "R54",
+      "description": "A named invalid medium alone",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        }
+      ],
+      "body": {
+        "preferredMedium": "email"
+      },
+      "expect": {
+        "status": 400,
+        "error": "invalid_preferred_medium"
+      }
+    }
+  ]
+}
