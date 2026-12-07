@@ -1,6 +1,7 @@
 import { type DbClient, pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
+import { hostOwnsCommunicationChannel } from './communicationChannelReader.js'
 import { slackAuthTest, slackUsersInfoEmail } from './slackAuthTest.js'
 import type { ProviderTargetBindingInput } from './workflowApprovalMediumOperationalIdentityService.js'
 import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOperationalIdentityService.js'
@@ -87,7 +88,8 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * identity-only account lookup, the account's channel ref equal to the
  * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
- * (2b) a key blocked by a user or admin unlink, (3) an unmatched row of the
+ * (2b) a key blocked by a user or admin unlink, then the receiving channel's
+ * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) an unmatched row of the
  * receiving channel looked up in the last day, (4) the Slack email lookup and
  * match, (5) the access check for the receiving channel and the projection of
  * an account row for it.
@@ -143,7 +145,17 @@ export async function resolveExternalChannelSender(
   if (identityUserId) return finishResolve(input, deps, identityUserId, null)
   if (await isBlockedKey(pool, key)) return NOT_FOUND
   if (!channel) return NOT_FOUND
-
+  // The receiving channel must belong to the Host the caller named before any
+  // row of that channel is written or its credentials are read.
+  if (
+    !(await hostOwnsCommunicationChannel({
+      gateway: deps.gateway,
+      hostRef,
+      communicationChannelRef: channel.ref,
+    }))
+  ) {
+    return ACCESS_DENIED
+  }
   if (await countRecentUnmatchedSender(channel.ref, key)) return NOT_FOUND
 
   const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId)
