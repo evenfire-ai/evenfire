@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { config } from '../config'
-import type { SlackHandoffResponse, SlackMessageHandoff } from '../handoffServer'
+import type {
+  SlackEnrollmentHandoff,
+  SlackHandoffResponse,
+  SlackMessageHandoff,
+} from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
@@ -19,6 +23,8 @@ vi.hoisted(() => {
 const slackBoundary = vi.hoisted(() => ({
   generation: 0,
   authTest: null as null | (() => Promise<unknown>),
+  /** When set, `conversations.info` answers once this gate releases it. */
+  conversationsInfoGate: null as null | (() => Promise<void>),
   posts: [] as Array<{ generation: number; channel: string; text: string }>,
 }))
 
@@ -41,7 +47,10 @@ vi.mock('@slack/web-api', () => ({
       conversations: {
         history: vi.fn(async () => ({ ok: true, messages: [] })),
         replies: vi.fn(async () => ({ ok: true, messages: [] })),
-        info: vi.fn(async () => ({ ok: true, channel: {} })),
+        info: vi.fn(async () => {
+          if (slackBoundary.conversationsInfoGate) await slackBoundary.conversationsInfoGate()
+          return { ok: true, channel: { is_im: true, user: 'U0FIXTUREONE' } }
+        }),
         list: vi.fn(async () => ({ ok: true, channels: [] })),
       },
       users: { info: vi.fn(async () => ({ ok: true, user: { name: 'fixture-user' } })) },
@@ -465,8 +474,8 @@ describe('channel-reader hand-off dedupe and mention model', () => {
 // ---------------------------------------------------------------------------
 
 const S110_SEED = 1764110
-const S110_NUM_RUNS = 200
-const S110_MAX_COMMANDS = 40
+const S110_NUM_RUNS = 300
+const S110_MAX_COMMANDS = 50
 const S110_BASE_URL = ['http://mcp-host', 'test'].join('.')
 const S110_CHANNELS = ['slack-a', 'slack-b'] as const
 const S110_SENDERS = ['u1', 'u2'] as const
@@ -506,6 +515,23 @@ type S110Handoff = {
   authorizePendingAtAnswer?: boolean
 }
 
+const S110_ENROLLMENT_EVENT_IDS = ['e1', 'e2', null] as const
+type S110EnrollmentEventId = (typeof S110_ENROLLMENT_EVENT_IDS)[number]
+
+type S110Enrollment = {
+  seq: number
+  channel: S110Channel
+  eventId: S110EnrollmentEventId
+  /** Exact outside a rebuild; during one the adapter may or may not be rebuilt yet. */
+  expected: SlackHandoffResponse[]
+  duringRebuild: boolean
+  answer?: SlackHandoffResponse | { threw: string }
+}
+
+function s110EnrollmentKey(channel: S110Channel, eventId: string): string {
+  return `enrollment:channels/${channel}:slack:T0FIXTURE:D0FIXTURE:${eventId}`
+}
+
 type S110Model = {
   handoffs: S110Handoff[]
   /** Per conversation key: accepted hand-offs whose job has not ended. */
@@ -522,6 +548,7 @@ type S110Model = {
   armedHangs: Set<S110Sender>
   /** Conversation keys holding a job whose authorize never settles (R217). */
   hungKeys: Set<string>
+  enrollments: S110Enrollment[]
 }
 
 function s110EmptyModel(): S110Model {
@@ -535,6 +562,7 @@ function s110EmptyModel(): S110Model {
     adapters: new Map(S110_CHANNELS.map(channel => [channel, 'deliverable' as const])),
     armedHangs: new Set(),
     hungKeys: new Set(),
+    enrollments: [],
   }
 }
 
@@ -586,7 +614,18 @@ class S110Real {
   readonly authorizeCallsByMarkKey = new Map<string, number>()
   readonly createSeqs: number[] = []
   /** Commands run (not only drawn), per command kind. */
-  readonly commandsRun = { deliver: 0, restart: 0, resolveOne: 0, authorizeHang: 0 }
+  readonly commandsRun = {
+    deliver: 0,
+    restart: 0,
+    resolveOne: 0,
+    authorizeHang: 0,
+    enrollment: 0,
+  }
+  /** Confirm calls per enrollment key (K-101), and per nonce of an event-less hand-off. */
+  readonly confirmsByKey = new Map<string, number>()
+  readonly unkeyedConfirmNonces: string[] = []
+  /** The mark entry each keyed confirm saw, to check that X102 never replaced it (S-104). */
+  readonly markAtConfirm = new Map<string, unknown>()
   /** Jobs that ended without an authorize: skipped as processed or in flight. */
   skippedRepeats = 0
   private restartOutcome: S110RestartOutcome = 'ok'
@@ -726,7 +765,76 @@ class S110Real {
         s110JsonResponse(200, { success: true, status: 'completed', response: `reply ${seq}` })
       )
     }
+    if (url.pathname === '/v1/runtime/workflow-approval-mediums/link-sessions/confirm') {
+      const nonce = String(body.nonce)
+      const [, channel, eventId] = nonce.split(':') as [string, S110Channel, string]
+      if (eventId === 'none') {
+        this.unkeyedConfirmNonces.push(nonce)
+      } else {
+        const key = s110EnrollmentKey(channel, eventId)
+        const count = (this.confirmsByKey.get(key) ?? 0) + 1
+        this.confirmsByKey.set(key, count)
+        // The mark is written with no await before the confirm call.
+        const mark = (
+          this.reader as unknown as { processedProviderEvents: Map<string, unknown> }
+        ).processedProviderEvents.get(key)
+        if (!mark) this.violations.push(`confirm of ${key} without its mark`)
+        if (count === 1) this.markAtConfirm.set(key, mark)
+      }
+      return this.schedule(`confirm ${nonce}`, () => s110JsonResponse(200, { ok: true }))
+    }
     throw new Error(`unexpected mcp-host request ${url.pathname}`)
+  }
+
+  enroll(channel: S110Channel, eventId: S110EnrollmentEventId): void {
+    const model = this.model
+    const seq = model.enrollments.length
+    const unavailable: SlackHandoffResponse = {
+      ok: false,
+      status: 503,
+      error: 'slack_adapter_unavailable',
+    }
+    // Enrollment checks only that an adapter resolves (CR/main.ts handleSlackEnrollmentHandoff).
+    // During a rebuild the channel's adapter is set again once its connect ends.
+    const expected: SlackHandoffResponse[] = model.rebuilding
+      ? [{ ok: true }, unavailable]
+      : model.adapters.get(channel) === 'absent'
+        ? [unavailable]
+        : [{ ok: true }]
+    const enrollment: S110Enrollment = {
+      seq,
+      channel,
+      eventId,
+      expected,
+      duringRebuild: model.rebuilding,
+    }
+    model.enrollments.push(enrollment)
+    const request: SlackEnrollmentHandoff = {
+      kind: 'slack.enrollment',
+      nonce: `fixture-nonce-${seq}:${channel}:${eventId ?? 'none'}`,
+      providerUserId: S110_SLACK_USER_ID.u1,
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'D0FIXTURE',
+      providerChannelType: null,
+      providerChannelTitle: null,
+      ...(eventId ? { providerEventId: `slack:T0FIXTURE:D0FIXTURE:${eventId}` } : {}),
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: channel,
+      },
+    }
+    this.answers.push(
+      this.reader.handleSlackHandoff(request).then(
+        value => {
+          enrollment.answer = value
+        },
+        error => {
+          enrollment.answer = { threw: String(error) }
+        }
+      )
+    )
   }
 
   startRestart(outcome: S110RestartOutcome): void {
@@ -976,6 +1084,48 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       if (got !== want) violations.push(`authorize calls of ${markKey}: ${got}, expected ${want}`)
     }
   }
+  // Enrollment: K-101 and S-102 (one confirm per channel and event), L-103
+  // (a refused hand-off leaves no mark), S-104 second clause (X102 never
+  // replaces an entry), and one confirm per accepted event-less hand-off.
+  const marks = (real.reader as unknown as { processedProviderEvents: Map<string, unknown> })
+    .processedProviderEvents
+  for (const enrollment of model.enrollments) {
+    if (
+      !enrollment.expected.some(want => JSON.stringify(want) === JSON.stringify(enrollment.answer))
+    ) {
+      violations.push(
+        `enrollment ${enrollment.seq}: answered ${JSON.stringify(enrollment.answer)}, expected one of ${JSON.stringify(enrollment.expected)}`
+      )
+    }
+  }
+  for (const channel of S110_CHANNELS) {
+    for (const eventId of ['e1', 'e2'] as const) {
+      const key = s110EnrollmentKey(channel, eventId)
+      const ofKey = model.enrollments.filter(e => e.channel === channel && e.eventId === eventId)
+      const accepted = ofKey.filter(e => (e.answer as { ok?: boolean } | undefined)?.ok === true)
+      const confirms = real.confirmsByKey.get(key) ?? 0
+      if (confirms > 1) violations.push(`K-101: ${confirms} confirm calls of ${key}`)
+      if (accepted.length > 0 && confirms !== 1) {
+        violations.push(
+          `S-102: ${key} accepted ${accepted.length} times, confirmed ${confirms} times`
+        )
+      }
+      if (accepted.length === 0 && (confirms > 0 || marks.has(key))) {
+        violations.push(`L-103: ${key} only refused, yet confirmed ${confirms} times or marked`)
+      }
+      if (confirms === 1 && marks.get(key) !== real.markAtConfirm.get(key)) {
+        violations.push(`S-104: the mark of ${key} was replaced after its confirm`)
+      }
+    }
+  }
+  const acceptedUnkeyed = model.enrollments.filter(
+    e => e.eventId === null && (e.answer as { ok?: boolean } | undefined)?.ok === true
+  ).length
+  if (real.unkeyedConfirmNonces.length !== acceptedUnkeyed) {
+    violations.push(
+      `event-less enrollments: ${acceptedUnkeyed} accepted, ${real.unkeyedConfirmNonces.length} confirmed`
+    )
+  }
   // K-201: queue entries within the per-key and total bounds.
   let total = 0
   for (const [key, state] of real.internals.conversationQueues) {
@@ -1006,6 +1156,27 @@ class S110DeliverCommand implements fc.AsyncCommand<S110Model, S110Real> {
 
   toString(): string {
     return `SlackMessageHandoff(${this.channel},${this.sender},${this.eventId},chat)`
+  }
+}
+
+class S110EnrollmentCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  constructor(
+    private readonly channel: S110Channel,
+    private readonly eventId: S110EnrollmentEventId
+  ) {}
+
+  check(): boolean {
+    return true
+  }
+
+  async run(_model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.enrollment += 1
+    real.enroll(this.channel, this.eventId)
+    await s110Quiesce()
+  }
+
+  toString(): string {
+    return `EnrollmentHandoff(${this.channel},${this.eventId ?? 'none'})`
   }
 }
 
@@ -1070,7 +1241,13 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     let runs = 0
-    const commandCounts = { deliver: 0, restart: 0, resolveOne: 0, authorizeHang: 0 }
+    const commandCounts = {
+      deliver: 0,
+      restart: 0,
+      resolveOne: 0,
+      authorizeHang: 0,
+      enrollment: 0,
+    }
     const coverage = {
       runsWithHandoffDuringRebuild: 0,
       notDeliverable503: 0,
@@ -1082,6 +1259,8 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       restartsOk: 0,
       restartsConnectFails: 0,
       restartsResolverThrows: 0,
+      enrollmentEventsDeliveredTwice: 0,
+      enrollmentConfirms: 0,
     }
     try {
       await fc.assert(
@@ -1123,13 +1302,26 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                   sender =>
                     new S110AuthorizeHangCommand(sender) as fc.AsyncCommand<S110Model, S110Real>
                 ),
+              fc
+                .tuple(
+                  fc.constantFrom(...S110_CHANNELS),
+                  fc.constantFrom(...S110_ENROLLMENT_EVENT_IDS)
+                )
+                .map(
+                  args => new S110EnrollmentCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
+                ),
             ],
-            { maxCommands: S110_MAX_COMMANDS }
+            // Longer sequences, so a restart settles and hand-offs follow it.
+            { maxCommands: S110_MAX_COMMANDS, size: 'large' }
           ),
           async (s, commands) => {
             slackBoundary.generation = 0
             slackBoundary.authTest = null
             slackBoundary.posts.length = 0
+            // The enrollment block reads the conversation metadata (scheduled)
+            // between its accept and its mark.
+            slackBoundary.conversationsInfoGate = () =>
+              s.schedule(Promise.resolve(), 'conversations.info')
             const model = s110EmptyModel()
             const real = new S110Real(s, model)
             try {
@@ -1163,6 +1355,20 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.restartsConnectFails += model.restarts.filter(
               r => r.outcome === 'connectFails'
             ).length
+            coverage.enrollmentEventsDeliveredTwice += S110_CHANNELS.flatMap(channel =>
+              (['e1', 'e2'] as const).filter(
+                eventId =>
+                  model.enrollments.filter(
+                    e =>
+                      e.channel === channel &&
+                      e.eventId === eventId &&
+                      (e.answer as { ok?: boolean } | undefined)?.ok === true
+                  ).length >= 2
+              )
+            ).length
+            coverage.enrollmentConfirms +=
+              [...real.confirmsByKey.values()].reduce((sum, value) => sum + value, 0) +
+              real.unkeyedConfirmNonces.length
             coverage.restartsResolverThrows += model.restarts.filter(
               r => r.outcome === 'resolverThrows'
             ).length
@@ -1173,6 +1379,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
     } finally {
       config.devMode = savedDevMode
       slackBoundary.authTest = null
+      slackBoundary.conversationsInfoGate = null
       log.mockRestore()
       warn.mockRestore()
       error.mockRestore()
