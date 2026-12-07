@@ -833,6 +833,46 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(host.createCount).toBe(0)
   })
 
+  it('a failed workflow-result delivery posts its own text or logs, and writes no mark', async () => {
+    quietLogs()
+    const workflowRunId = '11111111-2222-4333-8444-555555555555'
+    const downloadPath = '/v1/runtime/workflow-results/latest'
+
+    // R126: a failed download posts the download's own failure text.
+    const failedDownload = harness()
+    failedDownload.host.workflowResult = async () => json(404, { error: 'run fixture not found' })
+    await expect(
+      failedDownload.reader.handleSlackHandoff({
+        ...slackHandoff('ev-download-404'),
+        workflowRunId,
+      })
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(failedDownload.host.count(downloadPath)).toBe(1)
+    expect(failedDownload.sent.map(reply => reply.content)).toEqual(['run fixture not found'])
+    expect(failedDownload.entries.size).toBe(0)
+
+    // R126: a delivery that throws is logged once; the branch is not enqueued
+    // and writes no mark.
+    const throwing = harness()
+    const error = vi.mocked(console.error)
+    error.mockClear()
+    vi.mocked(throwing.adapter.sendMessage).mockRejectedValueOnce(new Error('slack post fixture'))
+    await expect(
+      throwing.reader.handleSlackHandoff({
+        ...slackHandoff('ev-download-post-throws'),
+        workflowRunId,
+      })
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(throwing.host.count(downloadPath)).toBe(1)
+    expect(throwing.adapter.sendMessage).toHaveBeenCalledTimes(1)
+    expect(errorLines(error, 'slack_workflow_result_delivery_failed')).toHaveLength(1)
+    expect(throwing.entries.size).toBe(0)
+    expect(throwing.host.authorizeCount).toBe(0)
+    expect(throwing.host.createCount).toBe(0)
+  })
+
   it('a workflow-result hand-off without an adapter is refused', async () => {
     quietLogs()
     const workflowRunId = '11111111-2222-4333-8444-555555555555'
@@ -956,6 +996,25 @@ describe('Slack hand-offs that report their own failures', () => {
       expect(errorLines(error, 'slack_enrollment_handoff_failed')).toHaveLength(0)
       expect(unreachable.sent.map(reply => reply.content)).toEqual([ENROLLMENT_UNCONFIRMED])
     })
+  })
+
+  it('an enrollment reply that cannot be sent is only logged', async () => {
+    quietLogs()
+    const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
+    const { host, adapter, reader } = harness()
+    const error = vi.mocked(console.error)
+    error.mockClear()
+    vi.mocked(adapter.sendMessage).mockRejectedValueOnce(new Error('slack post fixture'))
+
+    // R137: the confirm succeeds, the reply send throws; the detached step
+    // logs once and the hand-off answer is unchanged.
+    await expect(reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({ ok: true })
+    await flush()
+    expect(host.count(confirmPath)).toBe(1)
+    expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(adapter.sendMessage).mock.calls[0]?.[1]).toBe('Slack identity confirmed.')
+    expect(errorLines(error, 'slack_enrollment_handoff_failed')).toHaveLength(1)
+    expect(errorLines(error, 'slack_enrollment_confirm_unanswered')).toHaveLength(0)
   })
 
   it('an unanswered enrollment confirm gets the neutral reply', async () => {
