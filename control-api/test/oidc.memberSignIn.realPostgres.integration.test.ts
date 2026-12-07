@@ -1248,9 +1248,15 @@ describeRealPostgres('OIDC member sign-in on real PostgreSQL', () => {
   it('refusals issue no session and write no link', async () => {
     const teamId = await seedTeam('refusal-team')
 
-    // no_account: an unknown address with a pending invitation.
+    // no_account: an unknown address whose only pending invitation is not a
+    // member invitation. A pending member invitation would create the account
+    // on this plain sign-in with a mailbox proof (spec §5.7).
     const unknownEmail = `${uniqueLabel('refused-unknown')}@fixture.test`
-    const unknownInvitation = await seedInvitation({ email: unknownEmail, teamId })
+    const unknownInvitation = await seedInvitation({
+      email: unknownEmail,
+      teamId,
+      purpose: 'admin_desktop_access',
+    })
     // account_disabled: a linked, retired member.
     const retiredSubject = uniqueLabel('refused-retired-subject')
     const retiredEmail = `${uniqueLabel('refused-retired')}@fixture.test`

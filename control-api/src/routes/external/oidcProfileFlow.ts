@@ -637,13 +637,16 @@ export function createExternalOidcProfileFlowRouter(
     }
     const member = { ...audit, userId: result.userId }
     if (result.created.account) {
-      // An account the invitation created while account creation is off says
-      // so. Never the invited address or the invitation token.
+      // An account an invitation created while account creation is off says
+      // so, and whether a plain sign-in (no invitation link) took the
+      // person's pending invitation. Never the invited address or the
+      // invitation token.
       logger.info(
         {
           event: 'oidc_member_account_created',
           ...member,
           ...(result.created.byInvitation ? { byInvitation: true } : {}),
+          ...(result.created.plainSignIn ? { plainSignIn: true } : {}),
         },
         'OIDC member account created'
       )

@@ -149,7 +149,8 @@ export function evaluateOidcEligibility(
  * present and exactly `true`. Entra's `xms_edov` attests only the email's
  * domain, so it never counts here, although `oidcEmailState` accepts it as a
  * verified email. A plain sign-in (no invitation link) needs this proof before
- * it may complete a restore a Control admin confirmed.
+ * it may complete a restore a Control admin confirmed, or, with account
+ * creation off, take the person's pending invitation to create the account.
  */
 export function oidcMailboxProof(proof: VerifiedOidcIdentityProof): boolean {
   const claim = observe(proof, 'email_verified')

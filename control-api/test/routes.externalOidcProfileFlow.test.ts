@@ -434,6 +434,50 @@ describe('Control API OIDC member sign-in completion', () => {
     )
   })
 
+  it('logs a plain sign-in invitation account with byInvitation and plainSignIn, and no email', async () => {
+    const signInMember = vi.fn().mockResolvedValue({
+      status: 'signed_in',
+      userId: 'user-plain',
+      token: 'session-token-fixture',
+      contract: 'v2',
+      created: { account: true, link: true, byInvitation: true, plainSignIn: true },
+      invitationsApplied: 1,
+    })
+    // A plain attempt: the proof carries no invitation context.
+    expect(proof).not.toHaveProperty('signInContext')
+    const app = appFor(
+      { completeIdentityProofAttempt: vi.fn().mockResolvedValue(proof) },
+      { memberSignIn: true, signInMember }
+    )
+
+    const response = await request(app)
+      .post(COMPLETE_PATH)
+      .set('x-request-id', 'request-fixture-plain')
+      .send(completeBody)
+
+    expect(response.status).toBe(200)
+    expect(response.body).toMatchObject({ outcome: 'member_signed_in', sessionContract: 'v2' })
+    const context = {
+      registrationId: provider.registrationId,
+      issuer: provider.issuer,
+      subjectFingerprint: expect.stringMatching(/^[0-9a-f]{16}$/),
+      userId: 'user-plain',
+      requestId: 'request-fixture-plain',
+    }
+    expect(flowLog.info.mock.calls.map(call => call[0])).toEqual([
+      {
+        event: 'oidc_member_account_created',
+        ...context,
+        byInvitation: true,
+        plainSignIn: true,
+      },
+      { event: 'oidc_member_link_created', ...context },
+      { event: 'oidc_member_invitation_applied', ...context, count: 1 },
+      { event: 'oidc_member_signed_in', ...context, sessionContract: 'v2' },
+    ])
+    expect(loggedText()).not.toMatch(/session-token-fixture|opaque-provider-subject|member@example/)
+  })
+
   it.each([
     ['invitation_link', 'invitation'],
     ['plain_sign_in', 'plain'],

@@ -775,7 +775,7 @@ describeRealPostgres(
         expect(await invitationStatus(reset.id)).toBe('pending')
       })
 
-      it('falls back to a plain attempt on a hub failure, which gets no exception', async () => {
+      it('falls back to a plain attempt on a hub failure, which creates the invited account only with email_verified true', async () => {
         const teamId = await seedTeam('hub-failure-team')
         const address = invitedAddress('hub-failure')
         const invitation = await seedInvitation({
@@ -785,23 +785,52 @@ describeRealPostgres(
         const flowToken = flowTokenFor(invitation)
         hub.failure = new MemberRegistrationUnavailableError('fixture: hub unreachable')
 
+        // Without a mailbox proof the plain attempt gets nothing: an
+        // unverified email is refused before any account is looked up.
+        const before = await watchedTables()
+        const unverified = await completeThroughRoute(
+          fake,
+          { ...claimsFor(address), email_verified: false },
+          { invitationToken: flowToken }
+        )
+        expect(await contextsOf(unverified.state)).toEqual([])
+        expect(unverified.completed.status).toBe(200)
+        expect(unverified.completed.body).toEqual({
+          outcome: 'refused',
+          memberAuthenticationActivated: true,
+          reason: 'email_unverified',
+        })
+        expect(await watchedTables()).toEqual(before)
+        expect(await userCount(address)).toBe(0)
+        expect(await invitationStatus(invitation.id)).toBe('pending')
+
+        // With email_verified true, the person's pending invitation creates
+        // the account on the plain attempt too (spec §5.7).
         const { completed, state } = await completeThroughRoute(fake, claimsFor(address), {
           invitationToken: flowToken,
         })
 
-        expect(validateRequests().map(entry => entry.body.token)).toEqual([flowToken])
+        expect(validateRequests().map(entry => entry.body.token)).toEqual([flowToken, flowToken])
         expect(await contextsOf(state)).toEqual([])
         expect(completed.status).toBe(200)
         expect(completed.body).toEqual({
-          outcome: 'refused',
+          outcome: 'member_signed_in',
           memberAuthenticationActivated: true,
-          reason: 'no_account',
+          token: expect.any(String),
+          sessionContract: expect.stringMatching(/^v[12]$/),
         })
-        expect(await userCount(address)).toBe(0)
-        expect(await invitationStatus(invitation.id)).toBe('pending')
+        expect(await userCount(address)).toBe(1)
+        expect(await invitationStatus(invitation.id)).toBe('accepted')
+        const memberships = await testPool.query<{ team_id: string; role: string }>(
+          `SELECT tm.team_id::text AS team_id, tm.role FROM team_members tm
+             JOIN users u ON u.id = tm.user_id
+            WHERE u.email = $1 AND tm.status = 'active'`,
+          [address]
+        )
+        expect(memberships.rows).toEqual([{ team_id: teamId, role: 'member' }])
       })
 
-      it('gives the 31st invitation attempt in a minute from one client a plain attempt, counted in Postgres', async () => {
+      it('gives the 31st invitation attempt in a minute from one client a plain attempt, counted in Postgres, which creates the invited account only with email_verified true', async () => {
         // One fixed window for all 31 requests (currentWindowStartMs).
         const leftInWindow = 60_000 - (Date.now() % 60_000)
         if (leftInWindow < 15_000) {
@@ -809,8 +838,9 @@ describeRealPostgres(
         }
         const windowStart = currentWindowStartMs()
         const teamId = await seedTeam('bucket-team')
+        const address = invitedAddress('bucket')
         const invitation = await seedInvitation({
-          email: invitedAddress('bucket'),
+          email: address,
           teams: [{ teamId, role: 'member' }],
         })
         const flowToken = flowTokenFor(invitation)
@@ -820,29 +850,39 @@ describeRealPostgres(
         app.use(express.json())
         app.use(createExternalOidcProfileFlowRouter())
         const begin = async (clientIp: string) => {
+          const browserBinding = randomBytes(32).toString('base64url')
           const response = await request(app)
             .post(ATTEMPTS_PATH)
             .set('x-external-client-ip', clientIp)
-            .send({
-              browserBinding: randomBytes(32).toString('base64url'),
-              invitationToken: flowToken,
-            })
+            .send({ browserBinding, invitationToken: flowToken })
           expect(response.status).toBe(200)
           expect(response.body).toEqual({
             authorizationUrl: expect.any(String),
             expiresAt: expect.any(String),
           })
-          return stateOf(response.body.authorizationUrl)
+          const authorizationUrl: string = response.body.authorizationUrl
+          return { state: stateOf(authorizationUrl), authorizationUrl, browserBinding }
+        }
+        /** Completes an attempt begun above through the same routes. */
+        const complete = async (
+          attempt: Awaited<ReturnType<typeof begin>>,
+          claims: FakeIdTokenClaims
+        ) => {
+          const callback = fake.authorize(attempt.authorizationUrl, claims)
+          expect(callback.state).toBe(attempt.state)
+          return request(app)
+            .post('/external/oidc/profile-flow/complete')
+            .send({ ...callback, browserBinding: attempt.browserBinding })
         }
 
-        const states: string[] = []
-        for (let index = 0; index < 31; index += 1) states.push(await begin('198.51.100.31'))
+        const attempts: Array<Awaited<ReturnType<typeof begin>>> = []
+        for (let index = 0; index < 31; index += 1) attempts.push(await begin('198.51.100.31'))
 
         expect(validateRequests()).toHaveLength(30)
-        for (const state of states.slice(0, 30)) {
-          expect(await contextsOf(state)).toHaveLength(1)
+        for (const attempt of attempts.slice(0, 30)) {
+          expect(await contextsOf(attempt.state)).toHaveLength(1)
         }
-        expect(await contextsOf(states[30]!)).toEqual([])
+        expect(await contextsOf(attempts[30]!.state)).toEqual([])
         const bucket = await testPool.query<{ count: number }>(
           `SELECT count FROM rate_limit_buckets WHERE bucket_key = $1 AND window_start_ms = $2`,
           [boundedBucketKey(`oidc-invitation-hub:${ipKeyGenerator('198.51.100.31')}`), windowStart]
@@ -852,9 +892,43 @@ describeRealPostgres(
         // Positive control: another client is still checked.
         const other = await begin('198.51.100.32')
         expect(validateRequests()).toHaveLength(31)
-        expect(await contextsOf(other)).toHaveLength(1)
+        expect(await contextsOf(other.state)).toHaveLength(1)
+        // A 32nd attempt from the first client is plain too.
+        const thirtySecond = await begin('198.51.100.31')
+        expect(validateRequests()).toHaveLength(31)
+        expect(await contextsOf(thirtySecond.state)).toEqual([])
         // Every request fell in the window the bucket was read for.
         expect(currentWindowStartMs()).toBe(windowStart)
+
+        // A plain attempt without a mailbox proof gets nothing: an unverified
+        // email is refused before any account is looked up.
+        const before = await watchedTables()
+        const unverified = await complete(thirtySecond, {
+          ...claimsFor(address),
+          email_verified: false,
+        })
+        expect(unverified.status).toBe(200)
+        expect(unverified.body).toEqual({
+          outcome: 'refused',
+          memberAuthenticationActivated: true,
+          reason: 'email_unverified',
+        })
+        expect(await watchedTables()).toEqual(before)
+        expect(await userCount(address)).toBe(0)
+        expect(await invitationStatus(invitation.id)).toBe('pending')
+
+        // With email_verified true, the 31st (plain) attempt creates the
+        // invited account from the person's pending invitation (spec §5.7).
+        const created = await complete(attempts[30]!, claimsFor(address))
+        expect(created.status).toBe(200)
+        expect(created.body).toEqual({
+          outcome: 'member_signed_in',
+          memberAuthenticationActivated: true,
+          token: expect.any(String),
+          sessionContract: expect.stringMatching(/^v[12]$/),
+        })
+        expect(await userCount(address)).toBe(1)
+        expect(await invitationStatus(invitation.id)).toBe('accepted')
       }, 60_000)
 
       it('refuses a provider email that is not the invited one, end to end, and writes nothing', async () => {

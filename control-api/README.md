@@ -339,8 +339,8 @@ Settings:
     `accounts.google.com` needs the `hd` required claim, so only `enabled`
     can turn creation on there.
 - `CONTROL_API_OIDC_NEW_MEMBER_TEAM_ID`: a team UUID that each account the
-  sign-in creates joins as a `member`. It is not applied to an account an
-  invitation link creates while account creation is off.
+  sign-in creates joins as a `member`. It is not applied to an account a
+  pending invitation creates while account creation is off.
 - Entra ID is an issuer on `login.microsoftonline.com`,
   `login.microsoftonline.us` or `login.partner.microsoftonline.cn`. It needs
   `CONTROL_API_OIDC_TENANT_ID` (a tenant GUID), and the issuer must be
@@ -435,12 +435,14 @@ Provider checklist:
   `OIDC endpoint does not match the pinned provider endpoint`.
 - **`email_verified`.** Know what your issuer's `email_verified` proves. A
   first sign-in with a verified email links to the existing account with that
-  address, or creates one where account creation is on or where an invitation
-  link to that address started the sign-in. OpenID Connect leaves how an
-  address is verified to the issuer.
+  address, or creates one where account creation is on. While it is off, an
+  account is created only for an address with a pending member invitation:
+  from that invitation's link, or from a plain sign-in when the issuer sends
+  `email_verified: true`. OpenID Connect leaves how an address is verified to
+  the issuer.
 - **New-member team.** Don't set one for an issuer that isn't bound to your
-  company: every account the sign-in creates joins that team, except one an
-  invitation link creates while account creation is off.
+  company: every account the sign-in creates joins that team, except one a
+  pending invitation creates while account creation is off.
 - **Okta groups.** Okta's org authorization server puts the groups claim in
   the ID token only when the `groups` scope is requested, and sign-in doesn't
   request it. Add the groups claim on a custom authorization server instead,
