@@ -477,9 +477,18 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     expect(refusals).toHaveLength(4)
   })
 
-  it('T35 (d): a binding without a ref keeps the base row check (refused without a row)', async () => {
+  it('a Slack button whose binding has no ref keeps the base row check: refused without a row, accepted with one', async () => {
     const s = scenario()
     const userId = await createUser()
+    // The access the decision needs, so the refusal below is caused by the
+    // missing account row alone.
+    await pool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, 'agent-a')`, [
+      userId,
+    ])
+    await pool.query(
+      `INSERT INTO user_workflow_triggers (user_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+      [userId, SANDBOX_NS]
+    )
     await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-CLICK' })
     const approvalRequestId = await createApproval({
       hostRef: s.hostRef,
@@ -501,6 +510,30 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
 
     expect(result).toEqual({ ok: false, status: 403, error: 'medium_identity_not_verified' })
     expect(eventResult).toBe('unverified_medium')
+
+    // The same click is accepted once an account row of that ref exists.
+    await createRow({
+      userId,
+      medium: 'slack',
+      workspaceId: s.workspaceId,
+      accountId: 'U-CLICK',
+      channelId: s.channelId,
+      ref: s.ref,
+    })
+    const accepted = await decide({
+      s,
+      approvalRequestId,
+      alias: aliasFor(s.ref),
+      claims: { ...claims, hostRefs: [s.hostRef, 'agent-a'] },
+      gateway: fakeSlackChannelCluster().gateway,
+    })
+
+    expect(accepted.result).toMatchObject({ ok: true })
+    expect(accepted.eventResult).toBe('decided')
+    const status = await pool.query(`SELECT status FROM workflow_approval_requests WHERE id = $1`, [
+      approvalRequestId,
+    ])
+    expect(status.rows[0].status).toBe('approved')
   })
 
   async function providerEventRows(providerEventId: string): Promise<number> {
