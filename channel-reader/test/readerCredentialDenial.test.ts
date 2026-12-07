@@ -217,12 +217,16 @@ describe('reader credential denial', () => {
     expect(telegramAdapterOf(reader, 'c2')).toBeDefined()
     expect(channelNames(reader)).toEqual(['c1', 'c2'])
 
+    // A third pass over the same view keeps the adapters: the retried swap completed.
     const connects = connectCalls()
     const disconnects = disconnectCalls()
+    const passes = loop.outcomes.length
+    fireWatch([c1, c2])
     await loop.cycle()
+    expect(loop.outcomes).toHaveLength(passes + 1)
+    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
     expect(connectCalls()).toBe(connects)
     expect(disconnectCalls()).toBe(disconnects)
-    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
     await loop.end()
   })
 
