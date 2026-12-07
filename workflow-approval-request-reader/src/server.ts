@@ -186,31 +186,30 @@ function writeJson(res: http.ServerResponse, status: number, body: unknown): voi
   res.end(JSON.stringify(body))
 }
 
-function peerKey(req: http.IncomingMessage): string {
-  const forwardedFor = String(req.headers['x-forwarded-for'] || '')
-    .split(',')[0]
-    .trim()
-  return forwardedFor || req.socket.remoteAddress || 'unknown'
-}
-
-function rateLimitAllowed(
-  cfg: typeof config,
-  req: http.IncomingMessage,
-  medium: string,
-  targetId: string | null
-): boolean {
+/**
+ * Consumes one request from the bucket of `key` and answers whether the request is within
+ * the budget. The caller builds the key from an authenticated provider result only, so no
+ * bucket is written for a request that did not authenticate. Expired buckets are deleted
+ * first, in the same synchronous step: the map holds one entry per key consumed within the
+ * last window.
+ */
+function rateLimitAllowed(cfg: typeof config, key: string): boolean {
   const now = Date.now()
-  const key =
-    (medium === 'slack' || medium === 'teams') && targetId
-      ? `${medium}:${targetId}`
-      : `${medium}:${peerKey(req)}`
+  pruneExpiredRateLimitBuckets(cfg, now)
   const bucket = rateLimitBuckets.get(key)
-  if (!bucket || now - bucket.windowStartedAt >= cfg.rateLimitWindowMs) {
+  if (!bucket) {
     rateLimitBuckets.set(key, { windowStartedAt: now, count: 1 })
     return true
   }
   bucket.count += 1
   return bucket.count <= cfg.rateLimitMaxRequests
+}
+
+/** Deletes every bucket whose window has ended. */
+function pruneExpiredRateLimitBuckets(cfg: typeof config, now: number): void {
+  for (const [key, bucket] of rateLimitBuckets) {
+    if (now - bucket.windowStartedAt >= cfg.rateLimitWindowMs) rateLimitBuckets.delete(key)
+  }
 }
 
 function safeEqual(a: string, b: string): boolean {
@@ -905,21 +904,6 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, 404, { error: 'medium_disabled' })
         return
       }
-      // A Slack request consumes its target's bucket after authentication, once, and only
-      // where the reader acts on it (`slackRateLimited`). Other media are counted here.
-      if (medium !== 'slack' && !rateLimitAllowed(cfg, req, medium, targetId)) {
-        writeJson(res, 429, { error: 'rate_limited' })
-        return
-      }
-      // Consumes the Slack target's bucket and, when it is spent, answers 429. Called once
-      // per request, right before a handoff or a decision submission, after the dedupe
-      // decision and before its entry is written, so a refused request writes no entry.
-      const slackRateLimited = (): boolean => {
-        if (rateLimitAllowed(cfg, req, medium, targetId)) return false
-        writeJson(res, 429, { error: 'rate_limited' })
-        return true
-      }
-
       stage = 'body'
       const rawBody = await readBody(req)
       stage = 'provider_auth'
@@ -940,6 +924,34 @@ export function createServer(cfg = config): http.Server {
       if (!auth.ok) {
         writeJson(res, auth.status, { error: auth.error })
         return
+      }
+      // No request consumes a rate-limit bucket before it authenticates. A Teams or
+      // Telegram request consumes once, here, whatever the reader then does with it. Its
+      // key is the Teams target that resolved and authenticated, or the medium for
+      // Telegram, whose single webhook secret names no target.
+      if (medium === 'teams' || medium === 'telegram') {
+        let rateLimitKey: string
+        if (medium === 'teams' && auth.teamsTarget) {
+          rateLimitKey = `teams:${auth.teamsTarget.targetId}`
+        } else if (medium === 'telegram') {
+          rateLimitKey = 'telegram'
+        } else {
+          throw new Error('rate_limit_key_without_authenticated_target')
+        }
+        if (!rateLimitAllowed(cfg, rateLimitKey)) {
+          writeJson(res, 429, { error: 'rate_limited' })
+          return
+        }
+      }
+      // A Slack request consumes its target's bucket after authentication, once, and only
+      // where the reader acts on it: right before a handoff or a decision submission,
+      // after the dedupe decision and before its entry is written, so a refused request
+      // writes no entry. Answers 429 when the bucket is spent.
+      const slackRateLimited = (): boolean => {
+        if (!auth.slackTarget) throw new Error('slack_rate_limit_without_authenticated_target')
+        if (rateLimitAllowed(cfg, `slack:${auth.slackTarget.targetId}`)) return false
+        writeJson(res, 429, { error: 'rate_limited' })
+        return true
       }
       // Read once for every Slack request, before any dedupe mark, limiter or handoff.
       let slackRetryNum = 0
