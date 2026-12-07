@@ -489,6 +489,11 @@ describe('CronScheduler — setTimeout overflow guard', () => {
     // re-enter scheduleJob via relay but still not execute
     vi.advanceTimersByTime(25 * 24 * 60 * 60 * 1000) // 25 days
     expect(handler).not.toHaveBeenCalled()
+
+    vi.advanceTimersByTime(job!.nextRun!.getTime() - Date.now())
+
+    expect(handler).toHaveBeenCalledTimes(1)
+    expect(queue.enqueue).toHaveBeenCalledTimes(1)
   })
 })
 
