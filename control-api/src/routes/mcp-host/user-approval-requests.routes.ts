@@ -320,7 +320,9 @@ function parseProviderIdentityFromBody(
   }
 
   const identity = providerIdentity as Record<string, unknown>
-  const medium = typeof identity.medium === 'string' ? identity.medium : ''
+  // The routes that read this value and the services they call compare the
+  // trimmed, lower-case medium, so the body's spelling is reduced to it once.
+  const medium = typeof identity.medium === 'string' ? identity.medium.trim().toLowerCase() : ''
   const providerUserId = typeof identity.providerUserId === 'string' ? identity.providerUserId : ''
   const providerWorkspaceId =
     typeof identity.providerWorkspaceId === 'string' ? identity.providerWorkspaceId : null

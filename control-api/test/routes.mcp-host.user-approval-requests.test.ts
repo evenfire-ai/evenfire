@@ -1341,6 +1341,40 @@ describe('User Approval Request Routes', () => {
       expect(call.caller.scopes).toContain('workflow:approval:decide')
     })
 
+    it('passes a non-canonical medium spelling to the provider decision in lower case', async () => {
+      const token = issueProviderDecisionControlToken()
+      vi.mocked(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).mockResolvedValueOnce({ ok: true, duplicate: false } as never)
+
+      const res = await request(app)
+        .post(`/api/v1/workflow-approvals/${APPROVAL_ID}/provider-decision`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          decision: 'approve',
+          providerIdentity: {
+            medium: 'Slack',
+            providerUserId: 'U123',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'C123',
+            providerEventId: 'slack:T123:C123:1700000001.000001',
+          },
+        })
+
+      expect(res.status).toBe(200)
+      expect(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mediumIdentity: expect.objectContaining({
+            medium: 'slack',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'C123',
+          }),
+        })
+      )
+    })
+
     it('preserves the Figure D providerTarget.communicationChannelAlias (D1 STRICT bind)', async () => {
       // Regression: parseProviderTarget dropped communicationChannelAlias (it
       // only parsed hostRef/ns/name/botId/botUsername). A Figure D telegram
@@ -1561,6 +1595,132 @@ describe('User Approval Request Routes', () => {
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).not.toHaveBeenCalled()
     })
+
+    it.each(['Telegram', ' telegram '])(
+      'runs the Telegram channel checks for a non-canonical medium spelling (%s)',
+      async medium => {
+        const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        vi.mocked(
+          workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+        ).mockResolvedValueOnce({
+          id: 'medium-account-1',
+          userId: '00000000-0000-4000-8000-000000000001',
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerWorkspaceId: null,
+          providerChannelId: 'tg-chat-1',
+          disabledAt: null,
+        })
+        vi.mocked(
+          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
+        ).mockResolvedValue(false)
+
+        const res = await request(app)
+          .post('/api/v1/workflow-approval-mediums/resolve')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            providerIdentity: {
+              medium,
+              providerUserId: '123456',
+              providerChannelId: 'tg-chat-1',
+              providerChannelType: 'private',
+              providerTarget: {
+                hostRef: 'agent-a',
+                communicationChannelNamespace: 'channels',
+                communicationChannelName: 'agent-a-telegram',
+              },
+            },
+          })
+
+        expect(res.status).toBe(403)
+        expect(res.body.error).toBe('communication_channel_access_denied')
+        expect(
+          workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+        ).toHaveBeenCalledWith(expect.objectContaining({ medium: 'telegram' }), undefined, {
+          channelBinding: 'identity-only',
+        })
+        expect(
+          workflowApprovalTelegramChannelGateService.verifyTelegramOperationalChannelBinding
+        ).toHaveBeenCalledTimes(1)
+        expect(
+          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
+        ).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('runs the Slack sender checks for an upper-case slack medium', async () => {
+      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      vi.mocked(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).mockResolvedValueOnce({
+        id: 'medium-account-2',
+        userId: '00000000-0000-4000-8000-000000000002',
+        medium: 'slack',
+        providerUserId: 'U123',
+        providerWorkspaceId: 'T123',
+        providerChannelId: 'C123',
+        communicationChannelRef: 'channels/agent-a-slack',
+        displayName: null,
+        disabledAt: null,
+      })
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/resolve')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          providerIdentity: {
+            medium: 'SLACK',
+            providerUserId: 'U123',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'C123',
+          },
+        })
+
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'communication_channel_access_denied' })
+      expect(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).toHaveBeenCalledTimes(1)
+      expect(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          medium: 'slack',
+          providerUserId: 'U123',
+          providerWorkspaceId: 'T123',
+          providerChannelId: 'C123',
+        }),
+        undefined,
+        { channelBinding: 'identity-only' }
+      )
+    })
+
+    it.each([
+      [' SLACK ', 'slack workspace identity is required'],
+      ['Teams', 'teams tenant identity is required'],
+    ])(
+      'rejects a non-canonical %s medium without a workspace or tenant before any lookup',
+      async (medium, error) => {
+        const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+
+        const res = await request(app)
+          .post('/api/v1/workflow-approval-mediums/resolve')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            providerIdentity: {
+              medium,
+              providerUserId: 'U123',
+              providerChannelId: 'C123',
+            },
+          })
+
+        expect(res.status).toBe(400)
+        expect(res.body).toEqual({ error })
+        expect(
+          workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+        ).not.toHaveBeenCalled()
+      }
+    )
 
     it('keeps counting in process memory when the Postgres limiter cannot count, and answers 429 over the limit', async () => {
       // The db mock has no rateLimitPool, so every checkAndIncrement reports
@@ -1874,6 +2034,34 @@ describe('User Approval Request Routes', () => {
         .post('/api/v1/workflow-approvals/pending/resolve')
         .set('Authorization', `Bearer ${auth}`)
         .send({ recipeName: RECIPE, providerIdentity })
+
+      expect(res.status).toBe(200)
+      expect(res.body.approvalRequestId).toBe(APPROVAL_ID)
+      expect(
+        notificationDeliveryQueueService.resolvePendingWorkflowApprovalDelivery
+      ).toHaveBeenCalledWith({
+        medium: 'telegram',
+        providerUserId: '123456',
+        providerWorkspaceId: null,
+        providerChannelId: 'telegram-chat-1',
+        hostRef: SANDBOX_CALLER,
+        recipeName: RECIPE,
+      })
+    })
+
+    it('passes a non-canonical medium spelling to pending resolution in lower case', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      vi.mocked(
+        notificationDeliveryQueueService.resolvePendingWorkflowApprovalDelivery
+      ).mockResolvedValueOnce({
+        status: 'found',
+        approvalRequestId: APPROVAL_ID,
+      })
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approvals/pending/resolve')
+        .set('Authorization', `Bearer ${auth}`)
+        .send({ recipeName: RECIPE, providerIdentity: { ...providerIdentity, medium: 'Telegram' } })
 
       expect(res.status).toBe(200)
       expect(res.body.approvalRequestId).toBe(APPROVAL_ID)
