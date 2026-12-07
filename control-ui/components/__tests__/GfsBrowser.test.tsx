@@ -316,7 +316,7 @@ function listedFile(resourceId: string, name: string) {
 type ShareLinksRoute =
   | { base: string; allowLocalOnly?: boolean; answerAfter?: Promise<void> }
   | { networkError: true }
-  | { status: 401 }
+  | { status: 401 | 404 }
   | { neverAnswers: true }
 
 /**
@@ -341,9 +341,9 @@ function serveShareLinks(route: ShareLinksRoute): void {
           )
         })
       }
-      if ('status' in route) {
-        return new Response(JSON.stringify({ error: 'unauthorized' }), { status: route.status })
-      }
+      // Status only: the copy flow branches on the status alone, so a body
+      // would only stand in for a producer this test cannot load.
+      if ('status' in route) return new Response(null, { status: route.status })
       await route.answerAfter
       const result = linksToHttp(
         url.searchParams.get('uri') ?? undefined,
@@ -4147,17 +4147,18 @@ describe('GfsBrowser', () => {
       expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
     })
 
-    it('copies the gfs:// ID when control-api rejects the URI (400)', async () => {
-      // A non-canonical rid is the shape the route answers `uri_invalid` for.
-      const legacy = child('legacy.md', 'file', 7)
-      serveShareLinks({ base: PROFILE_UI_BASE })
+    it('copies the gfs:// ID when control-api answers with any other non-2xx (404)', async () => {
+      // A control-api deployed before the links route answers 404 for it, which
+      // is reachable while control-ui rolls out first.
+      serveShareLinks({ status: 404 })
       const writeText = stubClipboard()
-      renderWithRoot([legacy])
+      renderWithRoot([report])
 
-      await copyLinkOf('legacy.md')
+      await copyLinkOf('report.md')
 
       expect(await screen.findByText('EvenDrive ID copied.')).toBeTruthy()
-      expect(writeText).toHaveBeenCalledWith(legacy.gfsUri)
+      expect(writeText).toHaveBeenCalledTimes(1)
+      expect(writeText).toHaveBeenCalledWith(report.gfsUri)
       expect(screen.queryByText('EvenDrive link copied.')).toBeNull()
     })
 
