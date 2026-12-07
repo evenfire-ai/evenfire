@@ -105,6 +105,7 @@ describe('workflow.run.completed notification delivery', () => {
             },
           ],
         ],
+        runId: 'delivery-1',
       }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-1', {
@@ -195,7 +196,7 @@ describe('workflow.run.completed notification delivery', () => {
       '<@U123> Workflow due-diligence finished with status Failed.',
       undefined,
       undefined,
-      undefined
+      { runId: 'delivery-2' }
     )
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith('delivery-2', {
       medium: 'slack',

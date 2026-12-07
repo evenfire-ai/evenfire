@@ -397,12 +397,13 @@ export interface SendMessageOptions {
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
   /**
-   * Task id of a run. With it the Slack and Telegram adapters throw where they
-   * would otherwise return quietly: a disconnected client, an unresolved Slack
-   * channel, or a Slack post that returns no message timestamp. A failed
-   * document upload is still logged and not thrown; a failed Telegram image
-   * send throws, as on `dev`, and Teams and email do not read it. It is also
-   * stamped on Slack API error logs.
+   * The task id of a run, or the id of a workflow notification delivery. With
+   * it the Slack and Telegram adapters throw where they would otherwise return
+   * quietly: a disconnected client, an unresolved Slack channel, or a Slack
+   * post that returns no message timestamp. A failed document upload is still
+   * logged and not thrown; a failed Telegram image send throws, as on `dev`,
+   * and Teams and email do not read it. It is also stamped on Slack API error
+   * logs as `taskId`, so for a delivery that field carries the delivery id.
    */
   runId?: string
   teamsActions?: Array<{

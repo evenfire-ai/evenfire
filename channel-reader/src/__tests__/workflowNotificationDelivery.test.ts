@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
+import { TelegramAdapter } from '../channels/telegram'
 import type {
   ApprovalRequestedNotificationDelivery,
   NotificationDelivery,
@@ -203,7 +204,7 @@ describe('WorkflowApprovalCoordinator â€” plugin_workload_sdk.notification pollâ
       'Follow up\nLead is due today',
       undefined,
       undefined,
-      undefined
+      { runId: 'sdk-delivery-1' }
     )
     // The ack that the terminal-service fix now actually matches in the DB.
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledWith(
@@ -231,6 +232,34 @@ describe('WorkflowApprovalCoordinator â€” plugin_workload_sdk.notification pollâ
 
     await coordinator.pollNotifications()
 
+    expect(notificationDeliveryClient.fail).toHaveBeenCalledWith(
+      'sdk-delivery-1',
+      expect.objectContaining({ medium: 'telegram', hostRef: 'agent-a' })
+    )
+    expect(notificationDeliveryClient.acknowledge).not.toHaveBeenCalled()
+  })
+
+  it('A09: records a failure, not an ack, when the Telegram bot is not connected', async () => {
+    // A real adapter that was never connected: its bot is null, as after the
+    // long-poll stops. Without a runId it would return quietly.
+    const telegram = new TelegramAdapter()
+    const sendMessage = vi.spyOn(telegram, 'sendMessage')
+    const { coordinator, notificationDeliveryClient } = coordinatorFor({
+      delivery: sdkDelivery(),
+      medium: 'telegram',
+      adapter: telegram,
+    })
+
+    await coordinator.pollNotifications()
+
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    expect(sendMessage).toHaveBeenCalledWith(
+      '424242',
+      'Follow up\nLead is due today',
+      undefined,
+      undefined,
+      expect.objectContaining({ runId: 'sdk-delivery-1' })
+    )
     expect(notificationDeliveryClient.fail).toHaveBeenCalledWith(
       'sdk-delivery-1',
       expect.objectContaining({ medium: 'telegram', hostRef: 'agent-a' })
@@ -555,7 +584,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
       'Follow up\nLead is due today',
       undefined,
       undefined,
-      undefined
+      { runId: 'sdk-delivery-1' }
     )
     expect(first.sendMessage).not.toHaveBeenCalled()
     expect(fallback.sendMessage).not.toHaveBeenCalled()
@@ -586,6 +615,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
             },
           ],
         ],
+        runId: 'delivery-1',
       }
     )
     expect(String(telegram.sendMessage.mock.calls[0]?.[1] || '')).not.toContain('Desktop')
@@ -634,6 +664,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
             },
           ],
         ],
+        runId: 'delivery-1',
       }
     )
   })
@@ -671,6 +702,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
             },
           ],
         ],
+        runId: 'delivery-1',
       }
     )
   })
@@ -722,6 +754,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
             ],
           },
         ],
+        runId: 'delivery-1',
       }
     )
   })
@@ -759,6 +792,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
         teamsActions: [
           { title: 'Download result', value: `workflow_result_run:${WORKFLOW_RUN_ID}` },
         ],
+        runId: 'delivery-1',
       }
     )
   })
@@ -793,7 +827,7 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
       'Verified user Workflow due-diligence-package completed.',
       'root-post-1',
       undefined,
-      undefined
+      { runId: 'delivery-1' }
     )
   })
 

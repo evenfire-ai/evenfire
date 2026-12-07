@@ -295,12 +295,15 @@ export class WorkflowApprovalCoordinator {
         communicationChannelRef: `${channelRef.namespace}/${channelRef.name}`,
       })
       const teamsThreadTarget = this.teamsThreadTarget(delivery, channelRef)
+      // The delivery id as runId makes the Slack and Telegram adapters throw on
+      // a send that did not happen (a disconnected bot or client), so the
+      // catch below records fail() instead of acknowledging it.
       await adapter.sendMessage(
         teamsThreadTarget?.conversationId ?? delivery.providerChannelId,
         message.content,
         teamsThreadTarget?.replyToMessageId,
         undefined,
-        message.sendOptions
+        { ...message.sendOptions, runId: delivery.id }
       )
       if (delivery.eventType === 'approval.requested') {
         this.pendingWorkflowApprovals.track(delivery)

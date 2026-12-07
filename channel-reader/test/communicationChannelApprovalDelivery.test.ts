@@ -156,6 +156,7 @@ describe('CommunicationChannel approval delivery path', () => {
               },
             ],
           ],
+          runId: 'delivery-1',
         },
       },
     ])
