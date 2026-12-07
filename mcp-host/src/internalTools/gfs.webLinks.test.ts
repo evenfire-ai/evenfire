@@ -270,7 +270,7 @@ function tools(
   const all = [
     ...buildGfsReadTools(client, { referencedFiles: new Map(), webLinkBase, ...workspace }),
     ...buildGfsWriteTools(client, { webLinkBase }),
-    ...buildGfsAttachmentSaveTools(client, [attachment], { webLinkBase }),
+    ...buildGfsAttachmentSaveTools(client, [attachment], undefined, { webLinkBase }),
     ...buildGfsCopyTools(client, { webLinkBase }),
   ]
   return new Map(all.map(tool => [tool.name, tool]))
