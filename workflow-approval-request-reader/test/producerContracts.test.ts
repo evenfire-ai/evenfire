@@ -240,6 +240,11 @@ describe('bodies exchanged with the real producers and consumers', () => {
         readerUrl.port = String((reader.address() as AddressInfo).port)
         readerUrl.pathname = `/webhooks/slack/${encodeURIComponent('slack:target-a')}`
 
+        // The fixture is signed at a fixed time, and control-api (and its fake) refuses a
+        // timestamp more than 300 s from now before any other work. Put the clock at the
+        // fixture's signing time so the shared request stays byte-for-byte unchanged.
+        vi.useFakeTimers({ toFake: ['Date'] })
+        vi.setSystemTime(Number(fixture.timestamp) * 1000)
         const response = await fetch(readerUrl, {
           method: 'POST',
           headers: {
@@ -270,6 +275,7 @@ describe('bodies exchanged with the real producers and consumers', () => {
           },
         ])
       } finally {
+        vi.useRealTimers()
         reader.closeAllConnections()
         await new Promise<void>(resolve => reader.close(() => resolve()))
         await controlApi.close()
