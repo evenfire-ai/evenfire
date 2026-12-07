@@ -325,16 +325,20 @@ else
   fail "counter roots in the real tree with a version the check cannot order: $unorderable"
 fi
 
-# The CI steps: in the job the dev ruleset requires, with no filter that could skip them, exactly
-# these commands with no key that softens them, on the merge result, and with history enough to
-# read HEAD^1. Depth comes from the workflow, so the clone below proves it. The job's other steps
-# are not pinned: one inserted before these can still change what they see.
+# The CI steps: in the job the dev ruleset requires, on pull requests and on dev's merge queue,
+# with no filter that could skip them, exactly these commands with no key that softens them, on
+# the merge result, and with history enough to read HEAD^1. Depth comes from the workflow, so the
+# clone below proves it. The job's other steps are not pinned: one inserted before these can
+# still change what they see.
 # shellcheck disable=SC2016 # Ruby source.
 if depth="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   doc = YAML.load_file(ARGV.fetch(0))
   # YAML 1.1 reads the bare key `on` as true.
   triggers = doc.fetch(true)
   abort("pull_request has a filter: #{triggers["pull_request"]}") unless triggers.key?("pull_request") && triggers["pull_request"].nil?
+  # The queue merges only when the required checks report on the queued merge result, the
+  # commit dev moves to. Without this trigger a counter change in a queued entry goes unseen there.
+  abort("merge_group is missing or has a filter: #{triggers["merge_group"]}") unless triggers.key?("merge_group") && triggers["merge_group"].nil?
   # These two reach every step from the top of the file: a shell or a BASH_ENV could soften them.
   %w[defaults env].each { |key| abort("the workflow sets #{key}: #{doc[key]}") if doc.key?(key) }
   check = "node scripts/release/validate-release-version-bumps.mjs --previous HEAD^1 --all-services"
@@ -356,7 +360,8 @@ if depth="$(RUBYOPT=--disable=gems ruby -ryaml -e '
   pin = steps.index { |s| s["run"] == own_test }
   node = steps.index { |s| s["uses"].to_s.start_with?("actions/setup-node@") }
   abort("setup-node must come before both steps") unless node && node < gate && node < pin
-  wanted = "github.event_name == \x27pull_request\x27 && github.base_ref == \x27dev\x27"
+  wanted = "(github.event_name == \x27pull_request\x27 && github.base_ref == \x27dev\x27) || " \
+    "(github.event_name == \x27merge_group\x27 && github.event.merge_group.base_ref == \x27refs/heads/dev\x27)"
   [gate, pin, node].each { |i| abort("step #{i} runs on: #{steps[i]["if"]}") unless steps[i]["if"] == wanted }
   # Exactly these keys: continue-on-error, shell, env or working-directory could soften them.
   [gate, pin].each { |i| abort("step #{i} has other keys: #{steps[i].keys}") unless steps[i].keys.sort == %w[if name run] }
@@ -380,6 +385,25 @@ else
   fail "ci-public.yml: $depth"
 fi
 
+# Shell script syntax part 1/3 runs the script against the base of the event: the pull
+# request's base, the merge queue's base, or the commit before a push. A merge group has neither
+# of the other two, so without its base the script reads an empty --previous and skips.
+# shellcheck disable=SC2016 # Ruby source.
+if pin_output="$(RUBYOPT=--disable=gems ruby -ryaml -e '
+  steps = YAML.load_file(ARGV.fetch(0)).fetch("jobs").fetch("shell-syntax-part-1").fetch("steps")
+  wanted = "node scripts/release/validate-release-version-bumps.mjs --previous " \
+    "\"${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}\""
+  found = steps.select { |s| s["run"].to_s.include?("validate-release-version-bumps.mjs") }
+  runs = found.map { |s| s["run"] }
+  abort("shell-syntax runs #{runs}, want [#{wanted}]") unless runs == [wanted]
+  # Exactly these keys: if or continue-on-error could skip or soften it on a merge group.
+  abort("the step has other keys: #{found[0].keys}") unless found[0].keys.sort == %w[name run]
+' "$REPO_ROOT/.github/workflows/ci-public.yml" 2>&1)"; then
+  pass
+else
+  fail "ci-public.yml shell-syntax: $pin_output"
+fi
+
 printf 'validate-release-version-bumps: %d checks, %d failed\n' "$TESTS_RUN" "$TESTS_FAILED"
-[ "$TESTS_RUN" -eq 33 ] || { echo "FAIL: expected 33 checks, ran $TESTS_RUN" >&2; exit 1; }
+[ "$TESTS_RUN" -eq 34 ] || { echo "FAIL: expected 34 checks, ran $TESTS_RUN" >&2; exit 1; }
 [ "$TESTS_FAILED" -eq 0 ]

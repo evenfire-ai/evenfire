@@ -249,6 +249,13 @@ export MINIKUBE_DOCKER_BUILDX_PLUGIN="$BIN_DIR/docker-buildx-fixture"
 export MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS=3
 export MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=3
 export MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS=3
+# The cases that keep an image inventory (FAKE_DOCKER_IMAGE_STATE) start one
+# node process per fake docker build, images or inspect call. That takes about
+# 80 ms, but on a host that is also running minikube profiles a single call
+# stalled past the 3 s bound above, which is sized for the timeout cases. Those
+# cases test no timeout, so they use the default of
+# scripts/minikube/docker-cli-env.sh instead.
+STATEFUL_FAKE_DOCKER_TIMEOUT_SECONDS=30
 export MINIKUBE_DOCKER_HEARTBEAT_SECONDS=1
 export MINIKUBE_DOCKER_KILL_GRACE_SECONDS=1
 export MINIKUBE_DOCKER_START_PROBE_TIMEOUT_SECONDS=2
@@ -499,6 +506,8 @@ assert_package_version_reaches_the_build() {
   local fixture="$TMP_DIR/service-version-repo/repo" output="$TMP_DIR/service-version.out"
   local package_dir="tests/e2e/fixtures/codex-subscription/approved-tools-workflow"
   local state="$TMP_DIR/service-version-state.json" revision version selector
+  local MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS="$STATEFUL_FAKE_DOCKER_TIMEOUT_SECONDS"
+  local MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS="$STATEFUL_FAKE_DOCKER_TIMEOUT_SECONDS"
   prepare_fixture_repo "$fixture"
   fixture="$PREPARED_FIXTURE_REPO"
   mkdir -p "$fixture/scripts/ci" "$fixture/$package_dir"
@@ -532,6 +541,8 @@ assert_sequential_build_manifest_provenance() {
   local fixture="$TMP_DIR/provenance-repo/repo" output="$TMP_DIR/provenance.out"
   local state="$TMP_DIR/image-state.json" baseline="$TMP_DIR/provenance-baseline.json"
   local manifest revision_before revision_after selector scenario operation status
+  local MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS="$STATEFUL_FAKE_DOCKER_TIMEOUT_SECONDS"
+  local MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS="$STATEFUL_FAKE_DOCKER_TIMEOUT_SECONDS"
   prepare_fixture_repo "$fixture"
   manifest="$fixture/deploy/minikube/.image-manifest.json"
   mkdir -p "$fixture/codex-llm-proxy"
