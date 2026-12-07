@@ -1,6 +1,6 @@
 {
   "name": "clerum-host-context-controller",
-  "version": "0.1.490",
+  "version": "0.1.491",
   "description": "Host Context Controller - provides McpServer CRDs to mcp-host via REST API",
   "main": "dist/main.js",
   "engines": {
@@ -34,6 +34,7 @@
   "devDependencies": {
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^20.10.0",
+    "fast-check": "^4.9.0",
     "ts-node": "^10.9.2",
     "typescript": "^5.3.0",
     "vitest": "^4.0.18",
