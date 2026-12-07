@@ -10,7 +10,8 @@
  * The Slack boundary is the real `SlackAdapter` whose `WebClient` is routed to
  * a local listener (precedent `slackClientRequestErrors.test.ts`), so the
  * adapters are built by the real `initializeAdapters()` and survive a
- * `restart()`. The mcp-host boundary is an rpc fake.
+ * `restart()`. The mcp-host boundary is the global `fetch`, answered by
+ * `FakeMcpHost`; `RPCClient` is real (precedent `handoffOutcome.test.ts`).
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import http from 'node:http'
@@ -20,8 +21,8 @@ import { TeamsAdapter } from '../channels/teams'
 import { config } from '../config'
 import type { ResolvedCredentials } from '../credentials'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
-import { ChannelReader, type ChannelReaderOptions } from '../main'
-import type { MessageResponse } from '../rpcClient'
+import { ChannelReader } from '../main'
+import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../types'
 
 vi.hoisted(() => {
@@ -114,40 +115,67 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
-const completedResponse: MessageResponse = {
-  success: true,
-  status: 'completed',
-  response: 'fixture reply',
+const MCP_HOST_BASE_URL = `http://${['mcp-host', 'test'].join('.')}`
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
 }
 
-function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
-  return {
-    healthCheck: vi.fn(async () => true),
-    sendMessage: vi.fn(async () => completedResponse),
-    getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
-    getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true as const })),
-    sendDenial: vi.fn(async () => ({ success: true as const })),
-    sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
-    resolveWorkflowApproval: vi.fn(async () => null),
-    fetchDeliveries: vi.fn(async () => []),
-    acknowledge: vi.fn(async () => undefined),
-    fail: vi.fn(async () => undefined),
-    confirmTelegramChallenge: vi.fn(async () => ({
-      ok: true as const,
-      accountId: 'account-1',
-      userEmail: 'user@example.com',
-    })),
-    getCronResults: vi.fn(async () => []),
-    acknowledgeCronResult: vi.fn(async () => undefined),
-    authorizeProviderMessage: vi.fn(async () => ({ authorized: true })),
-    ingestChannelAttachment: vi.fn(async meta => ({
-      ok: true as const,
-      attachmentId: `att-${meta.messageId}`,
-      fileReference: { name: 'report.pdf' },
-      expiresAt: '2026-12-31T00:00:00.000Z',
-    })),
+/** The mcp-host HTTP boundary: every `fetch` of the real `RPCClient` lands here. */
+class FakeMcpHost {
+  readonly requests: Array<{ path: string; body: unknown }> = []
+
+  readonly fetch = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined
+    this.requests.push({ path: url.pathname, body })
+    switch (url.pathname) {
+      case '/v1/runtime/provider-messages/authorize':
+        return json(200, { authorized: true })
+      case '/v1/runtime/messages':
+        return json(200, { success: true, status: 'completed', response: 'fixture reply' })
+      case '/v1/runtime/channel-attachments/ingest':
+        return json(200, {
+          ok: true,
+          attachmentId: `att-${this.count(url.pathname)}`,
+          fileReference: { name: 'report.pdf' },
+          expiresAt: '2026-12-31T00:00:00.000Z',
+        })
+    }
+    throw new Error(`unexpected mcp-host request ${url.pathname}`)
+  })
+
+  count(path: string): number {
+    return this.requests.filter(request => request.path === path).length
   }
+
+  get authorizeCount(): number {
+    return this.count('/v1/runtime/provider-messages/authorize')
+  }
+
+  get createCount(): number {
+    return this.count('/v1/runtime/messages')
+  }
+
+  get ingestCount(): number {
+    return this.count('/v1/runtime/channel-attachments/ingest')
+  }
+
+  get createBodies(): unknown[] {
+    return this.requests
+      .filter(request => request.path === '/v1/runtime/messages')
+      .map(request => request.body)
+  }
+}
+
+/** A real `RPCClient` whose `fetch` is answered by a `FakeMcpHost`. */
+function mcpHost(): { rpc: RPCClient; host: FakeMcpHost } {
+  const host = new FakeMcpHost()
+  vi.stubGlobal('fetch', host.fetch)
+  return { rpc: new RPCClient(MCP_HOST_BASE_URL), host }
 }
 
 function slackChannel(name: string): CommunicationChannelCRD {
@@ -277,6 +305,7 @@ function quietConsole(): { log: ReturnType<typeof vi.spyOn> } {
 }
 
 afterEach(() => {
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
   slackApi.url = ''
 })
@@ -308,7 +337,7 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
     config.devMode = false
     try {
       const channels = [slackChannel('slack-a')]
-      const rpc = rpcClient()
+      const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
@@ -340,7 +369,7 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
       const queues = internals(reader).conversationQueues
       expect(queues.size).toBe(1)
       expect([...queues.values()][0]?.running).toBe(true)
-      expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
+      expect(host.authorizeCount).toBe(0)
       expect(downloadAttachment).not.toHaveBeenCalled()
 
       releaseSecondAuthTest.resolve()
@@ -351,17 +380,15 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
       expect(rebuilt).toBeInstanceOf(SlackAdapter)
       expect(rebuilt).not.toBe(adapterBefore)
       expect(api.authTests).toEqual([SLACK_TOKEN_A, SLACK_TOKEN_A])
-      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+      expect(host.authorizeCount).toBe(1)
       expect(downloadAttachment).toHaveBeenCalledTimes(1)
       expect(downloadAttachment.mock.contexts[0]).toBe(rebuilt)
-      expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
-      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-      const created = vi.mocked(rpc.sendMessage).mock.calls[0]![0]
+      expect(host.ingestCount).toBe(1)
+      expect(host.createCount).toBe(1)
+      const created = host.createBodies[0] as { channelAttachmentIds?: string[] }
       // The created message carries the ingested file.
-      expect(created.channelAttachmentIds).toEqual([expect.stringMatching(/^att-/)])
-      expect(JSON.stringify(vi.mocked(rpc.sendMessage).mock.calls)).not.toContain(
-        'channel_attachment_ingest_unavailable'
-      )
+      expect(created.channelAttachmentIds).toEqual(['att-1'])
+      expect(JSON.stringify(host.requests)).not.toContain('channel_attachment_ingest_unavailable')
       expect(sendMessage.mock.calls.length).toBeGreaterThanOrEqual(1)
       for (const context of sendMessage.mock.contexts) {
         expect(context).toBe(rebuilt)
@@ -392,7 +419,7 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
           ? { teamsAppPassword: ['fixture', 'teams', 'secret'].join('-') }
           : { slackBotToken: SLACK_TOKEN_A }
       })
-      const rpc = rpcClient()
+      const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
@@ -428,8 +455,8 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
         expect(result).toEqual({ type: 'return', value: undefined })
       }
       expect(internals(reader).conversationQueues.size).toBe(0)
-      expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
-      expect(rpc.sendMessage).not.toHaveBeenCalled()
+      expect(host.authorizeCount).toBe(0)
+      expect(host.createCount).toBe(0)
       expect(api.authTests).toEqual([SLACK_TOKEN_A])
     } finally {
       config.devMode = savedDevMode
@@ -444,7 +471,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
     const api = await startSlackApi(() => AUTH_INVALID)
     const canDeliver = vi.spyOn(SlackAdapter.prototype, 'canDeliver')
     try {
-      const rpc = rpcClient()
+      const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
@@ -472,8 +499,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       expect(canDeliver.mock.contexts).toEqual([adapter, adapter])
       expect(canDeliver.mock.results.map(result => result.value)).toEqual([false, false])
       expect(internals(reader).conversationQueues.size).toBe(0)
-      expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
-      expect(rpc.sendMessage).not.toHaveBeenCalled()
+      expect(host.authorizeCount).toBe(0)
+      expect(host.createCount).toBe(0)
     } finally {
       await api.close()
     }
@@ -487,7 +514,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
     config.devMode = false
     try {
       const channels = [slackChannel('slack-a')]
-      const rpc = rpcClient()
+      const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
@@ -517,8 +544,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       expect(canDeliver.mock.contexts[0]).toBe(rebuilt)
       expect(canDeliver.mock.results[0]?.value).toBe(false)
       expect(internals(reader).conversationQueues.size).toBe(0)
-      expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
-      expect(rpc.sendMessage).not.toHaveBeenCalled()
+      expect(host.authorizeCount).toBe(0)
+      expect(host.createCount).toBe(0)
     } finally {
       config.devMode = savedDevMode
       await api.close()
@@ -532,7 +559,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
     const api = await startSlackApi(token => (token === SLACK_TOKEN_A ? AUTH_OK : AUTH_INVALID))
     const canDeliver = vi.spyOn(SlackAdapter.prototype, 'canDeliver')
     try {
-      const rpc = rpcClient()
+      const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
@@ -563,8 +590,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       expect(canDeliver.mock.contexts).not.toContain(defaultAdapter)
       expect(canDeliver.mock.results[0]?.value).toBe(false)
       expect(internals(reader).conversationQueues.size).toBe(0)
-      expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
-      expect(rpc.sendMessage).not.toHaveBeenCalled()
+      expect(host.authorizeCount).toBe(0)
+      expect(host.createCount).toBe(0)
       // The default adapter could have delivered: no fallback to it.
       expect(defaultAdapter!.canDeliver!()).toBe(true)
     } finally {
@@ -575,7 +602,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
   it('case 4 (R232) · a Teams adapter with a whitespace-only password gets 503', async () => {
     quietConsole()
     const canDeliver = vi.spyOn(TeamsAdapter.prototype, 'canDeliver')
-    const rpc = rpcClient()
+    const { rpc, host } = mcpHost()
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
@@ -600,8 +627,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
     expect(canDeliver.mock.contexts[0]).toBe(adapter)
     expect(canDeliver.mock.results[0]?.value).toBe(false)
     expect(internals(reader).conversationQueues.size).toBe(0)
-    expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
-    expect(rpc.sendMessage).not.toHaveBeenCalled()
+    expect(host.authorizeCount).toBe(0)
+    expect(host.createCount).toBe(0)
   })
 
   it('case 5 · positive control: an adapter whose connect succeeded takes the hand-off', async () => {
@@ -612,7 +639,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       .spyOn(SlackAdapter.prototype, 'sendMessage')
       .mockResolvedValue('1764500000.000300')
     try {
-      const rpc = rpcClient()
+      const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
@@ -637,8 +664,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       expect(canDeliver).toHaveBeenCalledTimes(1)
       expect(canDeliver.mock.contexts[0]).toBe(adapter)
       expect(canDeliver.mock.results[0]?.value).toBe(true)
-      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
-      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(host.authorizeCount).toBe(1)
+      expect(host.createCount).toBe(1)
       expect(sendMessage).toHaveBeenCalledTimes(1)
       expect(sendMessage.mock.contexts[0]).toBe(adapter)
     } finally {
