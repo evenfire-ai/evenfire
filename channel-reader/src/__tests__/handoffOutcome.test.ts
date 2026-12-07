@@ -117,6 +117,7 @@ function harness(options: { withAdapter?: boolean } = {}) {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async (channelId: string, content: string, replyTo?: string) => {
       sent.push({ channelId, content, replyTo })
@@ -132,12 +133,118 @@ function harness(options: { withAdapter?: boolean } = {}) {
     notificationDeliveryClient: null,
     adapters: options.withAdapter === false ? new Map() : new Map([['slack', adapter]]),
   })
-  const entries = (
-    reader as unknown as {
-      processedProviderEvents: Map<string, { seenAt: number; state: string }>
-    }
-  ).processedProviderEvents
-  return { host, sent, ephemeral, adapter, reader, entries }
+  return { host, sent, ephemeral, adapter, reader, entries: processedEntries(reader) }
+}
+
+/** The reader's provider-event marks: one `{seenAt}` per processed event. */
+function processedEntries(reader: ChannelReader): Map<string, { seenAt: number }> {
+  return (reader as unknown as { processedProviderEvents: Map<string, { seenAt: number }> })
+    .processedProviderEvents
+}
+
+async function flush(): Promise<void> {
+  for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve))
+}
+
+/**
+ * Resolves to the promise's value when it settles within a few event-loop
+ * turns, else to 'pending'. A hand-off that answers before its job runs
+ * settles; one that waits for the job does not.
+ */
+async function settledSoon<T>(promise: Promise<T>): Promise<T | 'pending'> {
+  return Promise.race([promise, flush().then(() => 'pending' as const)])
+}
+
+function teamsHandoff(eventId = 'activity-1', content = 'hello'): TeamsMessageHandoff {
+  return {
+    kind: 'teams.message',
+    content,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: '19:channel-1@thread.tacv2',
+    providerConversationId: '19:channel-1@thread.tacv2;messageid=post-1',
+    providerReplyToMessageId: 'post-1',
+    providerChannelType: 'channel',
+    providerEventId: `teams:tenant-1:post-1:${eventId}`,
+    providerMessageId: eventId,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'teams-a',
+    },
+  }
+}
+
+function telegramMessage(messageId = '9001', content = 'list workflows'): Message {
+  return {
+    channelType: 'telegram',
+    channelId: '424242',
+    sender: '123456',
+    content,
+    timestamp: new Date('2026-05-28T10:00:00.000Z'),
+    messageId,
+    providerIdentity: {
+      medium: 'telegram',
+      providerUserId: '123456',
+      providerChannelId: '424242',
+      providerEventId: `telegram:424242:${messageId}`,
+    },
+  }
+}
+
+function fakeAdapter(channelType: 'teams' | 'telegram'): ChannelAdapter {
+  return {
+    channelType,
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => `${channelType}-sent`),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
+
+/** A reader whose only adapter is a Teams fake, on the given mcp-host fake. */
+function teamsReader(host: FakeMcpHost) {
+  vi.stubGlobal('fetch', host.fetch)
+  const adapter = fakeAdapter('teams')
+  const reader = new ChannelReader({
+    rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+    notificationDeliveryClient: null,
+    adapters: new Map([['teams', adapter]]),
+  })
+  return { adapter, reader, entries: processedEntries(reader) }
+}
+
+/**
+ * A reader that reads Telegram messages through `pollCycle` from a Telegram
+ * adapter fake whose `fetchMessages` returns `polled()` on every cycle.
+ */
+function telegramPollReader(host: FakeMcpHost, polled: () => Message[]) {
+  vi.stubGlobal('fetch', host.fetch)
+  const adapter = fakeAdapter('telegram')
+  adapter.fetchMessages = vi.fn(async () => polled())
+  const reader = new ChannelReader({
+    rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+    notificationDeliveryClient: null,
+    adapters: new Map([['telegram', adapter]]),
+    channels: [
+      {
+        name: 'telegram-a',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'test-host',
+          telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
+        },
+      },
+    ],
+  })
+  const pollOnce = async (): Promise<void> => {
+    await reader.pollCycle()
+    await reader.flushConversationQueues()
+  }
+  return { adapter, reader, entries: processedEntries(reader), pollOnce }
 }
 
 function slackHandoff(eventId: string, content = 'hello bot'): SlackMessageHandoff {
@@ -194,386 +301,491 @@ function quietLogs(): void {
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
 }
 
-describe('Slack hand-off outcomes', () => {
-  it('definitive outcomes answer ok and mark done', async () => {
-    quietLogs()
+const UNABLE_TO_PROCESS = (message: string): string =>
+  `Unable to process your request right now (${message}). Please try again shortly.`
+const NO_PENDING_APPROVAL =
+  'No pending approval found. Send a message first that triggers a tool requiring approval.'
+const APPROVED = 'Approved. Processing...'
+const CLICK_TOKEN = 'clickfixturetok1'
+const TOOL_APPROVAL_UNCONFIRMED =
+  'I could not confirm whether your choice was applied. If this task continues or ' +
+  'finishes here, it was applied. If it is still waiting for approval, choose again.'
 
-    // R44: an unresolved sender gets one notice; the attempt is definitive.
-    const unresolved = harness()
-    unresolved.host.authorize = async () => json(200, { authorized: false, reason: 'unresolved' })
-    await expect(
-      unresolved.reader.handleSlackHandoff(slackHandoff('ev-unresolved'))
-    ).resolves.toEqual({ ok: true })
-    expect(unresolved.ephemeral).toHaveLength(1)
-    expect(unresolved.ephemeral[0]?.userId).toBe('U0FIXTUREUSER')
-    expect(unresolved.entries.get(entryKey('ev-unresolved'))?.state).toBe('done')
-    expect(unresolved.host.authorizeCount).toBe(1)
-    expect(unresolved.host.createCount).toBe(0)
-    // The done entry skips a repeat without another authorization.
-    await expect(
-      unresolved.reader.handleSlackHandoff(slackHandoff('ev-unresolved'))
-    ).resolves.toEqual({ ok: true })
-    expect(unresolved.host.authorizeCount).toBe(1)
-    expect(unresolved.ephemeral).toHaveLength(1)
+type ReaderInternals = {
+  pendingApprovals: Map<string, Record<string, unknown>>
+  slackMessageFromHandoff: (handoff: SlackMessageHandoff) => Message | null
+  teamsMessageFromHandoff: (handoff: TeamsMessageHandoff) => Message | null
+  pendingApprovalKey: (msg: Message) => string
+}
 
-    // R45: another unauthorized reason is definitive and sends no notice.
-    const notLinked = harness()
-    notLinked.host.authorize = async () => json(200, { authorized: false, reason: 'not_linked' })
-    await expect(notLinked.reader.handleSlackHandoff(slackHandoff('ev-other'))).resolves.toEqual({
-      ok: true,
-    })
-    expect(notLinked.entries.get(entryKey('ev-other'))?.state).toBe('done')
-    expect(notLinked.host.authorizeCount).toBe(1)
-    expect(notLinked.ephemeral).toHaveLength(0)
+/**
+ * Stores the pending approval a tool prompt in `original`'s conversation
+ * leaves behind, under the key the reader itself derives for it.
+ */
+function storePendingApprovalFor(
+  reader: ChannelReader,
+  original: Message,
+  overrides: Record<string, unknown> = {}
+): void {
+  const internals = reader as unknown as ReaderInternals
+  internals.pendingApprovals.set(internals.pendingApprovalKey(original), {
+    taskId: 'task-fixture',
+    requestId: 'request-fixture',
+    userId: original.sender,
+    channelType: original.channelType,
+    channelId: original.channelId,
+    originalMessage: original,
+    createdAt: new Date(),
+    actionToken: CLICK_TOKEN,
+    ...overrides,
+  })
+}
 
-    // R47: a 400 create is definitive.
-    const refused = harness()
-    refused.host.create = async () => json(400, { error: 'invalid_message' })
-    await expect(refused.reader.handleSlackHandoff(slackHandoff('ev-create-400'))).resolves.toEqual(
-      {
-        ok: true,
+/** Stores the pending approval of a Slack tool prompt in the fixture conversation. */
+function storePendingApproval(reader: ChannelReader, overrides: Record<string, unknown> = {}) {
+  const original = (reader as unknown as ReaderInternals).slackMessageFromHandoff(
+    slackHandoff('ev-prompt', 'run the tool')
+  )
+  if (!original) throw new Error('fixture prompt is not a valid Slack hand-off')
+  storePendingApprovalFor(reader, original, overrides)
+}
+
+function pendingCount(reader: ChannelReader): number {
+  return (reader as unknown as ReaderInternals).pendingApprovals.size
+}
+
+const unreachable = async (): Promise<Response> => {
+  throw new TypeError('fetch failed', {
+    cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
+  })
+}
+
+describe('Slack hand-offs are answered at enqueue', () => {
+  // S201 (R201): the answer is written when the message is queued, before its
+  // job authorizes or creates anything.
+  it.each([
+    ['slack.message', 'slack.attachment-message.v1'],
+    ['slack.attachment-message.v1', 'slack.message'],
+  ] as const)(
+    'a Slack message hand-off is answered at enqueue, before its job (%s, then %s)',
+    async (firstKind, secondKind) => {
+      quietLogs()
+      const { host, reader } = harness()
+      const gate = deferred<void>()
+      host.authorize = async () => {
+        await gate.promise
+        return json(200, { authorized: true })
       }
-    )
-    expect(refused.entries.get(entryKey('ev-create-400'))?.state).toBe('done')
-    expect(refused.host.authorizeCount).toBe(1)
-    expect(refused.host.createCount).toBe(1)
-    expect(refused.host.requests.find(r => r.path === '/v1/runtime/messages')?.async).toBe(true)
-  })
 
-  it('an overlapping attempt is refused in flight', async () => {
-    quietLogs()
-    const { host, reader, entries } = harness()
-    const authorization = deferred<Response>()
-    host.authorize = () => authorization.promise
+      // Case 1: an idle conversation key. The hand-off answers while its
+      // authorize call is still pending.
+      const first = await settledSoon(
+        reader.handleSlackHandoff({ ...slackHandoff('ev-enqueue-1'), kind: firstKind })
+      )
+      expect(first).toEqual({ ok: true })
+      expect(host.authorizeCount).toBe(1)
+      expect(host.createCount).toBe(0)
 
-    // Handoff 1 owns the entry and waits on its authorization.
-    const first = reader.handleSlackHandoff(slackHandoff('ev-overlap'))
-    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('in_flight')
-    const ownerEntry = entries.get(entryKey('ev-overlap'))
+      // Case 2: a second message of the same sender while the first job holds
+      // the key. It answers at once and its job has not started.
+      const second = await settledSoon(
+        reader.handleSlackHandoff({ ...slackHandoff('ev-enqueue-2'), kind: secondKind })
+      )
+      expect(second).toEqual({ ok: true })
+      expect(host.authorizeCount).toBe(1)
+      expect(host.createCount).toBe(0)
 
-    // R53: handoff 2 for the same key is refused while handoff 1 runs.
-    await expect(reader.handleSlackHandoff(slackHandoff('ev-overlap'))).resolves.toEqual({
-      ok: false,
-      status: 503,
-      error: 'provider_event_in_flight',
-    })
-    // R82: the refused message left the owner's entry as it was.
-    expect(entries.get(entryKey('ev-overlap'))).toBe(ownerEntry)
-    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('in_flight')
-
-    // R82: handoff 3 is refused again; the entry stays in flight.
-    await expect(reader.handleSlackHandoff(slackHandoff('ev-overlap'))).resolves.toEqual({
-      ok: false,
-      status: 503,
-      error: 'provider_event_in_flight',
-    })
-    expect(entries.get(entryKey('ev-overlap'))).toBe(ownerEntry)
-    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('in_flight')
-    expect(host.authorizeCount).toBe(1)
-    expect(host.createCount).toBe(0)
-
-    // Handoff 1's authorization resolves: it alone creates, answers ok, and settles done.
-    authorization.resolve(json(200, { authorized: true }))
-    await expect(first).resolves.toEqual({ ok: true })
-    expect(host.authorizeCount).toBe(1)
-    expect(host.createCount).toBe(1)
-    expect(entries.get(entryKey('ev-overlap'))?.state).toBe('done')
-  })
+      gate.resolve()
+      await reader.flushConversationQueues()
+      // Liveness witness: both jobs ran, one after the other, and each created once.
+      expect(host.authorizeCount).toBe(2)
+      expect(host.createCount).toBe(2)
+    }
+  )
 })
 
-describe('Slack hand-off transient outcomes', () => {
-  const undecidedAuthorizations: Array<[string, () => Promise<Response>]> = [
-    // R41/R150: a retryable non-ok answer, even with a well-formed body.
-    ['retryable non-ok answer', async () => json(503, { authorized: false, reason: 'unresolved' })],
-    // R42: a throw, the 15 s timeout and an unparsable 200 body.
+describe('authorization outcomes inside the job', () => {
+  type Column = {
+    handOff: () => Promise<unknown>
+    /** Replies and notices sent, by every send path the column uses. */
+    replies: () => string[]
+    marks: () => number
+  }
+
+  function slackColumn(host: FakeMcpHost): Column {
+    const h = harness()
+    vi.stubGlobal('fetch', host.fetch)
+    return {
+      handOff: async () => {
+        const answer = await h.reader.handleSlackHandoff(slackHandoff('ev-authorize'))
+        await h.reader.flushConversationQueues()
+        return answer
+      },
+      replies: () => [...h.sent.map(s => s.content), ...h.ephemeral.map(e => e.content)],
+      marks: () => h.entries.size,
+    }
+  }
+
+  function teamsColumn(host: FakeMcpHost): Column {
+    const t = teamsReader(host)
+    return {
+      handOff: async () => {
+        const answer = await t.reader.handleTeamsHandoff(teamsHandoff('activity-authorize'))
+        await t.reader.flushConversationQueues()
+        return answer
+      },
+      replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+      marks: () => t.entries.size,
+    }
+  }
+
+  function telegramColumn(host: FakeMcpHost): Column {
+    const t = telegramPollReader(host, () => [telegramMessage('9001')])
+    return {
+      handOff: async () => {
+        await t.pollOnce()
+        return { ok: true }
+      },
+      replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+      marks: () => t.entries.size,
+    }
+  }
+
+  const columns: Array<[string, (host: FakeMcpHost) => Column]> = [
+    ['Slack hand-off', slackColumn],
+    ['Teams hand-off', teamsColumn],
+    ['Telegram poll', telegramColumn],
+  ]
+
+  const undecided: Array<[string, () => Promise<Response>]> = [
+    // R203: authorize did not decide.
     [
-      'request throw',
+      'fetch rejects',
       async () => {
         throw new TypeError('fetch failed')
       },
     ],
     [
-      'timeout',
+      'the 15 s bound',
       async () => {
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       },
     ],
-    ['unparsable 200', async () => new Response('not json', { status: 200 })],
-    // R43: mcp-host's own undecided answer.
-    ['mcp-host error reason', async () => json(200, { authorized: false, reason: 'error' })],
+    ['an unparsable body', async () => new Response('not json', { status: 200 })],
+    ['200 reason error', async () => json(200, { authorized: false, reason: 'error' })],
+    ...[429, 502, 503, 504].map(
+      status =>
+        [`${status}`, async () => json(status, { error: 'unavailable' })] as [
+          string,
+          () => Promise<Response>,
+        ]
+    ),
+    // R204: a refusal status is no decision either.
+    ...[400, 401, 403, 500, 501].map(
+      status =>
+        [`${status}`, async () => json(status, { error: 'refused' })] as [
+          string,
+          () => Promise<Response>,
+        ]
+    ),
+    ['a 200 body with no recognized field', async () => json(200, {})],
   ]
 
-  it.each(undecidedAuthorizations)(
-    'transient authorization and create outcomes release the mark (%s)',
-    async (_case, undecided) => {
-      quietLogs()
-      const { host, ephemeral, reader, entries } = harness()
-      host.authorize = undecided
+  const rows = columns.flatMap(([column, build]) =>
+    undecided.map(([row, answer]) => [column, row, build, answer] as const)
+  )
 
-      await expect(reader.handleSlackHandoff(slackHandoff('ev-undecided'))).resolves.toEqual({
-        ok: false,
-        status: 503,
-        error: 'transient',
-      })
+  // S202 (R203, R204): no mark and no reply, so the next delivery authorizes again.
+  it.each(rows)(
+    'an undecided or refused authorization ends the job with no mark and no reply (%s, %s)',
+    async (_column, _row, build, answer) => {
+      quietLogs()
+      const host = new FakeMcpHost()
+      host.authorize = answer
+      const column = build(host)
+
+      await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(1)
-      expect(entries.has(entryKey('ev-undecided'))).toBe(false)
-      expect(ephemeral).toHaveLength(0)
       expect(host.createCount).toBe(0)
+      expect(column.replies()).toEqual([])
+      expect(column.marks()).toBe(0)
 
-      // Slack's retry of the same event is authorized again and runs.
-      host.authorize = async () => json(200, { authorized: true })
-      await expect(reader.handleSlackHandoff(slackHandoff('ev-undecided'))).resolves.toEqual({
-        ok: true,
-      })
+      // The same event again: no mark held it, so it is authorized again.
+      await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(2)
-      expect(host.createCount).toBe(1)
-      expect(entries.get(entryKey('ev-undecided'))?.state).toBe('done')
-      expect(ephemeral).toHaveLength(0)
+      expect(host.createCount).toBe(0)
+      expect(column.replies()).toEqual([])
     }
   )
-})
 
-describe('Slack hand-off transient create outcomes', () => {
-  // R46: a retryable create failure leaves no task, so Slack's retry may create one.
-  it.each([429, 502, 503, 504])(
-    'transient authorization and create outcomes release the mark (create %i)',
-    async status => {
+  // S202 (R110), the table's last row: an unresolved sender is a decision. The
+  // event is marked and the notice is sent once (Slack sends it as an
+  // ephemeral message, Teams and Telegram with sendMessage).
+  it.each(columns)(
+    'an undecided or refused authorization ends the job with no mark and no reply (%s, unresolved: marked, one notice)',
+    async (_column, build) => {
       quietLogs()
-      const { host, ephemeral, reader, entries } = harness()
-      host.create = async () => json(status, { error: 'unavailable' })
+      const host = new FakeMcpHost()
+      host.authorize = async () => json(200, { authorized: false, reason: 'unresolved' })
+      const column = build(host)
 
-      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
-        ok: false,
-        status: 503,
-        error: 'transient',
-      })
+      await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(1)
-      expect(host.createCount).toBe(1)
-      expect(entries.has(entryKey('ev-create'))).toBe(false)
-      expect(ephemeral).toHaveLength(0)
+      expect(column.replies()).toHaveLength(1)
+      expect(column.marks()).toBe(1)
 
-      // Slack's retry is authorized and created again.
-      host.create = async () => json(200, { success: true, status: 'completed', response: 'done' })
-      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
-        ok: true,
-      })
-      expect(host.authorizeCount).toBe(2)
-      expect(host.createCount).toBe(2)
-      expect(entries.get(entryKey('ev-create'))?.state).toBe('done')
+      await expect(column.handOff()).resolves.toEqual({ ok: true })
+      expect(host.authorizeCount).toBe(1)
+      expect(host.createCount).toBe(0)
+      expect(column.replies()).toHaveLength(1)
     }
   )
 })
 
-describe('transient outcomes on the other callers', () => {
-  function teamsHandoff(): TeamsMessageHandoff {
-    return {
-      kind: 'teams.message',
-      content: 'hello',
-      providerUserId: 'teams-user-1',
-      providerWorkspaceId: 'tenant-1',
-      providerChannelId: '19:channel-1@thread.tacv2',
-      providerConversationId: '19:channel-1@thread.tacv2;messageid=post-1',
-      providerReplyToMessageId: 'post-1',
-      providerChannelType: 'channel',
-      providerEventId: 'teams:tenant-1:post-1:activity-1',
-      providerMessageId: 'activity-1',
-      serviceUrl: 'https://smba.trafficmanager.net/amer/',
-      providerTarget: {
-        hostRef: 'test-host',
-        communicationChannelNamespace: 'channels',
-        communicationChannelName: 'teams-a',
-      },
-    }
+describe('create outcomes inside the job', () => {
+  type CreateRow = {
+    name: string
+    create: () => Promise<Response>
+    reply: string
+    marked: boolean
   }
 
-  function telegramMessage(): Message {
-    return {
-      channelType: 'telegram',
-      channelId: '424242',
-      sender: '123456',
-      content: 'list workflows',
-      timestamp: new Date('2026-05-28T10:00:00.000Z'),
-      messageId: '9001',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9001',
+  const httpRows: CreateRow[] = [429, 502, 503, 504, 400, 401, 404, 500].map(status => ({
+    name: `${status}`,
+    create: async () => json(status, { error: 'unavailable' }),
+    reply: UNABLE_TO_PROCESS(`HTTP ${status}: `),
+    marked: false,
+  }))
+
+  const rows: CreateRow[] = [
+    // R205: every failed create is retryable.
+    ...httpRows,
+    {
+      name: 'a fetch throw',
+      create: async () => {
+        throw new TypeError('fetch failed')
       },
-    }
-  }
+      reply: UNABLE_TO_PROCESS('fetch failed'),
+      marked: false,
+    },
+    {
+      name: 'the 15 s bound',
+      create: async () => {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      },
+      reply: UNABLE_TO_PROCESS('The operation was aborted due to timeout'),
+      marked: false,
+    },
+    {
+      name: 'a structured 503 body',
+      create: async () =>
+        json(503, {
+          success: false,
+          error: { code: 'LLM_API_CALL_FAILED', message: 'model overloaded', retryable: true },
+        }),
+      reply: UNABLE_TO_PROCESS('model overloaded'),
+      marked: false,
+    },
+    {
+      name: 'a 200 success:false body with retryable:true',
+      create: async () =>
+        json(200, {
+          success: false,
+          error: { code: 'LLM_API_CALL_FAILED', message: 'model overloaded', retryable: true },
+        }),
+      reply: UNABLE_TO_PROCESS('model overloaded'),
+      marked: false,
+    },
+    // R205c: a body that says it is not retryable ends the event.
+    {
+      name: 'a 200 success:false body with retryable:false',
+      create: async () =>
+        json(200, {
+          success: false,
+          error: { code: 'INVALID_REQUEST', message: 'message refused', retryable: false },
+        }),
+      reply: 'Error: message refused',
+      marked: true,
+    },
+  ]
 
-  it('Teams and poll callers keep their answers on a transient outcome', async () => {
+  // S204 (R205, R205c)
+  it.each(rows.map(row => [row.name, row] as const))(
+    'a failed create gets one reply and leaves the event unmarked unless the body says it is not retryable (%s)',
+    async (_name, row) => {
+      quietLogs()
+      const { host, sent, reader, entries } = harness()
+      host.create = row.create
+
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
+        ok: true,
+      })
+      await reader.flushConversationQueues()
+      expect(host.createCount).toBe(1)
+      expect(sent.map(reply => reply.content)).toEqual([row.reply])
+      expect(entries.has(entryKey('ev-create'))).toBe(row.marked)
+
+      // The same event again: a retryable failure left no mark and creates
+      // again; a non-retryable one was marked and creates nothing.
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
+        ok: true,
+      })
+      await reader.flushConversationQueues()
+      expect(host.createCount).toBe(row.marked ? 1 : 2)
+      expect(sent).toHaveLength(row.marked ? 1 : 2)
+    }
+  )
+
+  // S204 (R205b): mcp-host draining until the retry loop gives up.
+  it('a failed create gets one reply and leaves the event unmarked unless the body says it is not retryable (503 host_draining until the loop gives up)', async () => {
     quietLogs()
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+    try {
+      const { host, sent, reader, entries } = harness()
+      host.create = async () =>
+        json(503, {
+          ok: false,
+          error: { code: 'host_draining', message: 'Host is draining', retryable: true },
+        })
 
-    // R56, Teams hand-off: the answer stays ok; the event is not marked.
-    const teams = harness()
-    teams.host.authorize = async () => json(503, { error: 'unavailable' })
-    await expect(teams.reader.handleTeamsHandoff(teamsHandoff())).resolves.toEqual({ ok: true })
-    expect(teams.host.authorizeCount).toBe(1)
-    expect(teams.host.createCount).toBe(0)
-    expect(teams.entries.size).toBe(0)
-
-    // R56, poll caller: pollCycle still returns what it polled; the event is not marked.
-    const poll = harness()
-    poll.host.authorize = async () => json(503, { error: 'unavailable' })
-    const polled = telegramMessage()
-    const telegram: ChannelAdapter = {
-      channelType: 'telegram',
-      connect: vi.fn(async () => undefined),
-      disconnect: vi.fn(async () => undefined),
-      fetchMessages: vi.fn(async () => [polled]),
-      sendMessage: vi.fn(async () => undefined),
-      editMessage: vi.fn(async () => undefined),
+      await expect(reader.handleSlackHandoff(slackHandoff('ev-draining'))).resolves.toEqual({
+        ok: true,
+      })
+      const drained = reader.flushConversationQueues()
+      await vi.advanceTimersByTimeAsync(30_000)
+      await drained
+      // Liveness witness: the loop retried before it gave up.
+      expect(host.createCount).toBeGreaterThan(1)
+      expect(sent.map(reply => reply.content)).toEqual([
+        UNABLE_TO_PROCESS('The assistant host is restarting. Please try again in a moment.'),
+      ])
+      expect(entries.has(entryKey('ev-draining'))).toBe(false)
+    } finally {
+      vi.useRealTimers()
     }
-    const pollReader = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['telegram', telegram]]),
-      channels: [
-        {
-          name: 'telegram-a',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'test-host',
-            telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
-          },
-        },
-      ],
-    })
-    const pollEntries = (
-      pollReader as unknown as {
-        processedProviderEvents: Map<string, unknown>
-      }
-    ).processedProviderEvents
-    await expect(pollReader.pollCycle()).resolves.toEqual([polled])
-    expect(telegram.fetchMessages).toHaveBeenCalledOnce()
-    expect(poll.host.authorizeCount).toBe(1)
-    expect(poll.host.createCount).toBe(0)
-    expect(pollEntries.size).toBe(0)
-  })
-
-  it('a refused authorization ends the event', async () => {
-    quietLogs()
-    const refusedLogs = (): unknown[] =>
-      vi
-        .mocked(console.warn)
-        .mock.calls.map(call => String(call[0]))
-        .filter(line => line.includes('provider_authorization_refused'))
-        .map(line => JSON.parse(line))
-
-    // R151, Slack hand-off: a 403 is definitive. The hand-off answers ok, the
-    // event is done, and Slack's retry is skipped without a new authorization.
-    const slack = harness()
-    slack.host.authorize = async () => json(403, { error: 'forbidden' })
-    await expect(slack.reader.handleSlackHandoff(slackHandoff('ev-refused'))).resolves.toEqual({
-      ok: true,
-    })
-    expect(slack.entries.get(entryKey('ev-refused'))?.state).toBe('done')
-    await expect(slack.reader.handleSlackHandoff(slackHandoff('ev-refused'))).resolves.toEqual({
-      ok: true,
-    })
-    expect(slack.host.authorizeCount).toBe(1)
-    expect(slack.host.createCount).toBe(0)
-    expect(slack.sent).toHaveLength(0)
-    expect(slack.ephemeral).toHaveLength(0)
-    expect(refusedLogs()).toEqual([
-      { level: 'warn', msg: 'provider_authorization_refused', status: 403 },
-    ])
-
-    // R150, the same input with a 503: transient, and the retry authorizes again.
-    const retry = harness()
-    retry.host.authorize = async () => json(503, { error: 'unavailable' })
-    await expect(retry.reader.handleSlackHandoff(slackHandoff('ev-retry'))).resolves.toEqual({
-      ok: false,
-      status: 503,
-      error: 'transient',
-    })
-    expect(retry.entries.has(entryKey('ev-retry'))).toBe(false)
-    await expect(retry.reader.handleSlackHandoff(slackHandoff('ev-retry'))).resolves.toEqual({
-      ok: false,
-      status: 503,
-      error: 'transient',
-    })
-    expect(retry.host.authorizeCount).toBe(2)
-    expect(retry.host.createCount).toBe(0)
-
-    // R155, Teams hand-off: the 403 ends the event done, with no notice.
-    const teamsHost = new FakeMcpHost()
-    vi.stubGlobal('fetch', teamsHost.fetch)
-    teamsHost.authorize = async () => json(403, { error: 'forbidden' })
-    const teamsAdapter: ChannelAdapter = {
-      channelType: 'teams',
-      connect: vi.fn(async () => undefined),
-      disconnect: vi.fn(async () => undefined),
-      fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async () => 'teams-sent'),
-      editMessage: vi.fn(async () => undefined),
-    }
-    const teamsReader = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['teams', teamsAdapter]]),
-    })
-    const teamsEntries = (
-      teamsReader as unknown as {
-        processedProviderEvents: Map<string, { state: string }>
-      }
-    ).processedProviderEvents
-    await expect(teamsReader.handleTeamsHandoff(teamsHandoff())).resolves.toEqual({ ok: true })
-    expect(teamsHost.authorizeCount).toBe(1)
-    expect(teamsHost.createCount).toBe(0)
-    expect([...teamsEntries.entries()]).toEqual([
-      [
-        'provider:channels/teams-a:teams:tenant-1:post-1:activity-1',
-        expect.objectContaining({ state: 'done' }),
-      ],
-    ])
-    expect(teamsAdapter.sendMessage).not.toHaveBeenCalled()
-
-    // R155, poll caller: the 403 ends the polled event done, with no notice.
-    const pollHost = new FakeMcpHost()
-    vi.stubGlobal('fetch', pollHost.fetch)
-    pollHost.authorize = async () => json(403, { error: 'forbidden' })
-    const polled = telegramMessage()
-    const telegram: ChannelAdapter = {
-      channelType: 'telegram',
-      connect: vi.fn(async () => undefined),
-      disconnect: vi.fn(async () => undefined),
-      fetchMessages: vi.fn(async () => [polled]),
-      sendMessage: vi.fn(async () => undefined),
-      editMessage: vi.fn(async () => undefined),
-    }
-    const pollReader = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['telegram', telegram]]),
-      channels: [
-        {
-          name: 'telegram-a',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'test-host',
-            telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
-          },
-        },
-      ],
-    })
-    const pollEntries = (
-      pollReader as unknown as {
-        processedProviderEvents: Map<string, { state: string }>
-      }
-    ).processedProviderEvents
-    await expect(pollReader.pollCycle()).resolves.toEqual([polled])
-    expect(telegram.fetchMessages).toHaveBeenCalledOnce()
-    expect(pollHost.authorizeCount).toBe(1)
-    expect(pollHost.createCount).toBe(0)
-    expect([...pollEntries.values()]).toEqual([expect.objectContaining({ state: 'done' })])
-    expect(telegram.sendMessage).not.toHaveBeenCalled()
-    expect(refusedLogs()).toHaveLength(3)
   })
 })
 
+describe('jobs of one sender run in order', () => {
+  // S205 (R207): a repeated event waits behind the first job and is skipped.
+  it('a repeated event and a second click queue behind the first job of their sender', async () => {
+    quietLogs()
+
+    // R207: both deliveries answer ok; the second job finds the first's mark.
+    const repeated = harness()
+    const gate = deferred<void>()
+    repeated.host.authorize = async () => {
+      await gate.promise
+      return json(200, { authorized: true })
+    }
+    await expect(repeated.reader.handleSlackHandoff(slackHandoff('ev-repeat'))).resolves.toEqual({
+      ok: true,
+    })
+    await expect(repeated.reader.handleSlackHandoff(slackHandoff('ev-repeat'))).resolves.toEqual({
+      ok: true,
+    })
+    gate.resolve()
+    await repeated.reader.flushConversationQueues()
+    expect(repeated.host.authorizeCount).toBe(1)
+    expect(repeated.host.createCount).toBe(1)
+
+    // Variant (R203): the first authorize answers 503, so the first job leaves
+    // no mark and the second job authorizes again and creates once.
+    const variant = harness()
+    const answers = [json(503, { error: 'unavailable' }), json(200, { authorized: true })]
+    variant.host.authorize = async () => answers.shift() ?? json(500, { error: 'unexpected' })
+    await variant.reader.handleSlackHandoff(slackHandoff('ev-repeat'))
+    await variant.reader.handleSlackHandoff(slackHandoff('ev-repeat'))
+    await variant.reader.flushConversationQueues()
+    expect(variant.host.authorizeCount).toBe(2)
+    expect(variant.host.createCount).toBe(1)
+
+    // R213: a click is answered while authorize is pending; it is marked
+    // before its command runs, and the command is awaited inside the job.
+    const clicks = harness()
+    storePendingApproval(clicks.reader)
+    const authorizeGate = deferred<void>()
+    clicks.host.authorize = async () => {
+      await authorizeGate.promise
+      return json(200, { authorized: true })
+    }
+    const approval = deferred<Response>()
+    clicks.host.approve = () => approval.promise
+    const firstClick = await settledSoon(
+      clicks.reader.handleSlackHandoff(slackHandoff('ev-click-1', `tool:a:${CLICK_TOKEN}`))
+    )
+    expect(firstClick).toEqual({ ok: true })
+    expect(clicks.host.authorizeCount).toBe(1)
+    expect(clicks.host.approveCount).toBe(0)
+    authorizeGate.resolve()
+    await flush()
+    expect(clicks.host.approveCount).toBe(1)
+    expect(clicks.entries.has(entryKey('ev-click-1'))).toBe(true)
+
+    // R218: a second click of the same sender, with a new trigger, while the
+    // first approve is pending: it answers ok and waits behind the first job.
+    await expect(
+      clicks.reader.handleSlackHandoff(slackHandoff('ev-click-2', `tool:a:${CLICK_TOKEN}`))
+    ).resolves.toEqual({ ok: true })
+    await flush()
+    expect(clicks.host.authorizeCount).toBe(1)
+    expect(clicks.host.approveCount).toBe(1)
+
+    approval.resolve(json(200, { success: true }))
+    await clicks.reader.flushConversationQueues()
+    // The first approve succeeded and removed the entry: the second click
+    // finds none and makes no approve call.
+    expect(clicks.host.authorizeCount).toBe(2)
+    expect(clicks.host.approveCount).toBe(1)
+    expect(clicks.sent.map(reply => reply.content)).toEqual([APPROVED, NO_PENDING_APPROVAL])
+  })
+
+  // S209 (R206)
+  it('a throw inside a job is logged and the queue moves on', async () => {
+    quietLogs()
+    const { host, sent, reader } = harness()
+    const updateStatusAfterDecision = vi.fn(async (_content: string) => {
+      throw new Error('chat.update failed')
+    })
+    storePendingApproval(reader, { updateStatusAfterDecision })
+    const click = slackHandoff('ev-click-throws', `tool:a:${CLICK_TOKEN}`)
+
+    // The click answers before its job throws.
+    expect(await settledSoon(reader.handleSlackHandoff(click))).toEqual({ ok: true })
+    await reader.handleSlackHandoff(slackHandoff('ev-chat-1'))
+    await reader.handleSlackHandoff(click)
+    await reader.handleSlackHandoff(slackHandoff('ev-chat-2'))
+    await reader.flushConversationQueues()
+
+    expect(host.approveCount).toBe(1)
+    expect(updateStatusAfterDecision).toHaveBeenCalledWith(APPROVED)
+    // No reply after the approve; the two chat messages were answered.
+    expect(sent.map(reply => reply.content)).toEqual(['done', 'done'])
+    expect(host.createCount).toBe(2)
+    const error = vi.mocked(console.error)
+    const workerLines = error.mock.calls.filter(call =>
+      String(call[0]).includes('Unhandled error in conversation FIFO worker')
+    )
+    expect(workerLines).toHaveLength(1)
+    expect(workerLines[0]?.[1]).toBe('chat.update failed')
+
+    // The repeated click was skipped as processed, before the second chat
+    // message's job ran.
+    const warn = vi.mocked(console.warn)
+    const duplicateIndex = warn.mock.calls.findIndex(call =>
+      String(call[0]).includes(`Duplicate provider message ignored: ${entryKey('ev-click-throws')}`)
+    )
+    expect(duplicateIndex).toBeGreaterThanOrEqual(0)
+    const duplicateOrder = warn.mock.invocationCallOrder[duplicateIndex]!
+    const createOrders = host.fetch.mock.calls
+      .map((call, index) => [String(call[0]), host.fetch.mock.invocationCallOrder[index]!] as const)
+      .filter(([url]) => new URL(url).pathname === '/v1/runtime/messages')
+      .map(([, order]) => order)
+    expect(createOrders).toHaveLength(2)
+    expect(createOrders[0]!).toBeLessThan(duplicateOrder)
+    expect(duplicateOrder).toBeLessThan(createOrders[1]!)
+  })
+})
 describe('Slack hand-offs that report their own failures', () => {
   function enrollmentHandoff(
     overrides: Partial<SlackEnrollmentHandoff> = {}
@@ -596,23 +808,20 @@ describe('Slack hand-offs that report their own failures', () => {
     } as SlackEnrollmentHandoff
   }
 
-  async function flush(): Promise<void> {
-    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve))
-  }
-
   it('a workflow-result handoff answers before the delivery runs', async () => {
     quietLogs()
     const { host, sent, reader } = harness()
     const download = deferred<Response>()
     host.workflowResult = () => download.promise
 
-    // R34: the hand-off answers while the download is still pending.
-    await expect(
+    // R124 (r3 R34): the hand-off answers while the download is still pending.
+    const answer = await settledSoon(
       reader.handleSlackHandoff({
         ...slackHandoff('ev-download'),
         workflowRunId: '11111111-2222-4333-8444-555555555555',
       })
-    ).resolves.toEqual({ ok: true })
+    )
+    expect(answer).toEqual({ ok: true })
     expect(host.count('/v1/runtime/workflow-results/latest')).toBe(1)
     expect(sent).toHaveLength(0)
 
@@ -884,9 +1093,11 @@ describe('Slack hand-offs that report their own failures', () => {
     const late = harness()
     const confirmation = deferred<Response>()
     late.host.confirm = () => confirmation.promise
-    await expect(
+    // R130: the first hand-off answers while its confirm is still pending.
+    const firstAnswer = await settledSoon(
       late.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
-    ).resolves.toEqual({ ok: true })
+    )
+    expect(firstAnswer).toEqual({ ok: true })
     expect(late.host.count(confirmPath)).toBe(1)
     await expect(
       late.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
@@ -1015,193 +1226,79 @@ describe('Slack hand-offs that report their own failures', () => {
     // The repeat on slack-a was refused at accept.
     expect(duplicateLines()).toHaveLength(2)
 
-    // The marks are done entries keyed by the receiving channel and event id.
-    expect(late.entries.get(`enrollment:channels/${TARGET}:${eventId}`)?.state).toBe('done')
+    // The marks are {seenAt} entries keyed by the receiving channel and event id.
+    expect(late.entries.get(`enrollment:channels/${TARGET}:${eventId}`)).toEqual({
+      seenAt: expect.any(Number),
+    })
     expect([...two.entries.entries()]).toEqual([
-      [`enrollment:channels/slack-a:${eventId}`, expect.objectContaining({ state: 'done' })],
-      [`enrollment:channels/slack-b:${eventId}`, expect.objectContaining({ state: 'done' })],
+      [`enrollment:channels/slack-a:${eventId}`, { seenAt: expect.any(Number) }],
+      [`enrollment:channels/slack-b:${eventId}`, { seenAt: expect.any(Number) }],
     ])
   })
 })
 
 describe('Slack tool-approval clicks', () => {
-  const CLICK_TOKEN = 'clickfixturetok1'
-  const APPROVED = 'Approved. Processing...'
-  const TOOL_APPROVAL_UNCONFIRMED =
-    'I could not confirm whether your choice was applied. If this task continues or ' +
-    'finishes here, it was applied. If it is still waiting for approval, choose again.'
-  const unreachable = async (): Promise<Response> => {
-    throw new TypeError('fetch failed', {
-      cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }),
-    })
-  }
-
-  async function flush(): Promise<void> {
-    for (let i = 0; i < 5; i += 1) await new Promise(resolve => setImmediate(resolve))
-  }
-
-  type ReaderInternals = {
-    pendingApprovals: Map<string, Record<string, unknown>>
-    slackMessageFromHandoff: (handoff: SlackMessageHandoff) => Message | null
-    pendingApprovalKey: (msg: Message) => string
-  }
-
-  /**
-   * Stores the pending approval a tool prompt in this conversation leaves
-   * behind, under the key the reader itself derives for it.
-   */
-  function storePendingApproval(
-    reader: ChannelReader,
-    overrides: Record<string, unknown> = {}
-  ): void {
-    const internals = reader as unknown as ReaderInternals
-    const original = internals.slackMessageFromHandoff(slackHandoff('ev-prompt', 'run the tool'))
-    if (!original) throw new Error('fixture prompt is not a valid Slack hand-off')
-    internals.pendingApprovals.set(internals.pendingApprovalKey(original), {
-      taskId: 'task-fixture',
-      requestId: 'request-fixture',
-      userId: 'U0FIXTUREUSER',
-      channelType: 'slack',
-      channelId: original.channelId,
-      originalMessage: original,
-      createdAt: new Date(),
-      actionToken: CLICK_TOKEN,
-      ...overrides,
-    })
-  }
-
-  function pendingCount(reader: ChannelReader): number {
-    return (reader as unknown as ReaderInternals).pendingApprovals.size
-  }
-
-  it('a tool-approval click is answered once authorized', async () => {
+  // S107 (R121, R122): rewrites H's "other callers await tool approvals and
+  // keep their failure text"; every case goes through the queue.
+  it('other callers keep the failure text when an approval call throws', async () => {
     quietLogs()
-    const { host, sent, reader } = harness()
-    storePendingApproval(reader)
-    const approval = deferred<Response>()
-    host.approve = () => approval.promise
-    const click = slackHandoff('ev-click', `tool:a:${CLICK_TOKEN}`)
+    const failure = 'Failed to send approval: fetch failed'
 
-    // R108, L-104: the hand-off answers while the approve call is still pending.
-    await expect(reader.handleSlackHandoff(click)).resolves.toEqual({ ok: true })
-    expect(host.authorizeCount).toBe(1)
-    expect(host.approveCount).toBe(1)
-    expect(sent).toHaveLength(0)
-
-    // R111, R116: the same event again is ignored and starts no second approve.
-    await expect(reader.handleSlackHandoff(click)).resolves.toEqual({ ok: true })
-    expect(host.authorizeCount).toBe(1)
-    expect(host.approveCount).toBe(1)
-
-    approval.resolve(json(200, { success: true }))
-    await flush()
-    expect(host.approveCount).toBe(1)
-    expect(sent.map(reply => reply.content)).toEqual([APPROVED])
-
-    // R114: a status update that throws after the approve is logged by the
-    // detached step, and nothing is sent.
-    const failing = harness()
-    const error = vi.mocked(console.error)
-    error.mockClear()
-    const updateStatusAfterDecision = vi.fn(async (_content: string) => {
-      throw new Error('chat.update failed')
-    })
-    storePendingApproval(failing.reader, { updateStatusAfterDecision })
+    // Case 1: a tool-approval action through the Teams hand-off.
+    const teamsHost = new FakeMcpHost()
+    teamsHost.approve = unreachable
+    const teams = teamsReader(teamsHost)
+    const teamsPrompt = (teams.reader as unknown as ReaderInternals).teamsMessageFromHandoff(
+      teamsHandoff('activity-prompt', 'run the tool')
+    )
+    if (!teamsPrompt) throw new Error('fixture prompt is not a valid Teams hand-off')
+    storePendingApprovalFor(teams.reader, teamsPrompt)
     await expect(
-      failing.reader.handleSlackHandoff(slackHandoff('ev-click-update', `tool:a:${CLICK_TOKEN}`))
+      teams.reader.handleTeamsHandoff(teamsHandoff('activity-click', `tool:a:${CLICK_TOKEN}`))
     ).resolves.toEqual({ ok: true })
-    await flush()
-    // Liveness witness: the approve ran and the status update was attempted.
-    expect(failing.host.approveCount).toBe(1)
-    expect(updateStatusAfterDecision).toHaveBeenCalledWith(APPROVED)
-    expect(errorLines(error, 'slack_tool_approval_click_failed')).toHaveLength(1)
-    expect(failing.sent).toHaveLength(0)
-  })
+    await teams.reader.flushConversationQueues()
+    expect(teamsHost.approveCount).toBe(1)
+    const teamsReplies = vi.mocked(teams.adapter.sendMessage).mock.calls.map(call => call[1])
+    expect(teamsReplies).toEqual([failure])
+    expect(teamsReplies).not.toContain(TOOL_APPROVAL_UNCONFIRMED)
 
-  it('a tool-approval click with an undecided authorization answers transient', async () => {
-    quietLogs()
-    const { host, sent, reader, entries } = harness()
-    storePendingApproval(reader)
-    host.authorize = async () => json(503, { authorized: false })
+    // Case 2: a Telegram callback read by pollCycle.
+    const telegramHost = new FakeMcpHost()
+    telegramHost.approve = unreachable
+    let polled: Message[] = []
+    const telegram = telegramPollReader(telegramHost, () => polled)
+    storePendingApprovalFor(telegram.reader, telegramMessage('9000', 'run the tool'))
+    polled = [telegramMessage('9002', `tool:a:${CLICK_TOKEN}`)]
+    await telegram.pollOnce()
+    expect(telegramHost.approveCount).toBe(1)
+    const telegramReplies = vi.mocked(telegram.adapter.sendMessage).mock.calls.map(call => call[1])
+    expect(telegramReplies).toEqual([failure])
+    expect(telegramReplies).not.toContain(TOOL_APPROVAL_UNCONFIRMED)
 
-    // R109: r3 R31 kept.
-    await expect(
-      reader.handleSlackHandoff(slackHandoff('ev-click-503', `tool:a:${CLICK_TOKEN}`))
-    ).resolves.toEqual({ ok: false, status: 503, error: 'transient' })
-    // Liveness witness: the click reached authorize once.
-    expect(host.authorizeCount).toBe(1)
-    expect(host.approveCount).toBe(0)
-    expect(entries.has(entryKey('ev-click-503'))).toBe(false)
-    expect(sent).toHaveLength(0)
-  })
-
-  it('other callers await tool approvals and keep their failure text', async () => {
-    quietLogs()
-    const clickMessage = (reader: ChannelReader, eventId: string): Message => {
-      const message = (reader as unknown as ReaderInternals).slackMessageFromHandoff(
-        slackHandoff(eventId, `tool:a:${CLICK_TOKEN}`)
-      )
-      if (!message) throw new Error('fixture click is not a valid Slack hand-off')
-      return message
-    }
-
-    // R121: the poll and Teams callers pass 'await'; the attempt ends only
-    // after the approve call answers.
-    const awaited = harness()
-    storePendingApproval(awaited.reader)
-    const approval = deferred<Response>()
-    awaited.host.approve = () => approval.promise
-    let settled = false
-    const outcome = awaited.reader
-      .handleMessages([clickMessage(awaited.reader, 'ev-await')], 'await')
-      .then(value => {
-        settled = true
-        return value
-      })
-    await flush()
-    // Liveness witness: the approve call started.
-    expect(awaited.host.approveCount).toBe(1)
-    expect(settled).toBe(false)
-    approval.resolve(json(200, { success: true }))
-    await expect(outcome).resolves.toEqual(['handled'])
-    expect(awaited.sent.map(reply => reply.content)).toEqual([APPROVED])
-
-    // R121: an approve call that throws keeps the failure text on 'await'.
-    const thrown = harness()
-    storePendingApproval(thrown.reader)
-    thrown.host.approve = unreachable
-    await expect(
-      thrown.reader.handleMessages([clickMessage(thrown.reader, 'ev-await-throw')], 'await')
-    ).resolves.toEqual(['handled'])
-    expect(thrown.host.approveCount).toBe(1)
-    expect(thrown.sent.map(reply => reply.content)).toEqual([
-      'Failed to send approval: fetch failed',
-    ])
-
-    // R122: a typed /approve keeps the failure text, on the Slack hand-off too.
+    // Case 3: a typed /approve handed off from Slack.
     const typed = harness()
     storePendingApproval(typed.reader)
     typed.host.approve = unreachable
     await expect(
       typed.reader.handleSlackHandoff(slackHandoff('ev-typed', '/approve'))
     ).resolves.toEqual({ ok: true })
+    await typed.reader.flushConversationQueues()
     expect(typed.host.approveCount).toBe(1)
-    expect(typed.sent.map(reply => reply.content)).toEqual([
-      'Failed to send approval: fetch failed',
-    ])
+    expect(typed.sent.map(reply => reply.content)).toEqual([failure])
   })
 
+  // S108 (R112, R214)
   it('a click whose approval call throws gets the neutral reply', async () => {
     quietLogs()
     const { host, sent, reader } = harness()
     storePendingApproval(reader)
     host.approve = unreachable
 
-    // R113, L-102: the neutral copy, and the pending approval is kept.
+    // R214: the neutral copy, and the pending approval is kept.
     await expect(
       reader.handleSlackHandoff(slackHandoff('ev-throw-1', `tool:a:${CLICK_TOKEN}`))
     ).resolves.toEqual({ ok: true })
-    await flush()
+    await reader.flushConversationQueues()
     expect(host.approveCount).toBe(1)
     expect(sent.map(reply => reply.content)).toEqual([TOOL_APPROVAL_UNCONFIRMED])
     expect(pendingCount(reader)).toBe(1)
@@ -1209,18 +1306,18 @@ describe('Slack tool-approval clicks', () => {
     // A second click of the same card reaches the approve call again.
     host.approve = async () => json(200, { success: true })
     await reader.handleSlackHandoff(slackHandoff('ev-throw-2', `tool:a:${CLICK_TOKEN}`))
-    await flush()
+    await reader.flushConversationQueues()
     expect(host.approveCount).toBe(2)
     expect(sent.map(reply => reply.content)).toEqual([TOOL_APPROVAL_UNCONFIRMED, APPROVED])
     expect(pendingCount(reader)).toBe(0)
 
-    // R112: mcp-host answering success:false is a known failure.
+    // R112: mcp-host answering success:false with no code is a known failure.
     const answered = harness()
     storePendingApproval(answered.reader)
     answered.host.approve = async () =>
       json(500, { success: false, error: 'Approval request not found' })
     await answered.reader.handleSlackHandoff(slackHandoff('ev-refused', `tool:a:${CLICK_TOKEN}`))
-    await flush()
+    await answered.reader.flushConversationQueues()
     expect(answered.host.approveCount).toBe(1)
     expect(answered.sent.map(reply => reply.content)).toEqual([
       'Failed to send approval: Approval request not found',
@@ -1231,9 +1328,70 @@ describe('Slack tool-approval clicks', () => {
     storePendingApproval(denied.reader)
     denied.host.deny = unreachable
     await denied.reader.handleSlackHandoff(slackHandoff('ev-deny', `tool:d:${CLICK_TOKEN}`))
-    await flush()
+    await denied.reader.flushConversationQueues()
     expect(denied.host.denyCount).toBe(1)
     expect(denied.sent.map(reply => reply.content)).toEqual([TOOL_APPROVAL_UNCONFIRMED])
     expect(pendingCount(denied.reader)).toBe(1)
+  })
+
+  // S208 (R215, R219)
+  it('a refusal code deletes the pending approval only when it is approval_not_pending', async () => {
+    quietLogs()
+
+    // Case 1: approve refused as not pending. The failure text, and the entry
+    // is deleted, so a re-click finds no pending approval.
+    const notPending = harness()
+    storePendingApproval(notPending.reader)
+    notPending.host.approve = async () =>
+      json(200, {
+        success: false,
+        error: 'No pending approval for request request-fixture',
+        code: 'approval_not_pending',
+      })
+    await notPending.reader.handleSlackHandoff(
+      slackHandoff('ev-not-pending-1', `tool:a:${CLICK_TOKEN}`)
+    )
+    await notPending.reader.flushConversationQueues()
+    expect(notPending.host.approveCount).toBe(1)
+    expect(pendingCount(notPending.reader)).toBe(0)
+    await notPending.reader.handleSlackHandoff(
+      slackHandoff('ev-not-pending-2', `tool:a:${CLICK_TOKEN}`)
+    )
+    await notPending.reader.flushConversationQueues()
+    expect(notPending.host.approveCount).toBe(1)
+    expect(notPending.sent.map(reply => reply.content)).toEqual([
+      'Failed to send approval: No pending approval for request request-fixture',
+      NO_PENDING_APPROVAL,
+    ])
+
+    // Case 2: deny answered with another code (mcp-host's denial_not_saved).
+    // The failure text, and the entry is kept, so a second deny click reaches
+    // mcp-host again.
+    const notSaved = harness()
+    storePendingApproval(notSaved.reader)
+    notSaved.host.deny = async () =>
+      json(200, {
+        success: false,
+        code: 'denial_not_saved',
+        error: 'The tool call was cancelled, but the denial could not be saved.',
+      })
+    await notSaved.reader.handleSlackHandoff(
+      slackHandoff('ev-not-saved-1', `tool:d:${CLICK_TOKEN}`)
+    )
+    await notSaved.reader.flushConversationQueues()
+    expect(notSaved.host.denyCount).toBe(1)
+    expect(pendingCount(notSaved.reader)).toBe(1)
+    await notSaved.reader.handleSlackHandoff(
+      slackHandoff('ev-not-saved-2', `tool:d:${CLICK_TOKEN}`)
+    )
+    await notSaved.reader.flushConversationQueues()
+    expect(notSaved.host.denyCount).toBe(2)
+    const deniedReply =
+      'Failed to send denial: The tool call was cancelled, but the denial could not be saved.'
+    expect(notSaved.sent.map(reply => reply.content)).toEqual([deniedReply, deniedReply])
+    // Neither case gets the neutral copy.
+    expect([...notPending.sent, ...notSaved.sent].map(reply => reply.content)).not.toContain(
+      TOOL_APPROVAL_UNCONFIRMED
+    )
   })
 })
