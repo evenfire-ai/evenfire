@@ -536,6 +536,18 @@ type S110Enrollment = {
   answer?: SlackHandoffResponse | { threw: string }
 }
 
+/** A workflow-result hand-off (K-run): answered at once, delivered detached, never enqueued. */
+type S110Run = {
+  seq: number
+  channel: S110Channel
+  /** Exact outside a rebuild; during one the adapter may or may not be rebuilt yet. */
+  expected: SlackHandoffResponse[]
+  answer?: SlackHandoffResponse | { threw: string }
+}
+
+/** Run hand-off message timestamps start here, apart from the message hand-offs'. */
+const S110_RUN_SEQ_BASE = 100000
+
 function s110EnrollmentKey(channel: S110Channel, eventId: string): string {
   return `enrollment:channels/${channel}:slack:T0FIXTURE:D0FIXTURE:${eventId}`
 }
@@ -557,6 +569,7 @@ type S110Model = {
   /** Conversation keys holding a job whose authorize never settles (R217). */
   hungKeys: Set<string>
   enrollments: S110Enrollment[]
+  runs: S110Run[]
 }
 
 function s110EmptyModel(): S110Model {
@@ -571,6 +584,7 @@ function s110EmptyModel(): S110Model {
     armedHangs: new Set(),
     hungKeys: new Set(),
     enrollments: [],
+    runs: [],
   }
 }
 
@@ -628,6 +642,8 @@ class S110Real {
   readonly createSeqs: number[] = []
   /** Hand-off seqs whose tool click reached mcp-host's approve route. */
   readonly approveSeqs: number[] = []
+  /** Run hand-off seqs whose detached delivery downloaded the result. */
+  readonly downloadSeqs: number[] = []
   /** Commands run (not only drawn), per command kind. */
   readonly commandsRun = {
     deliver: 0,
@@ -635,6 +651,7 @@ class S110Real {
     resolveOne: 0,
     authorizeHang: 0,
     enrollment: 0,
+    workflowResult: 0,
   }
   /** Confirm calls per enrollment key (K-101), and per nonce of an event-less hand-off. */
   readonly confirmsByKey = new Map<string, number>()
@@ -701,7 +718,11 @@ class S110Real {
       const msg = messages[0]!
       const seq = s110SeqFromTs(msg.messageId)
       const handoff = this.model.handoffs[seq]
-      if (!handoff) throw new Error(`job for an unknown hand-off ${msg.messageId}`)
+      if (!handoff) {
+        // A workflow-result hand-off is never enqueued (CR/main.ts handleSlackHandoff).
+        this.violations.push(`job for a hand-off that is not a message ${msg.messageId}`)
+        throw new Error(`job for an unknown hand-off ${msg.messageId}`)
+      }
       const key = handoff.conversationKey
       const count = (this.running.get(key) ?? 0) + 1
       this.running.set(key, count)
@@ -780,6 +801,13 @@ class S110Real {
         s110JsonResponse(200, { success: true, status: 'completed', response: `reply ${seq}` })
       )
     }
+    if (url.pathname === '/v1/runtime/workflow-results/latest') {
+      const seq = Number.parseInt(String(body.workflowRunId).replace('run-', ''), 10)
+      this.downloadSeqs.push(seq)
+      return this.schedule(`download ${seq}`, () =>
+        s110JsonResponse(200, { success: true, response: `result ${seq}` })
+      )
+    }
     if (url.pathname === '/v1/runtime/approvals/approve') {
       const seq = Number.parseInt(String(body.requestId).replace('req-', ''), 10)
       this.approveSeqs.push(seq)
@@ -852,6 +880,51 @@ class S110Real {
         },
         error => {
           enrollment.answer = { threw: String(error) }
+        }
+      )
+    )
+  }
+
+  workflowResult(channel: S110Channel): void {
+    const model = this.model
+    const seq = model.runs.length
+    const unavailable: SlackHandoffResponse = {
+      ok: false,
+      status: 503,
+      error: 'slack_adapter_unavailable',
+    }
+    // K-run checks only that an adapter resolves (R124, R125).
+    const expected: SlackHandoffResponse[] = model.rebuilding
+      ? [{ ok: true }, unavailable]
+      : model.adapters.get(channel) === 'absent'
+        ? [unavailable]
+        : [{ ok: true }]
+    const run: S110Run = { seq, channel, expected }
+    model.runs.push(run)
+    const request: SlackMessageHandoff = {
+      kind: 'slack.message',
+      content: 'Download result',
+      providerUserId: S110_SLACK_USER_ID.u1,
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: S110_SLACK_CHANNEL_ID[channel],
+      providerEventId: `slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:run-${seq}`,
+      providerMessageTs: s110Ts(S110_RUN_SEQ_BASE + seq),
+      responseThreadTs: null,
+      workflowRunId: `run-${seq}`,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: channel,
+      },
+      mentionedTargetBot: true,
+    }
+    this.answers.push(
+      this.reader.handleSlackHandoff(request).then(
+        value => {
+          run.answer = value
+        },
+        error => {
+          run.answer = { threw: String(error) }
         }
       )
     )
@@ -1200,6 +1273,20 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       `event-less enrollments: ${acceptedUnkeyed} accepted, ${real.unkeyedConfirmNonces.length} confirmed`
     )
   }
+  // K-run (R124, R125): an accepted hand-off downloads its result once, a
+  // refused one downloads nothing; neither is enqueued (checked in handleMessages).
+  for (const run of model.runs) {
+    if (!run.expected.some(want => JSON.stringify(want) === JSON.stringify(run.answer))) {
+      violations.push(
+        `run ${run.seq}: answered ${JSON.stringify(run.answer)}, expected one of ${JSON.stringify(run.expected)}`
+      )
+    }
+    const downloads = real.downloadSeqs.filter(value => value === run.seq).length
+    const want = (run.answer as { ok?: boolean } | undefined)?.ok === true ? 1 : 0
+    if (downloads !== want) {
+      violations.push(`run ${run.seq}: ${downloads} downloads, expected ${want}`)
+    }
+  }
   // K-201: queue entries within the per-key and total bounds.
   let total = 0
   for (const [key, state] of real.internals.conversationQueues) {
@@ -1252,6 +1339,24 @@ class S110EnrollmentCommand implements fc.AsyncCommand<S110Model, S110Real> {
 
   toString(): string {
     return `EnrollmentHandoff(${this.channel},${this.eventId ?? 'none'})`
+  }
+}
+
+class S110WorkflowResultCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  constructor(private readonly channel: S110Channel) {}
+
+  check(): boolean {
+    return true
+  }
+
+  async run(_model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.workflowResult += 1
+    real.workflowResult(this.channel)
+    await s110Quiesce()
+  }
+
+  toString(): string {
+    return `WorkflowResultHandoff(${this.channel})`
   }
 }
 
@@ -1322,6 +1427,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       resolveOne: 0,
       authorizeHang: 0,
       enrollment: 0,
+      workflowResult: 0,
     }
     const coverage = {
       runsWithHandoffDuringRebuild: 0,
@@ -1339,6 +1445,8 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       clicksApproved: 0,
       clicks503: 0,
       clicksApprovedDuringRebuild: 0,
+      runsDelivered: 0,
+      runs503: 0,
     }
     try {
       await fc.assert(
@@ -1389,6 +1497,12 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 )
                 .map(
                   args => new S110EnrollmentCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
+                ),
+              fc
+                .constantFrom(...S110_CHANNELS)
+                .map(
+                  channel =>
+                    new S110WorkflowResultCommand(channel) as fc.AsyncCommand<S110Model, S110Real>
                 ),
             ],
             // Longer sequences, so a restart settles and hand-offs follow it.
@@ -1449,6 +1563,10 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.enrollmentConfirms +=
               [...real.confirmsByKey.values()].reduce((sum, value) => sum + value, 0) +
               real.unkeyedConfirmNonces.length
+            coverage.runsDelivered += real.downloadSeqs.length
+            coverage.runs503 += model.runs.filter(
+              r => (r.answer as { status?: number } | undefined)?.status === 503
+            ).length
             coverage.clicksApproved += real.approveSeqs.length
             coverage.clicks503 += model.handoffs.filter(
               h => h.label === 'toolClick' && h.expected.ok === false && h.expected.status === 503
