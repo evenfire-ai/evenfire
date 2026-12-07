@@ -50,7 +50,8 @@ function sendExistingMemberConflict(res: Response, member: ExistingMember): void
   if (member.lifecycleState === 'retired') {
     res.status(409).json({
       error: 'member_email_retired',
-      message: "This email belongs to a removed member and can't be invited again.",
+      message:
+        'This email belongs to a removed member. Confirm to invite them again; accepting the invitation restores their account.',
       email: member.email,
       removedAt: member.removedAt,
       userId: member.id,

@@ -244,7 +244,8 @@ describe('routes/profileAdmin', () => {
       // Still no memberId: the Users page does not list a removed member.
       expect(res.body).toEqual({
         error: 'member_email_retired',
-        message: "This email belongs to a removed member and can't be invited again.",
+        message:
+          'This email belongs to a removed member. Confirm to invite them again; accepting the invitation restores their account.',
         email: 'removed@example.com',
         removedAt: REMOVED_AT,
         userId: 'user-9',
