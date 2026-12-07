@@ -9,19 +9,19 @@ import {
 } from '../handoffServer'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import type { ChannelAdapter } from '../types'
 import enrollmentAdapterUnavailableAnswer from './fixtures/slack-handoff-response-enrollment-adapter-unavailable.json'
-import inFlightAnswer from './fixtures/slack-handoff-response-in-flight.json'
-import transientAnswer from './fixtures/slack-handoff-response-transient.json'
+import messageAdapterUnavailableAnswer from './fixtures/slack-handoff-response-message-adapter-unavailable.json'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
 // The hand-off answers the reader's tests replay are produced here, by the real
-// hand-off server in front of a real ChannelReader and RPCClient. The only fake
-// is the mcp-host HTTP boundary (global fetch). The reader's
-// test/server.slackAck.test.ts reads the same files, so a change to any of these
-// answers fails one side or the other.
+// hand-off server in front of a real ChannelReader and RPCClient. The fakes are
+// the mcp-host HTTP boundary (global fetch) and, where a case needs one, the
+// Slack provider adapter. The reader's test/server.slackAck.test.ts reads the
+// same files, so a change to any of these answers fails one side or the other.
 
 type HandoffAnswer = { status: number; body: unknown }
 
@@ -108,60 +108,121 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-describe('shared Slack hand-off response fixtures', () => {
-  it('the hand-off server emits the shared response fixtures', async () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+function slackAdapter(canDeliver: boolean): ChannelAdapter {
+  return {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    canDeliver: vi.fn(() => canDeliver),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent'),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
 
-    // mcp-host: the first authorize of each event is held until released and
-    // then answered 503 (undecided); every other path is unexpected here.
-    const authorizations: Array<(response: Response) => void> = []
+async function withHandoffServer(
+  reader: ChannelReader,
+  run: (post: (body: unknown) => Promise<HandoffAnswer>) => Promise<void>
+): Promise<number> {
+  const bearer = ['fixture', 'handoff', randomUUID()].join('-')
+  const server = createChannelReaderHandoffServer(reader, bearer)
+  let requests = 0
+  server.on('request', () => {
+    requests += 1
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const { port } = server.address() as AddressInfo
+    await run(body => postHandoff(port, bearer, body))
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+  return requests
+}
+
+function silenceConsole(): void {
+  vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+}
+
+describe('shared Slack hand-off response fixtures', () => {
+  it('the hand-off server emits the shared adapter-unavailable fixtures', async () => {
+    silenceConsole()
+    // mcp-host: no path is expected; every request is recorded and refused.
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
-      const path = new URL(String(input)).pathname
-      if (path !== AUTHORIZE_PATH) throw new Error(`unexpected mcp-host request ${path}`)
-      return new Promise<Response>(resolve => authorizations.push(resolve))
+      throw new Error(`unexpected mcp-host request ${new URL(String(input)).pathname}`)
     })
     vi.stubGlobal('fetch', fetchMock)
 
-    // No adapters: the enrollment hand-off has no Slack adapter to read with.
-    const reader = new ChannelReader({
+    // message-adapter-unavailable, producer 1 (X205, R227): no adapter resolves.
+    // enrollment-adapter-unavailable (R131): the receiving channel has no adapter.
+    const withoutAdapter = new ChannelReader({
       rpcClient: new RPCClient(MCP_HOST_BASE_URL),
       notificationDeliveryClient: null,
       adapters: new Map(),
     })
-    const bearer = ['fixture', 'handoff', randomUUID()].join('-')
-    const server = createChannelReaderHandoffServer(reader, bearer)
-    let requests = 0
-    server.on('request', () => {
-      requests += 1
+    const answers: HandoffAnswer[] = []
+    const requestsWithout = await withHandoffServer(withoutAdapter, async post => {
+      answers.push(await post(messageHandoff('ev-fixture-no-adapter')))
+      answers.push(await post(enrollmentHandoff('ev-fixture-enroll')))
     })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-    try {
-      const { port } = server.address() as AddressInfo
 
-      // in-flight: a second hand-off of an event whose attempt still runs.
-      const first = postHandoff(port, bearer, messageHandoff('ev-fixture-in-flight'))
-      await vi.waitFor(() => expect(authorizations).toHaveLength(1))
-      const inFlight = await postHandoff(port, bearer, messageHandoff('ev-fixture-in-flight'))
-      expect(requests).toBe(2)
+    // message-adapter-unavailable, producer 2 (X205, R229): the adapter that
+    // resolves cannot deliver.
+    const undeliverable = slackAdapter(false)
+    const withUndeliverable = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', undeliverable]]),
+    })
+    const requestsUndeliverable = await withHandoffServer(withUndeliverable, async post => {
+      answers.push(await post(messageHandoff('ev-fixture-undeliverable')))
+    })
 
-      // transient: the held attempt's authorization comes back undecided.
-      authorizations[0]!(jsonResponse(503, { authorized: false }))
-      const transient = await first
+    // Witnesses: the server answered every hand-off, and the resolved adapter
+    // was asked whether it can deliver, once.
+    expect(requestsWithout).toBe(2)
+    expect(requestsUndeliverable).toBe(1)
+    expect(undeliverable.canDeliver).toHaveBeenCalledTimes(1)
+    expect(answers).toEqual([
+      messageAdapterUnavailableAnswer,
+      enrollmentAdapterUnavailableAnswer,
+      messageAdapterUnavailableAnswer,
+    ])
+    // Refused before the enqueue: no job reached mcp-host's authorize.
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
 
-      // enrollment-adapter-unavailable: the receiving channel has no adapter.
-      const enrollment = await postHandoff(port, bearer, enrollmentHandoff('ev-fixture-enroll'))
-      expect(requests).toBe(3)
+  it('the same message hand-off with a deliverable adapter is accepted and its job authorizes', async () => {
+    silenceConsole()
+    // Positive control for the fixture above: only the adapter differs. The
+    // authorize answers 403, so the job ends there (R204) and creates nothing.
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      paths.push(path)
+      if (path !== AUTHORIZE_PATH) throw new Error(`unexpected mcp-host request ${path}`)
+      return jsonResponse(403, { error: 'forbidden' })
+    })
+    vi.stubGlobal('fetch', fetchMock)
 
-      // Witness: the message event reached mcp-host's authorize once; the
-      // in-flight hand-off and the enrollment hand-off called nothing.
-      expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(transient).toEqual(transientAnswer)
-      expect(inFlight).toEqual(inFlightAnswer)
-      expect(enrollment).toEqual(enrollmentAdapterUnavailableAnswer)
-    } finally {
-      await new Promise<void>(resolve => server.close(() => resolve()))
-    }
+    const deliverable = slackAdapter(true)
+    const reader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', deliverable]]),
+    })
+    let answer: HandoffAnswer | undefined
+    const requests = await withHandoffServer(reader, async post => {
+      answer = await post(messageHandoff('ev-fixture-deliverable'))
+    })
+    await reader.flushConversationQueues()
+
+    expect(requests).toBe(1)
+    expect(deliverable.canDeliver).toHaveBeenCalledTimes(1)
+    expect(answer).toEqual({ status: 200, body: { ok: true } })
+    expect(answer).not.toEqual(messageAdapterUnavailableAnswer)
+    expect(paths).toEqual([AUTHORIZE_PATH])
   })
 })
