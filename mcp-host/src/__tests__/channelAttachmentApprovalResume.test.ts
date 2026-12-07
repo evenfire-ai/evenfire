@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import type * as http from 'node:http'
 import * as os from 'node:os'
@@ -46,6 +47,22 @@ import { parseSessionKey } from '../session/types'
 import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import { putTestBuffer } from './channelAttachmentTestHelpers'
+
+// control-api's resolve answers, recorded from the live route by its resolve route test.
+const RECORDED_RESOLVE_ANSWERS = (
+  JSON.parse(
+    readFileSync(
+      path.resolve(__dirname, '../../../tests/contracts/control-api-resolve-response-bodies.json'),
+      'utf8'
+    )
+  ) as { cases: Array<{ case: string; status: number; body: Record<string, unknown> }> }
+).cases
+
+function recordedResolveAnswer(name: string) {
+  const found = RECORDED_RESOLVE_ANSWERS.find(entry => entry.case === name)
+  if (!found) throw new Error(`No recorded resolve answer named "${name}"`)
+  return found
+}
 
 vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
   resolveProviderWorkflowCallerContext: vi.fn(),
@@ -929,6 +946,110 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         expect(pod.mcpCallTool).toHaveBeenCalledTimes(1)
       } finally {
         await rpcServer.stop()
+        await pod.shutdown()
+      }
+    }
+  )
+
+  // A key disabled at control-api (a user unlink of the account row, an admin removal, an
+  // identity unlink) answers 404 at the next resolve. The answers come from the recorded
+  // resolve answers in tests/contracts/control-api-resolve-response-bodies.json; the
+  // broker client turns a non-ok answer into WorkflowBrokerRequestError(status, body.error).
+  // Unlike the 403 above, the 404 revokes the sender's key in every CommunicationChannel.
+  it.each([
+    ['key disabled by a user unlink of an account row'],
+    ['key disabled by an admin removal'],
+    ['key disabled by an identity unlink'],
+  ] as const)(
+    'a recorded "%s" answer at authorize ends the sender\'s records in CommunicationChannel A and B',
+    async caseName => {
+      const recorded = recordedResolveAnswer(caseName)
+      expect(recorded.status).toBe(404)
+      const memberU = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01'
+      const pod = buildPod({
+        dbPath,
+        tmpDir,
+        resolveCaller: async msg => ({ targetUserId: memberU, conversationId: msg.channelId }),
+        llmResponder: async messages => {
+          const last = messages[messages.length - 1]
+          if (last?.role === 'user' && last.content.includes('GATE')) {
+            return {
+              content: null,
+              tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+              finish_reason: FinishReason.ToolUse,
+            }
+          }
+          return { content: 'done-41' }
+        },
+      })
+      mainRpcTestSeams.setAgent(pod.agent)
+
+      const identityA = makeIdentity('slack', 'S41', 'C41', 'W41')
+      const identityB: ProviderIdentity = {
+        ...identityA,
+        providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+      }
+      const keyA = 'S41:slack:C41|cc=channels/slack-bot:default'
+      const keyB = 'S41:slack:C41|cc=channels/slack-bot-b:default'
+      const message = (
+        messageId: string,
+        content: string,
+        providerIdentity: ProviderIdentity
+      ): IncomingMessage => ({
+        content,
+        channelType: 'slack',
+        channelId: 'C41',
+        sender: 'S41',
+        timestamp: new Date().toISOString(),
+        messageId,
+        hostRef: config.hostName,
+        admittedLinkedUserId: memberU,
+        providerIdentity,
+      })
+      const db = pod.storeHandle.worker.db
+      const sessionState = (key: string) =>
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(key) as
+            | { state: string }
+            | undefined
+        )?.state
+      const pendingRequestIds = () => pod.agent.getPendingApprovals().map(p => p.requestId)
+
+      try {
+        const a = pod.sendAsync(message('m-41-a', 'GATE a', identityA))
+        await waitForSuspendedRun(pod.sessionProcessor, keyA)
+        await vi.waitFor(() => expect(pendingRequestIds()).toHaveLength(1))
+        const reqA = pendingRequestIds()[0]!
+        const b = pod.sendAsync(message('m-41-b', 'GATE b', identityB))
+        await waitForSuspendedRun(pod.sessionProcessor, keyB)
+        await vi.waitFor(() => expect(pendingRequestIds()).toHaveLength(2))
+        const reqB = pendingRequestIds().find(id => id !== reqA)!
+        expect(sessionState(keyA)).toBe('awaiting_approval')
+        expect(sessionState(keyB)).toBe('awaiting_approval')
+
+        vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+          new WorkflowBrokerRequestError(
+            recorded.status,
+            String(recorded.body.error),
+            `recorded answer: ${caseName}`
+          )
+        )
+        expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual({
+          authorized: false,
+          reason: 'unresolved',
+        })
+        // Witness: authorize asked the broker once and got the recorded 404.
+        expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+
+        // Both CommunicationChannels ended: approvals gone, executors retired, sessions ended.
+        expect(pendingRequestIds()).not.toContain(reqA)
+        expect(pendingRequestIds()).not.toContain(reqB)
+        expect(pod.lifecycle.get(a.taskId!)).toBeNull()
+        expect(pod.lifecycle.get(b.taskId!)).toBeNull()
+        expect(sessionState(keyA)).toBe('ended')
+        expect(sessionState(keyB)).toBe('ended')
+        expect(pod.mcpCallTool).not.toHaveBeenCalled()
+      } finally {
         await pod.shutdown()
       }
     }
