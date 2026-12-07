@@ -5,6 +5,7 @@ import type {
   SlackEnrollmentHandoff,
   SlackHandoffResponse,
   SlackMessageHandoff,
+  TeamsMessageHandoff,
 } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
@@ -487,6 +488,14 @@ const S110_SENDERS = ['u1', 'u2'] as const
 const S110_EVENT_IDS = ['e1', 'e2', 'e3'] as const
 const S110_RESTART_OUTCOMES = ['ok', 'connectFails', 'resolverThrows'] as const
 const S110_LABELS = ['chat', 'toolClick'] as const
+/** The Teams CommunicationChannel: its adapter is built from the resolver's password. */
+const S110_TEAMS_CHANNEL = 'teams-c'
+const S110_TEAMS_CONVERSATION_ID = 'a:fixtureconversation'
+const S110_TEAMS_SERVICE_URL = 'https://smba.trafficmanager.net/amer/'
+const S110_TEAMS_USER_ID: Record<'u1' | 'u2', string> = {
+  u1: '29:fixture-user-one',
+  u2: '29:fixture-user-two',
+}
 /** Bound on the rest loop; reaching it is a failure, never a silent stop. */
 const S110_REST_ITERATIONS = 2000
 
@@ -505,10 +514,12 @@ const S110_SLACK_USER_ID: Record<S110Sender, string> = { u1: 'U0FIXTUREONE', u2:
 
 type S110Handoff = {
   seq: number
-  channel: S110Channel
+  medium: 'slack' | 'teams'
+  channel: S110Channel | typeof S110_TEAMS_CHANNEL
   sender: S110Sender
   eventId: S110EventId
   label: S110Label
+  providerEventId: string
   conversationKey: string
   markKey: string
   expected: SlackHandoffResponse
@@ -564,6 +575,8 @@ type S110Model = {
   restarts: Array<{ outcome: S110RestartOutcome; generation: number; settled: boolean }>
   /** Per channel, changed only by a restart outcome. */
   adapters: Map<S110Channel, S110AdapterState>
+  /** The Teams adapter: it has no connect call, so only a failed resolve removes it. */
+  teamsAdapter: S110AdapterState
   /** Senders whose next authorize never settles (armed, not yet used). */
   armedHangs: Set<S110Sender>
   /** Conversation keys holding a job whose authorize never settles (R217). */
@@ -581,6 +594,7 @@ function s110EmptyModel(): S110Model {
     restartPending: false,
     restarts: [],
     adapters: new Map(S110_CHANNELS.map(channel => [channel, 'deliverable' as const])),
+    teamsAdapter: 'deliverable',
     armedHangs: new Set(),
     hungKeys: new Set(),
     enrollments: [],
@@ -616,16 +630,34 @@ function s110MarkKey(channel: S110Channel, eventId: S110EventId): string {
   return `provider:channels/${channel}:slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`
 }
 
-const S110_CRDS = S110_CHANNELS.map(name => ({
-  name,
-  namespace: 'channels',
-  spec: {
-    hostRef: 'test-host',
-    credentialsSecretRef: { name: `cc-${name}-credentials` },
-    slack: [],
-    slackSettings: { workspaceId: 'T0FIXTURE', botHandle: 'bot' },
+const S110_CRDS = [
+  ...S110_CHANNELS.map(name => ({
+    name,
+    namespace: 'channels',
+    spec: {
+      hostRef: 'test-host',
+      credentialsSecretRef: { name: `cc-${name}-credentials` },
+      slack: [],
+      slackSettings: { workspaceId: 'T0FIXTURE', botHandle: 'bot' },
+    },
+  })),
+  {
+    name: S110_TEAMS_CHANNEL,
+    namespace: 'channels',
+    spec: {
+      hostRef: 'test-host',
+      credentialsSecretRef: { name: `cc-${S110_TEAMS_CHANNEL}-credentials` },
+      teams: [
+        {
+          channelId: S110_TEAMS_CONVERSATION_ID,
+          tenantId: 'fixture-teams-tenant',
+          serviceUrl: S110_TEAMS_SERVICE_URL,
+        },
+      ],
+      teamsSettings: { appId: 'fixture-teams-app', tenantId: 'fixture-teams-tenant' },
+    },
   },
-})) as unknown as NonNullable<ChannelReaderOptions['channels']>
+] as unknown as NonNullable<ChannelReaderOptions['channels']>
 
 class S110Real {
   readonly reader: ChannelReader
@@ -642,6 +674,9 @@ class S110Real {
   readonly createSeqs: number[] = []
   /** Hand-off seqs whose tool click reached mcp-host's approve route. */
   readonly approveSeqs: number[] = []
+  /** Texts of the activities the Teams adapter posted, and its token requests. */
+  readonly teamsActivityTexts: string[] = []
+  teamsTokenRequests = 0
   /** Run hand-off seqs whose detached delivery downloaded the result. */
   readonly downloadSeqs: number[] = []
   /** Commands run (not only drawn), per command kind. */
@@ -652,6 +687,7 @@ class S110Real {
     authorizeHang: 0,
     enrollment: 0,
     workflowResult: 0,
+    teams: 0,
   }
   /** Confirm calls per enrollment key (K-101), and per nonce of an event-less hand-off. */
   readonly confirmsByKey = new Map<string, number>()
@@ -680,7 +716,10 @@ class S110Real {
       channels: S110_CRDS,
       credentialsResolver: {
         resolve: cc => {
-          const creds = { slackBotToken: `fixture-slack-token-${cc.name}` }
+          const creds =
+            cc.name === S110_TEAMS_CHANNEL
+              ? { teamsAppPassword: 'fixture-teams-password' }
+              : { slackBotToken: `fixture-slack-token-${cc.name}` }
           // The initial build (no restart) answers at once.
           if (!this.model.restartPending) return Promise.resolve(creds)
           return this.scheduler.schedule(Promise.resolve(), `resolve ${cc.name}`).then(() => {
@@ -758,24 +797,30 @@ class S110Real {
 
   private async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
     const url = new URL(String(input))
+    if (url.hostname === 'login.microsoftonline.com') {
+      this.teamsTokenRequests += 1
+      return s110JsonResponse(200, { access_token: 'fixture-teams-token', expires_in: 3600 })
+    }
+    if (url.hostname === new URL(S110_TEAMS_SERVICE_URL).hostname) {
+      const activity = JSON.parse(String(init?.body)) as { text?: string }
+      this.teamsActivityTexts.push(activity.text ?? '')
+      return s110JsonResponse(200, { id: `activity-${this.teamsActivityTexts.length}` })
+    }
     const body = init?.body ? JSON.parse(String(init.body)) : {}
     if (url.pathname === '/v1/runtime/provider-messages/authorize') {
       const identity = body.providerIdentity as ProviderIdentity
-      const channel = identity.providerTarget?.communicationChannelName as S110Channel
-      const eventId = String(identity.providerEventId).split(':').at(-1) as S110EventId
-      const markKey = s110MarkKey(channel, eventId)
+      // The job calls authorize in the same tick as it enters handleMessages.
+      const seq = this.jobsStarted.at(-1)!
+      const handoff = this.model.handoffs[seq]!
+      if (identity.providerEventId !== handoff.providerEventId) {
+        throw new Error(`authorize of ${identity.providerEventId} for job ${seq}`)
+      }
+      const markKey = handoff.markKey
       this.authorizeCallsByMarkKey.set(
         markKey,
         (this.authorizeCallsByMarkKey.get(markKey) ?? 0) + 1
       )
-      const sender = (Object.keys(S110_SLACK_USER_ID) as S110Sender[]).find(
-        candidate => S110_SLACK_USER_ID[candidate] === identity.providerUserId
-      )
-      if (!sender) throw new Error(`authorize for an unknown sender ${identity.providerUserId}`)
-      // The job calls authorize in the same tick as it enters handleMessages.
-      const seq = this.jobsStarted.at(-1)!
-      const handoff = this.model.handoffs[seq]!
-      if (handoff.markKey !== markKey) throw new Error(`authorize of ${markKey} for job ${seq}`)
+      const sender = handoff.sender
       // L-202: a job accepted during a rebuild reads the adapters only after
       // the rebuild promise resolved.
       if (handoff.acceptedDuringRebuild && this.internals.adapterRebuild !== null) {
@@ -885,6 +930,91 @@ class S110Real {
     )
   }
 
+  deliverTeams(sender: S110Sender, eventId: S110EventId): void {
+    const model = this.model
+    const seq = model.handoffs.length
+    const providerEventId = `teams:fixture-teams-tenant:${eventId}`
+    const request: TeamsMessageHandoff = {
+      kind: 'teams.message',
+      content: 'hello bot',
+      providerUserId: S110_TEAMS_USER_ID[sender],
+      providerWorkspaceId: 'fixture-teams-tenant',
+      providerChannelId: S110_TEAMS_CONVERSATION_ID,
+      providerConversationId: S110_TEAMS_CONVERSATION_ID,
+      providerChannelType: 'personal',
+      providerEventId,
+      providerMessageId: s110Ts(seq),
+      serviceUrl: S110_TEAMS_SERVICE_URL,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: S110_TEAMS_CHANNEL,
+      },
+    }
+    // The keys the reader itself derives for this message.
+    const internals = this.reader as unknown as {
+      teamsMessageFromHandoff: (handoff: TeamsMessageHandoff) => Message | null
+      conversationQueueKey: (msg: Message) => string
+      providerEventDedupeKey: (msg: Message) => string | null
+    }
+    const message = internals.teamsMessageFromHandoff(request)
+    if (!message) throw new Error(`Teams fixture ${seq} is not a valid hand-off`)
+    const conversationKey = internals.conversationQueueKey(message)
+    const markKey = internals.providerEventDedupeKey(message)!
+    const depth = model.queued.get(conversationKey)?.length ?? 0
+    const total = [...model.queued.values()].reduce((sum, queue) => sum + queue.length, 0)
+    let expected: SlackHandoffResponse
+    let expectedReason: S110Handoff['expectedReason']
+    if (!model.rebuilding && model.teamsAdapter !== 'deliverable') {
+      expected = { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+      expectedReason = model.teamsAdapter
+    } else if (
+      depth >= config.perConversationQueueMaxDepth ||
+      total >= config.conversationQueueMaxTotal
+    ) {
+      expected = { ok: false, status: 429, error: 'conversation_queue_saturated' }
+      expectedReason = 'saturated'
+    } else {
+      expected = { ok: true }
+      expectedReason = 'accepted'
+    }
+    const accepted = expectedReason === 'accepted'
+    const handoff: S110Handoff = {
+      seq,
+      medium: 'teams',
+      channel: S110_TEAMS_CHANNEL,
+      sender,
+      eventId,
+      label: 'chat',
+      providerEventId,
+      conversationKey,
+      markKey,
+      expected,
+      expectedReason,
+      acceptedDuringRebuild: accepted && model.rebuilding,
+      rebuildRestart: accepted && model.rebuilding ? model.restarts.length - 1 : null,
+      idleFresh:
+        accepted && !model.rebuilding && depth === 0 && !model.acceptedMarkKeys.has(markKey),
+    }
+    model.handoffs.push(handoff)
+    if (accepted) {
+      model.queued.set(conversationKey, [...(model.queued.get(conversationKey) ?? []), seq])
+      model.acceptedMarkKeys.add(markKey)
+    }
+    this.answers.push(
+      this.reader.handleTeamsHandoff(request).then(
+        value => {
+          handoff.answer = value
+          const authorize = this.authorizeBySeq.get(seq)
+          handoff.authorizePendingAtAnswer = authorize === 'pending' || authorize === 'hung'
+        },
+        error => {
+          handoff.answer = { threw: String(error) }
+        }
+      )
+    )
+  }
+
   workflowResult(channel: S110Channel): void {
     const model = this.model
     const seq = model.runs.length
@@ -954,6 +1084,7 @@ class S110Real {
       const next: S110AdapterState =
         outcome === 'ok' ? 'deliverable' : outcome === 'connectFails' ? 'notDeliverable' : 'absent'
       for (const channel of S110_CHANNELS) this.model.adapters.set(channel, next)
+      this.model.teamsAdapter = outcome === 'resolverThrows' ? 'absent' : 'deliverable'
       if ((outcome === 'resolverThrows') !== (rejected !== null)) {
         this.violations.push(
           `restart ${outcome} ${rejected === null ? 'resolved' : `rejected: ${String(rejected)}`}`
@@ -996,10 +1127,12 @@ class S110Real {
     const accepted = expectedReason === 'accepted'
     const handoff: S110Handoff = {
       seq,
+      medium: 'slack',
       channel,
       sender,
       eventId,
       label,
+      providerEventId: `slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`,
       conversationKey,
       markKey,
       expected,
@@ -1157,9 +1290,13 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
     ) {
       violations.push(`R217: job ${seq} of a free key never ended`)
     }
-    // L-202: a job accepted during a rebuild whose restart ended `ok` replies
-    // through the rebuilt adapter.
-    if (handoff.rebuildRestart !== null && real.createSeqs.includes(seq)) {
+    // L-202: a Slack job accepted during a rebuild whose restart ended `ok`
+    // replies through the rebuilt adapter (Teams replies are checked below).
+    if (
+      handoff.medium === 'slack' &&
+      handoff.rebuildRestart !== null &&
+      real.createSeqs.includes(seq)
+    ) {
       const restart = model.restarts[handoff.rebuildRestart]!
       const replies = slackBoundary.posts.filter(post => post.text === `reply ${seq}`)
       if (
@@ -1223,12 +1360,30 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       violations.push(`R217: job ${handoff.seq} behind the hung job ${hungSeq} started`)
     }
   }
-  for (const channel of S110_CHANNELS) {
-    for (const eventId of S110_EVENT_IDS) {
-      const markKey = s110MarkKey(channel, eventId)
-      const want = authorizedMarkKeys.has(markKey) ? 1 : 0
-      const got = real.authorizeCallsByMarkKey.get(markKey) ?? 0
-      if (got !== want) violations.push(`authorize calls of ${markKey}: ${got}, expected ${want}`)
+  const markKeys = new Set([
+    ...model.handoffs.map(handoff => handoff.markKey),
+    ...real.authorizeCallsByMarkKey.keys(),
+  ])
+  for (const markKey of markKeys) {
+    const want = authorizedMarkKeys.has(markKey) ? 1 : 0
+    const got = real.authorizeCallsByMarkKey.get(markKey) ?? 0
+    if (got !== want) violations.push(`authorize calls of ${markKey}: ${got}, expected ${want}`)
+  }
+  // A Teams job that created a task replies once through the Teams adapter,
+  // unless it waited for a rebuild that left no adapter; a Slack job never does.
+  for (const handoff of model.handoffs) {
+    if (!real.createSeqs.includes(handoff.seq)) continue
+    const teamsReplies = real.teamsActivityTexts.filter(
+      text => text === `reply ${handoff.seq}`
+    ).length
+    const rebuildLeftNoAdapter =
+      handoff.rebuildRestart !== null &&
+      model.restarts[handoff.rebuildRestart]!.outcome === 'resolverThrows'
+    const want = handoff.medium === 'teams' && !rebuildLeftNoAdapter ? 1 : 0
+    if (teamsReplies !== want) {
+      violations.push(
+        `job ${handoff.seq} (${handoff.medium}): ${teamsReplies} Teams replies, expected ${want}`
+      )
     }
   }
   // Enrollment: K-101 and S-102 (one confirm per channel and event), L-103
@@ -1342,6 +1497,27 @@ class S110EnrollmentCommand implements fc.AsyncCommand<S110Model, S110Real> {
   }
 }
 
+class S110TeamsCommand implements fc.AsyncCommand<S110Model, S110Real> {
+  constructor(
+    private readonly sender: S110Sender,
+    private readonly eventId: S110EventId
+  ) {}
+
+  check(): boolean {
+    return true
+  }
+
+  async run(_model: S110Model, real: S110Real): Promise<void> {
+    real.commandsRun.teams += 1
+    real.deliverTeams(this.sender, this.eventId)
+    await s110Quiesce()
+  }
+
+  toString(): string {
+    return `TeamsMessageHandoff(${this.sender},${this.eventId})`
+  }
+}
+
 class S110WorkflowResultCommand implements fc.AsyncCommand<S110Model, S110Real> {
   constructor(private readonly channel: S110Channel) {}
 
@@ -1428,6 +1604,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       authorizeHang: 0,
       enrollment: 0,
       workflowResult: 0,
+      teams: 0,
     }
     const coverage = {
       runsWithHandoffDuringRebuild: 0,
@@ -1447,6 +1624,10 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       clicksApprovedDuringRebuild: 0,
       runsDelivered: 0,
       runs503: 0,
+      teamsAccepted: 0,
+      teamsAbsent503: 0,
+      teamsReplies: 0,
+      teamsAcceptedDuringRebuild: 0,
     }
     try {
       await fc.assert(
@@ -1504,6 +1685,9 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                   channel =>
                     new S110WorkflowResultCommand(channel) as fc.AsyncCommand<S110Model, S110Real>
                 ),
+              fc
+                .tuple(fc.constantFrom(...S110_SENDERS), fc.constantFrom(...S110_EVENT_IDS))
+                .map(args => new S110TeamsCommand(...args) as fc.AsyncCommand<S110Model, S110Real>),
             ],
             // Longer sequences, so a restart settles and hand-offs follow it.
             { maxCommands: S110_MAX_COMMANDS, size: 'large' }
@@ -1563,6 +1747,13 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.enrollmentConfirms +=
               [...real.confirmsByKey.values()].reduce((sum, value) => sum + value, 0) +
               real.unkeyedConfirmNonces.length
+            const teams = model.handoffs.filter(h => h.medium === 'teams')
+            coverage.teamsAccepted += teams.filter(h => h.expectedReason === 'accepted').length
+            coverage.teamsAbsent503 += teams.filter(h => h.expectedReason === 'absent').length
+            coverage.teamsReplies += real.teamsActivityTexts.filter(t =>
+              t.startsWith('reply ')
+            ).length
+            coverage.teamsAcceptedDuringRebuild += teams.filter(h => h.acceptedDuringRebuild).length
             coverage.runsDelivered += real.downloadSeqs.length
             coverage.runs503 += model.runs.filter(
               r => (r.answer as { status?: number } | undefined)?.status === 503
