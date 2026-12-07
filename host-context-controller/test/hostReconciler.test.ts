@@ -2482,6 +2482,8 @@ describe('reconcile / reconcileDelete with channel-reader', () => {
   })
 })
 
+type ReaderListApis = Pick<ReturnType<typeof createReconciler>, 'coreApi' | 'rbacApi'>
+
 describe('orphan sweep on fullReconcile (channel-reader)', () => {
   it('deletes channel-reader Deployments without a matching Host', async () => {
     // §10.5: an orphan is DISCOVERED via its channel-reader Deployment candidate,
@@ -2609,12 +2611,12 @@ describe('orphan sweep on fullReconcile (channel-reader)', () => {
   })
 
   it.each([
-    ['ServiceAccount', 'core', 'listNamespacedServiceAccount'],
-    ['Role', 'rbac', 'listNamespacedRole'],
-    ['RoleBinding', 'rbac', 'listNamespacedRoleBinding'],
+    ['ServiceAccount', (apis: ReaderListApis) => apis.coreApi.listNamespacedServiceAccount],
+    ['Role', (apis: ReaderListApis) => apis.rbacApi.listNamespacedRole],
+    ['RoleBinding', (apis: ReaderListApis) => apis.rbacApi.listNamespacedRoleBinding],
   ] as const)(
     'deletes the owning Host bundle for an orphan discovered only via a channel-reader %s',
-    async (_kind, api, method) => {
+    async (_kind, pickList) => {
       const getObj = vi.fn().mockRejectedValue({ code: 404 })
       const { reconciler, coreApi, rbacApi } = createReconciler({
         customApi: { getNamespacedCustomObject: getObj },
@@ -2626,7 +2628,7 @@ describe('orphan sweep on fullReconcile (channel-reader)', () => {
         'clerum.io/host': host,
         'clerum.io/managed-by': 'host-context-controller',
       })
-      const list = (api === 'core' ? coreApi : rbacApi)[method]
+      const list = pickList({ coreApi, rbacApi })
       list.mockImplementation(({ namespace }: { namespace: string }) =>
         Promise.resolve(
           namespace === 'channels'
