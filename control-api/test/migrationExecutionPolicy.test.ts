@@ -869,7 +869,7 @@ describe('D34 PR1 migration runner', () => {
     }
   })
 
-  it('registers lock retries only on the migrations that take a lock on users or team_members', async () => {
+  it('registers lock retries only on the migrations that take a lock on users, team_members or user_notification_preferences', async () => {
     const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
     const withRetries = CONTROL_API_MIGRATIONS.filter(
       migration => (migration as { lockRetries?: number }).lockRetries !== undefined
@@ -881,6 +881,9 @@ describe('D34 PR1 migration runner', () => {
       // lock on it.
       ['0159_oidc_member_links', 2],
       ['0160_oidc_desktop_sign_in', 2],
+      // 0161's ALTER TABLE needs an exclusive lock on user_notification_preferences,
+      // which every channel claim poll reads.
+      ['0161_notification_channel_fallback_default_off', 2],
     ])
   })
 

@@ -1355,21 +1355,30 @@ if ! snapshot_notification_preferences; then
 fi
 ok "snapshotted notification preferences before the contract PUT checks"
 
-session_curl PUT "/external/me/notification-preferences" "$desktop_session_token" '{"preferredMedium":"telegram"}' >/dev/null || true
+session_curl PUT "/external/me/notification-preferences" "$desktop_session_token" '{"preferredMedium":"bogus"}' >/dev/null || true
 if [ "$ADMIN_CURL_HTTP_STATUS" = "400" ] &&
-   printf '%s' "$ADMIN_CURL_BODY" | grep -q 'invalid_channel_fallback_enabled'; then
-  ok "partial PUT without channelFallbackEnabled is rejected with invalid_channel_fallback_enabled"
+   printf '%s' "$ADMIN_CURL_BODY" | grep -q 'invalid_preferred_medium'; then
+  ok "PUT with an unknown preferredMedium is rejected with invalid_preferred_medium"
 else
-  fail "partial notification-preferences PUT was not rejected as expected (HTTP ${ADMIN_CURL_HTTP_STATUS:-unknown}; response body redacted)"
+  fail "notification-preferences PUT with an unknown preferredMedium was not rejected as expected (HTTP ${ADMIN_CURL_HTTP_STATUS:-unknown}; response body redacted)"
   exit 1
 fi
 
-session_curl PUT "/external/me/notification-preferences" "$desktop_session_token" '{"channelFallbackEnabled":true}' >/dev/null || true
+session_curl PUT "/external/me/notification-preferences" "$desktop_session_token" '{"channelFallbackEnabled":"yes"}' >/dev/null || true
+if [ "$ADMIN_CURL_HTTP_STATUS" = "400" ] &&
+   printf '%s' "$ADMIN_CURL_BODY" | grep -q 'invalid_channel_fallback_enabled'; then
+  ok "PUT with a non-boolean channelFallbackEnabled is rejected with invalid_channel_fallback_enabled"
+else
+  fail "notification-preferences PUT with a non-boolean channelFallbackEnabled was not rejected as expected (HTTP ${ADMIN_CURL_HTTP_STATUS:-unknown}; response body redacted)"
+  exit 1
+fi
+
+session_curl PUT "/external/me/notification-preferences" "$desktop_session_token" '{}' >/dev/null || true
 if [ "$ADMIN_CURL_HTTP_STATUS" = "400" ] &&
    printf '%s' "$ADMIN_CURL_BODY" | grep -q 'invalid_preferred_medium'; then
-  ok "partial PUT without preferredMedium is rejected with invalid_preferred_medium"
+  ok "PUT that names no preference field is rejected with invalid_preferred_medium"
 else
-  fail "partial notification-preferences PUT without preferredMedium was not rejected as expected (HTTP ${ADMIN_CURL_HTTP_STATUS:-unknown}; response body redacted)"
+  fail "notification-preferences PUT that names no preference field was not rejected as expected (HTTP ${ADMIN_CURL_HTTP_STATUS:-unknown}; response body redacted)"
   exit 1
 fi
 
@@ -1385,6 +1394,22 @@ if is_psql_true "$prefs_fallback"; then
   ok "user_notification_preferences.channel_fallback_enabled persisted as true after full PUT with the opt-in marker"
 else
   fail "user_notification_preferences.channel_fallback_enabled was not persisted as true after full PUT with the opt-in marker (got '${prefs_fallback}')"
+  exit 1
+fi
+
+# A PUT that names only the medium keeps the stored fallback.
+session_curl PUT "/external/me/notification-preferences" "$desktop_session_token" '{"preferredMedium":null}' >/dev/null || true
+if [ "$ADMIN_CURL_HTTP_STATUS" != "200" ]; then
+  fail "medium-only notification-preferences PUT expected HTTP 200, got ${ADMIN_CURL_HTTP_STATUS:-unknown} (response body redacted)"
+  exit 1
+fi
+
+prefs_fallback="$(psql_query "SELECT channel_fallback_enabled::text FROM user_notification_preferences WHERE user_id='${USER_REF}'::uuid;" \
+  | tr -d '[:space:]')"
+if is_psql_true "$prefs_fallback"; then
+  ok "user_notification_preferences.channel_fallback_enabled stayed true after a medium-only PUT"
+else
+  fail "user_notification_preferences.channel_fallback_enabled did not stay true after a medium-only PUT (got '${prefs_fallback}')"
   exit 1
 fi
 

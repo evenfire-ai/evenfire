@@ -1811,34 +1811,21 @@ Delivery is dual-path:
    preferences row has not opted in). Users turn it on in the Desktop App Settings or
    in Profile UI (**Settings → Approval channels**). After the desktop grace window
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
-   rows only for users who opted in, and delivers each to the account the routing
-   order below selects.
+   rows only for users who opted in, and delivers to the user's preferred account when
+   one is stored; otherwise to an account of the preferred medium, or of the medium of
+   the most recently verified account.
 
 Turning the fallback on needs the opt-in marker. A
 `PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
 also carry `channelFallbackOptIn: true`, unless the stored value is already `true`;
 otherwise control-api writes nothing and answers `409 channel_fallback_opt_in_required`.
-The Desktop App and Profile UI send the marker only when the user turns the fallback
-on, so a page or app that still holds an old `true` cannot turn it back on by saving
-another setting, and a Desktop build older than the marker cannot turn it on. Migration
-`0161_notification_channel_fallback_default_off` set the column default to `false`,
-turned the fallback off for every existing user, and cleared `preferred_medium` on rows
-that had no `preferred_account_id`.
-
-The same routing order applies to plugin notifications and to approval notifications
-without a conversational origin (`approval.requested` and `approval.updated`). Only
-plugin notifications check the opt-in, and the approval notifications on this path are
-claimed only by the Telegram reader:
-
-1. The preferred account is active and owned by the recipient: that account only.
-2. A preferred account is stored but is disabled or owned by another user: the
-   recipient's most recently verified active account. The stored preferred medium is
-   not consulted.
-3. No preferred account, and the preferred medium has an active account of the
-   recipient: that medium.
-4. Otherwise: the recipient's single active account with the greatest `verified_at`
-   (ties go to the greatest `id`), never any other account of its medium.
-5. No active account: nothing is delivered.
+`preferredMedium` and `channelFallbackEnabled` are optional: a field that is absent
+keeps its stored value, and a body that names no preference field is answered with 400.
+The Desktop App and Profile UI send only the field the user changed, and send `true`
+only together with the marker, so a page or app that holds an old value cannot
+overwrite a newer one by saving another setting. A Desktop build older than the marker
+cannot turn the fallback on. Migration `0161_notification_channel_fallback_default_off`
+set the column default to `false` and turned the fallback off for every existing user.
 
 Feature flag: `NOTIFICATIONS_DESKTOP_FIRST_ENABLED` (default `true`). When disabled,
 enqueue skips the grace hold so channel-reader can claim immediately.

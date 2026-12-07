@@ -161,7 +161,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     expect(stored.rows).toEqual([{ channel_fallback_enabled: false }])
   })
 
-  it('0161 turns every existing row off and clears a medium that has no account', async () => {
+  it('0161 turns every existing row off and keeps the stored medium', async () => {
     await pool!.query(
       `ALTER TABLE user_notification_preferences ALTER COLUMN channel_fallback_enabled SET DEFAULT true`
     )
@@ -207,7 +207,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
       preferred_account_id: null,
     })
     expect(byUser.get(slackNoAccount)).toMatchObject({
-      preferred_medium: null,
+      preferred_medium: 'slack',
       preferred_account_id: null,
     })
     expect(byUser.get(withAccount)).toMatchObject({
@@ -215,7 +215,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
       preferred_account_id: account.id,
     })
     expect(byUser.get(offSlackNoAccount)).toMatchObject({
-      preferred_medium: null,
+      preferred_medium: 'slack',
       preferred_account_id: null,
     })
 
