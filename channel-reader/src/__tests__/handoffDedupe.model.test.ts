@@ -696,6 +696,8 @@ class S110Real {
   readonly markAtConfirm = new Map<string, unknown>()
   /** Jobs that ended without an authorize: skipped as processed or in flight. */
   skippedRepeats = 0
+  /** Of those, the jobs whose mark was already written when they started. */
+  skippedAsProcessed = 0
   private restartOutcome: S110RestartOutcome = 'ok'
   readonly internals: {
     adapterRebuild: Promise<void> | null
@@ -771,12 +773,16 @@ class S110Real {
       this.maxConcurrentKeys = Math.max(this.maxConcurrentKeys, busyKeys)
       this.jobsStarted.push(seq)
       const authorizesBefore = this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0
+      const markedAtStart = (
+        this.reader as unknown as { processedProviderEvents: Map<string, unknown> }
+      ).processedProviderEvents.has(handoff.markKey)
       try {
         await handleMessages(messages)
       } finally {
         this.running.set(key, (this.running.get(key) ?? 1) - 1)
         if ((this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0) === authorizesBefore) {
           this.skippedRepeats += 1
+          if (markedAtStart) this.skippedAsProcessed += 1
         }
         this.jobsEnded.push(seq)
         const queue = this.model.queued.get(key) ?? []
@@ -1624,6 +1630,11 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       clicksApprovedDuringRebuild: 0,
       runsDelivered: 0,
       runs503: 0,
+      // Liveness of the conditional checks at rest: L-103, the L-202 reply
+      // half, and the Teams reply after a rebuild.
+      enrollmentKeysOnlyRefused: 0,
+      slackRepliesCheckedAfterOkRebuild: 0,
+      teamsRepliesCheckedAfterRebuild: 0,
       teamsAccepted: 0,
       teamsAbsent503: 0,
       teamsReplies: 0,
@@ -1723,7 +1734,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.absentAdapter503 += model.handoffs.filter(
               h => h.expectedReason === 'absent'
             ).length
-            coverage.repeatsSkippedAsProcessed += real.skippedRepeats
+            coverage.repeatsSkippedAsProcessed += real.skippedAsProcessed
             if (real.maxConcurrentKeys >= 2) coverage.runsWithConcurrentJobsOfDifferentKeys += 1
             coverage.hungKeys += model.hungKeys.size
             coverage.idleKeyAnswersWithPendingAuthorize += model.handoffs.filter(
@@ -1754,6 +1765,31 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
               t.startsWith('reply ')
             ).length
             coverage.teamsAcceptedDuringRebuild += teams.filter(h => h.acceptedDuringRebuild).length
+            coverage.enrollmentKeysOnlyRefused += S110_CHANNELS.flatMap(channel =>
+              (['e1', 'e2'] as const).filter(eventId => {
+                const ofKey = model.enrollments.filter(
+                  e => e.channel === channel && e.eventId === eventId
+                )
+                return (
+                  ofKey.length > 0 &&
+                  ofKey.every(e => (e.answer as { ok?: boolean } | undefined)?.ok !== true)
+                )
+              })
+            ).length
+            coverage.slackRepliesCheckedAfterOkRebuild += model.handoffs.filter(
+              h =>
+                h.medium === 'slack' &&
+                h.rebuildRestart !== null &&
+                model.restarts[h.rebuildRestart]!.outcome === 'ok' &&
+                (real.createSeqs.includes(h.seq) || real.approveSeqs.includes(h.seq))
+            ).length
+            coverage.teamsRepliesCheckedAfterRebuild += model.handoffs.filter(
+              h =>
+                h.medium === 'teams' &&
+                h.rebuildRestart !== null &&
+                model.restarts[h.rebuildRestart]!.outcome !== 'resolverThrows' &&
+                real.createSeqs.includes(h.seq)
+            ).length
             coverage.runsDelivered += real.downloadSeqs.length
             coverage.runs503 += model.runs.filter(
               r => (r.answer as { status?: number } | undefined)?.status === 503
