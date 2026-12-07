@@ -2,10 +2,11 @@
  * Resolves per-CC bot credentials from K8s Secrets in the `channels` namespace.
  *
  * Each CommunicationChannel may declare `spec.credentialsSecretRef.name`
- * pointing at an Opaque Secret. This module reads it once at adapter init
- * time and decodes the well-known keys by channel type. HCC owns the
- * "react to Secret content change" path via Deployment annotation rolls;
- * channel-reader itself only needs `secrets: get` RBAC.
+ * pointing at an Opaque Secret. The reader resolves it in every start and
+ * restart pass, before any adapter is swapped, and decodes the well-known
+ * keys by channel type. HCC owns the "react to Secret content change" path
+ * via Deployment annotation rolls; channel-reader itself only needs
+ * `secrets: get` on the Secrets its Host's CommunicationChannels name.
  */
 import type { CoreV1Api, V1Secret } from '@kubernetes/client-node'
 import type { CommunicationChannelCRD } from './types'
@@ -23,6 +24,33 @@ function getErrorCode(err: unknown): number | undefined {
   return e.code ?? e.response?.statusCode
 }
 
+/**
+ * The reader's ServiceAccount may not read the Secret a CommunicationChannel
+ * names (the API answered 403). The reader leaves that channel out of its
+ * channel set instead of failing every channel of the Host.
+ */
+export class SecretAccessDeniedError extends Error {
+  readonly communicationChannelNamespace: string
+  readonly communicationChannelName: string
+  readonly secretName: string
+
+  constructor(
+    communicationChannel: { namespace: string; name: string },
+    secretName: string,
+    options?: { cause?: unknown }
+  ) {
+    super(
+      `Reading Secret ${secretName} of CommunicationChannel ` +
+        `${communicationChannel.namespace}/${communicationChannel.name} is forbidden`,
+      options
+    )
+    this.name = 'SecretAccessDeniedError'
+    this.communicationChannelNamespace = communicationChannel.namespace
+    this.communicationChannelName = communicationChannel.name
+    this.secretName = secretName
+  }
+}
+
 function decode(b64: string | undefined): string | undefined {
   if (!b64) return undefined
   return Buffer.from(b64, 'base64').toString('utf8')
@@ -32,6 +60,7 @@ function decode(b64: string | undefined): string | undefined {
 // `control-api/src/services/communicationChannelCredentialsResolver.ts` (Figure
 // D delivery worker). Intentionally NOT shared as a package — divergent
 // lifecycles. Keep the two in sync by hand. See Figure D PR1 plan (Option C).
+// The typed 403 error exists only in the reader; control-api's resolver keeps rethrowing every non-404 error.
 export class CredentialsResolver {
   constructor(
     private readonly coreApi: Pick<CoreV1Api, 'readNamespacedSecret'>,
@@ -54,6 +83,9 @@ export class CredentialsResolver {
           `[Credentials] CC ${cc.name} references missing Secret ${ref.name} in ns=${this.namespace}`
         )
         return {}
+      }
+      if (getErrorCode(err) === 403) {
+        throw new SecretAccessDeniedError(cc, ref.name, { cause: err })
       }
       throw err
     }

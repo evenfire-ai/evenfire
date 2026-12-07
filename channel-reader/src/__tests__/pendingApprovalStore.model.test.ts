@@ -6,6 +6,11 @@ import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
   Message,
@@ -341,6 +346,16 @@ type McpTask = {
   done?: boolean
 }
 
+/**
+ * The CommunicationChannels the model's messages name in their provider
+ * target: one per Telegram bot, plus the Slack and Teams channels. Email
+ * messages carry no provider target.
+ */
+const TELEGRAM_A_CHANNEL = adapterTestChannel('telegram', BOTS.A.channelName)
+const TELEGRAM_B_CHANNEL = adapterTestChannel('telegram', BOTS.B.channelName)
+const SLACK_A_CHANNEL = adapterTestChannel('slack', 'slack-a')
+const TEAMS_A_CHANNEL = adapterTestChannel('teams', 'teams-a')
+
 class Real {
   readonly reader: ChannelReader
   readonly rpc: NonNullable<ChannelReaderOptions['rpcClient']>
@@ -454,7 +469,17 @@ class Real {
     this.reader = new ChannelReader({
       rpcClient: this.rpc,
       notificationDeliveryClient: null,
-      adapters: new Map<string, ChannelAdapter>(Object.entries(this.adapters)),
+      adapters: new Map<string, ChannelAdapter>([
+        // Both Telegram bots' channels share one token, so they share the
+        // adapter of the first of them by name.
+        [channelAdapterKey('telegram', TELEGRAM_A_CHANNEL), this.adapters.telegram],
+        [channelAdapterKey('slack', SLACK_A_CHANNEL), this.adapters.slack],
+        [channelAdapterKey('teams', TEAMS_A_CHANNEL), this.adapters.teams],
+        // Email messages carry no provider target: they get the adapter stored
+        // under the medium key.
+        ['email', this.adapters.email],
+      ]),
+      channels: [TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL, SLACK_A_CHANNEL, TEAMS_A_CHANNEL],
     })
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
@@ -500,6 +525,16 @@ class Real {
         })
         return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
       })
+    )
+  }
+
+  /** Binds the channels to the injected adapters, as the production adapter pass does. */
+  async bindChannels(): Promise<void> {
+    await this.reader.initializeAdapters(
+      new Map([
+        ...channelCredentials([TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL], { sharedToken: true }),
+        ...channelCredentials([SLACK_A_CHANNEL, TEAMS_A_CHANNEL]),
+      ])
     )
   }
 
@@ -2123,6 +2158,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               io: { sends: 0, edits: 0 },
             }
             const real = new Real(s)
+            await real.bindChannels()
             // Each command runs to rest, so the store is checked after every one.
             const checked = [...commands].map(command => ({
               check: (m: Readonly<Model>) => command.check(m),

@@ -1,0 +1,851 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  ChannelReader,
+  NoReadableChannelCredentialsError,
+  RESTART_QUEUE_DRAIN_TIMEOUT_MS,
+} from '../src/main'
+import type { CommunicationChannelCRD } from '../src/types'
+import {
+  bindDirect,
+  channelNames,
+  connectCalls,
+  denialLogs,
+  disconnectCalls,
+  expectDenialNamed,
+  fireWatch,
+  gate,
+  internals,
+  loopDriver,
+  makeResolver,
+  makeRpc,
+  readNamespacedSecret,
+  resetState,
+  secretReads,
+  state,
+  telegramAdapterOf,
+  telegramChannel,
+  telegramMessage,
+  tokenOf,
+  until,
+  useProductionConfig,
+} from './readerHarness'
+
+vi.hoisted(() => {
+  process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
+})
+
+vi.mock('../src/k8sClient', async () => (await import('./readerHarness')).fakeWatcherModule())
+vi.mock('../src/channels', async () => (await import('./readerHarness')).fakeChannelsModule())
+
+let restoreConfig: () => void
+let errorSpy: ReturnType<typeof vi.spyOn>
+let warnSpy: ReturnType<typeof vi.spyOn>
+let logSpy: ReturnType<typeof vi.spyOn>
+
+beforeEach(() => {
+  resetState()
+  restoreConfig = useProductionConfig()
+  logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  restoreConfig()
+  vi.restoreAllMocks()
+})
+
+function newReader(rpc = makeRpc()): ChannelReader {
+  return new ChannelReader({
+    rpcClient: rpc as never,
+    credentialsResolver: makeResolver(),
+  })
+}
+
+/** A copy of `channel` with its single Telegram group's sender list replaced. */
+function withUserIds(channel: CommunicationChannelCRD, userIds: string[]): CommunicationChannelCRD {
+  return {
+    ...channel,
+    spec: {
+      ...channel.spec,
+      telegram: channel.spec.telegram!.map(group => ({ ...group, userIds })),
+    },
+  }
+}
+
+/** A copy of `channel` reading another credentials Secret. */
+function withSecret(channel: CommunicationChannelCRD, secret: string): CommunicationChannelCRD {
+  return { ...channel, spec: { ...channel.spec, credentialsSecretRef: { name: secret } } }
+}
+
+function fetchedChats(): string[] {
+  return state.adapters.flatMap(adapter =>
+    adapter.fetchMessages.mock.calls.map(([chat]) => String(chat))
+  )
+}
+
+function changeLogs(): number {
+  return logSpy.mock.calls.filter(([line]: unknown[]) =>
+    String(line).includes('CommunicationChannel CRDs changed')
+  ).length
+}
+
+function drainSpy(reader: ChannelReader) {
+  return vi.spyOn(
+    reader as unknown as { drainConversationQueuesWithTimeout: (ms: number) => Promise<unknown> },
+    'drainConversationQueuesWithTimeout'
+  )
+}
+
+/** Records `job:done` when a queued message's handling finishes. */
+function recordJobs(reader: ChannelReader): void {
+  const handle = reader.handleMessages.bind(reader)
+  reader.handleMessages = async messages => {
+    await handle(messages)
+    state.events.push(`job:done:${messages.map(message => message.channelId).join(',')}`)
+  }
+}
+
+describe('reader credential denial', () => {
+  it('restart leaves out a new channel whose Secret is forbidden', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 'sn')
+    state.secrets.set('s1', 'granted').set('sn', 403)
+    const reader = newReader()
+    await bindDirect(reader, [c1])
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+    expect(c1Adapter.connect).toHaveBeenCalledTimes(1)
+
+    state.view = [c1, c2]
+    await expect(reader.restart()).resolves.toBeUndefined()
+    expect(c1Adapter.disconnect).not.toHaveBeenCalled()
+    expect(c1Adapter.connect).toHaveBeenCalledTimes(1)
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(internals(reader).needsRestart).toBe(true)
+    expectDenialNamed(denialLogs(errorSpy), 'c2', 'sn')
+    expect(secretReads('sn')).toBe(1)
+
+    state.secrets.set('sn', 'granted')
+    await reader.restart()
+    expect(channelNames(reader)).toEqual(['c1', 'c2'])
+    expect(telegramAdapterOf(reader, 'c1')).toBeDefined()
+    expect(telegramAdapterOf(reader, 'c2')).toBeDefined()
+    expect(internals(reader).needsRestart).toBe(false)
+    expect(secretReads('sn')).toBe(2)
+  })
+
+  it('start serves the granted channels when one Secret is forbidden', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.view = [c1, c2]
+    state.secrets.set('s1', 'granted').set('s2', 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+
+    // The start pass plus the first loop iteration.
+    await loop.start()
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(internals(reader).needsRestart).toBe(true)
+    const c1Adapter = telegramAdapterOf(reader, 'c1')
+    expect(c1Adapter?.connect).toHaveBeenCalledTimes(1)
+    expect(connectCalls()).toBe(1)
+    expectDenialNamed(denialLogs(errorSpy), 'c2', 's2')
+
+    // The second loop iteration.
+    await loop.cycle()
+    expect(disconnectCalls()).toBe(0)
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(internals(reader).needsRestart).toBe(true)
+    // Witness: the denied Secret is read again on every pass.
+    expect(secretReads('s2')).toBe(3)
+    expect(loop.outcomes).toEqual([{ ok: true }, { ok: true }])
+    await loop.end()
+  })
+
+  it('existing channels keep running while the new Secret stays forbidden', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 'sn')
+    state.view = [c1]
+    state.secrets.set('s1', 'granted').set('sn', 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+    const fetchesBefore = c1Adapter.fetchMessages.mock.calls.length
+
+    fireWatch([c1, c2])
+    await loop.cycle()
+    await loop.cycle()
+    await loop.cycle()
+    expect(c1Adapter.fetchMessages.mock.calls.length - fetchesBefore).toBe(3)
+    expect(c1Adapter.disconnect).not.toHaveBeenCalled()
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(secretReads('sn')).toBe(3)
+    await loop.end()
+  })
+
+  it('a swap that fails after the shutdown is retried although the set is equal', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.view = [c1]
+    state.secrets.set('s1', 'granted').set('s2', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const oldC1Adapter = telegramAdapterOf(reader, 'c1')!
+
+    state.connectFailures.set(tokenOf('s2'), 1)
+    fireWatch([c1, c2])
+    await loop.cycle()
+    expect(loop.outcomes.at(-1)).toMatchObject({ ok: false })
+    expect(internals(reader).needsRestart).toBe(true)
+    expect(oldC1Adapter.disconnect).toHaveBeenCalledTimes(1)
+    const rejectedConnects = state.adapters.filter(
+      adapter => adapter.credentials?.telegramBotToken === tokenOf('s2')
+    )
+    expect(rejectedConnects).toHaveLength(1)
+    await expect(rejectedConnects[0]!.connect.mock.results[0]!.value).rejects.toThrow(
+      'fixture connect failure'
+    )
+
+    // Same view: the swap runs again because the last one did not complete.
+    const connectsBeforeRetry = connectCalls()
+    await loop.cycle()
+    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
+    expect(connectCalls()).toBeGreaterThan(connectsBeforeRetry)
+    expect(telegramAdapterOf(reader, 'c2')).toBeDefined()
+    expect(channelNames(reader)).toEqual(['c1', 'c2'])
+
+    // A third pass over the same view keeps the adapters: the retried swap completed.
+    const connects = connectCalls()
+    const disconnects = disconnectCalls()
+    const passes = loop.outcomes.length
+    fireWatch([c1, c2])
+    await loop.cycle()
+    expect(loop.outcomes).toHaveLength(passes + 1)
+    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
+    expect(connectCalls()).toBe(connects)
+    expect(disconnectCalls()).toBe(disconnects)
+    await loop.end()
+  })
+
+  it('a CC event during a restart causes one more pass (the event lands in a restart Secret read)', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    const c3 = telegramChannel('c3', 's3')
+    state.view = [c1]
+    state.secrets.set('s1', 'granted').set('s2', 'granted').set('s3', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+
+    const held = gate()
+    state.heldSecrets.set('s2', held.promise)
+    fireWatch([c1, c2])
+    const sleepsBefore = loop.sleeps
+    loop.release()
+    await until(() => secretReads('s2') === 1, 'the restart to read s2')
+    fireWatch([c1, c2, c3])
+    held.release()
+    await loop.untilSleep(sleepsBefore + 1)
+    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
+    expect(channelNames(reader)).toEqual(['c1', 'c2'])
+    expect(internals(reader).needsRestart).toBe(true)
+
+    await loop.cycle()
+    expect(channelNames(reader)).toEqual(['c1', 'c2', 'c3'])
+    expect(internals(reader).needsRestart).toBe(false)
+    await loop.end()
+  })
+
+  it('a CC event during a restart causes one more pass (the event lands in a start Secret read)', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    const c3 = telegramChannel('c3', 's3')
+    state.view = [c1, c2]
+    state.secrets.set('s1', 'granted').set('s2', 'granted').set('s3', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    const held = gate()
+    state.heldSecrets.set('s2', held.promise)
+
+    const started = loop.start()
+    await until(() => secretReads('s2') === 1, 'start to read s2')
+    fireWatch([c1, c2, c3])
+    state.heldSecrets.delete('s2')
+    held.release()
+    await started
+    // The loop's first iteration ran a restart, which applied the newer view.
+    expect(loop.outcomes).toEqual([{ ok: true }])
+    expect(channelNames(reader)).toEqual(['c1', 'c2', 'c3'])
+    expect(internals(reader).needsRestart).toBe(false)
+    await loop.end()
+  })
+
+  it('a shrinking set swaps without resolving the removed CC', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.view = [c1, c2]
+    state.secrets.set('s1', 'granted').set('s2', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const s1Before = secretReads('s1')
+    const s2Before = secretReads('s2')
+
+    fireWatch([c1])
+    await loop.cycle()
+    expect(secretReads('s2')).toBe(s2Before)
+    expect(secretReads('s1')).toBe(s1Before + 1)
+    expect([...internals(reader).adapters.keys()]).toEqual(['telegram:channels/c1'])
+    expect(channelNames(reader)).toEqual(['c1'])
+    await loop.end()
+  })
+
+  it('a missing Secret is not a denial', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    state.view = [c1]
+    state.secrets.set('s1', 404)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(internals(reader).needsRestart).toBe(false)
+    expect(denialLogs(errorSpy)).toEqual([])
+    expect(secretReads('s1')).toBe(1)
+    expect(
+      warnSpy.mock.calls.some(([line]: unknown[]) =>
+        String(line).includes('references missing Secret s1')
+      )
+    ).toBe(true)
+    await loop.end()
+  })
+
+  it('the cycle after the grant swaps to the full view', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.view = [c1, c2]
+    state.secrets.set('s1', 'granted').set('s2', 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const firstC1Adapter = telegramAdapterOf(reader, 'c1')!
+    expect(state.errorsBySecret.has('s2')).toBe(true)
+
+    state.secrets.set('s2', 'granted')
+    await loop.cycle()
+    expect(channelNames(reader)).toEqual(['c1', 'c2'])
+    expect(telegramAdapterOf(reader, 'c1')).toBeDefined()
+    expect(telegramAdapterOf(reader, 'c2')).toBeDefined()
+    expect(firstC1Adapter.disconnect).toHaveBeenCalledTimes(1)
+    expect(internals(reader).needsRestart).toBe(false)
+
+    const reads = readNamespacedSecret.mock.calls.length
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+    const c1Fetches = c1Adapter.fetchMessages.mock.calls.length
+    await loop.cycle()
+    expect(readNamespacedSecret.mock.calls.length).toBe(reads)
+    expect(c1Adapter.fetchMessages.mock.calls.length).toBe(c1Fetches + 1)
+    await loop.end()
+  })
+
+  it('start rejects when every credentialed Secret is forbidden', async () => {
+    state.view = [
+      telegramChannel('c1', 's1'),
+      telegramChannel('c2', 's2'),
+      telegramChannel('c3', undefined),
+    ]
+    state.secrets.set('s1', 403).set('s2', 403)
+    const reader = newReader()
+    const started = reader.start()
+    await expect(started).rejects.toBeInstanceOf(NoReadableChannelCredentialsError)
+    const message = await started.catch((error: Error) => error.message)
+    for (const name of ['channels/c1', 's1', 'channels/c2', 's2']) {
+      expect(message).toContain(name)
+    }
+    expect(connectCalls()).toBe(0)
+    expect(secretReads('s1')).toBe(1)
+    expect(secretReads('s2')).toBe(1)
+  })
+
+  it.each([500, 401] as const)(
+    'start rejects on an error that is not a denial (%s)',
+    async code => {
+      state.view = [telegramChannel('c1', 's1'), telegramChannel('c2', 's2')]
+      state.secrets.set('s1', 'granted').set('s2', code)
+      const reader = newReader()
+      const started = reader.start()
+      await expect(started).rejects.toBeDefined()
+      const error = await started.catch((err: unknown) => err)
+      expect(error).toBe(state.errorsBySecret.get('s2'))
+      expect(connectCalls()).toBe(0)
+      expect(secretReads('s2')).toBe(1)
+    }
+  )
+
+  it('an excluded channel is not polled, bound or claimed', async () => {
+    const c1 = telegramChannel('c1', 's1', { chatType: 'group' })
+    const c2 = telegramChannel('c2', 's2', { chatType: 'group' })
+    state.view = [c1, c2]
+    state.secrets.set('s1', 'granted').set('s2', 403)
+    const rpc = makeRpc()
+    const reader = newReader(rpc)
+    const loop = loopDriver(reader)
+    await loop.start()
+
+    expect(fetchedChats()).toContain('chat-c1')
+    expect(fetchedChats()).not.toContain('chat-c2')
+    const c1Connect = telegramAdapterOf(reader, 'c1')!.connect.mock.calls[0]![0] as {
+      providerTargets: Array<{ communicationChannelName: string }>
+    }
+    expect(c1Connect.providerTargets.map(target => target.communicationChannelName)).toEqual(['c1'])
+    const claimed = (rpc.fetchDeliveries.mock.calls as unknown[][]).flatMap(
+      ([params]) => (params as { providerChannelIds: string[] }).providerChannelIds
+    )
+    expect(claimed).toContain('chat-c1')
+    expect(claimed).not.toContain('chat-c2')
+    expect(telegramAdapterOf(reader, 'c2')).toBeUndefined()
+    await loop.end()
+  })
+
+  it.each(['c1 is deleted', "c3's userIds are edited"])(
+    'a sibling change applies while another channel is denied (%s)',
+    async change => {
+      const c1 = telegramChannel('c1', 's1')
+      const c2 = telegramChannel('c2', 's2')
+      const c3 = telegramChannel('c3', 's3')
+      state.view = [c1, c2, c3]
+      state.secrets.set('s1', 'granted').set('s2', 403).set('s3', 'granted')
+      const reader = newReader()
+      const loop = loopDriver(reader)
+      await loop.start()
+      const c1Adapter = telegramAdapterOf(reader, 'c1')!
+      const oldC3Adapter = telegramAdapterOf(reader, 'c3')!
+      const s2Before = secretReads('s2')
+
+      const editedC3 = withUserIds(c3, ['222'])
+      const view = change === 'c1 is deleted' ? [c2, c3] : [c1, c2, editedC3]
+      fireWatch(view)
+      await loop.cycle()
+      expect(channelNames(reader)).toEqual(
+        view.filter(channel => channel.name !== 'c2').map(channel => channel.name)
+      )
+      if (change === 'c1 is deleted') {
+        expect(c1Adapter.disconnect).toHaveBeenCalledTimes(1)
+      } else {
+        expect(internals(reader).channels.find(c => c.name === 'c3')).toEqual(editedC3)
+      }
+      const newC3Adapter = telegramAdapterOf(reader, 'c3')!
+      expect(newC3Adapter).not.toBe(oldC3Adapter)
+      expect(newC3Adapter.connect).toHaveBeenCalledTimes(1)
+
+      const connects = connectCalls()
+      const disconnects = disconnectCalls()
+      await loop.cycle()
+      await loop.cycle()
+      await loop.cycle()
+      expect(connectCalls()).toBe(connects)
+      expect(disconnectCalls()).toBe(disconnects)
+      expect(internals(reader).needsRestart).toBe(true)
+      expect(secretReads('s2')).toBe(s2Before + 4)
+      await loop.end()
+    }
+  )
+
+  it('a running channel whose Secret becomes forbidden stops at the next swap', async () => {
+    const c0 = telegramChannel('c0', 's0')
+    const c1 = telegramChannel('c1', 's1')
+    state.view = [c0, c1]
+    state.secrets.set('s0', 'granted').set('s1', 'granted').set('s3', 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+
+    const renamed = withSecret(c1, 's3')
+    fireWatch([c0, renamed])
+    await loop.cycle()
+    expect(channelNames(reader)).toEqual(['c0'])
+    expect(c1Adapter.disconnect).toHaveBeenCalledTimes(1)
+    const c0Adapter = telegramAdapterOf(reader, 'c0')!
+    expect(c0Adapter.connect).toHaveBeenCalledTimes(1)
+    expect(c0Adapter.disconnect).not.toHaveBeenCalled()
+    expect(secretReads('s3')).toBe(1)
+    expectDenialNamed(denialLogs(errorSpy), 'c1', 's3')
+
+    state.secrets.set('s3', 'granted')
+    await loop.cycle()
+    expect(channelNames(reader)).toEqual(['c0', 'c1'])
+    expect(telegramAdapterOf(reader, 'c1')?.credentials?.telegramBotToken).toBe(tokenOf('s3'))
+    await loop.end()
+  })
+
+  it('no shutdown while only the denied channel differs', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.view = [c1, c2]
+    state.secrets.set('s1', 'granted').set('s2', 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const connects = connectCalls()
+    let s2Reads = secretReads('s2')
+    let denials = denialLogs(errorSpy).length
+
+    fireWatch([c1, withUserIds(c2, ['333'])])
+    for (let cycle = 0; cycle < 2; cycle += 1) {
+      await loop.cycle()
+      expect(secretReads('s2')).toBe(s2Reads + 1)
+      expect(denialLogs(errorSpy).length).toBe(denials + 1)
+      expect(internals(reader).needsRestart).toBe(true)
+      s2Reads += 1
+      denials += 1
+    }
+
+    fireWatch([c1])
+    for (let cycle = 0; cycle < 3; cycle += 1) {
+      await loop.cycle()
+      expect(secretReads('s2')).toBe(s2Reads)
+      expect(internals(reader).needsRestart).toBe(false)
+    }
+    expect(disconnectCalls()).toBe(0)
+    expect(connectCalls()).toBe(connects)
+    expect(channelNames(reader)).toEqual(['c1'])
+    await loop.end()
+  })
+
+  it.each(['its grant is withdrawn', 'a denied credentialed c2 is also added'])(
+    'restart keeps the running set when every credentialed Secret is forbidden and no running channel changed (%s)',
+    async variant => {
+      const c1 = telegramChannel('c1', 's1')
+      const c2 = telegramChannel('c2', 's2')
+      state.view = [c1]
+      state.secrets.set('s1', 'granted').set('s2', 403)
+      const reader = newReader()
+      const loop = loopDriver(reader)
+      await loop.start()
+      const s1Before = secretReads('s1')
+
+      state.secrets.set('s1', 403)
+      fireWatch(variant === 'its grant is withdrawn' ? [c1] : [c1, c2])
+      await loop.cycle()
+      const outcome = loop.outcomes.at(-1)!
+      expect(outcome.ok).toBe(false)
+      expect((outcome as { error: unknown }).error).toBeInstanceOf(
+        NoReadableChannelCredentialsError
+      )
+      expect(disconnectCalls()).toBe(0)
+      expect(channelNames(reader)).toEqual(['c1'])
+      expect(internals(reader).needsRestart).toBe(true)
+      expect(secretReads('s1')).toBe(s1Before + 1)
+      if (variant !== 'its grant is withdrawn') expect(secretReads('s2')).toBe(1)
+      await loop.end()
+    }
+  )
+
+  it('restart keeps the running set on an error that is not a denial (a new channel)', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.view = [c1]
+    state.secrets.set('s1', 'granted').set('s2', 500)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+
+    fireWatch([c1, c2])
+    await loop.cycle()
+    const outcome = loop.outcomes.at(-1) as { ok: false; error: unknown }
+    expect(outcome.ok).toBe(false)
+    expect(outcome.error).toBe(state.errorsBySecret.get('s2'))
+    expect(disconnectCalls()).toBe(0)
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(internals(reader).needsRestart).toBe(true)
+    expect(secretReads('s2')).toBe(1)
+    await loop.end()
+  })
+
+  it('restart keeps the running set on an error that is not a denial (a running channel left)', async () => {
+    const c0 = telegramChannel('c0', 's0')
+    const c1 = telegramChannel('c1', 's1')
+    state.view = [c0, c1]
+    state.secrets.set('s0', 'granted').set('s1', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const c0Adapter = telegramAdapterOf(reader, 'c0')!
+    const s1Before = secretReads('s1')
+
+    state.secrets.set('s1', 500)
+    fireWatch([c1])
+    await loop.cycle()
+    expect(loop.outcomes.at(-1)).toMatchObject({ ok: false })
+    expect(disconnectCalls()).toBe(0)
+    expect(channelNames(reader)).toEqual(['c0', 'c1'])
+    expect(secretReads('s1')).toBe(s1Before + 1)
+
+    state.secrets.set('s1', 'granted')
+    await loop.cycle()
+    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(c0Adapter.disconnect).toHaveBeenCalledTimes(1)
+    await loop.end()
+  })
+
+  it('restart keeps the running set on an error that is not a denial (a running channel was edited)', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    state.view = [c1]
+    state.secrets.set('s1', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const s1Before = secretReads('s1')
+
+    const edited = withUserIds(c1, [])
+    state.secrets.set('s1', 500)
+    fireWatch([edited])
+    await loop.cycle()
+    expect(loop.outcomes.at(-1)).toMatchObject({ ok: false })
+    expect(disconnectCalls()).toBe(0)
+    expect(internals(reader).channels[0]!.spec.telegram![0]!.userIds).toEqual(['111'])
+    expect(secretReads('s1')).toBe(s1Before + 1)
+
+    state.secrets.set('s1', 'granted')
+    await loop.cycle()
+    expect(loop.outcomes.at(-1)).toEqual({ ok: true })
+    expect(internals(reader).channels).toEqual([edited])
+    await loop.end()
+  })
+
+  it.each([
+    ['c1 is deleted', 'deleted'],
+    ['c1 moves to another Host and the watcher drops it', 'moved'],
+  ])(
+    'a running channel that left the view stops while only denied channels remain (%s)',
+    async () => {
+      const c1 = telegramChannel('c1', 's1')
+      const c2 = telegramChannel('c2', 's2')
+      state.view = [c1, c2]
+      state.secrets.set('s1', 'granted').set('s2', 403)
+      const reader = newReader()
+      const loop = loopDriver(reader)
+      await loop.start()
+      const c1Adapter = telegramAdapterOf(reader, 'c1')!
+      expect(c1Adapter.connect).toHaveBeenCalledTimes(1)
+      const s1ReadsBefore = secretReads('s1')
+      const s2ReadsBefore = secretReads('s2')
+      const denialsBefore = denialLogs(errorSpy).length
+
+      // Either way the watcher's view no longer holds c1.
+      fireWatch([c2])
+      await loop.cycle()
+      expect(channelNames(reader)).toEqual([])
+      expect(c1Adapter.disconnect).toHaveBeenCalledTimes(1)
+      expect(internals(reader).needsRestart).toBe(true)
+      expect(denialLogs(errorSpy).length).toBe(denialsBefore + 1)
+      expectDenialNamed(denialLogs(errorSpy).slice(denialsBefore), 'c2', 's2')
+
+      const connectsAfterSwap = connectCalls()
+      await loop.cycle()
+      await loop.cycle()
+      const failures = loop.outcomes.slice(-2)
+      expect(failures).toHaveLength(2)
+      for (const outcome of failures) {
+        expect(outcome.ok).toBe(false)
+        const error = (outcome as { error: unknown }).error
+        expect(error).toBeInstanceOf(NoReadableChannelCredentialsError)
+        expect(String((error as Error).message)).toContain('channels/c2')
+        expect(String((error as Error).message)).toContain('s2')
+      }
+      expect(connectCalls()).toBe(connectsAfterSwap)
+      expect(disconnectCalls()).toBe(1)
+      expect(channelNames(reader)).toEqual([])
+
+      state.secrets.set('s2', 'granted')
+      await loop.cycle()
+      expect(channelNames(reader)).toEqual(['c2'])
+      expect(internals(reader).needsRestart).toBe(false)
+      expect(telegramAdapterOf(reader, 'c2')?.connect).toHaveBeenCalledTimes(1)
+
+      // Witness: s2 was read on each of the four cycles; c1's Secret never again.
+      expect(secretReads('s2')).toBe(s2ReadsBefore + 4)
+      expect(secretReads('s1')).toBe(s1ReadsBefore)
+      await loop.end()
+    }
+  )
+
+  it.each([
+    ["c1's userIds are edited", 's1'],
+    ["c1's credentials Secret is renamed to a denied one", 's3'],
+  ])(
+    'an edited running channel stops while every credentialed Secret is denied (%s)',
+    async (_change, grantedLater) => {
+      const c1 = telegramChannel('c1', 's1')
+      state.view = [c1]
+      state.secrets.set('s1', 'granted').set('s3', 403)
+      const reader = newReader()
+      const loop = loopDriver(reader)
+      await loop.start()
+      const c1Adapter = telegramAdapterOf(reader, 'c1')!
+      const changes = changeLogs()
+
+      state.secrets.set('s1', 403)
+      const edited = grantedLater === 's1' ? withUserIds(c1, ['444']) : withSecret(c1, 's3')
+      fireWatch([edited])
+      expect(changeLogs()).toBe(changes + 1)
+      await loop.cycle()
+      expect(channelNames(reader)).toEqual([])
+      expect(c1Adapter.disconnect).toHaveBeenCalledTimes(1)
+      expect(internals(reader).needsRestart).toBe(true)
+      expect(secretReads(grantedLater)).toBeGreaterThan(0)
+
+      state.secrets.set(grantedLater, 'granted')
+      await loop.cycle()
+      expect(internals(reader).channels).toEqual([edited])
+      await loop.end()
+    }
+  )
+
+  it('an edited running channel stops while every credentialed Secret is denied (a channel without credentials is edited)', async () => {
+    const g = telegramChannel('g', undefined)
+    const c1 = telegramChannel('c1', 's1')
+    state.view = [g, c1]
+    state.secrets.set('s1', 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    await loop.start()
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+    const s1Before = secretReads('s1')
+    const changes = changeLogs()
+
+    state.secrets.set('s1', 403)
+    const editedG = withUserIds(g, ['555'])
+    fireWatch([editedG, c1])
+    expect(changeLogs()).toBe(changes + 1)
+    await loop.cycle()
+    expect(internals(reader).channels).toEqual([editedG])
+    expect(c1Adapter.disconnect).toHaveBeenCalledTimes(1)
+
+    const connects = connectCalls()
+    const disconnects = disconnectCalls()
+    await loop.cycle()
+    await loop.cycle()
+    expect(connectCalls()).toBe(connects)
+    expect(disconnectCalls()).toBe(disconnects)
+    expect(secretReads('s1')).toBe(s1Before + 3)
+    await loop.end()
+  })
+
+  it.each([
+    'the view equals the running set',
+    "c1's grant is withdrawn",
+    "c1's Secret read fails with 500",
+  ])('a pass that skips or throws does not wait for a busy queue (%s)', async variant => {
+    const c1 = telegramChannel('c1', 's1')
+    state.secrets.set('s1', 'granted')
+    const held = gate()
+    let authorizeSettled = false
+    const rpc = makeRpc({
+      authorizeProviderMessage: vi.fn(async () => {
+        await held.promise
+        authorizeSettled = true
+        return { authorized: true }
+      }),
+    })
+    const reader = newReader(rpc)
+    await bindDirect(reader, [c1])
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+    state.pendingMessages.set('chat-c1', [telegramMessage(c1, 'm1')])
+    await reader.pollCycle()
+    await until(() => rpc.authorizeProviderMessage.mock.calls.length === 1, 'the job to start')
+    const drain = drainSpy(reader)
+    const s1Before = secretReads('s1')
+
+    if (variant === "c1's grant is withdrawn") {
+      state.secrets.set('s1', 403)
+      fireWatch([c1])
+      await expect(reader.restart()).rejects.toBeInstanceOf(NoReadableChannelCredentialsError)
+    } else if (variant === "c1's Secret read fails with 500") {
+      state.secrets.set('s1', 500)
+      await expect(reader.restart()).rejects.toBe(state.errorsBySecret.get('s1'))
+    } else {
+      await expect(reader.restart()).resolves.toBeUndefined()
+    }
+    expect(drain).not.toHaveBeenCalled()
+    expect(c1Adapter.disconnect).not.toHaveBeenCalled()
+    expect(secretReads('s1')).toBe(s1Before + 1)
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(authorizeSettled).toBe(false)
+
+    held.release()
+    await reader.flushConversationQueues()
+  })
+
+  it('a swap lets an in-flight job of an excluded CC finish before the teardown', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.secrets.set('s1', 'granted').set('s2', 'granted')
+    const held = gate()
+    const rpc = makeRpc({
+      authorizeProviderMessage: vi.fn(async () => {
+        await held.promise
+        return { authorized: true }
+      }),
+    })
+    const reader = newReader(rpc)
+    recordJobs(reader)
+    await bindDirect(reader, [c1, c2])
+    const c2Adapter = telegramAdapterOf(reader, 'c2')!
+    c2Adapter.disconnect.mockImplementation(async () => {
+      state.events.push('disconnect:c2')
+    })
+    state.pendingMessages.set('chat-c2', [telegramMessage(c2, 'm1')])
+    await reader.pollCycle()
+    await until(() => rpc.authorizeProviderMessage.mock.calls.length === 1, 'the job to start')
+
+    state.secrets.set('s2', 403)
+    fireWatch([c1, c2])
+    const restarting = reader.restart()
+    await until(() => secretReads('s2') === 2, 'the pass to read s2')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(c2Adapter.disconnect).not.toHaveBeenCalled()
+
+    held.release()
+    await restarting
+    expect(
+      state.events.filter(event => event === 'job:done:chat-c2' || event === 'disconnect:c2')
+    ).toEqual(['job:done:chat-c2', 'disconnect:c2'])
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(state.errorsBySecret.has('s2')).toBe(true)
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ providerChannelId: 'chat-c2' })
+    )
+  })
+
+  it('a swap lets an in-flight job of an excluded CC finish before the teardown (a job that never settles)', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const c1 = telegramChannel('c1', 's1')
+    const c2 = telegramChannel('c2', 's2')
+    state.secrets.set('s1', 'granted').set('s2', 'granted')
+    const rpc = makeRpc({
+      authorizeProviderMessage: vi.fn(() => new Promise<never>(() => undefined)),
+    })
+    const reader = newReader(rpc)
+    await bindDirect(reader, [c1, c2])
+    const c2Adapter = telegramAdapterOf(reader, 'c2')!
+    state.pendingMessages.set('chat-c2', [telegramMessage(c2, 'm1')])
+    await reader.pollCycle()
+    await until(() => rpc.authorizeProviderMessage.mock.calls.length === 1, 'the job to start')
+
+    state.secrets.set('s2', 403)
+    fireWatch([c1, c2])
+    const restarting = reader.restart()
+    await until(() => secretReads('s2') === 2, 'the pass to read s2')
+    await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS - 100)
+    expect(c2Adapter.disconnect).not.toHaveBeenCalled()
+    await vi.advanceTimersByTimeAsync(100)
+    await restarting
+    expect(c2Adapter.disconnect).toHaveBeenCalledTimes(1)
+    expect(channelNames(reader)).toEqual(['c1'])
+  })
+})

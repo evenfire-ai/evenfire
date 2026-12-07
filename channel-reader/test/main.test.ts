@@ -1,5 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ResolvedCredentials } from '../src/credentials'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
+
+/**
+ * Resolved credentials for `channels` through the reader's own credentials
+ * resolver, as the production adapter pass resolves them before it calls
+ * `initializeAdapters`.
+ */
+async function resolveThroughReader(
+  reader: unknown,
+  channels: CommunicationChannelCRD[]
+): Promise<Map<string, ResolvedCredentials>> {
+  const prepared = await (
+    reader as {
+      prepareCredentials: (
+        view: CommunicationChannelCRD[]
+      ) => Promise<{ resolved: Map<string, ResolvedCredentials> }>
+    }
+  ).prepareCredentials(channels)
+  return prepared.resolved
+}
 
 /**
  * Tests for the channel validation and config parsing utilities in main.ts.
@@ -331,7 +351,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, [ccZ, ccA]))
 
     expect(appleConnect).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -432,7 +452,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, channels))
     await reader.pollCycle()
 
     expect(appleFetch).toHaveBeenCalledWith(
@@ -532,7 +552,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, channels))
     await reader.pollCycle()
 
     expect(zebraSend).toHaveBeenCalledWith('zebra-chat', 'cron complete', undefined, undefined)
@@ -578,7 +598,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       rpcClient: { healthCheck: vi.fn().mockResolvedValue(true) } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, [ccNoCreds]))
     expect(telegramConnect).not.toHaveBeenCalled()
   })
 
@@ -630,7 +650,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       rpcClient: { healthCheck: vi.fn().mockResolvedValue(true) } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, [ccA, ccB]))
 
     expect(telegramConnect).toHaveBeenCalledWith(
       expect.objectContaining({

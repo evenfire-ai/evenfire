@@ -3,6 +3,12 @@ import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  type BindableMedium,
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -49,6 +55,44 @@ function target(name: string): ProviderTargetIdentity {
     communicationChannelNamespace: 'channels',
     communicationChannelName: name,
   }
+}
+
+/** A stub adapter; these tests read the RPC calls and the logs, not the replies. */
+function stubAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter {
+  return {
+    channelType,
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent-1'),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
+
+/**
+ * A reader serving one CommunicationChannel of `medium` per entry of
+ * `adaptersByChannelName`, each bound to its own injected adapter by
+ * initializeAdapters, as the production adapter pass binds them.
+ */
+async function readerBoundTo(
+  rpc: NonNullable<ChannelReaderOptions['rpcClient']>,
+  medium: BindableMedium,
+  adaptersByChannelName: Record<string, ChannelAdapter>
+): Promise<ChannelReader> {
+  const channels = Object.keys(adaptersByChannelName).map(name => adapterTestChannel(medium, name))
+  const reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters: new Map(
+      channels.map(channel => [
+        channelAdapterKey(medium, channel),
+        adaptersByChannelName[channel.name]!,
+      ])
+    ),
+    channels,
+  })
+  await reader.initializeAdapters(channelCredentials(channels))
+  return reader
 }
 
 const SLACK_EVENT_ID = 'slack:T0FIXTURE:C0FIXTURE:client-msg-fixture-1'
@@ -108,10 +152,9 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
+    const reader = await readerBoundTo(rpc, 'slack', {
+      'slack-a': stubAdapter('slack'),
+      'slack-b': stubAdapter('slack'),
     })
     awaitQueuedHandoffs(reader)
 
@@ -140,10 +183,9 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
+    const reader = await readerBoundTo(rpc, 'telegram', {
+      'telegram-a': stubAdapter('telegram'),
+      'telegram-b': stubAdapter('telegram'),
     })
     awaitQueuedHandoffs(reader)
 
@@ -182,11 +224,7 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       }),
       editMessage: vi.fn(async () => undefined),
     }
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
+    const reader = await readerBoundTo(rpc, 'slack', { 'slack-a': adapter })
     awaitQueuedHandoffs(reader)
     // C0FIXTURE is a channel, not a 1:1 DM: a command that does not mention the
     // bot decides nothing and is answered with the mention notice.
@@ -214,7 +252,9 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      // A message without a provider target gets the adapter stored under its
+      // medium key.
+      adapters: new Map([['telegram', stubAdapter('telegram')]]),
     })
     awaitQueuedHandoffs(reader)
     const message = telegramGroupMessage('unused', '1001')

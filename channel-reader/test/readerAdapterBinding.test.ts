@@ -1,0 +1,413 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SlackMessageHandoff, TeamsMessageHandoff } from '../src/handoffServer'
+import { ChannelReader, RESTART_QUEUE_DRAIN_TIMEOUT_MS } from '../src/main'
+import { adapterTestChannel } from '../src/testSupport/channelAdapterBinding'
+import type { CommunicationChannelCRD, Message } from '../src/types'
+import {
+  type FakeAdapter,
+  bindDirect,
+  channelNames,
+  fireWatch,
+  gate,
+  internals,
+  makeResolver,
+  makeRpc,
+  resetState,
+  secretReads,
+  state,
+  telegramAdapterOf,
+  telegramChannel,
+  telegramMessage,
+  tokenOf,
+  until,
+  useProductionConfig,
+} from './readerHarness'
+
+vi.hoisted(() => {
+  process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
+})
+
+vi.mock('../src/k8sClient', async () => (await import('./readerHarness')).fakeWatcherModule())
+vi.mock('../src/channels', async () => (await import('./readerHarness')).fakeChannelsModule())
+
+let restoreConfig: () => void
+let warnSpy: ReturnType<typeof vi.spyOn>
+
+beforeEach(() => {
+  resetState()
+  restoreConfig = useProductionConfig()
+  vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'error').mockImplementation(() => undefined)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  restoreConfig()
+  vi.restoreAllMocks()
+})
+
+function newReader(rpc = makeRpc()): ChannelReader {
+  return new ChannelReader({
+    rpcClient: rpc as never,
+    credentialsResolver: makeResolver(),
+  })
+}
+
+function warnings(): string[] {
+  return warnSpy.mock.calls.map(([line]: unknown[]) => String(line))
+}
+
+function noKeyLine(medium: string, channel: string): string {
+  return `[Main] No ${medium} adapter key for CommunicationChannel channels/${channel}; no adapter bound`
+}
+
+function notInitializedLine(medium: string, channel: string): string {
+  return (
+    `[Main] Adapter key ${medium}:channels/${channel} for ${medium} CommunicationChannel ` +
+    `channels/${channel} is not initialized; no adapter bound`
+  )
+}
+
+type Lookups = {
+  adapterForCommunicationChannelRef: (
+    medium: string,
+    channel: { namespace: string; name: string }
+  ) => FakeAdapter | undefined
+  adapterForChannel: (medium: string, channel: CommunicationChannelCRD) => FakeAdapter | undefined
+  rememberTeamsConversation: (...args: unknown[]) => void
+}
+
+function lookups(reader: ChannelReader): Lookups {
+  return reader as unknown as Lookups
+}
+
+function slackChannel(name: string, secret: string): CommunicationChannelCRD {
+  return adapterTestChannel('slack', name, { spec: { credentialsSecretRef: { name: secret } } })
+}
+
+function teamsChannel(name: string, secret: string): CommunicationChannelCRD {
+  return adapterTestChannel('teams', name, { spec: { credentialsSecretRef: { name: secret } } })
+}
+
+let handoffSeq = 0
+function slackHandoff(
+  channel: string,
+  overrides: Partial<SlackMessageHandoff> = {}
+): SlackMessageHandoff {
+  handoffSeq += 1
+  return {
+    kind: 'slack.message',
+    mentionedTargetBot: false,
+    content: `slack message ${handoffSeq}`,
+    providerUserId: 'U1',
+    providerWorkspaceId: 'T1',
+    providerChannelId: `C-${channel}`,
+    providerEventId: `slack:T1:C-${channel}:Ev${handoffSeq}`,
+    providerMessageTs: `1700.${1000 + handoffSeq}`,
+    slackEventKind: 'event_callback',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: channel,
+    },
+    ...overrides,
+  }
+}
+
+function teamsHandoff(
+  channel: string,
+  overrides: Partial<TeamsMessageHandoff> = {}
+): TeamsMessageHandoff {
+  handoffSeq += 1
+  return {
+    kind: 'teams.message',
+    content: `teams message ${handoffSeq}`,
+    providerUserId: 'teams-user-1',
+    providerWorkspaceId: 'tenant-1',
+    providerChannelId: `19:${channel}@thread.v2`,
+    providerConversationId: `19:${channel}@thread.v2`,
+    providerChannelType: 'personal',
+    providerEventId: `teams:tenant-1:${channel}:activity-${handoffSeq}`,
+    providerMessageId: `activity-${handoffSeq}`,
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    providerTarget: {
+      hostRef: 'test-host',
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: channel,
+    },
+    ...overrides,
+  }
+}
+
+describe('reader adapter binding', () => {
+  it.each([
+    ['a sibling of the medium is bound', true],
+    ['no adapter of the medium is bound', false],
+  ])(
+    'a handoff for a CC with no adapter of its own is refused before it is enqueued (%s)',
+    async (_label, withSibling) => {
+      const slackA = slackChannel('slack-a', 'sa')
+      const slackB = slackChannel('slack-b', 'sb')
+      const teamsA = teamsChannel('teams-a', 'ta')
+      const teamsB = teamsChannel('teams-b', 'tb')
+      state.secrets.set('sa', 'granted').set('sb', 404).set('ta', 'granted').set('tb', 404)
+      const rpc = makeRpc()
+      const reader = newReader(rpc)
+      await bindDirect(reader, withSibling ? [slackA, slackB, teamsA, teamsB] : [slackB, teamsB])
+      const remember = vi.spyOn(lookups(reader), 'rememberTeamsConversation')
+      const siblings = state.adapters.slice()
+      expect(siblings).toHaveLength(withSibling ? 2 : 0)
+
+      for (const workflowRunId of [undefined, 'run-fixture-1']) {
+        await expect(
+          reader.handleSlackHandoff(slackHandoff('slack-b', workflowRunId ? { workflowRunId } : {}))
+        ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
+        await expect(
+          reader.handleTeamsHandoff(teamsHandoff('teams-b', workflowRunId ? { workflowRunId } : {}))
+        ).resolves.toEqual({ ok: false, status: 503, error: 'teams_adapter_unavailable' })
+      }
+      await reader.flushConversationQueues()
+      expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
+      expect(rpc.sendMessage).not.toHaveBeenCalled()
+      expect(remember).not.toHaveBeenCalled()
+      for (const adapter of siblings) expect(adapter.sendMessage).not.toHaveBeenCalled()
+      expect(internals(reader).conversationQueues.size).toBe(0)
+
+      if (withSibling) {
+        // Witness: the sibling's own handoffs are accepted and reach authorization.
+        await expect(reader.handleSlackHandoff(slackHandoff('slack-a'))).resolves.toEqual({
+          ok: true,
+        })
+        await expect(reader.handleTeamsHandoff(teamsHandoff('teams-a'))).resolves.toEqual({
+          ok: true,
+        })
+        await reader.flushConversationQueues()
+        expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+        expect(remember).toHaveBeenCalledTimes(1)
+      } else {
+        expect(warnings()).toContain(noKeyLine('slack', 'slack-b'))
+        expect(warnings()).toContain(noKeyLine('teams', 'teams-b'))
+      }
+    }
+  )
+
+  describe('a queued job whose CC lost its adapter is skipped before the agent runs', () => {
+    async function excludedWhileHeld(content: string, authorization = { authorized: true }) {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      const c0 = telegramChannel('c0', 's0')
+      const c1 = telegramChannel('c1', 's1')
+      state.secrets.set('s0', 'granted').set('s1', 'granted')
+      const held = gate()
+      const rpc = makeRpc({
+        authorizeProviderMessage: vi.fn(async (identity: { providerChannelId: string }) => {
+          if (identity.providerChannelId === 'chat-c1') await held.promise
+          return authorization
+        }),
+      })
+      const reader = newReader(rpc)
+      await bindDirect(reader, [c0, c1])
+      const c0Adapter = telegramAdapterOf(reader, 'c0')!
+      const c1Adapter = telegramAdapterOf(reader, 'c1')!
+      const job: Message = { ...telegramMessage(c1, 'm-c1'), content }
+      return { c0, c1, held, rpc, reader, c0Adapter, c1Adapter, job }
+    }
+
+    async function swapExcludingC1(setup: Awaited<ReturnType<typeof excludedWhileHeld>>) {
+      const { c0, c1, held, rpc, reader } = setup
+      state.pendingMessages.set('chat-c1', [setup.job])
+      await reader.pollCycle()
+      await until(() => rpc.authorizeProviderMessage.mock.calls.length === 1, 'the job to start')
+
+      state.secrets.set('s1', 403)
+      fireWatch([c0, c1])
+      const restarting = reader.restart()
+      await until(() => secretReads('s1') === 2, 'the pass to read s1')
+      await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
+      await restarting
+      expect(warnings().some(line => line.includes('Conversation queue drain timed_out'))).toBe(
+        true
+      )
+      expect(channelNames(reader)).toEqual(['c0'])
+
+      held.release()
+      await reader.flushConversationQueues()
+    }
+
+    it('skips an agent message and logs the provider event once', async () => {
+      const setup = await excludedWhileHeld('message m-c1')
+      await swapExcludingC1(setup)
+      const { rpc, reader, c0, c0Adapter, c1Adapter } = setup
+
+      const skipLines = warnings().filter(line =>
+        line.startsWith('[Main] Skipping telegram provider event')
+      )
+      expect(skipLines).toEqual([
+        '[Main] Skipping telegram provider event telegram:chat-c1:m-c1 for CommunicationChannel channels/c1: no adapter of its own',
+      ])
+      expect(warnings()).toContain(noKeyLine('telegram', 'c1'))
+      for (const line of [...skipLines, noKeyLine('telegram', 'c1')]) {
+        expect(line).not.toContain(tokenOf('s1'))
+        expect(line).not.toContain('message m-c1')
+      }
+      expect(rpc.sendMessage).not.toHaveBeenCalled()
+      expect(c0Adapter.sendMessage).not.toHaveBeenCalled()
+      expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(
+        expect.objectContaining({ providerChannelId: 'chat-c1' })
+      )
+
+      // Witness: the remaining channel's polled message still reaches the agent.
+      const c0Now = telegramAdapterOf(reader, 'c0')!
+      state.pendingMessages.set('chat-c0', [telegramMessage(c0, 'm-c0')])
+      await reader.pollCycle()
+      await reader.flushConversationQueues()
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+      expect(c0Now.sendMessage).toHaveBeenCalledTimes(1)
+    })
+
+    it('an approval decision is sent and its confirmation is not', async () => {
+      const setup = await excludedWhileHeld('/approve')
+      const { rpc, reader, c1, c0Adapter, c1Adapter, job } = setup
+      ;(
+        reader as unknown as { storePendingApproval: (msg: Message, entry: unknown) => void }
+      ).storePendingApproval(job, {
+        taskId: 'task-fixture-1',
+        requestId: 'request-fixture-1',
+        userId: '111',
+        channelType: 'telegram',
+        channelId: 'chat-c1',
+        originalMessage: telegramMessage(c1, 'm-prompt'),
+        createdAt: new Date(),
+        actionToken: 'AAAAAAAAAAAAAAAA',
+      })
+      await swapExcludingC1(setup)
+
+      expect(rpc.sendApproval.mock.calls.length + rpc.sendDenial.mock.calls.length).toBe(1)
+      expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
+      expect(c0Adapter.sendMessage).not.toHaveBeenCalled()
+      expect(warnings()).toContain('[Main] No adapter found for telegram, cannot send reply')
+      expect(rpc.sendMessage).not.toHaveBeenCalled()
+    })
+
+    it('an unresolved-sender notice for an unbound CC is not sent', async () => {
+      const setup = await excludedWhileHeld('message m-c1', {
+        authorized: false,
+        reason: 'unresolved',
+      } as never)
+      await swapExcludingC1(setup)
+      const { c0Adapter, c1Adapter, rpc } = setup
+
+      expect(warnings()).toContain(
+        '[Main] Skipping unresolved-sender notice for telegram CommunicationChannel channels/c1: no adapter of its own'
+      )
+      expect(warnings()).toContain(noKeyLine('telegram', 'c1'))
+      expect(c0Adapter.sendMessage).not.toHaveBeenCalled()
+      expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('a Telegram CC with no Secret is not polled through a sibling', async () => {
+    const ta = telegramChannel('t-a', 'sa', { chatType: 'group' })
+    const tb = telegramChannel('t-b', undefined, { chatType: 'group' })
+    state.secrets.set('sa', 'granted')
+    const reader = newReader()
+    await bindDirect(reader, [ta, tb])
+    const taAdapter = telegramAdapterOf(reader, 't-a')!
+    const pollLookup = vi.spyOn(lookups(reader), 'adapterForChannel')
+
+    for (let cycle = 1; cycle <= 2; cycle += 1) {
+      await reader.pollCycle()
+      const fetched = taAdapter.fetchMessages.mock.calls.map(([chat]) => chat)
+      expect(fetched.filter(chat => chat === 'chat-t-a')).toHaveLength(cycle)
+      expect(fetched).not.toContain('chat-t-b')
+      // The poll's lookup for t-b finds nothing, once per cycle.
+      const tbPollLookups = pollLookup.mock.calls
+        .map((call, index) => ({ call, result: pollLookup.mock.results[index]!.value }))
+        .filter(({ call }) => call[0] === 'telegram' && call[1].name === 't-b')
+      expect(tbPollLookups).toHaveLength(cycle)
+      expect(tbPollLookups.every(({ result }) => result === undefined)).toBe(true)
+      // Two lookups name t-b per cycle, each with the site-1 line: the poll's
+      // and the workflow notification poll's, which skips t-b's group too.
+      expect(warnings().filter(line => line === noKeyLine('telegram', 't-b'))).toHaveLength(
+        2 * cycle
+      )
+      expect(
+        warnings().filter(
+          line =>
+            line.includes('"workflow_notification_group_skipped"') &&
+            line.includes('"communicationChannel":"channels/t-b"')
+        )
+      ).toHaveLength(cycle)
+      expect(
+        warnings().filter(line =>
+          line.startsWith('[Main] Skipping Telegram groups for channels/t-b: no telegram adapter')
+        )
+      ).toHaveLength(cycle)
+    }
+    expect(state.adapters).toHaveLength(1)
+  })
+
+  it('email keeps its one bound adapter', async () => {
+    const ea = adapterTestChannel('email', 'e-a', {
+      spec: { credentialsSecretRef: { name: 'se' } },
+    })
+    const eb = adapterTestChannel('email', 'e-b', {
+      spec: { credentialsSecretRef: { name: 'se' } },
+    })
+    state.secrets.set('se', 'granted')
+    const rpc = makeRpc()
+    const reader = newReader(rpc)
+    await bindDirect(reader, [ea, eb])
+    const emailAdapter = internals(reader).adapters.get('email')!
+    expect(state.adapters).toEqual([emailAdapter])
+
+    const message: Message = {
+      channelType: 'email',
+      channelId: 'INBOX',
+      sender: 'sender-e-a@example.com',
+      content: 'an email question',
+      timestamp: new Date('2026-12-01T00:00:00.000Z'),
+      messageId: 'email-1',
+    }
+    state.pendingMessages.set('INBOX', [message])
+    await reader.pollCycle()
+    expect(emailAdapter.fetchMessages).toHaveBeenCalled()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
+    expect(emailAdapter.sendMessage).toHaveBeenCalledTimes(1)
+    expect(lookups(reader).adapterForChannel('email', ea)).toBe(emailAdapter)
+    expect(lookups(reader).adapterForChannel('email', eb)).toBe(emailAdapter)
+  })
+
+  it('site 1 keeps its two warning lines', async () => {
+    const c1 = telegramChannel('c1', 's1')
+    const e1 = adapterTestChannel('email', 'e-1', {
+      spec: { credentialsSecretRef: { name: 'se' } },
+    })
+    state.secrets.set('s1', 'granted').set('se', 404)
+    state.connectFailures.set(tokenOf('s1'), 1)
+    const reader = newReader()
+    // c1's key is bound before its connect, and the connect fails: the key has
+    // no initialized adapter. e-1's Secret is missing, so it has no key at all.
+    await expect(bindDirect(reader, [c1, e1])).rejects.toThrow('fixture connect failure')
+    const lookup = vi.spyOn(lookups(reader), 'adapterForCommunicationChannelRef')
+
+    expect(lookups(reader).adapterForChannel('telegram', c1)).toBeUndefined()
+    expect(warnings()).toContain(notInitializedLine('telegram', 'c1'))
+    expect(lookups(reader).adapterForChannel('email', e1)).toBeUndefined()
+    expect(warnings()).toContain(noKeyLine('email', 'e-1'))
+
+    lookup.mockClear()
+    const before = warnings().length
+    internals(reader).channels = [e1]
+    await reader.pollCycle()
+    expect(lookup).toHaveBeenCalledWith('email', e1)
+    expect(lookup.mock.results.map(result => result.value)).toEqual([undefined])
+    expect(warnings().slice(before)).toContain(noKeyLine('email', 'e-1'))
+    expect(state.adapters.every(adapter => adapter.fetchMessages.mock.calls.length === 0)).toBe(
+      true
+    )
+    expect(warnings().some(line => line.includes('using default adapter'))).toBe(false)
+  })
+})

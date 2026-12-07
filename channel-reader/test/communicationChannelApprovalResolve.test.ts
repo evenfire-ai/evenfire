@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { channelAdapterKey, channelCredentials } from '../src/testSupport/channelAdapterBinding'
 import type { ChannelAdapter } from '../src/types'
 import {
   ChannelReader,
@@ -101,13 +102,23 @@ describe('CommunicationChannel approval resolution path', () => {
       fail: vi.fn(async () => undefined),
     }
 
+    // The approval deliveries are fetched only through the adapter bound to
+    // the channel, so the channel is bound the way production binds it. The
+    // command carries no channel reference, so its reply is looked up under
+    // the medium key, where the same stub stays injected.
+    const channel = makeChannel()
+    const adapter = telegramAdapter(replies)
     const reader = new ChannelReader({
       rpcClient,
       notificationDeliveryClient,
-      adapters: new Map([['telegram', telegramAdapter(replies)]]),
-      channels: [makeChannel()],
+      adapters: new Map([
+        ['telegram', adapter],
+        [channelAdapterKey('telegram', channel), adapter],
+      ]),
+      channels: [channel],
       sleep: async () => undefined,
     })
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
