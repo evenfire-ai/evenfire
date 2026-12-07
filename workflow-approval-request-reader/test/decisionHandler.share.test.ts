@@ -3,6 +3,14 @@
 // BUG-344 share fixtures (fixtures/slackShareCapture.ts): captured structure, synthetic
 // identities.
 import { describe, expect, it } from 'vitest'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
+import {
+  type SlackTargetHandoffContext,
+  handoffSlackMessageToChannelReader,
+} from '../src/channelReaderClient.js'
+import type { ReaderConfig } from '../src/config.js'
+import type { ReaderMessageCommand } from '../src/decisionHandler.js'
 import {
   normalizeSlackEventEnrollment,
   normalizeSlackEventMessage,
@@ -210,5 +218,146 @@ describe('empty shares', () => {
     expect(normalizeSlackEventMessage(payload, OPTIONS)?.content).toBe(
       `${FORWARDED_ORIGINAL}\n\nForwarded message from PR21 Capture A (${SHARE_CAPTURE_BOT_A_USER_ID}):\nStage 1 capture: message posted by bot A`
     )
+  })
+
+  // PR01 r8 S116, R212 file columns: a message is handed off unless its content is empty
+  // and it carries no file descriptor; the hand-off kind follows the files
+  // (channelReaderClient.ts `hasAttachments`). No capture carries `files`, so the file
+  // below copies the Slack file shape dev's tests use (inboundAttachments.test.ts
+  // `normalizes_slack_file_share_with_text`): id, name, mimetype, size and the private
+  // download URL.
+  const SLACK_FILE = {
+    id: 'F0SHARE0001',
+    name: 'notes.pdf',
+    mimetype: 'application/pdf',
+    size: 2048,
+    url_private_download: 'https://files.slack.com/files-pri/T0/F0SHARE0001/download/notes.pdf',
+  }
+  const SLACK_FILE_DESCRIPTOR = {
+    providerAttachmentId: 'F0SHARE0001',
+    filename: 'notes.pdf',
+    declaredMediaType: 'application/pdf',
+    reportedSizeBytes: 2048,
+    downloadRef: {
+      provider: 'slack',
+      fileId: 'F0SHARE0001',
+      urlPrivateDownload:
+        'https://files.slack.com/files-pri/T0/F0SHARE0001/download/notes.pdf',
+      urlPrivate: null,
+      fileAccess: null,
+      isExternal: false,
+    },
+  }
+
+  /** `base` with its event's attachments and files replaced. */
+  function withSharesAndFiles(
+    base: Readonly<Record<string, unknown>>,
+    attachments: Array<Record<string, unknown>>,
+    files: Array<Record<string, unknown>>
+  ): Record<string, unknown> {
+    return { ...base, event: { ...eventOf(base), attachments, files } }
+  }
+
+  /** The hand-off body the real client posts for a normalized message. */
+  async function handoffBodyOf(command: ReaderMessageCommand): Promise<Record<string, unknown>> {
+    const bodies: Array<Record<string, unknown>> = []
+    const receiver = http.createServer((req, res) => {
+      const chunks: Buffer[] = []
+      req.on('data', chunk => chunks.push(chunk as Buffer))
+      req.on('end', () => {
+        bodies.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+      })
+    })
+    await new Promise<void>(resolve => receiver.listen(0, '127.0.0.1', resolve))
+    try {
+      const url = new URL('http://127.0.0.1')
+      url.port = String((receiver.address() as AddressInfo).port)
+      const cfg = {
+        channelReaderUrlTemplate: url.toString().replace(/\/+$/, ''),
+        channelReaderHandoffToken: 'handoff-test-token',
+      } as ReaderConfig
+      const result = await handoffSlackMessageToChannelReader(
+        cfg,
+        {
+          targetId: 'slack:share',
+          hostRef: 'host-share',
+          communicationChannelRef: 'channels/slack-share',
+          providerWorkspaceId: SHARE_CAPTURE_TEAM_ID,
+          replyInThreads: false,
+          replyOnlyWhenMentioned: false,
+        } satisfies SlackTargetHandoffContext,
+        command,
+        false,
+        0,
+        2500
+      )
+      expect(result).toEqual({ ok: true })
+    } finally {
+      await new Promise<void>(resolve => receiver.close(() => resolve()))
+    }
+    expect(bodies).toHaveLength(1)
+    return bodies[0]!
+  }
+
+  it.each([
+    {
+      row: 'text only',
+      payload: () => withSharesAndFiles(CAPTURE_A_ORIGINAL, [], []),
+      content: 'BUG-344 original',
+      files: false,
+    },
+    {
+      row: 'share only',
+      payload: () => withSharesAndFiles(CAPTURE_A_SHARE_NO_COMMENT, [SHARE], []),
+      content: FORWARDED_ORIGINAL,
+      files: false,
+    },
+    {
+      row: 'file only',
+      payload: () => withSharesAndFiles(CAPTURE_A_SHARE_NO_COMMENT, [], [SLACK_FILE]),
+      content: '',
+      files: true,
+    },
+    {
+      row: 'share + file',
+      payload: () => withSharesAndFiles(CAPTURE_A_SHARE_NO_COMMENT, [SHARE], [SLACK_FILE]),
+      content: FORWARDED_ORIGINAL,
+      files: true,
+    },
+    {
+      row: 'empty share + file',
+      payload: () => withSharesAndFiles(CAPTURE_A_SHARE_NO_COMMENT, [EMPTY_SHARE], [SLACK_FILE]),
+      content: '',
+      files: true,
+    },
+  ])('R212: $row is handed off, with the kind its files give', async ({ payload, content, files }) => {
+    const message = normalizeSlackEventMessage(payload(), OPTIONS)
+    expect(message).not.toBeNull()
+    expect(message!.content).toBe(content)
+    if (files) {
+      expect(message!.attachments).toEqual([SLACK_FILE_DESCRIPTOR])
+    } else {
+      expect(message).not.toHaveProperty('attachments')
+    }
+    const body = await handoffBodyOf(message!)
+    expect(body.kind).toBe(files ? 'slack.attachment-message.v1' : 'slack.message')
+    expect(body.content).toBe(content)
+    if (files) expect(body.attachments).toEqual([SLACK_FILE_DESCRIPTOR])
+    else expect(body).not.toHaveProperty('attachments')
+  })
+
+  it('R212: an empty share only is not a message', () => {
+    const payload = withSharesAndFiles(CAPTURE_A_SHARE_NO_COMMENT, [EMPTY_SHARE], [])
+    expect(normalizeSlackEventMessage(payload, OPTIONS)).toBeNull()
+    expect(slackEventReadsBotUserId(payload)).toBe(false)
+    // Liveness witness: the same payload with a text in the share is a message.
+    const withText = withSharesAndFiles(
+      CAPTURE_A_SHARE_NO_COMMENT,
+      [{ ...EMPTY_SHARE, text: 'BUG-344 original' }],
+      []
+    )
+    expect(normalizeSlackEventMessage(withText, OPTIONS)?.content).toBe(FORWARDED_ORIGINAL)
   })
 })

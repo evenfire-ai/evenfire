@@ -2047,4 +2047,125 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       await handoff.close()
     }
   })
+
+  // PR01 r8 S207 (R211 (b), X202): extension of T_BR17_a. The reader writes Slack's 200
+  // before it sends the upgrade notice, and each notice failure has its warn line.
+  it('notifies_user_on_unsupported_handoff_kind_during_rolling_upgrade_T_BR17_a: Slack is answered before the notice is sent', async () => {
+    const handoff = await startHandoffReceiver(() => ({
+      status: 400,
+      body: { ok: false, error: 'unsupported_handoff_kind' },
+    }))
+    const server = createServer(makeConfig(handoff.urlTemplate))
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const warnEntries = (message: string): Record<string, unknown>[] =>
+      warnSpy.mock.calls
+        .map(call => JSON.parse(String(call[0])) as Record<string, unknown>)
+        .filter(entry => entry.msg === message)
+    const fileMessage = (eventId: string, ts: string): string =>
+      JSON.stringify({
+        type: 'event_callback',
+        team_id: 'T123',
+        event_id: eventId,
+        event: {
+          type: 'message',
+          subtype: 'file_share',
+          user: 'U123',
+          channel: 'C123',
+          text: 'please check',
+          ts,
+          files: [{ id: `F_${eventId}`, name: 'doc.pdf', mimetype: 'application/pdf', size: 100 }],
+        },
+      })
+    const expectedNotice =
+      'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
+
+    let releaseNotice!: (value: { ok: true }) => void
+    const noticeHeld = new Promise<{ ok: true }>(resolve => {
+      releaseNotice = resolve
+    })
+    try {
+      // 1) The notice send is held: Slack's answer is written while it is pending.
+      sendSlackTargetMessage.mockImplementationOnce(() => noticeHeld)
+      let noticeSettled = false
+      void noticeHeld.then(() => {
+        noticeSettled = true
+      })
+      const answer = await Promise.race([
+        postWebhook(
+          server,
+          'slack',
+          SLACK_TARGET_ID,
+          fileMessage('Ev-s207-held', '1710000910.000001'),
+          SLACK_HEADERS
+        ),
+        new Promise<'no answer'>(resolve => setTimeout(() => resolve('no answer'), 2000)),
+      ])
+      expect(answer).toEqual({ status: 200, body: { ok: true } })
+      expect(noticeSettled).toBe(false)
+      // Liveness witness: the notice send started for this delivery.
+      await vi.waitFor(() => expect(sendSlackTargetMessage).toHaveBeenCalledTimes(1))
+      releaseNotice({ ok: true })
+      await noticeHeld
+      expect(sendSlackTargetMessage).toHaveBeenCalledTimes(1)
+      expect(sendSlackTargetMessage).toHaveBeenCalledWith(expect.any(Object), {
+        targetId: SLACK_TARGET_ID,
+        channelId: 'C123',
+        text: `<@U123> ${expectedNotice}`,
+        threadTs: undefined,
+      })
+
+      // 2) A notice send that fails is logged with its status and error.
+      sendSlackTargetMessage.mockResolvedValueOnce({
+        ok: false,
+        status: 502,
+        error: 'slack_post_failed',
+      })
+      expect(
+        await postWebhook(
+          server,
+          'slack',
+          SLACK_TARGET_ID,
+          fileMessage('Ev-s207-failed', '1710000910.000002'),
+          SLACK_HEADERS
+        )
+      ).toEqual({ status: 200, body: { ok: true } })
+      await vi.waitFor(() =>
+        expect(warnEntries('slack attachment upgrade notice failed')).toHaveLength(1)
+      )
+      expect(warnEntries('slack attachment upgrade notice failed')[0]).toMatchObject({
+        status: 502,
+        error: 'slack_post_failed',
+      })
+
+      // 3) A notice send that throws is logged by the error's name.
+      sendSlackTargetMessage.mockRejectedValueOnce(new TypeError('socket hang up'))
+      expect(
+        await postWebhook(
+          server,
+          'slack',
+          SLACK_TARGET_ID,
+          fileMessage('Ev-s207-threw', '1710000910.000003'),
+          SLACK_HEADERS
+        )
+      ).toEqual({ status: 200, body: { ok: true } })
+      await vi.waitFor(() =>
+        expect(warnEntries('slack attachment upgrade notice threw')).toHaveLength(1)
+      )
+      expect(warnEntries('slack attachment upgrade notice threw')[0]).toMatchObject({
+        error: 'TypeError',
+      })
+      expect(sendSlackTargetMessage).toHaveBeenCalledTimes(3)
+      expect(handoff.received.map(item => item.body.kind)).toEqual([
+        'slack.attachment-message.v1',
+        'slack.attachment-message.v1',
+        'slack.attachment-message.v1',
+      ])
+    } finally {
+      releaseNotice({ ok: true })
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+      await handoff.close()
+    }
+  })
 })
