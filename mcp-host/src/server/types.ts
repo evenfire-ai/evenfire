@@ -115,10 +115,12 @@ export interface IncomingMessage {
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   /**
-   * Cron turns only: the origin's provider target, carried without a
-   * `providerIdentity` so the identity gates stay off. Only
-   * `resolveCronTaskSessionKey` reads it, for `source: 'cron'` tasks; a channel
-   * message's key reads `providerIdentity.providerTarget` and ignores this field.
+   * Set by `MessageQueue.createTaskFromCron` only: the origin's provider
+   * target on a cron turn, carried without a `providerIdentity` so the
+   * identity gates stay off. Read by `resolveCronTaskSessionKey` (the cron
+   * task's key) and by `cron_manage` create (the new job's origin). A channel
+   * message's key reads `providerIdentity.providerTarget` and ignores this
+   * field.
    */
   providerTarget?: ProviderIdentity['providerTarget']
   traceContext?: TraceContextV1 | null
