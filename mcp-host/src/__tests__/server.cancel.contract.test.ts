@@ -175,26 +175,10 @@ describe('POST /v1/runtime/tasks/:taskId/cancel', () => {
     }
   })
 
-  it('lets channel-reader cancel its own task and passes the sender', async () => {
-    let captured:
-      | {
-          taskId: string
-          userId?: string
-          caller?: string
-          channelType?: string
-          channelId?: string
-          sender?: string
-        }
-      | undefined
-    const { server, baseUrl } = await startServerWithHandler((taskId, requesterUserId, caller) => {
-      captured = {
-        taskId,
-        userId: requesterUserId,
-        caller: caller?.caller,
-        channelType: caller?.channelType,
-        channelId: caller?.channelId,
-        sender: caller?.sender,
-      }
+  it('refuses a channel-reader caller: only rpc-proxy cancels', async () => {
+    let handlerCalls = 0
+    const { server, baseUrl } = await startServerWithHandler(() => {
+      handlerCalls += 1
       return 'cancelled'
     })
     try {
@@ -208,15 +192,17 @@ describe('POST /v1/runtime/tasks/:taskId/cancel', () => {
           'x-clerum-edge-sender': 'U123',
         },
       })
-      expect(res.status).toBe(204)
-      expect(captured).toEqual({
-        taskId: 'task-long',
-        userId: 'U123',
-        caller: 'channel-reader',
-        channelType: 'slack',
-        channelId: 'D123',
-        sender: 'U123',
+      expect(res.status).toBe(401)
+      expect(await res.json()).toEqual({ error: 'Missing runtime edge caller context' })
+      expect(handlerCalls).toBe(0)
+
+      // Witness: the same route reaches the handler for rpc-proxy.
+      const allowed = await fetch(`${baseUrl}/v1/runtime/tasks/task-long/cancel`, {
+        method: 'POST',
+        headers: rpcEdgeHeaders(),
       })
+      expect(allowed.status).toBe(204)
+      expect(handlerCalls).toBe(1)
     } finally {
       await server.stop()
     }

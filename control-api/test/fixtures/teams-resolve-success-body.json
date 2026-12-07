@@ -1,6 +1,6 @@
 {
   "ok": true,
-  "hostRef": "sandbox-recipes/agent-a",
+  "hostRef": "agent-a",
   "communicationChannelRef": "channels/teams-bot",
   "providerWorkspaceId": "tenant-1",
   "appId": "teams-app-1",

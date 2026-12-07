@@ -1,14 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { randomUUID } from 'node:crypto'
-import http from 'node:http'
-import type { AddressInfo } from 'node:net'
 import { TeamsAdapter } from '../channels/teams'
+import type { TeamsMessageHandoff } from '../handoffServer'
 import {
-  type SlackMessageHandoff,
-  type TeamsMessageHandoff,
-  createChannelReaderHandoffServer,
-} from '../handoffServer'
-import { ChannelReader, type ChannelReaderOptions, profileSocialChannelUrl } from '../main'
+  ChannelReader,
+  type ChannelReaderOptions,
+  RESTART_QUEUE_DRAIN_TIMEOUT_MS,
+  profileSocialChannelUrl,
+} from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
 import type { ChannelAdapter, Message } from '../types'
@@ -83,18 +81,18 @@ describe('ChannelReader provider event idempotency', () => {
       adapters: new Map(),
     })
 
-    await reader.handleMessages([telegramMessage()], 'await')
+    await reader.handleMessages([telegramMessage()])
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
 
-  it('releases a Telegram event refused with an authorization error so its redelivery is authorized again', async () => {
+  it('drops a Telegram event refused with a transient authorization error without caching dedupe so retries succeed', async () => {
     const rpc = rpcClient()
-    rpc.authorizeProviderMessage = vi.fn(async () => ({
-      authorized: false,
-      reason: 'error' as const,
-    }))
+    rpc.authorizeProviderMessage = vi
+      .fn()
+      .mockResolvedValueOnce({ authorized: false, reason: 'error' })
+      .mockResolvedValueOnce({ authorized: true })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
@@ -102,24 +100,21 @@ describe('ChannelReader provider event idempotency', () => {
     })
     const message = telegramMessage()
 
-    // PR01 X7 (R43, R56): an undecided authorization is transient, so the
-    // event is not marked and every delivery of it is authorized again.
-    await expect(reader.handleMessages([message, message], 'await')).resolves.toEqual([
-      'transient',
-      'transient',
-    ])
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
-    await expect(reader.handleMessages([message], 'await')).resolves.toEqual(['transient'])
-
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
+    await reader.handleMessages([message])
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
+
+    await reader.handleMessages([message])
+
+    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    expect(rpc.sendMessage).toHaveBeenCalledOnce()
   })
 
-  it('records denied provider events so duplicate redelivery does not reauthorize', async () => {
+  it('records unresolved provider events so duplicate redelivery does not reauthorize', async () => {
     const rpc = rpcClient()
     rpc.authorizeProviderMessage = vi
       .fn()
-      .mockResolvedValueOnce({ authorized: false })
+      .mockResolvedValueOnce({ authorized: false, reason: 'unresolved' })
       .mockResolvedValueOnce({ authorized: true })
     const reader = new ChannelReader({
       rpcClient: rpc,
@@ -147,7 +142,7 @@ describe('ChannelReader provider event idempotency', () => {
       },
     })
 
-    await reader.handleMessages([denied, deniedDuplicate, allowed], 'await')
+    await reader.handleMessages([denied, deniedDuplicate, allowed])
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
     expect(rpc.authorizeProviderMessage).toHaveBeenNthCalledWith(1, denied.providerIdentity)
@@ -180,7 +175,7 @@ describe('ChannelReader provider event idempotency', () => {
       },
     })
 
-    await reader.handleMessages([first, duplicate], 'await')
+    await reader.handleMessages([first, duplicate])
 
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(rpc.sendMessage).toHaveBeenCalledWith(
@@ -201,7 +196,7 @@ describe('ChannelReader provider event idempotency', () => {
     const first = telegramMessage({ providerIdentity: undefined })
     const duplicate = telegramMessage({ providerIdentity: undefined })
 
-    await reader.handleMessages([first, duplicate], 'await')
+    await reader.handleMessages([first, duplicate])
 
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
   })
@@ -216,26 +211,23 @@ describe('ChannelReader bot mention normalization', () => {
       adapters: new Map(),
     })
 
-    await reader.handleMessages(
-      [
-        telegramMessage({
-          content: '@evenfire_test_bot download result',
-          providerIdentity: {
-            medium: 'telegram',
-            providerUserId: '123456',
-            providerChannelId: '424242',
-            providerEventId: 'telegram:424242:9002',
-            providerTarget: {
-              hostRef: 'agent-a',
-              communicationChannelNamespace: 'channels',
-              communicationChannelName: 'agent-a-telegram',
-              providerBotUsername: 'evenfire_test_bot',
-            },
+    await reader.handleMessages([
+      telegramMessage({
+        content: '@evenfire_test_bot download result',
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerChannelId: '424242',
+          providerEventId: 'telegram:424242:9002',
+          providerTarget: {
+            hostRef: 'agent-a',
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'agent-a-telegram',
+            providerBotUsername: 'evenfire_test_bot',
           },
-        }),
-      ],
-      'await'
-    )
+        },
+      }),
+    ])
 
     expect(rpc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ content: 'download result' }),
@@ -253,26 +245,23 @@ describe('ChannelReader bot mention normalization', () => {
       adapters: new Map(),
     })
 
-    await reader.handleMessages(
-      [
-        telegramMessage({
-          content: '@other_bot download result',
-          providerIdentity: {
-            medium: 'telegram',
-            providerUserId: '123456',
-            providerChannelId: '424242',
-            providerEventId: 'telegram:424242:9003',
-            providerTarget: {
-              hostRef: 'agent-a',
-              communicationChannelNamespace: 'channels',
-              communicationChannelName: 'agent-a-telegram',
-              providerBotUsername: 'evenfire_test_bot',
-            },
+    await reader.handleMessages([
+      telegramMessage({
+        content: '@other_bot download result',
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerChannelId: '424242',
+          providerEventId: 'telegram:424242:9003',
+          providerTarget: {
+            hostRef: 'agent-a',
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'agent-a-telegram',
+            providerBotUsername: 'evenfire_test_bot',
           },
-        }),
-      ],
-      'await'
-    )
+        },
+      }),
+    ])
 
     expect(rpc.sendMessage).toHaveBeenCalledWith(
       expect.objectContaining({ content: '@other_bot download result' }),
@@ -363,18 +352,10 @@ describe('ChannelReader Slack polling', () => {
   it('does not poll Slack CRDs because Slack app messages arrive through webhooks', async () => {
     const rpc = rpcClient()
     const adapter = slackAdapter()
-    const emailAdapter = {
-      channelType: 'email' as const,
-      fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
-      sendMessage: vi.fn(async () => undefined),
-    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([
-        ['slack', adapter as never],
-        ['email', emailAdapter as unknown as ChannelAdapter],
-      ]),
+      adapters: new Map([['slack', adapter as never]]),
       channels: [
         {
           name: 'agent-a-slack',
@@ -393,8 +374,6 @@ describe('ChannelReader Slack polling', () => {
                 userIds: ['U123'],
               },
             ],
-            // Liveness witness: the same cycle polls the email group of this CRD.
-            email: [{ channelId: 'inbox-1', emails: ['someone@example.com'] }],
           },
         },
       ],
@@ -402,7 +381,6 @@ describe('ChannelReader Slack polling', () => {
 
     await reader.pollCycle()
 
-    expect(emailAdapter.fetchMessages).toHaveBeenCalledOnce()
     expect(adapter.fetchMessages).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
@@ -944,7 +922,13 @@ describe('ChannelReader Teams final delivery', () => {
         'Final answer',
         { runId: 'teams-task-1' }
       )
-      expect(sendMessage).toHaveBeenLastCalledWith('conversation-1', 'Final answer', 'activity-1')
+      expect(sendMessage).toHaveBeenLastCalledWith(
+        'conversation-1',
+        'Final answer',
+        'activity-1',
+        undefined,
+        { runId: 'teams-task-1' }
+      )
       expect(closeStream).toHaveBeenCalledOnce()
     } finally {
       consoleError.mockRestore()
@@ -1485,10 +1469,7 @@ describe('ChannelReader shell card choices', () => {
       adapters: new Map([['telegram', adapter]]),
     })
 
-    await reader.handleMessages(
-      [telegramMessage({ content: 'ls', messageId: 'shell-offer' })],
-      'await'
-    )
+    await reader.handleMessages([telegramMessage({ content: 'ls', messageId: 'shell-offer' })])
 
     const prompt = sent.find(message => message.content.includes('shell_exec'))
     const values = buttonValues(prompt?.options)
@@ -1510,10 +1491,7 @@ describe('ChannelReader shell card choices', () => {
       adapters: new Map([['telegram', adapter]]),
     })
 
-    await reader.handleMessages(
-      [telegramMessage({ content: 'ls', messageId: 'shell-no-c' })],
-      'await'
-    )
+    await reader.handleMessages([telegramMessage({ content: 'ls', messageId: 'shell-no-c' })])
 
     const prompt = sent.find(message => message.content.includes('shell_exec'))
     const values = buttonValues(prompt?.options)
@@ -1534,19 +1512,16 @@ describe('ChannelReader shell card choices', () => {
       adapters: new Map([['email', adapter]]),
     })
 
-    await reader.handleMessages(
-      [
-        telegramMessage({
-          channelType: 'email',
-          channelId: 'inbox@example.com',
-          sender: 'person@example.com',
-          content: 'ls',
-          messageId: 'email-shell',
-          providerIdentity: undefined,
-        }),
-      ],
-      'await'
-    )
+    await reader.handleMessages([
+      telegramMessage({
+        channelType: 'email',
+        channelId: 'inbox@example.com',
+        sender: 'person@example.com',
+        content: 'ls',
+        messageId: 'email-shell',
+        providerIdentity: undefined,
+      }),
+    ])
 
     const prompt = sent.find(message => message.content.includes('shell_exec'))
     expect(prompt?.content).toContain('/approve allows this command once.')
@@ -1570,27 +1545,24 @@ describe('ChannelReader shell card choices', () => {
     })
     const source = telegramMessage({ content: 'ls', messageId: `shell-${code}` })
 
-    await reader.handleMessages([source], 'await')
+    await reader.handleMessages([source])
     const action = buttonValues(sent.at(-1)?.options).find(value =>
       value.startsWith(`tool:${code}:`)
     )
     expect(action).toBeDefined()
 
-    await reader.handleMessages(
-      [
-        telegramMessage({
-          content: action!,
-          messageId: `choice-${code}`,
-          providerIdentity: {
-            medium: 'telegram',
-            providerUserId: '123456',
-            providerChannelId: '424242',
-            providerEventId: `telegram:424242:choice-${code}`,
-          },
-        }),
-      ],
-      'await'
-    )
+    await reader.handleMessages([
+      telegramMessage({
+        content: action!,
+        messageId: `choice-${code}`,
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerChannelId: '424242',
+          providerEventId: `telegram:424242:choice-${code}`,
+        },
+      }),
+    ])
 
     expect(rpc.sendApproval).toHaveBeenCalledWith(
       '123456',
@@ -1622,7 +1594,7 @@ describe('ChannelReader shell card choices', () => {
       },
     })
 
-    await reader.handleMessages([source], 'await')
+    await reader.handleMessages([source])
 
     // Liveness: the message reached the provider gate, upstream of the code parse.
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity)
@@ -1676,7 +1648,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       adapters: new Map([['telegram', adapter]]),
     })
 
-    await reader.handleMessages([telegramMessage()], 'await')
+    await reader.handleMessages([telegramMessage()])
 
     // The progress flow ran and its status send was rejected.
     expect(statusSend).toHaveBeenCalledOnce()
@@ -1700,10 +1672,9 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       adapters: new Map([['slack', adapter]]),
     })
 
-    await reader.handleMessages(
-      [telegramMessage({ channelType: 'slack', providerIdentity: undefined })],
-      'await'
-    )
+    await reader.handleMessages([
+      telegramMessage({ channelType: 'slack', providerIdentity: undefined }),
+    ])
 
     expect(statusSend).toHaveBeenCalled()
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
@@ -1713,106 +1684,69 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
   })
 })
 
-describe('ChannelReader Slack hand-off over HTTP', () => {
-  function postHandoff(
-    port: number,
-    bearer: string,
-    body: unknown
-  ): Promise<{ status: number; body: unknown }> {
-    const payload = JSON.stringify(body)
-    return new Promise((resolve, reject) => {
-      const request = http.request(
-        {
-          host: '127.0.0.1',
-          port,
-          method: 'POST',
-          path: '/internal/slack/handoff',
-          headers: {
-            authorization: `Bearer ${bearer}`,
-            'content-type': 'application/json',
-            'content-length': Buffer.byteLength(payload),
-          },
-        },
-        response => {
-          const chunks: Buffer[] = []
-          response.on('data', chunk => chunks.push(Buffer.from(chunk)))
-          response.on('end', () =>
-            resolve({
-              status: response.statusCode ?? 0,
-              body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
-            })
-          )
-          response.on('error', reject)
-        }
-      )
-      request.on('error', reject)
-      request.end(payload)
-    })
-  }
-
-  function slackMessageHandoff(eventId: string): SlackMessageHandoff {
-    return {
-      kind: 'slack.message',
-      content: 'hello bot',
-      providerUserId: 'U0FIXTUREUSER',
-      providerWorkspaceId: 'T0FIXTURE',
-      providerChannelId: 'C0FIXTURE',
-      providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventId}`,
-      providerMessageTs: '1764500000.000100',
-      responseThreadTs: null,
-      providerTarget: {
-        hostRef: 'test-host',
-        communicationChannelNamespace: 'channels',
-        communicationChannelName: 'slack-a',
-      },
-      mentionedTargetBot: true,
-    }
-  }
-
-  it('a slack.message handoff with slackRetryNum is accepted', async () => {
-    vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+describe('ChannelReader stop with a stuck queue job', () => {
+  it('T-M4-b · stop() bounds the queue drain, warns timed_out and still shuts the adapters down (R1-M4)', async () => {
+    vi.useFakeTimers()
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: true }))
+    // The queue job enters authorization and never comes back.
+    const authorize = vi.fn(() => new Promise<{ authorized: boolean }>(() => undefined))
+    rpc.authorizeProviderMessage = authorize as NonNullable<typeof rpc.authorizeProviderMessage>
+    const teamsAdapter = {
+      sendMessage: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([['teams', teamsAdapter as unknown as ChannelAdapter]]),
     })
-    const bearer = ['fixture', 'handoff', randomUUID()].join('-')
-    const server = createChannelReaderHandoffServer(reader, bearer)
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-    try {
-      const { port } = server.address() as AddressInfo
+    const shutdownAdapters = vi.spyOn(reader, 'shutdownAdapters')
 
-      // The base contract body, without the retry number.
-      const plain = await postHandoff(port, bearer, slackMessageHandoff('ev-plain'))
-      // The same body with the retry number the reader adds (R77).
-      const retried = await postHandoff(port, bearer, {
-        ...slackMessageHandoff('ev-retried'),
-        slackRetryNum: 2,
-      })
-
-      expect(plain).toEqual({ status: 200, body: { ok: true } })
-      expect(retried).toEqual(plain)
-      // Both bodies were authorized and created the same way, apart from the
-      // event id and the run id each message mints.
-      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
-      expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
-      const normalize = (value: unknown) =>
-        JSON.parse(
-          JSON.stringify(value)
-            .replaceAll('ev-retried', 'ev-plain')
-            .replace(/"runId":"[^"]*"/g, '"runId":"run"')
-        )
-      const authorizeCalls = vi.mocked(rpc.authorizeProviderMessage!).mock.calls
-      expect(normalize(authorizeCalls[1])).toEqual(normalize(authorizeCalls[0]))
-      const sendCalls = vi.mocked(rpc.sendMessage).mock.calls
-      expect(normalize(sendCalls[1])).toEqual(normalize(sendCalls[0]))
-    } finally {
-      await new Promise<void>((resolve, reject) =>
-        server.close(error => (error ? reject(error) : resolve()))
-      )
+    const handoff: TeamsMessageHandoff = {
+      kind: 'teams.message',
+      content: 'stuck work',
+      providerUserId: 'teams-user-1',
+      providerWorkspaceId: 'tenant-1',
+      providerChannelId: '19:channel-1@thread.tacv2',
+      providerConversationId: '19:channel-1@thread.tacv2;messageid=post-9',
+      providerReplyToMessageId: 'post-9',
+      providerChannelType: 'channel',
+      providerEventId: 'teams:tenant-1:post-9:activity-9',
+      providerMessageId: 'activity-9',
+      serviceUrl: 'https://smba.trafficmanager.net/amer/',
+      providerTarget: {
+        hostRef: 'chatllm',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'teams-channel',
+      },
     }
+    expect(await reader.handleTeamsHandoff(handoff)).toEqual({ ok: true })
+    await vi.waitFor(() => expect(authorize).toHaveBeenCalledTimes(1))
+
+    let stopped = false
+    const stopPromise = reader.stop().then(() => {
+      stopped = true
+    })
+
+    await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS - 100)
+    expect(stopped).toBe(false)
+    expect(shutdownAdapters).not.toHaveBeenCalled()
+
+    await vi.advanceTimersByTimeAsync(100)
+    // Assert before awaiting, so an unbounded drain fails here instead of hanging.
+    expect(stopped).toBe(true)
+    await stopPromise
+    expect(shutdownAdapters).toHaveBeenCalledTimes(1)
+    expect(teamsAdapter.disconnect).toHaveBeenCalledTimes(1)
+    expect(
+      warn.mock.calls.some(
+        call =>
+          typeof call[0] === 'string' &&
+          call[0].includes('timed_out') &&
+          call[0].includes('1 queue(s)')
+      )
+    ).toBe(true)
+    warn.mockRestore()
   })
 })

@@ -23,6 +23,7 @@ import { createFileReferenceGfsGate } from './agent/fileReferenceGfsGate'
 import { createIncomingAdmission, replayedIncomingMessage } from './agent/incomingAdmission'
 import { INCOMING_ATTACHMENT_MAX_COUNT } from './agent/incomingAttachments'
 import { IncomingDelivery } from './agent/incomingDelivery'
+import { workflowAccessDeniedResponseForMessage } from './agent/providerWorkflowAccessGate'
 import { applySessionApprovalMode } from './agent/sessionApprovalMode'
 import {
   type SessionModelSelectionOptions,
@@ -66,7 +67,6 @@ import { FsSpilloverResolver } from './core/spillover/fsResolver'
 import { isInternalGeneratedArtifactAttachment } from './core/tools/generatedArtifactAttachments'
 import { NativeToolRegistry } from './core/tools/nativeToolRegistry'
 import { WorkflowResultTool } from './core/tools/workflow'
-import { WorkflowBrokerRequestError } from './core/tools/workflowBrokerClient.js'
 import type { Attachment } from './core/types'
 import { ConversationState } from './core/types'
 import { wireActivityEvents } from './eventWiring'
@@ -75,15 +75,14 @@ import {
   resolveGuardrailHookDescriptors,
   withResolvedHookDescriptors,
 } from './guardrailHookResolver'
+import {
+  ChannelAttachmentStore,
+  ChannelAttachmentStoreError,
+  prepareChannelAttachmentStoreAtBoot,
+} from './internalTools/channelAttachmentStore'
 import { createGfscClient, inspectGfsToolScopes } from './internalTools/gfsClient'
 import { GfsDownloadStore } from './internalTools/gfsDownloadStore'
 import { HostWatcher, LlmHookWatcher, getHost, getLlmHook } from './k8sClient'
-import {
-  handleRuntimeCancel,
-  logRuntimeOwnershipMismatch,
-  runtimeCallerCanReadTask,
-  sourceMatchesRuntimeCaller,
-} from './lifecycle/runtimeCancel'
 import { StatelessHeartbeat } from './lifecycle/statelessHeartbeat'
 import { TaskLifecycle } from './lifecycle/taskLifecycle'
 import { isTerminal } from './lifecycle/types'
@@ -184,6 +183,10 @@ import {
   WorkflowApprovalNotificationClaim,
   WorkflowApprovalNotificationTerminal,
 } from './server'
+import {
+  ChannelAttachmentIngestTracker,
+  createChannelAttachmentIngestHandler,
+} from './server/channelAttachmentIngest'
 import { createSessionRouteHandlers } from './server/sessionRouteHandlers'
 import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
@@ -204,6 +207,11 @@ import {
   createGovernedRunReporter,
 } from './usage/usageReporter'
 import { VISUAL_INPUT_LIMITS } from './visualInput/policy'
+import {
+  classifyAuthorizationFailureDetailed,
+  isExternalChannelType,
+  workspaceOrTargetKeyForIdentity,
+} from './workflow/channelIdentity'
 import { getOutputDir, setOutputDirHostAccessor } from './workflow/internalTools'
 import { loadPersistedWorkflowControlToken } from './workflow/mcpHostJwtState'
 import { submitProviderWorkflowApprovalDecision } from './workflow/providerWorkflowApprovalDecisionClient'
@@ -281,6 +289,10 @@ let workspaceProvider: ScopedWorkspaceProvider | null = null
 let gfsWorkspaceProvider: ScopedWorkspaceProvider | null = null
 let gfsDownloadStore: GfsDownloadStore | null = null
 let gfsRuntimeStop: (() => Promise<void>) | null = null
+let channelAttachmentStore: ChannelAttachmentStore | null = null
+const inFlightChannelAttachmentIngests = new ChannelAttachmentIngestTracker()
+let channelAttachmentSweepTimer: ReturnType<typeof setInterval> | null = null
+const CHANNEL_ATTACHMENT_SWEEP_INTERVAL_MS = 15 * 60 * 1000
 let spilloverStorage: SpilloverStorage | null = null
 let conversationStoreHandle: ConversationStoreHandle | null = null
 let promptCache: PromptCache | null = null
@@ -1968,6 +1980,7 @@ function createAgent(queue: MessageQueue, lifecycle: TaskLifecycle): AgentStateM
   // reads the live policy + sticky failover state. Null when no policy.
   created.setFailoverSupport(currentFailoverSupport)
   created.setShellClassifierProvider(shellClassifierCaller)
+  created.setPendingTaskResults(pendingTaskResults)
   return created
 }
 
@@ -2170,6 +2183,47 @@ async function initializeAgent(): Promise<void> {
   // happen before agent.bootstrap() so pending_approvals can rehydrate.
   conversationStoreHandle = await initializeConversationStore()
 
+  // Issue #1640 (X3/X4) — Construct Host-owned PVC channel attachment store,
+  // initialize it from the attachment inventory (X704: quota totals and blob
+  // owners, orphan `.bin` removal), clean up orphan `.partial` files from any
+  // previous crash, and schedule periodic expiry sweeps. Fails closed in
+  // `memory` sessionStoreMode.
+  const attachmentWorkspaceRoot =
+    memoryCfg?.workspacePath ?? config.memory.workspacePath ?? config.nativeTool.workspacePath
+  channelAttachmentStore = new ChannelAttachmentStore({
+    hostWorkspaceRoot: attachmentWorkspaceRoot,
+    sessionStoreMode: config.sessionStoreMode,
+    maxFileBytes: config.channelAttachmentMaxBytes,
+  })
+  agent.setChannelAttachmentStore(channelAttachmentStore)
+  if (channelAttachmentStore.isAvailable() && conversationStoreHandle) {
+    const activeAttachmentStore = channelAttachmentStore
+    const activeConversationStore = conversationStoreHandle.store
+    if (activeConversationStore.listChannelAttachmentInventory) {
+      await prepareChannelAttachmentStoreAtBoot(activeAttachmentStore, {
+        listChannelAttachmentInventory:
+          activeConversationStore.listChannelAttachmentInventory.bind(activeConversationStore),
+      })
+    }
+    if (activeConversationStore.sweepExpiredChannelAttachments) {
+      const sweeper = {
+        sweepExpiredChannelAttachments:
+          activeConversationStore.sweepExpiredChannelAttachments.bind(activeConversationStore),
+      }
+      channelAttachmentSweepTimer = setInterval(() => {
+        void activeAttachmentStore
+          .sweepExpired(sweeper, { partialGraceWindowMs: 5 * 60 * 1000 })
+          .catch(err => {
+            logger.warn(
+              { err },
+              '[Main] Channel attachment periodic expiry sweep failed (non-fatal):'
+            )
+          })
+      }, CHANNEL_ATTACHMENT_SWEEP_INTERVAL_MS)
+      channelAttachmentSweepTimer.unref()
+    }
+  }
+
   // T3.1 — Session search. Requires SQLite persistence (the FTS5 index lives
   // there) AND the feature flag. In `memory` mode there is no `persistQueue`
   // so the tool/endpoint simply stay unregistered.
@@ -2320,16 +2374,122 @@ function dispatchIncomingMessage(
   return handler.execute()
 }
 
-function handleIncomingMessage(
+async function handleIncomingMessage(
   message: IncomingMessage,
   options?: { async?: boolean }
-): MessageResponse | Promise<MessageResponse> {
-  if (!messageQueue) return prepareIncomingMessage(message, options)
+): Promise<MessageResponse> {
+  // Issue #1640 (X11, R82/R88): resolve live `linkedUserId` BEFORE
+  // `incomingDelivery.run` / `messageQueue.admit` for external channel messages
+  // carrying `providerIdentity` or `channelAttachmentIds`, and stamp
+  // `admittedLinkedUserId` so `deliveryKeyOf`, `TaskRecord`, and `TaskExecutor`
+  // all bind to the verified caller identity.
+  let effectiveMessage = message
+  if (
+    isExternalChannelType(message.channelType) &&
+    (message.providerIdentity || (message.channelAttachmentIds?.length ?? 0) > 0)
+  ) {
+    const model = currentHost?.spec.model?.name || 'unknown'
+    const provider = currentHost?.spec.model?.provider ?? 'unknown'
+    const deniedText =
+      workflowAccessDeniedResponseForMessage(message) ??
+      'Could not verify this channel conversation for your Clerum account.'
+    if (!message.providerIdentity) {
+      return {
+        success: false,
+        status: 'completed',
+        response: deniedText,
+        error: {
+          code: 'CHANNEL_IDENTITY_UNRESOLVED',
+          message: deniedText,
+          retryable: false,
+          provider,
+        },
+        model,
+      }
+    }
+    const identity = message.providerIdentity
+    try {
+      const callerContext = await resolveProviderWorkflowCallerContext(
+        message,
+        key => process.env[key],
+        message.traceContext
+      )
+      const liveLinkedUserId = callerContext?.targetUserId?.trim() ?? ''
+      if (!liveLinkedUserId) {
+        await agent?.reconcileChannelIdentity({
+          medium: identity.medium,
+          workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+          providerUserId: identity.providerUserId,
+          channelScope: null,
+          liveLinkedUserId: null,
+        })
+        return {
+          success: false,
+          status: 'completed',
+          response: deniedText,
+          error: {
+            code: 'CHANNEL_IDENTITY_UNRESOLVED',
+            message: deniedText,
+            retryable: false,
+            provider,
+          },
+          model,
+        }
+      }
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId,
+      })
+      effectiveMessage = { ...message, admittedLinkedUserId: liveLinkedUserId }
+    } catch (error) {
+      const kind = classifyAuthorizationFailureDetailed(error)
+      if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
+        await agent?.reconcileChannelIdentity({
+          medium: identity.medium,
+          workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+          providerUserId: identity.providerUserId,
+          channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
+          liveLinkedUserId: null,
+        })
+        return {
+          success: false,
+          status: 'completed',
+          response: deniedText,
+          error: {
+            code: 'CHANNEL_IDENTITY_UNRESOLVED',
+            message: deniedText,
+            retryable: false,
+            provider,
+          },
+          model,
+        }
+      }
+      logger.warn(
+        { channelType: message.channelType, err: error },
+        '[Main] Transient error resolving external-channel sender identity before admission:'
+      )
+      return {
+        success: false,
+        error: {
+          code: 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE',
+          message: 'Unable to verify sender identity right now. Please try again.',
+          retryable: true,
+          provider,
+        },
+        model,
+      }
+    }
+  }
+
+  if (!messageQueue) return prepareIncomingMessage(effectiveMessage, options)
   return incomingDelivery.run(
-    message,
+    effectiveMessage,
     messageQueue,
-    () => prepareIncomingMessage(message, options),
-    () => dispatchIncomingMessage(replayedIncomingMessage(message), options)
+    () => prepareIncomingMessage(effectiveMessage, options),
+    () => dispatchIncomingMessage(replayedIncomingMessage(effectiveMessage), options)
   )
 }
 
@@ -2396,6 +2556,74 @@ const prepareIncomingMessage = createIncomingAdmission({
   logger,
 })
 
+function sourceMatchesRuntimeCaller(
+  source: { channelType?: string | null; channelId?: string | null; sender?: string | null },
+  caller?: RuntimeCallerContext
+): boolean {
+  if (!caller) return false
+
+  if (caller.caller === 'rpc-proxy') {
+    return source.channelType === 'rpc' && !!caller.userId && source.sender === caller.userId
+  }
+
+  return (
+    source.channelType === caller.channelType &&
+    source.channelId === caller.channelId &&
+    source.sender === caller.sender
+  )
+}
+
+function logRuntimeOwnershipMismatch(
+  route: string,
+  taskId: string,
+  caller: RuntimeCallerContext,
+  source: { channelType?: string | null; channelId?: string | null; sender?: string | null }
+): void {
+  logger.warn(
+    {
+      event: 'runtime_task_ownership_mismatch',
+      route,
+      taskId,
+      caller: caller.caller,
+      callerUserId: caller.userId ?? null,
+      callerChannelType: caller.channelType ?? null,
+      callerChannelId: caller.channelId ?? null,
+      callerSender: caller.sender ?? null,
+      taskChannelType: source.channelType ?? null,
+      taskChannelId: source.channelId ?? null,
+      taskSender: source.sender ?? null,
+    },
+    'Host runtime event'
+  )
+}
+
+function runtimeCallerCanReadTask(
+  taskId: string,
+  caller: RuntimeCallerContext | undefined,
+  route: string
+): boolean {
+  if (!caller) return false
+
+  const pending = pendingTaskResults.get(taskId)
+  if (pending) {
+    const matches = sourceMatchesRuntimeCaller(pending.source, caller)
+    if (!matches) logRuntimeOwnershipMismatch(route, taskId, caller, pending.source)
+    return matches
+  }
+
+  const record = taskLifecycle?.get(taskId)
+  if (!record) return false
+
+  const source = {
+    channelType: record.submittedChannelType,
+    channelId: record.submittedChannelId,
+    sender: record.submittedBy,
+  }
+  const matches = sourceMatchesRuntimeCaller(source, caller)
+  if (!matches) logRuntimeOwnershipMismatch(route, taskId, caller, source)
+  return matches
+}
+
 /**
  * Handle task result polling from channel-reader (after approval flow).
  */
@@ -2403,17 +2631,125 @@ async function handleTaskResult(
   taskId: string,
   caller?: RuntimeCallerContext
 ): Promise<MessageResponse | null> {
-  if (
-    !runtimeCallerCanReadTask(taskId, caller, 'task_result', {
-      pendingSource: id => pendingTaskResults.get(id)?.source,
-      lifecycle: taskLifecycle,
-      logger,
-    })
-  )
-    return null
+  if (!runtimeCallerCanReadTask(taskId, caller, 'task_result')) return null
 
   const result = pendingTaskResults.get(taskId)
   if (result) {
+    // Issue #1640 (X11/R79): re-verify live linked identity on ALL external
+    // channel pendingTaskResults statuses (waiting_approval, completed, failed)
+    // before returning any response, attachments, or approval payload.
+    if (
+      isExternalChannelType(result.source.channelType) &&
+      (result.linkedUserId || result.providerIdentity)
+    ) {
+      const provider = currentHost?.spec.model?.provider ?? 'unknown'
+      if (!result.linkedUserId || !result.providerIdentity) {
+        pendingTaskResults.delete(taskId)
+        return {
+          success: false,
+          status: 'completed',
+          error: {
+            code: 'approval_identity_revoked',
+            message: 'Your channel account link is no longer active.',
+            retryable: false,
+            provider,
+          },
+          model: result.model,
+        }
+      }
+      const identity = result.providerIdentity
+      try {
+        const liveContext = await resolveProviderWorkflowCallerContext(
+          {
+            content: '',
+            channelType: identity.medium,
+            channelId: result.source.channelId,
+            sender: result.source.sender,
+            timestamp: new Date().toISOString(),
+            messageId: `task-result-verify-${taskId}`,
+            hostRef: identity.providerTarget?.hostRef || currentHost?.name || config.hostName,
+            providerIdentity: identity,
+          },
+          key => process.env[key]
+        )
+        const liveLinkedUserId = liveContext?.targetUserId?.trim() ?? ''
+        if (!liveLinkedUserId) {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: null,
+            liveLinkedUserId: null,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_revoked',
+              message: 'Your channel account link is no longer active.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+        if (liveLinkedUserId !== result.linkedUserId) {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: null,
+            liveLinkedUserId,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_mismatch',
+              message: 'Your channel account link changed.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+      } catch (error) {
+        const kind = classifyAuthorizationFailureDetailed(error)
+        if (kind === 'account_unresolved' || kind === 'channel_access_denied') {
+          pendingTaskResults.delete(taskId)
+          await agent?.reconcileChannelIdentity({
+            medium: identity.medium,
+            workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+            providerUserId: identity.providerUserId,
+            channelScope: kind === 'channel_access_denied' ? identity.providerChannelId : null,
+            liveLinkedUserId: null,
+          })
+          return {
+            success: false,
+            status: 'completed',
+            error: {
+              code: 'approval_identity_revoked',
+              message: 'Your channel account link is no longer active.',
+              retryable: false,
+              provider,
+            },
+            model: result.model,
+          }
+        }
+        // Transient broker error: keep entry intact and do not disclose body.
+        logger.warn(
+          { taskId, channelType: result.source.channelType, err: error },
+          '[Main] Transient error verifying identity for task result poll:'
+        )
+        return {
+          success: true,
+          status: 'pending',
+        }
+      }
+    }
+
     if (result.status === 'waiting_approval' && result.approval) {
       // Another tool needs approval — return notification for channel-reader
       return {
@@ -2450,6 +2786,13 @@ async function handleTaskResult(
     return response
   }
 
+  if (taskLifecycle?.getStatus(taskId) === 'cancelled') {
+    return {
+      success: false,
+      status: 'cancelled',
+    }
+  }
+
   // Task still processing or not found
   return {
     success: true,
@@ -2460,9 +2803,11 @@ async function handleTaskResult(
 /**
  * Phase 6: Handle approval/denial decisions from /approve and /deny endpoints.
  */
-async function handleApprovalDecision(
-  decision: ApprovalDecision
-): Promise<{ success: boolean; error?: string }> {
+async function handleApprovalDecision(decision: ApprovalDecision): Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}> {
   if (!agent) {
     return { success: false, error: 'Agent not initialized' }
   }
@@ -2521,17 +2866,6 @@ async function handleProviderWorkflowApprovalDecision(
 }
 
 /**
- * Each code is bound to the ONE status control-api emits it with. A pair that
- * does not match exactly (403 medium_account_not_found, 404
- * communication_channel_access_denied) is 'error', so a code reused later under a
- * different status with a different meaning cannot silently widen this whitelist.
- */
-const UNRESOLVED_BROKER_CODE_STATUS = new Map<string, number>([
-  ['medium_account_not_found', 404],
-  ['communication_channel_access_denied', 403],
-])
-
-/**
  * An unlinked or access-denied identity reaches us as a THROWN 404/403 from the
  * broker, not as a null context. Only these map to 'unresolved'; everything else
  * (5xx, timeouts, network failures, unrecognized codes) is 'error', which keeps
@@ -2539,16 +2873,8 @@ const UNRESOLVED_BROKER_CODE_STATUS = new Map<string, number>([
  * unlinked.
  */
 export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'error' {
-  if (error instanceof WorkflowBrokerRequestError && error.code) {
-    const expectedStatus = UNRESOLVED_BROKER_CODE_STATUS.get(error.code)
-    // `expectedStatus !== undefined` first: an unrecognized code lookup and a
-    // missing status would otherwise compare undefined === undefined and classify
-    // 'unresolved'.
-    if (expectedStatus !== undefined && expectedStatus === error.status) {
-      return 'unresolved'
-    }
-  }
-  return 'error'
+  const kind = classifyAuthorizationFailureDetailed(error)
+  return kind === 'account_unresolved' || kind === 'channel_access_denied' ? 'unresolved' : 'error'
 }
 
 export async function handleProviderMessageAuthorization(
@@ -2569,7 +2895,15 @@ export async function handleProviderMessageAuthorization(
       },
       key => process.env[key]
     )
-    if (context?.targetUserId) {
+    const liveLinkedUserId = context?.targetUserId?.trim() ?? ''
+    if (liveLinkedUserId) {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId,
+      })
       return { authorized: true }
     }
     // A null context is unreachable for validated Slack traffic: channel-reader's
@@ -2578,7 +2912,28 @@ export async function handleProviderMessageAuthorization(
     // reason we cannot substantiate.
     return { authorized: false, reason: 'error' }
   } catch (error) {
-    const reason = classifyAuthorizationFailure(error)
+    const detailed = classifyAuthorizationFailureDetailed(error)
+    const reason =
+      detailed === 'account_unresolved' || detailed === 'channel_access_denied'
+        ? 'unresolved'
+        : 'error'
+    if (detailed === 'account_unresolved') {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: null,
+        liveLinkedUserId: null,
+      })
+    } else if (detailed === 'channel_access_denied') {
+      await agent?.reconcileChannelIdentity({
+        medium: identity.medium,
+        workspaceOrTargetKey: workspaceOrTargetKeyForIdentity(identity),
+        providerUserId: identity.providerUserId,
+        channelScope: identity.providerChannelId,
+        liveLinkedUserId: null,
+      })
+    }
     logger.warn(
       { reason: reason, err: error },
       '[Main] Provider message authorization failed closed ():'
@@ -2729,7 +3084,7 @@ function acknowledgeCronResult(taskId: string, caller?: RuntimeCallerContext): b
   if (!entry) return false
 
   if (!sourceMatchesRuntimeCaller(entry.origin, caller)) {
-    if (caller) logRuntimeOwnershipMismatch(logger, 'cron_result_ack', taskId, caller, entry.origin)
+    if (caller) logRuntimeOwnershipMismatch('cron_result_ack', taskId, caller, entry.origin)
     return false
   }
 
@@ -3054,6 +3409,39 @@ async function startRPCServer(): Promise<void> {
     )
 
   rpcServer.onMessage(handleIncomingMessage)
+  // Issue #1640 (X4) — streaming inbound channel attachment ingest route.
+  rpcServer.onChannelAttachmentIngest(
+    createChannelAttachmentIngestHandler({
+      store:
+        channelAttachmentStore ??
+        new ChannelAttachmentStore({ hostWorkspaceRoot: null, sessionStoreMode: 'memory' }),
+      insertAttachment: async row => {
+        const store = conversationStoreHandle?.store
+        if (!store?.insertChannelAttachment) {
+          throw new ChannelAttachmentStoreError(
+            'channel_attachment_store_unavailable',
+            'Durable conversation store is unavailable for channel attachments'
+          )
+        }
+        return store.insertChannelAttachment(row)
+      },
+      resolveCallerContext: msg =>
+        resolveProviderWorkflowCallerContext(msg, key => process.env[key], msg.traceContext),
+      lifecycleGate: {
+        isIntakeFenced: () => statelessHeartbeat?.isIntakeFenced() ?? false,
+        noteIntakeActivity: () => {
+          statelessHeartbeat?.noteIntakeActivity()
+        },
+        noteFencedIntake: () => {
+          statelessHeartbeat?.noteFencedIntake()
+        },
+      },
+      tracker: inFlightChannelAttachmentIngests,
+      maxBytes: config.channelAttachmentMaxBytes,
+      ttlHours: config.channelAttachmentTtlHours,
+      sessionStoreMode: config.sessionStoreMode,
+    })
+  )
   rpcServer.setArtifactSecretEntriesProvider(() => configStore?.listSecretEntries() ?? [])
   // Generated files are per user: each Desktop user lists and downloads only
   // their own folder under the Host's caller roots.
@@ -3125,14 +3513,7 @@ async function startRPCServer(): Promise<void> {
   // inside `handleCompactionRoute`.
   rpcServer.onCompaction(async req => agent!.compactSession(req))
   rpcServer.onProgressStream(async (taskId, onEvent, caller) => {
-    if (
-      !runtimeCallerCanReadTask(taskId, caller, 'task_progress_stream', {
-        pendingSource: id => pendingTaskResults.get(id)?.source,
-        lifecycle: taskLifecycle,
-        logger,
-      })
-    )
-      return null
+    if (!runtimeCallerCanReadTask(taskId, caller, 'task_progress_stream')) return null
 
     // Wait up to 3 minutes for the reporter to appear. Channel-origin tasks can
     // sit behind an LLM-bound queue item; ending early leaves the provider UI
@@ -3144,13 +3525,75 @@ async function startRPCServer(): Promise<void> {
     const unsubscribe = reporter.subscribe(onEvent)
     return { unsubscribe }
   })
-  rpcServer.onCancel((taskId, requesterUserId, caller) =>
-    handleRuntimeCancel(taskId, requesterUserId, caller, {
-      pendingSource: id => pendingTaskResults.get(id)?.source,
-      lifecycle: taskLifecycle,
-      logger,
-    })
-  )
+  rpcServer.onCancel((taskId, requesterUserId) => {
+    logger.info(
+      {
+        event: 'cancel_requested',
+        taskId,
+        requesterUserId: requesterUserId ?? null,
+        origin: 'user', // HTTP-initiated cancels are always user-originated. Shutdown drain logs 'system' from stateMachine.stop().
+      },
+      'Host runtime event'
+    )
+
+    // Ownership check: if the record carries a submittedBy identity AND the
+    // requester identity is provided, they must match.
+    // Fail-open when either side is absent for back-compat — internal tasks have no
+    // submitter, and older rpc-proxy versions didn't pass userId. New rpc-proxy always
+    // passes userId so this narrows over time.
+    const existing = taskLifecycle!.get(taskId)
+    if (
+      existing &&
+      existing.submittedBy &&
+      requesterUserId &&
+      existing.submittedBy !== requesterUserId
+    ) {
+      logger.warn(
+        {
+          event: 'cancel_ownership_mismatch',
+          taskId,
+          submittedBy: existing.submittedBy,
+          requester: requesterUserId,
+        },
+        'Host runtime event'
+      )
+      // Do NOT leak task existence to unauthorized requesters
+      return 'not_found'
+    }
+
+    const outcome = taskLifecycle!.transition(taskId, 'cancelled', 'user_requested')
+
+    if (outcome.kind === 'applied') {
+      logger.info(
+        {
+          event: 'cancel_applied',
+          taskId,
+          from_state: outcome.from,
+          reason: outcome.reason,
+        },
+        'Host runtime event'
+      )
+      return 'cancelled'
+    }
+    if (outcome.kind === 'already_terminal') {
+      logger.info(
+        {
+          event: 'already_terminal',
+          taskId,
+          current_state: outcome.state,
+          requested_transition: 'cancelled',
+        },
+        'Host runtime event'
+      )
+      return 'already_terminal'
+    }
+    if (outcome.kind === 'not_found') {
+      return 'not_found'
+    }
+    // kind === 'illegal' — should never happen for cancel
+    logger.error({ outcome: outcome }, '[cancel] illegal transition')
+    return 'not_found'
+  })
   await rpcServer.start()
 }
 
@@ -3228,7 +3671,7 @@ function startStatelessHeartbeat(): void {
     // the store's RAM cache (reconcilePinning), so the in-RAM scan cannot
     // miss an active or awaiting session.
     getConditions: () => {
-      let activeTask = false
+      let activeTask = inFlightChannelAttachmentIngests.count > 0
       let awaitingApproval = false
       for (const { conversation } of handle.store.listByPrefix('')) {
         if (
@@ -3270,7 +3713,10 @@ function startStatelessHeartbeat(): void {
         activeCronSchedules: cronScheduler !== null && cronScheduler.hasEnabledJobs(),
       }
     },
-    flushFinalCheckpoint: () => persistQueue.drain(),
+    flushFinalCheckpoint: async () => {
+      await inFlightChannelAttachmentIngests.waitForAll()
+      await persistQueue.drain()
+    },
   })
   rpcServer.setLifecycleGate(heartbeat)
   heartbeat.start()
@@ -3322,6 +3768,10 @@ async function shutdown(signal: string): Promise<void> {
     clearInterval(guardrailResolveTimer)
     guardrailResolveTimer = null
   }
+  if (channelAttachmentSweepTimer) {
+    clearInterval(channelAttachmentSweepTimer)
+    channelAttachmentSweepTimer = null
+  }
 
   if (agent) {
     await agent.stop()
@@ -3354,6 +3804,7 @@ async function shutdown(signal: string): Promise<void> {
   await pluginWorkloadSdkBootstrapServer?.stop()
   await pluginWorkloadSdkServer?.stop()
   await rpcServer?.stop()
+  await inFlightChannelAttachmentIngests.waitForAll()
 
   // T2.1 — drain pending DB writes, then terminate the SQLite worker. A
   // write that could not be persisted makes the process exit 1.
@@ -3907,6 +4358,9 @@ export const mainRpcTestSeams = {
   },
   setMessageQueue(next: MessageQueue | null): void {
     messageQueue = next
+  },
+  setTaskLifecycle(next: TaskLifecycle | null): void {
+    taskLifecycle = next
   },
   failoverEngine(): FailoverEngine | null {
     return failoverEngine

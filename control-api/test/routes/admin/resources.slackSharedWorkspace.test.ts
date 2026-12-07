@@ -47,7 +47,7 @@ describe('admin CommunicationChannel saves and the shared-workspace mention rule
     const peerToken = fixtureBotToken('p')
     cluster.addSlackSecret('p-credentials', peerToken)
     cluster.addChannel('p', slackSpec({ flag: false, secret: 'p-credentials' }))
-    fake.identity(peerToken, T1)
+    fake.identity(peerToken, T1, 'U0PEERBOT')
     // Peer q has a Secret without a bot token, so its workspace cannot be read.
     cluster.addSlackSecret('q-credentials', null)
     cluster.addChannel('q', slackSpec({ flag: false, secret: 'q-credentials' }))
@@ -102,7 +102,7 @@ describe('admin CommunicationChannel saves and the shared-workspace mention rule
     expect(fake.requests).toHaveLength(0)
 
     // The startup report on the same cluster names the violation the saves let through.
-    fake.identity(savedToken, T1)
+    fake.identity(savedToken, T1, 'U0SAVEDBOT')
     const error = vi.spyOn(slackSharedWorkspaceLogger, 'error')
     const info = vi.spyOn(slackSharedWorkspaceLogger, 'info')
 

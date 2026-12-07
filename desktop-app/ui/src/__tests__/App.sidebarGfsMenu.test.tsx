@@ -268,6 +268,25 @@ function renderApp() {
   return queryClient
 }
 
+/**
+ * Waits for a host dialog and for the effects of the render that opened it.
+ * The GFS dialogs listen for Escape on window from an effect and take no
+ * initial focus, so nothing in the DOM shows that the listener is there. The
+ * dialog's DOM commits before that effect runs, and findByRole can return in
+ * between: React yields to paint after the commit, and Testing Library's own
+ * timer can fire first. Each turn here runs inside act(), which runs a render's
+ * effects before the turn returns. GfsActionHost.test.tsx's openMove does the
+ * same.
+ */
+async function findDialogWithEffects(name: string) {
+  for (let turn = 0; turn < 200 && !screen.queryByRole('dialog', { name }); turn += 1) {
+    await act(async () => {
+      await new Promise(done => window.setTimeout(done, 0))
+    })
+  }
+  return screen.getByRole('dialog', { name })
+}
+
 async function waitForShell() {
   for (let pass = 0; pass < 8; pass += 1) {
     if (screen.queryByTestId('nav-files')) break
@@ -540,7 +559,7 @@ describe('App sidebar GFS resource menu', () => {
         const flyout = await screen.findByRole('menu', { name: `Share options for ${row}` })
         fireEvent.click(within(flyout).getByRole('menuitem', { name: 'Share' }))
       }
-      const dialog = await screen.findByRole('dialog', { name: dialogName })
+      const dialog = await findDialogWithEffects(dialogName)
       expect(drawerOpen()).toBe(true)
 
       fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Escape' })

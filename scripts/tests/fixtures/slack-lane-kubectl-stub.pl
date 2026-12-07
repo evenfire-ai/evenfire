@@ -5,7 +5,8 @@
 # tests copy it to <work>/bin/kubectl, first on PATH, so no case can reach a
 # cluster.
 #
-# It plays the profile far enough for the lane's setup to finish, keeps the
+# It plays the profile far enough for the lane's setup to finish (in mode C,
+# also its replay and its log wait), keeps the
 # cluster state in a JSON file, and answers each signal the way the probed
 # kubectl does (kubectl-signal-probe.txt). Every call appends `start <args>` to
 # the call log at entry and `done <args>` at a normal end; a state change is
@@ -15,12 +16,29 @@
 # Environment (all required):
 #   SLACK_LANE_STUB_DIR    directory holding `state.json` (written by the test
 #                          before the run), `actions` (may be empty), `calls.log`
-#                          and the marker files
+#                          and the marker files; in mode C also `replay.json`
+#                          and `channel-reader.log`, and `channel-reader-late.log`
+#                          when `state.json` sets `windowLateAfterSeconds`
+#                          (written by the test)
 #   SLACK_LANE_STUB_TABLE  the probe table
 #   SLACK_LANE_STUB_MODE   A: `rollout status deployment/fake-slack-provider`
-#                          fails, so cleanup runs with every run flag true and
-#                          no lane revision. B: setup completes and the replay
-#                          fails, so cleanup runs with the lane revision set.
+#                          fails, so cleanup runs with every run flag true
+#                          before the settle wait. B: setup completes and the
+#                          replay fails, so cleanup runs after the settle wait.
+#                          C: setup completes as in B, the replay prints
+#                          `replay.json` and sets `replayed` in `state.json`.
+#                          channel-reader's pod log is read whole, with no
+#                          time filter: every read prints the
+#                          hand-off server's listening line, and a read after
+#                          the replay (a window read) also prints
+#                          `channel-reader.log` and records its start time in
+#                          `state.json` (`windowReadAt`). When `state.json`
+#                          sets `windowLateAfterSeconds`, a window read that
+#                          starts at least that many seconds after the first
+#                          one also prints `channel-reader-late.log`. The fake
+#                          provider's and the reader's logs print nothing. A
+#                          missing file ends the call with exit 98. A and B
+#                          never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
 #
 # `actions` has one line per action: `<action> <occurrence> <command substring>`.
@@ -47,7 +65,8 @@ my $dir = $ENV{SLACK_LANE_STUB_DIR} // fatal('SLACK_LANE_STUB_DIR is not set');
 my $table = $ENV{SLACK_LANE_STUB_TABLE} // fatal('SLACK_LANE_STUB_TABLE is not set');
 my $mode = $ENV{SLACK_LANE_STUB_MODE} // fatal('SLACK_LANE_STUB_MODE is not set');
 my $image = $ENV{SLACK_LANE_STUB_IMAGE} // fatal('SLACK_LANE_STUB_IMAGE is not set');
-fatal("SLACK_LANE_STUB_MODE must be A or B, not '$mode'") unless $mode eq 'A' || $mode eq 'B';
+fatal("SLACK_LANE_STUB_MODE must be A, B or C, not '$mode'")
+  unless $mode eq 'A' || $mode eq 'B' || $mode eq 'C';
 
 my @argv = @ARGV;
 if (@argv >= 2 && $argv[0] eq '--context') {
@@ -124,6 +143,17 @@ sub read_state {
   my $text = <$fh>;
   close $fh;
   return JSON::PP->new->decode($text);
+}
+
+# Mode C only: the text of a file the test wrote in the stub directory.
+sub read_fixture {
+  my ($path) = @_;
+  open my $fh, '<', $path or fatal("cannot read $path: $!");
+  local $/;
+  # Slurping an empty file gives ''; undef means the read itself failed.
+  my $text = <$fh> // fatal("cannot read $path: $!");
+  close $fh;
+  return $text;
 }
 
 sub write_state {
@@ -210,6 +240,18 @@ sub manifest_objects {
   return @objects;
 }
 
+# The resource name the API server puts in its NotFound and AlreadyExists
+# messages: the plural, then `.<group>` for a resource outside the core group
+# (apimachinery's GroupResource.String). The CRD's group is clerum.io
+# (charts/clerum-crds/crds/communicationchannel.yaml).
+sub resource_of {
+  my ($kind) = @_;
+  return 'communicationchannels.clerum.io' if $kind eq 'communicationchannel';
+  return 'secrets' if $kind eq 'secret';
+  return 'configmaps' if $kind eq 'configmap';
+  fatal("no resource name for kind '$kind'");
+}
+
 my $state = read_state();
 my $status = 0;
 my $out = '';
@@ -218,12 +260,13 @@ my $root_env = 'WORKFLOW_APPROVAL_SLACK_API_ROOT';
 
 if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_env/) {
   $out = $state->{env};
-} elsif ($line =~ /^-n channels get communicationchannel (\S+)$/) {
-  if (!$state->{objects}{"communicationchannel/$1"}) {
+} elsif ($line =~ /^-n channels get (communicationchannel|secret|configmap) (\S+)$/) {
+  my ($kind, $name) = ($1, $2);
+  if (!$state->{objects}{"$kind/$name"}) {
     $status = 1;
-    $err = qq{Error from server (NotFound): communicationchannels "$1" not found\n};
+    $err = sprintf qq{Error from server (NotFound): %s "%s" not found\n}, resource_of($kind), $name;
   } else {
-    $out = "$1\n";
+    $out = "$name\n";
   }
 } elsif ($line eq '-n channels get deployment fake-slack-provider') {
   if (!$state->{objects}{'deployment/fake-slack-provider'}) {
@@ -248,14 +291,32 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 } elsif ($line =~ /^get pods -A -o jsonpath=/) {
   $out = "$image\n";
 } elsif ($line eq 'create -f -') {
+  # kubectl creates each item it can and reports each one that already exists
+  # (its create builder continues on error), then exits 1.
   my $list = JSON::PP->new->decode($stdin);
   for my $item (@{ $list->{items} }) {
-    $state->{objects}{ lc($item->{kind}) . '/' . $item->{metadata}{name} } = JSON::PP::true;
+    my $kind = lc $item->{kind};
+    my $name = $item->{metadata}{name};
+    if ($state->{objects}{"$kind/$name"}) {
+      $status = 1;
+      $err .= sprintf qq{Error from server (AlreadyExists): error when creating "STDIN": %s "%s" already exists\n},
+        resource_of($kind), $name;
+    } else {
+      $state->{objects}{"$kind/$name"} = JSON::PP::true;
+    }
   }
-  # HCC rolls channel-reader for the new channels' credentials.
-  $state->{revision} = 'rev-lane';
+  # HCC derives channel-reader's credentials revision from the Secrets the
+  # Host's channels reference, so it rolls channel-reader while a lane channel
+  # exists.
+  $state->{revision} = 'rev-lane'
+    if grep { m{^communicationchannel/lane-slack-} } keys %{ $state->{objects} };
 } elsif ($line =~ /^-n channels create configmap fake-slack-provider /) {
-  $state->{objects}{'configmap/fake-slack-provider'} = JSON::PP::true;
+  if ($state->{objects}{'configmap/fake-slack-provider'}) {
+    $status = 1;
+    $err = qq{error: failed to create configmap: configmaps "fake-slack-provider" already exists\n};
+  } else {
+    $state->{objects}{'configmap/fake-slack-provider'} = JSON::PP::true;
+  }
 } elsif ($line =~ /^apply -f (\S+)$/) {
   $state->{objects}{$_} = JSON::PP::true for manifest_objects($1);
 } elsif ($line =~ m{^-n control-plane set env deployment/control-api -c control-api $root_env=(\S+)$}) {
@@ -275,14 +336,41 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   $out = $state->{revision};
 } elsif ($line eq '-n channels logs channel-reader-pod') {
   $out = "Channel-reader handoff server listening\n";
+  if ($mode eq 'C' && $state->{replayed}) {
+    my $now = time;
+    push @{ $state->{windowReadAt} //= [] }, $now;
+    $out .= read_fixture("$dir/channel-reader.log");
+    # A case that sets windowLateAfterSeconds in state.json also gives
+    # channel-reader-late.log: its lines join the log on a window read that
+    # starts at least that many seconds after the first window read.
+    if (defined(my $late_after = $state->{windowLateAfterSeconds})) {
+      my $late = read_fixture("$dir/channel-reader-late.log");
+      $out .= $late if $now - $state->{windowReadAt}[0] >= $late_after;
+    }
+  }
 } elsif ($line eq '-n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}') {
   $out = '0';
 } elsif ($line =~ m{^-n channels exec fake-slack-provider-pod -c server -- node /app/server\.cjs replay \d+$}) {
-  $status = 1;
-  $err = "error: the stub's replay fails in mode B\n";
+  if ($mode eq 'C') {
+    $out = read_fixture("$dir/replay.json");
+    $state->{replayed} = JSON::PP::true;
+  } else {
+    $status = 1;
+    $err = "error: the stub's replay fails in mode B\n";
+  }
+} elsif ($mode eq 'C' && $line eq '-n channels logs fake-slack-provider-pod -c server') {
+  # The fake provider's log of the run: empty.
+} elsif ($mode eq 'C'
+  && $line eq '-n channels logs -l app.kubernetes.io/name=workflow-approval-request-reader --tail=-1') {
+  # The reader pods' log: empty.
 } elsif ($line =~ /^-n channels delete (communicationchannel) (\S+) --ignore-not-found --timeout=20s$/
   || $line =~ /^-n channels delete (secret|configmap) (\S+) --ignore-not-found$/) {
   delete $state->{objects}{"$1/$2"};
+  # HCC derives channel-reader's credentials revision from the Secrets the
+  # Host's channels reference: once no lane channel is left, it is the pre-run
+  # value again.
+  $state->{revision} = 'rev-before'
+    unless grep { m{^communicationchannel/lane-slack-} } keys %{ $state->{objects} };
 } elsif ($line =~ /^delete -f (\S+) --ignore-not-found --timeout=20s$/) {
   delete $state->{objects}{$_} for manifest_objects($1);
 } else {
@@ -292,6 +380,8 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 
 print STDOUT $out;
 print STDERR $err;
-write_state($state) if $status == 0;
+# A failed call changes nothing, except `create -f -`, which keeps the items it
+# created.
+write_state($state) if $status == 0 || $line eq 'create -f -';
 append_log("done $logged");
 exit $status;

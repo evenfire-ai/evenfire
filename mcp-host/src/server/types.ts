@@ -41,6 +41,45 @@ export interface ProviderDecisionIdentity extends ProviderIdentity {
   providerEventId: string
 }
 
+export interface ChannelAttachmentIngestError {
+  filename: string | null
+  code: string
+  message: string
+}
+
+export interface ChannelAttachmentIngestMetadataV1 {
+  channelType: 'telegram' | 'slack' | 'teams'
+  channelId: string
+  sender: string
+  sessionThreadId?: string
+  messageId: string
+  providerIdentity: ProviderIdentity
+  providerAttachmentId: string
+  filename: string | null
+  declaredMediaType: string | null
+}
+
+export type ChannelAttachmentReceiptV1 =
+  | {
+      ok: true
+      attachmentId: string
+      fileReference: FileReferenceV1
+      expiresAt: string
+      width?: number
+      height?: number
+      visualValid?: boolean
+      documentReadOverLimit?: boolean
+      deduplicated?: boolean
+    }
+  | {
+      ok: false
+      error: {
+        code: string
+        message: string
+        retryable: boolean
+      }
+    }
+
 export interface IncomingMessage {
   content: string
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
@@ -50,7 +89,29 @@ export interface IncomingMessage {
   messageId: string
   hostRef: string
   threadId?: string
+  /**
+   * Issue #1640 R1-M3 — reply target of workflow notifications, sent by
+   * channel-reader apart from the session partition `threadId`. `null` means
+   * top-level; an absent key means the reply target is `threadId`.
+   */
+  replyThreadId?: string | null
   attachments?: Attachment[]
+  /**
+   * Issue #1640 — Host-issued opaque IDs of inbound channel attachments
+   * persisted via `POST /v1/runtime/channel-attachments/ingest`.
+   * Rejected/stripped on `channelType === 'rpc'`.
+   */
+  channelAttachmentIds?: string[]
+  /**
+   * Issue #1640 — Per-file ingest/download errors surfaced to the user on the
+   * same turn. Rejected/stripped on `channelType === 'rpc'`.
+   */
+  attachmentIngestErrors?: ChannelAttachmentIngestError[]
+  /**
+   * Server-owned: live verified linked user ID resolved on external channel
+   * admission BEFORE `MessageQueue.admit`. Client input is always discarded.
+   */
+  admittedLinkedUserId?: string
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   traceContext?: TraceContextV1 | null
@@ -113,7 +174,7 @@ export interface RuntimeCallerContext {
 
 export interface MessageResponse {
   success: boolean
-  status?: 'completed' | 'waiting_approval' | 'pending'
+  status?: 'completed' | 'waiting_approval' | 'pending' | 'cancelled'
   response?: string
   attachments?: Attachment[]
   error?: TaskError
@@ -331,9 +392,11 @@ export type ActivityStreamHandler = (onEvent: (event: HostActivityEvent) => void
 export type ActivityStreamCheckpointHandler = (
   binding: AuthorityBindingV2
 ) => Promise<'allowed' | 'denied' | 'unavailable'>
-export type ApprovalHandler = (
-  decision: ApprovalDecision
-) => Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }>
+export type ApprovalHandler = (decision: ApprovalDecision) => Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}>
 export interface ProviderWorkflowApprovalDecision {
   approvalRequestId: string
   decision: 'approve' | 'deny'
@@ -443,6 +506,16 @@ export type ProviderWorkflowResultRequestHandler = (
 export type ProviderMessageAuthorizationHandler = (
   input: ProviderMessageAuthorization
 ) => Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }>
+export interface ChannelAttachmentIngestResponse {
+  status: number
+  body: ChannelAttachmentReceiptV1
+}
+export type ChannelAttachmentIngestHandler = (input: {
+  metadata: ChannelAttachmentIngestMetadataV1
+  stream: NodeJS.ReadableStream
+  contentLength?: number
+  caller: RuntimeCallerContext
+}) => Promise<ChannelAttachmentIngestResponse>
 export type WorkflowApprovalNotificationClaimHandler = (
   input: WorkflowApprovalNotificationClaim
 ) => Promise<{ deliveries: WorkflowApprovalNotificationDelivery[] } | { error: string }>
@@ -488,18 +561,18 @@ export type CancelResult = 'cancelled' | 'already_terminal' | 'not_found'
 /**
  * Handler for POST /v1/runtime/tasks/:taskId/cancel.
  *
- * Receives the taskId, the requester user id from the trusted edge caller,
- * and the caller context. Returns whether the task was cancelled, was
- * already terminal, or was not found.
+ * Receives the taskId, an optional requesterUserId (from request body,
+ * mirrors approve/deny pattern), and returns whether the task was found
+ * and cancelled, was already in a terminal state, or was not found at all.
  *
- * A channel-reader caller must match the task channel type, channel id, and
- * sender. That check fails closed when the sender is missing. Other callers
- * keep the submittedBy comparison, which stays open when either side is absent.
+ * Ownership check: if the record carries a submittedBy identity AND
+ * requesterUserId is provided AND they differ,
+ * the handler returns 'not_found' (not 403 — don't leak task existence).
+ * Fail-open when either side is absent for back-compat.
  */
 export type CancelHandler = (
   taskId: string,
-  requesterUserId?: string,
-  caller?: RuntimeCallerContext
+  requesterUserId?: string
 ) => CancelResult | Promise<CancelResult>
 
 /**

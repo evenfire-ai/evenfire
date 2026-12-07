@@ -1,7 +1,7 @@
-import { config } from '../config.js'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
+import { slackAuthTest } from './slackAuthTest.js'
 import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificationService.js'
 
 /**
@@ -13,19 +13,15 @@ import { hasSlackProviderEnabled } from './workflowApprovalMediumSlackVerificati
  * must reply only when it is mentioned; otherwise one human message is answered
  * by several bots. control-api does not refuse a save that breaks the rule: it
  * reports the violations once at start, in the log. The workspace of a channel
- * is the `team_id` Slack's `auth.test` returns for the channel's bot token. The
+ * is the `team_id` Slack's `auth.test` returns for the channel's bot token, and
+ * its app is the bot `user_id` it returns: channels that share one bot token
+ * are one app and do not break the rule against each other. The
  * stored `slackSettings.workspaceId` is not used for this rule: it is filled in
  * only after a conversation is verified, and it can be absent or stale.
  */
 
 export const slackSharedWorkspaceLogger = rootLogger.child({ module: 'slack-shared-workspace' })
 const log = slackSharedWorkspaceLogger
-
-const SLACK_AUTH_TEST_TIMEOUT_MS = 3000
-
-export type SlackAuthTestResult =
-  | { ok: true; userId: string | null; teamId: string | null }
-  | { ok: false; providerError: string }
 
 type CommunicationChannel = {
   metadata?: { name?: string; namespace?: string }
@@ -40,54 +36,6 @@ function recordValue(value: unknown): Record<string, unknown> | null {
 
 function nonEmptyString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null
-}
-
-function slackAuthHeaders(botToken: string): Headers {
-  const headers = new Headers()
-  headers.set('Content-Type', 'application/json')
-  // The split literals avoid false-positive secret-scanner alerts in generated
-  // bundles; the runtime header is the standard provider bearer token.
-  headers.set('Authoriz' + 'ation', `${'Be' + 'arer'} ${botToken}`)
-  return headers
-}
-
-function isTimeout(err: unknown): boolean {
-  return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')
-}
-
-/**
- * One `auth.test` call for a bot token, aborted after 3000 ms. No retry and no
- * cache here: every call reaches Slack. The verify-signature route keeps the
- * user id of a successful call in `slackBotIdentityCache.ts`. `providerError` is Slack's
- * `error` for `ok: false`, `http_<status>` for a non-2xx answer, or `timeout`.
- * A network failure other than the timeout is thrown to the caller.
- */
-export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResult> {
-  let status: number
-  let body: { ok?: unknown; error?: unknown; user_id?: unknown; team_id?: unknown }
-  try {
-    const response = await fetch(
-      `${config.workflowApprovalSlackApiRoot.replace(/\/+$/, '')}/auth.test`,
-      {
-        method: 'POST',
-        headers: slackAuthHeaders(botToken),
-        signal: AbortSignal.timeout(SLACK_AUTH_TEST_TIMEOUT_MS),
-      }
-    )
-    status = response.status
-    if (!response.ok) {
-      await response.body?.cancel()
-      return { ok: false, providerError: `http_${status}` }
-    }
-    body = (await response.json()) as typeof body
-  } catch (err) {
-    if (isTimeout(err)) return { ok: false, providerError: 'timeout' }
-    throw err
-  }
-  if (body.ok !== true) {
-    return { ok: false, providerError: nonEmptyString(body.error) ?? `http_${status}` }
-  }
-  return { ok: true, userId: nonEmptyString(body.user_id), teamId: nonEmptyString(body.team_id) }
 }
 
 function isNotFound(err: unknown): boolean {
@@ -157,14 +105,22 @@ function slackChannelsOf(channels: unknown[]): SlackChannel[] {
   return slack
 }
 
-type ChannelWorkspace = { ok: true; teamId: string } | { ok: false; providerError: string }
+/**
+ * The workspace of a channel's bot token and the bot user it authenticates
+ * as. The user id identifies the Slack app: channels that share one bot token
+ * are one app.
+ */
+type ChannelWorkspace =
+  | { ok: true; teamId: string; userId: string }
+  | { ok: false; providerError: string }
 
 async function workspaceOfToken(botToken: string | null): Promise<ChannelWorkspace> {
   if (!botToken) return { ok: false, providerError: 'slack_bot_token_missing' }
   const result = await slackAuthTest(botToken)
   if (!result.ok) return result
   if (!result.teamId) return { ok: false, providerError: 'missing_team_id' }
-  return { ok: true, teamId: result.teamId }
+  if (!result.userId) return { ok: false, providerError: 'missing_user_id' }
+  return { ok: true, teamId: result.teamId, userId: result.userId }
 }
 
 async function workspaceOfStoredChannel(
@@ -212,7 +168,7 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
   let workspaceMismatches = 0
 
   if (slackChannels.some(channel => !repliesOnlyWhenMentioned(channel.spec))) {
-    const byWorkspace = new Map<string, SlackChannel[]>()
+    const byWorkspace = new Map<string, Array<{ channel: SlackChannel; userId: string }>>()
     for (const channel of slackChannels) {
       let workspace: ChannelWorkspace
       try {
@@ -254,11 +210,16 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
           'Slack channel stores another workspace than its bot token belongs to'
         )
       }
-      byWorkspace.set(workspace.teamId, [...(byWorkspace.get(workspace.teamId) ?? []), channel])
+      byWorkspace.set(workspace.teamId, [
+        ...(byWorkspace.get(workspace.teamId) ?? []),
+        { channel, userId: workspace.userId },
+      ])
     }
     for (const [workspace, members] of byWorkspace) {
-      if (members.length < 2) continue
-      for (const channel of members) {
+      // Channels of one Slack app (one bot user) do not break the rule
+      // against each other: only another app in the workspace does.
+      if (new Set(members.map(member => member.userId)).size < 2) continue
+      for (const { channel, userId } of members) {
         if (repliesOnlyWhenMentioned(channel.spec)) continue
         violatingChannels += 1
         log.error(
@@ -267,9 +228,11 @@ export async function runSlackSharedWorkspaceStartupCheck(gateway: K8sGateway): 
             name: channel.name,
             namespace: channel.namespace,
             workspace,
-            conflictingChannels: members.filter(peer => peer !== channel).map(peer => peer.ref),
+            conflictingChannels: members
+              .filter(peer => peer.userId !== userId)
+              .map(peer => peer.channel.ref),
           },
-          'Slack channel shares its workspace with other channels but does not reply only when mentioned'
+          'Slack channel shares its workspace with another Slack app but does not reply only when mentioned'
         )
       }
     }

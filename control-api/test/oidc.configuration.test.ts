@@ -22,6 +22,14 @@ const OIDC_ENV = {
   CONTROL_API_OIDC_TRUST_GENERATION: 'config-2026-10-27-1',
 }
 
+const GOOGLE_ENV = {
+  ...OIDC_ENV,
+  CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com',
+  CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_post',
+  CONTROL_API_OIDC_REQUIRED_CLAIM_NAME: 'hd',
+  CONTROL_API_OIDC_REQUIRED_CLAIM_VALUE: 'fixture.example.test',
+}
+
 describe('OIDC deployment configuration', () => {
   it('leaves installations without OIDC configuration unchanged', () => {
     expect(loadOidcProviderConfiguration({}, GENERATION_KEY)).toBeUndefined()
@@ -333,7 +341,11 @@ describe('OIDC member sign-in configuration', () => {
       expect(message).toBe(ACCOUNT_CREATION_REFUSED)
       expect(message).not.toContain(CLAIM_VALUE)
     }
-    const google = { ...OIDC_ENV, CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com' }
+    const google = {
+      ...OIDC_ENV,
+      CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com',
+      CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_post',
+    }
     expect(
       refusal({ ...google, ...anyIssuerAccount, ...requiredClaim('fixture.example.test', 'hd') })
     ).toBe(ACCOUNT_CREATION_REFUSED)
@@ -368,6 +380,7 @@ describe('OIDC member sign-in configuration', () => {
           ...creating,
           ...requiredClaim('fixture.example.test', 'hd'),
           CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com',
+          CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_post',
         },
         GENERATION_KEY
       )!.memberSignIn
@@ -490,6 +503,7 @@ describe('OIDC member sign-in configuration', () => {
       'enabled with no claim on accounts.google.com',
       {
         CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com',
+        CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_post',
         CONTROL_API_OIDC_ACCOUNT_CREATION: 'enabled',
       },
       ['ACCOUNT_CREATION', 'REQUIRED_CLAIM_NAME'],
@@ -809,7 +823,11 @@ describe('OIDC member sign-in configuration', () => {
 
   it('requires hd for accounts.google.com, written in any case', () => {
     for (const issuer of ['https://accounts.google.com', 'https://Accounts.Google.COM']) {
-      const google = { ...OIDC_ENV, CONTROL_API_OIDC_ISSUER: issuer }
+      const google = {
+        ...OIDC_ENV,
+        CONTROL_API_OIDC_ISSUER: issuer,
+        CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_post',
+      }
       for (const claim of [
         {},
         requiredClaim(CLAIM_VALUE),
@@ -829,6 +847,30 @@ describe('OIDC member sign-in configuration', () => {
     }
   })
 
+  it('refuses client_secret_basic for accounts.google.com, written in any case', () => {
+    for (const issuer of ['https://accounts.google.com', 'https://Accounts.Google.COM']) {
+      expect(
+        refusal({
+          ...GOOGLE_ENV,
+          CONTROL_API_OIDC_ISSUER: issuer,
+          CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_basic',
+        })
+      ).toBe('Invalid OIDC provider configuration field(s): CONTROL_API_OIDC_CLIENT_AUTH_METHOD')
+    }
+  })
+
+  it('loads client_secret_post for accounts.google.com', () => {
+    expect(
+      loadOidcProviderConfiguration(GOOGLE_ENV, GENERATION_KEY)!.clientAuthenticationMethod
+    ).toBe('client_secret_post')
+  })
+
+  it('keeps client_secret_basic for every other issuer', () => {
+    expect(
+      loadOidcProviderConfiguration(OIDC_ENV, GENERATION_KEY)!.clientAuthenticationMethod
+    ).toBe('client_secret_basic')
+  })
+
   it('does not treat accounts.google.com.evil.example as Google', () => {
     expect(
       loadOidcProviderConfiguration(
@@ -837,9 +879,13 @@ describe('OIDC member sign-in configuration', () => {
       )!.memberEligibility.requiredClaim
     ).toBeNull()
     // Positive control: the Google host itself is refused without hd.
-    expect(refusal({ ...OIDC_ENV, CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com' })).toBe(
-      CLAIM_NAME_REFUSED
-    )
+    expect(
+      refusal({
+        ...OIDC_ENV,
+        CONTROL_API_OIDC_ISSUER: 'https://accounts.google.com',
+        CONTROL_API_OIDC_CLIENT_AUTH_METHOD: 'client_secret_post',
+      })
+    ).toBe(CLAIM_NAME_REFUSED)
   })
 
   it('changes the generation when an eligibility setting changes, not when the switch toggles', () => {

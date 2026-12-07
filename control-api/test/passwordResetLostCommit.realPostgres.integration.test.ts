@@ -121,6 +121,14 @@ realPg('R2-H2 lost password-reset COMMIT acknowledgement on PostgreSQL 16', () =
     )
 
     await blackhole.commitForwarded
+    // commitForwarded resolves as the proxy reads COMMIT, before PostgreSQL
+    // has run it. PostgreSQL replies only once the commit is visible, so the
+    // withheld reply is the signal that the rows below are committed.
+    const replyDeadline = Date.now() + 2_000
+    while (blackhole.discardedReplyBytes === 0 && Date.now() < replyDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 10))
+    }
+    expect(blackhole.discardedReplyBytes).toBeGreaterThan(0)
     const committed = await observer.query(
       `SELECT i.status AS reset_status,
               sibling.status AS sibling_status,
@@ -139,11 +147,6 @@ realPg('R2-H2 lost password-reset COMMIT acknowledgement on PostgreSQL 16', () =
     })
     expect(await bcrypt.compare(newPassword, committed.rows[0].password_hash as string)).toBe(true)
 
-    const replyDeadline = Date.now() + 2_000
-    while (blackhole.discardedReplyBytes === 0 && Date.now() < replyDeadline) {
-      await new Promise(resolve => setTimeout(resolve, 10))
-    }
-    expect(blackhole.discardedReplyBytes).toBeGreaterThan(0)
     blackhole.failClientAfterCommitForwarded()
 
     const outcome = await outcomePromise

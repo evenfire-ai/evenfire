@@ -270,7 +270,7 @@ export function CommunicationChannelProviderSetup({
       ) : activeProvider === 'slack' ? (
         <ProviderPanel
           provider="slack"
-          description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token."
+          description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. The workspace is detected when a user verifies a Slack conversation."
           checked={draft.slackReplyOnlyWhenMentioned}
           disabled={saving}
           slackReplyWarning={slackReplyWarning}
@@ -355,6 +355,11 @@ export function CommunicationChannelProviderSetup({
               </span>
               <span className="cu-field__hint">
                 The Request URLs point at <code>{normalizedChannelName}</code>.
+              </span>
+              <span className="cu-field__hint">
+                Apps installed before file attachments lack <code>files:read</code>. After adding
+                it, reinstall the app to the workspace (Settings → Install App) so the bot token
+                gets the new scope.
               </span>
             </div>
           ) : draft.slackBotHandle.trim() &&

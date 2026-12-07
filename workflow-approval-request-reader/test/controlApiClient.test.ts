@@ -1,14 +1,15 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+import type { ReaderConfig } from '../src/config.js'
 import {
   canApprove,
   resolveCommunicationChannelRef,
   resolveTeamsTarget,
+  sendSlackTargetMessage,
   sendTeamsTargetMessage,
   verifySlackTargetSignature,
 } from '../src/controlApiClient.js'
-import type { ReaderConfig } from '../src/config.js'
 
 const cfg = (overrides: Partial<ReaderConfig> = {}): ReaderConfig =>
   ({
@@ -36,6 +37,13 @@ const params = {
 afterEach(() => {
   vi.unstubAllGlobals()
 })
+
+/** The reader's warn lines, parsed from the JSON the logger writes to console.warn. */
+function captureWarnings(): () => Array<Record<string, unknown>> {
+  const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  onTestFinished(() => consoleWarn.mockRestore())
+  return () => consoleWarn.mock.calls.map(call => JSON.parse(String(call[0])))
+}
 
 /** The body with `field` absent, empty, blank and not a string. */
 function missingValueCases(
@@ -422,6 +430,60 @@ describe('verifySlackTargetSignature', () => {
       error: 'slack_auth_test_failed',
     })
   })
+
+  it('logs providerError with a refusal', async () => {
+    const warnings = captureWarnings()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: 'slack_auth_test_failed', providerError: 'invalid_auth' }),
+      })
+    )
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
+    ).resolves.toEqual({ ok: false, status: 502, error: 'slack_auth_test_failed' })
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toMatchObject({
+      level: 'warn',
+      msg: 'control-api slack target signature verify non-2xx',
+      status: 502,
+      targetId: request.targetId,
+      error: 'slack_auth_test_failed',
+      providerError: 'invalid_auth',
+    })
+  })
+})
+
+describe('sendSlackTargetMessage', () => {
+  it('logs providerError with a refusal', async () => {
+    const warnings = captureWarnings()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 502,
+        json: async () => ({ error: 'slack_send_failed', providerError: 'channel_not_found' }),
+      })
+    )
+
+    await expect(
+      sendSlackTargetMessage(cfg(), { targetId: 'slack:target-a', channelId: 'C123', text: 'hi' })
+    ).resolves.toEqual({ ok: false, status: 502, error: 'slack_send_failed' })
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toMatchObject({
+      level: 'warn',
+      msg: 'control-api slack target proxy non-2xx',
+      status: 502,
+      path: `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(
+        'slack:target-a'
+      )}/send-message`,
+      error: 'slack_send_failed',
+      providerError: 'channel_not_found',
+    })
+  })
 })
 
 describe('resolveTeamsTarget', () => {
@@ -503,7 +565,8 @@ describe('resolveTeamsTarget', () => {
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 
-  // An empty app id reaches the server, which refuses it with 409 teams_app_id_missing.
+  // `appId` is not checked here. control-api answers an empty one with `409 teams_target_not_ready`;
+  // a 200 without one is refused by this package's handler with `409 teams_app_id_missing`.
   it.each(['appId', 'appName', 'tenantId', 'channelName', 'channelNamespace'])(
     'an answer with an empty %s is accepted, read as sent',
     async field => {
@@ -577,9 +640,11 @@ describe('sendTeamsTargetMessage', () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
 
-    await expect(
-      sendTeamsTargetMessage(cfg({ controlApiToken: '' }), message)
-    ).resolves.toEqual({ ok: false, status: 503, error: 'control_api_not_configured' })
+    await expect(sendTeamsTargetMessage(cfg({ controlApiToken: '' }), message)).resolves.toEqual({
+      ok: false,
+      status: 503,
+      error: 'control_api_not_configured',
+    })
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })

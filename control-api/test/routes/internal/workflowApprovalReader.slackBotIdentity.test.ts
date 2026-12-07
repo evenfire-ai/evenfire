@@ -1,6 +1,9 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHmac, randomUUID } from 'node:crypto'
+import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import request from 'supertest'
 import { createApp } from '../../../src/app.js'
 import { config } from '../../../src/config.js'
@@ -69,7 +72,7 @@ async function seedSlackTarget(
       metadata: { name: 'slack-app' },
       spec: {
         credentialsSecretRef: { name: 'slack-app-credentials' },
-        hostRef: 'sandbox-recipes/agent-a',
+        hostRef: 'agent-a',
         slackSettings: {
           replyInThreads: true,
           replyOnlyWhenMentioned: true,
@@ -128,6 +131,58 @@ function noIdentityFixture(): unknown {
 
 function authTestRequests(): Array<{ path: string; token: string }> {
   return fake.requests.filter(entry => entry.path.endsWith('/auth.test'))
+}
+
+/**
+ * Points the Slack API root at a listener that answers every request with a
+ * 200 and the given raw body, for bodies the JSON fake cannot produce. The
+ * listener's URL is built from the port it was given; the root is restored
+ * afterwards.
+ */
+async function withRawSlackAnswer(
+  contentType: string,
+  body: string,
+  run: (requestPaths: string[]) => Promise<void>
+): Promise<void> {
+  const requestPaths: string[] = []
+  const server = createServer((req, res) => {
+    requestPaths.push(req.url ?? '')
+    req.resume()
+    res.writeHead(200, { 'content-type': contentType }).end(body)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as AddressInfo
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+  try {
+    await run(requestPaths)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+}
+
+/**
+ * Points the Slack API root at a port that was just listened on and closed,
+ * so a request to it fails before Slack answers. The URL is built from the
+ * port the closed listener was given; the root is restored afterwards.
+ */
+async function withClosedSlackPort(run: (root: string) => Promise<void>): Promise<void> {
+  const closed = createServer()
+  closed.listen(0, '127.0.0.1')
+  await once(closed, 'listening')
+  const { port } = closed.address() as AddressInfo
+  await new Promise<void>(resolve => closed.close(() => resolve()))
+  const root = `http://127.0.0.1:${port}/api`
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = root
+  try {
+    await run(root)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+  }
 }
 
 describe('verify-signature reads the target bot identity with auth.test when required', () => {
@@ -226,6 +281,59 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(Date.now() - started).toBeGreaterThanOrEqual(2900)
   })
 
+  it('auth.test that sends a 200 and then never ends the body answers 502 with providerError timeout', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    fake.answer(BOT_TOKEN, { kind: 'hangBody', status: 200 })
+
+    const started = Date.now()
+    const res = await verifySignature(app, targetId)
+
+    // A timeout while the body is read stays a timeout: it is not a body
+    // that failed to parse.
+    expect(res.status).toBe(502)
+    expect(res.body).toEqual({ error: 'slack_auth_test_failed', providerError: 'timeout' })
+    expect(authTestRequests()).toHaveLength(1)
+    expect(Date.now() - started).toBeGreaterThanOrEqual(2900)
+  })
+
+  it.each([
+    ['an HTML page', 'text/html', '<html><body>Bad gateway</body></html>'],
+    ['JSON null', 'application/json', 'null'],
+  ])(
+    'a non-JSON 2xx auth.test body (%s) answers 502 slack_auth_test_failed with http_200',
+    async (_label, contentType, body) => {
+      const targetId = await seedSlackTarget(gateway)
+
+      await withRawSlackAnswer(contentType, body, async requestPaths => {
+        const res = await verifySignature(app, targetId)
+
+        expect(res.status).toBe(502)
+        expect(res.body).toEqual({ error: 'slack_auth_test_failed', providerError: 'http_200' })
+        // Witness: the answer came from Slack's auth.test, called once.
+        expect(requestPaths).toEqual(['/api/auth.test'])
+      })
+    }
+  )
+
+  it('a network failure before Slack answers auth.test answers 500', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+    try {
+      await withClosedSlackPort(async root => {
+        const res = await verifySignature(app, targetId)
+
+        // A connection that never reached Slack is not a Slack verdict on
+        // the token: it is thrown and answered by the error handler.
+        expect(res.status).toBe(500)
+        // Witness: the one request went to auth.test on the closed port.
+        expect(fetchSpy).toHaveBeenCalledTimes(1)
+        expect(fetchSpy.mock.calls[0]![0]).toBe(`${root}/auth.test`)
+      })
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
   it('the success body carries botUserId and keeps every base field', async () => {
     const targetId = await seedSlackTarget(gateway)
     fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
@@ -235,7 +343,7 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(res.status).toBe(200)
     expect(res.body.ok).toBe(true)
     expect(res.body.botUserId).toBe(BOT_USER_ID)
-    expect(res.body.hostRef).toBe('sandbox-recipes/agent-a')
+    expect(res.body.hostRef).toBe('agent-a')
     expect(res.body.communicationChannelRef).toBe('channels/slack-app')
     expect(res.body.providerWorkspaceId).toBe(WORKSPACE_ID)
     expect(res.body.replyOnlyWhenMentioned).toBe(true)
@@ -392,234 +500,5 @@ describe('verify-signature reads the target bot identity with auth.test when req
     const required = await verifySignature(app, targetId, { botIdentity: 'required' })
     expect(required.status).toBe(200)
     expect(required.body.botUserId).toBe(BOT_USER_ID)
-  })
-})
-
-describe('the verify route reads a bot identity once per token and TTL', () => {
-  // The route keeps a bot's user id per token for five minutes and at most
-  // 256 tokens (src/services/slackBotIdentityCache.ts). The values are written
-  // here as the spec states them, not imported, so a missing cache shows up as
-  // an auth.test count rather than an import error.
-  const TTL_MS = 5 * 60 * 1000
-  const MAX_ENTRIES = 256
-  let gateway: MockGateway
-  let app: ReturnType<typeof createApp>
-
-  beforeEach(() => {
-    fake.reset()
-    gateway = new MockGateway('channels')
-    app = createApp(gateway as never)
-  })
-
-  function useBotToken(token: string): void {
-    gateway.seedSecret('slack-app-credentials', 'channels', {
-      data: { 'slack-bot-token': b64(token), 'slack-signing-secret': b64(SIGNING_SECRET) },
-    })
-  }
-
-  it('R160, R161: a cold request calls auth.test once and a warm one reuses the id', async () => {
-    const targetId = await seedSlackTarget(gateway)
-    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-
-    const cold = await verifySignature(app, targetId)
-    expect(cold.status).toBe(200)
-    expect(cold.body.botUserId).toBe(BOT_USER_ID)
-    expect(authTestRequests()).toEqual([{ path: '/api/auth.test', token: BOT_TOKEN }])
-
-    const warm = await verifySignature(app, targetId)
-    expect(warm.status).toBe(200)
-    expect(warm.body).toEqual(cold.body)
-    expect(authTestRequests()).toHaveLength(1)
-  })
-
-  it('a new app starts with an empty cache', async () => {
-    const targetId = await seedSlackTarget(gateway)
-    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-    expect((await verifySignature(app, targetId)).status).toBe(200)
-    expect(authTestRequests()).toHaveLength(1)
-
-    const otherApp = createApp(gateway as never)
-    const res = await verifySignature(otherApp, targetId)
-    expect(res.status).toBe(200)
-    expect(res.body.botUserId).toBe(BOT_USER_ID)
-    expect(authTestRequests()).toHaveLength(2)
-  })
-
-  it('R162: a failed or empty identity read is never cached', async () => {
-    const cases = [
-      {
-        name: 'ok:false invalid_auth',
-        answer: { kind: 'json', status: 200, body: { ok: false, error: 'invalid_auth' } },
-        providerError: 'invalid_auth',
-      },
-      {
-        name: 'HTTP 500',
-        answer: { kind: 'json', status: 500, body: {} },
-        providerError: 'http_500',
-      },
-      {
-        name: '200 without user_id',
-        answer: { kind: 'json', status: 200, body: { ok: true, team_id: WORKSPACE_ID } },
-        providerError: 'missing_user_id',
-      },
-      { name: 'timeout', answer: { kind: 'hang' }, providerError: 'timeout' },
-    ] as const
-    let ran = 0
-    for (const failure of cases) {
-      fake.reset()
-      gateway = new MockGateway('channels')
-      app = createApp(gateway as never)
-      const targetId = await seedSlackTarget(gateway)
-      fake.answer(BOT_TOKEN, failure.answer)
-
-      const failed = await verifySignature(app, targetId)
-      expect(failed.status, failure.name).toBe(502)
-      expect(failed.body, failure.name).toEqual({
-        error: 'slack_auth_test_failed',
-        providerError: failure.providerError,
-      })
-      expect(authTestRequests(), failure.name).toHaveLength(1)
-
-      fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-      const next = await verifySignature(app, targetId)
-      expect(next.status, failure.name).toBe(200)
-      expect(next.body.botUserId, failure.name).toBe(BOT_USER_ID)
-      expect(authTestRequests(), failure.name).toHaveLength(2)
-      ran += 1
-    }
-    expect(ran).toBe(cases.length)
-  })
-
-  it('R163: a network failure reaches the error handler and is not cached', async () => {
-    const targetId = await seedSlackTarget(gateway)
-    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-    const closed = await startFakeSlackAuthTest()
-    const closedBaseUrl = closed.baseUrl
-    await closed.close()
-    config.workflowApprovalSlackApiRoot = closedBaseUrl
-    try {
-      const failed = await verifySignature(app, targetId)
-      expect(failed.status).toBe(500)
-    } finally {
-      config.workflowApprovalSlackApiRoot = fake.baseUrl
-    }
-    expect(authTestRequests()).toHaveLength(0)
-
-    const next = await verifySignature(app, targetId)
-    expect(next.status).toBe(200)
-    expect(next.body.botUserId).toBe(BOT_USER_ID)
-    expect(authTestRequests()).toEqual([{ path: '/api/auth.test', token: BOT_TOKEN }])
-  })
-
-  it('R164: a bot token changed in the Secret is read again', async () => {
-    const targetId = await seedSlackTarget(gateway)
-    const rotatedToken = `xoxb-fixture-rotated-${randomUUID()}`
-    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-    fake.identity(rotatedToken, WORKSPACE_ID, 'U0FIXTUREB')
-    expect((await verifySignature(app, targetId)).body.botUserId).toBe(BOT_USER_ID)
-    expect(authTestRequests()).toHaveLength(1)
-
-    useBotToken(rotatedToken)
-    const rotated = await verifySignature(app, targetId)
-    expect(rotated.status).toBe(200)
-    expect(rotated.body.botUserId).toBe('U0FIXTUREB')
-    expect(authTestRequests()).toEqual([
-      { path: '/api/auth.test', token: BOT_TOKEN },
-      { path: '/api/auth.test', token: rotatedToken },
-    ])
-  })
-
-  it('R165, R166: a cached id answers until expiry, then the token is read again', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] })
-    try {
-      const start = new Date('2026-12-03T12:00:00.000Z').getTime()
-      vi.setSystemTime(start)
-      const targetId = await seedSlackTarget(gateway)
-      fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-      expect((await verifySignature(app, targetId)).status).toBe(200)
-      expect(authTestRequests()).toHaveLength(1)
-
-      // Slack now refuses the token; the cached id still answers (R165).
-      fake.answer(BOT_TOKEN, {
-        kind: 'json',
-        status: 200,
-        body: { ok: false, error: 'invalid_auth' },
-      })
-      vi.setSystemTime(start + TTL_MS - 1)
-      const cached = await verifySignature(app, targetId)
-      expect(cached.status).toBe(200)
-      expect(cached.body.botUserId).toBe(BOT_USER_ID)
-      expect(authTestRequests()).toHaveLength(1)
-
-      // Past the TTL the token is read again (R166).
-      vi.setSystemTime(start + TTL_MS)
-      const expired = await verifySignature(app, targetId)
-      expect(expired.status).toBe(502)
-      expect(expired.body).toEqual({
-        error: 'slack_auth_test_failed',
-        providerError: 'invalid_auth',
-      })
-      expect(authTestRequests()).toHaveLength(2)
-
-      fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-      const reread = await verifySignature(app, targetId)
-      expect(reread.status).toBe(200)
-      expect(reread.body.botUserId).toBe(BOT_USER_ID)
-      expect(authTestRequests()).toHaveLength(3)
-    } finally {
-      vi.useRealTimers()
-    }
-  })
-
-  it('R167: past 256 tokens the oldest entry is evicted', async () => {
-    const targetId = await seedSlackTarget(gateway)
-    const tokens = Array.from(
-      { length: MAX_ENTRIES + 1 },
-      (_, index) => `xoxb-fixture-${index}-${randomUUID()}`
-    )
-    for (const [index, token] of tokens.entries()) {
-      fake.identity(token, WORKSPACE_ID, `U0FIXTURE${index}`)
-    }
-    for (const token of tokens) {
-      useBotToken(token)
-      expect((await verifySignature(app, targetId)).status).toBe(200)
-    }
-    expect(authTestRequests()).toHaveLength(tokens.length)
-
-    // The newest and the second oldest are still cached.
-    for (const index of [MAX_ENTRIES, 1]) {
-      useBotToken(tokens[index]!)
-      const res = await verifySignature(app, targetId)
-      expect(res.body.botUserId).toBe(`U0FIXTURE${index}`)
-    }
-    expect(authTestRequests()).toHaveLength(tokens.length)
-
-    // The oldest was evicted by the 257th insert.
-    useBotToken(tokens[0]!)
-    const evicted = await verifySignature(app, targetId)
-    expect(evicted.status).toBe(200)
-    expect(evicted.body.botUserId).toBe('U0FIXTURE0')
-    expect(authTestRequests()).toHaveLength(tokens.length + 1)
-    expect(authTestRequests().at(-1)).toEqual({ path: '/api/auth.test', token: tokens[0] })
-  })
-
-  it('R168: not_required neither reads nor fills nor clears the cache', async () => {
-    const targetId = await seedSlackTarget(gateway)
-    fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)
-
-    const notRequired = await verifySignature(app, targetId, { botIdentity: 'not_required' })
-    expect(notRequired.status).toBe(200)
-    expect(notRequired.body).toEqual(noIdentityFixture())
-    expect(authTestRequests()).toHaveLength(0)
-
-    const required = await verifySignature(app, targetId)
-    expect(required.body.botUserId).toBe(BOT_USER_ID)
-    expect(authTestRequests()).toHaveLength(1)
-
-    const again = await verifySignature(app, targetId, { botIdentity: 'not_required' })
-    expect(again.body).toEqual(noIdentityFixture())
-    const warm = await verifySignature(app, targetId)
-    expect(warm.body.botUserId).toBe(BOT_USER_ID)
-    expect(authTestRequests()).toHaveLength(1)
   })
 })

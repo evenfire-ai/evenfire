@@ -3,13 +3,17 @@
 # PATH, with a kubectl stub first on PATH, so no case can reach a cluster:
 #   - argument, environment and dry-run paths, with a stub that records each
 #     call and exits 99;
-#   - the exit trap's restore (cleanup) and the settle wait's bound, with the
-#     stateful stub scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which
-#     plays the profile in a state file and answers signals as the probed
-#     kubectl does (scripts/tests/fixtures/kubectl-signal-probe.txt). The
-#     waits' own edges are checked in scripts/tests/test-bounded-wait.sh.
-# Also checks the Makefile target, the lane's bounded_wait call lines and the
-# image the fake provider reuses.
+#   - the exit trap's restore (cleanup) and the bound of the settle wait, with
+#     the stateful stub
+#     scripts/tests/fixtures/slack-lane-kubectl-stub.pl, which plays the profile
+#     in a state file and answers signals as the probed kubectl does
+#     (scripts/tests/fixtures/kubectl-signal-probe.txt);
+#   - the log wait, the read after its settle sleep and the verdict's exit
+#     code (S43, S44), with the stub's mode C: it replays results and
+#     channel-reader logs that the lane's own producers build once per run.
+# Also checks the stateful stub's own answers to a create over an existing
+# object and to a read of a missing channel, against kubectl's text, and
+# checks the Makefile target and the image the fake provider reuses.
 # The signal cases of cleanup are in slack-bot-identity-lane.test.mjs.
 set -euo pipefail
 
@@ -28,9 +32,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41); the other checks always run.
-# An unknown name is refused, so a mistyped selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S40 S41 '
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45); the other
+# checks always run. An unknown name is refused, so a mistyped selection cannot
+# pass with no case.
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -63,6 +68,59 @@ STUB
 chmod +x "$WORK/bin/kubectl"
 cp "$STUB_SRC" "$WORK/sbin/kubectl"
 chmod +x "$WORK/sbin/kubectl"
+
+# The stub's mode C files for S43 and S44, built once by the lane's own
+# producers: replay.json is `server.cjs replay` output over the apps config that
+# lane-objects.cjs writes, with a reader stand-in that answers each delivery as
+# the fixture expects (as headRun in slack-bot-identity-lane.test.mjs does), so
+# no request leaves the host. channel-reader.log has one `Provider Event:` line
+# (channel-reader/src/main.ts) per expected hand-off: every one for S43, every
+# one but the last for S44. S43's channel-reader-late.log repeats the first of
+# those lines. Built only when S43 or S44 is selected.
+if want_case S43 || want_case S44; then
+  reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
+  reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
+  reader_port="$(awk -F= '$1 == "READER_PORT" { print $2; exit }' "$LANE")"
+  reader_origin="http://${reader_service}.${reader_ns}.svc.cluster.local:${reader_port}"
+  mkdir "$WORK/mode-c"
+  build_rc=0
+  # shellcheck disable=SC2016  # the node source is single-quoted on purpose
+  node -e '
+(async () => {
+  const fs = require("node:fs")
+  const path = require("node:path")
+  const [laneDir, outDir, readerOrigin] = process.argv.slice(1)
+  const fixture = JSON.parse(fs.readFileSync(path.join(laneDir, "envelopes.json"), "utf8"))
+  const { buildLaneObjects } = require(path.join(laneDir, "lane-objects.cjs"))
+  const server = require(path.join(laneDir, "server.cjs"))
+  const list = buildLaneObjects(fixture, { namespace: "channels", hostRef: "chatllm", readerOrigin })
+  const secret = list.items.find(item => item.kind === "Secret" && item.metadata.name === "fake-slack-provider-apps")
+  const apps = server.validateAppsConfig(JSON.parse(secret.stringData["apps.json"]))
+  const answers = { handoff: { ok: true }, ignored: { ok: true, ignored: true } }
+  const expects = fixture.scenarios.flatMap(scenario => scenario.deliveries.map(delivery => delivery.expect))
+  let i = 0
+  const post = async () => ({ status: 200, body: answers[expects[i++]] })
+  const results = await server.replay(fixture, apps, Math.floor(Date.now() / 1000), post)
+  const lines = results.deliveries
+    .filter(delivery => delivery.expect === "handoff")
+    .map(delivery => `[Main]   Provider Event: ${delivery.providerEventId}\n`)
+  const replay = `${JSON.stringify(results)}\n`
+  for (const name of ["S43", "S44"]) fs.mkdirSync(path.join(outDir, name))
+  fs.writeFileSync(path.join(outDir, "S43", "replay.json"), replay)
+  fs.writeFileSync(path.join(outDir, "S43", "channel-reader.log"), lines.join(""))
+  fs.writeFileSync(path.join(outDir, "S43", "channel-reader-late.log"), lines[0])
+  fs.writeFileSync(path.join(outDir, "S44", "replay.json"), replay)
+  fs.writeFileSync(path.join(outDir, "S44", "channel-reader.log"), lines.slice(0, -1).join(""))
+})().catch(err => { console.error(err); process.exit(1) })
+' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" || build_rc=$?
+  for built in S43/replay.json S43/channel-reader.log S43/channel-reader-late.log S44/replay.json \
+    S44/channel-reader.log; do
+    if [ "$build_rc" -ne 0 ] || [ ! -s "$WORK/mode-c/$built" ]; then
+      echo "FAIL: the mode C file $built for S43 and S44 was not built (node exit $build_rc)" >&2
+      exit 1
+    fi
+  done
+fi
 
 shells='/bin/bash'
 path_bash="$(command -v bash)"
@@ -262,8 +320,9 @@ ROWS
 done
 
 # ---------------------------------------------------------------------------
-# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), and the
-# settle wait's bound (S41).
+# Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
+# settle wait's bound (S41), the log wait and the verdict (S43, S44), and a
+# failed setup step (S45).
 # ---------------------------------------------------------------------------
 ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
@@ -282,10 +341,17 @@ L_REV_READ='-n channels get deployment channel-reader-chatllm -o jsonpath={.spec
 REV_READ_SUB='get deployment channel-reader-chatllm -o'
 FAIL_LINE='FAIL: cleanup did not restore the profile; inspect it before the next run'
 RESTORING='cleanup: restoring the profile'
-STILL_CARRIES="cleanup: channel-reader-chatllm still carries the lane's credentials revision"
+STILL_CARRIES="cleanup: channel-reader-chatllm did not return to the credentials revision it had before the run"
 EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
 # The bound of the lane's settle wait, a literal in the lane's source.
 HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
+# The lane's log-wait bound and settle sleep, written here on purpose so that a
+# lane edit of either turns S43 or S44 red.
+LOG_WAIT=90
+LOG_SETTLE=10
+# S43's late line is served this many seconds after the first window read:
+# after the log wait's 5 s sleep would end, before the settle sleep does.
+LATE_AFTER=8
 
 # stub_case <shell> <name> <mode> <state json> [action lines...]
 # Runs the lane once against the stateful stub. Sets CASE (its directory),
@@ -296,6 +362,7 @@ stub_case() {
   CASE="$WORK/cases/$(printf '%s' "$shell" | tr / _)-$name"
   mkdir "$CASE" "$CASE/stub" "$CASE/evidence"
   printf '%s\n' "$state" >"$CASE/stub/state.json"
+  if [ "$mode" = C ]; then cp "$WORK/mode-c/$name/"* "$CASE/stub/"; fi
   : >"$CASE/stub/actions"
   for action in "$@"; do
     printf '%s\n' "$action" >>"$CASE/stub/actions"
@@ -354,6 +421,19 @@ secs_at_least() { [ "$CASE_SECS" -ge "$1" ]; }
 # count_is <n> <file> <exact line>
 count_is() { [ "$(grep -Fxc -- "$3" "$2" || true)" -eq "$1" ]; }
 count_at_least() { [ "$(grep -Fxc -- "$3" "$2" || true)" -ge "$1" ]; }
+# prefix_count_is <n> <file> <prefix>: lines that start with the prefix.
+prefix_count() { P="$2" awk 'index($0, ENVIRON["P"]) == 1 { n++ } END { print n + 0 }' "$1"; }
+prefix_count_is() { [ "$(prefix_count "$2" "$3")" -eq "$1" ]; }
+# window_reads_is / window_reads_at_least <n>: reads of channel-reader's pod log
+# done after the replay. The lane reads the whole pod log, so the settle wait's
+# read before the replay is the same command line and is not counted.
+window_reads() {
+  awk 'index($0, "done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay ") == 1 { on = 1; next }
+    on && $0 == "done -n channels logs channel-reader-pod" { n++ }
+    END { print n + 0 }' "$CALLS"
+}
+window_reads_is() { [ "$(window_reads)" -eq "$1" ]; }
+window_reads_at_least() { [ "$(window_reads)" -ge "$1" ]; }
 # last_line_no <exact line>: the stub log line number of its last occurrence (0: none).
 last_line_no() { L="$1" awk '$0 == ENVIRON["L"] { n = NR } END { print n + 0 }' "$CALLS"; }
 # before <exact line a> <exact line b>: the last a comes before the last b, both present.
@@ -368,19 +448,28 @@ state_get() {
     "$CASE/stub/state.json" "$1"
 }
 state_is() { [ "$(state_get "$1")" = "$2" ]; }
+# window_span_at_least <seconds>: the last window read started at least that
+# many seconds after the first (the stub's windowReadAt start times).
+window_span_at_least() {
+  node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const t=s.windowReadAt;process.exit(Array.isArray(t)&&t.length>1&&t[t.length-1]-t[0]>=Number(process.argv[2])?0:1)' \
+    "$CASE/stub/state.json" "$1"
+}
 no_change_calls() { ! grep -Eq '^start (-n [^ ]+ )?(create|apply|set|delete) ' "$CALLS"; }
+# no_unknown_calls: the stub modelled every call. A call it does not model ends
+# with exit 98, which a lane read with `>/dev/null 2>&1 &&` would hide.
+no_unknown_calls() { ! grep -q '^unknown ' "$CALLS"; }
 one_start() { [ "$(grep -c '^start ' "$CALLS" || true)" -eq 1 ]; }
-# restored <yes|no>: RESTORED for a run that changed everything; yes when the
-# run recorded the lane's credentials revision.
+# restored <yes|no>: RESTORED for a run that changed everything; yes also
+# requires channel-reader's credentials revision to be the pre-run one.
 restored() {
   state_is env '""' && state_is objects '{}' &&
-    { [ "$1" = no ] || ! state_is revision '"rev-lane"'; } &&
+    { [ "$1" = no ] || state_is revision '"rev-before"'; } &&
     [ "$(last_line_no "done $L_CAPI_ROLLOUT")" -gt 0 ] &&
     [ "$(last_line_no "done $L_CR_ROLLOUT")" -gt 0 ]
 }
 expected_cleanup_done() {
   printf 'done %s\n' "$L_DEL_A" "$L_SEC_A" "$L_DEL_B" "$L_SEC_B" "$L_SEC_APPS" "$L_UNSET" \
-    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_CR_ROLLOUT"
+    "$L_CAPI_ROLLOUT" "$L_ROOT_READ" "$L_DEL_F" "$L_DEL_CM" "$L_REV_READ" "$L_CR_ROLLOUT"
 }
 cleanup_done_lines() {
   L="start $L_DEL_A" awk '$0 == ENVIRON["L"] { on = 1 } on && /^done /' "$CALLS"
@@ -398,6 +487,80 @@ unset_done_before_root_read() {
   [ "$unset_done" -gt 0 ] && [ "$read_start" -gt "$unset_done" ]
 }
 
+# stub_direct <name> <state json> <stdin file> <kubectl args...>
+# Runs the stateful stub once, without the lane, so the stub's own answers can
+# be checked against kubectl's. Sets CASE, CASE_RC, CASE_LABEL and CALLS; the
+# stub's stderr is "$CASE/err.txt".
+stub_direct() {
+  local name="$1" state="$2" input="$3"
+  shift 3
+  CASE="$WORK/cases/stub-$name"
+  mkdir "$CASE" "$CASE/stub"
+  printf '%s\n' "$state" >"$CASE/stub/state.json"
+  : >"$CASE/stub/actions"
+  CASE_RC=0
+  env -i HOME="$HOME" PATH="$PATH" SLACK_LANE_STUB_DIR="$CASE/stub" SLACK_LANE_STUB_TABLE="$PROBE_TABLE" \
+    SLACK_LANE_STUB_MODE=A SLACK_LANE_STUB_IMAGE="$fake_image" "$WORK/sbin/kubectl" --context "$CONTEXT" "$@" \
+    <"$input" >"$CASE/out.txt" 2>"$CASE/err.txt" || CASE_RC=$?
+  CASE_LABEL="stub $name"
+  CASE_FAILED=0
+  CALLS="$CASE/calls.txt"
+  sed "s/^\([a-z]*\) --context $CONTEXT /\1 /" "$CASE/stub/calls.log" >"$CALLS"
+}
+stub_direct_end() {
+  if [ "$CASE_FAILED" -ne 0 ]; then
+    {
+      echo "    --- $CASE_LABEL: exit $CASE_RC; stderr:"
+      sed 's/^/    /' "$CASE/err.txt"
+      echo '    --- stub log:'
+      sed 's/^/    /' "$CALLS"
+      echo '    --- state.json:'
+      sed 's/^/    /' "$CASE/stub/state.json"
+    } >&2
+  fi
+}
+
+# The stub answers a create over an existing object as kubectl does: `create -f`
+# creates every other item, prints one AlreadyExists error per existing item
+# and exits 1 (kubectl's create builder continues on error); `create configmap`
+# exits 1 with its own prefix. Resource names in the errors are
+# <plural>[.<group>], as the API server writes them. These checks always run.
+cat >"$WORK/cases/stub-create-list.json" <<'JSON'
+{"apiVersion":"v1","kind":"List","items":[
+{"apiVersion":"v1","kind":"Secret","metadata":{"name":"fake-slack-provider-apps","namespace":"channels"}},
+{"apiVersion":"clerum.io/v1alpha1","kind":"CommunicationChannel","metadata":{"name":"lane-slack-a","namespace":"channels"}},
+{"apiVersion":"clerum.io/v1alpha1","kind":"CommunicationChannel","metadata":{"name":"lane-slack-b","namespace":"channels"}}]}
+JSON
+stub_direct create-list '{"env":"","objects":{"communicationchannel/lane-slack-a":true,"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}' \
+  "$WORK/cases/stub-create-list.json" create -f -
+check 'exit 1' exit_is 1
+check 'AlreadyExists for the existing Secret' has "$CASE/err.txt" \
+  'Error from server (AlreadyExists): error when creating "STDIN": secrets "fake-slack-provider-apps" already exists'
+check 'AlreadyExists for the existing channel' has "$CASE/err.txt" \
+  'Error from server (AlreadyExists): error when creating "STDIN": communicationchannels.clerum.io "lane-slack-a" already exists'
+check 'no error for the new channel' lacks "$CASE/err.txt" '"lane-slack-b"'
+check 'the new channel is created, the others kept' state_is objects \
+  '{"communicationchannel/lane-slack-a":true,"communicationchannel/lane-slack-b":true,"secret/fake-slack-provider-apps":true}'
+check 'witness: the call ran to its end' count_is 1 "$CALLS" 'done create -f -'
+stub_direct_end
+
+stub_direct create-configmap '{"env":"","objects":{"configmap/fake-slack-provider":true},"revision":"rev-before","counters":{}}' \
+  /dev/null -n channels create configmap fake-slack-provider --from-file=server.cjs=server.cjs
+check 'exit 1' exit_is 1
+check 'already exists error' has "$CASE/err.txt" \
+  'error: failed to create configmap: configmaps "fake-slack-provider" already exists'
+check 'the ConfigMap is kept' state_is objects '{"configmap/fake-slack-provider":true}'
+check 'witness: the call ran to its end' \
+  prefix_count_is 1 "$CALLS" 'done -n channels create configmap fake-slack-provider '
+stub_direct_end
+
+stub_direct get-channel "$EMPTY_STATE" /dev/null -n channels get communicationchannel lane-slack-a
+check 'exit 1' exit_is 1
+check 'NotFound names the CRD resource' has "$CASE/err.txt" \
+  'Error from server (NotFound): communicationchannels.clerum.io "lane-slack-a" not found'
+check 'witness: the call ran to its end' count_is 1 "$CALLS" 'done -n channels get communicationchannel lane-slack-a'
+stub_direct_end
+
 for shell in $shells; do
   # S20: mode A, no signal. cleanup undoes every change, in order, once each.
   if want_case S20; then
@@ -410,6 +573,7 @@ for shell in $shells; do
     check 'S20 no second attempt' lacks "$CLEANUP_LOG" 'running it again'
     check 'S20 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     check 'S20 witness: setup set the env' setup_set_done
+    check 'S20 the stub modelled every call' no_unknown_calls
     case_end
   fi
 
@@ -467,6 +631,82 @@ for shell in $shells; do
     case_end
   fi
 
+  # S38 lane objects: a Secret or the ConfigMap left by an earlier run is
+  # refused before setup, so cleanup deletes nothing the run did not create.
+  if want_case S38; then
+    stub_case "$shell" S38-secret-apps A '{"env":"","objects":{"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}'
+    check 'S38 secret-apps: exit 2' exit_is 2
+    check 'S38 secret-apps: die message' has "$CASE/out.txt" \
+      'secret fake-slack-provider-apps already exists; a previous run did not clean up'
+    check 'S38 secret-apps: no create, apply, set or delete' no_change_calls
+    check 'S38 secret-apps: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 secret-apps: the Secret is left as found' state_is objects '{"secret/fake-slack-provider-apps":true}'
+    check 'S38 secret-apps: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 secret-apps: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get secret fake-slack-provider-apps'
+    check 'S38 secret-apps: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-secret-channel A '{"env":"","objects":{"secret/cc-lane-slack-b-credentials":true},"revision":"rev-before","counters":{}}'
+    check 'S38 secret-channel: exit 2' exit_is 2
+    check 'S38 secret-channel: die message' has "$CASE/out.txt" \
+      'secret cc-lane-slack-b-credentials already exists; a previous run did not clean up'
+    check 'S38 secret-channel: no create, apply, set or delete' no_change_calls
+    check 'S38 secret-channel: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 secret-channel: the Secret is left as found' state_is objects '{"secret/cc-lane-slack-b-credentials":true}'
+    check 'S38 secret-channel: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 secret-channel: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get secret cc-lane-slack-b-credentials'
+    check 'S38 secret-channel: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  if want_case S38; then
+    stub_case "$shell" S38-configmap A '{"env":"","objects":{"configmap/fake-slack-provider":true},"revision":"rev-before","counters":{}}'
+    check 'S38 configmap: exit 2' exit_is 2
+    check 'S38 configmap: die message' has "$CASE/out.txt" \
+      'configmap fake-slack-provider already exists; a previous run did not clean up'
+    check 'S38 configmap: no create, apply, set or delete' no_change_calls
+    check 'S38 configmap: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 configmap: the ConfigMap is left as found' state_is objects '{"configmap/fake-slack-provider":true}'
+    check 'S38 configmap: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 configmap: witness: the refusing read ran' \
+      count_is 1 "$CALLS" 'done -n channels get configmap fake-slack-provider'
+    check 'S38 configmap: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # S38 many: three leftovers give one refusal that names each of them with
+  # the command that deletes it.
+  if want_case S38; then
+    many_state='{"env":"","objects":{"communicationchannel/lane-slack-a":true,"configmap/fake-slack-provider":true,"secret/fake-slack-provider-apps":true},"revision":"rev-before","counters":{}}'
+    stub_case "$shell" S38-many A "$many_state"
+    check 'S38 many: exit 2' exit_is 2
+    check 'S38 many: one refusal' prefix_count_is 1 "$CASE/out.txt" 'FAIL: '
+    check 'S38 many: the refusal heads the list' has "$CASE/out.txt" \
+      'FAIL: the profile holds objects from an earlier run:'
+    for leftover in 'communicationchannel lane-slack-a' 'secret fake-slack-provider-apps' \
+      'configmap fake-slack-provider'; do
+      check "S38 many: names $leftover" has "$CASE/out.txt" \
+        "$leftover already exists; a previous run did not clean up"
+      check "S38 many: delete command for $leftover" has "$CASE/out.txt" \
+        "Delete it with: kubectl --context $CONTEXT -n channels delete $leftover"
+    done
+    check 'S38 many: no create, apply, set or delete' no_change_calls
+    check 'S38 many: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S38 many: the objects are left as found' state_is objects \
+      '{"communicationchannel/lane-slack-a":true,"configmap/fake-slack-provider":true,"secret/fake-slack-provider-apps":true}'
+    check 'S38 many: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S38 many: witness: the checks ran past the first leftover' \
+      count_is 1 "$CALLS" 'done -n channels get configmap fake-slack-provider'
+    check 'S38 many: witness: the last check ran' \
+      count_is 1 "$CALLS" 'done -n channels get deployment fake-slack-provider'
+    check 'S38 many: the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
   if want_case S38; then
     stub_case "$shell" S38-reader A '{"env":"","objects":{},"revision":"rev-before","channelReaderNotReady":true,"counters":{}}'
     check 'S38 reader: exit 2' exit_is 2
@@ -479,13 +719,15 @@ for shell in $shells; do
     case_end
   fi
 
-  # S39: mode B, the run recorded the lane's revision; cleanup waits for HCC's patch.
+  # S39: mode B, setup settled on the lane's revision; cleanup waits until HCC
+  # puts back the revision read before the run (rev-before).
   # Revision read occurrences: 1 precondition, 2 settle loop, 3 and later cleanup.
   if want_case S39a; then
-    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-after 5 $REV_READ_SUB"
+    stub_case "$shell" S39a B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
     check 'S39a exit 2' exit_is 2
     check 'S39a die message' has "$CASE/out.txt" 'the replay did not complete'
-    check 'S39a no still-carries line' lacks "$CLEANUP_LOG" 'still carries'
+    check 'S39a no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S39a RESTORED' restored yes
     check 'S39a witness: three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
@@ -495,9 +737,10 @@ for shell in $shells; do
   fi
 
   if want_case S39b; then
-    stub_case "$shell" S39b B "$EMPTY_STATE"
+    stub_case "$shell" S39b B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB"
     check 'S39b exit 2' exit_is 2
-    check 'S39b still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39b the line names both revisions' has "$CLEANUP_LOG" "$STILL_CARRIES (now rev-lane, before the run rev-before)"
     check 'S39b FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check "S39b the state keeps the lane's revision" state_is revision '"rev-lane"'
     check 'S39b witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -508,9 +751,10 @@ for shell in $shells; do
   fi
 
   if want_case S39c; then
-    stub_case "$shell" S39c B "$EMPTY_STATE" 'revision=rev-after 3 rollout status deployment/channel-reader-chatllm'
+    stub_case "$shell" S39c B "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      'revision=rev-before 3 rollout status deployment/channel-reader-chatllm'
     check 'S39c exit 2' exit_is 2
-    check 'S39c still-carries line' has "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39c did-not-return line' has "$CLEANUP_LOG" "$STILL_CARRIES"
     check 'S39c FAIL line' has "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S39c RESTORED at the end' restored yes
     check 'S39c witness: at least two cleanup revision reads done' count_at_least 4 "$CALLS" "done $L_REV_READ"
@@ -531,6 +775,23 @@ for shell in $shells; do
     case_end
   fi
 
+  # S39e: the first cleanup read finds a revision that is neither the lane's nor
+  # the pre-run one (HCC has not finished); cleanup keeps waiting until the
+  # pre-run revision is back.
+  if want_case S39e; then
+    stub_case "$shell" S39e B "$EMPTY_STATE" "revision=rev-mid 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
+    check 'S39e exit 2' exit_is 2
+    check 'S39e die message' has "$CASE/out.txt" 'the replay did not complete'
+    check 'S39e three cleanup revision reads done' count_is 5 "$CALLS" "done $L_REV_READ"
+    check 'S39e no did-not-return line' lacks "$CLEANUP_LOG" "$STILL_CARRIES"
+    check 'S39e no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S39e RESTORED' restored yes
+    check 'S39e witness: the setup read recorded the revision' setup_revision_reads 2
+    check 'S39e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
   # S40: the root read inside cleanup (occurrence 2 in mode A) exits 1.
   if want_case S40; then
     stub_case "$shell" S40 A "$EMPTY_STATE" 'fail=1 2 get deployment control-api -o'
@@ -547,14 +808,12 @@ for shell in $shells; do
     case_end
   fi
 
-  # S41: mode B, HCC never patches the revision (the settle wait's first read,
-  # occurrence 2, puts rev-before back). The lane passes HANDOFF_READY_SECONDS
-  # to bounded_wait, waits that long in real time and gives up with its message.
-  # A bounded wait reads the revision at most 25 times; the 30th read fails, so
-  # a wait without its bound ends the lane instead of hanging the suite. The time
-  # check covers the whole run, setup and cleanup included, and checks the lower
-  # edge only, which is exact. The wait's own edges are checked in
-  # scripts/tests/test-bounded-wait.sh.
+  # S41: mode B, HCC never patches the revision (the settle loop's first read,
+  # occurrence 2, puts rev-before back). The settle wait lasts its whole bound
+  # in real time before the lane gives up with its message. A bounded wait
+  # reads the revision at most 25 times; the 30th read fails, so a wait without
+  # its bound ends the lane instead of hanging the suite. The time check covers
+  # the whole run, setup and cleanup included, and checks the lower edge only.
   if want_case S41; then
     stub_case "$shell" S41 B "$EMPTY_STATE" "revision=rev-before 2 $REV_READ_SUB" \
       "fail=97 30 $REV_READ_SUB"
@@ -567,6 +826,152 @@ for shell in $shells; do
     check 'S41 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
     case_end
   fi
+
+  # S43: mode C. channel-reader's log holds every expected Provider Event line
+  # from the first read after the replay, so the log wait ends at once. One more line lands
+  # LATE_AFTER seconds after that read: after the loop's 5 s sleep would end,
+  # before the settle sleep does. The read after the settle sleep is the one
+  # the verdict uses, so the verdict is red and the lane exits 1. Cleanup
+  # restores the profile (revision read occurrence 5, as in S39a).
+  if want_case S43; then
+    stub_case "$shell" S43 C \
+      "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"counters\":{},\"windowLateAfterSeconds\":$LATE_AFTER}" \
+      "revision=rev-lane 3 $REV_READ_SUB" "revision=rev-before 5 $REV_READ_SUB"
+    check 'S43 exit 1' exit_is 1
+    check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
+    check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
+    check 'S43 witness: the log is read exactly twice after the replay' window_reads_is 2
+    check 'S43 witness: the replay is done once' \
+      prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
+    check 'S43 RESTORED' restored yes
+    check 'S43 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S43 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S44: mode C. channel-reader's log stays one Provider Event short after the
+  # replay, so the log wait runs to its bound, sleeps the settle and reads
+  # again; the verdict is red. A correct wait reads the log about 20 times after
+  # the replay; the 31st read of the pod log (the settle wait's read comes
+  # first, so it is the 30th after the replay) fails, so a wait without its
+  # bound ends the lane instead of hanging the suite. The time check covers the
+  # reads after the replay, from the first to the last, and checks the lower
+  # edge only.
+  if want_case S44; then
+    stub_case "$shell" S44 C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB" \
+      'fail=97 31 logs channel-reader-pod'
+    check 'S44 exit 1' exit_is 1
+    check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
+    check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
+    check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \
+      window_span_at_least $((LOG_WAIT + LOG_SETTLE - 2))
+    check 'S44 witness: the log wait read the log at least 3 times after the replay' \
+      window_reads_at_least 3
+    check 'S44 witness: the replay is done once' \
+      prefix_count_is 1 "$CALLS" 'done -n channels exec fake-slack-provider-pod -c server -- node /app/server.cjs replay '
+    check 'S44 RESTORED' restored yes
+    check 'S44 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S44 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    case_end
+  fi
+
+  # S45: a setup step that fails exits 2 with its own message (the header's
+  # harness failure), not with the failed command's status. Each case fails one
+  # setup call once; cleanup still runs.
+  if want_case S45; then
+    stub_case "$shell" S45a A "$EMPTY_STATE" 'fail=1 1 get pods -A'
+    check 'S45a exit 2' exit_is 2
+    check 'S45a die message' has "$CASE/out.txt" 'FAIL: cannot list the images running in the cluster'
+    check 'S45a no create, apply, set or delete' no_change_calls
+    check 'S45a witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail get pods -A '
+    check 'S45a witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    # No run flag is set yet, so nothing changed: the state is the one found.
+    check 'S45a the env is left as found' state_is env '""'
+    check 'S45a no object is left' state_is objects '{}'
+    check 'S45a the revision is left as found' state_is revision '"rev-before"'
+    check 'S45a the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45b A "$EMPTY_STATE" 'fail=1 1 create -f -'
+    check 'S45b exit 2' exit_is 2
+    check 'S45b die message' has "$CASE/out.txt" 'FAIL: cannot create the lane channels and their Secrets'
+    check 'S45b witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail create -f -'
+    check 'S45b witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45b no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    # The stub's fail= ends the create before it changes the state, so the
+    # call log shows that cleanup undid the create.
+    check 'S45b cleanup deleted the lane channels' count_is 1 "$CALLS" "done $L_DEL_A"
+    check "S45b cleanup waited for channel-reader's rollout" count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check 'S45b the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45c A "$EMPTY_STATE" 'fail=1 1 create configmap fake-slack-provider'
+    check 'S45c exit 2' exit_is 2
+    check 'S45c die message' has "$CASE/out.txt" 'FAIL: cannot create configmap fake-slack-provider'
+    check 'S45c witness: the failed call ran' \
+      prefix_count_is 1 "$CALLS" 'fail -n channels create configmap fake-slack-provider '
+    check 'S45c witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45c no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45c no object is left' state_is objects '{}'
+    check 'S45c the revision is the pre-run one' state_is revision '"rev-before"'
+    check 'S45c cleanup deleted the ConfigMap' count_is 1 "$CALLS" "done $L_DEL_CM"
+    check 'S45c the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45d A "$EMPTY_STATE" 'fail=1 1 apply -f'
+    check 'S45d exit 2' exit_is 2
+    check 'S45d die message' has "$CASE/out.txt" \
+      "FAIL: cannot apply $ROOT/scripts/e2e/fake-slack-provider/manifests.yaml"
+    check 'S45d witness: the failed call ran' prefix_count_is 1 "$CALLS" 'fail apply -f '
+    check 'S45d witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45d no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45d no object is left' state_is objects '{}'
+    check 'S45d cleanup deleted the manifests' count_is 1 "$CALLS" "done $L_DEL_F"
+    check 'S45d the stub modelled every call' no_unknown_calls
+    case_end
+
+    # The substring matches setup's `set env …=http…`, not cleanup's unset.
+    stub_case "$shell" S45e A "$EMPTY_STATE" "fail=1 1 $ROOT_ENV=http"
+    check 'S45e exit 2' exit_is 2
+    check 'S45e die message' has "$CASE/out.txt" "FAIL: cannot set $ROOT_ENV on control-api"
+    check 'S45e witness: the failed call ran' prefix_count_is 1 "$CALLS" "fail $L_SETUP_SET_PREFIX"
+    check 'S45e witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45e no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45e no object is left' state_is objects '{}'
+    check 'S45e cleanup unset the env' count_is 1 "$CALLS" "done $L_UNSET"
+    check "S45e cleanup waited for control-api's rollout" count_is 1 "$CALLS" "done $L_CAPI_ROLLOUT"
+    check "S45e cleanup waited for channel-reader's rollout" count_is 1 "$CALLS" "done $L_CR_ROLLOUT"
+    check 'S45e RESTORED' restored yes
+    check 'S45e the stub modelled every call' no_unknown_calls
+    case_end
+
+    # Revision read occurrences: 1 precondition, 2 the settle loop's first read.
+    stub_case "$shell" S45f B "$EMPTY_STATE" "fail=1 2 $REV_READ_SUB"
+    check 'S45f exit 2' exit_is 2
+    check 'S45f die message' has "$CASE/out.txt" 'FAIL: cannot read deployment/channel-reader-chatllm'
+    check 'S45f witness: the failed call ran' prefix_count_is 1 "$CALLS" "fail $L_REV_READ"
+    check 'S45f witness: the precondition read was done' setup_revision_reads 1
+    check 'S45f witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45f no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45f RESTORED' restored yes
+    check 'S45f the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S45g B "$EMPTY_STATE" 'fail=1 1 restartCount'
+    check 'S45g exit 2' exit_is 2
+    check 'S45g die message' has "$CASE/out.txt" 'FAIL: cannot read the restart count of channel-reader-pod'
+    check 'S45g witness: the failed call ran' \
+      prefix_count_is 1 "$CALLS" 'fail -n channels get pod channel-reader-pod -o jsonpath={.status.containerStatuses[0].restartCount}'
+    check 'S45g witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S45g no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S45g RESTORED' restored yes
+    check 'S45g the stub modelled every call' no_unknown_calls
+    case_end
+  fi
 done
 
 target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit } on' "$MAKEFILE")"
@@ -574,7 +979,7 @@ target="$(awk '/^minikube-t2-slack-bot-identity:/ { on = 1 } on && /^$/ { exit }
 for fragment in \
   'bash scripts/tests/test-slack-bot-identity-lane.sh' \
   'node --test scripts/tests/slack-bot-identity-lane.test.mjs' \
-  'bash scripts/tests/test-bounded-wait.sh' \
+  "KUBECONTEXT=\"\$\$context\" MINIKUBE_PROFILE='\$(MINIKUBE_PROFILE)' T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 bash scripts/e2e/e2e-slack-bot-identity.sh --dry-run >/dev/null" \
   "T2_HEALTHCHECK_COMMAND='KUBECONTEXT=\"\$\$T2_CONTEXT\" MINIKUBE_PROFILE=\"\$\$T2_PROFILE\" bash scripts/e2e/e2e-slack-bot-identity.sh'" \
   'T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300' \
   '$(MAKE) minikube-t2'; do
@@ -584,28 +989,12 @@ for fragment in \
     fail "Makefile target lacks: $fragment"
   fi
 done
-
-# The lane's waits run through bounded_wait, whose edges
-# scripts/tests/test-bounded-wait.sh checks. No stub case reaches the log wait,
-# so these text pins are what ties the lane to its arguments.
-# shellcheck disable=SC2016 # Match literal lane source.
-for wiring in \
-  'source line|source "$SCRIPT_DIR/_lib/bounded-wait.sh"' \
-  'settle wait call line|bounded_wait before-pass "$HANDOFF_READY_SECONDS" 5 0 settle_pass' \
-  'log wait call line|bounded_wait after-pass "$LOG_WAIT_SECONDS" 5 "$LOG_SETTLE_SECONDS" log_window_pass'; do
-  what="${wiring%%|*}"
-  line="${wiring#*|}"
-  if [ "$(grep -Fxc -- "$line" "$LANE" || true)" -eq 1 ]; then
-    pass "the lane's $what is: $line"
-  else
-    fail "the lane's $what is not, exactly once: $line"
-  fi
-done
-calls="$(grep -v '^[[:space:]]*#' "$LANE" | grep -c 'bounded_wait ' || true)"
-if [ "$calls" -eq 2 ]; then
-  pass 'the lane has exactly two bounded_wait lines outside comments'
+# The lane's dry run checks the evidence directory with every other input; the
+# recipe no longer repeats that one check.
+if printf '%s\n' "$target" | grep -Fq -- '[ -d'; then
+  fail 'Makefile target still has a [ -d check of its own'
 else
-  fail "the lane has $calls bounded_wait lines outside comments, expected 2"
+  pass 'Makefile target has no [ -d check of its own'
 fi
 
 total=$((passed + failed))

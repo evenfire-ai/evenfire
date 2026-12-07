@@ -81,11 +81,11 @@ beforeEach(() => {
 // ── connect() ─────────────────────────────────────────────────────────────────
 
 describe('SlackAdapter — connect()', () => {
-  it('creates a WebClient with the configured token', async () => {
+  it('creates the shared and the file-info WebClient with the configured token', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
 
-    expect(slackState.instances).toHaveLength(1)
+    expect(slackState.instances).toHaveLength(2)
   })
 
   it('calls auth.test() to verify connection', async () => {
@@ -125,6 +125,19 @@ describe('SlackAdapter — connect()', () => {
     await expect(
       adapter.sendMessage('C12345', 'hello', undefined, undefined, { runId: 'run-fixture' })
     ).rejects.toThrow('slack_not_connected')
+    // The token is cleared too, so a files.info download reports not connected.
+    const download = await adapter.downloadAttachment({
+      providerAttachmentId: 'F_AFTER_AUTH_FAILURE',
+      filename: null,
+      declaredMediaType: null,
+      reportedSizeBytes: null,
+      downloadRef: {
+        provider: 'slack',
+        fileId: 'F_AFTER_AUTH_FAILURE',
+        fileAccess: 'check_file_info',
+      },
+    })
+    expect(download).toMatchObject({ ok: false, code: 'provider_not_connected' })
   })
 
   it('logs a connect failure without the request headers', async () => {
@@ -508,10 +521,11 @@ describe('SlackAdapter — sendMessage()', () => {
     }
   })
 
-  it('retries a ratelimited Slack call and returns when the next attempt succeeds', async () => {
+  it('a ratelimited Slack call is made once and rethrown', async () => {
     const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: TEST_TOKEN })
     const client = slackState.instances[0]!
+    const armedSecondAnswer = { ok: true, ts: 'armed-second-answer' }
     client.chat.update
       .mockRejectedValueOnce(
         Object.assign(new Error('ratelimited'), {
@@ -519,12 +533,33 @@ describe('SlackAdapter — sendMessage()', () => {
           retryAfter: 0,
         })
       )
-      .mockResolvedValueOnce({ ok: true, ts: '1234567890.000001' })
+      .mockResolvedValueOnce(armedSecondAnswer)
 
-    await expect(
-      adapter.editMessage('C12345', '1234567890.000001', 'hello', { runId: 'task-1' })
-    ).resolves.toBeUndefined()
-    expect(client.chat.update).toHaveBeenCalledTimes(2)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      await expect(
+        adapter.editMessage('C12345', '1234567890.000001', 'hello', { runId: 'task-1' })
+      ).rejects.toThrow('ratelimited')
+      expect(client.chat.update).toHaveBeenCalledTimes(1)
+      const apiErrors = consoleError.mock.calls
+        .map(call => String(call[0]))
+        .filter(line => line.includes('"slack_api_error"'))
+        .map(line => JSON.parse(line) as Record<string, unknown>)
+      expect(apiErrors).toEqual([
+        {
+          level: 'error',
+          msg: 'slack_api_error',
+          taskId: 'task-1',
+          op: 'chat.update',
+          messageTs: '1234567890.000001',
+          code: 'ratelimited',
+        },
+      ])
+    } finally {
+      consoleError.mockRestore()
+    }
+    // Liveness: the second answer is still armed, so nothing retried the call.
+    await expect(client.chat.update()).resolves.toBe(armedSecondAnswer)
   })
 
   it('uploads a text snippet through files.uploadV2 and does not post it', async () => {
@@ -549,6 +584,24 @@ describe('SlackAdapter — sendMessage()', () => {
       })
     )
     expect(client.chat.postMessage).not.toHaveBeenCalled()
+  })
+
+  it("uploads a snippet's bytes unescaped", async () => {
+    const adapter = new SlackAdapter()
+    await adapter.connect({ slackBotToken: TEST_TOKEN })
+    const client = slackState.instances[0]!
+    const rawFence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(5_000) + '\n}\n```'
+    // Liveness: the fence holds characters Slack escapes in message text.
+    expect(rawFence).toMatch(/[&<>]/)
+
+    await adapter.uploadTextSnippet('C12345', rawFence, 'reply-part-2.txt', '170.0001', 'task-raw')
+
+    expect(client.files.uploadV2).toHaveBeenCalledTimes(1)
+    const upload = client.files.uploadV2.mock.calls[0]?.[0] as {
+      file_uploads: Array<{ file: Buffer }>
+    }
+    expect(upload.file_uploads).toHaveLength(1)
+    expect(upload.file_uploads[0]?.file.equals(Buffer.from(rawFence, 'utf8'))).toBe(true)
   })
 })
 

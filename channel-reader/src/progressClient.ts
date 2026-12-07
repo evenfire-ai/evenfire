@@ -2,12 +2,18 @@ import { config } from './config'
 import type { ChannelReaderRuntimeSource, ShellCardDescriptor } from './rpcClient'
 import type { ProgressStep } from './types'
 
+/**
+ * The `suspended` event as mcp-host sends it (mcp-host/src/progress/types.ts
+ * SuspendedEvent, built in sseProgressReporter.ts emitSuspended). It names the
+ * tool only by the server-derived `displayName`; there is no raw tool name.
+ */
 export interface SuspendedEventData {
   taskId: string
   requestId: string
-  toolName: string
   displayName: string
   reason?: string
+  /** false when the card must not offer "Always approve"; omitted when allowed. */
+  alwaysApproveAllowed?: false
   shellCard?: ShellCardDescriptor
 }
 

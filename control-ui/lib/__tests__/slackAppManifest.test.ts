@@ -74,13 +74,20 @@ describe('slackAppManifest', () => {
       'im:read',
       'mpim:read',
       'chat:write',
+      'files:read',
       'files:write',
       'users:read',
       'assistant:write',
     ]) {
       expect(scopes).toContain(scope)
     }
-    expect(scopes).toHaveLength(13)
+    expect(scopes).toHaveLength(14)
+  })
+
+  it('includes_files_read_scope', () => {
+    const scopes = listItemsUnder(yaml, 'bot:')
+    expect(scopes).toContain('files:read')
+    expect(scopes).toContain('files:write')
   })
 
   it('creates the app as an agent app', () => {
@@ -93,7 +100,7 @@ describe('slackAppManifest', () => {
     expect(description).not.toBeNull()
     expect(description![1].length).toBeGreaterThan(0)
     expect(description![1].length).toBeLessThanOrEqual(300)
-    // "New apps can only use agent_view": the legacy key must not come back.
+    // Slack's manifest uses agent_view for new apps; the legacy assistant_view key must not be added.
     expect(yaml).not.toContain('assistant_view')
   })
 

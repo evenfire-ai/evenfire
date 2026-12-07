@@ -8,15 +8,98 @@ import {
   AdapterCredentials,
   Attachment,
   ChannelAdapter,
+  ChannelAttachmentDownloadResult,
+  DownloadAttachmentOptions,
   FetchMessagesOptions,
   Message,
+  ProviderAttachmentDescriptorV1,
   SendMessageOptions,
 } from '../types'
+import { readBoundedResponseBytes } from './downloadStream'
 import { slackErrorCode } from './slackDelivery'
 
 const SLACK_CONVERSATION_LIST_MAX_PAGES = 50
 const SLACK_CHANNEL_NAME_CACHE_MAX = 1000
 const SLACK_USER_CACHE_MAX = 5000
+const SLACK_DOWNLOAD_TIMEOUT_MS = 30_000
+const SLACK_MAX_REDIRECTS = 3
+const SLACK_FILE_INFO_TIMEOUT_MS = 15_000
+/**
+ * Options every Slack client of this adapter is built with. A request error
+ * (`slack_webapi_request_error`) then carries no `original`, the HTTP client's
+ * error object with the full request config.
+ */
+export const SLACK_WEB_CLIENT_OPTIONS = { attachOriginalToWebAPIRequestError: false } as const
+/**
+ * Options of the client that runs `files.info` during an attachment download.
+ * The shared client keeps the SDK's timeout, retry and rate-limit defaults (no
+ * timeout, ten retries, waits out HTTP 429), which can hold a transfer slot for
+ * minutes; this one gives up after 15 s, never retries and rejects a
+ * rate-limited call at once (R2-L1).
+ */
+export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
+  ...SLACK_WEB_CLIENT_OPTIONS,
+  timeout: SLACK_FILE_INFO_TIMEOUT_MS,
+  retryConfig: { retries: 0 },
+  rejectRateLimitedCalls: true,
+}
+
+export function isAllowedSlackDownloadHost(url: URL): boolean {
+  if (url.protocol !== 'https:' || url.username || url.password) return false
+  const hostname = url.hostname.toLowerCase()
+  return hostname === 'slack.com' || hostname.endsWith('.slack.com')
+}
+
+function isSlackSignInPath(url: URL): boolean {
+  const path = url.pathname.toLowerCase()
+  return (
+    path === '/signin' ||
+    path.startsWith('/signin/') ||
+    path === '/workspace-signin' ||
+    path.startsWith('/workspace-signin/') ||
+    path.startsWith('/ssb/redirect')
+  )
+}
+
+function isSlackMissingScopeError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const record = err as { message?: unknown; data?: { error?: unknown } }
+  if (record.data?.error === 'missing_scope') return true
+  if (typeof record.message === 'string' && /missing_scope/i.test(record.message)) return true
+  return false
+}
+
+// Only the Slack error code and the SDK error code, never the raw error object: a
+// file id or filename carried in an error's data is not written either.
+function describeSlackLookupError(err: unknown): string {
+  if (!err || typeof err !== 'object') return 'slack error: none, code: none'
+  const record = err as { code?: unknown; data?: { error?: unknown } | null }
+  const slackError = typeof record.data?.error === 'string' ? record.data.error : 'none'
+  const code = typeof record.code === 'string' ? record.code : 'none'
+  return `slack error: ${slackError}, code: ${code}`
+}
+
+// Only the error name and the network error code, never the raw error object: a
+// message or cause can name the private file URL.
+function describeSlackDownloadError(err: unknown): string {
+  if (!(err instanceof Error)) return 'error: none, code: none'
+  const cause = (err as { cause?: { code?: unknown } }).cause
+  const causeCode = typeof cause?.code === 'string' ? cause.code : null
+  const errCode = (err as { code?: unknown }).code
+  const ownCode = typeof errCode === 'string' ? errCode : null
+  return `error: ${err.name}, code: ${causeCode ?? ownCode ?? 'none'}`
+}
+
+function looksLikeSlackLoginHtml(bytes: Buffer): boolean {
+  const head = bytes.subarray(0, 4096).toString('utf8').toLowerCase()
+  return (
+    head.includes('sign in to your workspace') ||
+    head.includes('slack_signin') ||
+    head.includes('slack.com/signin') ||
+    (head.includes('/signin') && head.includes('slack'))
+  )
+}
+
 const WORKFLOW_DOCUMENT_MIME_BY_EXT = new Map([
   ['json', 'application/json'],
   ['txt', 'text/plain'],
@@ -139,11 +222,16 @@ export class SlackAdapter implements ChannelAdapter {
   readonly channelType = 'slack' as const
 
   private client: WebClient | null = null
+  /** Bounded client for `files.info` only (R2-L1); set and cleared with `client`. */
+  private fileInfoClient: WebClient | null = null
+  private botToken: string | null = null
   private userCache: Map<string, string> = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
 
   private resetConnectionState(): void {
     this.client = null
+    this.fileInfoClient = null
+    this.botToken = null
     this.userCache.clear()
     this.channelIdByNameCache.clear()
   }
@@ -179,7 +267,9 @@ export class SlackAdapter implements ChannelAdapter {
       return
     }
 
-    this.client = new WebClient(token)
+    this.client = new WebClient(token, SLACK_WEB_CLIENT_OPTIONS)
+    this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
+    this.botToken = token
 
     try {
       const response = await this.client.auth.test()
@@ -187,6 +277,8 @@ export class SlackAdapter implements ChannelAdapter {
     } catch (error) {
       logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
+      this.fileInfoClient = null
+      this.botToken = null
     }
   }
 
@@ -530,30 +622,20 @@ export class SlackAdapter implements ChannelAdapter {
     messageTs: string | undefined,
     fn: () => Promise<T>
   ): Promise<T> {
-    let attempt = 0
-    for (;;) {
-      try {
-        return await fn()
-      } catch (err) {
-        const code = slackErrorCode(err)
-        const delayMs = rateLimitDelayMs(err)
-        if ((code === 'ratelimited' || delayMs !== null) && attempt < 3) {
-          attempt += 1
-          await new Promise(resolve => setTimeout(resolve, delayMs ?? slackRetryAfterMs(err)))
-          continue
-        }
-        console.error(
-          JSON.stringify({
-            level: 'error',
-            msg: 'slack_api_error',
-            taskId: runId ?? null,
-            op,
-            messageTs: messageTs ?? null,
-            code,
-          })
-        )
-        throw err
-      }
+    try {
+      return await fn()
+    } catch (err) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'slack_api_error',
+          taskId: runId ?? null,
+          op,
+          messageTs: messageTs ?? null,
+          code: slackErrorCode(err),
+        })
+      )
+      throw err
     }
   }
 
@@ -573,31 +655,308 @@ export class SlackAdapter implements ChannelAdapter {
       )
     }
   }
-}
 
-function rateLimitDelayMs(err: unknown): number | null {
-  const candidates = [err]
-  if (err && typeof err === 'object' && 'originalError' in err) {
-    candidates.push((err as { originalError?: unknown }).originalError)
-  }
-  for (const candidate of candidates) {
-    if (!candidate || typeof candidate !== 'object') continue
-    const retryAfter = (candidate as { retryAfter?: unknown }).retryAfter
-    if (typeof retryAfter === 'number' && Number.isFinite(retryAfter)) {
-      return Math.min(5_000, Math.max(0, retryAfter * 1_000))
+  /**
+   * Download raw bytes for a Slack attachment descriptor using snapshotted
+   * credentials safe across CRD restarts (R10, R11, R12, R20).
+   */
+  async downloadAttachment(
+    descriptor: ProviderAttachmentDescriptorV1,
+    options?: DownloadAttachmentOptions
+  ): Promise<ChannelAttachmentDownloadResult> {
+    if (descriptor.downloadRef.provider !== 'slack') {
+      return {
+        ok: false,
+        code: 'provider_download_rejected',
+        message: 'Mismatched attachment descriptor provider for Slack adapter.',
+        retryable: false,
+      }
     }
-    if (slackErrorCode(candidate) === 'ratelimited') return slackRetryAfterMs(candidate)
-  }
-  return null
-}
 
-function slackRetryAfterMs(err: unknown): number {
-  if (
-    err &&
-    typeof err === 'object' &&
-    typeof (err as { retryAfter?: unknown }).retryAfter === 'number'
-  ) {
-    return Math.min(5_000, Math.max(0, (err as { retryAfter: number }).retryAfter) * 1_000)
+    // Snapshot the files.info client and the token synchronously before any await (R20).
+    const fileInfoClient = this.fileInfoClient
+    const snapshotToken = this.botToken
+
+    if (!snapshotToken) {
+      return {
+        ok: false,
+        code: 'provider_not_connected',
+        message: 'Slack adapter is not connected.',
+        retryable: true,
+      }
+    }
+
+    const maxBytes = options?.maxBytes ?? config.channelAttachmentMaxBytes ?? 11_534_336
+    const ref = descriptor.downloadRef
+
+    if (ref.isExternal === true) {
+      return {
+        ok: false,
+        code: 'provider_remote_file_unsupported',
+        message: 'External remote Slack files are not supported.',
+        retryable: false,
+      }
+    }
+
+    if (
+      typeof descriptor.reportedSizeBytes === 'number' &&
+      descriptor.reportedSizeBytes > maxBytes
+    ) {
+      return {
+        ok: false,
+        code: 'file_too_large',
+        message: `Slack file exceeds the ${maxBytes} byte limit.`,
+        retryable: false,
+      }
+    }
+
+    let downloadUrl = ref.urlPrivateDownload?.trim() || ref.urlPrivate?.trim() || null
+    let filename = descriptor.filename
+    let declaredMediaType = descriptor.declaredMediaType
+
+    if (ref.fileAccess === 'check_file_info' || (!downloadUrl && ref.fileId)) {
+      if (!fileInfoClient?.files?.info) {
+        return {
+          ok: false,
+          code: 'provider_file_unavailable',
+          message: 'Slack files.info API is unavailable to resolve file access.',
+          retryable: false,
+        }
+      }
+      try {
+        const info = (await fileInfoClient.files.info({ file: ref.fileId })) as {
+          ok?: boolean
+          error?: string
+          file?: Record<string, unknown>
+        }
+        if (info.error === 'missing_scope') {
+          return {
+            ok: false,
+            code: 'slack_files_read_scope_missing',
+            message:
+              'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.',
+            retryable: false,
+          }
+        }
+        const file = info.file
+        if (!file) {
+          return {
+            ok: false,
+            code: 'provider_file_unavailable',
+            message: 'Slack file metadata was unavailable.',
+            retryable: false,
+          }
+        }
+        if (file.is_external === true) {
+          return {
+            ok: false,
+            code: 'provider_remote_file_unsupported',
+            message: 'External remote Slack files are not supported.',
+            retryable: false,
+          }
+        }
+        if (typeof file.size === 'number' && file.size > maxBytes) {
+          return {
+            ok: false,
+            code: 'file_too_large',
+            message: `Slack file exceeds the ${maxBytes} byte limit.`,
+            retryable: false,
+          }
+        }
+        downloadUrl =
+          (typeof file.url_private_download === 'string' && file.url_private_download.trim()) ||
+          (typeof file.url_private === 'string' && file.url_private.trim()) ||
+          null
+        if (!filename && typeof file.name === 'string' && file.name.trim()) {
+          filename = file.name.trim()
+        }
+        if (!declaredMediaType && typeof file.mimetype === 'string' && file.mimetype.trim()) {
+          declaredMediaType = file.mimetype.trim()
+        }
+      } catch (err) {
+        if (isSlackMissingScopeError(err)) {
+          return {
+            ok: false,
+            code: 'slack_files_read_scope_missing',
+            message:
+              'Slack app is missing the files:read scope. Ask your Slack workspace admin to add the files:read scope to this Slack app.',
+            retryable: false,
+          }
+        }
+        console.warn(`[Slack] files.info lookup failed (${describeSlackLookupError(err)})`)
+        return {
+          ok: false,
+          code: 'provider_file_unavailable',
+          message: 'Slack files.info lookup failed for this attachment.',
+          retryable: false,
+        }
+      }
+    }
+
+    if (!downloadUrl) {
+      return {
+        ok: false,
+        code: 'provider_file_unavailable',
+        message: 'Slack file has no downloadable private URL.',
+        retryable: false,
+      }
+    }
+
+    let currentUrl: URL
+    try {
+      currentUrl = new URL(downloadUrl)
+    } catch {
+      return {
+        ok: false,
+        code: 'provider_remote_file_unsupported',
+        message: 'Slack file URL is malformed.',
+        retryable: false,
+      }
+    }
+
+    if (!isAllowedSlackDownloadHost(currentUrl)) {
+      return {
+        ok: false,
+        code: 'provider_remote_file_unsupported',
+        message: 'Slack file download URL points to a non-Slack host.',
+        retryable: false,
+      }
+    }
+
+    if (isSlackSignInPath(currentUrl)) {
+      return {
+        ok: false,
+        code: 'slack_files_read_scope_missing',
+        message: 'Slack file URL points to sign-in. Ensure the Slack app has the files:read scope.',
+        retryable: false,
+      }
+    }
+
+    try {
+      let response: Response | null = null
+      for (let hop = 0; hop <= SLACK_MAX_REDIRECTS; hop += 1) {
+        if (!isAllowedSlackDownloadHost(currentUrl)) {
+          return {
+            ok: false,
+            code: 'provider_remote_file_unsupported',
+            message: 'Slack file redirected to a non-Slack host.',
+            retryable: false,
+          }
+        }
+        response = await fetch(currentUrl.toString(), {
+          method: 'GET',
+          headers: {
+            authorization: `Bearer ${snapshotToken}`,
+          },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(SLACK_DOWNLOAD_TIMEOUT_MS),
+        })
+
+        if (response.status >= 300 && response.status < 400) {
+          const location = response.headers?.get?.('location')
+          if (!location) {
+            return {
+              ok: false,
+              code: 'provider_download_failed',
+              message: 'Slack file download returned a redirect without a Location header.',
+              retryable: false,
+            }
+          }
+          let nextUrl: URL
+          try {
+            nextUrl = new URL(location, currentUrl)
+          } catch {
+            return {
+              ok: false,
+              code: 'provider_remote_file_unsupported',
+              message: 'Slack file redirected to an invalid URL.',
+              retryable: false,
+            }
+          }
+          if (isSlackSignInPath(nextUrl)) {
+            return {
+              ok: false,
+              code: 'slack_files_read_scope_missing',
+              message:
+                'Slack redirected the file download to sign-in. Ensure the Slack app has the files:read scope.',
+              retryable: false,
+            }
+          }
+          if (!isAllowedSlackDownloadHost(nextUrl)) {
+            return {
+              ok: false,
+              code: 'provider_remote_file_unsupported',
+              message: 'Slack file redirected to an external non-Slack host.',
+              retryable: false,
+            }
+          }
+          currentUrl = nextUrl
+          continue
+        }
+        break
+      }
+
+      if (!response || (response.status >= 300 && response.status < 400)) {
+        return {
+          ok: false,
+          code: 'provider_download_failed',
+          message: 'Slack file download exceeded maximum redirect hops.',
+          retryable: false,
+        }
+      }
+
+      if (response.status === 401 || response.status === 403) {
+        return {
+          ok: false,
+          code: 'slack_files_read_scope_missing',
+          message: `Slack denied file download (HTTP ${response.status}). Ensure the Slack app has the files:read scope.`,
+          retryable: false,
+        }
+      }
+
+      if (!response.ok) {
+        return {
+          ok: false,
+          code: 'provider_download_failed',
+          message: `Slack file download failed (HTTP ${response.status}).`,
+          retryable: response.status >= 500,
+        }
+      }
+
+      const contentType = (response.headers?.get?.('content-type') || '').toLowerCase()
+      const bounded = await readBoundedResponseBytes(response, maxBytes)
+      if (!bounded.ok) {
+        return bounded
+      }
+
+      const declaredLower = (declaredMediaType || '').split(';', 1)[0]?.trim().toLowerCase()
+      if (
+        contentType.includes('text/html') &&
+        (declaredLower !== 'text/html' || looksLikeSlackLoginHtml(bounded.bytes))
+      ) {
+        return {
+          ok: false,
+          code: 'slack_files_read_scope_missing',
+          message:
+            'Slack returned an HTML login page instead of file bytes. Ensure the Slack app has the files:read scope.',
+          retryable: false,
+        }
+      }
+
+      return {
+        ok: true,
+        bytes: bounded.bytes,
+        filename,
+        declaredMediaType,
+      }
+    } catch (err) {
+      console.warn(`[Slack] File download failed (${describeSlackDownloadError(err)})`)
+      return {
+        ok: false,
+        code: 'provider_download_failed',
+        message: 'Network error while downloading Slack file.',
+        retryable: true,
+      }
+    }
   }
-  return 1_000
 }

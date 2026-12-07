@@ -11,10 +11,14 @@ data:
   CLERUM_EMAIL_IMAP_HOST: "mailpit.channels.svc.cluster.local"
   CLERUM_EMAIL_IMAP_PORT: "1143"
   CLERUM_POLL_INTERVAL_SECONDS: "2"
-  CLERUM_CHANNEL_RUN_TIMEOUT_MS: "300000"
   CLERUM_ENABLE_RESPONSE_ATTACHMENTS: "true"
   CLERUM_ATTACHMENT_MAX_COUNT: "3"
   CLERUM_ATTACHMENT_MAX_BYTES: "52428800"
+  # Required by channel-reader. This file is a kustomize patch merged into
+  # deploy/base/channels/channel-reader.yaml; it repeats the base values so the
+  # minikube config lists every queue bound in one place.
+  CLERUM_CONVERSATION_QUEUE_MAX_DEPTH: "64"
+  CLERUM_CONVERSATION_QUEUE_MAX_TOTAL: "256"
   # Linked from the notice sent to an unverified Slack sender. Same local
   # profile-ui address control-api already uses for its own links in this
   # overlay (CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL in

@@ -1,0 +1,70 @@
+{
+  "plainMessage": {
+    "kind": "slack.message",
+    "content": "hello",
+    "providerUserId": "U123",
+    "providerWorkspaceId": "T123",
+    "providerChannelId": "C123",
+    "providerEventId": "slack:T123:C123:00000000-0000-4000-8000-0000000000a1",
+    "providerMessageTs": "1710009000.000001",
+    "threadTs": null,
+    "responseThreadTs": null,
+    "mentionedTargetBot": true,
+    "slackRetryNum": 0,
+    "slackEventKind": "event_callback",
+    "providerTarget": {
+      "hostRef": "test-host",
+      "communicationChannelNamespace": "channels",
+      "communicationChannelName": "slack-cc"
+    }
+  },
+  "messageWithFilesStrippedMention": {
+    "kind": "slack.attachment-message.v1",
+    "content": "",
+    "providerUserId": "U123",
+    "providerWorkspaceId": "T123",
+    "providerChannelId": "C123",
+    "providerEventId": "slack:T123:C123:00000000-0000-4000-8000-0000000000a2",
+    "providerMessageTs": "1710009000.000002",
+    "threadTs": null,
+    "responseThreadTs": null,
+    "mentionedTargetBot": true,
+    "slackRetryNum": 0,
+    "slackEventKind": "event_callback",
+    "attachments": [
+      {
+        "providerAttachmentId": "F0FIXTURE01",
+        "filename": "notes.txt",
+        "declaredMediaType": "text/plain",
+        "reportedSizeBytes": 12,
+        "downloadRef": {
+          "provider": "slack",
+          "fileId": "F0FIXTURE01",
+          "urlPrivateDownload": "https://files.slack.com/files-pri/T123-F0FIXTURE01/download/notes.txt",
+          "urlPrivate": "https://files.slack.com/files-pri/T123-F0FIXTURE01/notes.txt",
+          "fileAccess": "visible",
+          "isExternal": false
+        }
+      },
+      {
+        "providerAttachmentId": "F0FIXTURE02",
+        "filename": "summary.txt",
+        "declaredMediaType": "text/plain",
+        "reportedSizeBytes": 18,
+        "downloadRef": {
+          "provider": "slack",
+          "fileId": "F0FIXTURE02",
+          "urlPrivateDownload": "https://files.slack.com/files-pri/T123-F0FIXTURE02/download/summary.txt",
+          "urlPrivate": "https://files.slack.com/files-pri/T123-F0FIXTURE02/summary.txt",
+          "fileAccess": "visible",
+          "isExternal": false
+        }
+      }
+    ],
+    "providerTarget": {
+      "hostRef": "test-host",
+      "communicationChannelNamespace": "channels",
+      "communicationChannelName": "slack-cc"
+    }
+  }
+}

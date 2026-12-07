@@ -1,5 +1,8 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiException } from '@kubernetes/client-node'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { config } from '../../src/config.js'
 import { safeErrorLogMessage } from '../../src/http/errorHandler.js'
 import type { K8sGateway } from '../../src/k8s.js'
@@ -49,14 +52,29 @@ type Channel = {
   workspace: string | null
   onlyReplyFlags?: boolean
   storedWorkspace?: string
+  /**
+   * The Slack app (bot token) of the channel. Channels with the same `bot`
+   * store the same bot token; by default every channel is its own app.
+   */
+  bot?: string
+}
+
+/** A bot user id per app label, as `auth.test` returns it. */
+function botUserId(bot: string): string {
+  return `U0${bot.toUpperCase().replace(/[^A-Z0-9]/g, '')}BOT`
 }
 
 function cluster(channels: Channel[]) {
   const c = fakeSlackChannelCluster()
   const tokens: string[] = []
+  const tokenOfBot = new Map<string, string>()
   for (const channel of channels) {
-    const token = fixtureBotToken(channel.name)
-    tokens.push(token)
+    const bot = channel.bot ?? channel.name
+    const token = tokenOfBot.get(bot) ?? fixtureBotToken(bot)
+    if (!tokenOfBot.has(bot)) {
+      tokenOfBot.set(bot, token)
+      tokens.push(token)
+    }
     c.addSlackSecret(`${channel.name}-credentials`, token)
     const spec = slackSpec({
       flag: channel.flag,
@@ -68,7 +86,7 @@ function cluster(channels: Channel[]) {
     }
     c.addChannel(channel.name, spec)
     if (channel.workspace) {
-      fake.identity(token, channel.workspace)
+      fake.identity(token, channel.workspace, botUserId(bot))
     } else {
       fake.answer(token, { kind: 'json', status: 200, body: { ok: false, error: 'invalid_auth' } })
     }
@@ -121,6 +139,58 @@ function expectNoApiserverDetail(err: ApiException<unknown>, calls: unknown[][])
 function expectNoToken(tokens: string[]) {
   const logged = JSON.stringify([...info.mock.calls, ...error.mock.calls])
   for (const token of tokens) expect(logged).not.toContain(token)
+}
+
+/**
+ * Points the Slack API root at a listener that answers every request with a
+ * 200 and the given raw body, for bodies the JSON fake cannot produce. The
+ * listener's URL is built from the port it was given; the root is restored
+ * afterwards.
+ */
+async function withRawSlackAnswer(
+  contentType: string,
+  body: string,
+  run: (requestPaths: string[]) => Promise<void>
+): Promise<void> {
+  const requestPaths: string[] = []
+  const server = createServer((req, res) => {
+    requestPaths.push(req.url ?? '')
+    req.resume()
+    res.writeHead(200, { 'content-type': contentType }).end(body)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const { port } = server.address() as AddressInfo
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+  try {
+    await run(requestPaths)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+    server.closeAllConnections()
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+}
+
+/**
+ * Points the Slack API root at a port that was just listened on and closed,
+ * so a request to it fails before Slack answers. The URL is built from the
+ * port the closed listener was given; the root is restored afterwards.
+ */
+async function withClosedSlackPort(run: (root: string) => Promise<void>): Promise<void> {
+  const closed = createServer()
+  closed.listen(0, '127.0.0.1')
+  await once(closed, 'listening')
+  const { port } = closed.address() as AddressInfo
+  await new Promise<void>(resolve => closed.close(() => resolve()))
+  const root = `http://127.0.0.1:${port}/api`
+  const previous = config.workflowApprovalSlackApiRoot
+  config.workflowApprovalSlackApiRoot = root
+  try {
+    await run(root)
+  } finally {
+    config.workflowApprovalSlackApiRoot = previous
+  }
 }
 
 describe('startup report of the shared-workspace mention rule', () => {
@@ -179,6 +249,92 @@ describe('startup report of the shared-workspace mention rule', () => {
     expectNoToken(tokens)
   })
 
+  it('one bot through two channels: the channels of one app are no violation of each other', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'a1', flag: false, workspace: T1, bot: 'a' },
+      { name: 'a2', flag: false, workspace: T1, bot: 'a' },
+    ])
+    expect(tokens).toHaveLength(1)
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    // Witness: both channels' workspaces were read with the one token.
+    expect(fake.requests.map(entry => entry.token)).toEqual([tokens[0], tokens[0]])
+    expect(error).not.toHaveBeenCalled()
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 2,
+        unreadableChannels: 0,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expectNoToken(tokens)
+  })
+
+  it('one bot through two channels and another bot: each names only the other app', async () => {
+    const { gateway, tokens } = cluster([
+      { name: 'a1', flag: false, workspace: T1, bot: 'a' },
+      { name: 'a2', flag: true, workspace: T1, bot: 'a' },
+      { name: 'b', flag: false, workspace: T1 },
+    ])
+
+    await runSlackSharedWorkspaceStartupCheck(gateway as unknown as K8sGateway)
+
+    expect(fake.requests).toHaveLength(3)
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_violation',
+        name: 'a1',
+        namespace: 'channels',
+        workspace: T1,
+        conflictingChannels: ['channels/b'],
+      },
+      {
+        event: 'slack_shared_workspace_violation',
+        name: 'b',
+        namespace: 'channels',
+        workspace: T1,
+        conflictingChannels: ['channels/a1', 'channels/a2'],
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      expect.objectContaining({ slackChannels: 3, unreadableChannels: 0, violatingChannels: 2 }),
+    ])
+    expectNoToken(tokens)
+  })
+
+  it('an auth.test success without user_id is a failed auth.test with missing_user_id', async () => {
+    const c = fakeSlackChannelCluster()
+    const token = fixtureBotToken('a')
+    c.addSlackSecret('a-credentials', token)
+    c.addChannel('a', slackSpec({ flag: false, secret: 'a-credentials' }))
+    fake.answer(token, { kind: 'json', status: 200, body: { ok: true, team_id: T1 } })
+
+    await runSlackSharedWorkspaceStartupCheck(c.gateway as unknown as K8sGateway)
+
+    // Witness: the channel's auth.test was called once.
+    expect(fake.requests.map(entry => entry.token)).toEqual([token])
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_auth_test_failed',
+        channel: 'channels/a',
+        providerError: 'missing_user_id',
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 1,
+        unreadableChannels: 1,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expectNoToken([token])
+  })
+
   it('a failed auth.test: one error naming the channel, and the info line with the counts', async () => {
     const { gateway, tokens } = cluster([
       { name: 'a', flag: false, workspace: T1 },
@@ -205,6 +361,78 @@ describe('startup report of the shared-workspace mention rule', () => {
       },
     ])
     expectNoToken(tokens)
+  })
+
+  it.each([
+    ['an HTML page', 'text/html', '<html><body>Bad gateway</body></html>'],
+    ['JSON null', 'application/json', 'null'],
+  ])(
+    'a non-JSON 2xx auth.test body (%s) is a failed auth.test with http_200',
+    async (_label, contentType, body) => {
+      const c = fakeSlackChannelCluster()
+      const token = fixtureBotToken('a')
+      c.addSlackSecret('a-credentials', token)
+      c.addChannel('a', slackSpec({ flag: false, secret: 'a-credentials' }))
+
+      await withRawSlackAnswer(contentType, body, async requestPaths => {
+        await runSlackSharedWorkspaceStartupCheck(c.gateway as unknown as K8sGateway)
+
+        // Witness: the channel's auth.test was called once.
+        expect(requestPaths).toEqual(['/api/auth.test'])
+      })
+
+      expect(errorEvents()).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_auth_test_failed',
+          channel: 'channels/a',
+          providerError: 'http_200',
+        },
+      ])
+      expect(infoEvents()).toEqual([
+        {
+          event: 'slack_shared_workspace_startup_check',
+          slackChannels: 1,
+          unreadableChannels: 1,
+          violatingChannels: 0,
+          workspaceMismatches: 0,
+        },
+      ])
+      expectNoToken([token])
+    }
+  )
+
+  it('a network failure before Slack answers auth.test is an unreadable channel with fetch failed', async () => {
+    const c = fakeSlackChannelCluster()
+    const token = fixtureBotToken('a')
+    c.addSlackSecret('a-credentials', token)
+    c.addChannel('a', slackSpec({ flag: false, secret: 'a-credentials' }))
+    const fetchSpy = vi.spyOn(globalThis, 'fetch')
+
+    await withClosedSlackPort(async root => {
+      await runSlackSharedWorkspaceStartupCheck(c.gateway as unknown as K8sGateway)
+
+      // Witness: the one request went to auth.test on the closed port.
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+      expect(fetchSpy.mock.calls[0]![0]).toBe(`${root}/auth.test`)
+    })
+
+    expect(errorEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_channel_unreadable',
+        channel: 'channels/a',
+        err: 'fetch failed',
+      },
+    ])
+    expect(infoEvents()).toEqual([
+      {
+        event: 'slack_shared_workspace_startup_check',
+        slackChannels: 1,
+        unreadableChannels: 1,
+        violatingChannels: 0,
+        workspaceMismatches: 0,
+      },
+    ])
+    expectNoToken([token])
   })
 
   it('a failed peer list: one error and no info line', async () => {

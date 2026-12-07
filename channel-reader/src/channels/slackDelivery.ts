@@ -8,13 +8,23 @@ export interface SlackAnswerDelivery {
   onApiError: (err: unknown, op: 'chat.update' | 'chat.postMessage' | 'files.upload') => void
 }
 
-export type SlackAnswerResult = 'delivered' | 'error'
+export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
 
 /**
  * Edit the acknowledgement with the first chunk and send the rest as
- * follow-up messages or snippet files. Any Slack API failure ends in an
- * error edit (or a posted error when the acknowledgement can no longer be
- * edited) so the "Processing" message cannot stay up.
+ * follow-up messages or snippet files. When the acknowledgement edit fails,
+ * every piece of the answer is posted or uploaded as a new message and the
+ * acknowledgement is then edited to point to them; if that pointer edit
+ * fails, the failure is reported through `onApiError` and the result is still
+ * `'delivered'`, because every piece was written. When a Slack API failure
+ * leaves the answer incomplete, the delivery attempts an error edit, or an
+ * error post when the acknowledgement was already edited or that edit fails,
+ * and the result is `'error'`. When no Slack call succeeded the result is
+ * `'unposted'` and the caller retries, unless the last call (the post of the
+ * error text) failed with a permanent Slack error code: then the result is
+ * `'error'` with nothing written. An `'unposted'` delivery edits nothing
+ * itself: the result loop leaves the status message as it is, and the
+ * terminal-event and stream-error callers write their own status text over it.
  */
 export async function deliverSlackAnswer(
   delivery: SlackAnswerDelivery,
@@ -48,10 +58,12 @@ export async function deliverSlackAnswer(
       ].filter((part): part is SlackFollowUp => part !== null)
 
   let followUpsDelivered = true
+  let followUpsWritten = 0
   for (const part of pending) {
     try {
       if (part.kind === 'message') await delivery.post(part.text)
       else await delivery.uploadSnippet(part.filename, part.text)
+      followUpsWritten += 1
     } catch (err) {
       noteFailure(err)
       delivery.onApiError(err, part.kind === 'message' ? 'chat.postMessage' : 'files.upload')
@@ -64,11 +76,13 @@ export async function deliverSlackAnswer(
   if (!editedAcknowledgement && followUpsDelivered && pending.length > 0) {
     try {
       await delivery.edit('The answer is in the following message.')
-      return 'delivered'
     } catch (err) {
-      noteFailure(err)
+      // Every piece of the answer is posted or uploaded. Only this pointer on
+      // the status message failed, so the answer is delivered and the status
+      // message keeps its last content.
       delivery.onApiError(err, 'chat.update')
     }
+    return 'delivered'
   }
 
   const errorText = channelRunErrorText(reason)
@@ -91,9 +105,29 @@ export async function deliverSlackAnswer(
       await delivery.post(errorText)
     } catch (postErr) {
       delivery.onApiError(postErr, 'chat.postMessage')
+      if (followUpsWritten === 0 && !isPermanentSlackError(postErr)) return 'unposted'
     }
   }
   return 'error'
+}
+
+/**
+ * Slack error codes that a later attempt cannot clear: the channel is gone,
+ * archived or closed to the app, or the token is no longer valid or lacks the
+ * scope. `chat.postMessage` documents all seven.
+ */
+const SLACK_PERMANENT_ERROR_CODES: ReadonlySet<string> = new Set([
+  'not_in_channel',
+  'channel_not_found',
+  'is_archived',
+  'invalid_auth',
+  'account_inactive',
+  'token_revoked',
+  'missing_scope',
+])
+
+function isPermanentSlackError(err: unknown): boolean {
+  return SLACK_PERMANENT_ERROR_CODES.has(slackErrorCode(err))
 }
 
 export function slackFailureReason(err: unknown): string {

@@ -98,7 +98,8 @@ export async function canApprove(
   )
   url.searchParams.set('medium', params.medium)
   url.searchParams.set('providerUserId', params.providerUserId)
-  if (params.providerWorkspaceId) url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
+  if (params.providerWorkspaceId)
+    url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)
   url.searchParams.set('channelAlias', params.channelAlias)
 
@@ -123,6 +124,7 @@ export async function canApprove(
     return { canApprove: false, reason: 'consulta_error' }
   }
 
+  // An unparseable body reads as {}: canApprove is then not true, so the consulta refuses.
   const body = (await response.json().catch(() => ({}))) as Partial<CanApproveResult>
   if (!response.ok) {
     log.warn('control-api can-approve consulta non-2xx', {
@@ -149,7 +151,8 @@ export async function resolveCommunicationChannelRef(
   const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
   const url = new URL('/api/v1/internal/workflow-approval-reader/channel-ref', base)
   url.searchParams.set('medium', params.medium)
-  if (params.providerWorkspaceId) url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
+  if (params.providerWorkspaceId)
+    url.searchParams.set('providerWorkspaceId', params.providerWorkspaceId)
   if (params.providerChannelId) url.searchParams.set('providerChannelId', params.providerChannelId)
 
   let response: Response
@@ -173,6 +176,7 @@ export async function resolveCommunicationChannelRef(
     return { ok: false, error: 'channel_ref_resolve_error' }
   }
 
+  // An unparseable body reads as {}: it has no communicationChannelRef, so the resolve fails.
   const body = (await response.json().catch(() => ({}))) as {
     communicationChannelRef?: string
     error?: string
@@ -186,7 +190,9 @@ export async function resolveCommunicationChannelRef(
     return { ok: false, error: body.error ?? 'channel_ref_resolve_failed' }
   }
   const ref = body.communicationChannelRef?.trim()
-  return ref ? { ok: true, communicationChannelRef: ref } : { ok: false, error: 'channel_ref_missing' }
+  return ref
+    ? { ok: true, communicationChannelRef: ref }
+    : { ok: false, error: 'channel_ref_missing' }
 }
 
 type SlackTargetVerificationParams = {
@@ -239,6 +245,7 @@ export async function verifySlackTargetSignature(
 
   type VerifyBody = Partial<Extract<SlackTargetVerificationResult, { ok: true }>> & {
     error?: string
+    providerError?: string
   }
   let response: Response
   let body: VerifyBody
@@ -282,6 +289,7 @@ export async function verifySlackTargetSignature(
       status: response.status,
       targetId: params.targetId,
       error: body.error,
+      providerError: body.providerError,
     })
     return {
       ok: false,
@@ -360,6 +368,7 @@ export async function resolveTeamsTarget(
     return { ok: false, status: 504, error: 'teams_target_resolve_error' }
   }
 
+  // An unparseable body reads as {}: ok is then not true, so the request is refused below (the log line says non-2xx for a 2xx without ok too).
   const body = (await response.json().catch(() => ({}))) as Partial<
     Extract<TeamsTargetResolveResult, { ok: true }>
   > & { error?: string }
@@ -387,7 +396,8 @@ export async function resolveTeamsTarget(
     channelName: readString(body.channelName),
     channelNamespace: readString(body.channelNamespace),
   }
-  // `appId` is not checked here: the server refuses an empty one with 409 teams_app_id_missing.
+  // `appId` is not checked here. control-api answers an empty one with `409 teams_target_not_ready`;
+  // a 200 without one is refused by this package's handler with `409 teams_app_id_missing`.
   const incomplete = refuseIncompleteTarget('control-api teams target resolve', params.targetId, {
     hostRef: target.hostRef,
     communicationChannelRef: target.communicationChannelRef,
@@ -407,6 +417,11 @@ function readString(value: unknown): string {
  * Refuses a control-api 200 whose target lacks a field the reader acts on. The ref is
  * checked first and keeps its own code; every other field shares one code. The missing
  * field names go to the log only.
+ *
+ * This is hardening against a control-api that breaks its own contract: its routes never
+ * send such a 200. A Slack target without `hostRef` or a credentials Secret is answered
+ * `409 slack_target_not_ready`, a Teams target without a tenant `409 teams_target_not_ready`,
+ * and the ref is always built.
  */
 function refuseIncompleteTarget(
   operation: string,
@@ -465,12 +480,14 @@ async function postProviderTargetProxy(
     ts?: string | null
     id?: string | null
     error?: string
+    providerError?: string
   }
   if (!response.ok || responseBody.ok === false) {
     log.warn(`control-api ${provider} target proxy non-2xx`, {
       status: response.status,
       path,
       error: responseBody.error,
+      providerError: responseBody.providerError,
     })
     return {
       ok: false,
@@ -554,9 +571,7 @@ export function sendTeamsTargetMessage(
     )}/send-message`,
     {
       conversationId: params.conversationId,
-      ...(params.threadConversationId
-        ? { threadConversationId: params.threadConversationId }
-        : {}),
+      ...(params.threadConversationId ? { threadConversationId: params.threadConversationId } : {}),
       ...(params.replyToId ? { replyToId: params.replyToId } : {}),
       serviceUrl: params.serviceUrl,
       text: params.text,

@@ -43,11 +43,14 @@ import {
   submitMcpHostDecision,
   submitMcpHostEnrollment,
 } from './mcpHostClient.js'
+import { mentionsOwnBot, startsWithOwnMention, withoutOwnMentions } from './slackMention.js'
 import { verifyTeamsAuthorization } from './teamsAuth.js'
 import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
+const ATTACHMENTS_UPGRADING_NOTICE =
+  'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
 const log = readerLogger.child({ module: 'server' })
 type RequestStage =
   | 'route'
@@ -326,16 +329,12 @@ function slackEventText(payload: unknown): string {
   return asString(asRecord(asRecord(payload).event).text)
 }
 
-function slackOwnMention(botUserId: string): string {
-  return `<@${botUserId}>`
-}
-
-/** True when the event text starts with the target's own mention, then whitespace or the end. */
+/**
+ * True when the event text starts with the target's own mention (`<@ID>` or
+ * `<@ID|label>`), then whitespace or the end.
+ */
 function slackEventStartsWithMention(payload: unknown, botUserId: string): boolean {
-  const text = slackEventText(payload)
-  const ownMention = slackOwnMention(botUserId)
-  if (!text.startsWith(ownMention)) return false
-  return text.length === ownMention.length || /\s/.test(text.charAt(ownMention.length))
+  return startsWithOwnMention(slackEventText(payload), botUserId)
 }
 
 const SLACK_APPROVAL_COMMAND_WITH_TARGET_RE =
@@ -344,20 +343,20 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 /**
  * The text a command is read from: the event text with every mention of the
- * target's own bot removed, whitespace runs collapsed and the ends trimmed. A
- * mention of another id stays, so it never turns into a command here.
+ * target's own bot (`<@ID>` or `<@ID|label>`) removed, whitespace runs collapsed
+ * and the ends trimmed. A mention of another id stays, so it never turns into a
+ * command here.
  */
 function slackCommandText(payload: unknown, botUserId: string): string {
-  return slackEventText(payload)
-    .split(slackOwnMention(botUserId))
-    .join(' ')
-    .replace(/\s+/g, ' ')
-    .trim()
+  return withoutOwnMentions(slackEventText(payload), botUserId).replace(/\s+/g, ' ').trim()
 }
 
-/** True when the event text contains the target's own mention, in any position. */
+/**
+ * True when the event text contains the target's own mention (`<@ID>` or
+ * `<@ID|label>`), in any position.
+ */
 function slackEventMentionsTargetBot(payload: unknown, botUserId: string): boolean {
-  return slackEventText(payload).includes(slackOwnMention(botUserId))
+  return mentionsOwnBot(slackEventText(payload), botUserId)
 }
 
 /**
@@ -1061,6 +1060,35 @@ export function createServer(cfg = config): http.Server {
             providerChannelId: enrollment.providerChannelId,
           })
         }
+        // A channel-reader that predates attachment hand-offs refuses the kind with 400
+        // `unsupported_handoff_kind`. Slack is already answered by then, so the notice is
+        // sent in the background; both failure paths are logged and never reject.
+        const sendSlackAttachmentsUpgradingNotice = async (
+          message: ReaderMessageCommand
+        ): Promise<void> => {
+          try {
+            const noticeResult = await sendSlackTargetMessage(cfg, {
+              targetId: slackTarget.targetId,
+              channelId: message.providerChannelId,
+              text: `<@${message.providerUserId}> ${ATTACHMENTS_UPGRADING_NOTICE}`,
+              threadTs: slackTarget.replyInThreads
+                ? message.threadTs || message.providerMessageTs
+                : undefined,
+            })
+            if (!noticeResult.ok) {
+              log.warn('slack attachment upgrade notice failed', {
+                providerEventId: message.providerEventId,
+                status: noticeResult.status,
+                error: noticeResult.error,
+              })
+            }
+          } catch (err) {
+            log.warn('slack attachment upgrade notice threw', {
+              providerEventId: message.providerEventId,
+              error: err instanceof Error ? err.name : 'unknown_error',
+            })
+          }
+        }
         const handoffSlackMessage = async (
           message: ReaderMessageCommand,
           mentionedTargetBot: boolean,
@@ -1088,6 +1116,9 @@ export function createServer(cfg = config): http.Server {
           answerSlackHandoff(result, ownedKey, 'slack message handoff failed', {
             providerEventId: message.providerEventId,
           })
+          if (!result.ok && result.status === 400 && result.error === 'unsupported_handoff_kind') {
+            void sendSlackAttachmentsUpgradingNotice(message)
+          }
         }
 
         // Branch 1: a message (a payload with message identity). control-api read the
@@ -1269,14 +1300,44 @@ export function createServer(cfg = config): http.Server {
               return
             }
             stage = 'background_message'
-            void handoffTeamsMessageToChannelReader(cfg, auth.teamsTarget, message)
-              .then(result => {
+            const teamsTarget = auth.teamsTarget
+            void handoffTeamsMessageToChannelReader(cfg, teamsTarget, message)
+              .then(async result => {
                 if (!result.ok) {
                   log.warn('teams message handoff failed', {
                     status: result.status,
                     error: result.error,
                     providerEventId: message.providerEventId,
                   })
+                  if (
+                    result.status === 400 &&
+                    result.error === 'unsupported_handoff_kind' &&
+                    message.serviceUrl
+                  ) {
+                    try {
+                      const noticeResult = await sendTeamsTargetMessage(cfg, {
+                        targetId: teamsTarget.targetId,
+                        conversationId: message.providerChannelId,
+                        threadConversationId:
+                          message.providerConversationId ?? message.providerChannelId,
+                        replyToId: message.providerReplyToMessageId ?? message.providerMessageTs,
+                        serviceUrl: message.serviceUrl,
+                        text: ATTACHMENTS_UPGRADING_NOTICE,
+                      })
+                      if (!noticeResult.ok) {
+                        log.warn('teams attachment upgrade notice failed', {
+                          providerEventId: message.providerEventId,
+                          status: noticeResult.status,
+                          error: noticeResult.error,
+                        })
+                      }
+                    } catch (err) {
+                      log.warn('teams attachment upgrade notice threw', {
+                        providerEventId: message.providerEventId,
+                        error: err instanceof Error ? err.name : 'unknown_error',
+                      })
+                    }
+                  }
                 }
               })
               .catch(err => {

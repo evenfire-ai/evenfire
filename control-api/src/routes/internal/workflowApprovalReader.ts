@@ -7,8 +7,12 @@ import {
   requireInternalService,
   requireInternalToken,
 } from '../../middleware/internalServiceAuth.js'
-import { createSlackBotIdentityCache } from '../../services/slackBotIdentityCache.js'
-import { slackAuthTest } from '../../services/slackSharedWorkspaceCheck.js'
+import {
+  SLACK_BOT_USER_ID_MAX_ENTRIES,
+  SLACK_BOT_USER_ID_TTL_MS,
+  createSlackBotUserIdCache,
+  slackAuthTest,
+} from '../../services/slackAuthTest.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -236,6 +240,26 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null
 }
 
+type SlackWebApiAnswer = { ok?: boolean; ts?: string; error?: string }
+
+/**
+ * The JSON object of a Slack Web API answer, or null when the body is not a
+ * JSON object. For a 2xx answer that is a provider answer without Slack's
+ * verdict (a proxy's HTML page, an empty body); the caller answers it as a
+ * failure. For a non-2xx answer the status already says failure, so any error
+ * while reading the body is dropped. Any other error is thrown.
+ */
+async function slackWebApiAnswer(response: Response): Promise<SlackWebApiAnswer | null> {
+  let parsed: unknown
+  try {
+    parsed = await response.json()
+  } catch (err) {
+    if (err instanceof SyntaxError || !response.ok) return null
+    throw err
+  }
+  return asRecord(parsed) as SlackWebApiAnswer | null
+}
+
 function recordString(record: Record<string, unknown> | null, key: string): string | null {
   const value = record?.[key]
   return typeof value === 'string' && value.trim() ? value.trim() : null
@@ -347,6 +371,8 @@ async function fetchTeamsBotAccessToken(params: {
       body,
     }
   )
+  // A body that is not JSON reads as {}: it has no access_token, so the check
+  // below answers the exchange as failed. Dropping the parse error fails closed.
   const tokenBody = (await response.json().catch(() => ({}))) as {
     access_token?: string
     error?: string
@@ -414,8 +440,11 @@ function teamsConversationRepliesInThreads(
 
 export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway): Router {
   const router = Router()
-  // One cache per router, so each app (and each test app) starts empty.
-  const slackBotIdentityCache = createSlackBotIdentityCache()
+  const slackBotUserIds = createSlackBotUserIdCache({
+    ttlMs: SLACK_BOT_USER_ID_TTL_MS,
+    maxEntries: SLACK_BOT_USER_ID_MAX_ENTRIES,
+    authTest: slackAuthTest,
+  })
 
   router.get(
     '/internal/workflow-approval-reader/channel-ref',
@@ -706,31 +735,22 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         }
 
         // The reader accepts only a mention of this target's own bot, so a
-        // request whose handling reads the bot's user id needs it. The id a
-        // successful auth.test returned is kept per bot token for five minutes
-        // (slackBotIdentityCache), so a warm request makes no Slack call and a
-        // token revoked within that window keeps its identity until expiry.
-        // A target whose identity cannot be read and is not cached is
-        // refused; there is no fallback identity.
+        // request whose handling reads the bot's user id needs it. A target
+        // whose identity cannot be read is refused; there is no fallback
+        // identity. The id is read through a cache per bot token (10 minutes,
+        // successful reads only).
         const botToken = decodeSecretString(resolved.secret, 'slack-bot-token')
         if (!botToken) {
           res.status(409).json({ error: 'slack_bot_token_missing' })
           return
         }
-        const cachedBotUserId = slackBotIdentityCache.get(botToken)
-        if (cachedBotUserId) {
-          res.status(200).json({ ...verified, botUserId: cachedBotUserId })
+        const identity = await slackBotUserIds.resolve(botToken)
+        if (!identity.ok) {
+          res
+            .status(502)
+            .json({ error: 'slack_auth_test_failed', providerError: identity.providerError })
           return
         }
-        const identity = await slackAuthTest(botToken)
-        if (!identity.ok || !identity.userId) {
-          res.status(502).json({
-            error: 'slack_auth_test_failed',
-            providerError: identity.ok ? 'missing_user_id' : identity.providerError,
-          })
-          return
-        }
-        slackBotIdentityCache.set(botToken, identity.userId)
         res.status(200).json({ ...verified, botUserId: identity.userId })
       } catch (err) {
         next(err)
@@ -774,15 +794,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_send_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }
@@ -831,15 +847,11 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
             }),
           }
         )
-        const body = (await response.json().catch(() => ({}))) as {
-          ok?: boolean
-          ts?: string
-          error?: string
-        }
-        if (!response.ok || body.ok === false) {
+        const body = await slackWebApiAnswer(response)
+        if (!response.ok || !body || body.ok === false) {
           res.status(502).json({
             error: 'slack_update_failed',
-            providerError: body.error || `http_${response.status}`,
+            providerError: body?.error || `http_${response.status}`,
           })
           return
         }
