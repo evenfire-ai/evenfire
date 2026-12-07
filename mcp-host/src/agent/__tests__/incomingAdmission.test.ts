@@ -711,6 +711,21 @@ const UNSET_CHANNELS: ApprovalConfigSnapshot = {
   hostLoaded: true,
 }
 
+/** A loaded Host whose spec sets no ceiling; the env ceiling is ignored. */
+const NO_CEILING: ApprovalConfigSnapshot = {
+  effective: OPEN_CEILING.effective,
+  hostSpec: {
+    defaultPolicy: 'channel_users',
+    channels: {
+      telegram: { enabled: true, allowModeChange: true },
+      email: { enabled: true, allowModeChange: true },
+      slack: { enabled: true, allowModeChange: true },
+      teams: { enabled: true, allowModeChange: true },
+    },
+  },
+  hostLoaded: true,
+}
+
 /** The Host's answer to an approval-mode text from Telegram, Slack or Teams. */
 function fixedReply(effective: ApprovalMode): string {
   return `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is ${effective}.`
@@ -1017,6 +1032,68 @@ describe('approval mode writers at admission', () => {
       }),
       'allow_all'
     )
+  })
+
+  it('the email mode command reports manual on a Host with no ceiling', async () => {
+    const manager = new ConversationManager()
+    const { admit, spies } = admitWith(manager, NO_CEILING)
+    const response = await admit(
+      message({
+        channelType: 'email',
+        channelId: 'inbox-1',
+        sender: 'mail-user@example.test',
+        messageId: 'msg-email-no-ceiling',
+        content: 'approval-mode allow-all',
+      })
+    )
+    expect(spies.dispatch).not.toHaveBeenCalled()
+    expect(response).toMatchObject({
+      success: true,
+      response: 'Approval mode is allow_all. Effective mode is manual.',
+    })
+    // Witness: the switch is on, so the command stored the raise.
+    expect(
+      manager.getSessionByKey(
+        serializeSessionKey({
+          userId: 'mail-user@example.test',
+          channelType: 'email',
+          channelId: 'inbox-1',
+          threadId: 'chat-1',
+        })
+      )?.approval_mode
+    ).toBe('allow_all')
+  })
+
+  it('the first rpc message logs ceiling manual on a Host with no ceiling', async () => {
+    const manager = new ConversationManager()
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const key = serializeSessionKey({
+      userId: 'user-1',
+      channelType: 'rpc',
+      channelId: 'agent-1',
+      threadId: 'chat-1',
+    })
+    const { admit, spies } = admitWith(manager, NO_CEILING)
+    try {
+      const response = await admit(message({ approvalMode: 'allow_all' }))
+      expect(response).toMatchObject({ success: true })
+      expect(spies.dispatch).toHaveBeenCalledTimes(1)
+      const conv = manager.getSessionByKey(key)
+      expect(conv?.approval_mode).toBe('allow_all')
+      expect(conv?.last_effective_approval_mode).toBe('manual')
+      const l1 = l1Calls(info as unknown as Mock)
+      expect(l1).toHaveLength(1)
+      expect(l1[0]?.[0]).toMatchObject({
+        event: 'L1',
+        writer: 'first_message',
+        requested: 'allow_all',
+        ceiling: 'manual',
+        channelCap: 'allow_all',
+        effectiveApprovalMode: 'manual',
+      })
+    } finally {
+      info.mockRestore()
+    }
   })
 
   it('stores manual when allowModeChange is false', async () => {

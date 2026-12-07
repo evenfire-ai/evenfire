@@ -539,7 +539,7 @@ describe('the classifier gap cannot reach or skip the fixed-channel branches', (
       const inputs: ApprovalModeInputs = {
         storedMode: () => requestedApprovalMode('slack', 'manual'),
         ceiling: () => {
-          const ceiling = readModeCeiling(real.snapshot)
+          const ceiling = readModeCeiling(real.snapshot, 'slack')
           outcome.ceilingReads.push(ceiling)
           return ceiling
         },

@@ -133,6 +133,8 @@ interface DriveOptions {
   shellClassifier?: ShellClassifierCaller
   usageReporter?: UsageReporter
   usageStaticContext?: AdapterStaticContext
+  /** A loaded Host with no `spec.approval`: the policy is the env policy only. */
+  noHostSpec?: boolean
 }
 
 interface DriveResult {
@@ -234,7 +236,7 @@ async function drive(options: DriveOptions): Promise<DriveResult> {
     approvalConfig: holder.policy,
     approvalConfigProvider: () => ({
       effective: holder.policy,
-      hostSpec: holder.policy,
+      hostSpec: options.noHostSpec ? undefined : holder.policy,
       hostLoaded: true,
     }),
     guardrailsConfig: options.guardrails,
@@ -1729,3 +1731,47 @@ async function driveUnavailable(): Promise<DriveResult> {
     holder: { policy: host },
   }
 }
+
+describe('a loaded Host with no spec.approval', () => {
+  it('an rpc session that stored allow_all asks on a Host with no ceiling', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    try {
+      // zach88's repro: the env policy forces shell_exec (cause admin_forced),
+      // and its allow_all ceiling is ignored because the Host spec is absent.
+      const rpc = await drive({
+        mode: 'allow_all',
+        channelType: 'rpc',
+        noHostSpec: true,
+        tools: { shell_exec: true },
+        calls: [shell('sh-no-ceiling-rpc', 'printf admission-ok')],
+      })
+      // M1: an as_produced card, not the exact-invocation card of M2.
+      expect(rpc.approval).toMatchObject({
+        tool_name: 'shell_exec',
+        authorization_scope: 'turn_tools',
+      })
+      expect(rpc.completed).toBe(false)
+      expect(rpc.classifyCalls).toBe(0)
+      expect(rpc.conversation.approval_mode).toBe('allow_all')
+      expect(rpc.conversation.last_effective_approval_mode).toBe('manual')
+      expect(infoEvents(info, 'L4')).toEqual([])
+
+      // Witness: a Slack session on the same Host runs the same call (X1).
+      const slack = await drive({
+        mode: 'manual',
+        channelType: 'slack',
+        noHostSpec: true,
+        tools: { shell_exec: true },
+        calls: [shell('sh-no-ceiling-slack', 'printf admission-ok')],
+      })
+      expect(slack.approval).toBeUndefined()
+      expect(slack.completed).toBe(true)
+      expect(slack.classifyCalls).toBe(0)
+      expect(infoEvents(info, 'L4')).toEqual([
+        expect.objectContaining({ tool: 'shell_exec', cause: 'admin_forced', mode: 'allow_all' }),
+      ])
+    } finally {
+      info.mockRestore()
+    }
+  })
+})

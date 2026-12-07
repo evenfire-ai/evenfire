@@ -17,7 +17,8 @@ export type ApprovalMode = 'manual' | 'auto' | 'allow_all'
  * notifications do.
  *
  * `hostLoaded` is true once the Host CR was read, and in dev mode, where the
- * env config is the source. Until then the ceiling reads manual.
+ * env config is the source. Until then the ceiling reads manual. Once it is
+ * true, an absent ceiling reads per channel (`readModeCeiling`).
  */
 export interface ApprovalConfigSnapshot {
   effective: ApprovalConfig | undefined
@@ -52,17 +53,29 @@ export function normalizeApprovalMode(value: unknown): ApprovalMode {
 /**
  * Ceiling from `hostSpec` only; an env-only policy does not set it. On a
  * loaded Host an absent `modeCeiling` (or an absent `spec.approval`) reads
- * allow_all. A Host not read yet, a `hostSpec` that is not an object, and a
- * present value that is not a mode read manual.
+ * per channel: allow_all for a Telegram, Slack or Teams session, manual for
+ * every other channel and for a session with no channel type. A Host not
+ * read yet, a `hostSpec` that is not an object, and a present value that is
+ * not a mode read manual for every channel.
  */
-export function readModeCeiling(snapshot: ApprovalConfigSnapshot): ApprovalMode {
+export function readModeCeiling(
+  snapshot: ApprovalConfigSnapshot,
+  channelType: string | undefined
+): ApprovalMode {
   if (!snapshot.hostLoaded) return 'manual'
   // A dev-mode env config can carry anything. Read as unknown.
   const hostSpec: unknown = snapshot.hostSpec
-  if (hostSpec === undefined) return 'allow_all'
+  if (hostSpec === undefined) return absentCeiling(channelType)
   if (!isPlainObject(hostSpec)) return 'manual'
-  if (hostSpec.modeCeiling === undefined) return 'allow_all'
+  if (hostSpec.modeCeiling === undefined) return absentCeiling(channelType)
   return normalizeApprovalMode(hostSpec.modeCeiling)
+}
+
+/** The ceiling a loaded Host with no `modeCeiling` gives a session. */
+function absentCeiling(channelType: string | undefined): ApprovalMode {
+  return channelType !== undefined && FIXED_MODE_CHANNEL_TYPES.has(channelType)
+    ? 'allow_all'
+    : 'manual'
 }
 
 /**
