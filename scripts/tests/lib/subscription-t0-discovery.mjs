@@ -1,4 +1,4 @@
-import { lstatSync, readdirSync, readFileSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -243,8 +243,13 @@ function verifyOtherConsumer(root, file, lane) {
     ) return undefined
     return `${ciPath}#control-api-migration (realPostgres filter); ${configPath}`
   }
-  if (!new RegExp(`^\\s*- ${service}\\s*$`, 'm').test(ci) || !ci.includes('npm test')) return undefined
-  return `${ciPath}#test (${service}); ${configPath}`
+  if (new RegExp(`^\\s*- ${service}\\s*$`, 'm').test(ci) && ci.includes('npm test')) {
+    return `${ciPath}#test (${service}); ${configPath}`
+  }
+  if (ci.includes(`    name: Test shard (${service} `) && ci.includes('npm test -- --shard=')) {
+    return `${ciPath}#${service}-shards; ${configPath}`
+  }
+  return undefined
 }
 
 const nodeTestRunner = 'scripts/tests/run-node-test-files.mjs'
@@ -357,7 +362,21 @@ export function auditSubscriptionDiscovery(provider, root, registered) {
   return { provider, roots, candidates: candidates.sort((a, b) => a.file.localeCompare(b.file)), violations }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+function invokedAsMain() {
+  if (!process.argv[1]) return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+  } catch (error) {
+    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (invokedAsMain()) {
   const [provider, root, registryFile, outputMode] = process.argv.slice(2)
   if (!provider || !root || !registryFile || (outputMode && outputMode !== '--json')) {
     console.error('usage: subscription-t0-discovery.mjs <grok|codex> <root> <registered-file> [--json]')

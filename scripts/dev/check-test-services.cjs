@@ -96,15 +96,45 @@ function checkServices(workflow, localServices) {
   }
   if (lists.length !== 1) throw new Error('Expected one literal CI service matrix')
   const services = lists[0]
+  const sharded = shardedServices(workflow, services)
+  const covered = [...services, ...sharded]
   for (const [label, entries] of [['CI', services], ['Makefile', localServices]]) {
     if (new Set(entries).size !== entries.length) throw new Error(`${label} contains duplicate services`)
   }
-  const missing = services.filter((service) => !localServices.includes(service))
-  const extra = localServices.filter((service) => !services.includes(service))
+  const missing = covered.filter((service) => !localServices.includes(service))
+  const extra = localServices.filter((service) => !covered.includes(service))
   if (missing.length || extra.length) {
     throw new Error(`Test service drift: missing from Makefile: ${missing.join(', ') || 'none'}; absent from CI: ${extra.join(', ') || 'none'}`)
   }
-  return services.length
+  return covered.length
+}
+
+// A sharded service leaves the matrix and is covered by two jobs whose name
+// lines are matched as exact literals: a gate and a shard job. Both must exist
+// exactly once, and the service must not also stay in the matrix.
+function shardedServices(workflow, matrixServices) {
+  const name = '([a-z0-9][a-z0-9/-]*)'
+  const gateLine = new RegExp(`^    name: Build / test / typecheck \\(${name}\\)$`, 'gm')
+  const shardLine = new RegExp(
+    `^    name: Test shard \\(${name} \\$\\{\\{ matrix\\.shard \\}\\}/\\$\\{\\{ strategy\\.job-total \\}\\}\\)$`,
+    'gm'
+  )
+  const collect = (pattern) => [...workflow.matchAll(pattern)].map((match) => match[1])
+  const gates = collect(gateLine)
+  const shards = collect(shardLine)
+  for (const entries of [gates, shards]) {
+    const duplicate = entries.find((service, index) => entries.indexOf(service) !== index)
+    if (duplicate) throw new Error(`Duplicate sharded test service job: ${duplicate}`)
+  }
+  const unpaired = [...new Set([...gates, ...shards])].filter(
+    (service) => !gates.includes(service) || !shards.includes(service)
+  )
+  if (unpaired.length) {
+    throw new Error(`Sharded test service without its shard and gate jobs: ${unpaired.join(', ')}`)
+  }
+  const overlap = gates.filter((service) => matrixServices.includes(service))
+  if (overlap.length) throw new Error(`Sharded test service also in the CI matrix: ${overlap.join(', ')}`)
+  return gates
 }
 
 if (require.main === module) {
