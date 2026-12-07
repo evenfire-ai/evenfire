@@ -117,7 +117,7 @@ describe('post-approval long-running task (Bug A regression — issue #296)', ()
         notification: 'Tool `mcp-x__execute` requires approval. Reply /approve or /deny.',
       },
     })
-    await reader.handleMessages([makeMessage('do a long analysis')], 'await')
+    await reader.handleMessages([makeMessage('do a long analysis')])
     const stream = streamCalls[0]
     stream.fireSuspended({
       taskId: 'task-long-1',
@@ -128,7 +128,7 @@ describe('post-approval long-running task (Bug A regression — issue #296)', ()
     await vi.advanceTimersByTimeAsync(20)
 
     // User approves
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve-long')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve-long')])
     expect(sentReplies.some(r => r.content.includes('Approved'))).toBe(true)
 
     // Simulate 10 minutes of post-approval work — far past the old 4-min cap.

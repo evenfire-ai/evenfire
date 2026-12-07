@@ -118,7 +118,7 @@ describe('post-approval progress feedback (Bug B regression)', () => {
     })
 
     // 1. User sends the message; SSE stream is created.
-    await reader.handleMessages([makeMessage('research best AI tokens')], 'await')
+    await reader.handleMessages([makeMessage('research best AI tokens')])
     expect(streamCalls).toHaveLength(1)
     const stream = streamCalls[0]
     expect(stream.taskId).toBe('task-bug-b')
@@ -138,7 +138,7 @@ describe('post-approval progress feedback (Bug B regression)', () => {
     // 3. User replies /approve. handleApprovalCommand sends the approval and
     //    the "Approved." reply, then returns. Stream stays open.
     rpcClient.getTaskResult.mockClear() // Reset so later assertions on terminal-fetch are clear.
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve')])
     expect(rpcClient.sendApproval).toHaveBeenCalledWith(
       '516801777',
       'approval-bug-b-1',

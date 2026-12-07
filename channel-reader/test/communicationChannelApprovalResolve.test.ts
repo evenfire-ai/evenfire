@@ -38,25 +38,22 @@ describe('CommunicationChannel approval resolution path', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages(
-      [
-        {
-          ...makeMessage('/approve ' + approvalRequestId),
-          providerIdentity: {
-            medium: 'telegram',
-            providerUserId: '123456',
-            providerWorkspaceId: null,
-            providerChannelId: 'telegram-chat-1',
-            providerEventId: 'telegram:telegram-chat-1:callback:callback-approve-1',
-          },
-          rawData: {
-            telegramCallbackApprovalRequestId: approvalRequestId,
-            telegramCallbackDecision: 'approve',
-          },
+    await reader.handleMessages([
+      {
+        ...makeMessage('/approve ' + approvalRequestId),
+        providerIdentity: {
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerWorkspaceId: null,
+          providerChannelId: 'telegram-chat-1',
+          providerEventId: 'telegram:telegram-chat-1:callback:callback-approve-1',
         },
-      ],
-      'await'
-    )
+        rawData: {
+          telegramCallbackApprovalRequestId: approvalRequestId,
+          telegramCallbackDecision: 'approve',
+        },
+      },
+    ])
 
     expect(rpcClient.resolveWorkflowApproval).not.toHaveBeenCalled()
     expect(rpcClient.sendWorkflowApprovalDecision).toHaveBeenCalledWith({
@@ -113,7 +110,7 @@ describe('CommunicationChannel approval resolution path', () => {
     })
 
     await reader.pollCycle()
-    await reader.handleMessages([makeMessage('/approve due-diligence')], 'await')
+    await reader.handleMessages([makeMessage('/approve due-diligence')])
 
     expect(rpcClient.sendWorkflowApprovalDecision).toHaveBeenCalledWith({
       approvalRequestId,
@@ -149,7 +146,7 @@ describe('CommunicationChannel approval resolution path', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('/approve due-diligence')], 'await')
+    await reader.handleMessages([makeMessage('/approve due-diligence')])
 
     expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledWith({
       recipeName: 'due-diligence',
@@ -238,7 +235,7 @@ describe('CommunicationChannel approval resolution path', () => {
     })
 
     await reader.pollCycle()
-    await reader.handleMessages([makeMessage('/approve due-diligence')], 'await')
+    await reader.handleMessages([makeMessage('/approve due-diligence')])
 
     expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledWith({
       recipeName: 'due-diligence',
@@ -288,7 +285,7 @@ describe('CommunicationChannel approval resolution path', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('/approve due-diligence')], 'await')
+    await reader.handleMessages([makeMessage('/approve due-diligence')])
 
     expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledWith(
       expect.objectContaining({ recipeName: 'due-diligence' })

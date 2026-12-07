@@ -117,7 +117,7 @@ describe('post-approval terminal fallback', () => {
       },
     })
 
-    await reader.handleMessages([makeMessage('Research current NBA roster')], 'await')
+    await reader.handleMessages([makeMessage('Research current NBA roster')])
     const stream = streamCalls[0]
     stream.fireSuspended({
       taskId: 'task-terminal-pending',
@@ -127,7 +127,7 @@ describe('post-approval terminal fallback', () => {
     })
     await vi.advanceTimersByTimeAsync(20)
 
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve-terminal-pending')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve-terminal-pending')])
     expect(sentReplies).toContain('Approved `HTTP · http_request`. Processing...')
 
     rpcClient.getTaskResult
@@ -189,7 +189,7 @@ describe('post-approval terminal fallback', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('Summarize public market news')], 'await')
+    await reader.handleMessages([makeMessage('Summarize public market news')])
     const stream = streamCalls[0]
     rpcClient.getTaskResult
       .mockResolvedValueOnce({

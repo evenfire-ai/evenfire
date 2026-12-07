@@ -116,7 +116,7 @@ describe('multi-approval flow (issue #296 bonus regression)', () => {
         notification: 'Tool A requires approval. Reply /approve or /deny.',
       },
     })
-    await reader.handleMessages([makeMessage('multi-step task')], 'await')
+    await reader.handleMessages([makeMessage('multi-step task')])
     const stream = streamCalls[0]
     stream.fireSuspended({
       taskId: 'task-multi-1',
@@ -127,7 +127,7 @@ describe('multi-approval flow (issue #296 bonus regression)', () => {
     await new Promise(r => setTimeout(r, 20))
 
     // 2. First /approve.
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve-A')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve-A')])
     expect(rpcClient.sendApproval).toHaveBeenNthCalledWith(
       1,
       '516801777',
@@ -160,7 +160,7 @@ describe('multi-approval flow (issue #296 bonus regression)', () => {
     expect(editedContents).toContain('Tool B requires approval. Reply /approve or /deny.')
 
     // 4. Second /approve.
-    await reader.handleMessages([makeMessage('/approve', 'msg-approve-B')], 'await')
+    await reader.handleMessages([makeMessage('/approve', 'msg-approve-B')])
     expect(rpcClient.sendApproval).toHaveBeenNthCalledWith(
       2,
       '516801777',

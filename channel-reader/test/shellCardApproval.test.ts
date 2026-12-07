@@ -129,7 +129,7 @@ describe('shell card approval handler', () => {
     })
     const source = channel === 'slack' ? slackMessage('pwd') : makeMessage('pwd')
 
-    await reader.handleMessages([source], 'await')
+    await reader.handleMessages([source])
     const action = callbackValues(sent.at(-1)?.options).find(value =>
       value.startsWith(`tool:${code}:`)
     )
@@ -139,7 +139,7 @@ describe('shell card approval handler', () => {
       channel === 'slack'
         ? slackMessage(action!, '1710000000.000011')
         : { ...makeMessage(action!), messageId: `choice-${code}` }
-    await reader.handleMessages([decision], 'await')
+    await reader.handleMessages([decision])
 
     expect(rpc.sendApproval).toHaveBeenCalledWith(
       channel === 'slack' ? 'U123' : '123456',
@@ -173,19 +173,16 @@ describe('shell card approval handler', () => {
       channels: [],
       sleep: async () => undefined,
     })
-    await reader.handleMessages(
-      [
-        {
-          channelType: 'teams',
-          channelId: '19:channel@thread.tacv2',
-          sender: 'teams-user',
-          content: 'pwd',
-          timestamp: new Date('2026-05-12T12:00:00.000Z'),
-          messageId: 'teams-msg-1',
-        },
-      ],
-      'await'
-    )
+    await reader.handleMessages([
+      {
+        channelType: 'teams',
+        channelId: '19:channel@thread.tacv2',
+        sender: 'teams-user',
+        content: 'pwd',
+        timestamp: new Date('2026-05-12T12:00:00.000Z'),
+        messageId: 'teams-msg-1',
+      },
+    ])
     const values = callbackValues(sent.at(-1)?.options)
     expect(values.some(value => value.startsWith('tool:a:'))).toBe(true)
     expect(values.some(value => value.startsWith('tool:c:'))).toBe(true)
@@ -222,7 +219,7 @@ describe('shell card approval handler', () => {
         channels: [],
         sleep: async () => undefined,
       })
-      await reader.handleMessages([slackMessage('pwd', '1710000000.000040')], 'await')
+      await reader.handleMessages([slackMessage('pwd', '1710000000.000040')])
       const section = sent.at(-1)?.options?.slackBlocks?.find(block => block.type === 'section')
       expect(section?.type === 'section' ? section.text : undefined).toEqual({
         type: 'plain_text',
@@ -248,7 +245,7 @@ describe('shell card approval handler', () => {
     })
     const source = slackMessage(`tool:q:${unknownActionCode}`)
 
-    await reader.handleMessages([source], 'await')
+    await reader.handleMessages([source])
 
     // Liveness: the message reached the provider gate, upstream of the code parse.
     expect(authorizeProviderMessage).toHaveBeenCalledWith(source.providerIdentity)
@@ -290,7 +287,7 @@ describe('shell card approval handler', () => {
       const source =
         channel === 'slack' ? slackMessage('pwd', '1710000000.000020') : makeMessage('pwd')
 
-      await reader.handleMessages([source], 'await')
+      await reader.handleMessages([source])
       streamCalls[0]!.fireSuspended({
         taskId: `task-flag-${channel}`,
         requestId: `approval-flag-${channel}`,
@@ -356,7 +353,7 @@ describe('shell card approval handler', () => {
           ? slackMessage('pwd', `1710000000.00003${scenario.length}`)
           : makeMessage(`pwd ${scenario}`)
 
-      await reader.handleMessages([source], 'await')
+      await reader.handleMessages([source])
       streamCalls[0]!.fireSuspended({
         taskId,
         requestId: `approval-${taskId}`,

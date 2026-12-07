@@ -120,7 +120,7 @@ describe('issue #581 — task_not_found_or_expired reconciliation', () => {
       response: 'Here is the answer that already existed.',
     })
 
-    await reader.handleMessages([makeMessage('estás vivo?')], 'await')
+    await reader.handleMessages([makeMessage('estás vivo?')])
     const stream = streamCalls[0]!
     await stream.fireError('task_not_found_or_expired')
 
@@ -153,7 +153,7 @@ describe('issue #581 — task_not_found_or_expired reconciliation', () => {
         response: 'Delivered by polling fallback.',
       })
 
-    await reader.handleMessages([makeMessage('busca noticias')], 'await')
+    await reader.handleMessages([makeMessage('busca noticias')])
     const stream = streamCalls[0]!
     await stream.fireError('task_not_found_or_expired')
     await vi.advanceTimersByTimeAsync(20)
@@ -188,7 +188,7 @@ describe('issue #581 — task_not_found_or_expired reconciliation', () => {
         response: 'Delivered after the reconcile fetch failed.',
       })
 
-    await reader.handleMessages([makeMessage('dame un resumen')], 'await')
+    await reader.handleMessages([makeMessage('dame un resumen')])
     const stream = streamCalls[0]!
     await stream.fireError('task_not_found_or_expired')
     await vi.advanceTimersByTimeAsync(20)
@@ -214,7 +214,7 @@ describe('issue #581 — task_not_found_or_expired reconciliation', () => {
       sleep: async () => undefined,
     })
 
-    await reader.handleMessages([makeMessage('hola')], 'await')
+    await reader.handleMessages([makeMessage('hola')])
     const stream = streamCalls[0]!
     await stream.fireError('ECONNRESET')
 
