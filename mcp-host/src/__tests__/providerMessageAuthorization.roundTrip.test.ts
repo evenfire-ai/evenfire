@@ -44,6 +44,7 @@ function recordedAnswer(name: string): RecordedResolveAnswer {
 }
 
 const RESOLVE_PATH = '/api/v1/workflow-approval-mediums/resolve'
+const CONTROL_TOKEN = 'fixture-workflow-control-token'
 
 const identity: ProviderIdentity = {
   medium: 'slack',
@@ -108,7 +109,7 @@ describe('provider message authorization over the recorded resolve answers', () 
     for (const key of ENV_KEYS) savedEnv[key] = process.env[key]
     const { port } = server.address() as AddressInfo
     process.env.MCP_HOST_GATEWAY_URL = `http://127.0.0.1:${port}`
-    process.env.MCP_HOST_WORKFLOW_CONTROL_TOKEN = 'fixture-workflow-control-token'
+    process.env.MCP_HOST_WORKFLOW_CONTROL_TOKEN = CONTROL_TOKEN
     process.env.MCP_HOST_RUNTIME_AUTH_STATE_DIR = stateDir
     delete process.env.MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE
     delete process.env.MCP_HOST_RUNTIME_ACCESS_TOKEN
@@ -134,7 +135,7 @@ describe('provider message authorization over the recorded resolve answers', () 
     expect(resolveRequests).toHaveLength(1)
     expect(resolveRequests[0]).toMatchObject({
       method: 'POST',
-      authorization: 'Bearer fixture-workflow-control-token',
+      authorization: `Bearer ${CONTROL_TOKEN}`,
       body: {
         providerIdentity: {
           medium: 'slack',
