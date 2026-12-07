@@ -134,7 +134,6 @@ describe('createProgressStream', () => {
         `event: suspended\ndata: ${JSON.stringify({
           taskId: 't2',
           requestId: 'r2',
-          toolName: 'mcp-x__do',
           displayName: 'Do thing',
           reason: 'approval_required',
         })}\n\n`,
@@ -172,7 +171,7 @@ describe('createProgressStream', () => {
     )
 
     expect(onSuspended).toHaveBeenCalledWith(
-      expect.objectContaining({ taskId: 't2', requestId: 'r2', toolName: 'mcp-x__do' })
+      expect.objectContaining({ taskId: 't2', requestId: 'r2', displayName: 'Do thing' })
     )
     expect(onProgress).toHaveBeenCalled()
     expect(onTerminal).not.toHaveBeenCalled()
@@ -185,7 +184,6 @@ describe('createProgressStream', () => {
         `event: suspended\ndata: ${JSON.stringify({
           taskId: 't3',
           requestId: 'r3a',
-          toolName: 'mcp-x__do',
           displayName: 'Do thing',
           reason: 'approval_required',
         })}\n\n`,
@@ -201,7 +199,6 @@ describe('createProgressStream', () => {
         `event: suspended\ndata: ${JSON.stringify({
           taskId: 't3',
           requestId: 'r3b',
-          toolName: 'mcp-x__do2',
           displayName: 'Do thing 2',
           reason: 'approval_required',
         })}\n\n`,
@@ -281,5 +278,38 @@ describe('createProgressStream', () => {
 
     expect(onError).toHaveBeenCalledWith('task_not_found_or_expired')
     expect(onTerminal).not.toHaveBeenCalled()
+  })
+
+  it('reports llm and tool heartbeats as activity without progress', async () => {
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValue(
+        makeSseResponse([
+          `event: llm_in_progress\ndata: ${JSON.stringify({ taskId: 't-beat' })}\n\n`,
+          `event: tool_progress\ndata: ${JSON.stringify({ taskId: 't-beat', toolCallId: 'c1' })}\n\n`,
+        ])
+      ) as unknown as typeof fetch
+
+    const onProgress = vi.fn()
+    const onActivity = vi.fn()
+    const onTerminal = vi.fn()
+    const onError = vi.fn()
+    const stream = createProgressStream({
+      mcpHostUrl: 'http://mcp-host.test',
+      taskId: 't-beat',
+      onProgress,
+      onActivity,
+      onSuspended: vi.fn(),
+      onTerminal,
+      onError,
+    })
+
+    await waitForCondition(() => onActivity.mock.calls.length >= 2)
+
+    expect(onActivity).toHaveBeenCalledTimes(2)
+    expect(onProgress).not.toHaveBeenCalled()
+    expect(onTerminal).not.toHaveBeenCalled()
+    expect(onError).not.toHaveBeenCalled()
+    expect(stream.steps).toEqual([])
   })
 })

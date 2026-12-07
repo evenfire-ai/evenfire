@@ -190,6 +190,9 @@ const wrappedUriArb = fc
     fc.constantFrom(RID, RID.toUpperCase(), MIXED_RID, OTHER_RID, 'abc')
   )
   .map(([scheme, drive, rid]) => ({
+    scheme,
+    drive,
+    rid,
     raw: `${scheme}${drive}/${rid}`,
     uri: `gfs://${drive}/${rid.toLowerCase()}`,
     traits: [
@@ -205,7 +208,7 @@ const uriParamArb = fc
       encoding === 'encoded'
         ? encodeURIComponent(wrapped.raw)
         : encoding === 'colon-only'
-          ? wrapped.raw.replace(':', '%3A')
+          ? `${wrapped.scheme.slice(0, -3)}%3A//${wrapped.drive}/${wrapped.rid}`
           : wrapped.raw,
     traits: encoding === 'unencoded' ? [...wrapped.traits, 'unencoded-uri'] : wrapped.traits,
   }))
