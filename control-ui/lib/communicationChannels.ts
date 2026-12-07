@@ -77,9 +77,12 @@ export type CommunicationChannelCredentialsBadge = {
 /**
  * What the reader's credentials look like for one channel, read from the first
  * `SecretResolved` condition host-context-controller stored on it. The title is
- * the condition's own message. A combination host-context-controller does not
- * write (another reason, or status `Unknown`) is shown as `Unknown` rather than
- * as a state the controller never claimed.
+ * the condition's own message. `False` shows `Missing Secret` for reason
+ * `SecretNotFound` and `Reader access failed` for any other reason (the
+ * controller writes only `ReaderAccessNotGranted` there). `True` shows
+ * `Credentials ready` for `SecretFound` and `No credentials Secret` for
+ * `NoSecretRef`. No condition, status `Unknown`, or `True` with another reason
+ * shows `Unknown`.
  */
 export function communicationChannelCredentialsBadge(
   conditions: CommunicationChannelCondition[] | undefined
