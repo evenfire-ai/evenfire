@@ -383,10 +383,10 @@ export function purgeStaleSdkNotifications(userId: string): void {
  * Deletes the user's notification preferences row so every run starts from the
  * same state. Without a row the user has not opted in: the SDK claim requires
  * unp.channel_fallback_enabled IS TRUE, so plugin notifications are not sent to
- * an external channel until the user turns the fallback on. Routing then falls
- * back to the user's most recently verified active account, which is the single
- * verified Telegram account these suites enroll. Suites that exercise the
- * channel fallback call enableChannelFallback after this reset.
+ * an external channel until the user turns the fallback on. These suites enroll
+ * a single verified Telegram account, and with no stored preference the delivery
+ * goes to it. Suites that exercise the channel fallback call
+ * enableChannelFallback after this reset.
  */
 export function resetUserNotificationPreferences(userId: string): void {
   profilesSql(`
@@ -397,10 +397,10 @@ export function resetUserNotificationPreferences(userId: string): void {
 
 /**
  * Turns the plugin notification channel fallback on for the signed-in user
- * through the product endpoint, the way the Desktop and Profile UI controls do:
- * a full PUT that carries the opt-in marker (channelFallbackOptIn: true), which
- * the server requires to turn a stored false, or a missing row, into true.
- * preferredMedium null keeps routing on the most recently verified account.
+ * through the product endpoint, with a PUT that carries the opt-in marker
+ * (channelFallbackOptIn: true), which the server requires to turn a stored
+ * false, or a missing row, into true. preferredMedium null stores no preferred
+ * medium.
  */
 export async function enableChannelFallback(sessionToken: string, userId: string): Promise<void> {
   const response = await apiRequest(

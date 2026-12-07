@@ -162,8 +162,8 @@ test.describe('Plugin Workload SDK notifications', () => {
         ensureUserCanAccessAgent(userId, HOST_REF)
         // Precondition: channel fallback must be enabled for this user. Clear any
         // stale preferences row, then opt in through the product PUT (the
-        // fallback is off without a row). With no preferred medium or account,
-        // routing resolves to the most recently verified Telegram account.
+        // fallback is off without a row). The user has one verified Telegram
+        // account and no stored preference, so the delivery goes to it.
         resetUserNotificationPreferences(userId)
         await enableChannelFallback(login.userToken, userId)
         // Isolation: drop any non-terminal SDK deliveries a prior run left

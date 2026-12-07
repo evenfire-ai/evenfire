@@ -74,3 +74,38 @@ it('reports the fallback as off when signed out', async () => {
   )
   expect(api.get).toHaveBeenCalledTimes(1)
 })
+
+it.each([
+  { reason: '409', error: new Error('409 Conflict: channel_fallback_opt_in_required') },
+  { reason: '400', error: new Error('400 Bad Request: preferred_medium_not_verified') },
+  { reason: 'network', error: new TypeError('fetch failed') },
+])('a failed save shows the error and keeps the held preferences: $reason', async ({ error }) => {
+  const loaded: UserNotificationPreferences = {
+    preferredMedium: 'telegram',
+    channelFallbackEnabled: false,
+    verifiedMedia: ['slack', 'telegram'],
+  }
+  const api = installNotificationPreferences(async () => loaded)
+  api.update.mockRejectedValue(error)
+  const pushToast = vi.fn()
+
+  const { result } = renderHook(() =>
+    useChannelNotificationPreferencesController({ isAuthenticated: true, pushToast })
+  )
+  await waitFor(() => expect(result.current.channelNotificationPreferences).toStrictEqual(loaded))
+  expect(result.current.channelNotificationPreferencesLoading).toBe(false)
+
+  await act(async () => {
+    await result.current.saveChannelNotificationPreferences({ preferredMedium: 'slack' })
+  })
+
+  expect(api.update).toHaveBeenCalledTimes(1)
+  expect(api.update).toHaveBeenCalledWith({ preferredMedium: 'slack' })
+  expect(pushToast).toHaveBeenCalledTimes(1)
+  expect(pushToast).toHaveBeenCalledWith(
+    `Failed to save channel notification preferences: ${error.message}`,
+    'error'
+  )
+  expect(result.current.channelNotificationPreferences).toStrictEqual(loaded)
+  expect(result.current.channelNotificationPreferencesSaving).toBe(false)
+})

@@ -1,7 +1,9 @@
 /**
  * `notificationPreferences:update` rebuilds the renderer payload before it
- * reaches AppService. The channel fallback opt-in marker must survive that
- * copy when the renderer sends `true`, and must not appear otherwise.
+ * reaches AppService. The copy keeps only the preference fields the payload
+ * names, so an absent field stays absent and keeps its stored value on the
+ * server. The channel fallback opt-in marker must survive that copy when the
+ * renderer sends `true`, and must not appear otherwise.
  */
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AppService } from '../appService.js'
@@ -89,5 +91,17 @@ describe('notificationPreferences:update', () => {
       preferredMedium: 'slack',
       channelFallbackEnabled: true,
     })
+  })
+
+  it.each([
+    { payload: { preferredMedium: null } },
+    { payload: { preferredMedium: 'telegram' } },
+    { payload: { channelFallbackEnabled: false } },
+    { payload: { channelFallbackEnabled: true, channelFallbackOptIn: true } },
+    { payload: { preferredMedium: 'slack', channelFallbackEnabled: false } },
+  ])('forwards only the fields present in the payload: $payload', async ({ payload }) => {
+    await expect(call('notificationPreferences:update', payload)).resolves.toEqual(savedPreferences)
+    expect(service.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    expect(service.updateNotificationPreferences.mock.calls[0]![0]).toStrictEqual(payload)
   })
 })

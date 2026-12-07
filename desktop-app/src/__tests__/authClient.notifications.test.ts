@@ -55,6 +55,30 @@ describe('AuthClient.updateNotificationPreferences', () => {
       channelFallbackOptIn: true,
     })
   })
+
+  it('sends a partial preferences body unchanged', async () => {
+    const saved = { preferredMedium: 'telegram', channelFallbackEnabled: true, verifiedMedia: [] }
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      statusText: 'OK',
+      headers: new Headers(),
+      text: async () => JSON.stringify(saved),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      new AuthClient().updateNotificationPreferences('session-token', {
+        preferredMedium: 'telegram',
+      })
+    ).resolves.toEqual(saved)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [requestUrl, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(requestUrl).toBe('http://rest/api/v1/me/notification-preferences')
+    expect(init.method).toBe('PUT')
+    expect(JSON.parse(String(init.body))).toStrictEqual({ preferredMedium: 'telegram' })
+  })
 })
 
 describe('AuthClient.openWorkflowNotificationStream', () => {
