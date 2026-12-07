@@ -70,7 +70,7 @@ Example policy JSON:
 }
 ```
 
-In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has ceiling `allow_all` and default channel switches, so Telegram, Slack and Teams sessions run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it lowers the ceiling, brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
+In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it lowers the ceiling, brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
 
 `defaultPolicy` values (Host CRD / runtime):
 
@@ -173,25 +173,27 @@ otherwise asks on every call. A guardrail `deny` still blocks in every mode.
 
 `Host.spec.approval.modeCeiling` is `manual`, `auto`, or `allow_all`. On a
 Host that mcp-host has read, absent (or no `spec.approval`) means
-`allow_all`. Any other value means `manual`, and so does a Host that mcp-host
-has not read yet. mcp-host reads it from the Host CR only.
+`allow_all` for Telegram, Slack and Microsoft Teams sessions and `manual` for
+Desktop, email and every other session. Any other value means `manual`, and so
+does a Host that mcp-host has not read yet. mcp-host reads it from the Host CR only.
 The same field in `CLERUM_APPROVAL_CONFIG` is not a live control, except in
 dev mode.
 
-Upgrading mcp-host to the version that reads an absent ceiling as
-`allow_all` raises every Host with no ceiling: Desktop sessions that stored
-`auto` or `allow_all` run at it, email sessions that stored a raise run at it
-up to their cap, and every Telegram, Slack and Teams session runs at
-`allow_all` up to its cap, including one that stored a mode with the old
-`approval-mode` command. Apply the Host CRD first, then set `modeCeiling` on
-every Host that must stay below `allow_all`, before the upgrade.
+The upgrade raises Telegram, Slack and Teams sessions on a Host with no
+ceiling to `allow_all`, up to their channel cap, including one that stored a
+mode with the old `approval-mode` command. Desktop and email sessions keep
+reading an absent ceiling as `manual`. Apply the Host CRD first, then set
+`modeCeiling` on every Host whose Telegram, Slack or Teams sessions must stay
+below `allow_all`, before the upgrade.
 
 A control-api admin, or a Kubernetes principal who can write
 `hosts.clerum.io`, sets it. The mcp-host service account cannot write the Host.
 While a Telegram, Slack or Teams channel of the Host is active, control-api
 refuses a lower value (see [Kill switch](#kill-switch)). Setting `auto` or
-`allow_all`, or leaving the ceiling unset, accepts unattended shell on this Host. Treat
-either as suitable only for a single-user Host. v1 does not enforce that.
+`allow_all` accepts unattended shell on this Host, and so does leaving the
+ceiling unset on a Host with a Telegram, Slack or Teams channel, whose
+sessions then run at `allow_all`. Treat each as suitable only for a
+single-user Host. v1 does not enforce that.
 
 On Hosts that run the `mcp-host-slim`, `mcp-host-full` or `mcp-host-desktop`
 image, which ship developer tools, treat `auto` with the same caution as
