@@ -7,6 +7,7 @@ import type {
   TeamsMessageHandoff,
 } from '../handoffServer'
 import { ChannelReader } from '../main'
+import type { ProgressStreamOptions } from '../progressClient'
 import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message } from '../types'
 
@@ -14,15 +15,58 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
-// The only fakes are the mcp-host HTTP boundary (global fetch, answered by
-// FakeMcpHost) and the provider adapter. ChannelReader and RPCClient are real.
+/** One progress stream the reader opened for an async task. */
+type ProgressRun = { options: ProgressStreamOptions; closed: boolean }
+const progressRuns = vi.hoisted((): ProgressRun[] => [])
+
+// mcp-host's task progress stream (SSE) is the third boundary. As in
+// test/asyncProgressApprovalFlow.test.ts, each stream the reader opens is
+// recorded, and the test fires its events.
+vi.mock('../progressClient', () => ({
+  createProgressStream: (options: ProgressStreamOptions) => {
+    const run: ProgressRun = { options, closed: false }
+    progressRuns.push(run)
+    return {
+      close: () => {
+        run.closed = true
+      },
+      get steps() {
+        return []
+      },
+    }
+  },
+}))
+
+// The fakes are the mcp-host HTTP boundary (global fetch, answered by
+// FakeMcpHost), its progress stream (above) and the provider adapter.
+// ChannelReader and RPCClient are real.
 const MCP_HOST_BASE_URL = `http://${['mcp-host', 'test'].join('.')}`
 const TARGET = 'slack-a'
 
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
+  // Every task a test started is finished by the test, so no result poll of
+  // a run outlives it.
+  const open = progressRuns.filter(run => !run.closed).map(run => run.options.taskId)
+  progressRuns.length = 0
+  if (open.length > 0) throw new Error(`progress streams left open: ${open.join(', ')}`)
 })
+
+/**
+ * Fires the mcp-host `terminal` event (status completed) on every open
+ * stream, in the order they were opened, and waits for each run to deliver.
+ * Returns the task ids it finished.
+ */
+async function completeRuns(): Promise<string[]> {
+  const finished: string[] = []
+  for (const run of progressRuns.filter(candidate => !candidate.closed)) {
+    await run.options.onTerminal({ taskId: run.options.taskId, status: 'completed' })
+    finished.push(run.options.taskId)
+  }
+  expect(progressRuns.filter(run => !run.closed)).toEqual([])
+  return finished
+}
 
 type Deferred<T> = {
   promise: Promise<T>
@@ -49,11 +93,31 @@ function json(status: number, body: unknown): Response {
 
 type McpHostRequest = { path: string; async: boolean; body: unknown }
 
+const TASK_RESPONSE = 'done'
+
 class FakeMcpHost {
   readonly requests: McpHostRequest[] = []
+  private tasksCreated = 0
   authorize: () => Promise<Response> = async () => json(200, { authorized: true })
-  create: () => Promise<Response> = async () =>
-    json(200, { success: true, status: 'completed', response: 'done' })
+  // The reader sends every chat message with ?async=true. mcp-host acks it with
+  // a task id: `{ success: true, taskId, status: 'pending' }`
+  // (mcp-host/src/messageHandler.ts:368-372), sent with HTTP 200
+  // (mcp-host/src/server/routes.ts:737-740). The answer is then read from the
+  // task result route below.
+  create: () => Promise<Response> = async () => {
+    this.tasksCreated += 1
+    return json(200, {
+      success: true,
+      taskId: `task-fixture-${this.tasksCreated}`,
+      status: 'pending',
+    })
+  }
+  // GET /v1/runtime/tasks/:taskId/result for a completed task:
+  // `{ success: !result.error, status: 'completed', response, attachments, error, model }`
+  // (mcp-host/src/main.ts:2767-2774), sent with HTTP 200 (routes.ts:1737);
+  // the undefined fields are dropped by JSON.
+  taskResult: (taskId: string) => Promise<Response> = async () =>
+    json(200, { success: true, status: 'completed', response: TASK_RESPONSE })
   workflowResult: () => Promise<Response> = async () =>
     json(200, { success: true, response: 'Workflow result fixture' })
   confirm: () => Promise<Response> = async () => json(200, { ok: true })
@@ -81,6 +145,8 @@ class FakeMcpHost {
       case '/v1/runtime/approvals/deny':
         return this.deny()
     }
+    const taskResult = /^\/v1\/runtime\/tasks\/([^/]+)\/result$/.exec(url.pathname)
+    if (taskResult) return this.taskResult(decodeURIComponent(taskResult[1]!))
     throw new Error(`unexpected mcp-host request ${url.pathname}`)
   })
 
@@ -94,6 +160,12 @@ class FakeMcpHost {
 
   get createCount(): number {
     return this.count('/v1/runtime/messages')
+  }
+
+  get taskResultCount(): number {
+    return this.requests.filter(request =>
+      /^\/v1\/runtime\/tasks\/[^/]+\/result$/.test(request.path)
+    ).length
   }
 
   get approveCount(): number {
@@ -113,6 +185,7 @@ function harness(options: { withAdapter?: boolean } = {}) {
   vi.stubGlobal('fetch', host.fetch)
   const sent: Sent[] = []
   const ephemeral: Ephemeral[] = []
+  const edits: Array<{ messageId: string; content: string }> = []
   const adapter: ChannelAdapter = {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
@@ -123,17 +196,28 @@ function harness(options: { withAdapter?: boolean } = {}) {
       sent.push({ channelId, content, replyTo })
       return `sent-${sent.length}`
     }),
-    editMessage: vi.fn(async () => undefined),
+    editMessage: vi.fn(async (_channelId: string, messageId: string, content: string) => {
+      edits.push({ messageId, content })
+    }),
     sendEphemeral: vi.fn(async (channelId: string, userId: string, content: string) => {
       ephemeral.push({ channelId, userId, content })
     }),
   }
+  /**
+   * What the user sees: every posted message with its last edit applied. An
+   * async task's answer replaces its "Processing" status message.
+   */
+  const shown = (): string[] =>
+    sent.map((reply, index) => {
+      const messageId = `sent-${index + 1}`
+      return edits.filter(edit => edit.messageId === messageId).at(-1)?.content ?? reply.content
+    })
   const reader = new ChannelReader({
     rpcClient: new RPCClient(MCP_HOST_BASE_URL),
     notificationDeliveryClient: null,
     adapters: options.withAdapter === false ? new Map() : new Map([['slack', adapter]]),
   })
-  return { host, sent, ephemeral, adapter, reader, entries: processedEntries(reader) }
+  return { host, sent, edits, shown, ephemeral, adapter, reader, entries: processedEntries(reader) }
 }
 
 /** The reader's provider-event marks: one `{seenAt}` per processed event. */
@@ -306,6 +390,8 @@ const UNABLE_TO_PROCESS = (message: string): string =>
 const NO_PENDING_APPROVAL =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
 const APPROVED = 'Approved. Processing...'
+/** The status message an async task posts first (main.ts handleMessageWithProgress). */
+const PROCESSING = '⏳ Processing your request...'
 const CLICK_TOKEN = 'clickfixturetok1'
 const TOOL_APPROVAL_UNCONFIRMED =
   'I could not confirm whether your choice was applied. If this task continues or ' +
@@ -370,7 +456,7 @@ describe('Slack hand-offs are answered at enqueue', () => {
     'a Slack message hand-off is answered at enqueue, before its job (%s, then %s)',
     async (firstKind, secondKind) => {
       quietLogs()
-      const { host, reader } = harness()
+      const { host, reader, shown } = harness()
       const gate = deferred<void>()
       host.authorize = async () => {
         await gate.promise
@@ -400,6 +486,9 @@ describe('Slack hand-offs are answered at enqueue', () => {
       // Liveness witness: both jobs ran, one after the other, and each created once.
       expect(host.authorizeCount).toBe(2)
       expect(host.createCount).toBe(2)
+      // Each create was acked with a task id; finishing both tasks shows both answers.
+      expect(await completeRuns()).toEqual(['task-fixture-1', 'task-fixture-2'])
+      expect(shown()).toEqual([TASK_RESPONSE, TASK_RESPONSE])
     }
   )
 })
@@ -688,6 +777,8 @@ describe('jobs of one sender run in order', () => {
     await repeated.reader.flushConversationQueues()
     expect(repeated.host.authorizeCount).toBe(1)
     expect(repeated.host.createCount).toBe(1)
+    expect(await completeRuns()).toEqual(['task-fixture-1'])
+    expect(repeated.shown()).toEqual([TASK_RESPONSE])
 
     // Variant (R203): the first authorize answers 503, so the first job leaves
     // no mark and the second job authorizes again and creates once.
@@ -699,6 +790,8 @@ describe('jobs of one sender run in order', () => {
     await variant.reader.flushConversationQueues()
     expect(variant.host.authorizeCount).toBe(2)
     expect(variant.host.createCount).toBe(1)
+    expect(await completeRuns()).toEqual(['task-fixture-1'])
+    expect(variant.shown()).toEqual([TASK_RESPONSE])
 
     // R213: a click is answered while authorize is pending; it is marked
     // before its command runs, and the command is awaited inside the job.
@@ -743,7 +836,7 @@ describe('jobs of one sender run in order', () => {
   // S209 (R206)
   it('a throw inside a job is logged and the queue moves on', async () => {
     quietLogs()
-    const { host, sent, reader } = harness()
+    const { host, sent, shown, reader } = harness()
     const updateStatusAfterDecision = vi.fn(async (_content: string) => {
       throw new Error('chat.update failed')
     })
@@ -759,9 +852,14 @@ describe('jobs of one sender run in order', () => {
 
     expect(host.approveCount).toBe(1)
     expect(updateStatusAfterDecision).toHaveBeenCalledWith(APPROVED)
-    // No reply after the approve; the two chat messages were answered.
-    expect(sent.map(reply => reply.content)).toEqual(['done', 'done'])
+    // No reply after the approve; the two chat messages were answered. Each
+    // create was acked with a task id, so each chat message got one status
+    // message, which the task's answer replaces.
     expect(host.createCount).toBe(2)
+    expect(sent.map(reply => reply.content)).toEqual([PROCESSING, PROCESSING])
+    expect(await completeRuns()).toEqual(['task-fixture-1', 'task-fixture-2'])
+    expect(shown()).toEqual([TASK_RESPONSE, TASK_RESPONSE])
+    expect(host.taskResultCount).toBe(2)
     const error = vi.mocked(console.error)
     const workerLines = error.mock.calls.filter(call =>
       String(call[0]).includes('Unhandled error in conversation FIFO worker')
