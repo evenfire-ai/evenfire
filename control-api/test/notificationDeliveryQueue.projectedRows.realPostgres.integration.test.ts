@@ -570,16 +570,18 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         userId: ana,
       })
       expect(await codeLink(bob, 'U0BOB1', 'slack-b', 'D0BOBDM1')).toMatchObject({ ok: true })
-      expect(await slackRows(ana)).toEqual([
-        { provider_channel_id: 'C0CHANA1', communication_channel_ref: refA, projected: true },
-        { provider_channel_id: 'D0ANADM1', communication_channel_ref: refA, projected: false },
-        { provider_channel_id: 'C0CHANB1', communication_channel_ref: refB, projected: true },
-      ])
 
       // Both rows under the polled ref: claimed once, to the code-confirmed DM.
       const first = await pluginDelivery(ana)
       expect(claimed(await claimSlack(refA))).toEqual([
         { id: first, medium: 'slack', providerUserId: 'U0ANA1', providerChannelId: 'D0ANADM1' },
+      ])
+      // The rows behind that claim: the projected channel row is ana's oldest
+      // row of ref A.
+      expect(await slackRows(ana)).toEqual([
+        { provider_channel_id: 'C0CHANA1', communication_channel_ref: refA, projected: true },
+        { provider_channel_id: 'D0ANADM1', communication_channel_ref: refA, projected: false },
+        { provider_channel_id: 'C0CHANB1', communication_channel_ref: refB, projected: true },
       ])
 
       // The projected row alone under the polled ref: not claimed. Bob's
