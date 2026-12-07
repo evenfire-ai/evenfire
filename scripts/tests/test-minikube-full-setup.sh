@@ -1577,6 +1577,14 @@ assert_profile_ui_origin_follows_every_full_apply() {
   ensure_line="$(grep -n 'render-profile-ui-origin-patch.sh" ensure' "$f" | head -1 | cut -d: -f1)"
   [[ -n "$reset_line" && -n "$ensure_line" && "$ensure_line" -lt "$reset_line" ]] \
     || problems+="no profile-ui-origin ensure before the DB reset; "
+  # The pre-reset ensure and the pre-apply check both target the overlay that is
+  # about to be rendered, not the working tree (they differ under a tag override).
+  local joined active_args='--context "${PROFILE}" --overlay-dir "${ACTIVE_MINIKUBE_KUSTOMIZE_DIR}"'
+  joined="$(awk '/\\$/ { sub(/\\$/, ""); buf = buf $0; next } { print buf $0; buf = "" }' "$f")"
+  [[ "$(grep 'render-profile-ui-origin-patch.sh" ensure' <<<"$joined" | head -1 | sed -E 's/[[:space:]]+$//')" == *"ensure "*" $active_args" ]] \
+    || problems+="the pre-reset ensure does not target ACTIVE_MINIKUBE_KUSTOMIZE_DIR; "
+  [[ "$(sed -n '/^check_profile_ui_origin_patch()/,/^}/p' <<<"$joined" | grep 'render-profile-ui-origin-patch.sh" check' | sed -E 's/[[:space:]]+$//')" == *"check "*" $active_args" ]] \
+    || problems+="check_profile_ui_origin_patch does not check ACTIVE_MINIKUBE_KUSTOMIZE_DIR; "
   converge_line="$(grep -n 'converge-control-db-after-reset.sh' "$f" | grep -v '^[0-9]*:[[:space:]]*#' | head -1 | cut -d: -f1)"
   [ -n "$converge_line" ] || problems+="no post-reset convergence call found; "
   n=0
