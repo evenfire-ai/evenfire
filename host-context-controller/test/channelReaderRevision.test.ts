@@ -40,6 +40,8 @@ function createReconciler(finders: FinderOpts) {
     coreApi: asCoreApi(coreApi),
     networkingApi: asNetworkingApi(networkingApi),
     rbacApi: asRbacApi(rbacApi),
+    // A fully initialized CommunicationChannel watcher.
+    isCommunicationChannelCacheSynced: () => true,
   })
   reconciler.setFindCommunicationChannelsByCredentialsSecretName(finders.findByName)
   reconciler.setFindCommunicationChannelsByHostRef(finders.findByHost)
