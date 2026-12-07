@@ -7,7 +7,7 @@
  * sends no conversation; Telegram and Teams groups send their conversations.
  */
 import { describe, expect, it, vi } from 'vitest'
-import type { Request, Response } from 'express'
+import type { Response as ExpressResponse, Request } from 'express'
 import { makeHandlers } from '../server/__tests__/testHelpers'
 import { handleWorkflowApprovalNotificationClaimRoute } from '../server/routes'
 import type { WorkflowApprovalNotificationClaim } from '../server/types'
@@ -39,7 +39,7 @@ function makeRes() {
       if (typeof body === 'string') captured.jsonBody = JSON.parse(body)
       return res
     }),
-  } as unknown as Response
+  } as unknown as ExpressResponse
   return { captured, res }
 }
 

@@ -65,7 +65,7 @@ type Binding = {
   communicationChannelRef?: string
 }
 
-type Audience = { userId: string } | { teamId: string }
+type Audience = { userId: string }
 
 function suffix(): string {
   return randomBytes(4).toString('hex')
@@ -101,20 +101,6 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     return result.rows[0].id
   }
 
-  async function createTeam(members: Array<{ userId: string; status: 'active' | 'deleted' }>) {
-    const team = await pool.query<{ id: string }>(
-      `INSERT INTO teams (name) VALUES ($1) RETURNING id`,
-      [`team-${suffix()}`]
-    )
-    for (const member of members) {
-      await pool.query(
-        `INSERT INTO team_members (team_id, user_id, role, status) VALUES ($1, $2, 'member', $3)`,
-        [team.rows[0].id, member.userId, member.status]
-      )
-    }
-    return team.rows[0].id
-  }
-
   async function createIdentity(input: {
     userId: string
     workspaceId: string
@@ -138,50 +124,20 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     return result.rows[0].id
   }
 
-  async function createAccountRow(input: {
-    userId: string
-    workspaceId: string
-    accountId: string
-    channelId: string
-    ref: string
-  }): Promise<string> {
-    const result = await pool.query<{ id: string }>(
-      `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
-          communication_channel_ref, verified_at)
-       VALUES ($1, 'slack', $2, $3, $4, $5, now())
-       RETURNING id`,
-      [input.userId, input.accountId, input.workspaceId, input.channelId, input.ref]
-    )
-    return result.rows[0].id
-  }
-
   async function createApproval(input: {
     hostRef: string
     audience: Audience
     binding: Binding | null
-    status?: string
-    expired?: boolean
   }): Promise<string> {
     const payload = {
       metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
     }
     const result = await pool.query<{ id: string }>(
       `INSERT INTO workflow_approval_requests
-         (recipe_namespace, recipe_name, expires_at, status, target_user_id, target_team_id,
-          payload, idempotency_key)
-       VALUES ($1, 'recipe', CASE WHEN $2 THEN now() - INTERVAL '1 minute' ELSE now() + INTERVAL '1 hour' END,
-               $3, $4, $5, $6, $7)
+         (recipe_namespace, recipe_name, expires_at, status, target_user_id, payload, idempotency_key)
+       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4)
        RETURNING id`,
-      [
-        SANDBOX_NS,
-        input.expired === true,
-        input.status ?? 'pending',
-        'userId' in input.audience ? input.audience.userId : null,
-        'teamId' in input.audience ? input.audience.teamId : null,
-        JSON.stringify(payload),
-        `idem-${suffix()}`,
-      ]
+      [SANDBOX_NS, input.audience.userId, JSON.stringify(payload), `idem-${suffix()}`]
     )
     const approvalRequestId = result.rows[0].id
     await pool.query(
@@ -191,76 +147,6 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
       [approvalRequestId, SANDBOX_NS, input.hostRef]
     )
     return approvalRequestId
-  }
-
-  async function enqueue(input: {
-    eventType: string
-    audience: Audience
-    payload: Record<string, unknown>
-  }): Promise<string> {
-    const result = await pool.query<{ id: string }>(
-      `INSERT INTO notification_deliveries (event_type, dedupe_key, audience, payload, status)
-       VALUES ($1, $2, $3, $4, 'queued')
-       RETURNING id`,
-      [
-        input.eventType,
-        `dedupe-${suffix()}`,
-        JSON.stringify(input.audience),
-        JSON.stringify(input.payload),
-      ]
-    )
-    return result.rows[0].id
-  }
-
-  async function requestedDelivery(input: {
-    hostRef: string
-    audience: Audience
-    binding: Binding | null
-    expired?: boolean
-  }): Promise<string> {
-    const approvalRequestId = await createApproval(input)
-    return enqueue({
-      eventType: 'approval.requested',
-      audience: input.audience,
-      payload: { approvalRequestId },
-    })
-  }
-
-  async function updatedDelivery(input: { hostRef: string; audience: Audience; binding: Binding }) {
-    const approvalRequestId = await createApproval({ ...input, status: 'approved' })
-    return enqueue({
-      eventType: 'approval.updated',
-      audience: input.audience,
-      payload: { approvalRequestId, status: 'approved' },
-    })
-  }
-
-  async function runCompletedDelivery(input: {
-    hostRef: string
-    audience: Audience
-    binding: Binding
-    expired?: boolean
-  }) {
-    const approvalRequestId = await createApproval({ ...input, status: 'consumed' })
-    const run = await pool.query<{ run_id: string }>(
-      `INSERT INTO workflow_runs
-         (recipe_namespace, recipe_name, phase, actor_type, trigger_source, approval_request_id)
-       VALUES ($1, 'recipe', 'Succeeded', 'user', 'onDemand', $2)
-       RETURNING run_id`,
-      [SANDBOX_NS, approvalRequestId]
-    )
-    return enqueue({
-      eventType: 'workflow.run.completed',
-      audience: input.audience,
-      payload: {
-        approvalRequestId,
-        workflowRunId: run.rows[0].run_id,
-        phase: 'Succeeded',
-        providerMedium: 'slack',
-        providerChannelId: input.binding.providerChannelId,
-        providerWorkspaceId: input.binding.providerWorkspaceId,
-      },
-    })
   }
 
   function controlToken(hostRef: string): string {
