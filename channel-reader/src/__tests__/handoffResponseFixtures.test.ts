@@ -2,14 +2,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { config } from '../config'
 import {
   type SlackEnrollmentHandoff,
   type SlackMessageHandoff,
   createChannelReaderHandoffServer,
 } from '../handoffServer'
-import { ChannelReader } from '../main'
+import { CONVERSATION_QUEUE_FULL_NOTICE, ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter } from '../types'
+import conversationQueueSaturatedAnswer from './fixtures/slack-handoff-response-conversation-queue-saturated.json'
 import enrollmentAdapterUnavailableAnswer from './fixtures/slack-handoff-response-enrollment-adapter-unavailable.json'
 import messageAdapterUnavailableAnswer from './fixtures/slack-handoff-response-message-adapter-unavailable.json'
 
@@ -224,5 +226,88 @@ describe('shared Slack hand-off response fixtures', () => {
     expect(answer).toEqual({ status: 200, body: { ok: true } })
     expect(answer).not.toEqual(messageAdapterUnavailableAnswer)
     expect(paths).toEqual([AUTHORIZE_PATH])
+  })
+
+  it('the hand-off server emits the shared queue-saturated fixture for a full conversation queue', async () => {
+    silenceConsole()
+    const warn = vi.mocked(console.warn)
+    // mcp-host: every authorize is held until released, so the first job keeps
+    // running and the queue of its key stays full while the third hand-off
+    // arrives. Released with 403, each job then ends at authorize (R204).
+    const authorizations: Array<(response: Response) => void> = []
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      const path = new URL(String(input)).pathname
+      if (path !== AUTHORIZE_PATH) throw new Error(`unexpected mcp-host request ${path}`)
+      return new Promise<Response>(resolve => authorizations.push(resolve))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    // The per-key bound is read from CLERUM_CONVERSATION_QUEUE_MAX_DEPTH at load
+    // (vitest.config.ts: 64); lower it for this test and restore it, as
+    // inboundConcurrency.test.ts does.
+    const savedMaxDepth = config.perConversationQueueMaxDepth
+    config.perConversationQueueMaxDepth = 2
+    const adapter = slackAdapter(true)
+    const reader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const answers: HandoffAnswer[] = []
+    try {
+      const requests = await withHandoffServer(reader, async post => {
+        // One sender, one conversation key: the first job runs (held at
+        // authorize), the second waits behind it, and the third finds the key
+        // at its bound of 2.
+        answers.push(await post(messageHandoff('ev-fixture-queue-1')))
+        await vi.waitFor(() => expect(authorizations).toHaveLength(1))
+        answers.push(await post(messageHandoff('ev-fixture-queue-2')))
+        answers.push(await post(messageHandoff('ev-fixture-queue-3')))
+      })
+
+      expect(requests).toBe(3)
+      expect(answers).toEqual([
+        { status: 200, body: { ok: true } },
+        { status: 200, body: { ok: true } },
+        conversationQueueSaturatedAnswer,
+      ])
+      // Witnesses: the queue was full, not refused for another reason. Only
+      // the first job had reached authorize, the saturation was logged at 2/2,
+      // and the one notice of the episode went to the conversation.
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      expect(
+        warn.mock.calls.filter(call =>
+          String(call[0]).startsWith('[Main] Per-conversation FIFO queue saturated for slack:')
+        )
+      ).toHaveLength(1)
+      expect(
+        String(warn.mock.calls.find(call => String(call[0]).includes('saturated'))?.[0])
+      ).toMatch(/\(2\/2\)$/)
+      await vi.waitFor(() =>
+        expect(
+          vi
+            .mocked(adapter.sendMessage)
+            .mock.calls.filter(call => call[1] === CONVERSATION_QUEUE_FULL_NOTICE)
+        ).toHaveLength(1)
+      )
+    } finally {
+      // Drain: answer every authorize as it arrives until the queue is empty.
+      const drained = reader.flushConversationQueues()
+      let settled = false
+      void drained.then(() => {
+        settled = true
+      })
+      let released = 0
+      while (!settled) {
+        while (released < authorizations.length) {
+          authorizations[released]!(jsonResponse(403, { error: 'forbidden' }))
+          released += 1
+        }
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      config.perConversationQueueMaxDepth = savedMaxDepth
+    }
+    // The two accepted jobs both ran to authorize once the queue drained.
+    expect(fetchMock).toHaveBeenCalledTimes(2)
   })
 })
