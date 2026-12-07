@@ -807,6 +807,13 @@ export class ChannelReader {
    */
   private inFlightProviderEvents: Set<string> = new Set()
   /**
+   * Set while `restart()` tears the adapters down and builds them again, and
+   * resolved and cleared when that rebuild ends, on success and on a throw. A
+   * queued job waits for it before it reads the adapters; a hand-off accepted
+   * meanwhile is enqueued, not refused.
+   */
+  private adapterRebuild: Promise<void> | null = null
+  /**
    * Bounded per-conversation FIFO queues keyed by
    * `(channelType, normalizeSessionChannelId(channelType, channelId), sender)`
    * so rapid follow-up text cannot overtake an in-flight attachment download+ingest (R19, R45, R55, R61).
@@ -1622,6 +1629,9 @@ export class ChannelReader {
       this.conversationQueues.set(key, state)
     }
     state.queue.push(async () => {
+      // A job dequeued while restart() rebuilds the adapters waits for the
+      // rebuild, so it reads the rebuilt adapters instead of an empty map.
+      if (this.adapterRebuild) await this.adapterRebuild
       await this.handleMessages([msg])
     })
     if (!state.running) {
@@ -3945,20 +3955,33 @@ export class ChannelReader {
     // bounded so a stuck job cannot block the restart (R1-M4).
     await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
 
-    // Shutdown existing adapters
-    await this.shutdownAdapters()
+    // The rebuild promise is set after the drain: set before it, queued jobs
+    // would wait on it while the drain waits on them. It is set with no await
+    // before the teardown starts, and its finally resolves and clears it on
+    // success and on a throw, so a waiting job never waits past the rebuild.
+    let endAdapterRebuild!: () => void
+    this.adapterRebuild = new Promise<void>(resolve => {
+      endAdapterRebuild = resolve
+    })
+    try {
+      // Shutdown existing adapters
+      await this.shutdownAdapters()
 
-    // Reload channels
-    this.channels = this.watcher!.getChannels()
+      // Reload channels
+      this.channels = this.watcher!.getChannels()
 
-    if (this.channels.length === 0) {
-      console.warn(`[Main] No CommunicationChannels found for hostRef "${config.hostRef}"`)
-    } else {
-      console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
+      if (this.channels.length === 0) {
+        console.warn(`[Main] No CommunicationChannels found for hostRef "${config.hostRef}"`)
+      } else {
+        console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
+      }
+
+      // Reinitialize adapters
+      await this.initializeAdapters()
+    } finally {
+      this.adapterRebuild = null
+      endAdapterRebuild()
     }
-
-    // Reinitialize adapters
-    await this.initializeAdapters()
 
     this.needsRestart = false
     console.log('[Main] Restart complete')
