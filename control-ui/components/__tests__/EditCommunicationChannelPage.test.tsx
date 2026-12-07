@@ -1857,22 +1857,22 @@ function secretResolved(
 const SECRET_NOT_FOUND = secretResolved(
   'False',
   'SecretNotFound',
-  'Secret telegram-alerts-credentials in namespace channels does not exist (host agent-a).'
+  'Secret "channels/telegram-alerts-credentials" was not found for Host "agent-a".'
 )
 const READER_ACCESS_NOT_GRANTED = secretResolved(
   'False',
   'ReaderAccessNotGranted',
-  'The reader of host agent-a was not granted Secret telegram-alerts-credentials in namespace channels.'
+  'The channel reader of Host "agent-a" was not granted access to Secret "channels/telegram-alerts-credentials".'
 )
 const SECRET_FOUND = secretResolved(
   'True',
   'SecretFound',
-  'Secret telegram-alerts-credentials in namespace channels is readable by host agent-a.'
+  'Secret "channels/telegram-alerts-credentials" is available to the channel reader of Host "agent-a".'
 )
 const NO_SECRET_REF = secretResolved(
   'True',
   'NoSecretRef',
-  'Channel telegram-alerts in namespace channels names no credentials Secret (host agent-a).'
+  'No credentials Secret is referenced; the channel reader of Host "agent-a" needs none.'
 )
 
 const CHANNEL_PATH = `/api/v1/admin/communication-channels/${STATUS_CHANNEL}`

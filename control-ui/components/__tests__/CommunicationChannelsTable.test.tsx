@@ -624,7 +624,7 @@ const CREDENTIAL_STATES = [
     condition: secretResolved(
       'False',
       'SecretNotFound',
-      'Secret missing-secret-credentials in namespace channels does not exist (host agent-a).'
+      'Secret "channels/missing-secret-credentials" was not found for Host "agent-a".'
     ),
     label: 'Missing Secret',
     tone: 'error',
@@ -634,7 +634,7 @@ const CREDENTIAL_STATES = [
     condition: secretResolved(
       'False',
       'ReaderAccessNotGranted',
-      'The reader of host agent-a was not granted Secret access-denied-credentials in namespace channels.'
+      'The channel reader of Host "agent-a" was not granted access to Secret "channels/access-denied-credentials".'
     ),
     label: 'Reader access failed',
     tone: 'error',
@@ -644,7 +644,7 @@ const CREDENTIAL_STATES = [
     condition: secretResolved(
       'True',
       'SecretFound',
-      'Secret secret-found-credentials in namespace channels is readable by host agent-a.'
+      'Secret "channels/secret-found-credentials" is available to the channel reader of Host "agent-a".'
     ),
     label: 'Credentials ready',
     tone: 'ready',
@@ -654,7 +654,7 @@ const CREDENTIAL_STATES = [
     condition: secretResolved(
       'True',
       'NoSecretRef',
-      'Channel no-secret-ref in namespace channels names no credentials Secret (host agent-a).'
+      'No credentials Secret is referenced; the channel reader of Host "agent-a" needs none.'
     ),
     label: 'No credentials Secret',
     tone: 'unknown',
