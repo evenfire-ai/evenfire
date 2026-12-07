@@ -384,8 +384,8 @@ describe('channel-reader RBAC', () => {
     w.addChannel('c2', 'cred-a')
     w.addChannel('c3', 'cred-b')
     w.addChannel('other', 'cred-z', 'other-host')
-    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
-    w.secrets.set('cred-b', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.secrets.set('cred-b', { token: 'fixture-secret-data' })
 
     await w.reconciler.reconcile(w.host)
 
@@ -402,12 +402,12 @@ describe('channel-reader RBAC', () => {
   it('new Secret granted before the roll', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     w.calls.length = 0
 
     w.addChannel('c2', 'cred-b')
-    w.secrets.set('cred-b', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-b', { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
 
     const roleUpdate = w.calls.indexOf(`replace Role/${READER}`)
@@ -505,7 +505,7 @@ describe('channel-reader RBAC', () => {
     for (const change of ['relabel', 'delete'] as const) {
       const w = createWorld()
       w.addChannel('c1', 'cred-a')
-      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
       w.addChannel('c2', 'cred-b')
       w.calls.length = 0
@@ -579,7 +579,7 @@ describe('channel-reader revision patch path', () => {
     for (const code of [500, 404]) {
       const w = createWorld()
       w.addChannel('c1', 'cred-a')
-      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
       w.objects.delete(`ServiceAccount/${READER}`)
       w.calls.length = 0
@@ -604,7 +604,7 @@ describe('channel-reader revision patch path', () => {
   it('a Secret event alone updates the condition', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     expect(w.condition('c1')?.reason).toBe('SecretFound')
     const reconcileCore = vi.spyOn(w.reconciler as any, 'reconcileCore')
@@ -615,7 +615,7 @@ describe('channel-reader revision patch path', () => {
     expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
     expect(await gauge()).toBe(1)
 
-    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
     expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
     expect(await gauge()).toBe(0)
@@ -640,7 +640,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
       w.addChannel('c1', 'cred-a')
       w.addChannel('c2', 'cred-missing')
       w.addChannel('c3')
-      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
       if (lane === 'patch') {
         w.objects.set(
           `Deployment/${READER}`,
@@ -679,7 +679,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
   it('a later changed verdict replaces only the conditions', async () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     w.customApi.patchNamespacedCustomObjectStatus.mockClear()
 
@@ -757,7 +757,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
       const w = createWorld()
       w.addChannel('c1', 'cred-a')
       w.addChannel('c2', 'cred-missing')
-      w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
       channelReaderCredentialsUnavailable.reset()
       w.calls.length = 0
@@ -775,7 +775,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     const w = createWorld()
     w.addChannel('c1', 'cred-a')
     w.addChannel('c2')
-    w.secrets.set('cred-a', { token: 'ZmFrZQ==' })
+    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
     channelReaderCredentialsUnavailable.set({ host: H }, 2)
     w.failNext('read Secret/cred-a', apiError(503))
 
