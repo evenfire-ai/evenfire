@@ -7,12 +7,14 @@ name: Next.js supply chain
 # main. scripts/tests/test-ci-side-workflows.sh, in the required Repo hygiene
 # job, pins these triggers and fails when the paths miss an input it can
 # derive: a Dockerfile, a COPY source, an ignore-file candidate, a path a step
-# names or mounts, a file: dependency of an installed package. Both image
+# names or mounts, a file: dependency of an installed package, the reusable
+# workflow the notify-failure job calls. Both image
 # checks mount the whole scripts/ci directory, so scripts/ci/** is listed.
 on:
   pull_request:
     paths:
       - .github/workflows/side-next-app-supply-chain.yml
+      - .github/workflows/notify-push-failure.yml
       - .nvmrc
       - .dockerignore
       - control-ui/**
@@ -94,3 +96,18 @@ jobs:
           --exit-code 1
           --no-progress
           "$IMAGE"
+
+  # One Telegram message to the deploy channel when a push run on dev or main
+  # has a failed or cancelled job; GitHub reports a job that reached its
+  # timeout-minutes as cancelled, so failure() alone would miss it. It never
+  # runs on pull_request or workflow_dispatch. See notify-push-failure.yml.
+  notify-failure:
+    name: Notify push failure
+    needs: [next-app-supply-chain]
+    if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      actions: read
+    uses: ./.github/workflows/notify-push-failure.yml
+    secrets:
+      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}

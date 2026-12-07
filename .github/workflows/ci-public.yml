@@ -99,10 +99,16 @@ jobs:
       - name: Test the build-publish superseded-run check
         run: node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs
       # Also here because the ruleset requires this job: this test pins build-publish.yml's job
-      # timeouts, its one-run-per-branch concurrency and the superseded-run check, and that this
-      # job runs both tests, so a red pin blocks the merge.
+      # timeouts, its one-run-per-branch concurrency, the superseded-run check and the
+      # notify-failure job, and that this job runs both tests, so a red pin blocks the merge.
       - name: Test the build-publish run guards
         run: bash scripts/tests/test-build-publish-run-guards.sh
+      # Also here because the ruleset requires this job: this test pins notify-push-failure.yml,
+      # which Build & Publish and the side workflows call to report a failed push run on dev or
+      # main to the deploy channel, and runs its script against stub commands, so a red pin
+      # blocks the merge.
+      - name: Test the push failure notification
+        run: bash scripts/tests/test-notify-push-failure.sh
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one
@@ -312,9 +318,31 @@ jobs:
 
       # The mcp-host images ship these faces, and the tests that set Arabic,
       # Hebrew and Han text in a PDF fail in CI instead of skipping without them.
+      # A mirror connection can trickle (fonts-noto-cjk is 61 MB; three shards
+      # fetched it at under 80 kB/s and hit the 20-minute job limit). apt
+      # neither times out nor retries a slow transfer, so each download attempt
+      # gets a deadline and a new connection, and apt resumes the partial file.
+      # Only the deadline is retried. The step timeout bounds the rest.
       - name: Install the mcp-host image fonts
+        timeout-minutes: 10
         run: |
+          set -euo pipefail
           sudo apt-get update
+          for attempt in 1 2 3; do
+            status=0
+            sudo timeout -k 10 150 apt-get install -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
+            if [ "$status" -eq 0 ]; then
+              break
+            fi
+            if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then
+              exit "$status"
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "::error::The font download missed its 150 s deadline 3 times: the apt mirror is too slow."
+              exit 1
+            fi
+            echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
+          done
           sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 
       # Host's native HTTP admission test imports each proxy server. Install the
