@@ -9,20 +9,28 @@ import type {
   WorkflowApprovalMediumAccount,
 } from '@/app/types/approvalChannels'
 import type {
-  NotificationPreferenceMedium,
   NotificationPreferences,
   UpdateNotificationPreferencesInput,
 } from '@/app/types/profile'
 import { ApprovalChannelsContent } from '../../settings/ApprovalChannelsContent'
+import {
+  type FakeServer,
+  applyPut,
+  disconnectAccount,
+  reconnectAccount,
+  serverView,
+} from './__fixtures__/notificationPreferencesFakeServer'
 
 /*
  * Model-based oracle for the approval channels page. It drives the real page
  * (with the real CheckboxField, SingleValueEditDialog and DialogShell) with
  * generated user events and events from other devices, while `fc.scheduler()`
- * decides when every network answer lands. A fake server applies the
- * preferences PUT rules in the server's order, including the opt-in rule
- * (`channel_fallback_opt_in_required`). At rest the page is compared against a
- * small reference model of what the page sent and what it was answered.
+ * decides when every network answer lands. The fake server
+ * (`__fixtures__/notificationPreferencesFakeServer.ts`) applies the server's
+ * preferences rules, including the opt-in rule
+ * (`channel_fallback_opt_in_required`); its contract test pins it to the PUT
+ * case table. At rest the page is compared against a small reference model of
+ * what the page sent and what it was answered.
  *
  * Only the network boundary is fake: `@lib/api` preferences calls and
  * `listWorkflowApprovalMediums`. The other mocks are framework shims.
@@ -117,26 +125,12 @@ const FALLBACK_LABEL = /^Also send plugin notifications to my external channel/
 
 // ── Fake server ─────────────────────────────────────────────────────────────
 
-interface ServerAccount {
-  id: string
-  medium: NotificationPreferenceMedium
-  disabled: boolean
-}
-
-interface Server {
-  medium: NotificationPreferenceMedium | null
-  accountId: string | null
-  fallback: boolean
-  accounts: ServerAccount[]
-}
-
 const ACCOUNT_IDS = ['account-telegram', 'account-slack'] as const
 
-function freshServer(): Server {
+/** A user with two active accounts and no preferences row. */
+function freshServer(): FakeServer {
   return {
-    medium: null,
-    accountId: null,
-    fallback: false,
+    row: null,
     accounts: [
       { id: ACCOUNT_IDS[0], medium: 'telegram', disabled: false },
       { id: ACCOUNT_IDS[1], medium: 'slack', disabled: false },
@@ -144,51 +138,8 @@ function freshServer(): Server {
   }
 }
 
-/** The server's read: only usable values are reported. */
-function serverView(server: Server): NotificationPreferences {
-  const active = server.accounts.filter(account => !account.disabled)
-  const verifiedMedia = [...new Set(active.map(account => account.medium))]
-  return {
-    preferredMedium: server.medium && verifiedMedia.includes(server.medium) ? server.medium : null,
-    preferredAccountId: active.some(account => account.id === server.accountId)
-      ? server.accountId
-      : null,
-    channelFallbackEnabled: server.fallback,
-    verifiedMedia,
-  }
-}
-
 function apiError(status: number, statusText: string, code: string) {
   return new ProfileApiError(status, code, `${status} ${statusText} - ${code}`)
-}
-
-/** The PUT rules, in the server's order. Returns the view or throws. */
-function applyPut(server: Server, body: Record<string, unknown>): NotificationPreferences {
-  if (body.channelFallbackOptIn !== undefined && typeof body.channelFallbackOptIn !== 'boolean') {
-    throw apiError(400, 'Bad Request', 'invalid_channel_fallback_opt_in')
-  }
-  const active = server.accounts.filter(account => !account.disabled)
-  const accountId = body.preferredAccountId
-  if (accountId !== undefined && accountId !== null) {
-    if (!active.some(account => account.id === accountId)) {
-      throw apiError(400, 'Bad Request', 'preferred_account_not_found')
-    }
-  }
-  const medium = body.preferredMedium as NotificationPreferenceMedium | null
-  if (medium !== null && !active.some(account => account.medium === medium)) {
-    throw apiError(400, 'Bad Request', 'preferred_medium_not_verified')
-  }
-  if (
-    body.channelFallbackEnabled === true &&
-    body.channelFallbackOptIn !== true &&
-    server.fallback !== true
-  ) {
-    throw apiError(409, 'Conflict', 'channel_fallback_opt_in_required')
-  }
-  server.medium = medium
-  if ('preferredAccountId' in body) server.accountId = (accountId as string | null) ?? null
-  server.fallback = body.channelFallbackEnabled as boolean
-  return serverView(server)
 }
 
 // ── World and reference model ───────────────────────────────────────────────
@@ -220,7 +171,7 @@ interface Model {
 
 interface World {
   s: Scheduler
-  server: Server
+  server: FakeServer
   model: Model
   getCalls: number
   putCalls: number
@@ -523,8 +474,7 @@ class ExternalDisconnect extends PageEvent {
     super()
   }
   async run(_m: Model, w: World) {
-    const account = w.server.accounts.find(candidate => candidate.id === this.accountId)!
-    account.disabled = true
+    disconnectAccount(w.server, this.accountId)
   }
   toString() {
     return `ExternalDisconnect(${this.accountId})`
@@ -536,8 +486,7 @@ class ExternalReconnect extends PageEvent {
     super()
   }
   async run(_m: Model, w: World) {
-    const account = w.server.accounts.find(candidate => candidate.id === this.accountId)!
-    account.disabled = false
+    reconnectAccount(w.server, this.accountId)
   }
   toString() {
     return `ExternalReconnect(${this.accountId})`
@@ -549,7 +498,13 @@ class ExternalSetFallback extends PageEvent {
     super()
   }
   async run(m: Model, w: World) {
-    w.server.fallback = this.value
+    // Another surface's PUT: turning the fallback on carries the marker.
+    applyPut(
+      w.server,
+      this.value
+        ? { channelFallbackEnabled: true, channelFallbackOptIn: true }
+        : { channelFallbackEnabled: false }
+    )
     m.externalFallbackAfterLastOk = true
   }
   toString() {
@@ -678,7 +633,7 @@ function checkAtRest(w: World) {
   // or another device's write after the page's last answer intervened.
   if (!m.lossyPutRan && !m.hungPutRan && !m.externalFallbackAfterLastOk) {
     convergenceChecks += 1
-    expect(m.lastOk!.channelFallbackEnabled).toBe(w.server.fallback)
+    expect(m.lastOk!.channelFallbackEnabled).toBe(serverView(w.server).channelFallbackEnabled)
   }
 
   // Liveness: an enabled toggle click reached the network.
