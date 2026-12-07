@@ -101,8 +101,44 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
   let pool: Pool
   let database: string
   let previousDesktopFirst: boolean
+  let previousRoot: string
+  let closeSlack: (() => Promise<void>) | undefined
+  const emails = new Map<string, string>()
 
   beforeAll(async () => {
+    // Slack Web API fake for the resolve service: auth.test answers the
+    // workspace, users.info answers the sender's email from `emails`. It is
+    // started and closed in the file's only hooks, beside the database.
+    const server = createServer((req, res) => {
+      const url = new URL(req.url ?? '/', 'http://fake.invalid')
+      if (url.pathname === '/api/auth.test') {
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'x-oauth-scopes': 'users:read,users:read.email',
+        })
+        res.end(JSON.stringify({ ok: true, user_id: 'U0BOT1', team_id: WORKSPACE }))
+        return
+      }
+      if (url.pathname === '/api/users.info') {
+        const user = url.searchParams.get('user') ?? ''
+        const email = emails.get(user)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            ok: true,
+            user: { id: user, team_id: WORKSPACE, profile: email ? { email } : {} },
+          })
+        )
+        return
+      }
+      res.writeHead(404).end()
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    closeSlack = () => new Promise(resolve => server.close(() => resolve()))
+    const { port } = server.address() as AddressInfo
+    previousRoot = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+
     adminPool = new Pool({ connectionString: adminUrl })
     database = `ndq_projected_${randomBytes(6).toString('hex')}`
     await adminPool.query(`CREATE DATABASE "${database}"`)
@@ -119,6 +155,8 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
   afterAll(async () => {
     try {
       config.notificationsDesktopFirstEnabled = previousDesktopFirst
+      config.workflowApprovalSlackApiRoot = previousRoot
+      await closeSlack?.()
       if (pool) await endPoolAndWaitForClients(pool)
       await adminPool.query(
         `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
@@ -361,9 +399,6 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
   })
 
   describe('Slack projected rows', () => {
-    let closeSlack: () => Promise<void>
-    let previousRoot: string
-    const emails = new Map<string, string>()
     const channels = new Map<string, string[]>()
 
     // CommunicationChannel double (addendum r2 section 3): the CC's
@@ -390,45 +425,6 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         return []
       },
     } as unknown as K8sGateway
-
-    beforeAll(async () => {
-      // Slack Web API fake: auth.test answers the resolve's workspace,
-      // users.info answers the sender's email.
-      const server = createServer((req, res) => {
-        const url = new URL(req.url ?? '/', 'http://fake.invalid')
-        if (url.pathname === '/api/auth.test') {
-          res.writeHead(200, {
-            'content-type': 'application/json',
-            'x-oauth-scopes': 'users:read,users:read.email',
-          })
-          res.end(JSON.stringify({ ok: true, user_id: 'U0BOT1', team_id: WORKSPACE }))
-          return
-        }
-        if (url.pathname === '/api/users.info') {
-          const user = url.searchParams.get('user') ?? ''
-          const email = emails.get(user)
-          res.writeHead(200, { 'content-type': 'application/json' })
-          res.end(
-            JSON.stringify({
-              ok: true,
-              user: { id: user, team_id: WORKSPACE, profile: email ? { email } : {} },
-            })
-          )
-          return
-        }
-        res.writeHead(404).end()
-      })
-      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-      const { port } = server.address() as AddressInfo
-      previousRoot = config.workflowApprovalSlackApiRoot
-      config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
-      closeSlack = () => new Promise(resolve => server.close(() => resolve()))
-    })
-
-    afterAll(async () => {
-      config.workflowApprovalSlackApiRoot = previousRoot
-      await closeSlack?.()
-    })
 
     beforeEach(async () => {
       await pool.query(
