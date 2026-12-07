@@ -217,6 +217,17 @@ describe('T49 (X25): a cron job runs in the session of the CommunicationChannel 
     expect(resolveTaskSessionKey(originless)).toBe(`system:cron:${originless.cronJobId}:default`)
   })
 
+  it("A17: a job created during a cron turn of A's job keeps A's target and runs in A's session", async () => {
+    const parent = await createAndFire(creatingMessage(CC_A, 'm-cron-parent'))
+    // The cron turn's own message: top-level providerTarget, no providerIdentity.
+    expect(parent.sourceMessage?.providerIdentity).toBeUndefined()
+    expect(parent.sourceMessage?.providerTarget).toEqual(CC_A)
+    const child = await createAndFire(parent.sourceMessage)
+    expect(scheduler.getJob(child.cronJobId!)!.origin?.providerTarget).toEqual(CC_A)
+    expect(resolveTaskSessionKey(child)).toBe(resolveTaskSessionKey(parent))
+    expect(resolveTaskSessionKey(child)).toBe('U1:slack:C1|cc=channels/cc-a:default')
+  })
+
   it('resolveCronTaskSessionKey strips the Teams messageid before the CC suffix', () => {
     const task: Task = {
       id: 'f',
