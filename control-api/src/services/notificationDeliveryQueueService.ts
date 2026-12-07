@@ -2,23 +2,6 @@ import { type DbClient, pool, withTransaction } from '../db.js'
 
 type NotificationDeliveryMedium = 'telegram' | 'slack' | 'teams'
 
-// Routing of the three branches that read user_notification_preferences
-// (non-conversational approval.requested and approval.updated, and SDK
-// notifications). `wama` is the candidate account, `unp` the recipient's
-// preferences row (LEFT JOIN: every column is NULL without a row).
-//   1. The preferred account, while it is active and owned by the recipient.
-//   2. A preferred account that is set but not usable (disabled, deleted or
-//      owned by another user) routes to the recipient's most recently verified
-//      active account; the stored medium is not consulted.
-//   3. No preferred account: the preferred medium, while the recipient has an
-//      active account in it.
-//   4. Otherwise the single most recently verified active account (ties broken
-//      by the greatest id), never "any account of its medium".
-//   5. No active account: the join on disabled_at IS NULL yields no candidate.
-// The SDK opt-in (channel_fallback_enabled) is not part of this fragment: it
-// must never gate approvals.
-const PREFERENCE_ROUTING_SQL = `CASE WHEN EXISTS (SELECT 1 FROM workflow_approval_medium_accounts pa WHERE pa.id = unp.preferred_account_id AND pa.user_id = wama.user_id AND pa.disabled_at IS NULL) THEN wama.id = unp.preferred_account_id WHEN unp.preferred_account_id IS NULL AND EXISTS (SELECT 1 FROM workflow_approval_medium_accounts pm WHERE pm.user_id = wama.user_id AND pm.medium = unp.preferred_medium AND pm.disabled_at IS NULL) THEN wama.medium = unp.preferred_medium ELSE wama.id = (SELECT newest.id FROM workflow_approval_medium_accounts newest WHERE newest.user_id = wama.user_id AND newest.disabled_at IS NULL ORDER BY newest.verified_at DESC, newest.id DESC LIMIT 1) END`
-
 type ClaimedNotificationDeliveryBase = {
   id: string
   medium: NotificationDeliveryMedium
@@ -532,9 +515,8 @@ export async function claimNotificationDeliveries(params: {
         UNION ALL
          -- Case 2: workflow-recipe approval WITHOUT a conversational origin
          -- channel (no providerBinding) — e.g. a recipe triggered by schedule
-         -- or UI that requests approval mid-run. Routes by
-         -- PREFERENCE_ROUTING_SQL: the preferred account while it is usable,
-         -- else the most recently verified active account.
+         -- or UI that requests approval mid-run. Routes to the user's preferred
+         -- delivery instance (strict) or the most-recently-verified default.
          -- Telegram-only: Slack routing is not fully developed yet, and a
          -- Telegram approval WITHOUT a binding matches no other branch, so this
          -- does not overlap or change the conversational case 1.
@@ -576,7 +558,23 @@ export async function claimNotificationDeliveries(params: {
             AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NULL
             AND wama.provider_channel_id IS NOT NULL
             AND wama.provider_channel_id = ANY($2::text[])
-            AND (${PREFERENCE_ROUTING_SQL})
+            AND (
+              CASE
+                WHEN unp.preferred_account_id IS NOT NULL
+                  THEN wama.id = unp.preferred_account_id
+                ELSE wama.medium = COALESCE(
+                  unp.preferred_medium,
+                  (
+                    SELECT wama2.medium
+                      FROM workflow_approval_medium_accounts wama2
+                     WHERE wama2.user_id = wama.user_id
+                       AND wama2.disabled_at IS NULL
+                     ORDER BY wama2.verified_at DESC
+                     LIMIT 1
+                  )
+                )
+              END
+            )
         UNION ALL
          -- Case 2 (continued): approval.updated for a non-conversational
          -- workflow-recipe approval. Same Telegram-only, no-binding routing.
@@ -618,12 +616,29 @@ export async function claimNotificationDeliveries(params: {
             AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NULL
             AND wama.provider_channel_id IS NOT NULL
             AND wama.provider_channel_id = ANY($2::text[])
-            AND (${PREFERENCE_ROUTING_SQL})
+            AND (
+              CASE
+                WHEN unp.preferred_account_id IS NOT NULL
+                  THEN wama.id = unp.preferred_account_id
+                ELSE wama.medium = COALESCE(
+                  unp.preferred_medium,
+                  (
+                    SELECT wama2.medium
+                      FROM workflow_approval_medium_accounts wama2
+                     WHERE wama2.user_id = wama.user_id
+                       AND wama2.disabled_at IS NULL
+                     ORDER BY wama2.verified_at DESC
+                     LIMIT 1
+                  )
+                )
+              END
+            )
         UNION ALL
          -- Plugin Workload SDK notifications: channel fallback after the
          -- desktop grace window. The fallback is opt-in per user: only a
          -- preferences row with channel_fallback_enabled = true escalates, so a
-         -- user without a row gets none. Routes by PREFERENCE_ROUTING_SQL.
+         -- user without a row gets none. Honors the per-user preferred delivery
+         -- instance.
          SELECT nd.id,
                 wama.medium,
                 wama.provider_user_id,
@@ -646,7 +661,27 @@ export async function claimNotificationDeliveries(params: {
             AND unp.channel_fallback_enabled IS TRUE
             AND wama.provider_channel_id IS NOT NULL
             AND wama.provider_channel_id = ANY($2::text[])
-            AND (${PREFERENCE_ROUTING_SQL})
+            -- Preference precedence: a preferred instance (account id) wins and
+            -- is STRICT — only that account matches; if it is disabled the
+            -- disabled_at filter above drops every row (no fallback). Otherwise
+            -- fall back to preferred medium, then the most-recently-verified.
+            AND (
+              CASE
+                WHEN unp.preferred_account_id IS NOT NULL
+                  THEN wama.id = unp.preferred_account_id
+                ELSE wama.medium = COALESCE(
+                  unp.preferred_medium,
+                  (
+                    SELECT wama2.medium
+                      FROM workflow_approval_medium_accounts wama2
+                     WHERE wama2.user_id = wama.user_id
+                       AND wama2.disabled_at IS NULL
+                     ORDER BY wama2.verified_at DESC
+                     LIMIT 1
+                  )
+                )
+              END
+            )
        ),
        locked AS (
          SELECT nd.id,
