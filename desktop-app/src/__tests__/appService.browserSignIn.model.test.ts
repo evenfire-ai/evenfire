@@ -945,37 +945,16 @@ function linkEnvironment(real: Real, env: Env, choice: EnvChoice): string {
 }
 
 const SETTLE_TURN_LIMIT = 50
-/** Real time a drain may spend waiting for real I/O inside an owner op (see `drainOnce`). */
-const OWNER_IO_WAIT_LIMIT_MS = 5_000
-const OWNER_UNSETTLED = /^drain: the auth owner queue had not settled after \d+ turns/
-
-/**
- * One harness drain. An owner op can wait on real file I/O (the GFS upload state a login over a
- * live session suspends and migrates), which the drain's `setImmediate` turns do not always cover.
- * That limit is retried in 5 ms steps of real time, up to `OWNER_IO_WAIT_LIMIT_MS`; an owner
- * queue still unsettled after that is a deadlock, and its error is thrown (L1).
- */
-async function drainOnce(real: Real, m: Model): Promise<void> {
-  const deadline = performance.now() + OWNER_IO_WAIT_LIMIT_MS
-  for (;;) {
-    try {
-      await real.harness.drain({ owner: m.ownerHold === null })
-      return
-    } catch (error) {
-      const slowIo = error instanceof Error && OWNER_UNSETTLED.test(error.message)
-      if (!slowIo || performance.now() >= deadline) throw error
-      await new Promise<void>(resolve => setTimeout(resolve, 5))
-    }
-  }
-}
 
 /**
  * Drains (the owner too, unless an owner op is held), then again while a call the model does not
  * hold is unsettled: a browser open awaits a dynamic import, which a drain's turns may not cover.
+ * The harness drain waits for an owner op's real file I/O (the GFS upload state a login reads)
+ * while it is in flight, so an owner queue it reports unsettled is a deadlock (L1).
  */
 async function drain(real: Real, m: Model): Promise<void> {
   for (let turn = 0; turn < SETTLE_TURN_LIMIT; turn += 1) {
-    await drainOnce(real, m)
+    await real.harness.drain({ owner: m.ownerHold === null })
     if (![...real.live].some(tracked => !heldByModel(real, m, tracked))) return
   }
 }
