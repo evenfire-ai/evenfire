@@ -1,12 +1,19 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { randomBytes } from 'node:crypto'
 import { Pool } from 'pg'
+import { parseIngestBatch } from '@clerum/session-catalog-contract'
 import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
+import { ingestSessionCatalogBatch } from '../src/services/sessionCatalog/ingestService.js'
+import { applySessionCatalogSchema } from '../src/services/sessionCatalog/sessionCatalogSchema.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   SessionCatalogDatabase,
+  TEST_TITLE_KEY,
   databaseUrl,
+  dbId,
   quoteIdent,
+  session,
+  upsertEvent,
 } from './helpers/sessionCatalogRealPostgres.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
@@ -140,5 +147,81 @@ describeRealPostgres('session catalog schema (0161) on real PostgreSQL', () => {
          VALUES ('h1', 'nonce-three', 'running')`
       )
     ).rejects.toMatchObject({ code: '23505' })
+  })
+
+  describe('pendingConnect pair on a database that already holds the table', () => {
+    // Columns and CHECKs of session_catalog, as the catalog reports them.
+    async function catalogSchema() {
+      const columns = await db.admin.query(
+        `SELECT column_name, data_type, is_nullable FROM information_schema.columns
+          WHERE table_schema = 'public' AND table_name = 'session_catalog' ORDER BY column_name`
+      )
+      const checks = await db.admin.query(
+        `SELECT conname, pg_get_constraintdef(oid) AS def FROM pg_constraint
+          WHERE conrelid = 'session_catalog'::regclass ORDER BY conname`
+      )
+      return { columns: columns.rows, checks: checks.rows }
+    }
+
+    async function ingestWaiting(hostRef: string) {
+      const userId = await db.seedUser()
+      const parsed = parseIngestBatch({
+        hostEpoch: `${dbId()}.1`,
+        events: [
+          upsertEvent(
+            1,
+            session({
+              userId,
+              hostRef,
+              chatId: 'c',
+              pendingApproval: true,
+              pendingConnect: { mcpServerName: 'github', requestId: 'req-1' },
+            })
+          ),
+        ],
+      })
+      if (!parsed.ok) throw new Error('the batch must be valid')
+      return ingestSessionCatalogBatch(hostRef, parsed.batch, {
+        pool: db.runtime,
+        titleCrypto: TEST_TITLE_KEY,
+      })
+    }
+
+    it('names the four CHECKs of the pair on a fresh database', async () => {
+      const names = (await catalogSchema()).checks.map(c => c.conname)
+      expect(names).toEqual(
+        expect.arrayContaining([
+          'session_catalog_pending_connect_server_len',
+          'session_catalog_pending_connect_request_id_len',
+          'session_catalog_pending_connect_pair',
+          'session_catalog_pending_connect_needs_approval',
+        ])
+      )
+    })
+
+    it('converges a table without the pair to the fresh schema, and runs again without failing', async () => {
+      const fresh = await catalogSchema()
+      // A second run over the fresh schema changes nothing.
+      await applySessionCatalogSchema(db.admin)
+      expect(await catalogSchema()).toEqual(fresh)
+
+      // The table as an earlier 0161 left it: no pair, so no pair CHECKs.
+      await db.admin.query(
+        `ALTER TABLE session_catalog DROP COLUMN pending_connect_server,
+                                     DROP COLUMN pending_connect_request_id`
+      )
+      await expect(ingestWaiting('schema-before')).rejects.toMatchObject({ code: '42703' })
+
+      await applySessionCatalogSchema(db.admin)
+      await applySessionCatalogSchema(db.admin)
+      expect(await catalogSchema()).toEqual(fresh)
+      await expect(ingestWaiting('schema-after')).resolves.toMatchObject({
+        kind: 'processed',
+        counts: { applied: 1 },
+      })
+      expect(await db.pendingConnects('schema-after')).toEqual([
+        { chatId: 'c', server: 'github', requestId: 'req-1' },
+      ])
+    })
   })
 })

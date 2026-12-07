@@ -14,6 +14,7 @@ import {
   sessionCatalogIngestDroppedTotal,
   sessionCatalogIngestEventsTotal,
   sessionCatalogIngestRejectedTotal,
+  sessionCatalogPendingConnectDroppedTotal,
   sessionCatalogTitleUnavailableTotal,
 } from '../src/observability/metrics.js'
 import { decryptTitle } from '../src/services/sessionCatalog/titleCrypto.js'
@@ -393,6 +394,138 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       expect((await postBatch(app, body, hostToken(hostRef))).status).toBe(200)
     })
     expect(retry).toEqual({ titleUnavailable: 0 })
+  })
+
+  describe('pendingConnect (S13)', () => {
+    const PENDING = { mcpServerName: 'github', requestId: 'req-1' }
+
+    // The C7 item of one session as the desktop parses it, or undefined.
+    async function itemOf(hostRef: string, chatId: string) {
+      await grantUserAgent(db.admin, userId, hostRef)
+      return (await readAll(db.runtime, { userId, agent: hostRef })).find(i => i.chatId === chatId)
+    }
+
+    function waiting(hostRef: string, chatId: string, extra: Record<string, unknown> = {}) {
+      return session({ userId, hostRef, chatId, pendingApproval: true, ...extra })
+    }
+
+    it('S-42 (H52): only v1 carries the pair to the C7 item', async () => {
+      const hostRef = newHostRef()
+      const res = await send(hostRef, `${dbId()}.1`, [
+        upsertEvent(1, waiting(hostRef, 'c', { pendingConnect: PENDING })),
+      ])
+      expect(res.status).toBe(200)
+      expect(await itemOf(hostRef, 'c')).toMatchObject({
+        pendingApproval: true,
+        pendingConnect: PENDING,
+      })
+    })
+
+    // v2 is the whole row: whether the approval resolved or another one is
+    // pending, an upsert without the pair clears it, in either arrival order.
+    for (const v2Approval of [false, true]) {
+      for (const order of ['v1-then-v2', 'v2-then-v1'] as const) {
+        it(`S-42 (H52): upsert v2 without the pair (pendingApproval ${v2Approval}), ${order}`, async () => {
+          const hostRef = newHostRef()
+          const epoch = `${dbId()}.1`
+          const v1 = upsertEvent(1, waiting(hostRef, 'c', { pendingConnect: PENDING }))
+          const v2 = upsertEvent(
+            2,
+            waiting(hostRef, 'c', { pendingApproval: v2Approval, turnCount: 2 })
+          )
+          const batches = order === 'v1-then-v2' ? [[v1], [v2]] : [[v2], [v1]]
+          for (const events of batches)
+            expect((await send(hostRef, epoch, events)).status).toBe(200)
+          const item = await itemOf(hostRef, 'c')
+          expect(item).toMatchObject({ turnCount: 2, pendingApproval: v2Approval })
+          expect(item).not.toHaveProperty('pendingConnect')
+          expect(await db.pendingConnects(hostRef)).toEqual([
+            { chatId: 'c', server: null, requestId: null },
+          ])
+        })
+      }
+    }
+
+    it('S-44 (H51): an invalid pendingConnect is stored as absent and the rest of the batch applies', async () => {
+      const hostRef = newHostRef()
+      const tag = randomBytes(6).toString('hex')
+      const secretServer = `srv-${tag}`
+      const secretRequest = `req-${tag}`
+      const controlChar = upsertEvent(
+        1,
+        waiting(hostRef, 'bad-char', {
+          pendingConnect: { mcpServerName: `${secretServer}\u0007`, requestId: secretRequest },
+        })
+      )
+      const noApproval = upsertEvent(
+        2,
+        waiting(hostRef, 'no-approval', {
+          pendingApproval: false,
+          pendingConnect: { mcpServerName: secretServer, requestId: secretRequest },
+        })
+      )
+      const valid = upsertEvent(3, waiting(hostRef, 'valid', { pendingConnect: PENDING }))
+      const capture = capturePinoOutput()
+      let deltas!: Record<'ingest' | 'applied', number>
+      try {
+        deltas = await counterDeltas(
+          {
+            ingest: [sessionCatalogPendingConnectDroppedTotal, { path: 'ingest' }],
+            applied: [sessionCatalogIngestEventsTotal, { result: 'applied' }],
+          },
+          async () => {
+            const res = await send(hostRef, `${dbId()}.1`, [controlChar, noApproval, valid])
+            expect(res.status).toBe(200)
+            expect(ok(res.body)).toEqual({ appliedThroughVersion: 3, lastAppliedVersion: 3 })
+          }
+        )
+      } finally {
+        capture.restore()
+      }
+      expect(deltas).toEqual({ ingest: 2, applied: 3 })
+      await grantUserAgent(db.admin, userId, hostRef)
+      const items = await readAll(db.runtime, { userId, agent: hostRef })
+      expect(items.map(i => [i.chatId, i.pendingConnect ?? null])).toEqual([
+        ['bad-char', null],
+        ['no-approval', null],
+        ['valid', PENDING],
+      ])
+      // The pair is data of the session: never in a log line or a label.
+      for (const line of capture.lines) {
+        expect(line).not.toContain(secretServer)
+        expect(line).not.toContain(secretRequest)
+      }
+      expect(
+        capture.records().some(r => r.reason === 'pending_connect_invalid' && r.count === 2)
+      ).toBe(true)
+
+      // The publisher's retry is ignored by version and counts nothing again.
+      const retry = await counterDeltas(
+        { ingest: [sessionCatalogPendingConnectDroppedTotal, { path: 'ingest' }] },
+        async () => {
+          const res = await send(hostRef, `${(await db.host(hostRef))!.currentDbId}.1`, [
+            controlChar,
+            noApproval,
+            valid,
+          ])
+          expect(res.status).toBe(200)
+        }
+      )
+      expect(retry).toEqual({ ingest: 0 })
+    })
+
+    it('S-44 (H51): extra keys inside pendingConnect are ignored and the pair is kept', async () => {
+      const hostRef = newHostRef()
+      const event = upsertEvent(1, waiting(hostRef, 'c'))
+      ;(event.fields as unknown as Record<string, unknown>).pendingConnect = {
+        ...PENDING,
+        scopes: ['repo'],
+        nested: { future: true },
+      }
+      const res = await send(hostRef, `${dbId()}.1`, [event])
+      expect(res.status).toBe(200)
+      expect((await itemOf(hostRef, 'c'))?.pendingConnect).toEqual(PENDING)
+    })
   })
 
   it('S-22 (H26): one foreign event rejects the whole batch with 403 and its index', async () => {
