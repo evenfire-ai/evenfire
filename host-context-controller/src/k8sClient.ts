@@ -4461,6 +4461,22 @@ export class McpServerWatcher implements McpServerProvider {
         )
         return
       }
+      // The cache entry holds only hostRef and the credentials Secret name,
+      // and both Host reconciles and revision patches read a CommunicationChannel
+      // only through that entry. A MODIFIED event that changes neither field
+      // (a status-only write, or a spec edit to fields this controller does not
+      // read) cannot change their output, so it runs neither.
+      if (
+        type === 'MODIFIED' &&
+        previous !== undefined &&
+        previous.spec.hostRef === cc.spec.hostRef &&
+        previous.spec.credentialsSecretRef?.name === cc.spec.credentialsSecretRef?.name
+      ) {
+        hccLogger.info(
+          `[K8s] CommunicationChannel ${cc.name} MODIFIED without a hostRef or credentials Secret change; no Host reconcile`
+        )
+        return
+      }
       let needsFleetRetry = false
       for (const hostRef of affectedHostRefs) {
         if (!(await this.reconcileHostsReferencingCC(hostRef))) {
