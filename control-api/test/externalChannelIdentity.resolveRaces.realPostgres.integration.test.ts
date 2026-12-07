@@ -500,4 +500,62 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     ])
     expect(await identities()).toEqual([])
   })
+
+  it('T15 R114: an email match through A deletes the unmatched rows of the key in every channel', async () => {
+    addChannel('slack-a', [])
+    addChannel('slack-b', [])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    await expect(resolve('slack-b')).resolves.toEqual(NOT_FOUND)
+    expect((await unmatched()).map(row => row.communication_channel_ref)).toEqual([
+      'channels/slack-a',
+      'channels/slack-b',
+    ])
+
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    await pool.query(
+      `UPDATE external_channel_unmatched_senders
+          SET looked_up_at = now() - interval '25 hours'
+        WHERE communication_channel_ref = 'channels/slack-a'`
+    )
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(3)
+
+    expect(await unmatched()).toEqual([])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+
+    // A later message through B, from a conversation with no account row,
+    // resolves through the identity (step 2) without a lookup.
+    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(3)
+    expect(await unmatched()).toEqual([])
+  })
+
+  it('T15 R114: a code link deletes the unmatched rows of the key in every channel', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'nobody@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    await expect(resolve('slack-b')).resolves.toEqual(NOT_FOUND)
+    expect((await unmatched()).map(row => row.communication_channel_ref)).toEqual([
+      'channels/slack-a',
+      'channels/slack-b',
+    ])
+
+    expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+
+    expect(await unmatched()).toEqual([])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
+
+    await expect(resolve('slack-b', { conv: CONV2 })).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await unmatched()).toEqual([])
+  })
 })
