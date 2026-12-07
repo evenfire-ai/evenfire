@@ -182,9 +182,12 @@ dev mode.
 The upgrade raises Telegram, Slack and Teams sessions on a Host with no
 ceiling to `allow_all`, up to their channel cap, including one that stored a
 mode with the old `approval-mode` command. Desktop and email sessions keep
-reading an absent ceiling as `manual`. Apply the Host CRD first, then set
-`modeCeiling` on every Host whose Telegram, Slack or Teams sessions must stay
-below `allow_all`, before the upgrade.
+reading an absent ceiling as `manual`. Apply the Host CRD first. To keep cards
+in those three channels, set `modeCeiling` before upgrading control-api and
+mcp-host (the earlier control-api accepts the field), or write the Host CR
+directly (`kubectl`). Once the new control-api runs, it refuses adding
+`modeCeiling: manual` or `auto` to a Host with an active Telegram, Slack or
+Teams channel.
 
 A control-api admin, or a Kubernetes principal who can write
 `hosts.clerum.io`, sets it. The mcp-host service account cannot write the Host.
@@ -294,6 +297,18 @@ arrives, even for a session that makes no tool call before the change is
 undone. A card answered after the change resolves under the lower
 mode.
 
+How to make the edit depends on whether the Host has an active Telegram, Slack
+or Teams channel (defined below):
+
+- No active channel: make any of these edits through control-api or by
+  writing the Host CR directly.
+- An active channel: control-api answers 422 to lowering `modeCeiling`, to a
+  more restricting `defaultPolicy` and to `allowModeChange: false` for
+  Telegram, Slack or Teams. For those edits, write the Host CR directly
+  (`kubectl edit` or `kubectl apply`); the change applies at each session's
+  next tool call. Removing an owner from a channel's `approvers` is not
+  refused and works through control-api too.
+
 While a Telegram, Slack or Teams channel of the Host is active (a
 CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
 `slack` or `teams` list is not empty), control-api answers 422 to a Host
@@ -303,7 +318,10 @@ restricting value (from unset or `channel_users` to `designated_approvers` or
 `allowModeChange: false` for Telegram, Slack or Teams. Each refused field
 gets its own message, for example
 `spec.approval.modeCeiling cannot be lowered while a Telegram, Slack or Teams channel is active for this Host`.
-Only a change for the worse against the stored Host is refused: a Host that
+The check compares the incoming Host CR with the stored one, not the
+effective policy: an absent stored ceiling ranks `allow_all`, so adding
+`manual` or `auto` is refused, and so is copying a `cli_only` or
+`designated_approvers` policy from the ConfigMap into the CR. A Host that
 already stores such a value saves unchanged. The check does not cover:
 
 - a direct `kubectl edit` or `kubectl apply` of the Host CR, which the API
@@ -321,8 +339,10 @@ already stores such a value saves unchanged. The check does not cover:
   `cli_only`, `designated_approvers` or a value mcp-host does not know:
   mcp-host then applies that policy, and the check reads the Host CR only;
 - a channel in a namespace other than the one control-api lists
-  CommunicationChannels in (its configured CommunicationChannel namespace):
-  channel-reader watches every namespace, and the check lists only that one.
+  CommunicationChannels in. channel-reader watches its own namespace
+  (`channels`, or `channels-<slug>` under MCC). The check misses a channel
+  only when that namespace differs from control-api's configured
+  CommunicationChannel namespace.
 
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
