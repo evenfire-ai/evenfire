@@ -84,7 +84,7 @@ describe('userNotificationPreferencesService', () => {
     expect(pool.query).not.toHaveBeenCalled()
   })
 
-  it('persists channelFallbackEnabled false on full replace', async () => {
+  it('persists channelFallbackEnabled false when the body names the medium and the fallback', async () => {
     vi.mocked(pool.query)
       // INSERT ... RETURNING user_id: one row written.
       .mockResolvedValueOnce({ rows: [{ user_id: 'user-1' }], rowCount: 1 } as never)
