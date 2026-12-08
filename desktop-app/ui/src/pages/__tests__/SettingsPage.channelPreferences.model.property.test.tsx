@@ -43,16 +43,18 @@ import { defaultSettingsProps, makeAuthValue } from './__fixtures__/settingsPage
 
 const TELEGRAM_ACCOUNT = '00000000-0000-4000-8000-000000000001'
 const SLACK_ACCOUNT = '00000000-0000-4000-8000-000000000002'
+const TEAMS_ACCOUNT = '00000000-0000-4000-8000-000000000003'
 const ACTIVE = [
   { id: TELEGRAM_ACCOUNT, medium: 'telegram' as const },
   { id: SLACK_ACCOUNT, medium: 'slack' as const },
+  { id: TEAMS_ACCOUNT, medium: 'teams' as const },
 ]
 
 const SEED = 1766
 const GENERATED_RUNS = 60
 const TEST_TIMEOUT_MS = 180_000
 
-type DraftMedium = 'telegram' | 'slack' | null
+type DraftMedium = 'telegram' | 'slack' | 'teams' | null
 type FailureKind = '409' | '400' | 'network'
 
 type ClickContext = {
@@ -139,7 +141,7 @@ const saveButton = (w: World) =>
 const draftMedium = (w: World): DraftMedium => {
   const value = mediumSelect(w).value
   if (value === '') return null
-  if (value === 'telegram' || value === 'slack') return value
+  if (value === 'telegram' || value === 'slack' || value === 'teams') return value
   throw new Error(`unexpected preferred channel option ${value}`)
 }
 
@@ -448,7 +450,7 @@ class ResolveOne implements Cmd {
   }
 }
 
-const mediumArb = fc.constantFrom<DraftMedium>(null, 'telegram', 'slack')
+const mediumArb = fc.constantFrom<DraftMedium>(null, 'telegram', 'slack', 'teams')
 const times = (count: number, arbitrary: fc.Arbitrary<Cmd>) =>
   Array.from({ length: count }, () => arbitrary)
 
