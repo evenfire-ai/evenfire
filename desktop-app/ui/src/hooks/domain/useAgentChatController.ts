@@ -755,6 +755,32 @@ export function useAgentChatController({
     navItem,
     selectedAgent,
   })
+  const chatPresentationRevisionRef = useRef(0)
+  const [chatPresentationRevision, setChatPresentationRevision] = useState(0)
+  const setActiveChatVisibility = useCallback((next: ActiveChatVisibility) => {
+    const previous = activeChatVisibilityRef.current
+    if (
+      previous.activeChatId !== next.activeChatId ||
+      previous.selectedAgent !== next.selectedAgent
+    ) {
+      chatPresentationRevisionRef.current += 1
+      activeChatVisibilityRef.current = next
+      setChatPresentationRevision(chatPresentationRevisionRef.current)
+      return
+    }
+    activeChatVisibilityRef.current = next
+  }, [])
+  const isChatPresentationCurrent = useCallback(
+    (chatId: string | null, agentRef: string | null, revision: number) => {
+      const current = activeChatVisibilityRef.current
+      return (
+        current.activeChatId === chatId &&
+        current.selectedAgent === agentRef &&
+        chatPresentationRevisionRef.current === revision
+      )
+    },
+    []
+  )
   // #1091 A9: per-mount, like the FSM store, so test renders stay isolated.
   const transcriptMemoRef = useRef<ReturnType<typeof createTranscriptMemo> | null>(null)
   if (!transcriptMemoRef.current) {
@@ -1188,13 +1214,13 @@ export function useAgentChatController({
   }, [fsm, dispatchSession])
 
   useEffect(() => {
-    activeChatVisibilityRef.current = {
+    setActiveChatVisibility({
       activeChatId,
       currentTeamId,
       navItem,
       selectedAgent,
-    }
-  }, [activeChatId, currentTeamId, navItem, selectedAgent])
+    })
+  }, [activeChatId, currentTeamId, navItem, selectedAgent, setActiveChatVisibility])
 
   // R2-M1 — a parked cancel-restoration applies when its originating chat
   // becomes active again (runs after the visibility sync above, so the ref it
@@ -1287,10 +1313,10 @@ export function useAgentChatController({
     setActivityByAgentMessage({})
     setProgressByAgentMessage({})
     resetComposerAttachments()
-    activeChatVisibilityRef.current = {
+    setActiveChatVisibility({
       ...activeChatVisibilityRef.current,
       activeChatId: null,
-    }
+    })
     activeChatSwitchRequestRef.current = null
     activeChatLocalPageRequestRef.current = null
     autoSelectedChatIdRef.current = null
@@ -1374,12 +1400,12 @@ export function useAgentChatController({
       // Superseding it would discard the stream-loss caller that owns the Resend
       // or durable-result UX. Genuine chat changes still cancel stale work.
       if (!reopeningActiveChat) reconcileChatRef.current!.supersede(key)
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: chatId,
         currentTeamId,
         selectedAgent: agentRef,
-      }
+      })
       setActiveChatId(chatId)
       // #1091 A9/A17: a remembered transcript is shown at once and stays
       // provisional until the last-active write and the first local page below
@@ -1877,12 +1903,12 @@ export function useAgentChatController({
     if (!selectedAgent || isHostAccessBlocked(selectedAgent)) {
       beginSelectionIntent()
       autoSelectedChatIdRef.current = null
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: null,
         currentTeamId,
         selectedAgent: null,
-      }
+      })
       setActiveChatId(null)
       clearList()
       setChatListLoading(false)
@@ -1922,12 +1948,12 @@ export function useAgentChatController({
       )
     }
     if (requestedSelection?.mode === 'specific' && !sharesPendingSwitch) {
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: requestedSelection.chatId,
         currentTeamId,
         selectedAgent,
-      }
+      })
       setActiveChatId(requestedSelection.chatId)
       activeChatLocalPageRequestRef.current = null
       setChatMessages([])
@@ -1943,12 +1969,12 @@ export function useAgentChatController({
         )
       }
     } else if (requestedSelection?.mode !== 'specific') {
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: null,
         currentTeamId,
         selectedAgent,
-      }
+      })
       setActiveChatId(null)
       activeChatLocalPageRequestRef.current = null
       setChatMessages([])
@@ -2629,7 +2655,7 @@ export function useAgentChatController({
           chatStore.clearCachedRemoteData()
           clearList()
           resetComposerAttachments()
-          activeChatVisibilityRef.current = { ...view, selectedAgent: null, activeChatId: null }
+          setActiveChatVisibility({ ...view, selectedAgent: null, activeChatId: null })
           setActiveChatId(null)
           activeChatLocalPageRequestRef.current = null
           setChatMessages([])
@@ -3673,11 +3699,11 @@ export function useAgentChatController({
             activeChatVisibilityRef.current.selectedAgent === sendAgent &&
             activeChatVisibilityRef.current.activeChatId === null
           ) {
-            activeChatVisibilityRef.current = {
+            setActiveChatVisibility({
               ...activeChatVisibilityRef.current,
               activeChatId: chatId,
               selectedAgent: sendAgent,
-            }
+            })
             setActiveChatId(chatId)
             activeChatLocalPageRequestRef.current = null
             setChatMessages([])
@@ -4808,12 +4834,12 @@ export function useAgentChatController({
       if (options.title) specificSelection.title = options.title
       if (options.isRemote !== undefined) specificSelection.isRemote = options.isRemote
       writePendingSelection(agentName, specificSelection)
-      activeChatVisibilityRef.current = {
+      setActiveChatVisibility({
         ...activeChatVisibilityRef.current,
         activeChatId: chatId,
         currentTeamId,
         selectedAgent: agentName,
-      }
+      })
       setActiveChatId(chatId)
       activeChatLocalPageRequestRef.current = null
       setChatMessages([])
@@ -4843,10 +4869,10 @@ export function useAgentChatController({
 
   const clearActiveChat = useCallback(() => {
     beginSelectionIntent()
-    activeChatVisibilityRef.current = {
+    setActiveChatVisibility({
       ...activeChatVisibilityRef.current,
       activeChatId: null,
-    }
+    })
     autoSelectedChatIdRef.current = null
     setActiveChatId(null)
     activeChatLocalPageRequestRef.current = null
@@ -4885,6 +4911,8 @@ export function useAgentChatController({
 
   return {
     activeChatId,
+    chatPresentationRevision,
+    isChatPresentationCurrent,
     chatList,
     chatListLoading,
     chatListMoreLoading,

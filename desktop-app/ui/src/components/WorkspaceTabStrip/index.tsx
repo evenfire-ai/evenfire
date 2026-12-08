@@ -35,6 +35,7 @@ export function WorkspaceTabStrip({
   activeTabId,
   onSelect,
   onClose,
+  canClose,
   onReorder,
   panelId,
 }: WorkspaceTabStripProps) {
@@ -189,16 +190,18 @@ export function WorkspaceTabStrip({
                   )}
                   <span className="chat-view-tab__label">{tab.title}</span>
                 </Button>
-                <Button
-                  aria-label={`Close ${tab.title}`}
-                  className="chat-view-tab__close"
-                  color="neutral"
-                  onClick={event => handleCloseClick(event, tab)}
-                  size="xs"
-                  variant="ghost"
-                >
-                  <span aria-hidden="true">×</span>
-                </Button>
+                {(!canClose || canClose(tab)) && (
+                  <Button
+                    aria-label={`Close ${tab.title}`}
+                    className="chat-view-tab__close"
+                    color="neutral"
+                    onClick={event => handleCloseClick(event, tab)}
+                    size="xs"
+                    variant="ghost"
+                  >
+                    <span aria-hidden="true">×</span>
+                  </Button>
+                )}
               </div>
             )
           })}

@@ -65,6 +65,7 @@ function isMenuAction(action: GfsResourceMenuAction | null): action is GfsResour
 // save a file or write the clipboard.
 const ACTIONS_WITHOUT_SURFACE: ReadonlySet<GfsResourceMenuActionKey> = new Set([
   'preview',
+  'edit',
   'download',
   'download-zip',
   'copy-link',

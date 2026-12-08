@@ -1327,4 +1327,186 @@ describe('App deep-link scenario oracle', () => {
       expect(await dismissAllGfs(h)).toEqual(resources.map(link => link.id))
     }
   )
+
+  for (const variant of VARIANTS) {
+    it(`holds and replays each real-controller link exactly once after current generation publication: ${variant}`, async () => {
+      const h = await start({ realController: realUseAppController, apps: READY_APPS }, variant)
+      expectRealSessionAdopted(h)
+      const { apps, resources } = await heldAcrossInvalidation(h)
+      for (const app of apps) expect(sandboxAckCalls(h, app.id)).toHaveLength(0)
+      for (const resource of resources) expect(ackCalls(h, resource.id)).toHaveLength(0)
+      expect(h.lastRest().dialogs).toEqual([])
+      await act(async () => {
+        await h.vmNow().loadSession()
+      })
+      await h.settle('republished exact-once control')
+      expect(h.vmNow().sessionGeneration).toBe(8)
+      for (const app of apps) {
+        expect(h.hasDialog(APP_DIALOG)).toBe(true)
+        await h.dismiss(APP_DIALOG)
+        await h.settle('app dismissed exact-once control')
+      }
+      expect(await dismissAllGfs(h)).toEqual(resources.map(link => link.id))
+      for (const app of apps) expect(sandboxAckCalls(h, app.id)).toHaveLength(1)
+      for (const resource of resources) expect(ackCalls(h, resource.id)).toHaveLength(1)
+      expect(h.igViolations).toEqual([])
+    })
+
+    it(`activates a held GFS link only after the current generation is published: ${variant}`, async () => {
+      const h = await start({ realController: realUseAppController, apps: READY_APPS }, variant)
+      expectRealSessionAdopted(h)
+      h.endSession(8)
+      await h.settle('barrier for activation control')
+      const link = await h.produceGfs(1)
+      await h.settle('held for activation control')
+      expect(h.hasDialog(GFS_DIALOG)).toBe(false)
+      expect(ackCalls(h, link.id)).toHaveLength(0)
+      expect(h.count('vm.activateGfsResourceNavigation [')).toBe(0)
+      await act(async () => {
+        await h.vmNow().loadSession()
+      })
+      await h.settle('republished for activation control')
+      expect(h.vmNow().sessionGeneration).toBe(8)
+      expect(h.hasDialog(GFS_DIALOG)).toBe(true)
+      await h.confirm(GFS_DIALOG)
+      await h.settle('confirmed activation control')
+      const activated = h.entries('vm.activateGfsResourceNavigation [')
+      expect(activated).toHaveLength(1)
+      expect(activated[0]).toContain(`"id":${link.id}`)
+      expect(h.lastRest().files?.[0]?.pendingGfsDeepLink?.id).toBe(link.id)
+      expect(ackCalls(h, link.id)).toHaveLength(0)
+      await h.outcome(link.id, 'opened')
+      await h.settle('activation completed')
+      expect(ackCalls(h, link.id)).toHaveLength(1)
+      expect(h.entries('vm.activateGfsResourceNavigation [')).toHaveLength(1)
+      expect(h.igViolations).toEqual([])
+    })
+
+    it(`confirms a held app link only after the current generation is published: ${variant}`, async () => {
+      const h = await start({ realController: realUseAppController, apps: READY_APPS }, variant)
+      expectRealSessionAdopted(h)
+      h.endSession(8)
+      await h.settle('barrier for app activation control')
+      const link = await h.produceApp({ appName: 'app', path: '/one', teamId: 'team-a' })
+      await h.settle('held app for activation control')
+      expect(h.hasDialog(APP_DIALOG)).toBe(false)
+      expect(sandboxAckCalls(h, link.id)).toHaveLength(0)
+      await act(async () => {
+        await h.vmNow().loadSession()
+      })
+      await h.settle('republished app activation control')
+      expect(h.vmNow().sessionGeneration).toBe(8)
+      expect(h.hasDialog(APP_DIALOG)).toBe(true)
+      await h.confirm(APP_DIALOG)
+      await h.settle('confirmed app activation control')
+      expect(sandboxAckCalls(h, link.id)).toHaveLength(1)
+      const workspace = h.vmNow().workspaceTabs
+      const selected = workspace.tabs.find(tab => tab.id === workspace.activeTabId)
+      expect(selected).toMatchObject({ kind: 'app', app: { appRef: 'ns/app' } })
+      expect(h.igViolations).toEqual([])
+    })
+
+    it(`keeps a link current when runtime configuration delivery is held across republish: ${variant}`, async () => {
+      const h = await start({ realController: realUseAppController, apps: READY_APPS }, variant)
+      expectRealSessionAdopted(h)
+      h.endSession(8)
+      await h.settle('runtime gate barrier')
+      h.gate('auth.getRuntimeConfigState')
+      let loading!: Promise<unknown>
+      act(() => {
+        loading = h.vmNow().loadSession()
+      })
+      await h.settle('runtime response held')
+      expect(h.heldCount()).toBe(1)
+      const link = await h.produceGfs(1)
+      await h.settle('link during runtime hold')
+      expect(ackCalls(h, link.id)).toHaveLength(0)
+      expect(h.igViolations).toEqual([])
+      if (h.hasDialog(GFS_DIALOG)) expect(h.vmNow().sessionGeneration).toBe(8)
+      await h.release('auth.getRuntimeConfigState')
+      await act(async () => {
+        await loading
+      })
+      await h.settle('runtime released')
+      expect(h.vmNow().sessionGeneration).toBe(8)
+      expect(h.hasDialog(GFS_DIALOG)).toBe(true)
+      await h.confirm(GFS_DIALOG)
+      await h.settle('runtime-held link confirmed')
+      expect(h.lastRest().files?.[0]?.pendingGfsDeepLink?.id).toBe(link.id)
+      await h.outcome(link.id, 'opened')
+      await h.settle('runtime-held link opened')
+      expect(ackCalls(h, link.id)).toHaveLength(1)
+      expect(h.entries('vm.activateGfsResourceNavigation [')).toHaveLength(1)
+      expect(h.igViolations).toEqual([])
+    })
+
+    it(`keeps a link current when generation revalidation is held across republish: ${variant}`, async () => {
+      const h = await start({ realController: realUseAppController, apps: READY_APPS }, variant)
+      expectRealSessionAdopted(h)
+      h.endSession(8)
+      await h.settle('generation gate barrier')
+      h.gate('auth.getSessionGeneration')
+      let loading!: Promise<unknown>
+      act(() => {
+        loading = h.vmNow().loadSession()
+      })
+      await h.settle('generation response held')
+      expect(h.heldCount()).toBe(1)
+      const link = await h.produceGfs(1)
+      await h.settle('link during generation hold')
+      expect(ackCalls(h, link.id)).toHaveLength(0)
+      expect(h.igViolations).toEqual([])
+      if (h.hasDialog(GFS_DIALOG)) expect(h.vmNow().sessionGeneration).toBe(8)
+      await h.release('auth.getSessionGeneration')
+      await act(async () => {
+        await loading
+      })
+      await h.settle('generation released')
+      expect(h.vmNow().sessionGeneration).toBe(8)
+      expect(h.hasDialog(GFS_DIALOG)).toBe(true)
+      await h.confirm(GFS_DIALOG)
+      await h.settle('generation-held link confirmed')
+      expect(h.lastRest().files?.[0]?.pendingGfsDeepLink?.id).toBe(link.id)
+      await h.outcome(link.id, 'opened')
+      await h.settle('generation-held link opened')
+      expect(ackCalls(h, link.id)).toHaveLength(1)
+      expect(h.entries('vm.activateGfsResourceNavigation [')).toHaveLength(1)
+      expect(h.igViolations).toEqual([])
+    })
+
+    it(`replays a link queued at GFS listener replacement: ${variant}`, async () => {
+      let link: { id: number } | undefined
+      let remainingListeners = -1
+      const h = await start(
+        {
+          realController: realUseAppController,
+          apps: READY_APPS,
+          beforeMount: harness =>
+            harness.onNextDetach('gfs:deepLink', remaining => {
+              remainingListeners = remaining
+              link = harness.pushQueued(1)
+            }),
+        },
+        variant
+      )
+      expectRealSessionAdopted(h)
+      expect(link).toBeDefined()
+      expect(remainingListeners).toBe(0)
+      const insertion = h.indexOf('world gfs.enqueue ')
+      expect(insertion).toBeGreaterThan(h.indexOf('unsub gfs:deepLink#1'))
+      expect(h.indexOf('sub gfs:deepLink#2', insertion)).toBeGreaterThan(insertion)
+      expect(h.indexOf('call gfs.listPendingDeepLinks#', insertion)).toBeGreaterThan(insertion)
+      expect(h.vmNow().sessionGeneration).toBe(7)
+      expect(h.hasDialog(GFS_DIALOG)).toBe(true)
+      expect(ackCalls(h, link!.id)).toHaveLength(0)
+      await h.confirm(GFS_DIALOG)
+      await h.settle('listener replacement confirmed')
+      expect(h.lastRest().files?.[0]?.pendingGfsDeepLink?.id).toBe(link!.id)
+      await h.outcome(link!.id, 'opened')
+      await h.settle('listener replacement opened')
+      expect(ackCalls(h, link!.id)).toHaveLength(1)
+      expect(h.entries('vm.activateGfsResourceNavigation [')).toHaveLength(1)
+      expect(h.igViolations).toEqual([])
+    })
+  }
 })

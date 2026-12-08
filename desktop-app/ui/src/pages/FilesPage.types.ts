@@ -10,6 +10,8 @@ export type GfsDriveResource = GfsBrowserChild & {
 }
 
 export interface FilesPageProps {
+  /** Requests editor admission for a row; the owner must recheck identity and authority. */
+  onEdit?: (resource: GfsDriveResource) => void
   /** App-level toast dispatcher for success feedback (desktop-app/ui rule). */
   pushToast?: (message: string, tone: Tone, options?: { durationMs?: number }) => void
   /** Native titlebar action slot supplied by the app shell. */

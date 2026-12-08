@@ -35,6 +35,7 @@ export type FilesRowActionHandlers = {
   share: Handler
   delete: Handler
   preview: Handler
+  edit?: Handler
   download: Handler
   'download-zip': Handler
 }
@@ -72,6 +73,7 @@ export function filesRowActionOptions(input: FilesRowActionSurfaceInput): GfsRes
       share: handlers.share,
       delete: handlers.delete,
       preview: handlers.preview,
+      edit: handlers.edit,
       download: handlers.download,
       'download-zip': handlers['download-zip'],
     },

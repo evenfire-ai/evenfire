@@ -10,6 +10,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { EditorEntryReadOwner } from '@lib/editor/entry'
 import { desktopQueryDefaults } from '@lib/queryClient'
 import {
   accessibleResource,
@@ -3338,6 +3339,86 @@ describe('useGfsBrowserController — cross-surface move convergence (RP-005)', 
 })
 
 describe('captured GFS authority callbacks', () => {
+  it('Retry access reactivates the shared key without clearing an editor-local restriction', async () => {
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: { gfs: { listAccessible: vi.fn(async () => listAccessiblePage([])) } },
+    })
+    const owner = new EditorEntryReadOwner({
+      read: async () => ({
+        kind: 'content' as const,
+        text: 'base',
+        bytes: new TextEncoder().encode('base'),
+        version: 1,
+        codec: { bom: false, newline: 'lf' as const },
+        resource: {
+          drive: 'main',
+          resourceId: 'fixture-resource',
+          parentResourceId: null,
+          gfsUri: 'gfs://main/fixture-resource',
+          name: 'note.md',
+          kind: 'file',
+          version: 1,
+        },
+      }),
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    })
+    expect(owner.start()).toBe('started')
+    await waitFor(() => expect(owner.view()).toMatchObject({ kind: 'visible', text: 'base' }))
+    expect(
+      owner
+        .attachInput(
+          () => true,
+          () => 0
+        )!
+        .accept(0, 'private draft')
+    ).toBe(true)
+    expect(owner.restrictWrite()).toBe(true)
+    const initialRestriction = owner.writeRestrictionState()
+    render(
+      <Harness>
+        <Probe />
+      </Harness>
+    )
+    const client = lastHarnessQueryClient!
+    const scope = screen.getByTestId('session-scope').textContent!
+    const key = desktopQueryKeys.gfsAccessState(scope, 1)
+    await act(async () => {
+      client.setQueryData(key, 'revoked')
+    })
+    await waitFor(() => expect(screen.getByTestId('access-state').textContent).toBe('revoked'))
+    await act(async () => {
+      screen.getByRole('button', { name: 'retry access' }).click()
+    })
+    await waitFor(() => expect(screen.getByTestId('access-state').textContent).toBe('active'))
+    expect(client.getQueryData(key)).toBe('active')
+    expect(owner.writeRestrictionState()).toEqual(initialRestriction)
+    expect(
+      owner.attachInput(
+        () => true,
+        () => 0
+      )
+    ).toBeNull()
+    const send = vi.fn(async () => ({ kind: 'refused' as const }))
+    expect(
+      owner.startSave({
+        canSave: () => true,
+        eligibilityRevision: () => 0,
+        canAttribute: () => true,
+        attributionRevision: () => 0,
+        budgetMs: 300_000,
+        send,
+      })
+    ).toBe('unavailable')
+    expect(send).not.toHaveBeenCalled()
+    owner.dispose()
+    client.clear()
+  })
+
   it('keeps replacement authority intact after an old-generation producer 401, but revokes current authority', async () => {
     const failure = await affordancesFailureMessage(401, {
       code: 'unauthorized',

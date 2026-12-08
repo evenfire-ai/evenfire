@@ -52,12 +52,30 @@ export function useNavigationController() {
     createWorkspaceTabsState('chat-tab-1')
   )
   const workspaceTabsRef = useRef(workspaceTabs)
+  const workspaceTabsCommitRef = useRef(0)
+  const getWorkspaceTabsSnapshot = useCallback(() => workspaceTabsRef.current, [])
   const setWorkspaceTabs = useCallback((action: SetStateAction<WorkspaceTabsState>) => {
     const current = workspaceTabsRef.current
     const next = typeof action === 'function' ? action(current) : action
     if (next === current) return
+    workspaceTabsCommitRef.current += 1
     workspaceTabsRef.current = next
     setWorkspaceTabsState(next)
+  }, [])
+  /** Commit only if no nested writer committed while the updater was running. */
+  const transitionWorkspaceTabs = useCallback((action: SetStateAction<WorkspaceTabsState>) => {
+    const before = workspaceTabsRef.current
+    const revision = workspaceTabsCommitRef.current
+    const after = typeof action === 'function' ? action(before) : action
+    if (revision !== workspaceTabsCommitRef.current) {
+      return { kind: 'superseded' as const, before, after: workspaceTabsRef.current }
+    }
+    if (after !== before) {
+      workspaceTabsCommitRef.current += 1
+      workspaceTabsRef.current = after
+      setWorkspaceTabsState(after)
+    }
+    return { kind: 'committed' as const, before, after }
   }, [])
   const [navigationIntentSequence, setNavigationIntentSequence] = useState(0)
   const navigationIntentSequenceRef = useRef(0)
@@ -491,6 +509,8 @@ export function useNavigationController() {
     // Universal tab store.
     workspaceTabs,
     setWorkspaceTabs,
+    getWorkspaceTabsSnapshot,
+    transitionWorkspaceTabs,
     navigationIntentSequence,
     beginUserNavigationIntent,
     isNavigationIntentCurrent,

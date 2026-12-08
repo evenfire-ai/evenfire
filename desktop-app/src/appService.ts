@@ -44,6 +44,36 @@ import {
 import { fetchBoundedBytes, streamBoundedBytes } from './gfs/boundedDownload.js'
 import { type DelegationAffordances, delegationAffordances } from './gfs/delegation.js'
 import {
+  type EditorCandidateInput,
+  type EditorInvocation,
+  type EditorReadInput,
+  type EditorRequestReceipt,
+  type EditorWorkspaceFence,
+  editorDeadlineAtReceipt,
+  editorRouteUrl,
+  editorServiceBinding,
+  isEditorIfMatch,
+  sameEditorService,
+} from './gfs/editorAuthority.js'
+import {
+  type EditorReadFailure,
+  type EditorSaveOutcome,
+  classifyEditorReadFailure,
+  classifyEditorSave,
+} from './gfs/editorOutcome.js'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from './gfs/editorPolicy.js'
+import {
+  type EditorTextCodec,
+  EditorTextError,
+  decodeEditorText,
+  encodeEditorText,
+} from './gfs/editorTextCodec.js'
+import {
+  EditorContentError,
+  fetchEditorContent,
+  resolveEditorResource,
+} from './gfs/editorTransport.js'
+import {
   DesktopGfsUploadJob,
   DesktopUploadCapabilityError,
   type DesktopUploadInput,
@@ -54,7 +84,9 @@ import {
 import {
   GfsClient,
   type GfsResourceView,
+  GfsUriError,
   type ResolvedGfsResource,
+  parseGfsUri,
   parseSubjectKey,
 } from './gfs/uriHandler.js'
 import {
@@ -933,6 +965,17 @@ export type GfsNavigationResolution =
   | { status: 'superseded' }
   | { status: 'unavailable' }
 
+// Only thrown before the editor transport is invoked.
+class EditorPreDispatchExpiry extends Error {}
+class EditorReadStageError extends Error {
+  constructor(
+    readonly stage: 'resolve' | 'content',
+    readonly original: unknown
+  ) {
+    super('editor_read_failure')
+  }
+}
+
 export class AppService {
   private readonly authClient = new AuthClient()
   private readonly memberRegistrationServiceClient = new MemberRegistrationServiceClient()
@@ -983,6 +1026,7 @@ export class AppService {
   // and resolves across every active membership, so the hop token reads
   // exactly what the home token would, and blocking would drop real clicks.
   private gfsTransientTeamHopDepth = 0
+  private gfsOwnedTeamTransitionDepth = 0
   // While a `runWithTeamContext` hop that will restore the original team is in
   // flight, `me.teamId` holds the borrowed team. The chat store (and the delete
   // fence derived from it) stays on the original team: rebinding it for the hop
@@ -1359,7 +1403,7 @@ export class AppService {
     token: string,
     options: { advanceSessionGeneration?: boolean } = {}
   ) {
-    const releaseTransientHop = this.enterGfsTransientTeamHop()
+    const releaseTransientHop = this.enterOwnedGfsTeamTransition()
     const targetTeamId = String(teamId || '').trim()
     try {
       if (!targetTeamId) throw new Error('teamId is required')
@@ -1421,6 +1465,26 @@ export class AppService {
       // A hop that does not restore the original team commits its token without
       // publishing it; the watch learns it here, once the last hop is released.
       this.gfsWatch.onHopRelease(this.sessionToken)
+    }
+  }
+
+  /** Distinguish an active owner-held transition from a switch merely queued behind the owner. */
+  private markOwnedGfsTeamTransition(): () => void {
+    this.gfsOwnedTeamTransitionDepth += 1
+    let released = false
+    return () => {
+      if (released) return
+      released = true
+      this.gfsOwnedTeamTransitionDepth -= 1
+    }
+  }
+
+  private enterOwnedGfsTeamTransition(): () => void {
+    const releaseHop = this.enterGfsTransientTeamHop()
+    const releaseOwned = this.markOwnedGfsTeamTransition()
+    return () => {
+      releaseOwned()
+      releaseHop()
     }
   }
 
@@ -1541,7 +1605,7 @@ export class AppService {
         let restoreFailed = false
         let restoreFailure: unknown
         let hopSessionToken: string | null = null
-        const releaseTransientHop = this.enterGfsTransientTeamHop()
+        const releaseTransientHop = this.enterOwnedGfsTeamTransition()
         if (shouldRestore) this.chatStoreHomeTeamId = originalTeamId
 
         try {
@@ -1665,6 +1729,459 @@ export class AppService {
    * `listWorkflows` captures it too, so a listing never mixes two sessions.
    */
   private sandboxUiSessionEpoch = 0
+
+  private editorSessionFields() {
+    return {
+      sandboxUiSessionEpoch: this.sandboxUiSessionEpoch,
+      editorService: editorServiceBinding(
+        getActiveEnvKey(),
+        config.externalRestApiBaseUrl,
+        config.rpcProxyBaseUrl
+      ),
+    }
+  }
+
+  /** Capture Main authority at trusted IPC receipt without borrowing a transient team token. */
+  captureEditorReceipt(
+    workspace: EditorWorkspaceFence,
+    isDocumentCurrent: () => boolean,
+    allowQueuedPreviewMarker = false
+  ): EditorRequestReceipt | null {
+    if (!isDocumentCurrent() || !this.sessionToken || !this.me) return null
+    if (
+      !workspace ||
+      typeof workspace !== 'object' ||
+      typeof workspace.rendererDocumentId !== 'string' ||
+      !workspace.rendererDocumentId ||
+      typeof workspace.workspaceIncarnation !== 'string' ||
+      !workspace.workspaceIncarnation ||
+      typeof workspace.accountId !== 'string' ||
+      workspace.accountId !== this.me.id ||
+      !Number.isSafeInteger(workspace.sandboxUiSessionEpoch) ||
+      workspace.sandboxUiSessionEpoch !== this.sandboxUiSessionEpoch ||
+      !Number.isSafeInteger(workspace.birthSessionGeneration) ||
+      workspace.birthSessionGeneration < 0 ||
+      !workspace.editorService ||
+      typeof workspace.editorService !== 'object'
+    )
+      return null
+    const currentService = this.editorSessionFields().editorService
+    if (!currentService || !sameEditorService(currentService, workspace.editorService)) return null
+    // Ordinary preview dispatches independently; only its evidence projection may
+    // identify a queued marker before any owner-held team transition has begun.
+    if (
+      this.gfsTransientTeamHopDepth > 0 &&
+      this.chatStoreHomeTeamId === null &&
+      !(allowQueuedPreviewMarker && this.gfsOwnedTeamTransitionDepth === 0)
+    )
+      return null
+    return {
+      workspace: { ...workspace, editorService: { ...workspace.editorService } },
+      profileId: getActiveRuntimeConfigOptionId(),
+      committedTeamId:
+        this.gfsTransientTeamHopDepth > 0 && this.chatStoreHomeTeamId !== null
+          ? this.chatStoreHomeTeamId
+          : (this.me.teamId ?? null),
+      sessionGeneration: this.sessionGeneration,
+      isDocumentCurrent,
+    }
+  }
+
+  /** Stable lifetime/service fence used to attribute an already-dispatched Save. */
+  private editorReceiptLifetimeMatches(receipt: EditorRequestReceipt): boolean {
+    if (!receipt.isDocumentCurrent() || !this.sessionToken || !this.me) return false
+    const currentService = this.editorSessionFields().editorService
+    return Boolean(
+      currentService &&
+      sameEditorService(currentService, receipt.workspace.editorService) &&
+      this.me.id === receipt.workspace.accountId &&
+      this.sandboxUiSessionEpoch === receipt.workspace.sandboxUiSessionEpoch
+    )
+  }
+
+  /** Called only on an auth/environment owner turn, including read classification. */
+  private editorReceiptMatches(receipt: EditorRequestReceipt): boolean {
+    return (
+      this.editorReceiptLifetimeMatches(receipt) &&
+      getActiveRuntimeConfigOptionId() === receipt.profileId &&
+      (this.me?.teamId ?? null) === receipt.committedTeamId &&
+      this.sessionGeneration === receipt.sessionGeneration
+    )
+  }
+
+  private runEditorRead<T>(
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ) {
+    return this.runEditorOperation('read', receipt, deadline, operation)
+  }
+
+  private runEditorSave<T>(
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ) {
+    return this.runEditorOperation('save', receipt, deadline, operation)
+  }
+
+  /** Start once under the owner; never retain the owner while the transport settles. */
+  private async runEditorOperation<T>(
+    kind: 'read' | 'save',
+    receipt: EditorRequestReceipt,
+    deadline: number,
+    operation: (token: string, signal: AbortSignal) => Promise<T>
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'unknown' | 'stale' }
+    | { kind: 'settled'; outcome: PromiseSettledResult<T>; authorityTupleCurrent?: boolean }
+  > {
+    let abandoned = false
+    const waitWithinDeadline = async <U>(work: Promise<U>): Promise<{ value: U } | null> => {
+      if (!Number.isFinite(deadline) || performance.now() >= deadline) return null
+      let timer: ReturnType<typeof setTimeout> | undefined
+      try {
+        return await Promise.race([
+          work.then(value => ({ value })),
+          new Promise<null>(resolve => {
+            timer = setTimeout(() => resolve(null), Math.max(0, deadline - performance.now()))
+          }),
+        ])
+      } finally {
+        if (timer) clearTimeout(timer)
+      }
+    }
+    const startWait = await waitWithinDeadline(
+      this.withNativeAuthEnvironmentCommit(async () => {
+        if (
+          abandoned ||
+          !this.editorReceiptMatches(receipt) ||
+          !Number.isFinite(deadline) ||
+          performance.now() >= deadline
+        )
+          return null
+        const controller = new AbortController()
+        let work: Promise<T>
+        try {
+          work = Promise.resolve(operation(this.requireSessionToken(), controller.signal))
+        } catch (error) {
+          if (error instanceof EditorPreDispatchExpiry) return null
+          work = Promise.reject(error)
+        }
+        // The wrapper prevents thenable assimilation from holding the owner across the transport.
+        const settled: Promise<PromiseSettledResult<T>> = work.then(
+          value => ({ status: 'fulfilled', value }),
+          reason => ({ status: 'rejected', reason })
+        )
+        return { controller, settled }
+      })
+    )
+    if (!startWait) {
+      abandoned = true
+      return { kind: 'no_launch' }
+    }
+    const started = startWait.value
+    if (!started) return { kind: 'no_launch' }
+    const remaining = Math.max(0, deadline - performance.now())
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const expired = new Promise<{ kind: 'expired' | 'unknown' }>(resolve => {
+      timer = setTimeout(() => {
+        started.controller.abort()
+        resolve({ kind: kind === 'save' ? 'unknown' : 'expired' })
+      }, remaining)
+    })
+    const result = await Promise.race([
+      started.settled.then(outcome => ({ kind: 'settled' as const, outcome })),
+      expired,
+    ])
+    if (timer) clearTimeout(timer)
+    if (result.kind !== 'settled') return result
+    const classified = await waitWithinDeadline(
+      this.withNativeAuthEnvironmentCommit(async () => {
+        if (performance.now() >= deadline)
+          return { kind: kind === 'save' ? ('unknown' as const) : ('expired' as const) }
+        const matches =
+          kind === 'save'
+            ? this.editorReceiptLifetimeMatches(receipt)
+            : this.editorReceiptMatches(receipt)
+        if (!matches) return { kind: 'stale' as const }
+        return kind === 'save'
+          ? { ...result, authorityTupleCurrent: this.editorReceiptMatches(receipt) }
+          : result
+      })
+    )
+    return classified?.value ?? { kind: kind === 'save' ? 'unknown' : 'expired' }
+  }
+
+  /** One conditional editor write. Receipt is captured synchronously before any queue wait. */
+  saveEditorFile(
+    input: EditorInvocation & { text: string; codec: EditorTextCodec; ifMatch: unknown },
+    isDocumentCurrent: () => boolean
+  ): Promise<EditorSaveOutcome | { kind: 'no_launch'; reason?: string } | { kind: 'stale' }> {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.entryIncarnation !== 'string' ||
+      !input.entryIncarnation ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.drive !== 'string' ||
+      !input.drive ||
+      input.drive !== input.drive.trim() ||
+      input.drive.includes('/') ||
+      typeof input.resourceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.resourceId) ||
+      !isEditorIfMatch(input.ifMatch)
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      config.gfsUploadTimeoutMs
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    let bytes: Uint8Array
+    try {
+      bytes = encodeEditorText(input.text, input.codec)
+      const query = new URLSearchParams({ drive: input.drive })
+      editorRouteUrl(
+        receipt.workspace.editorService.restRouteBase,
+        `/api/v1/me/gfs/resources/${encodeURIComponent(input.resourceId)}/content?${query}`
+      )
+    } catch (error) {
+      // Validation and route construction happen before transport, so this invocation cannot launch.
+      if (error instanceof EditorTextError)
+        return Promise.resolve({ kind: 'no_launch', reason: error.code })
+      if (error instanceof Error && error.message === 'invalid_editor_route')
+        return Promise.resolve({ kind: 'no_launch', reason: 'invalid_editor_route' })
+      throw error
+    }
+    const condition = input.ifMatch
+    const target = {
+      resourceId: input.resourceId,
+      drive: input.drive,
+      ifMatch: condition,
+      bytes: bytes.byteLength,
+    }
+    let responseRouteVerified = false
+    let responseStatus: number | null = null
+    const client = new GfsClient({
+      baseUrl: receipt.workspace.editorService.restRouteBase,
+      requestJson,
+      fetchBytes: (url, token, opts) => fetchBoundedBytes(url, token, opts),
+    })
+    return this.runEditorSave(receipt, deadline, (token, signal) => {
+      const remaining = Math.floor(deadline - performance.now())
+      if (remaining <= 0) throw new EditorPreDispatchExpiry()
+      return client.replaceEditorFile(
+        {
+          resourceId: target.resourceId,
+          drive: target.drive,
+          encodedData: Buffer.from(bytes).toString('base64'),
+          ifMatch: condition,
+        },
+        token,
+        signal,
+        remaining,
+        (originalRoute, status) => {
+          responseRouteVerified = originalRoute
+          responseStatus = status
+        }
+      )
+    }).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled' && responseStatus !== 200)
+          return { kind: 'unknown' as const }
+        const classified = classifyEditorSave(result.outcome, target, responseRouteVerified)
+        return classified.kind === 'saved'
+          ? { ...classified, authorityTupleCurrent: result.authorityTupleCurrent === true }
+          : classified
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'stale') return { kind: 'stale' as const }
+      return { kind: 'unknown' as const }
+    })
+  }
+
+  /** A candidate resolve precedes entry admission and has its own existing JSON budget. */
+  resolveEditorCandidate(
+    input: EditorCandidateInput,
+    isDocumentCurrent: () => boolean
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'stale' }
+    | { kind: 'failure'; reason: EditorReadFailure }
+    | { kind: 'resolved'; resource: ResolvedGfsResource }
+  > {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.uri !== 'string'
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      config.requestTimeoutMs
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    const base = receipt.workspace.editorService.restRouteBase
+    try {
+      parseGfsUri(input.uri)
+      editorRouteUrl(base, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(input.uri)}`)
+    } catch (error) {
+      if (
+        error instanceof GfsUriError ||
+        (error instanceof Error && error.message === 'invalid_editor_route')
+      )
+        return Promise.resolve({ kind: 'no_launch' })
+      throw error
+    }
+    return this.runEditorRead(receipt, deadline, (token, signal) =>
+      resolveEditorResource(base, input.uri, token, signal)
+    ).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled')
+          return { kind: 'resolved' as const, resource: result.outcome.value }
+        return {
+          kind: 'failure' as const,
+          reason: classifyEditorReadFailure(result.outcome.reason, 'resolve'),
+        }
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'expired') return { kind: 'expired' as const }
+      return { kind: 'stale' as const }
+    })
+  }
+
+  /** Resolve again, then start at most one version-bound GET under the same receipt. */
+  readEditorFile(
+    input: EditorReadInput,
+    isDocumentCurrent: () => boolean
+  ): Promise<
+    | { kind: 'no_launch' | 'expired' | 'stale' }
+    | { kind: 'failure'; reason: EditorReadFailure }
+    | {
+        kind: 'content'
+        resource: ResolvedGfsResource
+        version: number
+        bytes: Uint8Array
+        text: string
+        codec: EditorTextCodec
+      }
+  > {
+    if (
+      !input ||
+      typeof input !== 'object' ||
+      typeof input.entryIncarnation !== 'string' ||
+      !input.entryIncarnation ||
+      typeof input.requestId !== 'string' ||
+      !input.requestId ||
+      typeof input.drive !== 'string' ||
+      !input.drive ||
+      input.drive !== input.drive.trim() ||
+      input.drive.includes('/') ||
+      typeof input.resourceId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(input.resourceId) ||
+      input.uri !== `gfs://${input.drive}/${input.resourceId.replace(/-/g, '').toLowerCase()}`
+    )
+      return Promise.resolve({ kind: 'no_launch' })
+    const deadline = editorDeadlineAtReceipt(
+      input.remainingMs,
+      input.wallCutoffMs,
+      Date.now(),
+      performance.now(),
+      300_000
+    )
+    if (deadline === null) return Promise.resolve({ kind: 'no_launch' })
+    const receipt = this.captureEditorReceipt(input.workspace, isDocumentCurrent)
+    if (!receipt) return Promise.resolve({ kind: 'no_launch' })
+    const base = receipt.workspace.editorService.restRouteBase
+    try {
+      editorRouteUrl(base, `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(input.uri)}`)
+      editorRouteUrl(
+        base,
+        `/api/v1/me/gfs/proxy/${encodeURIComponent(input.resourceId)}?${new URLSearchParams({ drive: input.drive })}`
+      )
+    } catch (error) {
+      if (error instanceof Error && error.message === 'invalid_editor_route')
+        return Promise.resolve({ kind: 'no_launch' })
+      throw error
+    }
+    return this.runEditorRead(receipt, deadline, async (token, signal) => {
+      let resource: ResolvedGfsResource
+      try {
+        resource = await resolveEditorResource(
+          base,
+          input.uri,
+          token,
+          withTimeout(signal, config.requestTimeoutMs)
+        )
+      } catch (error) {
+        throw new EditorReadStageError('resolve', error)
+      }
+      if (
+        resource.drive !== input.drive ||
+        resource.resourceId.replace(/-/g, '').toLowerCase() !==
+          input.resourceId.replace(/-/g, '').toLowerCase()
+      ) {
+        throw new EditorReadStageError('resolve', new Error('invalid_editor_resolve'))
+      }
+      if (resource.kind !== 'file' || !isEditorSupportedName(resource.name))
+        throw new EditorReadStageError('content', new Error('unsupported_editor_type'))
+      if (typeof resource.bytes === 'number' && resource.bytes > MAX_EDITOR_BYTES)
+        throw new EditorReadStageError('content', new EditorContentError('content_too_large'))
+      const start = await this.withNativeAuthEnvironmentCommit(async () => {
+        if (!this.editorReceiptMatches(receipt) || signal.aborted || performance.now() >= deadline)
+          return null
+        const route = `/api/v1/me/gfs/proxy/${encodeURIComponent(resource.resourceId)}?${new URLSearchParams({ drive: resource.drive })}`
+        return {
+          request: fetchEditorContent(
+            editorRouteUrl(base, route),
+            this.requireSessionToken(),
+            signal
+          ),
+        }
+      })
+      if (!start) throw new EditorReadStageError('content', new Error('stale_editor_authority'))
+      try {
+        const content = await start.request
+        const decoded = decodeEditorText(content.bytes)
+        return { resource, ...content, ...decoded }
+      } catch (error) {
+        throw new EditorReadStageError('content', error)
+      }
+    }).then(result => {
+      if (result.kind === 'settled') {
+        if (result.outcome.status === 'fulfilled')
+          return { kind: 'content' as const, ...result.outcome.value }
+        const error = result.outcome.reason
+        if (error instanceof EditorReadStageError) {
+          if (
+            error.original instanceof Error &&
+            error.original.message === 'unsupported_editor_type'
+          )
+            return { kind: 'failure' as const, reason: 'unsupported_type' as const }
+          return {
+            kind: 'failure' as const,
+            reason: classifyEditorReadFailure(error.original, error.stage),
+          }
+        }
+        return { kind: 'failure' as const, reason: 'inconclusive' as const }
+      }
+      if (result.kind === 'no_launch') return { kind: 'no_launch' as const }
+      if (result.kind === 'expired') return { kind: 'expired' as const }
+      return { kind: 'stale' as const }
+    })
+  }
 
   private assertSandboxUiSessionEpoch(epoch: number): void {
     if (this.sandboxUiSessionEpoch !== epoch) {
@@ -1963,6 +2480,7 @@ export class AppService {
         authenticated: Boolean(this.sessionToken && this.me),
         me: this.me,
         sessionGeneration: this.sessionGeneration,
+        ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
       }))
     }
 
@@ -1981,6 +2499,7 @@ export class AppService {
       authenticated: Boolean(this.sessionToken && this.me),
       me: this.me,
       sessionGeneration: this.sessionGeneration,
+      ...(this.sessionToken && this.me ? this.editorSessionFields() : {}),
     })
 
     if (reservation.tokenReadFailed) {
@@ -2045,7 +2564,12 @@ export class AppService {
         // setup and other work prepared against the signed-out generation only
         // after the restored session and its GFS scope are coherent.
         this.sessionGeneration += 1
-        return { authenticated: true, me: restoredMe, sessionGeneration: this.sessionGeneration }
+        return {
+          authenticated: true,
+          me: restoredMe,
+          sessionGeneration: this.sessionGeneration,
+          ...this.editorSessionFields(),
+        }
       })
       if (session.authenticated && options.runLaunchMaintenance) {
         // Launch-time sandbox-ui partition GC is best-effort and must not delay
@@ -2171,7 +2695,12 @@ export class AppService {
           getActiveLegacyEnvKeys()
         ).catch(() => undefined)
       }
-      return { authenticated: true, me: result.me, sessionGeneration: this.sessionGeneration }
+      return {
+        authenticated: true,
+        me: result.me,
+        sessionGeneration: this.sessionGeneration,
+        ...this.editorSessionFields(),
+      }
     } finally {
       releasePrewarm()
     }
@@ -3298,6 +3827,63 @@ export class AppService {
     return this.gfsClient.resolveUri(uri, this.requireSessionToken())
   }
 
+  /** Preserve the legacy resolve result while independently projecting trusted editor evidence. */
+  async resolveGfsUriWithEditorEvidence(
+    uri: string,
+    workspace: EditorWorkspaceFence,
+    isDocumentCurrent: () => boolean
+  ): Promise<{
+    legacy: { kind: 'resolved'; resource: ResolvedGfsResource } | { kind: 'error'; message: string }
+    editorEvidence: 'session_expired' | null
+  }> {
+    const receipt = this.captureEditorReceipt(workspace, isDocumentCurrent, true)
+    // The legacy request starts immediately; it cannot borrow a transient team's token as editor authority.
+    const committedAtStart = Boolean(
+      receipt && this.gfsOwnedTeamTransitionDepth === 0 && this.editorReceiptMatches(receipt)
+    )
+    let routeValid = false
+    if (receipt) {
+      try {
+        editorRouteUrl(
+          receipt.workspace.editorService.restRouteBase,
+          `/api/v1/me/gfs/resolve?uri=${encodeURIComponent(uri)}`
+        )
+        routeValid = true
+      } catch {
+        // An invalid route only withholds editor evidence; the legacy request remains unchanged.
+      }
+    }
+    let originalRoute = false
+    try {
+      const resource = await this.gfsClient.resolveUri(
+        uri,
+        this.requireSessionToken(),
+        undefined,
+        value => {
+          originalRoute = value
+        }
+      )
+      return { legacy: { kind: 'resolved', resource }, editorEvidence: null }
+    } catch (error) {
+      const original =
+        error instanceof Error && error.cause instanceof ApiError ? error.cause : error
+      const editorEvidence =
+        receipt &&
+        committedAtStart &&
+        routeValid &&
+        originalRoute &&
+        this.gfsOwnedTeamTransitionDepth === 0 &&
+        this.editorReceiptMatches(receipt) &&
+        classifyEditorReadFailure(original, 'resolve') === 'session_expired'
+          ? 'session_expired'
+          : null
+      return {
+        legacy: { kind: 'error', message: error instanceof Error ? error.message : String(error) },
+        editorEvidence,
+      }
+    }
+  }
+
   /**
    * Resolve for a user click that will route the UI. Unlike `resolveGfsUri`
    * this never throws: the caller needs to tell "the session this click
@@ -4134,7 +4720,12 @@ export class AppService {
       const restored = await this.restoreSavedSession()
       return restored
     }
-    return { authenticated: true, me: this.me, sessionGeneration: this.sessionGeneration }
+    return {
+      authenticated: true,
+      me: this.me,
+      sessionGeneration: this.sessionGeneration,
+      ...this.editorSessionFields(),
+    }
   }
 
   /**
@@ -4607,44 +5198,54 @@ export class AppService {
     const releaseTransientHop = this.enterGfsTransientTeamHop()
     try {
       return await this.withNativeAuthEnvironmentCommit(async () => {
-        const previousIdentity =
-          this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
-        // §4.5-3 (GAP-N4 main half): a deliberate team switch tears down every
-        // live stream — the old team's progress/activity/status/notification
-        // sockets must not survive it. The transition owns the commit slot until
-        // GFS activation and stream/cache publication complete. Transient
-        // runWithTeamContext hops continue to reuse their existing owner and do
-        // not suspend uploads or stop streams.
-        const switchedToken = await this.switchSessionToTeam(
-          targetTeamId,
-          this.requireSessionToken()
-        )
-        const switchedMe = this.me
-        if (this.sessionToken !== switchedToken || !switchedMe) {
-          throw new Error('stale_auth_epoch: authenticated team scope changed before activation')
-        }
-        // A deliberate user switch is the only team-context boundary that fences
-        // in-flight uploads. Transient runWithTeamContext hops intentionally use
-        // switchSessionToTeam directly and must leave those jobs untouched.
+        const releaseOwnedTransition = this.markOwnedGfsTeamTransition()
         try {
-          await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
-        } catch (error) {
-          // The replacement session is already installed at this point. If the
-          // auth-boundary state write fails, do not leave that token/me paired
-          // with a blocked or stale GFS scope. Cleanup remains inside the outer
-          // transient-hop gate, and the original persistence error is preserved.
-          // The window is told the session ended so it does not keep showing it.
-          await this.endCommittedSession()
-          throw error
+          const previousIdentity =
+            this.gfsScopeIdentity ?? (this.me ? desktopGfsUploadIdentity(this.me) : undefined)
+          // §4.5-3 (GAP-N4 main half): a deliberate team switch tears down every
+          // live stream — the old team's progress/activity/status/notification
+          // sockets must not survive it. The transition owns the commit slot until
+          // GFS activation and stream/cache publication complete. Transient
+          // runWithTeamContext hops continue to reuse their existing owner and do
+          // not suspend uploads or stop streams.
+          const switchedToken = await this.switchSessionToTeam(
+            targetTeamId,
+            this.requireSessionToken()
+          )
+          const switchedMe = this.me
+          if (this.sessionToken !== switchedToken || !switchedMe) {
+            throw new Error('stale_auth_epoch: authenticated team scope changed before activation')
+          }
+          // A deliberate user switch is the only team-context boundary that fences
+          // in-flight uploads. Transient runWithTeamContext hops intentionally use
+          // switchSessionToTeam directly and must leave those jobs untouched.
+          try {
+            await this.suspendDesktopGfsUploadsForAuthBoundary(previousIdentity)
+          } catch (error) {
+            // The replacement session is already installed at this point. If the
+            // auth-boundary state write fails, do not leave that token/me paired
+            // with a blocked or stale GFS scope. Cleanup remains inside the outer
+            // transient-hop gate, and the original persistence error is preserved.
+            // The window is told the session ended so it does not keep showing it.
+            await this.endCommittedSession()
+            throw error
+          }
+          this.activateGfsAuthScope()
+          this.gfsWatch.onSessionToken(this.sessionToken)
+          this.stopAllStreams()
+          // Grants are keyed by userId, not by team, so they carry over — but every
+          // cached org/agents/contexts answer is now about the wrong team. Drop the
+          // cache and tell mounted plugins to refetch.
+          tryGetPluginSdkRuntime()?.notifySessionChanged(true)
+          return {
+            authenticated: true,
+            me: this.me,
+            sessionGeneration: this.sessionGeneration,
+            ...this.editorSessionFields(),
+          }
+        } finally {
+          releaseOwnedTransition()
         }
-        this.activateGfsAuthScope()
-        this.gfsWatch.onSessionToken(this.sessionToken)
-        this.stopAllStreams()
-        // Grants are keyed by userId, not by team, so they carry over — but every
-        // cached org/agents/contexts answer is now about the wrong team. Drop the
-        // cache and tell mounted plugins to refetch.
-        tryGetPluginSdkRuntime()?.notifySessionChanged(true)
-        return { authenticated: true, me: this.me, sessionGeneration: this.sessionGeneration }
       })
     } finally {
       releasePrewarm()

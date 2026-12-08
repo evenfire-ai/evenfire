@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { buildLoadedChatSemanticModels } from '../../../lib/chatMessageSemantics'
@@ -69,7 +70,13 @@ vi.mock('@contexts/ChatThreadStateContext', () => ({
 vi.mock('../InFlightAssistantPlaceholder', () => ({ InFlightAssistantPlaceholder: () => null }))
 vi.mock('../NudgeArea', () => ({ NudgeArea: () => null }))
 vi.mock('../ChatStateBadge', () => ({ ChatStateBadge: () => null }))
-vi.mock('@components/MessageArtifactActions', () => ({ MessageArtifactActions: () => null }))
+let artifactMountSequence = 0
+vi.mock('@components/MessageArtifactActions', () => ({
+  MessageArtifactActions: () => {
+    const [mount] = useState(() => ++artifactMountSequence)
+    return <span data-testid="artifact-owner">{mount}</span>
+  },
+}))
 
 afterEach(() => {
   cleanup()
@@ -266,4 +273,13 @@ describe('session rename focus', () => {
       screen.getByRole('button', { name: 'Session actions for First' })
     )
   })
+})
+
+it('retires artifact presentation ownership when a conversation changes with the same message identity', () => {
+  messages = [{ id: 'same-message', role: 'assistant', content: 'report.md', timestamp: 1 }]
+  const view = render(<ChatThread />)
+  const first = screen.getByTestId('artifact-owner').textContent
+  activeChatId = 'chat-2'
+  view.rerender(<ChatThread />)
+  expect(screen.getByTestId('artifact-owner').textContent).not.toBe(first)
 })

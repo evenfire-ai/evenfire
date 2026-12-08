@@ -1,0 +1,705 @@
+import React, { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { Button } from '@components/Common/Button'
+import { EditorMarkdownPreview } from '@components/EditorMarkdownPreview'
+import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
+import { executeMarkdownCommand } from '@lib/editor/markdownCommandExecution'
+import type { commands } from '@lib/editor/markdownCommandsCatalog'
+import type { EditorEntry } from '@lib/editor/registry.types'
+
+type InputMount = NonNullable<ReturnType<DocumentEditorEntry['reader']['attachInput']>>
+type PreviewMount = NonNullable<ReturnType<DocumentEditorEntry['reader']['attachPreview']>>
+type CompositionBase = {
+  text: string
+  start: number
+  end: number
+  direction: 'forward' | 'backward' | 'none'
+}
+type MarkdownCommand = keyof typeof commands
+
+const MARKDOWN_COMMANDS: readonly { name: MarkdownCommand; label: string }[] = [
+  { name: 'bold', label: 'Bold' },
+  { name: 'italic', label: 'Italic' },
+  { name: 'strikethrough', label: 'Strikethrough' },
+  { name: 'title1', label: 'Heading 1' },
+  { name: 'title2', label: 'Heading 2' },
+  { name: 'title3', label: 'Heading 3' },
+  { name: 'title4', label: 'Heading 4' },
+  { name: 'title5', label: 'Heading 5' },
+  { name: 'title6', label: 'Heading 6' },
+  { name: 'hr', label: 'Horizontal rule' },
+  { name: 'link', label: 'Link' },
+  { name: 'quote', label: 'Quote' },
+  { name: 'code', label: 'Inline code' },
+  { name: 'codeBlock', label: 'Code block' },
+  { name: 'comment', label: 'Comment' },
+  { name: 'image', label: 'Image syntax' },
+  { name: 'table', label: 'Table' },
+  { name: 'unorderedListCommand', label: 'Bulleted list' },
+  { name: 'orderedListCommand', label: 'Numbered list' },
+  { name: 'checkedListCommand', label: 'Task list' },
+]
+
+type EditorWorkspacePageProps = {
+  entry: EditorEntry<DocumentEditorEntry>
+  name: string
+  isCurrent(): boolean
+  subscribe(listener: () => void): () => void
+  snapshot(): number
+  eligibilityRevision(): number
+  save(intent?: 'ordinary' | 'recovery'): void
+  retry(): void
+  resolveConflict(): void
+}
+
+function saveMessage(result: ReturnType<DocumentEditorEntry['reader']['saveResult']>): string {
+  if (result === 'saving') return 'Saving…'
+  if (!result) return ''
+  switch (result.kind) {
+    case 'saved':
+      return 'Saved.'
+    case 'success_current':
+      return 'Saved and verified.'
+    case 'success_unverified':
+      return 'Save accepted. The current version could not be verified.'
+    case 'conflict':
+      return 'The file changed on the server. Review the current version before saving again.'
+    case 'refused':
+      return 'The server denied this Save. Your draft is still available.'
+    case 'unknown':
+      return 'The Save result is unknown. Check the file before trying again.'
+    case 'no_launch':
+      return 'Save could not be started.'
+    case 'stale':
+      return 'The Save belongs to an earlier editor session.'
+    case 'not_found':
+      return 'The file is no longer available.'
+    case 'deleted':
+      return 'The file was deleted.'
+    case 'unsupported_type':
+      return 'This resource cannot be edited as a text file.'
+    case 'invalid':
+      return 'The Save request was rejected because its path was invalid.'
+    case 'too_large':
+      return 'The file is too large to save from the editor.'
+  }
+}
+
+/** Native text input stays in the renderer DOM; the parent owns the isolated, fail-closed root. */
+export function EditorWorkspacePage({
+  entry,
+  name,
+  isCurrent,
+  subscribe,
+  snapshot,
+  eligibilityRevision,
+  save,
+  retry,
+  resolveConflict,
+}: EditorWorkspacePageProps) {
+  const reader = entry.value.reader
+  const ownerSignal = useSyncExternalStore(subscribe, snapshot, snapshot)
+  const projection = reader.presentation()
+  const view = reader.view()
+  const visible = projection.kind === 'visible' && view.kind === 'visible'
+  const writeRestriction = reader.writeRestrictionState()
+  const markdown = /\.(?:md|markdown)$/i.test(name)
+  const [previewing, setPreviewing] = useState(false)
+  const [commandIssue, setCommandIssue] = useState(false)
+  const [capabilitiesReady, setCapabilitiesReady] = useState(false)
+  const [dismissedConflict, setDismissedConflict] = useState<{
+    version: number
+    revision: number
+  } | null>(null)
+  const [compositionRejected, setCompositionRejected] = useState(false)
+  const previousWriteRestriction = useRef(writeRestriction.active)
+  const interactionRevision = useRef(0)
+  const advanceInteraction = () => {
+    interactionRevision.current += 1
+  }
+  const textarea = useRef<HTMLTextAreaElement | null>(null)
+  const acceptedNativeInput = useRef<{
+    text: string
+    start: number
+    end: number
+    direction: 'forward' | 'backward' | 'none'
+  } | null>(null)
+  const compositionBase = useRef<CompositionBase | null>(null)
+  const compositionToken = useRef<symbol | null>(null)
+  const rejectedComposition = useRef<typeof compositionBase.current>(null)
+  const conflictCancel = useRef<HTMLButtonElement | null>(null)
+  const conflictWasOpen = useRef(false)
+  const input = useRef<InputMount | null>(null)
+  const awaitingCompositionResolution = useRef(false)
+  const composition = useRef<ReturnType<InputMount['beginComposition']>>(null)
+  const compositionOutstanding =
+    reader.captureComposition() !== null && composition.current === null
+  const preview = useRef<PreviewMount | null>(null)
+  useLayoutEffect(() => {
+    if (!visible) return
+    advanceInteraction()
+    input.current = reader.attachInput(isCurrent, eligibilityRevision)
+    awaitingCompositionResolution.current = !input.current && reader.captureComposition() !== null
+    if (markdown) preview.current = reader.attachPreview(isCurrent, eligibilityRevision)
+    setCapabilitiesReady(true)
+    return () => {
+      advanceInteraction()
+      if (reader.writeRestrictionState().active && compositionBase.current) {
+        rejectedComposition.current = compositionBase.current
+        setCompositionRejected(true)
+        const element = textarea.current
+        if (element) {
+          const base = compositionBase.current
+          element.value = base.text
+          element.setSelectionRange(base.start, base.end, base.direction)
+        }
+      }
+      // An unmount fences this native input mount; it is not consent to abandon
+      // the entry-owned composition obligation.
+      composition.current = null
+      compositionBase.current = null
+      input.current?.dispose()
+      input.current = null
+      preview.current?.dispose()
+      preview.current = null
+      setCapabilitiesReady(false)
+    }
+  }, [reader, markdown, isCurrent, eligibilityRevision, visible])
+
+  useLayoutEffect(() => {
+    const wasRestricted = previousWriteRestriction.current
+    previousWriteRestriction.current = writeRestriction.active
+    if (!wasRestricted || writeRestriction.active || !visible || !isCurrent()) return
+    input.current?.dispose()
+    input.current = reader.attachInput(isCurrent, eligibilityRevision)
+    setCapabilitiesReady(Boolean(input.current))
+  }, [reader, isCurrent, eligibilityRevision, visible, writeRestriction.active])
+
+  useLayoutEffect(() => {
+    if (!writeRestriction.active || !composition.current || !compositionBase.current) return
+    const base = compositionBase.current
+    rejectedComposition.current = base
+    setCompositionRejected(true)
+    if (textarea.current) {
+      textarea.current.value = base.text
+      textarea.current.setSelectionRange(base.start, base.end, base.direction)
+    }
+  }, [writeRestriction.active])
+
+  useLayoutEffect(() => {
+    const element = textarea.current
+    if (!visible || !element || composition.current || element.value === view.text) return
+    const start = Math.min(element.selectionStart, view.text.length)
+    const end = Math.min(element.selectionEnd, view.text.length)
+    const direction = element.selectionDirection
+    element.value = view.text
+    element.setSelectionRange(start, end, direction)
+    acceptedNativeInput.current = { text: view.text, start, end, direction }
+  }, [
+    visible,
+    view.kind === 'visible' ? view.revision : -1,
+    view.kind === 'visible' ? view.text : '',
+  ])
+
+  useLayoutEffect(() => {
+    const element = textarea.current
+    if (
+      !visible ||
+      !element ||
+      composition.current ||
+      view.kind !== 'visible' ||
+      element.value !== view.text
+    )
+      return
+    acceptedNativeInput.current = {
+      text: view.text,
+      start: element.selectionStart,
+      end: element.selectionEnd,
+      direction: element.selectionDirection,
+    }
+  }, [
+    visible,
+    view.kind === 'visible' ? view.revision : -1,
+    view.kind === 'visible' ? view.text : '',
+  ])
+
+  useLayoutEffect(() => {
+    if (!visible) return
+    if (reader.captureComposition() !== null) return
+    const hadLocalComposition = Boolean(composition.current || compositionToken.current)
+    const needsReattach = awaitingCompositionResolution.current || hadLocalComposition
+    const retained = reader.hasResolvedCompositionSelection()
+      ? reader.takeResolvedCompositionSelection()
+      : null
+    if (!hadLocalComposition && !needsReattach && !retained) return
+    composition.current = null
+    compositionToken.current = null
+    compositionBase.current = null
+    if (textarea.current && view.kind === 'visible') {
+      textarea.current.value = view.text
+      if (retained)
+        textarea.current.setSelectionRange(
+          Math.min(retained.start, view.text.length),
+          Math.min(retained.end, view.text.length),
+          retained.direction
+        )
+    }
+    if (needsReattach && visible && !writeRestriction.active && isCurrent()) {
+      input.current?.dispose()
+      input.current = reader.attachInput(isCurrent, eligibilityRevision)
+      if (input.current) awaitingCompositionResolution.current = false
+      setCapabilitiesReady(Boolean(input.current))
+    }
+    advanceInteraction()
+  }, [
+    ownerSignal,
+    reader,
+    isCurrent,
+    eligibilityRevision,
+    visible,
+    writeRestriction.active,
+    view.kind === 'visible' ? view.revision : -1,
+    view.kind === 'visible' ? view.text : '',
+  ])
+
+  const conflictObservation = reader.conflictObservation()
+  const saveResult = reader.saveResult()
+  const conflictVersion =
+    conflictObservation?.version ??
+    (saveResult &&
+    typeof saveResult === 'object' &&
+    saveResult.kind === 'conflict' &&
+    view.kind === 'visible' &&
+    !reader.hasConflictChoice()
+      ? view.verifiedFloor
+      : null)
+  const conflictDecisionOpen =
+    conflictVersion !== null &&
+    !composition.current &&
+    reader.captureComposition() === null &&
+    !rejectedComposition.current &&
+    !(
+      view.kind === 'visible' &&
+      dismissedConflict?.version === conflictVersion &&
+      dismissedConflict.revision === view.revision
+    )
+  useLayoutEffect(() => {
+    reader.setConflictDecisionOpen(conflictDecisionOpen)
+    return () => reader.setConflictDecisionOpen(false)
+  }, [reader, conflictDecisionOpen])
+  useLayoutEffect(() => {
+    if (conflictDecisionOpen) conflictCancel.current?.focus()
+    else if (conflictWasOpen.current && isCurrent()) textarea.current?.focus()
+    conflictWasOpen.current = conflictDecisionOpen
+  }, [conflictDecisionOpen, isCurrent])
+
+  if (!visible || projection.kind !== 'visible' || view.kind !== 'visible') {
+    return (
+      <section
+        className="page editor-workspace-page"
+        aria-label="Editor"
+        onPointerDownCapture={advanceInteraction}
+      >
+        <h2>Editor</h2>
+        <p role="status">The file is unavailable until current access can be confirmed.</p>
+        <Button onClick={retry} disabled={!isCurrent()}>
+          Retry
+        </Button>
+      </section>
+    )
+  }
+
+  const diagnosis = reader.draftDiagnosis()
+  const saveDisabled =
+    !isCurrent() ||
+    !capabilitiesReady ||
+    !input.current ||
+    Boolean(composition.current) ||
+    compositionOutstanding ||
+    compositionRejected ||
+    Boolean(rejectedComposition.current) ||
+    conflictDecisionOpen ||
+    writeRestriction.active ||
+    !reader.hasUnresolvedText() ||
+    saveResult === 'saving' ||
+    diagnosis?.kind !== 'valid'
+  const recoverySaveDisabled =
+    !isCurrent() ||
+    !capabilitiesReady ||
+    Boolean(composition.current) ||
+    compositionOutstanding ||
+    compositionRejected ||
+    Boolean(rejectedComposition.current) ||
+    conflictDecisionOpen ||
+    !writeRestriction.active ||
+    saveResult === 'saving' ||
+    diagnosis?.kind !== 'valid'
+  const editingDisabled =
+    !isCurrent() ||
+    !capabilitiesReady ||
+    writeRestriction.active ||
+    !input.current ||
+    Boolean(composition.current) ||
+    compositionOutstanding ||
+    compositionRejected ||
+    Boolean(rejectedComposition.current) ||
+    conflictDecisionOpen
+  const onTextChange = (text: string) => {
+    if (composition.current) return
+    const element = textarea.current
+    if (!isCurrent() || rejectedComposition.current) {
+      const lastAccepted = acceptedNativeInput.current
+      if (element && lastAccepted) {
+        element.value = lastAccepted.text
+        element.setSelectionRange(lastAccepted.start, lastAccepted.end, lastAccepted.direction)
+      }
+      return
+    }
+    const accepted = input.current?.accept(view.revision, text) ?? false
+    if (accepted && element) {
+      acceptedNativeInput.current = {
+        text,
+        start: element.selectionStart,
+        end: element.selectionEnd,
+        direction: element.selectionDirection,
+      }
+      return
+    }
+    const lastAccepted = acceptedNativeInput.current
+    if (element && lastAccepted) {
+      element.value = lastAccepted.text
+      element.setSelectionRange(lastAccepted.start, lastAccepted.end, lastAccepted.direction)
+    }
+  }
+  const onCompositionStart = () => {
+    if (!isCurrent() || rejectedComposition.current) return
+    advanceInteraction()
+    composition.current = input.current?.beginComposition() ?? null
+    compositionToken.current = composition.current ? reader.captureComposition() : null
+    if (composition.current && compositionToken.current && textarea.current) {
+      const base = {
+        text: view.text,
+        start: textarea.current.selectionStart,
+        end: textarea.current.selectionEnd,
+        direction: textarea.current.selectionDirection,
+      }
+      compositionBase.current = base
+      reader.recordCompositionSelection(compositionToken.current, {
+        start: base.start,
+        end: base.end,
+        direction: base.direction,
+      })
+    }
+  }
+  const hasCurrentVisiblePresentation = () => {
+    if (!isCurrent()) return false
+    const currentView = reader.view()
+    return currentView.kind === 'visible' && isCurrent()
+  }
+  const onCompositionEnd = (text: string, data: string) => {
+    advanceInteraction()
+    const rejected = rejectedComposition.current
+    if (rejected) {
+      const token = compositionToken.current
+      if (!token || reader.captureComposition() !== token || !hasCurrentVisiblePresentation())
+        return
+      compositionToken.current = null
+      composition.current = null
+      rejectedComposition.current = null
+      setCompositionRejected(false)
+      if (reader.abandonComposition(token)) awaitingCompositionResolution.current = true
+      if (textarea.current) {
+        textarea.current.value = view.text
+        textarea.current.setSelectionRange(
+          Math.min(rejected.start, view.text.length),
+          Math.min(rejected.end, view.text.length),
+          rejected.direction
+        )
+      }
+      compositionBase.current = null
+      return
+    }
+    const hold = composition.current
+    const token = compositionToken.current
+    composition.current = null
+    compositionToken.current = null
+    const base = compositionBase.current
+    compositionBase.current = null
+    if (hold && token && reader.captureComposition() === token && isCurrent()) {
+      if (data === '' && base !== null) {
+        if (hasCurrentVisiblePresentation() && reader.abandonComposition(token)) {
+          if (textarea.current) {
+            textarea.current.value = base.text
+            textarea.current.setSelectionRange(base.start, base.end, base.direction)
+          }
+          awaitingCompositionResolution.current = true
+        }
+      } else {
+        const committed = hold.commit(view.revision, text)
+        if (committed) reader.takeResolvedCompositionSelection()
+        if (
+          !committed &&
+          hasCurrentVisiblePresentation() &&
+          reader.captureComposition() === token &&
+          reader.abandonComposition(token)
+        ) {
+          awaitingCompositionResolution.current = true
+          if (base && textarea.current) {
+            textarea.current.value = base.text
+            textarea.current.setSelectionRange(base.start, base.end, base.direction)
+          }
+        }
+      }
+    }
+  }
+  const applyCommand = async (command: MarkdownCommand) => {
+    const element = textarea.current
+    if (
+      !element ||
+      !input.current ||
+      composition.current ||
+      compositionOutstanding ||
+      rejectedComposition.current ||
+      writeRestriction.active ||
+      conflictDecisionOpen ||
+      !isCurrent()
+    )
+      return
+    setCommandIssue(false)
+    try {
+      await executeMarkdownCommand({
+        textarea: element,
+        command,
+        current: () => reader.view(),
+        canExecute: () =>
+          Boolean(
+            input.current &&
+            !composition.current &&
+            !compositionOutstanding &&
+            !rejectedComposition.current &&
+            !writeRestriction.active &&
+            !conflictDecisionOpen &&
+            isCurrent()
+          ),
+        interactionRevision: () => interactionRevision.current,
+      })
+    } catch {
+      setCommandIssue(true)
+    }
+  }
+  const showPreview = () => {
+    if (!isCurrent() || compositionOutstanding || !preview.current) return
+    const result = preview.current.activate()
+    if (result !== 'started' && result !== 'already_active' && result !== 'failed_revision') return
+    advanceInteraction()
+    setPreviewing(true)
+  }
+  const editSource = () => {
+    advanceInteraction()
+    setPreviewing(false)
+  }
+  const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLElement>) => {
+    advanceInteraction()
+    if (
+      event.defaultPrevented ||
+      event.nativeEvent.isComposing ||
+      composition.current ||
+      compositionOutstanding ||
+      !isCurrent()
+    )
+      return
+    const key = event.key.toLowerCase()
+    if (key === 'escape' && conflictDecisionOpen) {
+      event.preventDefault()
+      setDismissedConflict({ version: conflictVersion!, revision: view.revision })
+      return
+    }
+    const mac = navigator.platform.toLowerCase().includes('mac')
+    const mod = mac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+    if (!mod || event.altKey) return
+    if (key === 's' && !event.shiftKey) {
+      event.preventDefault()
+      if (!saveDisabled) save()
+      return
+    }
+    if (markdown && !event.shiftKey && (key === 'b' || key === 'i' || key === 'j')) {
+      event.preventDefault()
+      void applyCommand(key === 'b' ? 'bold' : key === 'i' ? 'italic' : 'strikethrough')
+    }
+  }
+
+  if (previewing && preview.current && markdown) {
+    return (
+      <section
+        className="page editor-workspace-page"
+        aria-label={`${name} editor`}
+        onKeyDownCapture={handleEditorKeyDown}
+        onPointerDownCapture={advanceInteraction}
+      >
+        <header className="editor-toolbar">
+          <h2>{name}</h2>
+          <Button onClick={editSource}>Edit</Button>
+          {writeRestriction.active ? (
+            <Button onClick={() => save('recovery')} disabled={recoverySaveDisabled}>
+              Attempt Save (may modify file)
+            </Button>
+          ) : (
+            <Button onClick={() => save('ordinary')} disabled={saveDisabled}>
+              Save
+            </Button>
+          )}
+        </header>
+        <EditorMarkdownPreview preview={preview.current} onChange={() => setPreviewing(false)} />
+        {writeRestriction.active && (
+          <p role="status">
+            Editing is paused because write access could not be confirmed. Attempt Save may modify
+            the file.
+          </p>
+        )}
+        {compositionOutstanding && !composition.current && (
+          <p role="status">
+            An earlier text composition is still being retained. Use Close Editor to abandon it
+            before editing.
+          </p>
+        )}
+        {saveResult && <p role="status">{saveMessage(saveResult)}</p>}
+      </section>
+    )
+  }
+
+  return (
+    <section
+      className="page editor-workspace-page"
+      aria-label={`${name} editor`}
+      onKeyDownCapture={handleEditorKeyDown}
+      onPointerDownCapture={advanceInteraction}
+    >
+      <header className="editor-toolbar">
+        <h2>{name}</h2>
+        {markdown && (
+          <>
+            {MARKDOWN_COMMANDS.map(command => (
+              <Button
+                key={command.name}
+                onClick={() => void applyCommand(command.name)}
+                disabled={editingDisabled}
+              >
+                {command.label}
+              </Button>
+            ))}
+            {capabilitiesReady && preview.current && (
+              <Button
+                onClick={showPreview}
+                disabled={!isCurrent() || Boolean(composition.current) || compositionOutstanding}
+              >
+                Preview
+              </Button>
+            )}
+          </>
+        )}
+        <Button onClick={retry} disabled={!isCurrent() || reader.hasActiveSave()}>
+          Reload
+        </Button>
+        {writeRestriction.active ? (
+          <Button onClick={() => save('recovery')} disabled={recoverySaveDisabled}>
+            Attempt Save (may modify file)
+          </Button>
+        ) : (
+          <Button onClick={() => save('ordinary')} disabled={saveDisabled}>
+            Save
+          </Button>
+        )}
+      </header>
+      <div className="editor-markdown-source">
+        <textarea
+          ref={textarea}
+          aria-label={`Edit ${name}`}
+          defaultValue={view.text}
+          disabled={
+            !isCurrent() ||
+            writeRestriction.active ||
+            compositionOutstanding ||
+            compositionRejected ||
+            Boolean(rejectedComposition.current) ||
+            conflictDecisionOpen
+          }
+          spellCheck={markdown}
+          onSelect={event => {
+            const element = event.currentTarget
+            const current = reader.view()
+            if (composition.current || current.kind !== 'visible' || element.value !== current.text)
+              return
+            acceptedNativeInput.current = {
+              text: element.value,
+              start: element.selectionStart,
+              end: element.selectionEnd,
+              direction: element.selectionDirection,
+            }
+          }}
+          onChange={event => onTextChange(event.currentTarget.value)}
+          onCompositionStart={onCompositionStart}
+          onCompositionEnd={event => onCompositionEnd(event.currentTarget.value, event.data)}
+        />
+      </div>
+      {saveResult && <p role="status">{saveMessage(saveResult)}</p>}
+      {writeRestriction.active && (
+        <p role="status">
+          Editing is paused because write access could not be confirmed. Attempt Save may modify the
+          file.
+        </p>
+      )}
+      {compositionOutstanding && !composition.current && (
+        <p role="status">
+          An earlier text composition is still being retained. Use Close Editor to abandon it before
+          editing.
+        </p>
+      )}
+      {diagnosis?.kind === 'invalid_text' && (
+        <p role="alert">The draft contains invalid Unicode text and cannot be saved.</p>
+      )}
+      {diagnosis?.kind === 'content_too_large' && (
+        <p role="alert">The draft exceeds the 2 MiB file limit and cannot be saved.</p>
+      )}
+      {commandIssue && <p role="status">Formatting could not be applied to the current draft.</p>}
+      {conflictDecisionOpen && (
+        <section
+          className="editor-conflict-decision"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Resolve file change"
+        >
+          <h3>Current server version {conflictObservation?.version ?? 'unavailable'}</h3>
+          {conflictObservation ? (
+            <pre aria-label="Current server content">{conflictObservation.text}</pre>
+          ) : (
+            <p role="status">Loading the current server version before you choose.</p>
+          )}
+          <Button
+            onClick={() =>
+              conflictObservation
+                ? reader.reloadObservedVersion(
+                    conflictObservation.version,
+                    view.revision,
+                    isCurrent
+                  )
+                : retry()
+            }
+            disabled={!isCurrent()}
+          >
+            {conflictObservation ? 'Reload this version' : 'Fetch current version'}
+          </Button>
+          <Button onClick={resolveConflict} disabled={!isCurrent() || !conflictObservation}>
+            Continue editing
+          </Button>
+          <Button
+            ref={conflictCancel}
+            onClick={() =>
+              setDismissedConflict({ version: conflictVersion!, revision: view.revision })
+            }
+          >
+            Keep editing
+          </Button>
+        </section>
+      )}
+    </section>
+  )
+}

@@ -14,6 +14,7 @@ type Props = {
   userId: string | null
   sessionKey: string
   onEvent: (event: GfsWatchEvent) => void
+  onApplicableSessionExpired?: () => void
 }
 
 function Subscriber(props: Props) {
@@ -43,6 +44,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   cleanup()
+  vi.unstubAllGlobals()
   delete (window as { clerum?: unknown }).clerum
   await h.stop()
 })
@@ -192,4 +194,188 @@ describe('useGfsWatchSubscription', () => {
     expect(watch.closes).toBe(1)
     expect(h.client.inspect().owners.get(1)?.keys).toEqual([])
   })
+})
+
+it('continues a changed subscription when an expired open reply encounters a throwing editor observer', async () => {
+  await h.login(USER_A)
+  let resolveOpen!: (value: any) => void
+  watch.bridge.open = vi.fn(
+    () =>
+      ({
+        then: (resolve: (value: any) => void) => {
+          resolveOpen = resolve
+          return { catch: () => undefined }
+        },
+      }) as never
+  )
+  const legacy = vi.fn()
+  const error = new Error('fixture editor notification failure')
+  const reportError = vi.fn()
+  vi.stubGlobal('reportError', reportError)
+  const editor = vi.fn(() => {
+    throw error
+  })
+  const view = render(
+    <Subscriber
+      keys={[K1]}
+      userId={USER_A}
+      sessionKey="a"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  view.rerender(
+    <Subscriber
+      keys={[K2]}
+      userId={USER_A}
+      sessionKey="a"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  const setSubscriptions = vi.fn(async () => ({ sessionExpired: false }))
+  act(() => resolveOpen({ sessionExpired: true, setSubscriptions, close: vi.fn(async () => {}) }))
+  expect(reportError).toHaveBeenCalledWith(error)
+  vi.unstubAllGlobals()
+  expect(legacy).toHaveBeenCalledWith({ type: 'sessionExpired' })
+  await wait(GFS_WATCH_DEBOUNCE_MS * 2)
+  expect(setSubscriptions).toHaveBeenCalledWith({ keys: [K2], userId: USER_A })
+})
+
+it('reports editor observer failures on pushed and accepted subscription expiry without resending', async () => {
+  await h.login(USER_A)
+  const error = new Error('fixture observer failure')
+  const reportError = vi.fn()
+  vi.stubGlobal('reportError', reportError)
+  const editor = vi.fn(() => {
+    throw error
+  })
+  const legacy = vi.fn()
+  const view = render(
+    <Subscriber
+      keys={[K1]}
+      userId={USER_A}
+      sessionKey="s1"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  await wait(0)
+  h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+  await act(() => h.settle())
+  expect(editor).toHaveBeenCalledTimes(1)
+  expect(reportError).toHaveBeenCalledWith(error)
+  expect(legacy).toHaveBeenCalledWith({ type: 'sessionExpired' })
+  view.rerender(
+    <Subscriber
+      keys={[K2]}
+      userId={USER_A}
+      sessionKey="s1"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  await wait(GFS_WATCH_DEBOUNCE_MS * 2)
+  expect(watch.requests.slice(1)).toEqual([{ keys: [K2], userId: USER_A }])
+  expect(editor).toHaveBeenCalledTimes(2)
+  expect(legacy.mock.calls.filter(([event]) => event.type === 'sessionExpired')).toHaveLength(2)
+  expect(reportError).toHaveBeenCalledTimes(2)
+  view.rerender(
+    <Subscriber
+      keys={[K2]}
+      userId={USER_A}
+      sessionKey="s1"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  await wait(GFS_WATCH_DEBOUNCE_MS * 2)
+  expect(watch.requests).toHaveLength(2)
+})
+
+it('does not deliver an obsolete expired open reply to the editor after unmount', async () => {
+  await h.login(USER_A)
+  await h.subscribe([K1])
+  h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+  await h.settle()
+  expect(h.client.inspect().latch).not.toBeNull()
+  const open = watch.bridge.open
+  let release!: () => void
+  watch.bridge.open = async (listener, initial) => {
+    const handle = await open(listener, initial)
+    expect(handle.sessionExpired).toBe(true)
+    await new Promise<void>(resolve => {
+      release = resolve
+    })
+    return handle
+  }
+  const editor = vi.fn()
+  const legacy = vi.fn()
+  const view = render(
+    <Subscriber
+      keys={[K1]}
+      userId={USER_A}
+      sessionKey="s1"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  await wait(0)
+  expect(release).toBeTypeOf('function')
+  view.unmount()
+  await act(async () => release())
+  expect(editor).not.toHaveBeenCalled()
+  expect(legacy).not.toHaveBeenCalledWith({ type: 'sessionExpired' })
+  expect(watch.closes).toBe(1)
+})
+
+it('does not deliver an obsolete subscription expiry reply after unmount', async () => {
+  await h.login(USER_A)
+  const open = watch.bridge.open
+  let release!: () => void
+  watch.bridge.open = async (listener, initial) => {
+    const handle = await open(listener, initial)
+    const send = handle.setSubscriptions
+    handle.setSubscriptions = async request => {
+      const result = await send(request)
+      if (result.sessionExpired)
+        await new Promise<void>(resolve => {
+          release = resolve
+        })
+      return result
+    }
+    return handle
+  }
+  const editor = vi.fn()
+  const legacy = vi.fn()
+  const view = render(
+    <Subscriber
+      keys={[K1]}
+      userId={USER_A}
+      sessionKey="s1"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  await wait(0)
+  h.server.frame({ type: 'stream.closing', reason: 'session_expired' })
+  await act(() => h.settle())
+  expect(editor).toHaveBeenCalledTimes(1)
+  editor.mockClear()
+  legacy.mockClear()
+  view.rerender(
+    <Subscriber
+      keys={[K2]}
+      userId={USER_A}
+      sessionKey="s1"
+      onEvent={legacy}
+      onApplicableSessionExpired={editor}
+    />
+  )
+  await wait(GFS_WATCH_DEBOUNCE_MS * 2)
+  expect(release).toBeTypeOf('function')
+  view.unmount()
+  await act(async () => release())
+  expect(editor).not.toHaveBeenCalled()
+  expect(legacy).not.toHaveBeenCalledWith({ type: 'sessionExpired' })
 })

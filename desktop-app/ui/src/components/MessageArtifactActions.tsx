@@ -1,14 +1,18 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { Button } from '@components/Common'
+import { MarkdownFailureBoundary } from '@components/MarkdownFailureBoundary'
 import { HTML_PREVIEW_ARTIFACT_MAX_BYTES } from '@constants/htmlPreview'
+import { type ArtifactPresentationOwner } from '@lib/artifactPresentation'
 import { extractArtifactNames } from '@lib/artifacts'
 
 type MessageArtifactActionsProps = {
   hostRef: string
   content: string
+  messageId?: string
+  presentationOwner?: ArtifactPresentationOwner
 }
 
 type ArtifactInfo = {
@@ -97,10 +101,34 @@ function decodeText(buffer: ArrayBuffer): string {
   return new TextDecoder('utf-8').decode(buffer)
 }
 
-export function MessageArtifactActions({ hostRef, content }: MessageArtifactActionsProps) {
+export function MessageArtifactActions(props: MessageArtifactActionsProps) {
+  return <OwnedMessageArtifactActions key={props.hostRef} {...props} />
+}
+
+const noSubscribe = () => () => {}
+const noSnapshot = () => 0
+
+function OwnedMessageArtifactActions({
+  hostRef,
+  content,
+  messageId,
+  presentationOwner,
+}: MessageArtifactActionsProps) {
+  useSyncExternalStore(
+    presentationOwner?.subscribe ?? noSubscribe,
+    presentationOwner?.getSnapshot ?? noSnapshot,
+    presentationOwner?.getSnapshot ?? noSnapshot
+  )
+  const rememberedCatalog = messageId
+    ? presentationOwner?.catalog(messageId, hostRef, content)
+    : null
   const mentionedFilenames = useMemo(() => extractArtifactNames(content), [content])
-  const [availableArtifacts, setAvailableArtifacts] = useState<ArtifactInfo[] | null>(null)
-  const [catalogUnavailable, setCatalogUnavailable] = useState(false)
+  const [availableArtifacts, setAvailableArtifacts] = useState<ArtifactInfo[] | null>(
+    rememberedCatalog?.items ?? null
+  )
+  const [catalogUnavailable, setCatalogUnavailable] = useState(
+    rememberedCatalog?.unavailable ?? false
+  )
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [downloadingFile, setDownloadingFile] = useState<string | null>(null)
   const [downloadingAll, setDownloadingAll] = useState(false)
@@ -119,14 +147,21 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
         setAvailableArtifacts(null)
         return
       }
+      const remembered = messageId ? presentationOwner?.catalog(messageId, hostRef, content) : null
+      if (remembered) {
+        setAvailableArtifacts(remembered.items)
+        setCatalogUnavailable(remembered.unavailable)
+      }
       setCatalogLoading(true)
-      setAvailableArtifacts(null)
+      if (!remembered) setAvailableArtifacts(null)
       setCatalogUnavailable(false)
       setActionError(null)
       try {
         const result = await window.clerum.rpc.listArtifacts(hostRef, [hostRef])
         if (cancelled) return
-        setAvailableArtifacts((result.artifacts || []).filter(item => item.name))
+        const items = (result.artifacts || []).filter(item => item.name)
+        if (messageId) presentationOwner?.setCatalog(messageId, hostRef, content, items, false)
+        setAvailableArtifacts(items)
         setCatalogUnavailable(false)
       } catch (error) {
         if (cancelled) return
@@ -140,7 +175,7 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
     return () => {
       cancelled = true
     }
-  }, [hostRef, mentionedFilenames])
+  }, [hostRef, mentionedFilenames, content, messageId, presentationOwner])
 
   const artifacts = useMemo(() => {
     if (!availableArtifacts) return []
@@ -247,17 +282,37 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
   }
 
   async function handleTogglePreview(filename: string) {
-    if (previewOpenByFile[filename]) {
+    if (presentationOwner && !presentationOwner.isLive()) return
+    const shared = messageId ? presentationOwner?.current(messageId, hostRef, filename) : null
+    if (shared || previewOpenByFile[filename]) {
+      if (shared) presentationOwner?.hide(shared.claim)
       setPreviewOpenByFile(previous => ({ ...previous, [filename]: false }))
       return
     }
 
+    if (messageId && presentationOwner) {
+      for (const existing of filenames) {
+        const record = presentationOwner.current(messageId, hostRef, existing)
+        if (record) presentationOwner.hide(record.claim)
+      }
+    }
+    const claim =
+      messageId && presentationOwner && isMarkdownArtifact(filename)
+        ? presentationOwner.open(messageId, hostRef, filename)
+        : null
+    const receipt = claim ? presentationOwner!.beginRead(claim) : null
+    const stillCurrent = () =>
+      !claim || presentationOwner?.current(messageId!, hostRef, filename)?.claim === claim
     setPreviewOpenByFile({ [filename]: true })
     if (isHtmlArtifact(filename) && htmlPreviewByFile[filename]) {
       setFullscreenHtmlFile(filename)
       return
     }
-    if (htmlPreviewByFile[filename] || markdownPreviewByFile[filename]) {
+    const cachedMarkdown =
+      markdownPreviewByFile[filename] ??
+      (messageId ? presentationOwner?.cachedSource(messageId, hostRef, filename) : null)
+    if (htmlPreviewByFile[filename] || cachedMarkdown) {
+      if (receipt && cachedMarkdown) presentationOwner?.accept(receipt, cachedMarkdown)
       return
     }
 
@@ -267,11 +322,14 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
       const buffer = await fetchArtifactBuffer(filename)
       const needsTextSafetyLimit = isHtmlArtifact(filename) || isMarkdownArtifact(filename)
       if (needsTextSafetyLimit && buffer.byteLength > HTML_PREVIEW_ARTIFACT_MAX_BYTES) {
+        const reason = `Preview blocked: file exceeds safe limit (${Math.round(
+          HTML_PREVIEW_ARTIFACT_MAX_BYTES / 1024
+        )} KB). Download to inspect.`
+        if (receipt && !presentationOwner?.block(receipt, reason)) return
+        if (!stillCurrent()) return
         setPreviewBlockedByFile(previous => ({
           ...previous,
-          [filename]: `Preview blocked: file exceeds safe limit (${Math.round(
-            HTML_PREVIEW_ARTIFACT_MAX_BYTES / 1024
-          )} KB). Download to inspect.`,
+          [filename]: reason,
         }))
         return
       }
@@ -281,6 +339,8 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
         setFullscreenHtmlFile(filename)
       } else if (isMarkdownArtifact(filename)) {
         const markdown = decodeText(buffer)
+        if (receipt && !presentationOwner?.accept(receipt, markdown)) return
+        if (!stillCurrent()) return
         setMarkdownPreviewByFile(previous => ({ ...previous, [filename]: markdown }))
       }
       setPreviewBlockedByFile(previous => {
@@ -289,16 +349,22 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
         return next
       })
     } catch (error) {
+      if (!stillCurrent()) return
+      setLoadingPreviewFile(null)
+      if (claim) presentationOwner?.hide(claim)
       setActionError(error instanceof Error ? error.message : String(error))
       setPreviewOpenByFile(previous => ({ ...previous, [filename]: false }))
     } finally {
-      setLoadingPreviewFile(null)
+      if (!claim || stillCurrent()) setLoadingPreviewFile(null)
     }
   }
 
   const visiblePreviews = filenames.filter(
     filename =>
-      supportsPreview(filename) && previewOpenByFile[filename] && !isHtmlArtifact(filename)
+      supportsPreview(filename) &&
+      (previewOpenByFile[filename] ||
+        Boolean(messageId && presentationOwner?.current(messageId, hostRef, filename))) &&
+      !isHtmlArtifact(filename)
   )
 
   if (!catalogLoading && availableArtifacts && artifacts.length === 0 && !actionError) return null
@@ -368,12 +434,18 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
                       color="neutral"
                       disabled={loadingPreviewFile === artifact.name}
                       aria-label={
-                        previewOpenByFile[artifact.name]
+                        previewOpenByFile[artifact.name] ||
+                        Boolean(
+                          messageId && presentationOwner?.current(messageId, hostRef, artifact.name)
+                        )
                           ? `Hide ${artifact.name}`
                           : `Preview ${artifact.name}`
                       }
                       title={
-                        previewOpenByFile[artifact.name]
+                        previewOpenByFile[artifact.name] ||
+                        Boolean(
+                          messageId && presentationOwner?.current(messageId, hostRef, artifact.name)
+                        )
                           ? `Hide ${artifact.name}`
                           : `Preview ${artifact.name}`
                       }
@@ -382,7 +454,11 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
                     >
                       {loadingPreviewFile === artifact.name
                         ? 'Rendering...'
-                        : previewOpenByFile[artifact.name]
+                        : previewOpenByFile[artifact.name] ||
+                            Boolean(
+                              messageId &&
+                              presentationOwner?.current(messageId, hostRef, artifact.name)
+                            )
                           ? 'Hide'
                           : 'Preview'}
                     </Button>
@@ -410,24 +486,45 @@ export function MessageArtifactActions({ hostRef, content }: MessageArtifactActi
           </div>
         </section>
       )}
-      {visiblePreviews.map(filename => (
-        <div key={filename} className="message-artifact-html-preview">
-          <div className="message-artifact-html-preview-head">
-            <strong>{filename}</strong>
-          </div>
-          {previewBlockedByFile[filename] ? (
-            <p className="message-html-preview-note">{previewBlockedByFile[filename]}</p>
-          ) : markdownPreviewByFile[filename] ? (
-            <div className="message-artifact-markdown-preview markdown-content">
-              <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                {markdownPreviewByFile[filename] || ''}
-              </ReactMarkdown>
+      {visiblePreviews.map(filename => {
+        const record = messageId ? presentationOwner?.current(messageId, hostRef, filename) : null
+        const markdown =
+          record?.source ?? (presentationOwner ? null : markdownPreviewByFile[filename])
+        return (
+          <div key={filename} className="message-artifact-html-preview">
+            <div className="message-artifact-html-preview-head">
+              <strong>{filename}</strong>
             </div>
-          ) : (
-            <p className="muted">Preparing preview...</p>
-          )}
-        </div>
-      ))}
+            {record?.blocked || previewBlockedByFile[filename] ? (
+              <p className="message-html-preview-note">
+                {record?.blocked ?? previewBlockedByFile[filename]}
+              </p>
+            ) : markdown ? (
+              <div className="message-artifact-markdown-preview markdown-content">
+                <MarkdownFailureBoundary
+                  revision={markdown}
+                  presentation={
+                    record?.revision
+                      ? {
+                          receipt: record.revision,
+                          failed: record.failed,
+                          onFailure: receipt => {
+                            if (receipt === record.revision)
+                              presentationOwner?.fail(record.revision!)
+                          },
+                        }
+                      : undefined
+                  }
+                >
+                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{markdown}</ReactMarkdown>
+                </MarkdownFailureBoundary>
+              </div>
+            ) : (
+              <p className="muted">Preparing preview...</p>
+            )}
+          </div>
+        )
+      })}
       {fullscreenHtmlFile &&
         htmlPreviewByFile[fullscreenHtmlFile] &&
         createPortal(

@@ -4,6 +4,7 @@ import type {
   AppTabPayload,
   OpenAppTabInput,
   OpenChatTabInput,
+  OpenEditorTabInput,
   OpenFilesTabInput,
   OpenPreviewTabInput,
   OpenSettingsTabInput,
@@ -76,6 +77,33 @@ function appendBlankChatTab(
     chat: { agentRef, chatId: null },
   }
   return { tabs: [...state.tabs, tab], activeTabId: id }
+}
+
+/** Reuse only the exact opaque editor owner; callers establish its live authority. */
+export function openEditorTab(
+  state: WorkspaceTabsState,
+  input: OpenEditorTabInput
+): WorkspaceTabsState {
+  if (!input.id || !input.workspaceIncarnation || !input.entryIncarnation) return state
+  const existing = state.tabs.find(
+    tab =>
+      tab.kind === 'editor' &&
+      tab.editor?.workspaceIncarnation === input.workspaceIncarnation &&
+      tab.editor.entryIncarnation === input.entryIncarnation
+  )
+  if (existing)
+    return state.activeTabId === existing.id ? state : { ...state, activeTabId: existing.id }
+  if (state.tabs.some(tab => tab.id === input.id)) return state
+  const tab: WorkspaceTab = {
+    id: input.id,
+    kind: 'editor',
+    title: 'Editor',
+    editor: {
+      workspaceIncarnation: input.workspaceIncarnation,
+      entryIncarnation: input.entryIncarnation,
+    },
+  }
+  return { tabs: [...state.tabs, tab], activeTabId: tab.id }
 }
 
 // ---- open / focus (identity rules R6–R9, spec 01 §4.1) ----------------------

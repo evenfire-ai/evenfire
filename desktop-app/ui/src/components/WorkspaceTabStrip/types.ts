@@ -6,6 +6,7 @@ export type WorkspaceTabStripProps = {
   activeTabId: string | null
   onSelect: (id: string) => void
   onClose: (id: string) => void
+  canClose?: (tab: WorkspaceTab) => boolean
   /** Move a tab to `toIndex` (its desired FINAL array index; see reorderWorkspaceTab). */
   onReorder: (fromId: string, toIndex: number) => void
   panelId?: string
