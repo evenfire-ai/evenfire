@@ -11,7 +11,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { checkEventBinding, validateCatalogEvent } from '@clerum/session-catalog-contract'
 import { ConversationState } from '../../core/types'
-import { prepareStatements } from '../../db/statements'
 import type { CatalogOutboxRow, MessageRow } from '../../db/worker/protocol'
 import { catalogEventFromOutboxRow } from '../outboxEvent'
 import {
@@ -21,6 +20,7 @@ import {
   USER_B,
   approvalFor,
   catalogHarness,
+  legacyEndedRpcSession,
   nextVersion,
   openChannelSession,
   openRpcSession,
@@ -60,26 +60,6 @@ function storedSession(h: CatalogHarness, sessionId: string) {
     .prepare('SELECT COUNT(*) AS n FROM pending_approvals WHERE session_id = ?')
     .get(sessionId) as { n: number }
   return { row, pendingApprovals: n }
-}
-
-/**
- * An rpc session ended as a state.db written before the end op refused rpc
- * sessions may hold one. The end op can no longer produce it, so the row is
- * ended with the op's own statement; the sweeps still have to tombstone it.
- */
-async function legacyEndedRpcSession(h: CatalogHarness, userId: string, chatId: string) {
-  const opened = await openRpcSession(h, userId, chatId)
-  await h.manager.startTurn(opened.conv, 'x', `task-${chatId}`)
-  await h.manager.completeTurn(opened.conv, 'done')
-  await h.handle.persistQueue.drainSessionKey(opened.key)
-  expect(
-    prepareStatements(h.db).endSessionAtomic.run({
-      id: opened.conv.id,
-      ended_at: Date.now() / 1000,
-      end_reason: 'identity_revoked',
-    }).changes
-  ).toBe(1)
-  return opened
 }
 
 const REFUSED = { ended: false, sessionId: null, refused: 'rpc_session' }

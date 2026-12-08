@@ -89,12 +89,19 @@ export interface PreparedStatements {
 }
 
 /**
- * Which `sessions` rows feed the catalog: desktop (`rpc`) sessions with an owner
- * and a chat. Channel and cron sessions never leave the host.
+ * Which `sessions` rows feed the catalog: live desktop (`rpc`) sessions with an
+ * owner and a chat. Channel and cron sessions never leave the host.
+ *
+ * An `ended` rpc row only exists in a state.db written before the end op
+ * refused rpc sessions. The active-key index skips it, so its chat may hold a
+ * live session too; publishing both would put two rows of one chat in the same
+ * snapshot page, under one watermark, and control-api would keep whichever it
+ * applied last.
  */
 const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
          AND s.user_id IS NOT NULL
-         AND s.thread_id IS NOT NULL`
+         AND s.thread_id IS NOT NULL
+         AND s.state != 'ended'`
 
 /**
  * Post-commit projection of one `sessions` row (alias `s`) into the catalog

@@ -15,6 +15,7 @@ import {
 import { SqliteConversationStore } from '../../core/conversation/persistence/sqliteConversationStore'
 import { buildConnectRequiredApproval } from '../../core/extensions/mcpApprovalGateController'
 import { type Conversation, ConversationState, type PendingApproval } from '../../core/types'
+import { prepareStatements } from '../../db/statements'
 import type { CatalogOutboxRow } from '../../db/worker/protocol'
 import { serializeSessionKey } from '../../session/types'
 
@@ -48,10 +49,11 @@ export async function openRpcSession(
   h: CatalogHarness,
   userId: string,
   chatId: string,
-  host = HOST
+  host = HOST,
+  manager = h.manager
 ): Promise<{ conv: Conversation; key: string }> {
   const key = rpcSessionKey(userId, chatId, host)
-  const conv = await h.manager.getOrCreate(key, {
+  const conv = await manager.getOrCreate(key, {
     userId,
     channelType: 'rpc',
     channelId: host,
@@ -60,6 +62,44 @@ export async function openRpcSession(
   })
   await h.handle.persistQueue.drainSessionKey(key)
   return { conv, key }
+}
+
+/**
+ * An rpc session ended as a state.db written before the end op refused rpc
+ * sessions may hold one. The end op can no longer produce it, so the row is
+ * ended with the op's own statement.
+ */
+export async function legacyEndedRpcSession(
+  h: CatalogHarness,
+  userId: string,
+  chatId: string
+): Promise<{ conv: Conversation; key: string }> {
+  const opened = await openRpcSession(h, userId, chatId)
+  await h.manager.startTurn(opened.conv, 'x', `task-${chatId}`)
+  await h.manager.completeTurn(opened.conv, 'done')
+  await h.handle.persistQueue.drainSessionKey(opened.key)
+  const ended = prepareStatements(h.db).endSessionAtomic.run({
+    id: opened.conv.id,
+    ended_at: Date.now() / 1000,
+    end_reason: 'identity_revoked',
+  })
+  if (ended.changes !== 1) throw new Error(`could not end session ${opened.conv.id}`)
+  return opened
+}
+
+/**
+ * The chat of a legacy ended session reopened after a restart: a cold store
+ * skips the ended row, so the chat gets a new live session next to it.
+ */
+export async function reopenAfterRestart(
+  h: CatalogHarness,
+  userId: string,
+  chatId: string
+): Promise<{ conv: Conversation; key: string }> {
+  const cold = new ConversationManager(
+    new SqliteConversationStore(h.handle.persistQueue, { cacheSize: 8 })
+  )
+  return openRpcSession(h, userId, chatId, HOST, cold)
 }
 
 /** A channel session, as the channel admission path opens it. */
