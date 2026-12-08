@@ -43,6 +43,7 @@
  * reached. `SESSION_CATALOG_ORACLE_SEED` replays a reported failure.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import Database from 'better-sqlite3'
 import fc from 'fast-check'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -55,7 +56,13 @@ import {
   validateCatalogEvent,
 } from '@clerum/session-catalog-contract'
 import { type Conversation, ConversationState } from '../../core/types'
-import type { CatalogOutboxBatch, CatalogOutboxRow, WorkerOp } from '../../db/worker/protocol'
+import type {
+  CatalogOutboxBatch,
+  CatalogOutboxRow,
+  CatalogRebuildBegin,
+  CatalogSnapshotPage,
+  WorkerOp,
+} from '../../db/worker/protocol'
 import type { HostLifecycleState } from '../../lifecycle/statelessHeartbeat'
 import { catalogSyncHold } from '../drainGate'
 import { sessionCatalogRegressionTotal } from '../metrics'
@@ -275,8 +282,16 @@ class CatalogSystem {
   private readonly emitted = new Map<string, Map<number, ParsedCatalogEvent>>()
   /** A restore happened: rows of the lost timeline may stay until a rebuild (H44). */
   restored = false
-  /** The watermark of the batch the publisher is posting (one POST in flight). */
+  /** The batch the publisher is posting (one POST in flight): its epoch and watermark. */
+  private batchEpoch = ''
   private batchWatermark = 0
+  /**
+   * Per epoch, the highest watermark of a snapshot page this process read with
+   * rows (each such page is posted, and control-api reports its watermark), and
+   * the epoch the running rebuild rotated to. Process memory: reset on boot.
+   */
+  private pageWatermarkRead = new Map<string, number>()
+  private rebuildEpoch: string | null = null
   private task = 0
 
   constructor(private readonly s: fc.Scheduler) {
@@ -296,6 +311,8 @@ class CatalogSystem {
     this.lastStartPair = new Map()
     this.lastLifecycleSeen = null
     this.pubHoldSince = null
+    this.pageWatermarkRead = new Map()
+    this.rebuildEpoch = null
     const runOp = this.runOpFor(this.h)
     this.publisher = new SessionCatalogPublisher({
       hostRef: HOST,
@@ -341,8 +358,21 @@ class CatalogSystem {
         this.violate(`S9/S10: ack after a ${this.ackForbidden} answer`)
       }
       const result = await h.handle.persistQueue.enqueueSync<T>(op)
-      if (op.kind === 'catalog_outbox_batch' && h === this.h) {
-        this.batchWatermark = (result as CatalogOutboxBatch).watermark
+      if (h === this.h) {
+        if (op.kind === 'catalog_outbox_batch') {
+          this.batchEpoch = (result as CatalogOutboxBatch).hostEpoch
+          this.batchWatermark = (result as CatalogOutboxBatch).watermark
+        } else if (op.kind === 'catalog_rebuild_begin') {
+          this.rebuildEpoch = (result as CatalogRebuildBegin).hostEpoch
+        } else if (op.kind === 'catalog_snapshot_page' && this.rebuildEpoch !== null) {
+          const page = result as CatalogSnapshotPage
+          if (page.rawCount > 0) {
+            this.pageWatermarkRead.set(
+              this.rebuildEpoch,
+              Math.max(this.pageWatermarkRead.get(this.rebuildEpoch) ?? 0, page.watermark)
+            )
+          }
+        }
       }
       return result
     }
@@ -378,8 +408,11 @@ class CatalogSystem {
         .events) {
         if (event.fields.hostRef !== HOST) this.violate('S7: an event bound to another host')
       }
-      // The watermark the publisher read with this batch (its bisection halves share it).
-      const watermark = this.batchWatermark
+      // What control-api may know of the batch's epoch without this database
+      // having lost commits: the batch's watermark (its bisection halves share
+      // it), or a snapshot page of that epoch this process read, even after
+      // the batch.
+      const bound = Math.max(this.batchWatermark, this.pageWatermarkRead.get(this.batchEpoch) ?? 0)
       const override = this.pubResponders.shift()
       const answer = override ? override(body) : this.model.ingest.handle(body)
       this.ackForbidden = null
@@ -388,7 +421,7 @@ class CatalogSystem {
         const reported = (answer.body as { lastAppliedVersion?: number } | undefined)
           ?.lastAppliedVersion
         if (answer.status === 409) this.ackForbidden = 'stale_epoch'
-        else if (answer.status === 200 && reported !== undefined && reported > watermark) {
+        else if (answer.status === 200 && reported !== undefined && reported > bound) {
           this.ackForbidden = 'regression'
         }
       }
@@ -684,23 +717,33 @@ class CatalogSystem {
     await this.publisher.stop({ timeoutMs: 0 })
     await this.rebuilder.stop({ timeoutMs: 0 })
     await this.h.shutdown()
+    let restoredWatermark: number | null = null
     if (restore) {
       copyFileSync(this.backupPath, this.dbPath)
       for (const suffix of ['-wal', '-shm']) rmSync(`${this.dbPath}${suffix}`, { force: true })
+      // Read before boot: its cold-start reapers already emit on the restored
+      // timeline, and a version they take must not count as the backup's.
+      const file = new Database(this.dbPath, { readonly: true })
+      try {
+        restoredWatermark =
+          (
+            file.prepare('SELECT next_version FROM catalog_meta WHERE id = 1').get() as {
+              next_version: number
+            }
+          ).next_version - 1
+      } finally {
+        file.close()
+      }
     }
     await this.boot()
-    if (restore) {
+    if (restoredWatermark !== null) {
       // Versions above the backup's watermark belong to the lost timeline:
       // the restored state.db assigns them again to other states.
       this.restored = true
-      const watermark =
-        (
-          this.h.db.prepare('SELECT next_version FROM catalog_meta WHERE id = 1').get() as {
-            next_version: number
-          }
-        ).next_version - 1
       for (const history of this.emitted.values()) {
-        for (const version of [...history.keys()]) if (version > watermark) history.delete(version)
+        for (const version of [...history.keys()]) {
+          if (version > restoredWatermark) history.delete(version)
+        }
       }
     }
   }
@@ -883,6 +926,12 @@ class CatalogSystem {
   }
 }
 
+const CONNECT_AT_REST: readonly Action[] = [
+  { t: 'open', user: 0, chat: 0, rpc: true },
+  { t: 'start', i: 0 },
+  { t: 'suspendConnect', i: 0 },
+]
+
 class Step implements fc.AsyncCommand<Reference, CatalogSystem> {
   constructor(readonly action: Action) {}
   check(): boolean {
@@ -1007,6 +1056,16 @@ describe('session catalog A6 oracle', () => {
       ),
       {
         numRuns: RUNS,
+        // A pendingConnect left at rest needs a connect suspension that no
+        // later step resolves, which random runs reach only now and then; the
+        // example reaches it in every run so the S12 coverage check below is
+        // deterministic while the random runs keep exploring.
+        examples: [
+          [
+            fc.sample(fc.scheduler(), { seed: 1, numRuns: 1 })[0]!,
+            CONNECT_AT_REST.map(action => new Step(action)),
+          ],
+        ],
         // Replays a reported failure: SESSION_CATALOG_ORACLE_SEED=<seed>.
         ...(process.env.SESSION_CATALOG_ORACLE_SEED
           ? { seed: Number(process.env.SESSION_CATALOG_ORACLE_SEED) }
