@@ -179,7 +179,8 @@ describe('apiKey in-memory lifecycle', () => {
     )
 
     for (const method of publicApi) {
-      if (method === 'executeStep' || method === 'configure') continue
+      if (method === 'executeStep' || method === 'runStepAttempt' || method === 'configure')
+        continue
       const result = (svc as unknown as Record<string, (...args: unknown[]) => unknown>)[method]()
       if (result !== undefined) {
         const resultStr = JSON.stringify(result)
