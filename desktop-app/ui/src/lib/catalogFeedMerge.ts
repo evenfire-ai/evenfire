@@ -29,6 +29,7 @@ import type { CatalogSessionItem } from '../../../src/types'
  *  | 1 | yes     | yes                                       | any  | server fields, in chain, max activity, local fields kept |
  *  | 2 | yes     | no                                        | any  | new server row, in chain                    |
  *  | 3 | no      | out of chain, agent in `filteredAgents`   | head | kept as it was                              |
+ *  | 4 | -       | -                                         | -    | retired (in-chain rows past the page's range; a head now opens a new chain); the other rows keep their numbers, which tests and `keptByRow5` cite |
  *  | 5 | no      | any other                                 | head | dropped unless kept by an exception; kept rows leave the chain |
  *  | 6 | no      | yes                                       | tail | kept as it was                              |
  *
