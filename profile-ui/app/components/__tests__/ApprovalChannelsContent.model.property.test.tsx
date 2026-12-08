@@ -123,15 +123,17 @@ const FALLBACK_LABEL = /^Also send plugin notifications to my external channel/
 
 // ── Fake server ─────────────────────────────────────────────────────────────
 
-const ACCOUNT_IDS = ['account-telegram', 'account-slack'] as const
+const ACCOUNT_IDS = ['account-telegram', 'account-slack', 'account-teams'] as const
+const TEAMS_ACCOUNT_ID = ACCOUNT_IDS[2]
 
-/** A user with two active accounts and no preferences row. */
+/** A user with one active account of each medium and no preferences row. */
 function freshServer(): FakeServer {
   return {
     row: null,
     accounts: [
       { id: ACCOUNT_IDS[0], medium: 'telegram', disabled: false },
       { id: ACCOUNT_IDS[1], medium: 'slack', disabled: false },
+      { id: TEAMS_ACCOUNT_ID, medium: 'teams', disabled: false },
     ],
   }
 }
@@ -198,6 +200,7 @@ let convergenceChecks = 0
 let labelChecks = 0
 let togglePuts = 0
 let dialogPuts = 0
+let teamsDialogPuts = 0
 let staleUntargetedPuts = 0
 
 function freshModel(): Model {
@@ -239,6 +242,31 @@ function s3Violation(kind: SendKind, body: Record<string, unknown>): string | nu
     kind === 'dialog' || body.channelFallbackEnabled !== true || body.channelFallbackOptIn === true
   if (JSON.stringify(keys) === JSON.stringify(expected) && markerOk) return null
   return `S3: ${kind} body ${JSON.stringify(body)} has keys ${JSON.stringify(keys)}, expected ${JSON.stringify(expected)}`
+}
+
+/**
+ * S3b: the dialog names the medium of the account it names, or no medium with
+ * no account. The reference is the fake server's account catalog, disabled
+ * accounts included: an account's medium is set when the catalog is built and
+ * never changes, while the list the page last received can be older than a
+ * disconnect the page has not rendered yet.
+ */
+function s3bViolation(server: FakeServer, body: Record<string, unknown>): string | null {
+  const accountId = body.preferredAccountId
+  if (accountId === null) {
+    return body.preferredMedium === null
+      ? null
+      : `S3b: dialog body ${JSON.stringify(body)} names a medium with no account`
+  }
+  const account = server.accounts.find(candidate => candidate.id === accountId)
+  if (!account) {
+    return `S3b: dialog body ${JSON.stringify(body)} names an account the catalog does not hold`
+  }
+  if (body.preferredMedium === account.medium) return null
+  return (
+    `S3b: dialog body ${JSON.stringify(body)} names account ${JSON.stringify(account.id)} ` +
+    `of medium ${JSON.stringify(account.medium)} with medium ${JSON.stringify(body.preferredMedium)}`
+  )
 }
 
 function createWorld(s: Scheduler): World {
@@ -283,6 +311,10 @@ function createWorld(s: Scheduler): World {
       w.model.putBodies.push({ kind: send.kind, body: { ...body } })
       const s3 = s3Violation(send.kind, body)
       if (s3) w.violations.push(s3)
+      if (send.kind === 'dialog') {
+        const s3b = s3bViolation(w.server, body)
+        if (s3b) w.violations.push(s3b)
+      }
       startRequest(w.model)
       if (w.hangNextPut) {
         // Never answered (apiSend has no timeout): stays in flight.
@@ -643,7 +675,7 @@ const commands: fc.Arbitrary<Cmd>[] = [
     weighted(
       6,
       fc
-        .constantFrom<NotificationPreferenceMedium | null>(null, 'telegram', 'slack')
+        .constantFrom<NotificationPreferenceMedium | null>(null, 'telegram', 'slack', 'teams')
         .map(medium => new ExternalSetMedium(medium) as Cmd)
     ),
     weighted(
@@ -667,9 +699,9 @@ function checkAtRest(w: World) {
   // N6: one preferences request in flight at most.
   expect(m.maxInFlight).toBeLessThanOrEqual(1)
 
-  // S3 (the key set of every body) and S1/S5 (no untargeted field changed by a
-  // PUT) are checked when each PUT is sent and released; their failures are in
-  // `w.violations` above.
+  // S3 (the key set of every body), S3b (the dialog's medium is its account's)
+  // and S1/S5 (no untargeted field changed by a PUT) are checked when each PUT
+  // is sent and released; their failures are in `w.violations` above.
 
   // N8 / L1: the checkbox shows the last successful answer.
   const checkbox = fallbackCheckbox()
@@ -739,6 +771,7 @@ describe('ApprovalChannelsContent — model-based oracle', () => {
       labelChecks = 0
       togglePuts = 0
       dialogPuts = 0
+      teamsDialogPuts = 0
       staleUntargetedPuts = 0
       await fc.assert(
         fc.asyncProperty(
@@ -758,6 +791,9 @@ describe('ApprovalChannelsContent — model-based oracle', () => {
               staleUntargetedPuts += w.model.staleUntargetedPuts
               togglePuts += w.model.putBodies.filter(put => put.kind === 'toggle').length
               dialogPuts += w.model.putBodies.filter(put => put.kind === 'dialog').length
+              teamsDialogPuts += w.model.putBodies.filter(
+                put => put.kind === 'dialog' && put.body.preferredAccountId === TEAMS_ACCOUNT_ID
+              ).length
             } finally {
               cleanup()
               network.world = null
@@ -774,14 +810,17 @@ describe('ApprovalChannelsContent — model-based oracle', () => {
       )
       process.stdout.write(
         `profile preferences oracle: ${RUNS} runs, ${togglePuts} toggle PUTs, ` +
-          `${dialogPuts} dialog PUTs, ${staleUntargetedPuts} PUTs released over ` +
+          `${dialogPuts} dialog PUTs (${teamsDialogPuts} naming the Teams account), ` +
+          `${staleUntargetedPuts} PUTs released over ` +
           `an untargeted field another device changed, ${labelChecks} label checks ` +
           `at rest, ${convergenceChecks} convergence checks at rest\n`
       )
-      // Witnesses: both controls sent PUTs, the label check ran, and S1/S5 were
-      // checked on PUTs whose page held an older value of an untargeted field.
+      // Witnesses: both controls sent PUTs, S3b saw a Teams pick, the label
+      // check ran, and S1/S5 were checked on PUTs whose page held an older
+      // value of an untargeted field.
       expect(togglePuts).toBeGreaterThan(0)
       expect(dialogPuts).toBeGreaterThan(0)
+      expect(teamsDialogPuts).toBeGreaterThan(0)
       expect(labelChecks).toBeGreaterThan(0)
       expect(staleUntargetedPuts).toBeGreaterThan(0)
     },
