@@ -499,6 +499,34 @@ describe('reconcileChat — per-caller projection of one run (C4)', () => {
     t.store.dispose()
   })
 
+  it('a wake-aware caller without an opening, joined to a wake-aware run, sees offline as its own run would', async () => {
+    let fail!: () => void
+    const t = setup({
+      load: () =>
+        new Promise<SessionMessagesResult>((_resolve, reject) => {
+          fail = () => reject(ipcHostWaking('rpc:loadSessionMessages', AGENT))
+        }),
+    })
+    await t.store.requestWake(AGENT, { reason: 'intent' })
+    const first = t.reconcile.detailed(KEY, {
+      reason: 'switch_to_chat',
+      wakeAware: true,
+      opening: opening(),
+    })
+    const joinedWithoutOpening = t.reconcile.detailed(KEY, {
+      reason: 'wake_retry',
+      wakeAware: true,
+    })
+    fail()
+    expect(await first).toMatchObject({ outcome: 'waking', joined: false })
+    expect(await joinedWithoutOpening).toMatchObject({
+      outcome: 'offline',
+      joined: true,
+      sameOpening: false,
+    })
+    t.store.dispose()
+  })
+
   it('A3-123: a wake-aware caller joined to a background run is told it did not settle and is another opening', async () => {
     let calls = 0
     const t = setup({

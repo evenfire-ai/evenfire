@@ -542,13 +542,18 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     }
   }
 
+  // One predicate for both the run's mode and each caller's projection: a
+  // caller that could not start a wake-aware run does not see its phases.
+  const isWakeAwareCall = (args: ReconcileChatArgs): boolean =>
+    args.wakeAware === true && args.opening !== undefined && deps.wake !== undefined
+
   const projectFor = (
     args: ReconcileChatArgs,
     joined: boolean,
     runEntry: InFlightRun,
     result: RunResult
   ): ReconcileResult => {
-    const callerWakeAware = args.wakeAware === true && deps.wake !== undefined
+    const callerWakeAware = isWakeAwareCall(args)
     const outcome =
       !callerWakeAware && (result.outcome === 'waking' || result.outcome === 'failed')
         ? 'offline'
@@ -576,8 +581,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       return existing.promise.then(result => projectFor(args, true, existing, result))
     }
     inFlightHint.set(chatKey, args.taskIdHint)
-    const wakeAware =
-      args.wakeAware === true && args.opening !== undefined && deps.wake !== undefined
+    const wakeAware = isWakeAwareCall(args)
     const entry: InFlightRun = {
       promise: Promise.resolve({ outcome: 'noop', settled: false }),
       wakeAware,
