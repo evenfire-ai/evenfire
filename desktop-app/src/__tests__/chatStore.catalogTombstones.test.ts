@@ -223,6 +223,20 @@ describe('ChatStore unacked tombstones and acknowledgement', () => {
     ])
   })
 
+  it('treats a chat as acknowledged when any of its team copies is', async () => {
+    await deleteChat('agent-a', 'chat-1')
+    await store.ackTombstones(TEAM_A, [{ agent: 'agent-a', chatId: 'chat-1' }])
+    store.setAuthorityScope(TEAM_B)
+    await store.deleteChat('agent-a', 'chat-1', TEAM_B)
+    const copies = (await store.getIndex('agent-a')).deletedChatTombstones ?? []
+    expect(copies.filter(copy => copy.chatId === 'chat-1')).toEqual([
+      expect.objectContaining({ serverHiddenAt: expect.any(String) }),
+      expect.not.objectContaining({ serverHiddenAt: expect.anything() }),
+    ])
+
+    await expect(restarted(TEAM_B).listUnackedTombstones(TEAM_B)).resolves.toEqual([])
+  })
+
   // S-25b [main]: the ack reached the sidecar but not the index.
   it('lets a readable index decide, and counts either copy when the index is lossy or unreadable', async () => {
     await deleteChat('agent-a', 'chat-1')
