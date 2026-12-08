@@ -11,6 +11,7 @@ import {
 } from '@contexts/AgentChatActionsContext'
 import { HostWakeProvider } from '@contexts/HostWakeContext'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { ipcWakeAnswer } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
 import { type HostWakeStore, createHostWakeStore } from '@lib/hostWakeStore'
 import type { WakeHostResult } from '../../../../../src/types'
 import { ChatHostStatus } from '../ChatHostStatus'
@@ -53,14 +54,14 @@ afterEach(() => {
 })
 
 describe('ChatHostStatus', () => {
-  it('shows nothing for an idle host with a synced chat', () => {
-    store = storeAnswering({ status: 'not-stateless', ageMs: 0 })
+  it('shows nothing for an idle host with a synced chat', async () => {
+    store = storeAnswering(await ipcWakeAnswer('not-stateless'))
     renderStatus(store)
     expect(screen.queryByRole('status')).toBeNull()
   })
 
   it('waking: the banner hides only the Offline variant; Syncing stays', async () => {
-    store = storeAnswering({ status: 'wake-requested', ageMs: 0 })
+    store = storeAnswering(await ipcWakeAnswer('wake-requested'))
     await act(async () => {
       await store!.requestWake(AGENT, { reason: 'intent' })
     })
@@ -105,8 +106,8 @@ describe('ChatHostStatus', () => {
     expect(retry).toHaveBeenCalledTimes(1)
   })
 
-  it('idle + offline: the indicator offers Retry, disabled while syncing', () => {
-    store = storeAnswering({ status: 'not-stateless', ageMs: 0 })
+  it('idle + offline: the indicator offers Retry, disabled while syncing', async () => {
+    store = storeAnswering(await ipcWakeAnswer('not-stateless'))
     renderStatus(store, { offline: true, syncing: true })
     expect(screen.getByText('Offline — showing cached chat')).toBeTruthy()
     expect((screen.getByRole('button', { name: 'Retry' }) as HTMLButtonElement).disabled).toBe(true)

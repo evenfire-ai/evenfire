@@ -69,26 +69,47 @@ function makeService(): AppService {
   return svc
 }
 
-function wakingApiError(): ApiError {
-  return new ApiError(
-    '503 Service Unavailable: Host is waking up',
-    503,
-    JSON.stringify({
-      code: 'host_waking',
-      hostRef: 'myhost',
-      retryAfterMs: 2000,
-      message: 'Host is waking up',
-    })
-  )
+/**
+ * The rejection the REAL RpcProxyClient.loadSessionMessages produces for one
+ * canned rpc-proxy answer (the module is mocked above for AppService).
+ */
+async function rpcProxyRejection(status: number, body: unknown): Promise<ApiError> {
+  const { RpcProxyClient: RealRpcProxyClient } =
+    await vi.importActual<typeof import('../rpcProxyClient.js')>('../rpcProxyClient.js')
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { 'content-type': 'application/json' },
+    })) as typeof fetch
+  try {
+    await new RealRpcProxyClient(() => 'http://proxy').loadSessionMessages(
+      'synthetic-rpc-token',
+      'myhost',
+      'myhost',
+      'chat-1'
+    )
+  } catch (error) {
+    if (error instanceof ApiError) return error
+    throw error
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+  throw new Error(`the client resolved for HTTP ${status}; expected a rejection`)
 }
 
-function drainingApiError(): ApiError {
-  return new ApiError(
-    '503 Service Unavailable: host draining',
-    503,
-    JSON.stringify({ code: 'host_draining' })
-  )
-}
+// rpc-proxy's own waking answer (respondHostWaking in wakeAndHold.ts).
+const wakingApiError = () =>
+  rpcProxyRejection(503, {
+    code: 'host_waking',
+    hostRef: 'myhost',
+    retryAfterMs: 2000,
+    message: 'Host is waking up',
+    lastKnownState: 'suspended',
+  })
+
+// mcp-host's drain fence body (server.ts), as a 503.
+const drainingApiError = () => rpcProxyRejection(503, { code: 'host_draining' })
 
 // ── tests ─────────────────────────────────────────────────────────────────────
 
@@ -100,7 +121,7 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
 
   it('maps a structured host_waking 503 to a stable error carrying the code token', async () => {
     const svc = makeService()
-    mockInvokeHostMessage.mockRejectedValue(wakingApiError())
+    mockInvokeHostMessage.mockRejectedValue(await wakingApiError())
 
     await expect(svc.invokeHostMessage('myhost', { content: 'hi' })).rejects.toThrow(
       /^host_waking: agent host "myhost" is waking up/
@@ -112,7 +133,7 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
 
   it('maps a structured host_draining 503 to a stable error carrying the code token', async () => {
     const svc = makeService()
-    mockInvokeHostMessage.mockRejectedValue(drainingApiError())
+    mockInvokeHostMessage.mockRejectedValue(await drainingApiError())
 
     await expect(svc.invokeHostMessage('myhost', { content: 'hi' })).rejects.toThrow(
       /^host_draining: agent host "myhost" is draining/
@@ -123,7 +144,7 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
     const svc = makeService()
     mockInvokeHostMessage
       .mockRejectedValueOnce(new ApiError('401 Unauthorized: bad token', 401, ''))
-      .mockRejectedValueOnce(wakingApiError())
+      .mockRejectedValueOnce(await wakingApiError())
 
     await expect(svc.invokeHostMessage('myhost', { content: 'hi' })).rejects.toThrow(
       /^host_waking:/
@@ -204,7 +225,7 @@ describe('AppService.loadSessionMessages host-availability plumbing', () => {
 
   it('maps a structured host_waking 503 to the stable waking error', async () => {
     const svc = makeService()
-    mockLoadSessionMessages.mockRejectedValue(wakingApiError())
+    mockLoadSessionMessages.mockRejectedValue(await wakingApiError())
 
     await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toThrow(
       /^host_waking: agent host "myhost" is waking up/
@@ -215,7 +236,7 @@ describe('AppService.loadSessionMessages host-availability plumbing', () => {
 
   it('maps a structured host_draining 503 to the stable draining error', async () => {
     const svc = makeService()
-    mockLoadSessionMessages.mockRejectedValue(drainingApiError())
+    mockLoadSessionMessages.mockRejectedValue(await drainingApiError())
 
     await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toThrow(
       /^host_draining: agent host "myhost" is draining/
@@ -226,7 +247,7 @@ describe('AppService.loadSessionMessages host-availability plumbing', () => {
     const svc = makeService()
     mockLoadSessionMessages
       .mockRejectedValueOnce(new ApiError('401 Unauthorized: bad token', 401, ''))
-      .mockRejectedValueOnce(wakingApiError())
+      .mockRejectedValueOnce(await wakingApiError())
 
     await expect(svc.loadSessionMessages('myhost', 'myhost', 'chat-1')).rejects.toThrow(
       /^host_waking:/

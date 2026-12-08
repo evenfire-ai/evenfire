@@ -225,3 +225,9 @@ export async function ipcWakeAnswer(
     globalThis.fetch = originalFetch
   }
 }
+
+/**
+ * Built once at load, for synchronous factories (the mock bridge's default):
+ * calling ipcWakeAnswer per request would swap the global fetch concurrently.
+ */
+export const WAKE_ANSWER_NOT_STATELESS: WakeHostResult = await ipcWakeAnswer('not-stateless')

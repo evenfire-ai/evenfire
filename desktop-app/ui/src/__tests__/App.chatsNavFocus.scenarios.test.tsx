@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
-import { ipcGenericForbidden } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
-import type { SessionsListResult } from '../../../src/types'
+import { ipcGenericForbidden, ipcWakeAnswer } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
+import type { SessionsListResult, WakeHostResult } from '../../../src/types'
 import {
   A,
   B,
@@ -21,6 +21,13 @@ import {
   tearDownShellEnvironment,
 } from './__fixtures__/appShellHarness'
 import type { AppRecorder, AppSnapshot } from './__fixtures__/appViewModelRecorder'
+
+// main's answers to a wake, built by the real RpcProxyClient.
+const wakeAnswers = {} as { notStateless: WakeHostResult; wakeRequested: WakeHostResult }
+beforeAll(async () => {
+  wakeAnswers.notStateless = await ipcWakeAnswer('not-stateless')
+  wakeAnswers.wakeRequested = await ipcWakeAnswer('wake-requested')
+})
 
 /**
  * Scenarios for the sidebar "Chats" item (`nav-chat`) when the last chat tab is a
@@ -140,12 +147,9 @@ function holdHostReads(
   })
   bridge.rpc.wakeHost = vi.fn((ref: string, options?: { fresh?: boolean }) => {
     if (ref !== agentRef || !isHeld() || options?.fresh !== true) {
-      return Promise.resolve({ status: 'not-stateless', ageMs: 0 })
+      return Promise.resolve(wakeAnswers.notStateless)
     }
-    return holdRead(held, 'rpc:wakeHost', { check: 'wake' }, () => ({
-      status: 'wake-requested',
-      ageMs: 0,
-    }))
+    return holdRead(held, 'rpc:wakeHost', { check: 'wake' }, () => wakeAnswers.wakeRequested)
   })
   bridge.rpc.getHostStatus = vi.fn((ref: string) => {
     if (ref !== agentRef || !isHeld()) return Promise.resolve({ hostRef: ref })
