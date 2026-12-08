@@ -859,6 +859,19 @@ export class WorkflowService {
     onProgress?: (event: { iteration: number; toolCall?: string }) => void,
     options: ExecuteStepOptions = {}
   ): Promise<ExecuteStepResponse> {
+    // The step soul is cleared after each attempt, however the attempt ends.
+    try {
+      return await this.runStepAttempt(req, onProgress, options)
+    } finally {
+      this.revertSoulToGlobal()
+    }
+  }
+
+  private async runStepAttempt(
+    req: ExecuteStepRequest,
+    onProgress?: (event: { iteration: number; toolCall?: string }) => void,
+    options: ExecuteStepOptions = {}
+  ): Promise<ExecuteStepResponse> {
     if (!this.isReady()) {
       this.revertSoulToGlobal()
       return {
@@ -977,7 +990,6 @@ export class WorkflowService {
       !WorkflowService.isCanonicalWorkflowExecutionId(workflowExecutionId)
     ) {
       clearTimeout(timeout)
-      this.revertSoulToGlobal()
       return {
         stepId: req.stepId,
         status: 'failed',
@@ -991,7 +1003,6 @@ export class WorkflowService {
       descriptorFor(this.currentProviderName).authMode === 'oauth-broker'
     if (usageReportingEnabled && !this.currentLlmSecretName && !brokerUsage) {
       clearTimeout(timeout)
-      this.revertSoulToGlobal()
       return {
         stepId: req.stepId,
         status: 'failed',
