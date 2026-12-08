@@ -1385,11 +1385,6 @@ export function App() {
         return
       }
       admittedEntry = result.entry
-      const binding = {
-        entry: result.entry,
-        name: result.entry.value.name ?? result.resource.name,
-        isCurrent: () => isCurrentEditorEntry(result.entry),
-      }
       const attached = attachEditorTab(vm, editorOwner, result, intent)
       if (attached.kind !== 'attached') vm.pushToast('The editor tab could not be opened.', 'error')
     },
