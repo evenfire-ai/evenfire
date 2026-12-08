@@ -111,49 +111,75 @@ describe('RpcTokenManager — getOrIssue()', () => {
   })
 })
 
-// ── Subset-scope reuse: INTENTIONAL, pinned on purpose ────────────────────────
+// ── Subset-scope reuse, except for the wake grant: pinned on purpose ─────────
 //
-// A narrower request is satisfied from a cached SUPERSET token, so the token a
-// caller receives can carry scopes it did not ask for — including
-// host:wake:write on a stream/observability surface. That is deliberate: it
-// keeps issuance to one round trip instead of one per distinct scope set, and
-// it is NOT a wake risk, because possessing the scope never wakes a Host —
-// rpc-proxy triggers a wake only from its explicit per-route allowlist plus the
-// isWakeCapable gate (wakeAndHold.ts).
-//
-// This test exists so the behavior is a pinned contract rather than an
-// undocumented side effect: if someone later makes stream open a wake-capable
-// route, or narrows this cache to exact-scope keying, one of these two
-// assertions turns red and forces the decision to be made explicitly.
+// A narrower request is still served from a cached SUPERSET token (one round
+// trip instead of one per distinct scope set), but never from one that carries
+// host:wake:write when the request did not ask for it. Holding the scope is
+// what lets rpc-proxy wake a suspended Host on every wake-eligible finite route
+// (wake-and-hold in rpc-proxy, which includes GET /models), so a read that
+// must not wake, such as the chat-less model list, an activity read or an
+// activity stream, would otherwise wake the Host with a token it inherited.
+// If this cache is ever keyed by exact scope set, or the wake rule is dropped,
+// one of these assertions turns red and forces the decision to be explicit.
 describe('RpcTokenManager — subset scope reuse', () => {
-  it('serves a narrower request from the cached superset token, which still carries host:wake:write', async () => {
-    const authClient = {
-      issueRpcToken: vi.fn().mockResolvedValue({
-        token: 'rpc-token-superset',
-        accessScope: 'team',
-        teamId: 'team-1',
-        scopes: ['host:activity:read', 'host:task:read', 'host:wake:write'],
-        hostRefs: ['chatllm'],
-        expiresInSeconds: 60,
-      }),
-    } as unknown as AuthClient
-    const manager = new RpcTokenManager(authClient)
+  function issuerGranting(token: string, scopes: string[]) {
+    return vi.fn().mockResolvedValueOnce({
+      token,
+      accessScope: 'team',
+      teamId: 'team-1',
+      scopes,
+      hostRefs: ['chatllm'],
+      expiresInSeconds: 60,
+    })
+  }
 
-    // Broad issuance (e.g. a finite operation that legitimately needs wake).
+  it('does not serve a narrower request without the wake scope from a cached wake-capable token', async () => {
+    const issueRpcToken = issuerGranting('rpc-token-superset', [
+      'host:activity:read',
+      'host:task:read',
+      'host:wake:write',
+    ])
+    issueRpcToken.mockResolvedValueOnce({
+      token: 'rpc-token-read',
+      accessScope: 'team',
+      teamId: 'team-1',
+      scopes: ['host:activity:read'],
+      hostRefs: ['chatllm'],
+      expiresInSeconds: 60,
+    })
+    const manager = new RpcTokenManager({ issueRpcToken } as unknown as AuthClient)
+
+    // Broad issuance (a finite operation that legitimately needs wake).
     await manager.getOrIssue(
       'sess-token',
       ['host:activity:read', 'host:task:read', 'host:wake:write'],
       ['chatllm']
     )
-    expect(authClient.issueRpcToken).toHaveBeenCalledOnce()
+    // Narrower request that must not wake: its own token, without the grant.
+    const read = await manager.getOrIssue('sess-token', ['host:activity:read'], ['chatllm'])
 
-    // Narrower request (e.g. an observability read) — served from cache.
+    expect(issueRpcToken).toHaveBeenCalledTimes(2)
+    expect(issueRpcToken).toHaveBeenLastCalledWith(
+      'sess-token',
+      ['host:activity:read'],
+      ['chatllm']
+    )
+    expect(read.token).toBe('rpc-token-read')
+    expect(read.scopes).not.toContain('host:wake:write')
+  })
+
+  it('still serves a narrower request from a cached superset that carries no wake scope', async () => {
+    const issueRpcToken = issuerGranting('rpc-token-superset', [
+      'host:activity:read',
+      'host:task:read',
+    ])
+    const manager = new RpcTokenManager({ issueRpcToken } as unknown as AuthClient)
+
+    await manager.getOrIssue('sess-token', ['host:activity:read', 'host:task:read'], ['chatllm'])
     const reused = await manager.getOrIssue('sess-token', ['host:activity:read'], ['chatllm'])
 
-    // 1. Exactly ONE issuance: the subset did not trigger a second round trip.
-    expect(authClient.issueRpcToken).toHaveBeenCalledOnce()
-    // 2. The DELIVERED token is the cached superset — it still carries wake.
+    expect(issueRpcToken).toHaveBeenCalledOnce()
     expect(reused.token).toBe('rpc-token-superset')
-    expect(reused.scopes).toContain('host:wake:write')
   })
 })
