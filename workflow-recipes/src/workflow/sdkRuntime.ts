@@ -23,7 +23,13 @@ import {
   withRetry,
 } from '@clerum/workflow-runtime-core'
 import { workflowStepDurationSeconds, workflowStepTotal } from '../metrics'
-import { GfsPublishCancelledError, publishWorkflowOutputsToGfs } from './gfsOutputPublisher'
+import { resolveProfileUiLinkBase, withGfsWebLinks } from './gfsOutputLinks'
+import {
+  GfsPublishCancelledError,
+  type PublishedWorkflowOutput,
+  outputsPublishedBefore,
+  publishWorkflowOutputsToGfs,
+} from './gfsOutputPublisher'
 import { workflowStepNeedsMcpHost, workflowStepUsesSnippetRunner } from './runtimePlan'
 import { SNIPPET_RUN_KEYS } from './snippetRunSchema'
 import { SnippetRunnerClient } from './snippetRunnerClient'
@@ -410,12 +416,16 @@ export async function runWorkflowRuntime(deps: RuntimeDependencies): Promise<Run
       return { exitCode: 1, workflowPhase: 'cancelled' }
     }
 
-    await publishWorkflowOutputsToGfs(spec, config, finalOutputs, {
+    const published = await publishWorkflowOutputsToGfs(spec, config, finalOutputs, {
       isCancelled: () => signals.hasSignal('cancel'),
     })
+    logPublishedOutputs(published)
     await status.reportWorkflowStatus('completed', { completedAt: new Date().toISOString() })
     return { exitCode: 0, workflowPhase: 'completed' }
   } catch (err) {
+    // A target that failed or was cancelled does not undo the files earlier
+    // targets stored; without this line nothing would say where they are.
+    logPublishedOutputs(outputsPublishedBefore(err))
     if (err instanceof WorkflowRunTerminatedError) {
       return {
         exitCode: err.phase === 'completed' ? 0 : 1,
@@ -1070,4 +1080,11 @@ function readNonNegativeIntegerField(value: unknown, path: string): number {
     throw new Error(`${path} must be a non-negative integer`)
   }
   return value
+}
+
+function logPublishedOutputs(published: readonly PublishedWorkflowOutput[]): void {
+  if (published.length === 0) return
+  emitLog('info', 'Workflow outputs published to EvenDrive', {
+    outputs: withGfsWebLinks(published, resolveProfileUiLinkBase(process.env)),
+  })
 }

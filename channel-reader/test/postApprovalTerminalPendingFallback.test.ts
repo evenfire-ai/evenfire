@@ -122,14 +122,13 @@ describe('post-approval terminal fallback', () => {
     stream.fireSuspended({
       taskId: 'task-terminal-pending',
       requestId: 'approval-terminal-pending',
-      toolName: 'http_request',
       displayName: 'HTTP · http_request',
       reason: 'approval_required',
     })
     await vi.advanceTimersByTimeAsync(20)
 
     await reader.handleMessages([makeMessage('/approve', 'msg-approve-terminal-pending')])
-    expect(sentReplies).toContain('Approved. Processing...')
+    expect(sentReplies).toContain('Approved `HTTP · http_request`. Processing...')
 
     rpcClient.getTaskResult
       .mockResolvedValueOnce({
