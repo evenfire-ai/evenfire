@@ -32,6 +32,10 @@ import type { CatalogSessionItem } from '../../../src/types'
  *  | 5 | no      | any other                                 | head | dropped unless kept by an exception; kept rows leave the chain |
  *  | 6 | no      | yes                                       | tail | kept as it was                              |
  *
+ * Row 3 only covers out-of-chain rows: a filtered agent's rows of the replaced
+ * chain fall to row 5 and are dropped like any other, and come back with the
+ * head the caller forces when the agent is released.
+ *
  * Row 5 keeps a local candidate (an unsent draft born here, or local activity
  * younger than the outbox grace), a row with local activity issued after the
  * page (`localActivitySeq > issueSeq`) and the active chat in its own agent's
