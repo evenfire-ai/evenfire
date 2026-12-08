@@ -2,7 +2,9 @@
 # Pins the guards that keep Build & Publish (build-publish.yml) from stalling dev's builds or
 # moving :latest and the dev pins back:
 #   1. Every job sets timeout-minutes. Runs wait for each other (one per branch), so one hung job
-#      under GitHub's 6-hour default would hold every later dev build.
+#      under GitHub's 6-hour default would hold every later dev build. notify-failure is the one
+#      exception: a job that calls a reusable workflow cannot set the key, and
+#      test-notify-push-failure.sh pins the 5-minute limit of the job it calls.
 #   2. The workflow-level concurrency block runs one run per workflow and ref and never cancels
 #      a run in progress, so two runs cannot finish out of order.
 #   3. "Resolve build mode" starts with the superseded-run check
@@ -23,7 +25,11 @@
 #      manifest list". That step's body, run against a stub docker command, pushes :latest only
 #      when the check did not answer superseded. It is the only step that runs imagetools, and
 #      the gated dispatch step is the only one that calls the dispatches API.
-#   7. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
+#   7. notify-failure needs every other job and calls notify-push-failure.yml, which posts one
+#      Telegram message, only for a push run on dev or main with a failed or cancelled job (a job
+#      that reached its timeout reports cancelled). It never runs on workflow_dispatch, gets a
+#      read-only token and the two Telegram secrets by name, and every key and value is pinned.
+#   8. The required Repo hygiene job runs this test and the check's unit tests, so a red pin
 #      blocks the merge.
 #
 # Usage: test-build-publish-run-guards.sh [build-publish.yml ci-public.yml check-superseded-publish.mjs]
@@ -123,6 +129,22 @@ CI_RUNS = [
   "node scripts/tests/run-node-test-files.mjs scripts/ci/check-superseded-publish.test.mjs",
   "bash scripts/tests/test-build-publish-run-guards.sh"
 ].freeze
+# The last job: one Telegram message for a push run on dev or main with a failed or cancelled job.
+# always() keeps GitHub from adding success(); a job that reached its timeout-minutes reports
+# cancelled, so failure() alone would miss it. Its needs are every other job, computed below.
+# The side workflows' notify-failure jobs (test-ci-side-workflows.sh) are the same call.
+NOTIFY_FAILURE = "notify-failure".freeze
+NOTIFY_FAILURE_JOB = {
+  "name" => "Notify push failure",
+  "if" => "${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') " \
+    "&& (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}",
+  "permissions" => { "actions" => "read" },
+  "uses" => "./.github/workflows/notify-push-failure.yml",
+  "secrets" => {
+    "TELEGRAM_DEPLOY_BOT_TOKEN" => "${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}",
+    "TELEGRAM_DEPLOY_CHAT_ID" => "${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}"
+  }
+}.freeze
 
 $failed = false
 def group(label)
@@ -142,6 +164,9 @@ jobs = doc.fetch("jobs")
 
 group("every job has a timeout") do |errors|
   jobs.each do |id, job|
+    # It calls a reusable workflow, where GitHub allows no timeout-minutes; the group below pins
+    # its keys, and test-notify-push-failure.sh the called job's limit.
+    next if id == NOTIFY_FAILURE
     limit = job["timeout-minutes"]
     if limit.nil?
       errors << "job #{id} has no timeout-minutes"
@@ -281,6 +306,26 @@ group("only the gated steps run imagetools or call the dispatches API") do |erro
       end.map { |s| "#{id}/#{s["name"]}" }
     end
     errors << "the steps whose commands match #{pattern.inspect} are #{holders.inspect}, want [#{want.inspect}]" unless holders == [want]
+  end
+end
+
+group("notify-failure reports a failed push run on dev or main") do |errors|
+  notify = jobs[NOTIFY_FAILURE]
+  unless notify.is_a?(Hash)
+    errors << "no job #{NOTIFY_FAILURE}"
+    next
+  end
+  others = (jobs.keys - [NOTIFY_FAILURE]).sort
+  want_keys = (NOTIFY_FAILURE_JOB.keys + ["needs"]).sort
+  keys = notify.keys.map(&:to_s).sort
+  errors << "#{NOTIFY_FAILURE} has the keys #{keys}, want #{want_keys}" unless keys == want_keys
+  needs = notify["needs"]
+  unless needs.is_a?(Array) && needs.sort == others
+    errors << "#{NOTIFY_FAILURE} needs is #{needs.inspect}, want every other job #{others.inspect}"
+  end
+  NOTIFY_FAILURE_JOB.each do |k, v|
+    next unless notify.key?(k)
+    errors << "#{NOTIFY_FAILURE} #{k} is #{notify[k].inspect}, want #{v.inspect}" unless notify[k] == v
   end
 end
 
@@ -655,7 +700,25 @@ mutation 'the dispatch bypasses the check with || true' 'notify-infra dispatch i
 # shellcheck disable=SC2016 # literal shell text for the added step.
 mutation 'another notify-infra step dispatches' '"notify-infra/Dispatch again"' workflow notify-infra $'          echo "dispatched images-published for: $IMAGES"\n' $'          echo "dispatched images-published for: $IMAGES"\n\n      - name: Dispatch again\n        run: curl -sS -X POST "https://api.github.com/repos/$DISPATCH_REPO/dispatches"\n'
 
-# 7. Repo hygiene runs the pin and the unit tests.
+# 7. notify-failure reports a failed push run on dev or main.
+mutation 'notify-failure removed' 'no job notify-failure' workflow notify-failure $'  notify-failure:\n' $'  notify-other:\n'
+mutation 'notify-failure does not need notify-infra' 'notify-failure needs is ["detect", "build-push", "merge"], want every other job ["build-push", "detect", "merge", "notify-infra"]' workflow notify-failure 'needs: [detect, build-push, merge, notify-infra]' 'needs: [detect, build-push, merge]'
+# shellcheck disable=SC2016 # literal shell text from the workflow.
+mutation 'a new job notify-failure does not need' 'notify-failure needs is ["detect", "build-push", "merge", "notify-infra"], want every other job ["build-push", "detect", "extra", "merge", "notify-infra"]' workflow notify-infra $'          echo "dispatched images-published for: $IMAGES"\n' $'          echo "dispatched images-published for: $IMAGES"\n\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n    steps:\n      - run: "true"\n'
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'notify-failure on manual and pull request runs' 'notify-failure if is "${{ always() && (github.ref ==' workflow notify-failure "github.event_name == 'push' && " ''
+mutation 'notify-failure on any branch' 'notify-failure if is' workflow notify-failure " && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main')" ''
+# shellcheck disable=SC2016 # literal ${{ }} from the workflow.
+mutation 'notify-failure misses a timed-out job' 'notify-failure if is "${{ failure() &&' workflow notify-failure "always() && " "failure() && "
+mutation 'notify-failure misses cancelled jobs' 'notify-failure if is' workflow notify-failure " || contains(needs.*.result, 'cancelled')" ''
+mutation 'notify-failure inherits every secret' 'notify-failure secrets is "inherit"' workflow notify-failure $'    secrets:\n      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}\n      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}\n' $'    secrets: inherit\n'
+# Ruby 3.4 prints a Hash with spaces around =>, so the message is matched up to its brace.
+mutation 'notify-failure gets a write token' 'notify-failure permissions is {' workflow notify-failure $'      actions: read\n' $'      actions: write\n'
+mutation 'notify-failure gets contents: read again' 'notify-failure permissions is {' workflow notify-failure $'      actions: read\n' $'      actions: read\n      contents: read\n'
+mutation 'notify-failure calls another workflow' 'notify-failure uses is "./.github/workflows/notify-pr-merged.yml"' workflow notify-failure 'uses: ./.github/workflows/notify-push-failure.yml' 'uses: ./.github/workflows/notify-pr-merged.yml'
+mutation 'notify-failure as a job of its own steps' 'notify-failure has the keys ["if", "name", "needs", "permissions", "runs-on", "secrets", "steps"]' workflow notify-failure '    uses: ./.github/workflows/notify-push-failure.yml' $'    runs-on: ubuntu-latest\n    steps:\n      - run: "true"'
+
+# 8. Repo hygiene runs the pin and the unit tests.
 mutation 'this test removed from Repo hygiene' 'repo-hygiene runs "bash scripts/tests/test-build-publish-run-guards.sh" in 0 steps, want 1' ci repo-hygiene $'      - name: Test the build-publish run guards\n        run: bash scripts/tests/test-build-publish-run-guards.sh\n' ''
 mutation 'the unit tests may fail' 'has the keys ["continue-on-error", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        continue-on-error: true\n'
 mutation 'the unit tests skipped' 'has the keys ["if", "name", "run"]' ci repo-hygiene $'      - name: Test the build-publish superseded-run check\n' $'      - name: Test the build-publish superseded-run check\n        if: false\n'

@@ -73,6 +73,10 @@ every pull request:
   disagrees with the package versions.
 - `validate-release-version-bumps.mjs` fails if a counter goes down.
 
+Once `dev`'s merge queue is switched on, a pull request into `dev` merges
+through the queue by default. Merging past the queue with the admin bypass is
+kept for a hotfix and for a queue that is broken.
+
 On pull requests into `dev` and in `dev`'s merge queue, the required check `Repo
 hygiene (no internal working artifacts)` runs the same script with `--previous HEAD^1
 --all-services` against the merge result's first parent. In the merge queue that
@@ -171,7 +175,8 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
    Because runs on a branch wait for each other, every job has a time limit:
    10 minutes to detect changed images, 45 for each per-architecture build, 15
-   for each manifest merge and 10 for the infra dispatch. A job that reaches
+   for each manifest merge, 10 for the infra dispatch and 5 for the failure
+   message (see [Failed push runs](#failed-push-runs)). A job that reaches
    its limit is cancelled and the run does not succeed, so the next push's run
    builds its images again.
    - **Superseded runs.** A run on `dev` is superseded when a push run that
@@ -267,6 +272,31 @@ prepare-release.mjs ──► release-prep commit ──► tag vX.Y.Z
 
 The hosted evenfire service deploys from these same images through a separate,
 private pipeline. That pipeline is not part of this repository.
+
+### Failed push runs
+
+A push run on `dev` or `main` of Build & Publish, or of one of the side
+workflows (Node image runtime, Next.js supply chain, Egress proxy TLS), that
+has a failed or cancelled job posts one message to the deploy Telegram
+channel. Each of these workflows ends with a `notify-failure` job that needs
+every other job and calls
+[`notify-push-failure.yml`](../../.github/workflows/notify-push-failure.yml).
+The message names the workflow, the branch, the short commit and its subject,
+the jobs that failed, were cancelled or timed out, and links to the run.
+Build & Publish runs only on pushes to `dev`, so its messages come from `dev`.
+
+- A job that reached its time limit counts: GitHub reports it as cancelled.
+  So a run someone cancels by hand while its jobs run posts too.
+- Pull request runs and manual runs (`workflow_dispatch`) post nothing.
+- Re-running a failed run re-runs `notify-failure`, so a re-run that fails
+  again posts again.
+- The job reads the `TELEGRAM_DEPLOY_BOT_TOKEN` and `TELEGRAM_DEPLOY_CHAT_ID`
+  repository secrets, the ones merge announcements use. Without them it prints
+  the message as a warning in the run log and posts nothing.
+
+Once `dev`'s merge queue is on, push runs on `dev` belong to
+`github-merge-queue[bot]`, so GitHub's own failure email reaches nobody and
+this message is the report.
 
 ### What is fixed and what moves
 
@@ -460,6 +490,17 @@ the runner exits.
 
 These defaults apply only where a variable is unset. Check the env of your
 Deployments against each item before you upgrade.
+
+- **Session lifetimes.** Shared V1 session tokens have a fixed 30-day issuance
+  lifetime (2592000 seconds), with no environment-variable override. Profile
+  session cookies also default to 30 days and their retention can be changed
+  with `EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS`; changing cookie
+  retention does not shorten the signed V1 token's authority. Both the V1
+  lifetime and Profile cookie retention were 12 hours in v0.12.1 and 7 days on
+  development after #1356. The Control API administrator session defaults to
+  7 days (previously 1 hour); `CONTROL_API_ADMIN_JWT_TTL_SECONDS` overrides
+  it, and both managed configuration maps now set 7 days. Existing signed
+  tokens keep their expiration.
 
 - **Host memory limit (HCC).** `CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY` now defaults to `2Gi` (was `512Mi` on v0.12.0 and v0.12.1). The request stays `128Mi`. An install that does not set the variable rolls every running non-Desktop Host once. Desktop Hosts use `desktopResources` and do not roll for this change. A suspended Host keeps its current template until it wakes, and a Host whose suspension is blocked takes the new limit when the hold ends. `512Mi` refused every document read, because admission needs about 568–598 MiB at an idle Host's working set. Set the variable to `512Mi` before the upgrade only if you intend to keep that refusal. HCC now also refuses to start when any of the eight Host or Desktop request and limit quantities is empty or not a Kubernetes quantity. A bad Desktop or CPU value used to fail only the Hosts that read it, at reconcile.
 - **Host and workspace-files-controller pull Secret (HCC).** `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` and `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` now default to empty (no `imagePullSecrets`) instead of `clerum`. If neither variable is set on your HCC Deployment, as in installs that use `deploy/base` without an overlay, the first reconcile after the upgrade removes `imagePullSecrets: [{name: clerum}]` from every Host and workspace-files-controller Deployment. Both use the `Recreate` strategy, so every running non-Desktop Host pod and every workspace-files-controller pod restarts once; suspended Hosts stay suspended, and a Host whose suspension is blocked changes when the hold ends. Upgrade HCC in a maintenance window. If you rely on a pull Secret named `clerum`, set both variables to `clerum` on HCC before the upgrade, and before the [Host PVC layout](host-pvc-layout-upgrade.md#before-the-upgrade) `inventory` if you run it: the pull-Secret change then leaves the pod templates identical; Hosts still roll once for the Host memory limit unless `CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY` is set (see above). Overlays that set both pull-Secret variables, including to `""` as the minikube overlay does, are unaffected by the pull-Secret change. They still roll for the Host memory limit when that variable is unset.

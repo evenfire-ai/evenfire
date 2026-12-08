@@ -185,6 +185,57 @@ SERVICES.each do |svc, count|
   end
 end
 
+# The mcp-host shards download fonts-noto-cjk (61 MB) from the apt mirror. A mirror connection
+# that trickles must fail the font step inside its own budget instead of using up the shard's
+# job timeout: every download attempt runs under a deadline, only the deadline is retried, the
+# step timeout outlasts all attempts so the step can report the failure itself, and it leaves
+# the rest of the job at least half the budget.
+FONT_STEP = "Install the mcp-host image fonts".freeze
+FONT_RUN = <<~'RUN'.freeze
+  set -euo pipefail
+  sudo apt-get update
+  for attempt in 1 2 3; do
+    status=0
+    sudo timeout -k 10 150 apt-get install -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
+    if [ "$status" -eq 0 ]; then
+      break
+    fi
+    if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then
+      exit "$status"
+    fi
+    if [ "$attempt" -eq 3 ]; then
+      echo "::error::The font download missed its 150 s deadline 3 times: the apt mirror is too slow."
+      exit 1
+    fi
+    echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
+  done
+  sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+RUN
+FONT_KILL, FONT_DEADLINE = FONT_RUN[/timeout -k (\d+) (\d+) apt-get/, 0].scan(/\d+/).map(&:to_i)
+FONT_ATTEMPTS = FONT_RUN[/for attempt in ([\d ]+);/, 1].split.length
+
+group("mcp-host font install") do |errors|
+  shards = jobs["mcp-host-shards"] || {}
+  steps = steps_of(shards)
+  fonts = named(steps, FONT_STEP)
+  if fonts.length != 1
+    errors << "want one step '#{FONT_STEP}' in mcp-host-shards, found #{fonts.length}"
+    next
+  end
+  step = fonts.first
+  errors << "the font step run is #{step["run"].inspect}, want #{FONT_RUN.inspect}" unless step["run"] == FONT_RUN
+  errors << "the font step has an if: #{step["if"].inspect}" if step.key?("if")
+  job_timeout = shards["timeout-minutes"]
+  step_timeout = step["timeout-minutes"]
+  if !step_timeout.is_a?(Integer) || !job_timeout.is_a?(Integer) || !step_timeout.between?(1, job_timeout / 2)
+    errors << "the font step timeout-minutes is #{step_timeout.inspect}, want an integer from 1 to half the job's #{job_timeout.inspect}"
+  elsif step_timeout * 60 <= FONT_ATTEMPTS * (FONT_DEADLINE + FONT_KILL)
+    errors << "the font step timeout-minutes #{step_timeout} ends before #{FONT_ATTEMPTS} attempts of #{FONT_DEADLINE}+#{FONT_KILL} s"
+  end
+  test_at = steps.index { |s| s["name"] == "Test" }
+  errors << "the font step must come before 'Test'" unless test_at && steps.index(step) < test_at
+end
+
 group("the test matrix") do |errors|
   test = jobs["test"]
   if test.nil?
@@ -617,6 +668,15 @@ mutation 'if on the Test step' 'the Test step has an if:' mcp-host-shards $'    
 mutation 'Test step in another directory' 'Test working-directory is' control-api-shards $'      - name: Test\n        working-directory: control-api\n' $'      - name: Test\n        working-directory: rpc-proxy\n'
 mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards $'      - name: List test files\n        if: matrix.shard == 1\n' $'      - name: List test files\n'
 mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
+
+# mcp-host font install: a slow apt mirror must fail the step inside its own budget.
+mutation 'font step without a timeout' 'the font step timeout-minutes is nil' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n'
+mutation 'font step timeout as long as the job' 'the font step timeout-minutes is 20, want an integer from 1 to half' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 20\n'
+mutation 'font step timeout shorter than its attempts' 'the font step timeout-minutes 7 ends before 3 attempts of 150+10 s' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 7\n'
+mutation 'font download without a deadline' 'the font step run is' mcp-host-shards 'sudo timeout -k 10 150 apt-get install' 'sudo apt-get install'
+# shellcheck disable=SC2016 # the workflow text holds a literal $status.
+mutation 'font download retried on any apt failure' 'the font step run is' mcp-host-shards $'            if [ "$status" -ne 124 ] && [ "$status" -ne 137 ]; then\n              exit "$status"\n            fi\n' ''
+mutation 'font step skipped' 'the font step has an if: false' mcp-host-shards $'      - name: Install the mcp-host image fonts\n' $'      - name: Install the mcp-host image fonts\n        if: false\n'
 
 # Real Postgres integration: the gate and its shard job.
 mutation 'real Postgres gate without if: always()' "if is nil, want '\${{ always() }}'" control-api-migration-gate $'    if: ${{ always() }}\n' ''
