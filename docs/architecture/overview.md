@@ -1822,6 +1822,23 @@ Delivery is dual-path:
    limit per poll, so a plugin notification the skip admits can move an approval
    delivery to the next poll.
 
+Approval pushes follow a different rule and do not depend on the opt-in. For an
+approval without a provider channel binding, the claim that channel-reader polls
+(`claimNotificationDeliveries`) selects Telegram accounts only, and only when the
+user's stored preference points to Telegram: the stored preferred account is that
+Telegram account; or, when no account is stored, the stored preferred medium is
+`telegram`; or, when neither is stored, the user's most recently verified active
+account is a Telegram account. For a user who stores `slack` or `teams` as the
+preferred medium, who stores another account as the preferred account, or whose most
+recently verified active account is a Slack or Teams account,
+channel-reader sends no Telegram push for such an approval. control-api's own approval
+delivery worker (`claimUserBoundNotificationDeliveries`) does not read the stored
+preference: for an approval from a `sandbox-recipes` host that has no provider binding
+medium, it can still push to the user's most recently updated active account when that
+account is a Telegram or Slack account. The approval stays pending and the user can
+decide it in the Desktop App. This routing is unchanged by migration `0162`; the
+migration only makes `teams` one of the stored media that have this effect.
+
 Turning the fallback on needs the opt-in marker. A
 `PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
 also carry `channelFallbackOptIn: true`, unless the stored value is already `true`;
