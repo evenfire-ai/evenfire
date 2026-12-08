@@ -1,13 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ResolvedCredentials } from '../src/credentials'
+import type { NotificationDelivery } from '../src/notificationDeliveryClient'
 import { telegramWorkflowApprovalCallbackData } from '../src/telegramCallbackData'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
 import {
   ChannelReader,
-  bindChannelAdapter,
+  adapterKeyFor,
   makeChannel,
   makeMessage,
   makeRpcClient,
   makeSlackAdapter,
+  readerWithCredentials,
   structuredLogLines,
 } from './communicationChannelApprovalHarness'
 
@@ -116,14 +119,16 @@ describe('CommunicationChannel approval delivery path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = new ChannelReader({
-      rpcClient,
-      notificationDeliveryClient,
-      adapters: new Map([['telegram', adapter]]),
-      channels: [makeChannel()],
-      sleep: async () => undefined,
-    })
-    bindChannelAdapter(reader, 'telegram', makeChannel(), 'telegram')
+    const reader = readerWithCredentials(
+      {
+        rpcClient,
+        notificationDeliveryClient,
+        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), adapter]]),
+        channels: [makeChannel()],
+      },
+      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
+    )
+    await reader.initializeAdapters()
 
     await reader.pollCycle()
 
@@ -230,14 +235,16 @@ describe('CommunicationChannel approval delivery path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = new ChannelReader({
-      rpcClient,
-      notificationDeliveryClient,
-      adapters: new Map([['telegram', adapter]]),
-      channels: [makeChannel()],
-      sleep: async () => undefined,
-    })
-    bindChannelAdapter(reader, 'telegram', makeChannel(), 'telegram')
+    const reader = readerWithCredentials(
+      {
+        rpcClient,
+        notificationDeliveryClient,
+        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), adapter]]),
+        channels: [makeChannel()],
+      },
+      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
+    )
+    await reader.initializeAdapters()
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
@@ -291,19 +298,22 @@ describe('CommunicationChannel approval delivery path', () => {
     }
 
     try {
-      const reader = new ChannelReader({
-        rpcClient: makeRpcClient(),
-        notificationDeliveryClient,
-        adapters: new Map([['slack', adapter]]),
-        channels: [legacySlackChannel],
-        sleep: async () => undefined,
-      })
-      bindChannelAdapter(reader, 'slack', legacySlackChannel, 'slack')
+      const reader = readerWithCredentials(
+        {
+          rpcClient: makeRpcClient(),
+          notificationDeliveryClient,
+          adapters: new Map([[adapterKeyFor('slack', legacySlackChannel), adapter]]),
+          channels: [legacySlackChannel],
+        },
+        { 'legacy-slack': { slackBotToken: 'fixture-slack-token' } }
+      )
+      await reader.initializeAdapters()
 
       await reader.pollCycle()
 
-      // Witness: the poll loop reached this channel's group and logged the skip
-      // through the service logger (logCaughtError's structured line).
+      // Witness: building the poll targets reached this channel's group and
+      // logged its exclusion through the service logger (logCaughtError's
+      // structured line).
       expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
         expect.objectContaining({
           level: 'warn',
@@ -332,8 +342,8 @@ describe('workflow approval claim groups (T25)', () => {
     namespace: 'channels',
     spec: {
       hostRef: 'chatllm',
-      // A stale stored workspace (R115): the claim must not use it.
-      slack: [{ channelId: 'C123', workspaceId: 'T-STALE', userIds: ['U123'] }],
+      // A stale stored workspace: the claim must not use it.
+      slack: [{ channelId: 'C123', workspaceId: 'TSTALE0', userIds: ['U123'] }],
     },
   }
   const slackB: CommunicationChannelCRD = {
@@ -347,30 +357,34 @@ describe('workflow approval claim groups (T25)', () => {
     namespace: 'channels',
     spec: {
       hostRef: 'chatllm',
+      teamsSettings: { appId: 'app-1', tenantId: 'tenant-1' },
       teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' }],
     },
   }
 
+  /**
+   * A reader whose initializeAdapters starts the injected adapters for the
+   * channels that have credentials; the caller runs initializeAdapters.
+   */
   function readerFor(params: {
     channels: CommunicationChannelCRD[]
     adapters: Array<[string, ChannelAdapter]>
-    bindings: Array<['telegram' | 'slack' | 'teams', CommunicationChannelCRD, string]>
+    credentials: Record<string, ResolvedCredentials>
   }) {
     const notificationDeliveryClient = {
       fetchDeliveries: vi.fn(async () => []),
       acknowledge: vi.fn(async () => undefined),
       fail: vi.fn(async () => undefined),
     }
-    const reader = new ChannelReader({
-      rpcClient: makeRpcClient(),
-      notificationDeliveryClient,
-      adapters: new Map(params.adapters),
-      channels: params.channels,
-      sleep: async () => undefined,
-    })
-    for (const [medium, channel, key] of params.bindings) {
-      bindChannelAdapter(reader, medium, channel, key)
-    }
+    const reader = readerWithCredentials(
+      {
+        rpcClient: makeRpcClient(),
+        notificationDeliveryClient,
+        adapters: new Map(params.adapters),
+        channels: params.channels,
+      },
+      params.credentials
+    )
     return { reader, notificationDeliveryClient }
   }
 
@@ -388,16 +402,17 @@ describe('workflow approval claim groups (T25)', () => {
     const { reader, notificationDeliveryClient } = readerFor({
       channels: [slackA, slackB, teams],
       adapters: [
-        ['slack:a', adapterA],
-        ['slack:b', adapterB],
-        ['teams', teamsAdapter],
+        [adapterKeyFor('slack', slackA), adapterA],
+        [adapterKeyFor('slack', slackB), adapterB],
+        [adapterKeyFor('teams', teams), teamsAdapter],
       ],
-      bindings: [
-        ['slack', slackA, 'slack:a'],
-        ['slack', slackB, 'slack:b'],
-        ['teams', teams, 'teams'],
-      ],
+      credentials: {
+        'slack-a': { slackBotToken: 'fixture-slack-token-a' },
+        'slack-b': { slackBotToken: 'fixture-slack-token-b' },
+        'teams-a': { teamsAppPassword: 'fixture-teams-password' },
+      },
     })
+    await reader.initializeAdapters()
 
     await reader.pollCycle()
 
@@ -436,14 +451,15 @@ describe('workflow approval claim groups (T25)', () => {
     const { reader, notificationDeliveryClient } = readerFor({
       channels: [slackA, slackB],
       adapters: [
-        ['slack:a', adapterA],
-        ['slack:b', adapterB],
+        [adapterKeyFor('slack', slackA), adapterA],
+        [adapterKeyFor('slack', slackB), adapterB],
       ],
-      bindings: [
-        ['slack', slackA, 'slack:a'],
-        ['slack', slackB, 'slack:b'],
-      ],
+      credentials: {
+        'slack-a': { slackBotToken: 'fixture-slack-token-a' },
+        'slack-b': { slackBotToken: 'fixture-slack-token-b' },
+      },
     })
+    await reader.initializeAdapters()
 
     await reader.pollCycle()
 
@@ -469,27 +485,42 @@ describe('workflow approval claim groups (T25)', () => {
   // adapter of its own is not polled with the medium's default adapter, which
   // belongs to another CC: for Slack it would claim with another workspace, for
   // Telegram and Teams it would claim the CC's deliveries and send them with
-  // another CC's bot.
+  // another CC's bot. CC B has no adapter key when it has no credentials; it
+  // has a key without an initialized adapter when its adapter's connect throws
+  // (the bind comes before the connect): its adapter is built by
+  // initializeAdapters, as in production, and never stored. After
+  // initializeAdapters, CC A's adapter is also the medium's default.
   it.each([
-    ['no adapter key', [] as Array<['slack', CommunicationChannelCRD, string]>],
-    [
-      'an adapter key that is not initialized',
-      [['slack', slackB, 'slack:b']] as Array<['slack', CommunicationChannelCRD, string]>,
-    ],
-  ])(
+    ['no adapter key', false],
+    ['an adapter key that is not initialized', true],
+  ] as const)(
     'does not poll a Slack CC with %s under the default adapter workspace',
-    async (_label, bindingB) => {
+    async (_label, bindKeyB) => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const adapterA = makeSlackAdapter('T123')
+      // Loaded after the harness has set the reader's configuration.
+      const { SlackAdapter } = await import('../src/channels')
+      const connectB = vi
+        .spyOn(SlackAdapter.prototype, 'connect')
+        .mockRejectedValue(new Error('connect failed'))
       const defaultAdapter = makeSlackAdapter('T-DEFAULT')
       const { reader, notificationDeliveryClient } = readerFor({
         channels: [slackA, slackB],
         adapters: [
-          ['slack:a', adapterA],
+          [adapterKeyFor('slack', slackA), adapterA],
           ['slack', defaultAdapter],
         ],
-        bindings: [['slack', slackA, 'slack:a'], ...bindingB],
+        credentials: {
+          'slack-a': { slackBotToken: 'fixture-slack-token-a' },
+          ...(bindKeyB ? { 'slack-b': { slackBotToken: 'fixture-slack-token-b' } } : {}),
+        },
       })
+      if (bindKeyB) {
+        await expect(reader.initializeAdapters()).rejects.toThrow('connect failed')
+      } else {
+        await reader.initializeAdapters()
+      }
+      expect(connectB).toHaveBeenCalledTimes(bindKeyB ? 1 : 0)
 
       await reader.pollCycle()
 
@@ -538,6 +569,7 @@ describe('workflow approval claim groups (T25)', () => {
     namespace: 'channels',
     spec: {
       hostRef: 'chatllm',
+      teamsSettings: { appId: 'app-a', tenantId: 'tenant-1' },
       teams: [{ channelId: '19:room-a@thread.tacv2', tenantId: 'tenant-1' }],
     },
   }
@@ -546,6 +578,7 @@ describe('workflow approval claim groups (T25)', () => {
     namespace: 'channels',
     spec: {
       hostRef: 'chatllm',
+      teamsSettings: { appId: 'app-b', tenantId: 'tenant-1' },
       teams: [{ channelId: '19:room-b@thread.tacv2', tenantId: 'tenant-1' }],
     },
   }
@@ -595,22 +628,36 @@ describe('workflow approval claim groups (T25)', () => {
     }) => {
       const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
       const adapterA = plainAdapter(medium)
+      // Loaded after the harness has set the reader's configuration.
+      const { TeamsAdapter, TelegramAdapter } = await import('../src/channels')
+      const connectB = vi
+        .spyOn(
+          (medium === 'telegram' ? TelegramAdapter : TeamsAdapter).prototype as ChannelAdapter,
+          'connect'
+        )
+        .mockRejectedValue(new Error('connect failed'))
       const defaultAdapter = plainAdapter(medium)
+      const credentialFor = (suffix: string): ResolvedCredentials =>
+        medium === 'telegram'
+          ? { telegramBotToken: `fixture-telegram-token-${suffix}` }
+          : { teamsAppPassword: `fixture-teams-password-${suffix}` }
       const { reader, notificationDeliveryClient } = readerFor({
         channels: [channelA, channelB],
         adapters: [
-          [`${medium}:a`, adapterA],
+          [adapterKeyFor(medium, channelA), adapterA],
           [medium, defaultAdapter],
         ],
-        bindings: [
-          [medium, channelA, `${medium}:a`],
-          ...(bindKeyB
-            ? ([[medium, channelB, `${medium}:b`]] as Array<
-                ['telegram' | 'teams', CommunicationChannelCRD, string]
-              >)
-            : []),
-        ],
+        credentials: {
+          [channelA.name]: credentialFor('a'),
+          ...(bindKeyB ? { [channelB.name]: credentialFor('b') } : {}),
+        },
       })
+      if (bindKeyB) {
+        await expect(reader.initializeAdapters()).rejects.toThrow('connect failed')
+      } else {
+        await reader.initializeAdapters()
+      }
+      expect(connectB).toHaveBeenCalledTimes(bindKeyB ? 1 : 0)
       const deliveryB = {
         id: 'delivery-b',
         eventType: 'approval.requested' as const,
@@ -688,5 +735,236 @@ describe('workflow approval claim groups (T25)', () => {
     } finally {
       vi.unstubAllGlobals()
     }
+  })
+})
+
+describe('workflow approval poll targets', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function slackChannel(name: string): CommunicationChannelCRD {
+    return {
+      name,
+      namespace: 'channels',
+      spec: { hostRef: 'chatllm', slackSettings: { botHandle: `bot-${name}` } },
+    }
+  }
+  const telegramNoToken: CommunicationChannelCRD = {
+    name: 'telegram-no-token',
+    namespace: 'channels',
+    spec: { hostRef: 'chatllm', telegram: [{ channelId: 'chat-x', userIds: ['123456'] }] },
+  }
+  const teamsNoPassword: CommunicationChannelCRD = {
+    name: 'teams-no-password',
+    namespace: 'channels',
+    spec: {
+      hostRef: 'chatllm',
+      teamsSettings: { appId: 'app-x', tenantId: 'tenant-1' },
+      teams: [{ channelId: '19:room-x@thread.tacv2', tenantId: 'tenant-1' }],
+    },
+  }
+
+  function deliveryClient() {
+    return {
+      fetchDeliveries: vi.fn(async (_claim: unknown): Promise<NotificationDelivery[]> => []),
+      acknowledge: vi.fn(async () => undefined),
+      fail: vi.fn(async () => undefined),
+    }
+  }
+
+  function slackClaim(name: string, team: string) {
+    return {
+      medium: 'slack',
+      providerChannelIds: [],
+      providerWorkspaceId: team,
+      communicationChannelRef: `channels/${name}`,
+      hostRef: 'chatllm',
+      limit: expect.any(Number),
+    }
+  }
+
+  it('a channel without credentials is logged once and never polled', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const slackOk = slackChannel('slack-ok')
+    const slackNoToken = slackChannel('slack-no-token')
+    const client = deliveryClient()
+    const reader = readerWithCredentials(
+      {
+        rpcClient: makeRpcClient(),
+        notificationDeliveryClient: client,
+        adapters: new Map([[adapterKeyFor('slack', slackOk), makeSlackAdapter('T123')]]),
+        channels: [slackOk, slackNoToken, telegramNoToken, teamsNoPassword],
+      },
+      { 'slack-ok': { slackBotToken: 'fixture-slack-token' } }
+    )
+
+    await reader.initializeAdapters()
+    await reader.pollCycle()
+    await reader.pollCycle()
+
+    // Witness: the sibling channel with credentials is claimed in each cycle.
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(2)
+    expect(client.fetchDeliveries).toHaveBeenNthCalledWith(1, slackClaim('slack-ok', 'T123'))
+    expect(client.fetchDeliveries).toHaveBeenNthCalledWith(2, slackClaim('slack-ok', 'T123'))
+    expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+      expect.objectContaining({
+        medium: 'telegram',
+        communicationChannel: 'channels/telegram-no-token',
+        message: 'CommunicationChannel has no initialized adapter of its own',
+      }),
+      expect.objectContaining({
+        medium: 'slack',
+        communicationChannel: 'channels/slack-no-token',
+        message: 'CommunicationChannel has no initialized adapter of its own',
+      }),
+      expect.objectContaining({
+        medium: 'teams',
+        communicationChannel: 'channels/teams-no-password',
+        message: 'CommunicationChannel has no initialized adapter of its own',
+      }),
+    ])
+
+    // No channel connected at all: initializeAdapters returns at its "no
+    // adapter connected" check and still logs each excluded channel once.
+    warnSpy.mockClear()
+    const unconnectedClient = deliveryClient()
+    const unconnected = readerWithCredentials(
+      {
+        rpcClient: makeRpcClient(),
+        notificationDeliveryClient: unconnectedClient,
+        channels: [slackNoToken, telegramNoToken],
+      },
+      {}
+    )
+
+    await unconnected.initializeAdapters()
+    await unconnected.pollCycle()
+    await unconnected.pollCycle()
+
+    // Witness: the run reached the "no adapter connected" return.
+    expect(
+      warnSpy.mock.calls.filter(call =>
+        String(call[0]).startsWith('[Main] No channel adapters connected')
+      )
+    ).toHaveLength(1)
+    expect(unconnectedClient.fetchDeliveries).toHaveBeenCalledTimes(0)
+    expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+      expect.objectContaining({
+        medium: 'telegram',
+        communicationChannel: 'channels/telegram-no-token',
+        message: 'CommunicationChannel has no initialized adapter of its own',
+      }),
+      expect.objectContaining({
+        medium: 'slack',
+        communicationChannel: 'channels/slack-no-token',
+        message: 'CommunicationChannel has no initialized adapter of its own',
+      }),
+    ])
+  })
+
+  it('a Slack channel whose auth.test failed is logged once and never polled', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const slackOk = slackChannel('slack-ok')
+    const slackFailed = slackChannel('slack-failed')
+    const slackBlankTeam = slackChannel('slack-blank-team')
+    const failedAdapter = makeSlackAdapter(null)
+    const blankTeamAdapter = makeSlackAdapter('')
+    const client = deliveryClient()
+    const reader = readerWithCredentials(
+      {
+        rpcClient: makeRpcClient(),
+        notificationDeliveryClient: client,
+        adapters: new Map<string, ChannelAdapter>([
+          [adapterKeyFor('slack', slackOk), makeSlackAdapter('T123')],
+          [adapterKeyFor('slack', slackFailed), failedAdapter],
+          [adapterKeyFor('slack', slackBlankTeam), blankTeamAdapter],
+        ]),
+        channels: [slackOk, slackFailed, slackBlankTeam],
+      },
+      {
+        'slack-ok': { slackBotToken: 'fixture-slack-token-ok' },
+        'slack-failed': { slackBotToken: 'fixture-slack-token-failed' },
+        'slack-blank-team': { slackBotToken: 'fixture-slack-token-blank' },
+      }
+    )
+
+    await reader.initializeAdapters()
+    await reader.pollCycle()
+    await reader.pollCycle()
+
+    // Witness: the sibling channel is claimed in both cycles, and the excluded
+    // channels' adapters were connected and asked for their team once.
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(2)
+    expect(client.fetchDeliveries).toHaveBeenNthCalledWith(1, slackClaim('slack-ok', 'T123'))
+    expect(client.fetchDeliveries).toHaveBeenNthCalledWith(2, slackClaim('slack-ok', 'T123'))
+    expect(failedAdapter.connect).toHaveBeenCalledTimes(1)
+    expect(blankTeamAdapter.connect).toHaveBeenCalledTimes(1)
+    expect(failedAdapter.connectedTeamId).toHaveBeenCalledTimes(1)
+    expect(blankTeamAdapter.connectedTeamId).toHaveBeenCalledTimes(1)
+    expect(structuredLogLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+      expect.objectContaining({
+        medium: 'slack',
+        communicationChannel: 'channels/slack-failed',
+        message: 'Slack adapter has no auth.test team_id',
+      }),
+      expect.objectContaining({
+        medium: 'slack',
+        communicationChannel: 'channels/slack-blank-team',
+        message: 'Slack adapter has no auth.test team_id',
+      }),
+    ])
+  })
+
+  it('a shutdown during a poll stops the poll before the next channel', async () => {
+    const slackFirst = slackChannel('slack-first')
+    const slackSecond = slackChannel('slack-second')
+    const client = deliveryClient()
+    let releaseFirstFetch: (deliveries: NotificationDelivery[]) => void = () => {
+      throw new Error('the first fetch was not started')
+    }
+    let markFirstFetchStarted: () => void = () => undefined
+    const firstFetchStarted = new Promise<void>(resolve => {
+      markFirstFetchStarted = resolve
+    })
+    client.fetchDeliveries.mockImplementationOnce(
+      () =>
+        new Promise<NotificationDelivery[]>(resolve => {
+          releaseFirstFetch = resolve
+          markFirstFetchStarted()
+        })
+    )
+    const reader = readerWithCredentials(
+      {
+        rpcClient: makeRpcClient(),
+        notificationDeliveryClient: client,
+        adapters: new Map([
+          [adapterKeyFor('slack', slackFirst), makeSlackAdapter('T123')],
+          [adapterKeyFor('slack', slackSecond), makeSlackAdapter('T456')],
+        ]),
+        channels: [slackFirst, slackSecond],
+      },
+      {
+        'slack-first': { slackBotToken: 'fixture-slack-token-first' },
+        'slack-second': { slackBotToken: 'fixture-slack-token-second' },
+      }
+    )
+    await reader.initializeAdapters()
+
+    const poll = reader.pollCycle()
+    await firstFetchStarted
+    // Witness: the first channel's claim is in flight when the shutdown starts.
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(1)
+    expect(client.fetchDeliveries).toHaveBeenCalledWith(slackClaim('slack-first', 'T123'))
+
+    const shutdown = reader.shutdownAdapters()
+    releaseFirstFetch([])
+    await poll
+    await shutdown
+
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(1)
+    expect(client.fetchDeliveries).not.toHaveBeenCalledWith(
+      expect.objectContaining({ communicationChannelRef: 'channels/slack-second' })
+    )
   })
 })

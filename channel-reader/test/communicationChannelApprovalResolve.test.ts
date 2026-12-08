@@ -2,10 +2,11 @@ import { describe, expect, it, vi } from 'vitest'
 import type { ChannelAdapter } from '../src/types'
 import {
   ChannelReader,
-  bindChannelAdapter,
+  adapterKeyFor,
   makeChannel,
   makeMessage,
   makeRpcClient,
+  readerWithCredentials,
 } from './communicationChannelApprovalHarness'
 
 function telegramAdapter(replies: string[]): ChannelAdapter {
@@ -102,14 +103,16 @@ describe('CommunicationChannel approval resolution path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = new ChannelReader({
-      rpcClient,
-      notificationDeliveryClient,
-      adapters: new Map([['telegram', telegramAdapter(replies)]]),
-      channels: [makeChannel()],
-      sleep: async () => undefined,
-    })
-    bindChannelAdapter(reader, 'telegram', makeChannel(), 'telegram')
+    const reader = readerWithCredentials(
+      {
+        rpcClient,
+        notificationDeliveryClient,
+        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), telegramAdapter(replies)]]),
+        channels: [makeChannel()],
+      },
+      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
+    )
+    await reader.initializeAdapters()
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])

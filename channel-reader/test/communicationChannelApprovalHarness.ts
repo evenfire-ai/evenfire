@@ -1,4 +1,5 @@
 import { beforeAll, vi } from 'vitest'
+import type { ResolvedCredentials } from '../src/credentials'
 import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../src/types'
 
 export let ChannelReader: typeof import('../src/main').ChannelReader
@@ -66,9 +67,11 @@ export function makeSlackAdapter(teamId: string | null): ChannelAdapter & {
 }
 
 /**
- * Binds `adapterKey` to a CommunicationChannel, as ChannelReader.initialize
- * does for each channel it starts an adapter for, so the coordinator polls
- * each channel with its own adapter rather than the default one.
+ * Binds `adapterKey` to a CommunicationChannel, as initializeAdapters does for
+ * each channel it starts an adapter for, so message-time lookups (replies,
+ * handoffs) resolve the channel to its own adapter. It builds no workflow
+ * approval poll target: a test that polls deliveries runs initializeAdapters
+ * through `readerWithCredentials`.
  */
 export function bindChannelAdapter(
   reader: unknown,
@@ -98,4 +101,36 @@ export function structuredLogLines(
       }
     })
     .filter((line): line is Record<string, unknown> => line !== null && line.msg === msg)
+}
+
+/** The adapter key initializeAdapters uses for the channel it starts an adapter from. */
+export function adapterKeyFor(
+  medium: 'telegram' | 'slack' | 'teams',
+  channel: { namespace: string; name: string }
+): string {
+  return `${medium}:${channel.namespace}/${channel.name}`
+}
+
+/**
+ * A ChannelReader whose initializeAdapters reads `credentials` by channel name,
+ * the way the production credentials resolver reads each channel's Secret.
+ * Adapters are injected under their real keys (`adapterKeyFor`), so
+ * initializeAdapters connects and binds them instead of building real ones.
+ * The caller runs initializeAdapters, which builds the workflow approval poll
+ * targets.
+ */
+export function readerWithCredentials(
+  options: Omit<
+    NonNullable<ConstructorParameters<typeof import('../src/main').ChannelReader>[0]>,
+    'credentialsResolver'
+  >,
+  credentials: Record<string, ResolvedCredentials>
+): InstanceType<typeof import('../src/main').ChannelReader> {
+  return new ChannelReader({
+    sleep: async () => undefined,
+    ...options,
+    credentialsResolver: {
+      resolve: async (channel: CommunicationChannelCRD) => credentials[channel.name] ?? {},
+    },
+  })
 }

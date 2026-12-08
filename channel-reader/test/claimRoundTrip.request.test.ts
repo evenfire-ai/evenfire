@@ -11,9 +11,16 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
+import {
+  adapterKeyFor,
+  makeRpcClient,
+  makeSlackAdapter,
+  readerWithCredentials,
+} from './communicationChannelApprovalHarness'
 
 let RPCClient: typeof import('../src/rpcClient').RPCClient
 let WorkflowApprovalCoordinator: typeof import('../src/workflowApprovalCoordinator').WorkflowApprovalCoordinator
+let buildNotificationPollTargets: typeof import('../src/workflowApprovalProviderChannels').buildNotificationPollTargets
 
 beforeAll(async () => {
   // Load the real config the way a dev-mode process does, so the claim limit
@@ -21,6 +28,7 @@ beforeAll(async () => {
   process.env.CLERUM_DEV_MODE = 'true'
   ;({ RPCClient } = await import('../src/rpcClient'))
   ;({ WorkflowApprovalCoordinator } = await import('../src/workflowApprovalCoordinator'))
+  ;({ buildNotificationPollTargets } = await import('../src/workflowApprovalProviderChannels'))
 })
 
 type CapturedRequest = {
@@ -90,13 +98,14 @@ describe('Slack delivery claim round trip: channel-reader request', () => {
         ? adapter
         : undefined
     )
+    const targets = buildNotificationPollTargets([channel], boundAdapter)
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: {
         sendWorkflowApprovalDecision: vi.fn(),
         resolveWorkflowApproval: vi.fn(),
       },
       notificationDeliveryClient: new RPCClient(MCP_HOST_BASE),
-      getBoundAdapterForChannel: boundAdapter,
+      getNotificationPollTargets: () => targets,
       getChannels: () => [channel],
       sendReply: vi.fn(),
     })
@@ -124,5 +133,112 @@ describe('Slack delivery claim round trip: channel-reader request', () => {
       body: JSON.parse(String(init.body)) as Record<string, unknown>,
     }
     expect(captured).toEqual(contract.slackChannelPoll.channelReaderClaim)
+  })
+
+  it('the claim built at adapter initialization equals the contract request', async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ deliveries: [] }), { status: 200 })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const { communicationChannel, connectedTeamId } = contract.slackChannelPoll.scenario
+    const hostRef = communicationChannel.hostRef
+    const telegram: CommunicationChannelCRD = {
+      namespace: communicationChannel.namespace,
+      name: 'telegram-cc',
+      spec: { hostRef, telegram: [{ channelId: 'chat-1', userIds: ['123456'] }] },
+    }
+    const slack = slackChannel()
+    // A second Slack channel on the same bot token shares the first one's adapter.
+    const slackSecond: CommunicationChannelCRD = {
+      namespace: communicationChannel.namespace,
+      name: `${communicationChannel.name}-second`,
+      spec: { hostRef, slackSettings: { workspaceId: connectedTeamId } },
+    }
+    const teams: CommunicationChannelCRD = {
+      namespace: communicationChannel.namespace,
+      name: 'teams-cc',
+      spec: {
+        hostRef,
+        teamsSettings: { appId: 'app-1', tenantId: 'tenant-1' },
+        teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' }],
+      },
+    }
+    const plainAdapter = (channelType: 'telegram' | 'teams'): ChannelAdapter => ({
+      channelType,
+      connect: vi.fn(),
+      disconnect: vi.fn(),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'sent-1'),
+      editMessage: vi.fn(),
+    })
+    const slackShared = makeSlackAdapter(connectedTeamId)
+    const reader = readerWithCredentials(
+      {
+        rpcClient: makeRpcClient(),
+        notificationDeliveryClient: new RPCClient(MCP_HOST_BASE),
+        adapters: new Map<string, ChannelAdapter>([
+          [adapterKeyFor('telegram', telegram), plainAdapter('telegram')],
+          [adapterKeyFor('slack', slack), slackShared],
+          [adapterKeyFor('teams', teams), plainAdapter('teams')],
+        ]),
+        channels: [teams, slackSecond, slack, telegram],
+      },
+      {
+        'telegram-cc': { telegramBotToken: 'fixture-telegram-token' },
+        [slack.name]: { slackBotToken: 'fixture-slack-token' },
+        [slackSecond.name]: { slackBotToken: 'fixture-slack-token' },
+        'teams-cc': { teamsAppPassword: 'fixture-teams-password' },
+      }
+    )
+
+    await reader.initializeAdapters()
+    await reader.pollCycle()
+
+    const claims = (fetchMock.mock.calls as unknown as Array<[string, RequestInit]>)
+      .filter(
+        ([url]) => new URL(url).pathname === contract.slackChannelPoll.channelReaderClaim.path
+      )
+      .map(([url, init]) => ({
+        method: String(init.method),
+        path: new URL(url).pathname,
+        body: JSON.parse(String(init.body)) as Record<string, unknown>,
+      }))
+    // Witness: one claim request per channel, in poll order: by medium
+    // (telegram, slack, teams), then in the configured channel order.
+    expect(claims).toHaveLength(4)
+    expect(claims[2]).toEqual(contract.slackChannelPoll.channelReaderClaim)
+    expect(claims.map(claim => claim.body)).toEqual([
+      {
+        medium: 'telegram',
+        providerChannelIds: ['chat-1'],
+        providerWorkspaceId: null,
+        hostRef: 'test-host',
+        limit: 10,
+      },
+      {
+        medium: 'slack',
+        providerChannelIds: [],
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-cc-second',
+        hostRef: 'test-host',
+        limit: 10,
+      },
+      {
+        medium: 'slack',
+        providerChannelIds: [],
+        providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-cc',
+        hostRef: 'test-host',
+        limit: 10,
+      },
+      {
+        medium: 'teams',
+        providerChannelIds: ['19:room-1@thread.tacv2'],
+        providerWorkspaceId: 'tenant-1',
+        hostRef: 'test-host',
+        limit: 10,
+      },
+    ])
+    expect(slackShared.connect).toHaveBeenCalledTimes(1)
   })
 })
