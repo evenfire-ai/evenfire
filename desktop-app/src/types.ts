@@ -1131,7 +1131,10 @@ export interface ChatDeleteFence {
 export interface ChatDeleteTombstone {
   chatId: string
   authorityScope: ChatAuthorityScope
-  /** ISO time the session catalog acknowledged the hide; absent while it is owed. */
+  /**
+   * ISO time the hide was settled: hidden by the catalog or rejected, including
+   * an `invalid_item` main refused before sending. Absent while it is owed.
+   */
   serverHiddenAt?: string
   /** Rejection code the catalog (or main's pre-check) returned for this hide. */
   serverHideRejected?: CatalogHideRejectionCode
