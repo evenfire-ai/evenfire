@@ -11,6 +11,7 @@ import {
   UserRestorationError,
   findNewestQualifyingRestore,
   findQualifyingRestore,
+  hasPendingQualifyingRestore,
   restoreRemovedMember,
 } from '../directory/userRestoration.js'
 
@@ -225,37 +226,6 @@ type SignInAttempt = Readonly<{
 type QualifyingRestore = Readonly<{ id: string; invitationId: string }>
 
 /**
- * Whether a pending restore record of this removed member qualifies (spec
- * §5.6), read without a lock: the record is bound to the row's current
- * lifecycle_version, and its invitation is a pending, unexpired member
- * invitation to the stored address; with `invitationId`, that invitation.
- * The same conditions findQualifyingRestore then checks under its locks.
- */
-async function pendingRestoreQualifies(
-  db: Query,
-  user: LockedUser,
-  invitationId: string | null
-): Promise<boolean> {
-  const result = await db.query(
-    `SELECT 1
-       FROM user_restoration_operations r
-       JOIN invitations i ON i.id = r.invitation_id
-      WHERE r.target_user_id = $1::uuid
-        AND r.via = 'invitation'
-        AND r.status = 'pending'
-        AND r.retired_lifecycle_version = $2::bigint
-        AND ($4::uuid IS NULL OR r.invitation_id = $4::uuid)
-        AND i.purpose = 'member_invitation'
-        AND i.status = 'pending'
-        AND i.expires_at > now()
-        AND lower(i.email) = lower($3)
-      LIMIT 1`,
-    [user.id, String(user.lifecycle_version), user.email, invitationId]
-  )
-  return (result.rowCount ?? 0) > 0
-}
-
-/**
  * The restore a Control admin confirmed that this attempt may complete for a
  * removed member, whose row the caller holds locked (spec §5.6). Eligibility
  * has already run, and the claim must be a verified email. From the
@@ -284,8 +254,8 @@ async function confirmedRestore(
     if (guest || !oidcMailboxProof(proof) || claimEmail === undefined) return null
     if (claimEmail.toLowerCase() !== user.email.toLowerCase()) return null
   }
-  if (!(await pendingRestoreQualifies(db, user, invitationId))) return null
   const member = { userId: user.id, lifecycleVersion: user.lifecycle_version, email: user.email }
+  if (!(await hasPendingQualifyingRestore(db, { ...member, invitationId }))) return null
   const qualifying =
     invitationId === null
       ? await findNewestQualifyingRestore(db, member)

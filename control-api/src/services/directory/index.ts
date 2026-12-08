@@ -22,6 +22,7 @@ export type {
 export {
   findNewestQualifyingRestore,
   findQualifyingRestore,
+  hasPendingQualifyingRestore,
   insertPendingInvitationRestore,
   listRemovedMembers,
   restoreRemovedMember,

@@ -335,6 +335,49 @@ type QualifyingRecord = {
 }
 
 /**
+ * The bound values of a qualifying-restore predicate, each as SQL text (a
+ * placeholder with its cast), never user input.
+ */
+type QualifyingRestoreBinds = { userId: string; lifecycleVersion: string; email: string }
+
+/*
+ * The qualifying-restore predicate (spec §5.6), defined once. It has three
+ * parts, one per row, so the locked lookup can take the rows one at a time
+ * in lock order while the unlocked lookups test all three at once. `alias`
+ * is the table name or alias, never user input.
+ */
+
+/** The member: retired, at the bound version, with the bound address. */
+function qualifyingUserSql(alias: string, binds: QualifyingRestoreBinds): string {
+  return `${alias}.id = ${binds.userId}
+        AND ${alias}.lifecycle_state = 'retired'
+        AND ${alias}.lifecycle_version = ${binds.lifecycleVersion}
+        AND lower(${alias}.email) = lower(${binds.email})`
+}
+
+/** The restore invitation: a pending, unexpired member invitation to the address. */
+function qualifyingInvitationSql(
+  alias: string,
+  binds: Pick<QualifyingRestoreBinds, 'email'>
+): string {
+  return `${alias}.purpose = 'member_invitation'
+        AND ${alias}.status = 'pending'
+        AND ${alias}.expires_at > now()
+        AND lower(${alias}.email) = lower(${binds.email})`
+}
+
+/** The record: a pending invitation restore of the member, bound to the version. */
+function qualifyingRecordSql(
+  alias: string,
+  binds: Pick<QualifyingRestoreBinds, 'userId' | 'lifecycleVersion'>
+): string {
+  return `${alias}.target_user_id = ${binds.userId}
+        AND ${alias}.via = 'invitation'
+        AND ${alias}.status = 'pending'
+        AND ${alias}.retired_lifecycle_version = ${binds.lifecycleVersion}`
+}
+
+/**
  * The pending restore record that qualifies for this retired user and
  * invitation (spec §5.6), or null. The caller holds the user row lock. The
  * invitation is locked next and the record last, the order the invitation
@@ -353,13 +396,11 @@ async function lockQualifyingRecord(
     recordId?: string
   }
 ): Promise<QualifyingRecord | null> {
+  const userBinds = { userId: '$1::uuid', lifecycleVersion: '$2::bigint', email: '$3' }
   const user = await db.query(
     `SELECT 1
        FROM users
-      WHERE id = $1::uuid
-        AND lifecycle_state = 'retired'
-        AND lifecycle_version = $2::bigint
-        AND lower(email) = lower($3)`,
+      WHERE ${qualifyingUserSql('users', userBinds)}`,
     [input.userId, input.lifecycleVersion, input.email]
   )
   if ((user.rowCount ?? 0) === 0) return null
@@ -367,14 +408,12 @@ async function lockQualifyingRecord(
     `SELECT id
        FROM invitations
       WHERE id = $1::uuid
-        AND purpose = 'member_invitation'
-        AND status = 'pending'
-        AND expires_at > now()
-        AND lower(email) = lower($2)
+        AND ${qualifyingInvitationSql('invitations', { email: '$2' })}
       FOR UPDATE`,
     [input.invitationId, input.email]
   )
   if ((invitation.rowCount ?? 0) === 0) return null
+  const recordBinds = { userId: '$2::uuid', lifecycleVersion: '$3::bigint' }
   const record = await db.query(
     `SELECT id::text AS id,
             invitation_id::text AS invitation_id,
@@ -383,10 +422,7 @@ async function lockQualifyingRecord(
             retired_lifecycle_version
        FROM user_restoration_operations
       WHERE invitation_id = $1::uuid
-        AND target_user_id = $2::uuid
-        AND via = 'invitation'
-        AND status = 'pending'
-        AND retired_lifecycle_version = $3::bigint
+        AND ${qualifyingRecordSql('user_restoration_operations', recordBinds)}
         AND ($4::uuid IS NULL OR id = $4::uuid)
       FOR UPDATE`,
     [input.invitationId, input.userId, input.lifecycleVersion, input.recordId ?? null]
@@ -652,6 +688,49 @@ function normalizeQualifyingQuery(input: QualifyingRestoreQuery) {
 }
 
 /**
+ * The invitations of this member's qualifying restores (spec §5.6), read
+ * without a lock, newest invitation first; with `invitationId`, only that
+ * invitation's.
+ */
+async function unlockedQualifyingInvitations(
+  db: Pick<DbClient, 'query'>,
+  query: ReturnType<typeof normalizeQualifyingQuery>,
+  invitationId: string | null
+): Promise<string[]> {
+  const binds = { userId: '$1::uuid', lifecycleVersion: '$2::bigint', email: '$3' }
+  const result = await db.query(
+    `SELECT r.invitation_id::text AS invitation_id
+       FROM user_restoration_operations r
+       JOIN users u ON u.id = r.target_user_id
+       JOIN invitations i ON i.id = r.invitation_id
+      WHERE ${qualifyingRecordSql('r', binds)}
+        AND ($4::uuid IS NULL OR r.invitation_id = $4::uuid)
+        AND ${qualifyingUserSql('u', binds)}
+        AND ${qualifyingInvitationSql('i', binds)}
+      ORDER BY i.created_at DESC, i.id DESC`,
+    [query.userId, query.lifecycleVersion, query.email, invitationId]
+  )
+  return (result.rows as Array<{ invitation_id: string }>).map(row => row.invitation_id)
+}
+
+/**
+ * Whether a pending restore of this removed member qualifies (spec §5.6),
+ * read without a lock; with `invitationId`, a restore of that invitation. A
+ * sign-in asks this first, so a refusal takes no invitation or record lock;
+ * `findQualifyingRestore` and `findNewestQualifyingRestore` then decide the
+ * same predicate under the locks.
+ */
+export async function hasPendingQualifyingRestore(
+  db: Pick<DbClient, 'query'>,
+  input: QualifyingRestoreQuery & { invitationId: string | null }
+): Promise<boolean> {
+  const query = normalizeQualifyingQuery(input)
+  const invitationId =
+    input.invitationId === null ? null : requireUuid(input.invitationId, 'invitationId')
+  return (await unlockedQualifyingInvitations(db, query, invitationId)).length > 0
+}
+
+/**
  * A pending restore record that qualifies for this retired user and
  * invitation (spec §5.6), locked FOR UPDATE; null otherwise.
  *
@@ -687,26 +766,8 @@ export async function findNewestQualifyingRestore(
   const query = normalizeQualifyingQuery(input)
   // Unlocked candidates, newest invitation first; each is then locked and
   // checked again in the invitation-then-record order.
-  const candidates = await db.query(
-    `SELECT r.invitation_id::text AS invitation_id
-       FROM user_restoration_operations r
-       JOIN invitations i ON i.id = r.invitation_id
-      WHERE r.target_user_id = $1::uuid
-        AND r.via = 'invitation'
-        AND r.status = 'pending'
-        AND r.retired_lifecycle_version = $2::bigint
-        AND i.purpose = 'member_invitation'
-        AND i.status = 'pending'
-        AND i.expires_at > now()
-        AND lower(i.email) = lower($3)
-      ORDER BY i.created_at DESC, i.id DESC`,
-    [query.userId, query.lifecycleVersion, query.email]
-  )
-  for (const candidate of candidates.rows as Array<{ invitation_id: string }>) {
-    const record = await lockQualifyingRecord(db, {
-      ...query,
-      invitationId: candidate.invitation_id,
-    })
+  for (const invitationId of await unlockedQualifyingInvitations(db, query, null)) {
+    const record = await lockQualifyingRecord(db, { ...query, invitationId })
     if (record) return { id: record.id, invitationId: record.invitationId }
   }
   return null
