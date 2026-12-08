@@ -254,6 +254,13 @@ export declare function parseIngestBatch(raw: unknown): { ok: true; batch: Parse
 
 export interface IngestResponseV1 {
   appliedThroughVersion: number
+  /**
+   * The highest version control-api knows for the Host within the current
+   * epoch: the larger of the highest live version it applied and the highest
+   * version among the snapshot rows it accepted. It can therefore exceed the
+   * watermark of the live batch being answered while a rebuild is running, so
+   * a value above that watermark alone does not prove the Host lost commits.
+   */
   lastAppliedVersion: number
 }
 export declare function buildIngestResponse(input: IngestResponseV1): IngestResponseV1
