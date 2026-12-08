@@ -34,6 +34,9 @@ import { defaultSettingsProps, makeAuthValue } from './__fixtures__/settingsPage
  * - S1/S5: a stored field the user did not change is the same before and after
  *   the PUT, even when the held copy is stale (another surface changed it);
  * - S2: a stored `false` (or no row) becomes `true` only with the marker.
+ * Checked on every medium pick:
+ * - S-e: the select shows the medium the user picked, so a Save never sends
+ *   a medium the user did not pick (a Teams pick is never saved as `null`).
  * Checked at rest:
  * - L2: after a successful Save the form shows the saved answer and offers no
  *   Save;
@@ -296,6 +299,9 @@ class SetMediumDraft implements Cmd {
     await act(async () => {
       fireEvent.change(select, { target: { value: this.medium ?? '' } })
     })
+    if (draftMedium(w) !== this.medium) {
+      w.violations.push(`S-e: picked ${this.medium}, the select shows ${draftMedium(w)}`)
+    }
   }
   toString() {
     return `SetMediumDraft(${this.medium})`
@@ -564,7 +570,7 @@ describe('SettingsPage channel preference Save (model)', () => {
   })
 
   it.each(Object.entries(EXAMPLES))(
-    'example %s holds S1, S2, S3, S5, L2 and Q1 at rest',
+    'example %s holds S1, S2, S3, S5, S-e, L2 and Q1 at rest',
     async (_name, [stored, commands]) => {
       const w = await mountWorld(exampleScheduler(), stored)
       try {
@@ -580,7 +586,7 @@ describe('SettingsPage channel preference Save (model)', () => {
   )
 
   it(
-    'generated edits, Saves, external writes and failures hold S1, S2, S3, S5, L2 and Q1',
+    'generated edits, Saves, external writes and failures hold S1, S2, S3, S5, S-e, L2 and Q1',
     async () => {
       const before = { ...totals }
       await fc.assert(
