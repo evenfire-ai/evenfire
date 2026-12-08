@@ -514,7 +514,9 @@ it('S-18: the row leaves the list while its delete fence is captured, so Cancel 
   const dialog = await screen.findByRole('dialog', { name: 'Delete session?' })
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-  expect(document.activeElement).toBe(screen.getByTestId('nav-chat'))
+  // Focus returns in ConfirmDialog's effect cleanup, after the commit that
+  // removes the dialog.
+  await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('nav-chat')))
 })
 
 it('S-19: Cancel returns focus to the Delete button that was pressed, even if focus moved while the fence was captured', async () => {
@@ -530,6 +532,7 @@ it('S-19: Cancel returns focus to the Delete button that was pressed, even if fo
   fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))
   await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
   expect(opener.isConnected).toBe(true)
-  expect(document.activeElement).toBe(opener)
+  // As above, focus returns after the commit that removes the dialog.
+  await waitFor(() => expect(document.activeElement).toBe(opener))
   expect(opener.getAttribute('aria-label')).toBe('Delete New Chat (agent-x · chat-2)')
 })
