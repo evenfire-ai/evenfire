@@ -416,7 +416,10 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       }
       const answer = await w.requestWake(agentRef, { fresh: true, reason: 'availability' })
       if (!stillOurs()) return 'stale_drop'
-      // The hold already governs the entry.
+      // The hold already governs the entry. Defensive: the only wake-aware
+      // caller's relevance (isOpeningActive) already fails on a held host, so
+      // its run ends in fetchWithRetry or stillOurs() before reaching here;
+      // this covers a caller whose relevance does not include the hold.
       if (answer.result === 'held') return 'noop'
       // Re-read the phase instead of comparing attempts: this very request
       // bumps the attempt, and another opening may have armed the wake meanwhile.

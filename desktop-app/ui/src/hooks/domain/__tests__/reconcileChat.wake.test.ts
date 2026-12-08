@@ -419,7 +419,29 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('a held host makes the idle branch a noop without a wake request', async () => {
+  it('a host held during the read ends the opening without a wake request or offline (relevance as the controller passes it)', async () => {
+    let held = false
+    const t = setup({
+      load: async () => {
+        held = true
+        throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+      },
+      blocked: () => held,
+    })
+    const result = await t.reconcile.detailed(KEY, {
+      reason: 'switch_to_chat',
+      wakeAware: true,
+      opening: opening(),
+      // useAgentChatController's isOpeningActive starts with !isHostAccessBlocked.
+      isRelevant: () => !held,
+    })
+    expect(result.outcome).toBe('noop')
+    expect(t.wakeHost).not.toHaveBeenCalled()
+    expect(t.fsm.getState(KEY)?.phase).not.toBe('offline')
+    t.store.dispose()
+  })
+
+  it('defensive: a caller whose relevance ignores the hold gets a noop, still without a wake request', async () => {
     let held = false
     const t = setup({
       load: async () => {
