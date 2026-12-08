@@ -94,6 +94,8 @@ describe('AppService.getHostModels', () => {
     // R2 new-chat composer: the model LIST is host-level, so a brand-new chat with
     // no id still resolves the list. The empty chatId flows through; the client
     // omits the `?chatId=` query so the server returns `sessionModel: null`.
+    // The composer reads it on mount and on every window focus, which are not
+    // gestures that may wake the host: the token carries no wake scope.
     const { service, issueRpcTokenForHostRefs, rpcClient } = modelService()
     rpcClient.getHostModels.mockResolvedValue({
       provider: 'claude',
@@ -106,10 +108,7 @@ describe('AppService.getHostModels', () => {
     const result = await service.getHostModels('chatllm', '')
 
     expect(result?.sessionModel).toBeNull()
-    expect(issueRpcTokenForHostRefs).toHaveBeenCalledWith(
-      ['host:session:read', 'host:wake:write'],
-      ['chatllm']
-    )
+    expect(issueRpcTokenForHostRefs).toHaveBeenCalledWith(['host:session:read'], ['chatllm'])
     expect(rpcClient.getHostModels).toHaveBeenCalledWith('rpc-token', 'chatllm', '')
   })
 })

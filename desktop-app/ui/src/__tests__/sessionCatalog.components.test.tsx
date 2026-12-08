@@ -89,6 +89,32 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     expect(wakeCalls(bridge).map(([agentRef]) => agentRef)).toEqual([A])
   })
 
+  it('the composer without a chat reads the model list chat-less on boot and on focus; a chat reads it with the chat', async () => {
+    // Main issues a wake-capable token for the model read only when it names a
+    // chat (appService.hostModels.test.ts); here the renderer side of that
+    // contract: no gesture-free read names one, and no wake request leaves.
+    const bridge = installShellBridge()
+    const modelReads = () => bridge.rpc.getHostModels.mock.calls as Array<[string, string]>
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+    await waitFor(() => expect(modelReads()).toContainEqual([A, '']))
+    expect(recorder.vm?.activeChatId).toBeNull()
+
+    const bootReads = modelReads().length
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await settle()
+    expect(modelReads().length, 'the focus refresh re-reads the list').toBeGreaterThan(bootReads)
+    expect(modelReads().every(([, chatId]) => chatId === '')).toBe(true)
+    expect(wakeCalls(bridge)).toEqual([])
+
+    // Positive witness: an opened chat reads the list with its id.
+    clickSidebarRow(A, X)
+    await waitFor(() => expect(recorder.vm?.activeChatId).toBe(X))
+    await waitFor(() => expect(modelReads()).toContainEqual([A, X]))
+  })
+
   it('a hold that clears the selection makes ChatPage re-pick the host without waking it (A3-50)', async () => {
     const bridge = installShellBridge()
     await bootApp()

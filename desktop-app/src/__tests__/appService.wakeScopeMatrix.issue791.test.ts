@@ -203,6 +203,15 @@ describe('issue #791 — streams and observability reads never request host:wake
     expect(firstScope(issueRpcTokenForHostRefs)).toEqual(['host:activity:read'])
   })
 
+  it('getHostModels without a chat stays host:session:read only', async () => {
+    const { service, issueRpcTokenForHostRefs } = scopeHarness()
+    await service.getHostModels('chatllm', '', ['chatllm'])
+    for (const call of issueRpcTokenForHostRefs.mock.calls) {
+      expect(call[0]).not.toContain(WAKE)
+    }
+    expect(firstScope(issueRpcTokenForHostRefs)).toEqual(['host:session:read'])
+  })
+
   it('startHostStatusStream connect stays host:status:read only', async () => {
     const { service, issueRpcTokenForHostRefs } = scopeHarness()
     service.startHostStatusStream('s-status', 7, 'chatllm', ['chatllm'], () => {})

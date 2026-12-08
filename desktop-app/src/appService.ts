@@ -233,7 +233,8 @@ async function openExternalDataUrl(
  *   - `model`: writing the per-session selection (POST /model) is gated by the
  *     dedicated write scope (the swap's blast radius is the caller's own
  *     session); wake is added so selecting a model on a suspended Host brings it
- *     up. Reading the model list (GET /models) rides the `session` family.
+ *     up. Reading the model list (GET /models) of a chat rides the `session`
+ *     family; without a chat it rides the observability `models` entry instead.
  *   - `approval`: the tool-call surface only (approveToolCall/denyToolCall).
  *     `decideWorkflowApproval` (`host:workflow-approval:decide`) is a separate
  *     surface and is intentionally NOT in this matrix.
@@ -255,9 +256,13 @@ const HOST_FINITE_OPERATION_SCOPES: Record<
  * stay suspended under polling/streaming, or observability would defeat
  * scale-to-zero. The negative scope tests assert no entry here carries wake.
  */
-const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity', RpcScope[]> = {
+const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity' | 'models', RpcScope[]> = {
   status: ['host:status:read'],
   activity: ['host:activity:read'],
+  // The model list read with no chat: the composer of an agent without a chat
+  // loads it on mount and on every window focus, neither of which is a user
+  // gesture that may wake the host. A suspended host answers it with an error.
+  models: ['host:session:read'],
 }
 
 // Named views onto the matrices so existing call sites stay byte-identical.
@@ -6159,8 +6164,9 @@ export class AppService {
 
   /**
    * Lists the models selectable for a host's active provider plus the current
-   * per-session selection (R2). Uses the same `host:session:read` scope and
-   * token issuance as {@link getContextBreakdown}. Returns `null` when the host
+   * per-session selection (R2). With a chat it uses the same wake-capable
+   * session scope as {@link getContextBreakdown}; without one it only reads, so
+   * a suspended host stays down. Returns `null` when the host
    * predates the endpoint (404/501) so the UI hides the selector (R2.6 compat).
    */
   async getHostModels(
@@ -6178,7 +6184,8 @@ export class AppService {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
+    const scopes = targetChatId ? HOST_SESSION_SCOPES : HOST_OBSERVABILITY_SCOPES.models
+    const rpc = await this.issueRpcTokenForHostRefs(scopes, effectiveHostRefs)
     try {
       return await this.rpcClient.getHostModels(rpc.token, targetHostRef, targetChatId)
     } catch (error) {
