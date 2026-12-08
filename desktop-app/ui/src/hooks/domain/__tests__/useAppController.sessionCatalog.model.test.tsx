@@ -33,6 +33,18 @@
  * - K1 (no `rpc:listSessions` ever; no wake from list commands) and K3 (head
  *   spacing per feed, nothing inside Retry-After, one tail per `loadMore`).
  *
+ * Hide sync (F5): deletions (E5) through the real controller, a hide made on
+ * another device, and failing hides (429, 5xx, 400). `fc.scheduler()` also
+ * owns `chat:delete` (H7), the unacknowledged listing, the hide POST (H8) and
+ * the ack (H9). Deleted chats leave the model's lists from the moment storage
+ * answers. Invariants:
+ * - S2 per publication and at rest: a chat whose delete resolved is never
+ *   visible again in either list;
+ * - S5 per ack: the ack's identity is the one main is bound to;
+ * - L3 after `FinalHead` (when no 400 back-off may still be open): every
+ *   tombstone of the user is acknowledged, and every one the catalog did not
+ *   reject is hidden there.
+ *
  * Seed: LIST_MODEL_SEED (fixed default), LIST_MODEL_PATH to replay one run,
  * LIST_MODEL_RUNS (default below) for the run count.
  */
@@ -46,6 +58,9 @@ import { RpcProxyClient } from '../../../../../src/rpcProxyClient'
 import type {
   ApprovalDecisionResult,
   CatalogSessionsQuery,
+  ChatAuthorityScope,
+  ChatDeleteFence,
+  ChatTombstoneAck,
   SessionMessagesResult,
 } from '../../../../../src/types'
 import type { CatalogFeeds } from '../catalogFeeds'
@@ -61,6 +76,9 @@ import { serverSessionMessages } from './__fixtures__/catalogFixtures'
 import {
   type FakeCatalogServer,
   createFakeCatalogServer,
+  hideBadRequest,
+  hideRateLimited,
+  hideServerError,
   invalidCursor,
   rateLimited,
   serverError,
@@ -86,6 +104,12 @@ const PAST_COOLDOWN_MS = 31_000
 const PAST_EVERY_WINDOW_MS = 6 * MINUTE
 const HEAD_COOLDOWN_MS = 30_000
 const RETRY_AFTER_S = 10
+/** The identity another device hides with: the catalog keys hidden keys by user only. */
+const HIDE_OWNER: ChatAuthorityScope = {
+  environmentKey: 'other-device',
+  userId: 'user',
+  teamId: null,
+}
 /** The OAuth completion buffer keeps a completion this long. */
 const OAUTH_BUFFER_TTL_MS = 45_000
 
@@ -332,9 +356,22 @@ type Real = {
     longCursor: Error
     revoked: Error
     notPending: ApprovalDecisionResult
+    hideRateLimit: Error
+    hideServer: Error
+    hideBadRequest: Error
   }
   /** K7: transcript reads and wakes when the completion fired, checked at the first decide. */
   k7: { loads: number; wakes: number; checked: boolean }
+  /** Chats whose `chat:delete` resolved (H7): out of every list from then on (S2). */
+  deleted: Set<string>
+  /** The next hide POST fails this way. */
+  hideFault: null | 'rateLimit' | 'server' | 'badRequest'
+  /** A 400 was injected: its back-off (1 min… 1 h) may outlast `FinalHead` (L3 condition). */
+  hideBackoff: boolean
+  /** A hide failed: only a later trigger (`online`, a timer) may resend it. */
+  hideFaulted: boolean
+  /** End of the Retry-After of a hide answered with 429: no hide POST before it. */
+  hideRetryUntil: number
 }
 
 function view(real: Real) {
@@ -639,7 +676,9 @@ function expectedFeed(real: Real, agent: string | null): Row[] {
       candidates.push({ agent: chatAgent, chatId, at: Number.isFinite(at) ? at : (entry?.at ?? 0) })
     }
   }
-  return [...page, ...candidates].filter(r => visibleToModel(real, r.agent)).sort(byActivity)
+  return [...page, ...candidates]
+    .filter(r => visibleToModel(real, r.agent) && !real.deleted.has(`${r.agent}:${r.chatId}`))
+    .sort(byActivity)
 }
 
 function checkL1(
@@ -749,6 +788,10 @@ function checkAtRest(real: Real) {
     ...(v.selectedAgent ? v.chatList.map(s => ({ agent: v.selectedAgent!, chatId: s.id })) : []),
   ]
   for (const row of lists) {
+    // S2: a chat deleted in storage never shows again.
+    if (real.deleted.has(`${row.agent}:${row.chatId}`)) {
+      violation(real, 'S2', `${row.agent}:${row.chatId} is visible after its delete resolved`)
+    }
     // S1: access and scope of every visible row.
     if (!(real.agentNames as string[]).includes(row.agent)) {
       violation(real, 'S1', `${row.agent}:${row.chatId} is out of the agent list`)
@@ -1337,6 +1380,81 @@ class RateLimitNext extends Step {
   }
 }
 
+/** E5: delete a chat the `all` list shows, through the confirmation's two steps. */
+class DeleteChat extends Step {
+  /** Deleting the open chat opens another one, or creates one. */
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `delete(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const rows = view(real).latestChatSessions
+    if (rows.length === 0) return
+    const row = rows[this.pick % rows.length]!
+    const start = async () => {
+      const deletion = await view(real).captureChatDeleteFence(row.agentRef)
+      return view(real).handleDeleteChatForAgent(row.agentRef, row.id, deletion)
+    }
+    if (this.after === 'rest') {
+      await gesture(real, start)
+      return
+    }
+    // Left in flight: the next commands land inside H7, H8 or H9.
+    act(() => {
+      void start().catch(() => undefined)
+    })
+  }
+}
+
+/** Another device of the user hides a session: it leaves the catalog of every team. */
+class HideElsewhere extends Step {
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `hideElsewhere(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const rows = real.servers[currentServerTeam(real)].rows()
+    if (rows.length === 0) return
+    const row = rows[this.pick % rows.length]!
+    for (const server of Object.values(real.servers)) {
+      await server.hideSessions(HIDE_OWNER, HIDE_OWNER, [
+        { agent: row.hostRef, chatId: row.chatId },
+      ])
+    }
+    debug(`  hidden elsewhere ${row.hostRef}:${row.chatId}`)
+    count('hidden elsewhere')
+  }
+}
+
+/** The next hide POST fails: 429 (Retry-After), 5xx, or a 400 of the whole batch. */
+class FailNextHide extends Step {
+  constructor(
+    readonly kind: 'rateLimit' | 'server' | 'badRequest',
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `failNextHide(${this.kind})`
+  }
+  async apply(real: Real) {
+    real.hideFault = this.kind
+  }
+}
+
 class AdvanceClock extends Step {
   constructor(
     readonly ms: number,
@@ -1372,6 +1490,7 @@ class Restart extends Step {
     real.holdAt.clear()
     // The rate-limit window is renderer state: a new renderer does not know it.
     real.retryUntil = 0
+    real.hideRetryUntil = 0
     real.completions = []
     real.expectedDecides = []
     real.app = renderAppController()
@@ -1426,6 +1545,7 @@ function clearFaults(real: Real) {
   real.rejectNextTail = false
   real.staleNextTail = false
   real.longNextCursor = false
+  real.hideFault = null
 }
 
 /** A head nothing races, then L1. */
@@ -1443,6 +1563,18 @@ async function finalHead(real: Real) {
   await drain(real)
   real.clock.offset += PAST_EVERY_WINDOW_MS
   const activeAtHead = activeKey(real)
+  // L3 holds from the triggers the run already had (deletes, scope entries,
+  // the final pass of a trigger that met a hide in flight); only a failed hide
+  // needs one more.
+  if (!real.hideFaulted) {
+    await checkL3(real)
+    assertClean(real)
+  }
+  // Connectivity is back: a hide that failed with a 5xx goes again (C8).
+  act(() => {
+    window.dispatchEvent(new Event('online'))
+  })
+  await drain(real)
   act(() => {
     window.dispatchEvent(new Event('focus'))
   })
@@ -1452,6 +1584,8 @@ async function finalHead(real: Real) {
   checkAtRest(real)
   assertClean(real)
   checkL1(real, { all: true, agent: true }, activeAtHead)
+  await checkL3(real)
+  assertClean(real)
   const v = view(real)
   count('finalHead')
   count('finalHead rows(all)', v.latestChatSessions.length)
@@ -1465,6 +1599,35 @@ async function finalHead(real: Real) {
     'catalogConnect entries',
     Object.values(probe.fsm?.getSnapshot() ?? {}).filter(e => e.catalogConnect).length
   )
+}
+
+/**
+ * L3: with the catalog reachable and no 400 back-off open, every tombstone of
+ * the user is acknowledged, and every one the catalog did not reject is hidden.
+ */
+async function checkL3(real: Real) {
+  if (real.hideBackoff) return
+  const bound = real.clerum.boundIdentity()
+  if (!bound) return
+  const hidden = new Set(Object.values(real.servers).flatMap(server => server.hiddenKeys()))
+  for (const agent of [A, B, C]) {
+    const index = await real.clerum.readIndex(agent)
+    for (const tombstone of index.deletedChatTombstones ?? []) {
+      if (
+        tombstone.authorityScope.environmentKey !== bound.environmentKey ||
+        tombstone.authorityScope.userId !== bound.userId
+      ) {
+        continue
+      }
+      const key = `${agent}:${tombstone.chatId}`
+      count('L3 tombstones')
+      if (typeof tombstone.serverHiddenAt !== 'string') {
+        violation(real, 'L3', `${key} is not acknowledged after the final head`)
+      } else if (tombstone.serverHideRejected === undefined && !hidden.has(key)) {
+        violation(real, 'L3', `${key} is acknowledged but the catalog does not hide it`)
+      }
+    }
+  }
 }
 
 const agentArb = fc.constantFrom<Agent>(A, B, C)
@@ -1532,6 +1695,16 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   ),
   settleArb.map(after => new ResolveOpenRemotely(after)),
   settleArb.map(after => new FailNextHead(after)),
+  ...[1, 2, 3].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteChat(pick, after))
+  ),
+  fc.tuple(pickArb, settleArb).map(([pick, after]) => new HideElsewhere(pick, after)),
+  fc
+    .tuple(
+      fc.constantFrom<'rateLimit' | 'server' | 'badRequest'>('rateLimit', 'server', 'badRequest'),
+      settleArb
+    )
+    .map(([kind, after]) => new FailNextHide(kind, after)),
   settleArb.map(after => new RateLimitNext(after)),
   ...[1, 2].map(() =>
     fc
@@ -1718,6 +1891,11 @@ async function setup(
     decided: [],
     failures,
     k7: { loads: 0, wakes: 0, checked: true },
+    deleted: new Set(),
+    hideFault: null,
+    hideBackoff: false,
+    hideFaulted: false,
+    hideRetryUntil: 0,
   } as unknown as Real
 
   const original = handle.refreshCatalog.getMockImplementation() as () => Promise<unknown>
@@ -1729,6 +1907,10 @@ async function setup(
   probe.onPublish = publication => {
     // S1: a page that left before a hold brings no row of that host, even once released.
     for (const item of publication.items) {
+      // S2: no page published after a delete resolved carries the chat.
+      if (real.deleted.has(`${item.agent}:${item.chatId}`)) {
+        violation(real, 'S2', `${item.agent}:${item.chatId} published after its delete resolved`)
+      }
       // A publication is filtered with the authority of the moment it publishes.
       if (view(real).isHostAccessBlocked(item.agent)) {
         violation(real, 'S1', `${item.agent}:${item.chatId} published while its host is held`)
@@ -1880,6 +2062,74 @@ async function setup(
     return storeTombstones()
   })
 
+  // H7: the delete reaches storage when the scheduler says so, so reads that
+  // race it (a release's head, a team switch's listing) can land before the
+  // tombstone is saved.
+  const storeDelete = clerum.chat.delete.getMockImplementation()!
+  const scheduledDelete = (agentRef: string, chatId: string, fence: ChatDeleteFence) =>
+    scheduler
+      .schedule(Promise.resolve(), `deleteChat ${agentRef}:${chatId}`)
+      .then(() => storeDelete(agentRef, chatId, fence) as Promise<unknown>)
+  // H8, H9 and the unacknowledged listing. The catalog hides per user, so a
+  // hide reaches the catalog of every team.
+  const storeUnacked = clerum.chat.listUnackedTombstones.getMockImplementation()!
+  const scheduledUnacked = scheduler.scheduleFunction(function listUnackedTombstones(
+    scope: ChatAuthorityScope
+  ) {
+    return storeUnacked(scope) as Promise<unknown>
+  })
+  const storeAck = clerum.chat.ackTombstones.getMockImplementation()!
+  const scheduledAck = scheduler.scheduleFunction(function ackTombstones(
+    scope: ChatAuthorityScope,
+    acks: ChatTombstoneAck[]
+  ) {
+    // S5: an ack is written only for the identity main is bound to.
+    const bound = clerum.boundIdentity()
+    if (!bound || bound.environmentKey !== scope.environmentKey || bound.userId !== scope.userId) {
+      violation(real, 'S5', `an ack for ${scope.userId} while main is bound to ${bound?.userId}`)
+    }
+    count('acks', acks.length)
+    count('acks rejected', acks.filter(ack => ack.rejectedCode !== undefined).length)
+    return storeAck(scope, acks) as Promise<unknown>
+  })
+  const scheduledHide = scheduler.scheduleFunction(function hideSessions(
+    scope: ChatAuthorityScope,
+    items: unknown[]
+  ) {
+    const fault = real.hideFault
+    real.hideFault = null
+    const server = real.servers[real.serverTeam]
+    // K3 for hides: nothing inside the user's Retry-After window.
+    if (now() < real.hideRetryUntil) violation(real, 'K3', 'a hide POST inside its Retry-After')
+    if (fault !== null) {
+      real.hideFaulted = true
+      if (fault === 'badRequest') real.hideBackoff = true
+      if (fault === 'rateLimit') {
+        real.hideRetryUntil = Math.max(real.hideRetryUntil, now() + RETRY_AFTER_S * 1000)
+      }
+      server.failNextHides(
+        fault === 'rateLimit'
+          ? failures.hideRateLimit
+          : fault === 'server'
+            ? failures.hideServer
+            : failures.hideBadRequest
+      )
+    }
+    const answer = server.hideSessions(clerum.boundIdentity(), scope, items)
+    count(fault ? `hide posts (${fault})` : 'hide posts')
+    void answer.then(
+      () => {
+        for (const other of Object.values(real.servers)) {
+          if (other === server) continue
+          other.hideWhere(row => server.hiddenKeys().includes(`${row.hostRef}:${row.chatId}`))
+        }
+      },
+      () => undefined
+    )
+    debug(`  hide ${items.length}${fault ? ` (${fault})` : ''} at=${now()}`)
+    return answer
+  })
+
   // The team the catalog answers for moves with the session's team.
   const switchSession = handle.switchTeam.getMockImplementation() as (
     teamId: string
@@ -1956,6 +2206,24 @@ async function setup(
   clerum.rpc.loadSessionMessages.mockImplementation(scheduledLoad)
   clerum.chat.getIndex.mockImplementation(scheduledIndex)
   clerum.chat.listTombstones.mockImplementation(scheduledTombstones)
+  clerum.chat.delete.mockImplementation(
+    (agentRef: string, chatId: string, fence: ChatDeleteFence) => {
+      const answered = scheduledDelete(agentRef, chatId, fence)
+      // Registered before the controller awaits it: the model knows first.
+      answered.then(
+        () => {
+          real.deleted.add(`${agentRef}:${chatId}`)
+          count('deletes resolved')
+          debug(`  deleted ${agentRef}:${chatId}`)
+        },
+        () => undefined
+      )
+      return answered
+    }
+  )
+  clerum.chat.listUnackedTombstones.mockImplementation(scheduledUnacked)
+  clerum.chat.ackTombstones.mockImplementation(scheduledAck)
+  clerum.catalog.hideSessions.mockImplementation(scheduledHide)
   // K1: booting on the chat route wakes nothing.
   if (clerum.rpc.wakeHost.mock.calls.length > 0) violation(real, 'K1', 'boot sent a wake')
   real.atRest = true
@@ -1970,6 +2238,9 @@ async function producedFailures(): Promise<Real['failures']> {
     cursor: await invalidCursor(),
     longCursor: await longCursorRejection(),
     revoked: await ipcHostAccessRevoked('rpc:renameSession'),
+    hideRateLimit: await hideRateLimited(String(RETRY_AFTER_S)),
+    hideServer: await hideServerError(),
+    hideBadRequest: await hideBadRequest(),
     notPending: await hostApproveAnswer(
       new Response(JSON.stringify({ success: false, error: 'No pending approval for request' }), {
         status: 200,

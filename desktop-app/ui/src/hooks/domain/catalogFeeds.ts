@@ -184,6 +184,7 @@ export interface CatalogFeeds {
   applyTitle: (agent: string, chatId: string, title: string) => void
   markUnread: (agent: string, chatId: string) => void
   clearUnread: (agent: string, chatId: string) => void
+  /** A chat deleted here: out of every feed and into the scope's tombstone mask. */
   removeRow: (agent: string, chatId: string) => void
   /** A revoked host: its rows leave every feed until a head brings them back. */
   hideAgent: (agent: string) => void
@@ -1048,6 +1049,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
 
   const removeRow: CatalogFeeds['removeRow'] = (agent, chatId) => {
     if (disposed) return
+    mask.tombstones.add(`${agent}:${chatId}`)
     for (const feed of feedsOf(agent)) {
       feed.rows = feed.rows.filter(row => row.agent !== agent || row.chatId !== chatId)
     }

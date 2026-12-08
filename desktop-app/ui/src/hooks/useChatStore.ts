@@ -7,6 +7,7 @@ import type {
   ChatCreateOptions,
   ChatDeleteFence,
   ChatMessage,
+  ChatTombstoneAck,
   ReplaceChatMessagesOptions,
   SessionMessagesQuery,
 } from '../../../src/types'
@@ -157,6 +158,15 @@ export function useChatStore() {
   )
   const getIndex = useCallback((agentRef: string) => window.clerum.chat.getIndex(agentRef), [])
   const listTombstones = useCallback(() => window.clerum.chat.listTombstones(), [])
+  const listUnackedTombstones = useCallback(
+    (scope: ChatAuthorityScope) => window.clerum.chat.listUnackedTombstones(scope),
+    []
+  )
+  const ackTombstones = useCallback(
+    (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
+      window.clerum.chat.ackTombstones(scope, acks),
+    []
+  )
 
   const listCatalogSessions = useCallback(
     (query: CatalogSessionsQuery = {}) => listCatalogSessionsPage(query),
@@ -261,6 +271,8 @@ export function useChatStore() {
     setLastActive,
     getIndex,
     listTombstones,
+    listUnackedTombstones,
+    ackTombstones,
     listCatalogSessions,
     hideCatalogSessions,
     loadSessionMessages,

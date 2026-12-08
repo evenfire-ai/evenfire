@@ -8,6 +8,7 @@ import type {
   ChatDeleteFence,
   ChatIndex,
   ChatMessage,
+  ChatTombstoneAck,
   ReplaceChatMessagesOptions,
   WakeHostResult,
 } from '../../../../../../src/types'
@@ -59,10 +60,13 @@ interface ChatMock {
   setLastActive: Fn
   getIndex: Fn
   listTombstones: Fn
+  listUnackedTombstones: Fn
+  ackTombstones: Fn
 }
 
 interface CatalogMock {
   listSessions: Fn
+  hideSessions: Fn
 }
 
 interface RpcMock {
@@ -101,6 +105,13 @@ export interface MockClerum {
   hasActivityHandler: (hostRef: string) => boolean
   /** What the real store holds for one chat, read straight from it. */
   persistedMessages: (agentRef: string, chatId: string) => Promise<Array<Record<string, unknown>>>
+  /**
+   * Binds main's identity, as a login does: the store's scope and the identity
+   * `catalog:hideSessions` checks a batch against. A delete binds it as well.
+   */
+  bindIdentity: (scope: ChatAuthorityScope) => void
+  /** The identity main is bound to, or null before the first bind. */
+  boundIdentity: () => ChatAuthorityScope | null
   /** The index a real ChatStore read produces for one agent. */
   readIndex: (agentRef: string) => Promise<ChatIndex>
   /** Persist selection through the same producer used by chat:setLastActive. */
@@ -128,6 +139,11 @@ export function installMockClerum(): MockClerum {
   }
   const storeDir = mkdtempSync(join(root, 'store-'))
   const store = new ChatStore(storeDir)
+  let boundScope: ChatAuthorityScope | null = null
+  const bindIdentity = (scope: ChatAuthorityScope) => {
+    boundScope = scope
+    store.setAuthorityScope(scope)
+  }
 
   const chat = {
     list: vi.fn(async () => []),
@@ -145,7 +161,7 @@ export function installMockClerum(): MockClerum {
     // `chat:delete` hands the fence's scope to the store once main has matched
     // it against the current authority; the store holds that same scope.
     delete: vi.fn((agentRef: string, chatId: string, fence: ChatDeleteFence) => {
-      store.setAuthorityScope(fence.authorityScope)
+      bindIdentity(fence.authorityScope)
       return store.deleteChat(agentRef, chatId, fence.authorityScope)
     }),
     loadMessages: vi.fn((agentRef: string, chatId: string, limit?: number, offset?: number) =>
@@ -185,11 +201,18 @@ export function installMockClerum(): MockClerum {
         throw error
       }
     }),
+    listUnackedTombstones: vi.fn((scope: ChatAuthorityScope) => store.listUnackedTombstones(scope)),
+    ackTombstones: vi.fn((scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
+      store.ackTombstones(scope, acks)
+    ),
   }
 
   const catalogServer = createFakeCatalogServer()
   const catalog = {
     listSessions: vi.fn(catalogServer.listSessions),
+    hideSessions: vi.fn((scope: ChatAuthorityScope, items: unknown[]) =>
+      catalogServer.hideSessions(boundScope, scope, items)
+    ),
   }
 
   const rpc = {
@@ -254,6 +277,8 @@ export function installMockClerum(): MockClerum {
     hasActivityHandler: (hostRef: string) => activityHandlers.has(hostRef),
     persistedMessages: async (agentRef: string, chatId: string) =>
       (await store.loadMessages(agentRef, chatId)) as unknown as Array<Record<string, unknown>>,
+    bindIdentity,
+    boundIdentity: () => boundScope,
     readIndex: (agentRef: string) => store.getIndex(agentRef),
     persistLastActive: (agentRef: string, chatId: string) =>
       store.setLastActiveChatId(agentRef, chatId),
@@ -294,7 +319,18 @@ export function catalogBridgeFor(scope: ChatAuthorityScope) {
     storeDir,
     store,
     catalogServer,
-    catalog: { listSessions: vi.fn(catalogServer.listSessions) },
+    catalog: {
+      listSessions: vi.fn(catalogServer.listSessions),
+      hideSessions: vi.fn((batchScope: ChatAuthorityScope, items: unknown[]) =>
+        catalogServer.hideSessions(scope, batchScope, items)
+      ),
+    },
     listTombstones: vi.fn(() => store.listTombstones()),
+    listUnackedTombstones: vi.fn((batchScope: ChatAuthorityScope) =>
+      store.listUnackedTombstones(batchScope)
+    ),
+    ackTombstones: vi.fn((batchScope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
+      store.ackTombstones(batchScope, acks)
+    ),
   }
 }

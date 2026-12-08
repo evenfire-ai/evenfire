@@ -32,6 +32,7 @@ import type {
   CatalogLocalIndex,
   CatalogPublication,
 } from './catalogFeeds.types'
+import { type HiddenSessionsSync, createHiddenSessionsSync } from './hiddenSessionsSync'
 import { type SessionFsmEvent, type SessionFsmStore, seedCatalogSnapshots } from './sessionFsm'
 import { useMountedCatalogFeeds } from './useMountedCatalogFeeds'
 
@@ -539,6 +540,38 @@ export function useChatListController({
     return feeds.mountFeed(agentFeedKey(selectedAgent))
   }, [feeds, selectedAgent])
 
+  // Pushes local deletions to the session catalog (hide). Created per mount and
+  // declared before the scope effect, so a scope entry always finds it.
+  const hideSyncRef = useRef<HiddenSessionsSync | null>(null)
+  const listUnackedTombstonesRef = useRef(chatStore.listUnackedTombstones)
+  listUnackedTombstonesRef.current = chatStore.listUnackedTombstones
+  const ackTombstonesRef = useRef(chatStore.ackTombstones)
+  ackTombstonesRef.current = chatStore.ackTombstones
+  const hideCatalogSessionsRef = useRef(chatStore.hideCatalogSessions)
+  hideCatalogSessionsRef.current = chatStore.hideCatalogSessions
+  useEffect(() => {
+    const sync = createHiddenSessionsSync({
+      listUnacked: scope => listUnackedTombstonesRef.current(scope),
+      hide: (scope, items) => hideCatalogSessionsRef.current(scope, items),
+      ack: (scope, acks) => ackTombstonesRef.current(scope, acks),
+      warn: (message, detail) => console.warn(message, detail),
+      now: () => Date.now(),
+      setTimer: (callback, ms) => setTimeout(callback, ms),
+      clearTimer: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    })
+    hideSyncRef.current = sync
+    return () => {
+      sync.dispose()
+      if (hideSyncRef.current === sync) hideSyncRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const handleOnline = () => hideSyncRef.current?.trigger()
+    window.addEventListener('online', handleOnline)
+    return () => window.removeEventListener('online', handleOnline)
+  }, [])
+
   const lastUserKeyRef = useRef<string | null>(null)
   const agentNamesKeyAtEntryRef = useRef(agentNamesKey)
   useEffect(() => {
@@ -552,6 +585,7 @@ export function useChatListController({
     if (!isAuthenticated) {
       lastUserKeyRef.current = null
       feeds.leaveScope()
+      hideSyncRef.current?.leaveScope()
     } else {
       // The rate-limit window is the user's: a team switch keeps it.
       const sameUser = lastUserKeyRef.current === authUserKeyRef.current
@@ -559,6 +593,11 @@ export function useChatListController({
       feeds.enterScope({
         generation: authorityScopeGenerationRef.current,
         scope: currentAuthorityScopeRef.current,
+        sameUser,
+      })
+      hideSyncRef.current?.enterScope({
+        generation: authorityScopeGenerationRef.current,
+        scope: authorityScopeRef.current,
         sameUser,
       })
     }
@@ -1423,12 +1462,21 @@ export function useChatListController({
         )
         return retryable ? 'retryable-failure' : 'stale-authority'
       }
-      if (!stillOwned()) return 'stale-authority'
-      const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
-      deleted.add(chatId)
-      deletedChatIdsByAgentRef.current.set(agentRef, deleted)
+      // The chat is gone from storage. Its mask and its hide run before the
+      // ownership guard: a team switch, a hold or a new host epoch fails the
+      // guard, and a listing or a released head read before the tombstone was
+      // saved would bring the chat back. The tombstone is env + user, so only a
+      // change of user keeps them out of the scope now current.
+      if (sameChatDeletionIdentity(deletion.fence.authorityScope, authorityScopeRef.current)) {
+        const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
+        deleted.add(chatId)
+        deletedChatIdsByAgentRef.current.set(agentRef, deleted)
+        feeds.removeRow(agentRef, chatId)
+      }
+      hideSyncRef.current?.trigger()
+      // Storage was mutated: any later exit reports the deletion as done.
+      if (!stillOwned()) return 'deleted'
       host.current?.clearComposerDraft(chatId)
-      feeds.removeRow(agentRef, chatId)
       if (result.cleanupPending) {
         host.current?.pushToast(
           'Chat removed. Local transcript cleanup will retry when this team is active.',
