@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -13,8 +14,25 @@ import { fileURLToPath } from 'node:url'
 
 const SCRIPT = fileURLToPath(new URL('./rebuild-session-catalog.sh', import.meta.url))
 const CONTEXT = 'test-context'
-const REQUEST = 'clerum.io/session-catalog-rebuild'
-const RESULT = 'clerum.io/session-catalog-rebuild-result'
+// The annotation names and the result values come from the contract control-api
+// writes them with, so a format change there reaches these cases.
+const {
+  REBUILD_REQUEST_ANNOTATION: REQUEST,
+  REBUILD_RESULT_ANNOTATION: RESULT,
+  formatRebuildResultAnnotation,
+} = createRequire(import.meta.url)('../../packages/session-catalog-contract/index.cjs')
+// The contract rejects '{N}', so this run's results are formatted with a valid
+// stand-in and the placeholder put back.
+const RUN_NONCE_STAND_IN = 'this-run-nonce'
+const result = (nonce, status, rowCount, error) => {
+  const value = formatRebuildResultAnnotation({
+    nonce: nonce === '{N}' ? RUN_NONCE_STAND_IN : nonce,
+    status,
+    rowCount,
+    error,
+  })
+  return nonce === '{N}' ? `{N}${value.slice(RUN_NONCE_STAND_IN.length)}` : value
+}
 
 const FAKE_KUBECTL = `#!/usr/bin/env node
 const fs = require('fs')
@@ -158,8 +176,8 @@ test('every Host completed: exit 0 with the table, one shared nonce', () => {
   const r = run(['--host', 'agent-a', '--host', 'agent-b'], {
     hcc: hcc([]),
     results: {
-      'agent-a': [{}, { [RESULT]: '{N}:completed:12:-' }],
-      'agent-b': [{ [RESULT]: '{N}:completed:0:-' }],
+      'agent-a': [{}, { [RESULT]: result('{N}', 'completed', 12, null) }],
+      'agent-b': [{ [RESULT]: result('{N}', 'completed', 0, null) }],
     },
   })
   assert.equal(r.status, 0, r.stderr)
@@ -174,8 +192,8 @@ test('a failed Host: exit 1', () => {
   const r = run(['--host', 'agent-a', '--host', 'agent-b'], {
     hcc: hcc([]),
     results: {
-      'agent-a': [{ [RESULT]: '{N}:completed:3:-' }],
-      'agent-b': [{ [RESULT]: '{N}:failed:0:timeout' }],
+      'agent-a': [{ [RESULT]: result('{N}', 'completed', 3, null) }],
+      'agent-b': [{ [RESULT]: result('{N}', 'failed', null, 'timeout') }],
     },
   })
   assert.equal(r.status, 1, r.stderr)
@@ -185,7 +203,7 @@ test('a failed Host: exit 1', () => {
 test('this run superseded (its own nonce): exit 1', () => {
   const r = run(['--host', 'agent-a'], {
     hcc: hcc([]),
-    results: { 'agent-a': [{ [RESULT]: '{N}:superseded:0:superseded' }] },
+    results: { 'agent-a': [{ [RESULT]: result('{N}', 'superseded', null, 'superseded') }] },
   })
   assert.equal(r.status, 1, r.stderr)
   assert.equal(row(r.stdout, 'agent-a')[1], 'superseded')
@@ -196,9 +214,9 @@ test('H30: an older nonce superseded, a manual nonce and a reverted request are 
     hcc: hcc([]),
     results: {
       'agent-a': [
-        { [RESULT]: '261201000000-0000aaaa:superseded:0:superseded' },
-        { [RESULT]: 'manual-rebuild-1:completed:5:-' },
-        { [RESULT]: 'manual-rebuild-1:completed:5:-', [REQUEST]: '261201000000-0000aaaa' },
+        { [RESULT]: result('261201000000-0000aaaa', 'superseded', null, 'superseded') },
+        { [RESULT]: result('manual-rebuild-1', 'completed', 5, null) },
+        { [RESULT]: result('manual-rebuild-1', 'completed', 5, null), [REQUEST]: '261201000000-0000aaaa' },
       ],
     },
   })
@@ -213,8 +231,8 @@ test('a later manual nonce does not end the wait; this run completing does', () 
     hcc: hcc([]),
     results: {
       'agent-a': [
-        { [RESULT]: 'zz-manual-later:superseded:0:superseded' },
-        { [RESULT]: '{N}:completed:7:-' },
+        { [RESULT]: result('zz-manual-later', 'superseded', null, 'superseded') },
+        { [RESULT]: result('{N}', 'completed', 7, null) },
       ],
     },
   })
@@ -227,9 +245,9 @@ test('--all annotates every Host of the namespace read from HCC with one nonce',
     hcc: hcc([{ name: 'CONTEXT_MAPPER_HOST_NAMESPACE', value: 'hosts-ns' }]),
     hosts: { 'hosts-ns': ['agent-a', 'agent-b', 'agent-c'] },
     results: {
-      'agent-a': [{ [RESULT]: '{N}:completed:1:-' }],
-      'agent-b': [{ [RESULT]: '{N}:completed:2:-' }],
-      'agent-c': [{ [RESULT]: '{N}:completed:3:-' }],
+      'agent-a': [{ [RESULT]: result('{N}', 'completed', 1, null) }],
+      'agent-b': [{ [RESULT]: result('{N}', 'completed', 2, null) }],
+      'agent-c': [{ [RESULT]: result('{N}', 'completed', 3, null) }],
     },
   })
   assert.equal(r.status, 0, r.stderr)
@@ -256,7 +274,7 @@ test('DU-6: a namespace set through valueFrom is an error; --namespace skips rea
   assert.deepEqual(annotations(fromSecret.calls), [])
 
   const explicit = run(['--host', 'agent-a', '--namespace', 'custom-ns'], {
-    results: { 'agent-a': [{ [RESULT]: '{N}:completed:1:-' }] },
+    results: { 'agent-a': [{ [RESULT]: result('{N}', 'completed', 1, null) }] },
   })
   assert.equal(explicit.status, 0, explicit.stderr)
   assert.ok(explicit.calls.every(args => args[1] !== 'get' || args[2] !== 'deployment'))
@@ -320,7 +338,7 @@ test('M1: a Host deleted after the request stays pending; the others are read an
   const r = run(['--host', 'gone', '--host', 'agent-ok', '--timeout', '2s'], {
     hcc: hcc([]),
     readErrors: { gone: ['notfound'] },
-    results: { 'agent-ok': [{ [RESULT]: '{N}:completed:4:-' }] },
+    results: { 'agent-ok': [{ [RESULT]: result('{N}', 'completed', 4, null) }] },
   })
   assert.equal(r.status, 3, r.stderr)
   assert.equal(row(r.stdout, 'gone')[1], 'pending')
@@ -332,7 +350,7 @@ test('a good read resets the count of read failures', () => {
   const r = run(['--host', 'agent-a', '--timeout', '30s'], {
     hcc: hcc([]),
     readErrors: { 'agent-a': ['forbidden', 'forbidden', null, 'forbidden', 'forbidden', null] },
-    results: { 'agent-a': [{}, { [RESULT]: '{N}:completed:2:-' }] },
+    results: { 'agent-a': [{}, { [RESULT]: result('{N}', 'completed', 2, null) }] },
   })
   assert.equal(r.status, 0, r.stderr)
   assert.equal(row(r.stdout, 'agent-a')[1], 'completed')
