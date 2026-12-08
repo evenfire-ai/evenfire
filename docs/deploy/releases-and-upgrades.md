@@ -933,11 +933,34 @@ Before you upgrade:
    time before the upgrade. After the upgrade, a Slack channel without the scope
    links nobody new, its edit page shows an error that names the scope, and a
    pending task of a user you retire is not ended through that channel: it stays
-   pending until the scope is added.
+   pending until the scope is added. Until then, every message from a sender who
+   is not linked is refused without a notice, and each one repeats the read of
+   the channel, the read of its bot token Secret and a call to Slack's
+   `auth.test`. Reinstall every Slack app with the scope.
 2. Find Slack accounts linked to two Evenfire users and remove the extra links:
    [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
    Migration `0161_external_channel_identities` stops on such an account, and control-api does not start
    until you roll it back, remove the links, and deploy again.
+3. Apply every Role, RoleBinding and NetworkPolicy of this release before the
+   images move. host-context-controller moves each per-Host channel-reader and
+   mcp-host Deployment. When it lacks a permission, the Host reconcile fails
+   and it logs `Fleet reconcile failed for Host`; the check after the apply
+   shows whether every Host moved. If you deploy from
+   rendered manifests, `kubectl diff -f <your rendered manifests>` lists every
+   object that is not applied yet. Then check the controller's permissions:
+
+   ```bash
+   SA=system:serviceaccount:control-plane:host-context-controller
+   kubectl auth can-i get deployments.apps/rpc-proxy -n rpc-proxy --as="$SA"
+   kubectl auth can-i watch deployments.apps -n mcp-server --as="$SA"
+   kubectl auth can-i create deployments.apps -n channels --as="$SA"
+   kubectl auth can-i create deployments.apps -n mcp-host --as="$SA"
+   ```
+
+   Each command prints `yes`. For a full check, compare
+   `kubectl auth can-i --list -n <namespace> --as="$SA"` with the Role in
+   `deploy/base/<namespace>/rbac.yaml` for `channels`, `gfs`, `llm-hooks`,
+   `mcp-host`, `mcp-server`, `rpc-proxy`, `sandbox-recipes` and `sandbox-ui`.
 
 Roll the images in this order:
 
@@ -957,16 +980,55 @@ an old channel-reader, two communication channels of one Host that serve the
 same conversation get separate sessions, but the old channel-reader still
 groups their pending approvals together: when the second channel asks a person
 for an approval, the old channel-reader can drop the first channel's pending
-approval for that person in that conversation.
+approval for that person in that conversation. The opposite pair, a new
+channel-reader with the old mcp-host, can keep the first channel's approval
+prompt after that approval has ended, when the second channel asks: for up to
+10 minutes after it was posted, a click on it reaches mcp-host, which refuses
+it because no approval is pending.
 
 The order above still has a window. From the control-api rollout until mcp-host
-has rolled, Slack workflow approval notifications (approval requests, run
-results and approval updates) are not delivered: control-api refuses the old
-components' delivery claims with `communication_channel_ref_required`, and the
-old mcp-host refuses the new channel-reader's claims. They are delivered once
-both have rolled, except a delivery that expires during the window, which is
-never delivered. Keep the time between the control-api and mcp-host rollouts
-short.
+has rolled, Slack workflow approval notifications stop: control-api refuses the
+old components' delivery claims with `communication_channel_ref_required`, and
+the old mcp-host refuses the new channel-reader's claims. Once both have
+rolled:
+
+- an approval request is sent only while it is still pending and has not
+  expired, so a request that expires or is decided elsewhere during the window
+  never reaches Slack;
+- an approval update (for example approved or denied) is sent only within
+  5 minutes of the change, so an update older than that is lost;
+- a run result is sent late, if it is less than 7 days old.
+
+Keep the time between the control-api and mcp-host rollouts short, and check
+right after the apply that host-context-controller moved every Host:
+
+```bash
+kubectl -n control-plane set env deployment/host-context-controller --list \
+  | grep -E '^CONTEXT_MAPPER_(CHANNEL_READER|HOST|DESKTOP)_IMAGE='
+kubectl -n channels get deployments \
+  -l app=channel-reader,clerum.io/managed-by=host-context-controller \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[?(@.name=="channel-reader")].image,READY:.status.readyReplicas,WANTED:.spec.replicas'
+kubectl -n mcp-host get deployments \
+  -l clerum.io/managed-by=host-context-controller,clerum.io/host \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[?(@.name=="mcp-host")].image,READY:.status.readyReplicas,WANTED:.spec.replicas'
+kubectl -n control-plane logs deployment/host-context-controller --since=15m \
+  | grep -c 'Fleet reconcile failed for Host'
+```
+
+- The first command lists the images the controller pins. It shows only
+  variables set on the Deployment itself, not those from `envFrom`. If
+  `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` or `CONTEXT_MAPPER_HOST_IMAGE` is not
+  set at all, the controller uses its built-in default, which is not this
+  release's image: set it.
+- Every `channel-reader-<host>` row shows the pinned channel-reader image, and
+  every Host row shows the pinned mcp-host image, or the desktop image for a
+  desktop Host. READY equals WANTED. A Deployment scaled to 0 (a Host without
+  communication channels, or a suspended stateless Host) shows no READY value, and its
+  image must still match.
+- The last command prints `0`.
+
+Run the mcp-host check in the namespace of your Host resources if it is not
+`mcp-host`.
 
 After the deploy:
 
@@ -979,3 +1041,7 @@ After the deploy:
 - A task that was paused for an approval before the deploy continues in its old
   session once the approval is decided. A new message in that conversation
   meanwhile goes to the new session.
+- A scheduled job created in a Slack, Teams or Telegram conversation before the
+  deploy keeps running in that conversation's old session: its runs do not see
+  the new session's turns. To move a job to the new session, delete it and
+  create it again from the conversation after the deploy.
