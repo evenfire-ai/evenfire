@@ -135,13 +135,13 @@ describe('RpcTokenManager — subset scope reuse', () => {
   }
 
   it('does not serve a narrower request without the wake scope from a cached wake-capable token', async () => {
-    const issueRpcToken = issuerGranting('rpc-token-superset', [
+    const issueRpcToken = issuerGranting('synthetic-rpc-token-superset', [
       'host:activity:read',
       'host:task:read',
       'host:wake:write',
     ])
     issueRpcToken.mockResolvedValueOnce({
-      token: 'rpc-token-read',
+      token: 'synthetic-rpc-token-read',
       accessScope: 'team',
       teamId: 'team-1',
       scopes: ['host:activity:read'],
@@ -165,12 +165,12 @@ describe('RpcTokenManager — subset scope reuse', () => {
       ['host:activity:read'],
       ['chatllm']
     )
-    expect(read.token).toBe('rpc-token-read')
+    expect(read.token).toBe('synthetic-rpc-token-read')
     expect(read.scopes).not.toContain('host:wake:write')
   })
 
   it('still serves a narrower request from a cached superset that carries no wake scope', async () => {
-    const issueRpcToken = issuerGranting('rpc-token-superset', [
+    const issueRpcToken = issuerGranting('synthetic-rpc-token-superset', [
       'host:activity:read',
       'host:task:read',
     ])
@@ -180,6 +180,6 @@ describe('RpcTokenManager — subset scope reuse', () => {
     const reused = await manager.getOrIssue('sess-token', ['host:activity:read'], ['chatllm'])
 
     expect(issueRpcToken).toHaveBeenCalledOnce()
-    expect(reused.token).toBe('rpc-token-superset')
+    expect(reused.token).toBe('synthetic-rpc-token-superset')
   })
 })
