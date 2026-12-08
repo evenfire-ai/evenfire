@@ -25,7 +25,13 @@ import './realPostgres.requirement.js'
 
 // `openTransactions` counts the mocked withTransaction calls still running,
 // so a log line can be checked to come after its transaction committed.
-const holder = vi.hoisted(() => ({ pool: null as unknown as Pool, openTransactions: 0 }))
+// `observeQuery`, when set, sees the text of each statement a mocked
+// transaction ran, after it returned.
+const holder = vi.hoisted(() => ({
+  pool: null as unknown as Pool,
+  openTransactions: 0,
+  observeQuery: null as ((text: string) => void) | null,
+}))
 const flow = vi.hoisted(() => ({
   validateInvitationFlowToken: vi.fn(),
   storeDesktopAuthorizationToken: vi.fn(),
@@ -52,8 +58,27 @@ vi.mock('../src/db.js', async importOriginal => {
       options?: Parameters<typeof real.withTransaction>[2]
     ) => {
       holder.openTransactions += 1
+      const observe = holder.observeQuery
+      const observed: typeof work =
+        observe === null
+          ? work
+          : db => {
+              const query = async (...args: unknown[]) => {
+                const result = await (db.query as (...a: unknown[]) => Promise<unknown>).apply(
+                  db,
+                  args
+                )
+                if (typeof args[0] === 'string') observe(args[0])
+                return result
+              }
+              return work(
+                new Proxy(db, {
+                  get: (target, key) => (key === 'query' ? query : Reflect.get(target, key)),
+                })
+              )
+            }
       try {
-        return await real.withTransaction(work, holder.pool, options)
+        return await real.withTransaction(observed, holder.pool, options)
       } finally {
         holder.openTransactions -= 1
       }
@@ -573,6 +598,83 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
         completed: true,
       },
     ])
+  })
+
+  it('a refusal decided after the restore rolls the restore back', async () => {
+    const member = await seedUser('restore-refused-after')
+    await holder.pool.query(
+      `UPDATE users SET password_hash = 'fixture-pre-removal-hash' WHERE id = $1::uuid`,
+      [member.id]
+    )
+    const team = await seedTeam('restore-refused-after-team')
+    await addMember(team, member.id, 'member')
+    const removal = await remove(member, `restore-refused-after-${member.id}`)
+    const invitation = await restoreInvitation(member, team, 'member')
+    // Close enough that the clock below can move past it without moving far.
+    const shortened = await holder.pool.query<{ expires_at: Date }>(
+      `UPDATE invitations SET expires_at = NOW() + INTERVAL '1 minute'
+        WHERE id = $1::uuid RETURNING expires_at`,
+      [invitation.id]
+    )
+    const expiresAt = shortened.rows[0]!.expires_at.getTime()
+
+    // The candidate check and the restore's SQL (now()) see the invitation
+    // unexpired. Once the restore has made the row active, the application
+    // clock passes the expiry, so the re-check on the locked invitation
+    // refuses `expired` after the restore wrote.
+    const realNow = Date.now.bind(Date)
+    let restoreWrites = 0
+    const clock = vi
+      .spyOn(Date, 'now')
+      .mockImplementation(() => (restoreWrites > 0 ? expiresAt + 1 : realNow()))
+    holder.observeQuery = text => {
+      if (/SET lifecycle_state = 'active',\s+retired_at = NULL/.test(text)) restoreWrites += 1
+    }
+    let refused: Awaited<ReturnType<typeof accept>>
+    try {
+      refused = await accept(invitation, member.email)
+    } finally {
+      holder.observeQuery = null
+      clock.mockRestore()
+    }
+
+    // The restore ran inside the refused acceptance.
+    expect(restoreWrites).toBe(1)
+    expect(refused.status).toBe(410)
+    expect(refused.body).toEqual({ error: 'expired' })
+    // Nothing the restore wrote was committed with the refusal.
+    expect(await userRow(member.id)).toEqual({
+      lifecycle_state: 'retired',
+      lifecycle_version: String(removal.lifecycleVersion),
+      password_hash: 'fixture-pre-removal-hash',
+      retired_at: expect.any(Date),
+      retirement_operation_id: expect.any(String),
+    })
+    expect(await records(member.id)).toEqual([
+      {
+        invitation_id: invitation.id,
+        status: 'pending',
+        restored_lifecycle_version: null,
+        completed: false,
+      },
+    ])
+    expect(await invitationState(invitation.id)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+    expect(await memberships(member.id)).toEqual([
+      { team_id: team, role: 'member', status: 'deleted' },
+    ])
+    expect(await activeSessionCount(member.id)).toBe(0)
+
+    // Positive control: on the real clock the same invitation restores.
+    const restored = await accept(invitation, member.email)
+    expect(restored.status).toBe(200)
+    expect(restored.body).toMatchObject({
+      userId: member.id,
+      lifecycleState: 'active',
+      authGeneration: removal.lifecycleVersion + 1,
+    })
   })
 
   it('a replay of an old accepted invitation never restores (#1348)', async () => {
