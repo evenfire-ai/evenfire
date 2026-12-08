@@ -156,6 +156,27 @@ else
   fail "JWT policy maps to the wrong consumers: ${jwt_policy_targets:-<none>}"
 fi
 
+desktop_links_targets="$(
+  PROJECT_DIR="$PWD"
+  PROFILE=fake
+  KC="kubectl --context=fake"
+  FORCE_CLUSTER_SYNC=false
+  FORCE_RESTART=false
+  IMAGE_SOURCE=local
+  IMAGE_TAG=test
+  IMAGES_GENERATED_AT=test
+  log() { :; }
+  source "$INCREMENTAL_SCRIPT"
+  incremental_classify_path packages/desktop-app-links/index.cjs
+  printf '%s\n' ${INCREMENTAL_TARGETS[@]+"${INCREMENTAL_TARGETS[@]}"}
+  printf 'full-build=%s\n' "${INCREMENTAL_FULL_IMAGE_BUILD}"
+)"
+if [[ "$desktop_links_targets" == $'external-rest-api|profiles|external-rest-api\nprofile-ui|profiles|profile-ui\nfull-build=false' ]]; then
+  pass "a desktop-app-links change reshadows external-rest-api and profile-ui"
+else
+  fail "desktop-app-links maps to the wrong consumers: ${desktop_links_targets:-<none>}"
+fi
+
 if contains 'incremental_plan' &&
    contains 'incremental_build_images' &&
    contains 'incremental_restart_targets' &&
@@ -349,6 +370,24 @@ else
   fail "deployed-source fingerprint ignores package-only JWT policy changes"
 fi
 rm -rf "${jwt_input_dir}"
+
+# external-rest-api ships packages/desktop-app-links in its image, so an edit
+# to the package alone is a deployed-input change too.
+links_input_dir="$(mktemp -d)"
+mkdir -p "${links_input_dir}/external-rest-api/src" "${links_input_dir}/packages/desktop-app-links"
+printf 'export const imageInput = 1\n' >"${links_input_dir}/external-rest-api/src/index.ts"
+printf 'module.exports = { revision: 1 }\n' >"${links_input_dir}/packages/desktop-app-links/index.cjs"
+links_input_fp() { (source "$MARKER_SCRIPT" && pre_gate_marker_cluster_fingerprint "${links_input_dir}"); }
+links_input_before="$(links_input_fp)"
+printf 'module.exports = { revision: 2 }\n' >"${links_input_dir}/packages/desktop-app-links/index.cjs"
+links_input_after="$(links_input_fp)"
+if [[ "$links_input_before" =~ ^[0-9a-f]{40}$ && "$links_input_after" =~ ^[0-9a-f]{40}$ &&
+      "$links_input_before" != "$links_input_after" ]]; then
+  pass "package-only desktop-app-links changes invalidate the deployed-source fingerprint"
+else
+  fail "deployed-source fingerprint ignores package-only desktop-app-links changes"
+fi
+rm -rf "${links_input_dir}"
 
 control_api_migration_line="$(grep -nF 'run-control-api-db-migration.sh' "$SCRIPT" | head -n 1 | cut -d: -f1)"
 runtime_roles_line="$(grep -nF 'provision-control-api-runtime-roles.sh' "$SCRIPT" | head -n 1 | cut -d: -f1)"

@@ -248,7 +248,7 @@ local key data.
 - `CONTROL_API_ADMIN_JWT_PRIVATE_KEY`: RSA private key used to sign `control-ui` admin JWTs (RS256).
 - `CONTROL_API_ADMIN_JWT_ISSUER`: expected `iss` for admin JWT signing and verification.
 - `CONTROL_API_ADMIN_JWT_AUDIENCE`: expected `aud` for admin JWTs (`control-ui`).
-- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds.
+- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds (default 604800, seven days).
 - `CONTROL_API_ADMIN_AUTH_MAX_FAILURES`: failed login attempts before temporary account lock.
 - `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`: account lock duration after too many failed attempts.
 - `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME`: bootstrap admin username inserted/updated at startup.
@@ -314,8 +314,12 @@ Settings:
   `app_metadata`. Do not use a profile claim the person can edit, such as
   `name`, `nickname`, `preferred_username`, or `given_name`.
 - `CONTROL_API_OIDC_ACCOUNT_CREATION`: what a first sign-in that finds no
-  account does. Unset, a non-Entra issuer signs in only existing accounts.
-  The setting is refused for Entra ID, which always creates accounts for the
+  account does. Unset, a non-Entra issuer signs in only existing accounts,
+  with one exception: a sign-in started from a pending member invitation link
+  creates the account that invitation was sent to, when the verified email
+  matches the invited address. The required claim still applies, and that
+  account joins only the teams of the person's pending invitations. The
+  setting is refused for Entra ID, which always creates accounts for the
   pinned tenant. Two values turn creation on for other issuers. With either,
   an account is created only when the ID token has an `email` claim and
   `email_verified` is `true`; a first sign-in without them is refused.
@@ -335,7 +339,8 @@ Settings:
     `accounts.google.com` needs the `hd` required claim, so only `enabled`
     can turn creation on there.
 - `CONTROL_API_OIDC_NEW_MEMBER_TEAM_ID`: a team UUID that each account the
-  sign-in creates joins as a `member`.
+  sign-in creates joins as a `member`. It is not applied to an account an
+  invitation link creates while account creation is off.
 - Entra ID is an issuer on `login.microsoftonline.com`,
   `login.microsoftonline.us` or `login.partner.microsoftonline.cn`. It needs
   `CONTROL_API_OIDC_TENANT_ID` (a tenant GUID), and the issuer must be
@@ -346,7 +351,9 @@ Settings:
   Azure AD B2C included, is generic, and the tenant and guest settings are
   refused for it.
 - Google's `accounts.google.com` issuer needs the required claim name `hd`,
-  with your Workspace domain as the value.
+  with your Workspace domain as the value, and
+  `CONTROL_API_OIDC_CLIENT_AUTH_METHOD=client_secret_post` (see
+  **Google Workspace** in the provider checklist below).
 
 A configuration that breaks these rules does not stop control-api. Every OIDC
 route answers 503 `oidc_configuration_unavailable`, and each request logs
@@ -369,6 +376,35 @@ creation settings replace. While `CONTROL_API_OIDC_MEMBER_SIGN_IN` is set, a
 configuration that fails to load still counts as member sign-in on when a
 member is removed: the member is kept as a retired row rather than deleted.
 
+When a provider check or an attempt check refuses a sign-in request,
+control-api logs one line under the `oidc_profile_flow` component, with the
+`event` and fields below and never a URL, `state`, code, token, secret or
+provider response:
+
+- `oidc_provider_incompatible`, level `error`: the provider does not meet the
+  supported profile, or its client credential is unavailable. Fields:
+  `registrationId`, `requestId` (the `x-request-id` header, omitted when the
+  request has none), `errorClass` (`OidcProviderIncompatibleError`, or
+  `OidcCredentialConfigurationError` for the credential), `reason`
+  (`unsupported-provider-profile` or `untrusted-endpoint`) and `detail`, a
+  fixed sentence naming the check that failed.
+- `oidc_attempt_rejected`, level `warn`: one sign-in attempt was refused and
+  the route answered 400 `oidc_attempt_rejected`. Fields: `registrationId`,
+  `requestId`, `attemptReason` (`malformed-callback`, `issuer-binding`,
+  `expired-or-replayed`, `provider-response` or `verified-token`) and, on the
+  complete route, `attemptFingerprint`: the first 16 hex
+  characters of the SHA-256 of the attempt's `state`, so a tester can match
+  the line to the `state` in their own callback URL. The cancel route writes
+  no such line: its own 400 `oidc_attempt_rejected` is not logged.
+
+The routes need no authentication, so each cause logs at most one line a
+minute. A cause is the event with its `reason`, `detail`, `errorClass` and
+`attemptReason`. The next line for a cause carries `suppressed`, the number of
+lines skipped since the last one, when that number is above zero. A count
+still pending two minutes after the cause's last line can be dropped. An unavailable
+provider, a cancelled operation, a storage failure and an unexpected error
+(`oidc_unavailable`) log no line here.
+
 Provider checklist:
 
 - **Assignment.** In Entra ID, set the enterprise application's
@@ -385,13 +421,26 @@ Provider checklist:
   user flow with no social identity providers selected.
 - **Google Workspace.** Use an Internal app, which limits authorization to
   members of your Google Cloud organization, and require `hd`. Google says to
-  check `hd`, not the email domain, to restrict access to a domain.
+  check `hd`, not the email domain, to restrict access to a domain. Set
+  `CONTROL_API_OIDC_CLIENT_AUTH_METHOD=client_secret_post`: Google does not
+  decode the form-encoded credentials that HTTP Basic client authentication
+  sends, so `client_secret_basic` is refused when the configuration loads.
+  Google's token endpoint and key set sit on `googleapis.com`, outside the
+  issuer's site, so control-api pins them for the `https://accounts.google.com`
+  issuer: the discovery document must name exactly
+  `https://oauth2.googleapis.com/token` and
+  `https://www.googleapis.com/oauth2/v3/certs`. If Google ever changes either
+  URL, sign-in answers 503 `oidc_provider_incompatible` and logs an
+  `oidc_provider_incompatible` line with the detail
+  `OIDC endpoint does not match the pinned provider endpoint`.
 - **`email_verified`.** Know what your issuer's `email_verified` proves. A
   first sign-in with a verified email links to the existing account with that
-  address, or creates one where account creation is on. OpenID Connect leaves
-  how an address is verified to the issuer.
+  address, or creates one where account creation is on or where an invitation
+  link to that address started the sign-in. OpenID Connect leaves how an
+  address is verified to the issuer.
 - **New-member team.** Don't set one for an issuer that isn't bound to your
-  company: every account the sign-in creates joins that team.
+  company: every account the sign-in creates joins that team, except one an
+  invitation link creates while account creation is off.
 - **Okta groups.** Okta's org authorization server puts the groups claim in
   the ID token only when the `groups` scope is requested, and sign-in doesn't
   request it. Add the groups claim on a custom authorization server instead,
