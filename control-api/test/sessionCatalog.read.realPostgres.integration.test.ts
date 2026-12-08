@@ -68,6 +68,10 @@ const RATE_LIMITED_CONTRACT_FILE = fileURLToPath(
   new URL('./fixtures/session-catalog/control-api.rate-limited.json', import.meta.url)
 )
 const RETRY_AFTER_SENTINEL = 'FIXTURE_RETRY_AFTER'
+/** What the external-rest-api relay test replays: the DELETE's real 409 at the hidden cap. */
+const HIDDEN_LIMIT_CONTRACT_FILE = fileURLToPath(
+  new URL('./fixtures/session-catalog/control-api.hidden-limit.json', import.meta.url)
+)
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 function newHostRef(): string {
@@ -656,6 +660,15 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         .set('x-user-session-token', sessionToken)
       expect(del.status).toBe(409)
       expect(del.body).toEqual({ error: 'hidden_limit' })
+      await expectContractFile(
+        {
+          'DELETE /external/users/:userId/sessions/:agent/:chatId hidden-limit': {
+            status: del.status,
+            body: { contentType: del.headers['content-type'], text: del.text },
+          },
+        },
+        HIDDEN_LIMIT_CONTRACT_FILE
+      )
       // An already hidden key stays idempotent at the cap.
       await request(value)
         .delete(`/external/users/${userId}/sessions/host-cap/a`)
