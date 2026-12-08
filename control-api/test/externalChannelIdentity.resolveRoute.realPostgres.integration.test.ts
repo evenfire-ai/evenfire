@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { fileURLToPath } from 'node:url'
@@ -680,6 +681,31 @@ describeRealPostgres(
       expect(await accounts()).toEqual([])
       expect(await unmatched()).toEqual([])
       record('bot token without the email lookup scope', answer)
+    })
+
+    it('a missing email scope answers 403 with its code', async () => {
+      const fixture = JSON.parse(readFileSync(FIXTURE_FILE, 'utf8')) as {
+        cases: { case: string; status: number; body: unknown }[]
+      }
+      const entries = fixture.cases.filter(
+        entry => (entry.body as { error?: unknown }).error === 'lookup_permission_missing'
+      )
+      expect(entries).toEqual([
+        {
+          case: 'bot token without the email lookup scope',
+          status: 403,
+          body: { error: 'lookup_permission_missing' },
+        },
+      ])
+      slack.scopes = 'users:read'
+
+      const answer = await resolveThroughRoute([HOST], {
+        providerIdentity: slackIdentity('slack-a'),
+      })
+
+      // Witness: the lookup reached auth.test, which reported the scopes.
+      expect(slack.authCalls).toBe(1)
+      expect(answer).toEqual({ status: entries[0]!.status, body: entries[0]!.body })
     })
 
     it('answers 502 when the Slack lookup fails, with nothing written', async () => {
