@@ -105,6 +105,8 @@ export function createFakeCatalogServer() {
   return {
     listSessions,
     calls,
+    /** The catalog as it is now (a copy). */
+    rows: (): SessionCatalogDbRow[] => [...rows],
     setRows: (next: SessionCatalogDbRow[]) => {
       rows = [...next]
     },

@@ -88,6 +88,8 @@ export interface CatalogLocalEntry {
   unreadTerminal?: boolean
   lastTerminalAt?: string
   origin?: 'local'
+  /** `updatedAt` is the server's activity (the entry was opened, not used, here). */
+  updatedAtFromServer?: true
 }
 
 export interface CatalogLocalIndex {

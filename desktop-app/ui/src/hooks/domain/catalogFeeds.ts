@@ -119,15 +119,17 @@ function laterInstant(a: string | null, b: string | null): string | null {
 }
 
 function localRowFrom(agent: string, entry: CatalogLocalEntry): CatalogFeedRow {
-  const localActivityAt = parseInstant(entry.updatedAt)
+  const updatedAt = parseInstant(entry.updatedAt)
   return {
     agent,
     chatId: entry.id,
     title: entry.title,
-    lastActivityAt: localActivityAt,
+    lastActivityAt: updatedAt,
     chainId: null,
     serverActivityAt: null,
-    localActivityAt,
+    // A hydrated entry carries the server's activity: counting it as local would
+    // make an opened session a candidate that outlives the head on every re-read.
+    localActivityAt: entry.updatedAtFromServer === true ? null : updatedAt,
     localActivitySeq: null,
     origin: entry.origin ?? null,
     messageCount: entry.messageCount,
@@ -142,7 +144,7 @@ function withLocalFields(row: CatalogFeedRow, local: CatalogFeedRow): CatalogFee
   return {
     ...row,
     localActivityAt: maxOrNull(row.localActivityAt, local.localActivityAt),
-    lastActivityAt: maxOrNull(row.lastActivityAt, local.localActivityAt),
+    lastActivityAt: maxOrNull(row.lastActivityAt, local.lastActivityAt),
     unreadTerminal: row.unreadTerminal || local.unreadTerminal,
     lastTerminalAt: laterInstant(row.lastTerminalAt, local.lastTerminalAt),
     origin: row.origin ?? local.origin ?? null,

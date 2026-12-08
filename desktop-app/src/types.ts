@@ -1073,6 +1073,12 @@ export interface ChatMetadata {
    * do not have it.
    */
   origin?: 'local'
+  /**
+   * `updatedAt` is the server's activity, written when a server session was
+   * opened here; it is not activity of this device. The first local write that
+   * moves `updatedAt` removes it. Only main sets it.
+   */
+  updatedAtFromServer?: true
 }
 
 /** Fields a new index entry starts with; ignored when the entry already exists. */

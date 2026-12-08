@@ -248,6 +248,9 @@ function parseChatIndex(raw: string): ParsedChatIndex {
     // other value (another app version may write one) is removed here. It is
     // not refused: a throw in this loop would quarantine the whole index.
     if (metadata.origin !== undefined && metadata.origin !== 'local') delete metadata.origin
+    if (metadata.updatedAtFromServer !== undefined && metadata.updatedAtFromServer !== true) {
+      delete metadata.updatedAtFromServer
+    }
   }
   // One malformed tombstone must not condemn the whole catalog (and with it every
   // other tombstone): drop only the malformed entries and report the count.
@@ -2012,6 +2015,7 @@ export class ChatStore {
         messageCount: 0,
       }
       if (options.origin === 'local') meta.origin = 'local'
+      if (options.updatedAt !== undefined) meta.updatedAtFromServer = true
       index.chats.push(meta)
       await this.saveIndex(agentRef, index)
       return meta
@@ -2309,6 +2313,7 @@ export class ChatStore {
       }
       if (options.touchUpdatedAt !== false) {
         chat.updatedAt = new Date().toISOString()
+        delete chat.updatedAtFromServer
       }
       await this.saveIndex(agentRef, index)
     })
@@ -2425,6 +2430,7 @@ export class ChatStore {
           chat.errorCount = (chat.errorCount ?? 0) + (delta.errorCount ?? 0)
           chat.toolCallCount = (chat.toolCallCount ?? 0) + (delta.toolCallCount ?? 0)
           chat.updatedAt = new Date().toISOString()
+          delete chat.updatedAtFromServer
           await this.saveIndex(agentRef, index)
         }
       })

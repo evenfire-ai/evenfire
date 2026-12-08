@@ -84,6 +84,73 @@ describe('index validator and origin', () => {
   })
 })
 
+describe('updatedAt from the server', () => {
+  const OPENED_AT = '2026-01-02T03:04:05.000Z'
+  const message = (id: string, timestamp: number) => ({
+    id,
+    role: 'user' as const,
+    content: id,
+    timestamp,
+  })
+  const entryOf = async (chatId: string) =>
+    (await openStore().getIndex('agent-1')).chats.find(c => c.id === chatId)
+
+  it('marks only an entry created with the server activity, across a restart', async () => {
+    await store.createChat('agent-1', 'opened', { updatedAt: OPENED_AT })
+    await store.createChat('agent-1', 'drafted', { origin: 'local' })
+
+    expect((await entryOf('opened'))?.updatedAtFromServer).toBe(true)
+    expect(await entryOf('drafted')).not.toHaveProperty('updatedAtFromServer')
+  })
+
+  it('drops the mark when a send moves updatedAt', async () => {
+    await store.createChat('agent-1', 'sent', { updatedAt: OPENED_AT })
+
+    await store.upsertMessages('agent-1', 'sent', [message('local-user', Date.now())])
+
+    const chat = await entryOf('sent')
+    expect(chat).not.toHaveProperty('updatedAtFromServer')
+    expect(Date.parse(chat!.updatedAt)).toBeGreaterThan(Date.parse(OPENED_AT))
+  })
+
+  it('drops the mark when a terminal appends the answer', async () => {
+    await store.createChat('agent-1', 'answered', { updatedAt: OPENED_AT })
+
+    await store.appendMessages('agent-1', 'answered', [message('answer', Date.now())])
+
+    expect(await entryOf('answered')).not.toHaveProperty('updatedAtFromServer')
+  })
+
+  it('keeps the mark when a hydration replaces the transcript (not activity)', async () => {
+    await store.createChat('agent-1', 'hydrated', { updatedAt: OPENED_AT })
+
+    await store.replaceMessages('agent-1', 'hydrated', [message('turn-1-user', 1)])
+
+    expect((await entryOf('hydrated'))?.updatedAtFromServer).toBe(true)
+  })
+
+  // The unexpected values stand in for what another app version could write
+  // into the same file.
+  it('hands readers the mark only when it is true, and keeps every entry', async () => {
+    for (const id of ['false', 'string', 'kept']) {
+      await store.createChat('agent-1', id, { updatedAt: OPENED_AT })
+    }
+    const indexPath = join(tempDir, 'agent-1', 'index.json')
+    const written = JSON.parse(await fs.readFile(indexPath, 'utf-8'))
+    const raw = (id: string) => written.chats.find((chat: { id: string }) => chat.id === id)
+    raw('false').updatedAtFromServer = false
+    raw('string').updatedAtFromServer = 'true'
+    await fs.writeFile(indexPath, JSON.stringify(written))
+
+    const chats = (await openStore().getIndex('agent-1')).chats
+
+    expect(chats.map(chat => chat.id)).toEqual(['false', 'string', 'kept'])
+    expect(chats.find(chat => chat.id === 'false')).not.toHaveProperty('updatedAtFromServer')
+    expect(chats.find(chat => chat.id === 'string')).not.toHaveProperty('updatedAtFromServer')
+    expect(chats.find(chat => chat.id === 'kept')?.updatedAtFromServer).toBe(true)
+  })
+})
+
 describe('only real activity moves updatedAt', () => {
   const OPENED_AT = '2026-01-02T03:04:05.000Z'
   const message = (id: string, timestamp: number) => ({
