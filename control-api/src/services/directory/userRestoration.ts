@@ -366,7 +366,13 @@ function qualifyingInvitationSql(
         AND lower(${alias}.email) = lower(${binds.email})`
 }
 
-/** The record: a pending invitation restore of the member, bound to the version. */
+/**
+ * The record: a pending invitation restore of the member, bound to the
+ * version, confirmed by a Control admin who is still active. A disabled
+ * admin's confirmation no longer restores. The admin row is read, not
+ * locked: the replace-inviter hand-over locks the admin row before user
+ * rows, the reverse of this lookup's order.
+ */
 function qualifyingRecordSql(
   alias: string,
   binds: Pick<QualifyingRestoreBinds, 'userId' | 'lifecycleVersion'>
@@ -374,7 +380,13 @@ function qualifyingRecordSql(
   return `${alias}.target_user_id = ${binds.userId}
         AND ${alias}.via = 'invitation'
         AND ${alias}.status = 'pending'
-        AND ${alias}.retired_lifecycle_version = ${binds.lifecycleVersion}`
+        AND ${alias}.retired_lifecycle_version = ${binds.lifecycleVersion}
+        AND EXISTS (
+          SELECT 1
+            FROM control_admin_users confirming_admin
+           WHERE confirming_admin.id = ${alias}.actor_control_admin_id
+             AND confirming_admin.status = 'active'
+        )`
 }
 
 /**

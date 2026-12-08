@@ -166,7 +166,8 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
   async function restoreInvitation(
     member: Member,
     teamId: string,
-    role: 'admin' | 'member'
+    role: 'admin' | 'member',
+    confirmingAdminId: string = controlAdminId
   ): Promise<Invitation> {
     const created = (await createInvitationForTeams({
       inviteeName: 'Restored Member',
@@ -174,7 +175,7 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
       purpose: 'member_invitation',
       teamAssignments: [{ teamId, role }],
       fallbackRole: 'member',
-      restore: { controlAdminId, userId: member.id, reason: 'Back from leave' },
+      restore: { controlAdminId: confirmingAdminId, userId: member.id, reason: 'Back from leave' },
     })) as { id: string }
     const token = await holder.pool.query<{ token: string; status: string }>(
       `SELECT token, status FROM invitations WHERE id = $1::uuid`,
@@ -449,6 +450,65 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
     expect(restored.status).toBe(200)
     expect(restored.body).toMatchObject({ userId: member.id, lifecycleState: 'active' })
     expect(await userRow(member.id)).toMatchObject({ lifecycle_state: 'active' })
+  })
+
+  it('a restore confirmed by a Control admin who was disabled since no longer restores', async () => {
+    const confirmingAdminId = randomUUID()
+    await holder.pool.query(
+      `INSERT INTO control_admin_users (id, username, password_hash, role, status)
+       VALUES ($1, $2, 'member-restore-password-fixture-hash', 'admin', 'active')`,
+      [confirmingAdminId, `member-restore-password-disabled-${confirmingAdminId}`]
+    )
+    const member = await seedUser('restore-disabled-admin')
+    const team = await seedTeam('restore-disabled-admin-team')
+    await addMember(team, member.id, 'member')
+    const removal = await remove(member, `restore-disabled-admin-${member.id}`)
+    const invitation = await restoreInvitation(member, team, 'member', confirmingAdminId)
+    const setAdminStatus = (status: 'active' | 'disabled') =>
+      holder.pool.query(`UPDATE control_admin_users SET status = $2 WHERE id = $1::uuid`, [
+        confirmingAdminId,
+        status,
+      ])
+    await setAdminStatus('disabled')
+
+    const refused = await accept(invitation, member.email)
+
+    expect(refused.status).toBe(401)
+    expect(refused.body).not.toHaveProperty('token')
+    expect(await userRow(member.id)).toMatchObject({
+      lifecycle_state: 'retired',
+      lifecycle_version: String(removal.lifecycleVersion),
+    })
+    expect(await records(member.id)).toEqual([
+      {
+        invitation_id: invitation.id,
+        status: 'pending',
+        restored_lifecycle_version: null,
+        completed: false,
+      },
+    ])
+    expect(await invitationState(invitation.id)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+    expect(await memberships(member.id)).toEqual([
+      { team_id: team, role: 'member', status: 'deleted' },
+    ])
+    expect(await activeSessionCount(member.id)).toBe(0)
+
+    // Positive control: the same invitation restores once the admin is active.
+    await setAdminStatus('active')
+    const restored = await accept(invitation, member.email)
+    expect(restored.status).toBe(200)
+    expect(restored.body).toMatchObject({ userId: member.id, lifecycleState: 'active' })
+    expect(await records(member.id)).toEqual([
+      {
+        invitation_id: invitation.id,
+        status: 'completed',
+        restored_lifecycle_version: String(removal.lifecycleVersion + 1),
+        completed: true,
+      },
+    ])
   })
 
   it('a replay of an old accepted invitation never restores (#1348)', async () => {

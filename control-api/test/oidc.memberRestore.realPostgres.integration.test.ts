@@ -301,7 +301,11 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
   }
 
   /** The Control admin's confirmed re-invite (spec §5.5): an invitation and a pending record. */
-  async function restoreInvitation(member: Member, teams: TeamGrant[]): Promise<string> {
+  async function restoreInvitation(
+    member: Member,
+    teams: TeamGrant[],
+    confirmingAdminId: string = actorId
+  ): Promise<string> {
     const created = (await createInvitationForTeams({
       inviteeName: 'Restored Member',
       email: member.email,
@@ -309,7 +313,7 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
       teamAssignments: teams,
       fallbackRole: 'member',
       restore: {
-        controlAdminId: actorId,
+        controlAdminId: confirmingAdminId,
         userId: member.id,
         reason: 'oidc member restore fixture reason',
       },
@@ -1077,6 +1081,76 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
         { team_id: otherTeam, role: 'member', status: 'active' },
       ])
     )
+  })
+
+  it('a restore confirmed by a Control admin who was disabled since answers account_disabled', async () => {
+    const confirmingAdminId = randomUUID()
+    await testPool.query(
+      `INSERT INTO control_admin_users (id, username, password_hash, role, status)
+       VALUES ($1, $2, 'fixture-password-hash', 'admin', 'active')`,
+      [confirmingAdminId, `oidc-member-restore-disabled-${confirmingAdminId}`]
+    )
+    const setAdminStatus = (status: 'active' | 'disabled') =>
+      testPool.query(`UPDATE control_admin_users SET status = $2 WHERE id = $1::uuid`, [
+        confirmingAdminId,
+        status,
+      ])
+    const teamId = await seedTeam('disabled-admin')
+    const { member, subject, removedVersion } = await removedLinkedMember(
+      defaultFake,
+      'disabled-admin',
+      [{ teamId, role: 'member' }]
+    )
+    const invitationId = await restoreInvitation(
+      member,
+      [{ teamId, role: 'member' }],
+      confirmingAdminId
+    )
+    const claims = { sub: subject, email: member.email, email_verified: true }
+    await setAdminStatus('disabled')
+    const before = await watchedTables()
+
+    const fromLink = await invitationProof(defaultFake, claims, {
+      invitationId,
+      invitedEmail: member.email,
+    })
+    expect(await signIn(defaultFake, fromLink)).toEqual({
+      status: 'refused',
+      reason: 'account_disabled',
+    })
+    const plain = await defaultFake.signIn(claims)
+    expect(await signIn(defaultFake, plain)).toEqual({
+      status: 'refused',
+      reason: 'account_disabled',
+    })
+
+    expect(await watchedTables()).toEqual(before)
+    expect(await lifecycleOf(member.id)).toEqual({ state: 'retired', version: removedVersion })
+    expect(await records(member.id)).toEqual([
+      { invitation_id: invitationId, status: 'pending', restored_lifecycle_version: null },
+    ])
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+
+    // Positive control: the same restore completes once the admin is active.
+    await setAdminStatus('active')
+    const restored = signedIn(
+      await signIn(
+        defaultFake,
+        await invitationProof(defaultFake, claims, { invitationId, invitedEmail: member.email })
+      )
+    )
+    expect(restored.created).toStrictEqual({
+      account: false,
+      link: false,
+      restored: { invitationId },
+    })
+    expect(await userRow(member.id)).toEqual(activeAt(removedVersion + 1))
+    expect(await memberships(member.id)).toEqual([
+      { team_id: teamId, role: 'member', status: 'active' },
+    ])
   })
 
   it('a restore invitation from an earlier removal does not restore', async () => {
