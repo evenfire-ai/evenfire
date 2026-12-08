@@ -9,6 +9,7 @@ import {
   withTransaction,
 } from '../src/db.js'
 import type { PinnedFetchOptions } from '../src/http/pinnedFetch.js'
+import { rootLogger } from '../src/observability/logger.js'
 import type { OidcProviderConfiguration } from '../src/oidc/configuration.js'
 import type { VerifiedOidcIdentityProof } from '../src/oidc/protocol.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
@@ -1421,10 +1422,39 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
           )
         })
 
-      const outcome = await signIn(fake, proof, { transaction: pausingAfterQualification })
+      const warnings: Array<{ fields: Record<string, unknown>; message: unknown }> = []
+      const warn = vi.spyOn(rootLogger, 'warn').mockImplementation(((
+        fields: Record<string, unknown>,
+        message: unknown
+      ) => {
+        warnings.push({ fields, message })
+      }) as never)
+      let outcome: OidcMemberSignInResult
+      try {
+        outcome = await signIn(fake, proof, { transaction: pausingAfterQualification })
+      } finally {
+        warn.mockRestore()
+      }
 
       expect(pauses).toEqual([{ locked: false }])
       expect(outcome).toEqual({ status: 'refused', reason: 'account_disabled' })
+      // The withdrawal is logged, as the other two withdrawn-restore refusals
+      // are, with the member and the invitation only: never the email.
+      const withdrawnLogs = warnings.filter(
+        entry => entry.fields.event === 'oidc_member_restore_withdrawn'
+      )
+      expect(withdrawnLogs).toEqual([
+        {
+          fields: {
+            component: 'oidc_member_sign_in',
+            event: 'oidc_member_restore_withdrawn',
+            userId: member.id,
+            invitationId,
+          },
+          message: expect.any(String),
+        },
+      ])
+      expect(JSON.stringify(warnings)).not.toContain(member.email)
       // The rollback undoes the connection record too.
       expect(await connectionCount(registrationId)).toBe(0)
       expect(await linkCount(subject)).toBe(0)

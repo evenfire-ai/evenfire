@@ -260,7 +260,20 @@ async function confirmedRestore(
     invitationId === null
       ? await findNewestQualifyingRestore(db, member)
       : await findQualifyingRestore(db, { ...member, invitationId })
-  if (qualifying === null) throw new OidcRestoreWithdrawnError()
+  if (qualifying === null) {
+    // Logged as the other withdrawn restores are. `invitationId` is the
+    // link's invitation, null for a plain sign-in. Never the email.
+    rootLogger.warn(
+      {
+        component: 'oidc_member_sign_in',
+        event: 'oidc_member_restore_withdrawn',
+        userId: user.id,
+        invitationId,
+      },
+      'the restore no longer qualifies under the invitation and record locks; the sign-in is rolled back'
+    )
+    throw new OidcRestoreWithdrawnError()
+  }
   return qualifying
 }
 
