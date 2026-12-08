@@ -269,7 +269,7 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
       ...PRE020_MIGRATIONS,
       '020-conversation-attachments',
       '021-clear-cancelled-end-stamps',
-      '020-session-catalog-outbox',
+      '022-session-catalog-outbox',
     ])
 
     const queue = new MessageQueue()

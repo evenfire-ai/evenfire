@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import Database from 'better-sqlite3'
 import * as fs from 'node:fs/promises'
 import type * as http from 'node:http'
 import * as os from 'node:os'
@@ -18,6 +19,7 @@ import { SessionSearchTool } from '../core/tools/sessionSearch'
 import { SpilloverReadTool } from '../core/tools/spilloverRead'
 import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
 import { type ChatMessage, ConversationState, FinishReason } from '../core/types'
+import { prepareStatements } from '../db/statements'
 import {
   ChannelAttachmentStore,
   prepareChannelAttachmentStoreAtBoot,
@@ -480,8 +482,10 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     const pod1 = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
     const desktopKey = 'desktop-user-77:rpc:agent-1:chat-77'
     const channelKey = 'U_77:slack:D_77:default'
-    const endedKey = 'desktop-user-77:rpc:agent-1:chat-ended'
+    const endedKey = 'U_77:slack:D_77_ENDED:default'
+    const legacyEndedKey = 'desktop-user-77:rpc:agent-1:chat-legacy-ended'
 
+    let legacyId = ''
     try {
       const cm = pod1.agent.getConversationManager()
       // 1) Desktop rpc chat: complete Turn 1, suspend Turn 2, cancel Turn 2 (state returns to 'idle', no end stamp, #1700)
@@ -532,22 +536,54 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       chConv.activeTaskId = undefined
       await pod1.storeHandle.store.persistApprovalResolved(chConv, 'req-c2', 'cancel')
 
-      // 3) A session ended by endObsoleteApprovalSession for the same desktop prefix must be excluded.
+      // 3) A channel session ended by endObsoleteApprovalSession must be excluded
+      //    (only channel sessions end; an rpc one is refused).
       const endedConv = await cm.getOrCreate(endedKey, {
-        userId: 'desktop-user-77',
-        channelType: 'rpc',
-        channelId: 'agent-1',
-        threadId: 'chat-ended',
-        source: 'rpc',
+        userId: 'U_77',
+        channelType: 'slack',
+        channelId: 'D_77_ENDED',
+        source: 'slack',
+        linkedUserId: 'linked-user-a',
       })
       await cm.startTurn(endedConv, 'Ended chat', 'task-e1')
       await cm.completeTurn(endedConv, 'Done')
-      await pod1.storeHandle.store.endObsoleteApprovalSession!({
-        sessionKey: endedKey,
-        endReason: 'identity_revoked',
+      await expect(
+        pod1.storeHandle.store.endObsoleteApprovalSession!({
+          sessionKey: endedKey,
+          endReason: 'identity_revoked',
+        })
+      ).resolves.toEqual({ ended: true, sessionId: endedConv.id })
+
+      // 4) A Desktop chat to be ended below, as a state.db written before rpc
+      //    sessions stopped ending may hold one.
+      const legacyConv = await cm.getOrCreate(legacyEndedKey, {
+        userId: 'desktop-user-77',
+        channelType: 'rpc',
+        channelId: 'agent-1',
+        threadId: 'chat-legacy-ended',
+        source: 'rpc',
       })
+      await cm.startTurn(legacyConv, 'Legacy chat', 'task-l1')
+      await cm.completeTurn(legacyConv, 'Done')
+      legacyId = legacyConv.id
     } finally {
       await pod1.shutdown()
+    }
+
+    // The end op now refuses rpc sessions, so the row is ended with the op's
+    // own statement. Without this row the desktop listing below could not tell
+    // whether `state != 'ended'` filters anything.
+    const raw = new Database(dbPath)
+    try {
+      expect(
+        prepareStatements(raw).endSessionAtomic.run({
+          id: legacyId,
+          ended_at: Date.now() / 1000,
+          end_reason: 'identity_revoked',
+        }).changes
+      ).toBe(1)
+    } finally {
+      raw.close()
     }
 
     // Pod 2 cold reload: both cancelled-approval idle chats remain visible and retain Turn 1; ended chat is excluded!
@@ -560,6 +596,15 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       expect(summaries.map(s => s.key)).toEqual([desktopKey])
       expect(summaries[0]!.state).toBe(ConversationState.Idle)
 
+      // The channel-side bulk read skips the ended channel session too.
+      await pod2.storeHandle.store.prefetchUserSessions('U_77:slack:')
+      expect(
+        pod2.storeHandle.store
+          .listByPrefix('U_77:slack:')
+          .map(entry => entry.key)
+          .sort()
+      ).toEqual([channelKey])
+
       const reloadedDesk = await pod2.storeHandle.store.getOrLoad(desktopKey)
       expect(reloadedDesk).toBeDefined()
       expect(reloadedDesk!.turns[0]!.user_input).toBe('Desktop Turn 1 history')
@@ -570,6 +615,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
 
       const reloadedEnded = await pod2.storeHandle.store.getOrLoad(endedKey)
       expect(reloadedEnded).toBeUndefined()
+      expect(await pod2.storeHandle.store.getOrLoad(legacyEndedKey)).toBeUndefined()
     } finally {
       await pod2.shutdown()
     }
