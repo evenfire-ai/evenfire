@@ -176,10 +176,13 @@ export type SdkNotificationSummary = {
   deliveryPolicyRef: string | null
 }
 
+/** A medium the notification preferences can name: the media control-api accepts. */
+export type NotificationPreferenceMedium = 'telegram' | 'slack' | 'teams'
+
 export type UserNotificationPreferences = {
-  preferredMedium: 'telegram' | 'slack' | null
+  preferredMedium: NotificationPreferenceMedium | null
   channelFallbackEnabled: boolean
-  verifiedMedia: Array<'telegram' | 'slack'>
+  verifiedMedia: NotificationPreferenceMedium[]
 }
 
 /**
@@ -190,7 +193,7 @@ export type UserNotificationPreferences = {
  * unless the stored value is already `true`.
  */
 export type UpdateNotificationPreferencesInput = {
-  preferredMedium?: 'telegram' | 'slack' | null
+  preferredMedium?: NotificationPreferenceMedium | null
   channelFallbackEnabled?: boolean
   channelFallbackOptIn?: true
 }
