@@ -247,6 +247,8 @@ export interface ChannelAttachmentInventoryRow {
 export interface EndObsoleteApprovalSessionResult {
   ended: boolean
   sessionId: string | null
+  /** Set when the target exists but may not end; nothing was written. */
+  refused?: 'rpc_session'
 }
 
 // ─── In-memory shape returned by reconstruct helpers ──────────────────

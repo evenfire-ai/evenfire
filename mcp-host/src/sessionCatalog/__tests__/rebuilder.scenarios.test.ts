@@ -201,10 +201,10 @@ describe('SessionCatalogRebuilder', () => {
     await openRpcSession(before, USER_A, 'chat-legacy-1')
     await openRpcSession(before, USER_A, 'chat-legacy-2')
     await before.shutdown()
-    // Roll the file back to before migration 020; reopening runs the real migration.
+    // Roll the file back to before migration 022; reopening runs the real migration.
     const raw = new Database(dbPath)
     raw.exec(`DROP TABLE session_catalog_outbox; DROP TABLE catalog_meta;`)
-    raw.prepare(`DELETE FROM migrations_meta WHERE name = '020-session-catalog-outbox'`).run()
+    raw.prepare(`DELETE FROM migrations_meta WHERE name = '022-session-catalog-outbox'`).run()
     raw.close()
     expect(existsSync(dbPath)).toBe(true)
 
