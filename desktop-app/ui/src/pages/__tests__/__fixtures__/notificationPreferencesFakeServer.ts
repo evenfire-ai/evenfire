@@ -10,6 +10,8 @@
  * (`notificationPreferencesFakeServer.contract.test.ts`) compares its answers
  * with `tests/contracts/notification-preferences-put-cases.json`.
  */
+import { ApiError } from '../../../../../src/httpClient'
+import { wrapLikeElectronIpc } from '../../../hooks/domain/__tests__/__fixtures__/ipcErrors'
 
 export type FakeMedium = 'telegram' | 'slack' | 'teams'
 
@@ -40,13 +42,24 @@ function normalizeMedium(value: unknown): FakeMedium | null {
   return null
 }
 
+/** The IPC channel behind `window.clerum.notificationPreferences.update`. */
+export const NOTIFICATION_PREFERENCES_UPDATE_CHANNEL = 'notificationPreferences:update'
+
 /**
- * The message the Desktop main process puts on a rejected request
- * (`ApiError`, `desktop-app/src/httpClient.ts`), for a fake that rejects the
- * way `window.clerum.notificationPreferences.update` does.
+ * The error the renderer receives when `window.clerum.notificationPreferences.update`
+ * is refused. The main process throws an `ApiError` (`desktop-app/src/httpClient.ts`)
+ * whose message is `<status> <statusText>: <error>`; `ipcRenderer.invoke` does not
+ * pass that error through but rejects with a new Error whose message is
+ * `Error invoking remote method '<channel>': <String(error)>`. The contract test
+ * pins this to the real `AuthClient` over a stubbed answer.
  */
-export function rejectionMessage(result: { status: 400 | 409; error: string }): string {
-  return `${result.status} ${STATUS_TEXT[result.status]}: ${result.error}`
+export function rejection(result: { status: 400 | 409; error: string }): Error {
+  const mainProcessError = new ApiError(
+    `${result.status} ${STATUS_TEXT[result.status]}: ${result.error}`,
+    result.status,
+    JSON.stringify({ error: result.error })
+  )
+  return wrapLikeElectronIpc(NOTIFICATION_PREFERENCES_UPDATE_CHANNEL, mainProcessError)
 }
 
 export function createNotificationPreferencesFakeServer(initial: {

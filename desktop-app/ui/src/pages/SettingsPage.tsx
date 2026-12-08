@@ -34,6 +34,7 @@ import type {
   DesktopAppInfo,
   DesktopReleaseStatus,
   ExternalChannelsSummary,
+  NotificationPreferenceMedium,
   ProfileSettingsOpenOptions,
 } from '../../../src/types'
 import type { SettingsPageProps } from './SettingsPage.types'
@@ -318,9 +319,8 @@ export function SettingsPage({
     checkedAt: null,
     loading: false,
   })
-  const [draftPreferredMedium, setDraftPreferredMedium] = useState<'telegram' | 'slack' | null>(
-    channelNotificationPreferences.preferredMedium
-  )
+  const [draftPreferredMedium, setDraftPreferredMedium] =
+    useState<NotificationPreferenceMedium | null>(channelNotificationPreferences.preferredMedium)
   const [draftChannelFallbackEnabled, setDraftChannelFallbackEnabled] = useState(
     channelNotificationPreferences.channelFallbackEnabled
   )
@@ -853,8 +853,12 @@ export function SettingsPage({
                     }
                     onChange={event => {
                       const value = event.target.value
+                      // The picked value is one of the options rendered below; the
+                      // empty option is the only other value and means automatic.
                       setDraftPreferredMedium(
-                        value === 'telegram' || value === 'slack' ? value : null
+                        channelNotificationPreferences.verifiedMedia.find(
+                          medium => medium === value
+                        ) ?? null
                       )
                     }}
                   >
@@ -865,7 +869,7 @@ export function SettingsPage({
                     </option>
                     {channelNotificationPreferences.verifiedMedia.map(medium => (
                       <option key={medium} value={medium}>
-                        {medium === 'telegram' ? 'Telegram' : 'Slack'}
+                        {socialChannelLabel(medium)}
                       </option>
                     ))}
                   </SelectInput>

@@ -15,7 +15,7 @@ import {
   type FakeView,
   type NotificationPreferencesFakeServer,
   createNotificationPreferencesFakeServer,
-  rejectionMessage,
+  rejection,
 } from './__fixtures__/notificationPreferencesFakeServer'
 import { defaultSettingsProps, makeAuthValue } from './__fixtures__/settingsPageProps'
 
@@ -175,13 +175,13 @@ async function mountWorld(s: Scheduler, stored: FakeStoredRow | null): Promise<W
       }
       if (failure) {
         w.failures += 1
-        throw new Error(rejectionMessage(failureResult(failure)))
+        throw rejection(failureResult(failure))
       }
       const before = srv.storedRow() ?? NO_ROW
       const result = srv.put({ ...body })
       if (result.status !== 200) {
         w.failures += 1
-        throw new Error(rejectionMessage(result))
+        throw rejection(result)
       }
       const after = srv.storedRow() ?? NO_ROW
       const label = `PUT ${JSON.stringify(body)} over ${JSON.stringify(before)}`

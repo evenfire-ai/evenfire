@@ -1,12 +1,28 @@
 // @vitest-environment node
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
+import { STATUS_CODES } from 'node:http'
+import { AuthClient } from '../../../../src/authClient'
+import { ApiError } from '../../../../src/httpClient'
+import type { UpdateNotificationPreferencesInput } from '../../../../src/types'
+import { wrapLikeElectronIpc } from '../../hooks/domain/__tests__/__fixtures__/ipcErrors'
 import {
   type FakeAccount,
   type FakeMedium,
   type FakeStoredRow,
+  NOTIFICATION_PREFERENCES_UPDATE_CHANNEL,
   createNotificationPreferencesFakeServer,
+  rejection,
 } from './__fixtures__/notificationPreferencesFakeServer'
+
+vi.mock('../../../../src/config.js', () => ({
+  config: {
+    externalRestApiBaseUrl: 'http://rest',
+    requestTimeoutMs: 60000,
+  },
+}))
+
+const SESSION_TOKEN = 'fixture-session-token'
 
 /**
  * Pins the Desktop fake server to the shared PUT case table, which control-api
@@ -68,6 +84,24 @@ function resolveRow(row: CaseRow, ids: Map<string, string>): FakeStoredRow {
   return { ...row, account: resolveRef(row.account, ids) as string | null }
 }
 
+/** Seeds a fake with the case's stored row and active accounts, and resolves its body. */
+function seed(testCase: PutCase) {
+  const ids = accountIds(testCase)
+  const active: FakeAccount[] = testCase.active.map(account => ({
+    id: ids.get(`@${account.ref}`)!,
+    medium: account.medium,
+  }))
+  const storedBefore = testCase.stored ? resolveRow(testCase.stored, ids) : null
+  const server = createNotificationPreferencesFakeServer({ stored: storedBefore, active })
+  const body = Object.fromEntries(
+    Object.entries(testCase.body).map(([key, value]) => [
+      key,
+      key === 'preferredAccountId' ? resolveRef(value, ids) : value,
+    ])
+  )
+  return { ids, storedBefore, server, body }
+}
+
 let casesRun = 0
 
 describe('Desktop notification preferences fake server', () => {
@@ -83,19 +117,7 @@ describe('Desktop notification preferences fake server', () => {
   it.each(table.cases.map(testCase => [testCase.id, testCase] as const))(
     'the Desktop fake answers every PUT case as the table says: %s',
     (_id, testCase) => {
-      const ids = accountIds(testCase)
-      const active: FakeAccount[] = testCase.active.map(account => ({
-        id: ids.get(`@${account.ref}`)!,
-        medium: account.medium,
-      }))
-      const storedBefore = testCase.stored ? resolveRow(testCase.stored, ids) : null
-      const server = createNotificationPreferencesFakeServer({ stored: storedBefore, active })
-      const body = Object.fromEntries(
-        Object.entries(testCase.body).map(([key, value]) => [
-          key,
-          key === 'preferredAccountId' ? resolveRef(value, ids) : value,
-        ])
-      )
+      const { ids, storedBefore, server, body } = seed(testCase)
 
       const result = server.put(body)
       casesRun += 1
@@ -119,4 +141,51 @@ describe('Desktop notification preferences fake server', () => {
       }
     }
   )
+
+  it('the fake rejects as the renderer receives a refused PUT', async () => {
+    // The real producer: External REST relays control-api's refusal as the
+    // status, its standard text and `{ "error": "<code>" }`; the real
+    // AuthClient turns it into the main-process error, which Electron's
+    // ipcRenderer.invoke wraps before the renderer sees it.
+    const refusedCases = table.cases.filter(testCase => testCase.expect.status !== 200)
+    const fetchMock = vi.fn<typeof fetch>()
+    vi.stubGlobal('fetch', fetchMock)
+    let refusedRun = 0
+    try {
+      for (const testCase of refusedCases) {
+        const expected = testCase.expect as { status: 400 | 409; error: string }
+        const { server, body } = seed(testCase)
+        const fakeResult = server.put(body)
+        if (fakeResult.status === 200) {
+          throw new Error(`${testCase.id}: the fake accepted a PUT the table refuses`)
+        }
+        fetchMock.mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: expected.error }), {
+            status: expected.status,
+            statusText: STATUS_CODES[expected.status],
+            headers: { 'content-type': 'application/json' },
+          })
+        )
+        const mainProcessError = await new AuthClient()
+          .updateNotificationPreferences(SESSION_TOKEN, body as UpdateNotificationPreferencesInput)
+          .then(
+            () => {
+              throw new Error(`${testCase.id}: the real AuthClient resolved a refused PUT`)
+            },
+            (error: unknown) => error
+          )
+        expect(mainProcessError, testCase.id).toBeInstanceOf(ApiError)
+        expect(rejection(fakeResult).message, testCase.id).toBe(
+          wrapLikeElectronIpc(NOTIFICATION_PREFERENCES_UPDATE_CHANNEL, mainProcessError as ApiError)
+            .message
+        )
+        refusedRun += 1
+      }
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(refusedRun).toBeGreaterThan(0)
+    expect(refusedRun).toBe(refusedCases.length)
+    expect(fetchMock).toHaveBeenCalledTimes(refusedRun)
+  })
 })

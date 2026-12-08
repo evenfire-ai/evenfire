@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import {
   DESKTOP_COMMANDS,
   formatDesktopShortcut,
@@ -158,7 +160,7 @@ describe('SettingsPage', () => {
   it.each<{
     row: string
     held: Pick<UserNotificationPreferences, 'preferredMedium' | 'channelFallbackEnabled'>
-    medium?: '' | 'telegram' | 'slack'
+    medium?: '' | 'telegram' | 'slack' | 'teams'
     toggle?: boolean
     body: UpdateNotificationPreferencesInput
   }>([
@@ -213,6 +215,79 @@ describe('SettingsPage', () => {
       expect(onSave.mock.calls[0]![0]).toStrictEqual(body)
     }
   )
+
+  it('lists a verified Teams account as Teams', async () => {
+    const { select } = await renderChannelFallback({
+      preferredMedium: null,
+      channelFallbackEnabled: false,
+      verifiedMedia: ['slack', 'teams'],
+    })
+    expect(Array.from(select.options, option => option.textContent)).toStrictEqual([
+      'Most recently verified channel',
+      'Slack',
+      'Teams',
+    ])
+  })
+
+  it('picking Teams saves teams', async () => {
+    const { onSave, user, section, select } = await renderChannelFallback({
+      preferredMedium: null,
+      channelFallbackEnabled: false,
+      verifiedMedia: ['slack', 'teams'],
+    })
+    await user.selectOptions(select, 'teams')
+    await user.click(section.getByRole('button', { name: 'Save changes' }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave.mock.calls[0]![0]).toStrictEqual({ preferredMedium: 'teams' })
+
+    // Producer round trip: the body Desktop sends is the body of the shared PUT
+    // case row that control-api runs on real PostgreSQL.
+    const table = JSON.parse(
+      readFileSync(
+        resolve(
+          __dirname,
+          '../../../../../tests/contracts/notification-preferences-put-cases.json'
+        ),
+        'utf8'
+      )
+    ) as { cases: Array<{ id: string; body: Record<string, unknown> }> }
+    const row = table.cases.find(testCase => testCase.id === 'T2-teams-medium-only')
+    if (!row) {
+      throw new Error(
+        `case T2-teams-medium-only is not in the PUT case table (${table.cases.length} cases loaded)`
+      )
+    }
+    expect(onSave.mock.calls[0]![0]).toStrictEqual(row.body)
+  })
+
+  it('a stored Teams preference is shown as Teams', async () => {
+    const { user, section, checkbox, select } = await renderChannelFallback({
+      preferredMedium: 'teams',
+      channelFallbackEnabled: false,
+      verifiedMedia: ['slack', 'teams'],
+    })
+    expect(select.value).toBe('teams')
+    expect(select.selectedOptions[0]?.textContent).toBe('Teams')
+    expect(section.queryByRole('button', { name: 'Save changes' })).toBeNull()
+    // Liveness: the same form offers Save once something changes.
+    await user.click(checkbox)
+    expect(section.getByRole('button', { name: 'Save changes' })).toBeTruthy()
+  })
+
+  it('saving the fallback over a stored Teams preference does not name the medium', async () => {
+    const { onSave, user, section, checkbox } = await renderChannelFallback({
+      preferredMedium: 'teams',
+      channelFallbackEnabled: false,
+      verifiedMedia: ['slack', 'teams'],
+    })
+    await user.click(checkbox)
+    await user.click(section.getByRole('button', { name: 'Save changes' }))
+    expect(onSave).toHaveBeenCalledTimes(1)
+    expect(onSave.mock.calls[0]![0]).toStrictEqual({
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    })
+  })
 
   it('unchecking then checking the fallback again leaves nothing to save', async () => {
     const { onSave, user, section, checkbox } = await renderChannelFallback({
