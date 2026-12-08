@@ -17,7 +17,12 @@ const composerStateValue = {
   composerReferenceAttachments: [] as never[],
   requestComposerFocus: vi.fn(),
 }
-const chatListValue = { chatList: [], chatListLoading: false, sessionStateByChatId: {} }
+const chatListValue = {
+  chatList: [],
+  chatListLoading: false,
+  sessionStateByChatId: {},
+  sessionUnion: [],
+}
 const actionsValue = {
   chatEndRef: { current: null },
   handleSelectChat: vi.fn(),

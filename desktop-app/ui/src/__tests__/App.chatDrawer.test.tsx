@@ -42,6 +42,7 @@ import {
 } from '@/gfs/__fixtures__/gfsProducerFixtures'
 import { GfsWatchEventSource, mainDriveKey } from '@/gfs/__fixtures__/gfsWatchEvents'
 import type { AppNotification } from '@/uiTypes'
+import { deriveSessionUnion } from './__fixtures__/vmSessionUnion'
 
 // The universal tab store now lives inside the controller (single writer;
 // `navItem` derives from the active tab). These tests mock the controller, so
@@ -385,6 +386,9 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
+    sessionsTableFeed: null,
+    heldAgentRefs: [],
+    mountSessionsTableFeed: () => () => undefined,
     notifications: [],
     toasts: [],
     pendingApprovals: [],
@@ -437,6 +441,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
       }
     }
   }
+  deriveSessionUnion(controller as never)
   return controller
 }
 

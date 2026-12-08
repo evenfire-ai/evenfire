@@ -1197,22 +1197,10 @@ export function App() {
     return {
       agentName: vm.selectedAgent,
       chatId: vm.activeChatId,
-      title: openConversationTitle(
-        vm.chatList,
-        vm.latestChatSessions,
-        vm.selectedAgent,
-        vm.activeChatId
-      ),
+      title: openConversationTitle(vm.sessionUnion, vm.selectedAgent, vm.activeChatId),
       teamId: vm.currentTeamId || undefined,
     }
-  }, [
-    vm.activeChatId,
-    vm.chatList,
-    vm.currentTeamId,
-    vm.latestChatSessions,
-    vm.navItem,
-    vm.selectedAgent,
-  ])
+  }, [vm.activeChatId, vm.currentTeamId, vm.navItem, vm.selectedAgent, vm.sessionUnion])
   activeConversationOriginRef.current = activeConversationOrigin
 
   /**
@@ -3030,12 +3018,7 @@ export function App() {
     const active = {
       agentRef: vm.selectedAgent as string,
       chatId: vm.activeChatId ?? null,
-      title: findConversationEntry(
-        vm.chatList,
-        vm.latestChatSessions,
-        vm.selectedAgent,
-        vm.activeChatId
-      )?.title,
+      title: findConversationEntry(vm.sessionUnion, vm.selectedAgent, vm.activeChatId)?.title,
     }
     const id = nextChatTabId()
     setWorkspaceTabs(state => {
@@ -3062,10 +3045,9 @@ export function App() {
     nextChatTabId,
     setWorkspaceTabs,
     vm.activeChatId,
-    vm.chatList,
-    vm.latestChatSessions,
     vm.navItem,
     vm.selectedAgent,
+    vm.sessionUnion,
   ])
 
   // Reset ephemeral UI + the workspace store when the authenticated principal
@@ -3743,6 +3725,10 @@ export function App() {
       chatListHasMoreRemoteSessions: vm.chatListHasMoreRemoteSessions,
       latestChatSessions: vm.latestChatSessions,
       latestChatSessionsLoading: vm.latestChatSessionsLoading,
+      sessionUnion: vm.sessionUnion,
+      sessionsTableFeed: vm.sessionsTableFeed,
+      heldAgentRefs: vm.heldAgentRefs,
+      mountSessionsTableFeed: vm.mountSessionsTableFeed,
       sessionStateByChatId: vm.sessionStateByChatId,
       sessionStateByChatKey: vm.sessionStateByChatKey,
     }),
@@ -3753,6 +3739,10 @@ export function App() {
       vm.chatListHasMoreRemoteSessions,
       vm.latestChatSessions,
       vm.latestChatSessionsLoading,
+      vm.sessionUnion,
+      vm.sessionsTableFeed,
+      vm.heldAgentRefs,
+      vm.mountSessionsTableFeed,
       vm.sessionStateByChatId,
       vm.sessionStateByChatKey,
     ]

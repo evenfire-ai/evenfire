@@ -18,8 +18,8 @@
  * Holds are read from the controller as an input, like the clock.
  *
  * Probes, which only record and delegate:
- * - `createCatalogFeeds`: the engine, to drive `loadMore` the way the All
- *   sessions table will (C10 is not wired yet), and each publication;
+ * - `createCatalogFeeds`: the engine, to drive `loadMore` on the sidebar's and
+ *   the selected agent's feeds directly, and each publication;
  * - `createSessionFsmStore`: every dispatch with the entry before and after,
  *   and the store, to read the FSM at rest.
  *
@@ -45,15 +45,36 @@
  *   tombstone of the user is acknowledged, and every one the catalog did not
  *   reject is hidden there.
  *
+ * All sessions table (F6): a table hook renders alongside the controller, as
+ * `AllSessionsPage` does, while the sessions tab is the active route: it mounts
+ * its filter's feed and pages it with the real auto-pagination hook, treating
+ * the table as `TABLE_ROWS` rows high (the sentinel is on screen while fewer
+ * rows are visible). It also reads the presentation hook over the session
+ * union. Invariants:
+ * - L5 after `FinalHead`: the table holds the filtered catalog up to a screen
+ *   or to its end, with no hole; at rest, a table with its sentinel on screen
+ *   cannot page (the auto-pagination ran);
+ * - K5 per tail request: at most one tail of the current chain in flight per
+ *   feed, no cursor asked again once answered, no tail after a failed one in
+ *   the same chain;
+ * - S8 at rest: labels unique over the union, every visible row (sidebar,
+ *   selected agent, table) labelled, a chat of `all` titled as `all` has it;
+ * - K6 at rest: the allocator ran at most once per distinct input.
+ *
  * Seed: LIST_MODEL_SEED (fixed default), LIST_MODEL_PATH to replay one run,
  * LIST_MODEL_RUNS (default below) for the run count.
  */
+import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import fc, { type Scheduler } from 'fast-check'
 import type { SessionCatalogDbRow } from '@clerum/session-catalog-contract'
+import { DESKTOP_ROUTES } from '@constants/navigation'
 import { CATALOG_LAG_GRACE_MS, CATALOG_PAGE_LIMIT } from '@constants/sessionCatalog'
-import { dbRow, suspendedHostRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { useCatalogAutoPaginate } from '@hooks/useCatalogAutoPaginate'
+import { useSessionPresentationOf } from '@hooks/useSessionPresentation'
+import { dbRow, serverOrder, suspendedHostRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import { RpcProxyClient } from '../../../../../src/rpcProxyClient'
 import type {
   ApprovalDecisionResult,
@@ -63,9 +84,12 @@ import type {
   ChatTombstoneAck,
   SessionMessagesResult,
 } from '../../../../../src/types'
+import type { useAppController } from '../../useAppController'
 import type { CatalogFeeds } from '../catalogFeeds'
 import type { CatalogPublication } from '../catalogFeeds.types'
 import type { SessionFsmEvent, SessionFsmState, SessionFsmStore } from '../sessionFsm'
+import { useAgentsDataController } from '../useAgentsDataController'
+import type { SessionsTableFeed } from '../useChatListController'
 import {
   type AppControllerClerumHandle,
   type RenderAppControllerResult,
@@ -134,6 +158,23 @@ const probe = vi.hoisted(() => ({
   onLocalKnown: null as null | ((agent: string, chatId: string) => void),
   onReset: null as null | (() => void),
 }))
+
+/** Runs of the #1651 allocator, read by K6. */
+const allocator = vi.hoisted(() => ({ agents: 0, sessions: 0 }))
+vi.mock('@lib/agentDisplayLabels', async importOriginal => {
+  const mod = await importOriginal<typeof import('@lib/agentDisplayLabels')>()
+  return {
+    ...mod,
+    agentDisplayLabels: (...args: Parameters<typeof mod.agentDisplayLabels>) => {
+      allocator.agents += 1
+      return mod.agentDisplayLabels(...args)
+    },
+    sessionDisplayLabels: (...args: Parameters<typeof mod.sessionDisplayLabels>) => {
+      allocator.sessions += 1
+      return mod.sessionDisplayLabels(...args)
+    },
+  }
+})
 
 // Main's IPC module, only to derive the cursor sanitizer's rejection.
 type IpcHandler = (event: unknown, payload?: unknown) => Promise<unknown>
@@ -268,6 +309,69 @@ function debug(line: string) {
   if (DEBUG) process.stderr.write(`${line}\n`)
 }
 
+// ─── All sessions table ──────────────────────────────────────────────────────
+
+/** The table's height in rows: its sentinel is on screen while fewer are visible. */
+const TABLE_ROWS = 70
+
+const identities = new WeakMap<object, number>()
+let nextIdentity = 0
+function identity(value: object) {
+  let id = identities.get(value)
+  if (id === undefined) {
+    id = ++nextIdentity
+    identities.set(value, id)
+  }
+  return id
+}
+
+/** What the table and the presentation hook saw in the last render. */
+const tableProbe = {
+  open: false,
+  filter: null as string | null,
+  feed: null as SessionsTableFeed | null,
+  presentation: null as ReturnType<typeof useSessionPresentationOf> | null,
+  /** Distinct allocator inputs the renders saw (K6). */
+  agentInputs: new Set<string>(),
+  sessionInputs: new Set<string>(),
+}
+
+function resetTableProbe() {
+  tableProbe.open = false
+  tableProbe.filter = null
+  tableProbe.feed = null
+  tableProbe.presentation = null
+  tableProbe.agentInputs.clear()
+  tableProbe.sessionInputs.clear()
+  allocator.agents = 0
+  allocator.sessions = 0
+}
+
+/**
+ * The All sessions table without its markup: while the sessions tab is the
+ * active route it mounts its filter's feed and pages it with the real
+ * auto-pagination hook, its sentinel on screen while fewer than `TABLE_ROWS`
+ * rows show. It reads the presentation hook over the session union.
+ */
+function useModelTable(vm: ReturnType<typeof useAppController>) {
+  const tab = vm.activeWorkspaceTab?.kind === 'sessions' ? vm.activeWorkspaceTab : undefined
+  const open = vm.navItem === DESKTOP_ROUTES.sessions && tab !== undefined
+  const filter = tab?.sessions?.agentFilter ?? null
+  const mount = vm.mountSessionsTableFeed
+  useEffect(() => (open ? mount(filter) : undefined), [open, filter, mount])
+  const key = filter === null ? 'all' : `agent:${filter}`
+  const feed = open && vm.sessionsTableFeed?.key === key ? vm.sessionsTableFeed : null
+  useCatalogAutoPaginate(feed, feed !== null && !feed.loading && feed.rows.length < TABLE_ROWS)
+  const { agentDisplayByName, agentNames } = useAgentsDataController()
+  const presentation = useSessionPresentationOf(vm.sessionUnion)
+  tableProbe.agentInputs.add(`${identity(agentDisplayByName)}|${identity(agentNames)}`)
+  tableProbe.sessionInputs.add(`${identity(vm.sessionUnion)}|${identity(presentation.agentLabels)}`)
+  tableProbe.open = open
+  tableProbe.filter = filter
+  tableProbe.feed = feed
+  tableProbe.presentation = presentation
+}
+
 // ─── Real side ────────────────────────────────────────────────────────────────
 
 type CatalogCall = {
@@ -327,6 +431,7 @@ type Real = {
   failNextHead: boolean
   rateLimitNext: boolean
   rejectNextTail: boolean
+  failNextTail: boolean
   staleNextTail: boolean
   longNextCursor: boolean
   // Ledger.
@@ -362,6 +467,13 @@ type Real = {
   }
   /** K7: transcript reads and wakes when the completion fired, checked at the first decide. */
   k7: { loads: number; wakes: number; checked: boolean }
+  /** Tails as they left the renderer, with their chain and outcome (K5). */
+  tails: Array<{
+    feed: string
+    chainId: number
+    cursor: string
+    state: 'pending' | 'ok' | 'failed' | 'rateLimited'
+  }>
   /** Chats whose `chat:delete` resolved (H7): out of every list from then on (S2). */
   deleted: Set<string>
   /** The next hide POST fails this way. */
@@ -712,9 +824,20 @@ function checkL1(
       .filter(r => !undetermined.has(key(r)))
       .map(key)
       .join(', ')
+  // A feed the open table paged holds catalog rows past its head's page too:
+  // L1 judges the head's page and candidates, L5 judges what paging brought.
+  const pagedBeyondHead = (feedKey: string, expected: Row[]) => {
+    if (!tableProbe.open || tableProbe.feed?.key !== feedKey) return () => true
+    const head = new Set(expected.map(key))
+    const catalog = new Set(
+      real.servers[real.serverTeam].rows().map(r => `${r.hostRef}:${r.chatId}`)
+    )
+    return (r: { agent: string; chatId: string }) => head.has(key(r)) || !catalog.has(key(r))
+  }
   const all = v.latestChatSessions.map(s => ({ agent: s.agentRef, chatId: s.id }))
   if (feeds.all) {
     const expected = expectedFeed(real, null)
+    const judged = all.filter(pagedBeyondHead('all', expected))
     const head = real.headRows.get('all') ?? []
     const model = expected
       .slice(0, 8)
@@ -724,13 +847,15 @@ function checkL1(
         return `${key(r)}@${r.at}(server ${row ? Number(row.lastActivityAt) : '-'}, local ${local})`
       })
       .join(' ')
-    expect(label(all), `L1 all\nmodel: ${model}\n${trail(real)}`).toBe(label(expected))
+    expect(label(judged), `L1 all\nmodel: ${model}\n${trail(real)}`).toBe(label(expected))
   }
   const selected = v.selectedAgent
   if (selected && feeds.agent) {
     const active = v.activeChatId ? `${selected}:${v.activeChatId}` : null
-    const actual = v.chatList.map(s => ({ agent: selected, chatId: s.id }))
     const expected = expectedFeed(real, selected)
+    const actual = v.chatList
+      .map(s => ({ agent: selected, chatId: s.id }))
+      .filter(pagedBeyondHead(`agent:${selected}`, expected))
     // The open chat keeps its row out of chain, also when the head that merged
     // it auto-selected another one (A4 Fuera, r8).
     const withoutActive = (rows: Array<{ agent: string; chatId: string }>) =>
@@ -847,6 +972,118 @@ function checkAtRest(real: Real) {
   if (real.clerum.rpc.listSessions.mock.calls.length > 0) {
     violation(real, 'K1', 'rpc:listSessions was called')
   }
+  checkTableAtRest(real)
+}
+
+/**
+ * K5, as a tail leaves the renderer: at most one tail of a feed's current chain
+ * in flight, a cursor answered once is not asked again, and a chain whose tail
+ * failed asks no more until a head replaces it (or Retry, which the model does
+ * not press).
+ */
+function trackTail(real: Real, query: CatalogSessionsQuery) {
+  if (query.cursor === undefined) return null
+  const feed = feedOf(query)
+  const chainId = probe.feeds?.feedState(feed as never)?.tailInFlight?.chainId
+  if (chainId === undefined) return null
+  const sameChain = real.tails.filter(t => t.feed === feed && t.chainId === chainId)
+  if (sameChain.some(t => t.state === 'pending')) {
+    violation(real, 'K5', `${feed}: two tails of chain ${chainId} in flight`)
+  }
+  if (sameChain.some(t => t.state === 'ok' && t.cursor === query.cursor)) {
+    violation(real, 'K5', `${feed}: cursor of chain ${chainId} asked again after its answer`)
+  }
+  if (sameChain.some(t => t.state === 'failed')) {
+    violation(real, 'K5', `${feed}: a tail of chain ${chainId} after a failed one`)
+  }
+  const tail = { feed, chainId, cursor: query.cursor, state: 'pending' as const }
+  real.tails.push(tail as Real['tails'][number])
+  return real.tails[real.tails.length - 1]!
+}
+
+/** S8 and K6 on the presentation hook, and the table's auto-pagination, at rest. */
+function checkTableAtRest(real: Real) {
+  const v = view(real)
+  const presentation = tableProbe.presentation
+  const feed = tableProbe.feed
+  // E1 at rest: a table whose sentinel is on screen has nothing left it can page.
+  if (feed && !feed.loading && feed.rows.length < TABLE_ROWS && feed.canPaginate) {
+    violation(real, 'L5', `${feed.key}: the sentinel is on screen and the feed can still page`)
+  }
+  if (presentation) {
+    const labels = Object.values(presentation.sessionLabels).map(p => p.label)
+    if (new Set(labels).size !== labels.length) violation(real, 'S8', 'two sessions share a label')
+    const agentLabels = Object.values(presentation.agentLabels)
+    if (new Set(agentLabels).size !== agentLabels.length) {
+      violation(real, 'S8', 'two agents share a label')
+    }
+    const shown = [
+      ...v.latestChatSessions,
+      ...(v.selectedAgent ? v.chatList.map(chat => ({ ...chat, agentRef: v.selectedAgent! })) : []),
+      ...(feed?.rows ?? []),
+    ]
+    for (const row of shown) {
+      if (!presentation.sessionLabels[sessionPresentationKey(row.agentRef, row.id)]) {
+        violation(real, 'S8', `${row.agentRef}:${row.id} is shown without a label`)
+      }
+    }
+    for (const row of v.latestChatSessions) {
+      const title = presentation.sessionLabels[sessionPresentationKey(row.agentRef, row.id)]?.title
+      if (title !== undefined && title !== row.title) {
+        violation(real, 'S8', `${row.agentRef}:${row.id} is titled "${title}", not as in \`all\``)
+      }
+    }
+  }
+  // K6: the allocator runs only when its inputs change.
+  if (allocator.agents > tableProbe.agentInputs.size) {
+    violation(
+      real,
+      'K6',
+      `agent labels allocated ${allocator.agents}× for ${tableProbe.agentInputs.size} inputs`
+    )
+  }
+  if (allocator.sessions > tableProbe.sessionInputs.size) {
+    violation(
+      real,
+      'K6',
+      `session labels allocated ${allocator.sessions}× for ${tableProbe.sessionInputs.size} inputs`
+    )
+  }
+}
+
+/**
+ * L5 after a head nothing races: an open table holds the filtered catalog in
+ * the catalog's order up to a screen of rows, or all of it, with no hole. Chats
+ * this device knows locally may survive out of order, so they are not judged.
+ */
+function checkL5(real: Real) {
+  const feed = tableProbe.feed
+  if (!tableProbe.open || !feed || feed.loading || feed.failureRow !== null) return
+  if (now() < real.retryUntil) return
+  const filter = tableProbe.filter
+  const shown = new Set(feed.rows.map(row => `${row.agentRef}:${row.id}`))
+  const expected = real.servers[real.serverTeam]
+    .rows()
+    .filter(
+      row =>
+        (filter === null || row.hostRef === filter) &&
+        visibleToModel(real, row.hostRef) &&
+        !real.deleted.has(`${row.hostRef}:${row.chatId}`)
+    )
+    .sort(serverOrder)
+    .map(row => `${row.hostRef}:${row.chatId}`)
+  count('L5 checked')
+  count('L5 rows', feed.rows.length)
+  const missing = expected.filter(key => !shown.has(key))
+  if (feed.rows.length < TABLE_ROWS && missing.length > 0) {
+    violation(real, 'L5', `${feed.key}: ${missing.length} rows unreachable (first ${missing[0]})`)
+    return
+  }
+  const firstMissing = expected.findIndex(key => !shown.has(key))
+  if (firstMissing < 0) return
+  const known = (key: string) => real.local.has(key) || real.everActive.has(key)
+  const hole = expected.slice(firstMissing).find(key => shown.has(key) && !known(key))
+  if (hole) violation(real, 'L5', `${feed.key}: ${expected[firstMissing]} missing above ${hole}`)
 }
 
 function trail(real: Real) {
@@ -1016,9 +1253,9 @@ class SelectAgent extends Step {
 }
 
 /**
- * E2: the All sessions filter; no feed of its own yet (C10 lands in F6). From
- * the chat route it opens the sessions tab first, a navigation that re-runs the
- * selection (E15), so it counts as a selection here.
+ * E2: the All sessions filter; the table mounts the filter's feed and pages it.
+ * From the chat route it opens the sessions tab first, a navigation that re-runs
+ * the selection (E15), so it counts as a selection here.
  */
 class SetFilter extends Step {
   selects = true
@@ -1371,6 +1608,16 @@ class FailNextHead extends Step {
   }
 }
 
+/** The next tail meets a catalog outage: the chain keeps its cursor and pages no more. */
+class FailNextTail extends Step {
+  label() {
+    return 'failNextTail'
+  }
+  async apply(real: Real) {
+    real.failNextTail = true
+  }
+}
+
 class RateLimitNext extends Step {
   label() {
     return 'rateLimitNext'
@@ -1493,7 +1740,9 @@ class Restart extends Step {
     real.hideRetryUntil = 0
     real.completions = []
     real.expectedDecides = []
-    real.app = renderAppController()
+    // K6 counts per mounted renderer: a new one allocates its labels once again.
+    resetTableProbe()
+    real.app = renderAppController(useModelTable)
     for (let round = 0; round < 40; round += 1) {
       await drain(real)
       const v = view(real)
@@ -1543,6 +1792,7 @@ function clearFaults(real: Real) {
   real.failNextHead = false
   real.rateLimitNext = false
   real.rejectNextTail = false
+  real.failNextTail = false
   real.staleNextTail = false
   real.longNextCursor = false
   real.hideFault = null
@@ -1584,6 +1834,7 @@ async function finalHead(real: Real) {
   checkAtRest(real)
   assertClean(real)
   checkL1(real, { all: true, agent: true }, activeAtHead)
+  checkL5(real)
   await checkL3(real)
   assertClean(real)
   const v = view(real)
@@ -1640,9 +1891,13 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
       .map(([agent, pick, after]) => new OpenSession(agent, pick, after))
   ),
   fc.tuple(agentArb, settleArb).map(([agent, after]) => new SelectAgent(agent, after)),
-  fc
-    .tuple(fc.constantFrom<Agent | null>(A, B, null), settleArb)
-    .map(([agent, after]) => new SetFilter(agent, after)),
+  // The table pages `all` (up to three pages here): open it often, unfiltered most.
+  ...[1, 2, 3].map(() =>
+    fc
+      .tuple(fc.constantFrom<Agent | null>(A, B, C, null, null), settleArb)
+      .map(([agent, after]) => new SetFilter(agent, after))
+  ),
+  settleArb.map(after => new FailNextTail(after)),
   settleArb.map(after => new TeamSwitch(after)),
   fc.tuple(agentArb, settleArb).map(([agent, after]) => new Hold(agent, after)),
   fc
@@ -1875,6 +2130,7 @@ async function setup(
     failNextHead: false,
     rateLimitNext: false,
     rejectNextTail: false,
+    failNextTail: false,
     staleNextTail: false,
     longNextCursor: false,
     command: 0,
@@ -1885,6 +2141,7 @@ async function setup(
     lastHeadSeq: new Map(),
     approves: [],
     violations: [],
+    tails: [],
     fsmModel: new Map(),
     completions: [],
     expectedDecides: [],
@@ -2016,6 +2273,10 @@ async function setup(
     if (cursor !== undefined && real.rejectNextTail) {
       real.rejectNextTail = false
       return reject(failures.cursor)
+    }
+    if (cursor !== undefined && real.failNextTail) {
+      real.failNextTail = false
+      return reject(failures.server)
     }
     const server = real.servers[real.serverTeam]
     const headCall: Real['headCalls'][number] | null =
@@ -2183,7 +2444,8 @@ async function setup(
   clerum.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) =>
     answer(query)
   )
-  real.app = renderAppController()
+  resetTableProbe()
+  real.app = renderAppController(useModelTable)
   await waitFor(() => expect(view(real).isAuthenticated).toBe(true), { timeout: 10_000 })
   await waitFor(() => expect(view(real).initialExperienceLoading).toBe(false), {
     timeout: 10_000,
@@ -2194,7 +2456,18 @@ async function setup(
   await settle(6)
   clerum.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) => {
     const issuedTeam = real.serverTeam
+    const tail = trackTail(real, query)
     const scheduled = scheduledList(query)
+    if (tail) {
+      scheduled.then(
+        () => {
+          tail.state = 'ok'
+        },
+        (error: unknown) => {
+          tail.state = error === failures.rateLimit ? 'rateLimited' : 'failed'
+        }
+      )
+    }
     scheduled.catch((error: unknown) => {
       // Only a 429 of the current scope generation sets the window.
       if (error === failures.rateLimit && currentServerTeam(real) === issuedTeam) {

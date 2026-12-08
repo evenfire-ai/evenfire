@@ -32,6 +32,7 @@ import {
 import { HTML_PREVIEW_INLINE_MAX_BYTES } from '@constants/htmlPreview'
 import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { useInlineRename } from '@hooks/useInlineRename'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
 import { estimateBase64DecodedLength } from '../../lib/base64Size'
 import { byUpdatedDesc } from '../../lib/catalogMerge'
@@ -328,7 +329,15 @@ export function ChatThread({
     chatListLoading,
     chatListHasMoreRemoteSessions = false,
     sessionStateByChatId,
+    sessionUnion,
   } = useChatListContext()
+  // One title per chat across surfaces: the session union's, which is `all`'s
+  // when both lists hold the chat.
+  const unionTitles = useMemo(
+    () =>
+      new Map(sessionUnion.map(row => [sessionPresentationKey(row.agentRef, row.id), row.title])),
+    [sessionUnion]
+  )
   const {
     chatEndRef,
     handleSelectChat: onSelectChat,
@@ -1034,7 +1043,12 @@ export function ChatThread({
             </p>
           ) : (
             <div className="agent-dedicated-sessions-list" ref={dedicatedSessionsRef}>
-              {visibleChats.map(chat => {
+              {visibleChats.map(listedChat => {
+                const unionTitle = selectedAgent
+                  ? unionTitles.get(sessionPresentationKey(selectedAgent, listedChat.id))
+                  : undefined
+                const chat =
+                  unionTitle === undefined ? listedChat : { ...listedChat, title: unionTitle }
                 const isMenuOpen = sessionMenuChatId === chat.id
                 const isRenaming = rename.editingKey === chat.id
                 return (

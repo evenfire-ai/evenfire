@@ -127,6 +127,7 @@ import {
   type ChatListControllerHost,
   type LatestSidebarChatEntry,
   type PendingChatSelection,
+  type SessionsTableFeed,
   type SidebarChatEntry,
   useChatListController,
 } from './useChatListController'
@@ -137,7 +138,7 @@ import type { PushToastOptions } from './useToastController'
 
 // Re-exported from `useChatListController` (§4.4) so external importers
 // (useWorkspaceController, useActivityController) keep their import site.
-export type { SidebarChatEntry, LatestSidebarChatEntry }
+export type { SidebarChatEntry, LatestSidebarChatEntry, SessionsTableFeed }
 
 /**
  * Per-chat session lifecycle snapshot, keyed by `makeTaskKey(agentRef, chatId)`.
@@ -598,6 +599,10 @@ export function useAgentChatController({
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
+    sessionUnion,
+    sessionsTableFeed,
+    heldAgentRefs,
+    mountSessionsTableFeed,
     hideAgent,
     loadChatList,
     clearList,
@@ -5073,6 +5078,10 @@ export function useAgentChatController({
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
+    sessionUnion,
+    sessionsTableFeed,
+    heldAgentRefs,
+    mountSessionsTableFeed,
     chatMessages,
     chatMessagesLoading,
     hasOlderMessages,

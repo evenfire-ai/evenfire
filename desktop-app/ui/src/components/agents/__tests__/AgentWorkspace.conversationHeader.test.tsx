@@ -86,14 +86,24 @@ vi.mock('@contexts/NavigationContext', () => ({
   }),
 }))
 
-vi.mock('@contexts/ChatListContext', () => ({
-  useChatListContext: () => ({
-    sessionStateByChatId: {},
-    activeChatId: chatMock.activeChatId,
-    chatList: chatMock.chatList,
-    latestChatSessions: chatMock.latestChatSessions,
-  }),
-}))
+// `chatList` stands for the selected agent's feed and `latestChatSessions` for
+// `all`; the header reads their union, built by the controller's own producer.
+vi.mock('@contexts/ChatListContext', async () => {
+  const { deriveSessionUnion } = await import('@/__tests__/__fixtures__/vmSessionUnion')
+  return {
+    useChatListContext: () => {
+      const value = {
+        sessionStateByChatId: {},
+        activeChatId: chatMock.activeChatId,
+        selectedAgent: navMock.selectedAgent,
+        chatList: chatMock.chatList,
+        latestChatSessions: chatMock.latestChatSessions,
+      }
+      deriveSessionUnion(value)
+      return value
+    },
+  }
+})
 
 vi.mock('@contexts/McpRuntimeContext', () => ({
   useMcpRuntimeContext: () => ({ hostRuntimeStatus: null }),
@@ -247,7 +257,7 @@ describe('AgentWorkspace chat — conversation header', () => {
     expect(navMock.handleSelectChatAgent).toHaveBeenCalledWith('alpha', { selectLatest: false })
   })
 
-  it('prefers the chat list title when both lists describe the conversation', () => {
+  it('shows the title of the cross-agent list when both lists describe the conversation, as the sidebar does (A3-164)', () => {
     chatMock.chatList = [listedEntry('chat-1', 'From the chat list')]
     chatMock.latestChatSessions = [
       { ...listedEntry('chat-1', 'From the latest sessions'), agentRef: 'alpha' },
@@ -255,7 +265,8 @@ describe('AgentWorkspace chat — conversation header', () => {
 
     renderChat()
 
-    expect(within(breadcrumb()).getByText('From the chat list')).toBeTruthy()
+    expect(within(breadcrumb()).getByText('From the latest sessions')).toBeTruthy()
+    expect(within(breadcrumb()).queryByText('From the chat list')).toBeNull()
   })
 
   it('takes the title from the cross-agent list until the chat list describes the conversation', () => {
