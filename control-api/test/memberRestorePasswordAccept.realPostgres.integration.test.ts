@@ -220,6 +220,27 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
     return { id: created.id, flowToken: flowTokenFor(token.rows[0]!.token, member.email) }
   }
 
+  /**
+   * A pending restore record a Control admin confirmed for `invitationId`,
+   * written by SQL: the directory service writes one only for a member
+   * invitation. It binds to the member's current removal, as the service's
+   * would, so it qualifies in every respect the invitation does not decide.
+   */
+  async function insertRestoreRecord(member: Member, invitationId: string): Promise<void> {
+    const inserted = await holder.pool.query(
+      `INSERT INTO user_restoration_operations (
+         target_user_id, actor_control_admin_id, reason, via, invitation_id,
+         retired_lifecycle_version, retirement_operation_id, teams, status
+       )
+       SELECT u.id, $2::uuid, 'Back from leave', 'invitation', $3::uuid,
+              u.lifecycle_version, u.retirement_operation_id, '[]'::jsonb, 'pending'
+         FROM users u
+        WHERE u.id = $1::uuid AND u.lifecycle_state = 'retired'`,
+      [member.id, controlAdminId, invitationId]
+    )
+    expect(inserted.rowCount).toBe(1)
+  }
+
   async function accept(invitation: Invitation, email: string, contract: 'v1' | 'v2' = 'v2') {
     return request(app())
       .post('/external/invitations/accept')
@@ -687,17 +708,17 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
     await addMember(team, member.id, 'member')
     const removal = await remove(member, `restore-password-reset-${member.id}`)
     // No route sends a removed member a password reset, and removal revokes
-    // pending ones. The directory service still attaches a Control admin's
-    // confirmed restore record to any purpose: the worst case, written after
-    // the removal so it is pending.
+    // pending ones. The directory service refuses a restore record on any
+    // purpose but a member invitation, so the worst case is written by SQL:
+    // a reset sent after the removal, with a pending confirmed record.
     const created = (await createInvitationForTeams({
       inviteeName: 'Removed Member',
       email: member.email,
       purpose: 'password_reset',
       teamAssignments: [],
       fallbackRole: 'member',
-      restore: { controlAdminId, userId: member.id, reason: 'Back from leave' },
     })) as { id: string }
+    await insertRestoreRecord(member, created.id)
     const stored = await holder.pool.query<{ token: string; status: string; purpose: string }>(
       `SELECT token, status, purpose FROM invitations WHERE id = $1::uuid`,
       [created.id]

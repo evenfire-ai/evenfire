@@ -264,6 +264,45 @@ describeRealPostgres('re-inviting a removed member on real PostgreSQL', () => {
     expect(mailer.registerAndSendInvitation).not.toHaveBeenCalled()
   })
 
+  it.each(['password_reset', 'admin_desktop_access'] as const)(
+    'a restore option is refused before any write when the purpose is %s',
+    async purpose => {
+      const member = await seedRemovedMember(`reinvite-${purpose.replaceAll('_', '-')}`)
+      const removed = await userRow(member.id)
+      const invite = (invitationPurpose: typeof purpose | 'member_invitation') =>
+        createInvitationForTeams({
+          inviteeName: 'Removed Member',
+          email: member.email,
+          purpose: invitationPurpose,
+          teamAssignments: [],
+          fallbackRole: 'member',
+          restore: { controlAdminId, userId: member.id, reason: 'Back from leave' },
+        })
+
+      const refusal = await invite(purpose).catch((error: unknown) => error)
+
+      // A programming error, not a restore refusal a route maps to a status.
+      expect(refusal).toBeInstanceOf(Error)
+      expect(refusal).not.toBeInstanceOf(UserRestorationError)
+      expect((refusal as Error).message).toBe(
+        `A restore confirmation needs a member_invitation, not ${purpose}`
+      )
+      expect(await invitationsFor(member.email)).toEqual([])
+      expect(await records(member.id)).toEqual([])
+      expect(mailer.registerAndSendInvitation).not.toHaveBeenCalled()
+      expect(await userRow(member.id)).toEqual(removed)
+
+      // Positive control: the same confirmation on a member invitation writes both.
+      const created = (await invite('member_invitation')) as { id: string }
+      expect(await invitationsFor(member.email)).toEqual([
+        { id: created.id, status: 'pending', purpose: 'member_invitation' },
+      ])
+      expect(await records(member.id)).toMatchObject([
+        { via: 'invitation', status: 'pending', invitation_id: created.id },
+      ])
+    }
+  )
+
   it('a team admin cannot invite a removed address', async () => {
     const team = await seedTeam('reinvite-managed')
     const manager = await seedUser('reinvite-manager')

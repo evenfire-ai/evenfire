@@ -547,9 +547,17 @@ async function createInvitationForTeamsRecord(
   input: InvitationForTeamsInput,
   options: { sendEmail: boolean; restore?: InvitationRestoreConfirmation }
 ) {
-  cleanupStaleDraftInvitations().catch(() => undefined)
   const purpose = normalizeInvitationPurpose(input.purpose)
   const restore = options.restore
+  // Only a member invitation restores (spec §5.6): no acceptance path restores
+  // through any other purpose, so a record on one could never complete. No
+  // caller passes one; a caller that did has a bug, refused before any write.
+  if (restore && purpose !== 'member_invitation') {
+    throw new Error(`A restore confirmation needs a member_invitation, not ${purpose}`)
+  }
+  // Best-effort removal of other, stale drafts: its failure must not fail this
+  // invitation, and the hourly cleanup timer retries it.
+  cleanupStaleDraftInvitations().catch(() => undefined)
   const inserted = await withTransaction(async db => {
     const invitation = await insertInvitationForTeams(db, {
       ...input,
@@ -598,7 +606,8 @@ export async function createInvitation(
 
 /**
  * With `restore`, a pending restore record for the removed member is inserted
- * in the invitation's insert transaction (spec §5.5).
+ * in the invitation's insert transaction (spec §5.5). Only a `member_invitation`
+ * takes one: with any other purpose this throws before any write.
  */
 export async function createInvitationForTeams(input: {
   inviteeName: string
