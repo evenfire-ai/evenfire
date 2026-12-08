@@ -701,6 +701,71 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
     ])
   })
 
+  it('a sign-in from an older restore invitation link restores with that invitation, not the newest', async () => {
+    const olderTeam = await seedTeam('link-older')
+    const newerTeam = await seedTeam('link-newer')
+    const { member, subject, removedVersion } = await removedLinkedMember(
+      defaultFake,
+      'link-older',
+      [{ teamId: olderTeam, role: 'admin' }]
+    )
+    const older = await restoreInvitation(member, [{ teamId: olderTeam, role: 'member' }])
+    const newer = await restoreInvitation(member, [{ teamId: newerTeam, role: 'inviter' }])
+    // The newest is decided by created_at, then by the random id: make the order explicit.
+    await testPool.query(
+      `UPDATE invitations SET created_at = created_at - INTERVAL '1 hour' WHERE id = $1`,
+      [older]
+    )
+    // Both restores qualify, so a plain sign-in would take the newer one.
+    expect(await records(member.id)).toEqual([
+      { invitation_id: older, status: 'pending', restored_lifecycle_version: null },
+      { invitation_id: newer, status: 'pending', restored_lifecycle_version: null },
+    ])
+    const proof = await invitationProof(
+      defaultFake,
+      { sub: subject, email: member.email, email_verified: true },
+      { invitationId: older, invitedEmail: member.email }
+    )
+
+    const result = signedIn(
+      await signIn(defaultFake, proof, {
+        completion: { kind: 'session', contract: 'v1', sessionPolicy },
+      })
+    )
+
+    expect(result.userId).toBe(member.id)
+    expect(result.created).toStrictEqual({
+      account: false,
+      link: false,
+      restored: { invitationId: older },
+    })
+    expect(await userRow(member.id)).toEqual(activeAt(removedVersion + 1))
+    // The link's invitation's team and role; the newer invitation's team never.
+    expect(await memberships(member.id)).toEqual([
+      { team_id: olderTeam, role: 'member', status: 'active' },
+    ])
+    expect(await invitationState(older)).toEqual({
+      status: 'accepted',
+      accepted_user_id: member.id,
+    })
+    // The restore's reset revoked the newer invitation, so its record no longer qualifies.
+    expect(await invitationState(newer)).toEqual({ status: 'revoked', accepted_user_id: null })
+    expect(await records(member.id)).toEqual([
+      {
+        invitation_id: older,
+        status: 'completed',
+        restored_lifecycle_version: String(removedVersion + 1),
+      },
+      { invitation_id: newer, status: 'pending', restored_lifecycle_version: null },
+    ])
+    expect(verifyExternalSessionToken(result.token)).toMatchObject({
+      userId: member.id,
+      teamId: olderTeam,
+      role: 'member',
+      authGeneration: removedVersion + 1,
+    })
+  })
+
   it('a plain sign-in with an xms_edov proof does not restore', async () => {
     const entra = entraFake('fake-member-restore-entra')
     await seedConnection(entra.provider)
