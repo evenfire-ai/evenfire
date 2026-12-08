@@ -241,6 +241,12 @@ function reduceCatalogSnapshot(
     isBadgeDedupe(state.notified) && state.notified?.taskId !== event.activeTaskId
       ? undefined
       : state.notified
+  // A page about the task this device already follows only updates it: marking it
+  // `catalog` would make resume skip a chat that was live here.
+  const followsSameTask =
+    state.source !== 'catalog' &&
+    state.activeTaskId !== undefined &&
+    event.activeTaskId === state.activeTaskId
   const next: SessionFsmState = {
     ...state,
     phase: event.pendingApproval
@@ -253,7 +259,7 @@ function reduceCatalogSnapshot(
     offlineUnderlying: undefined,
     decision: markDecisionSuperseded(state.decision),
     notified: keptNotified,
-    source: 'catalog',
+    source: followsSameTask ? state.source : 'catalog',
   }
   if (event.pendingApproval && event.activeTaskId !== undefined && !state.pendingApproval) {
     next.notified = { taskId: event.activeTaskId }

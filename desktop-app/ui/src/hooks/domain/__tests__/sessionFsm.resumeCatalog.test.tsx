@@ -76,3 +76,37 @@ it('reconciles the chats this device follows, never the catalog-only badges', as
   const hosts = clerum.rpc.loadSessionMessages.mock.calls.map(call => call[0])
   expect(hosts).toEqual(['agent-a'])
 })
+
+it('still reconciles a chat followed here after a page about its task lands', async () => {
+  const { result } = renderController()
+  await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
+  await waitFor(() => expect(onResume).not.toBeNull())
+  const fsm = result.current.sessionFsmStore
+  const followedKey = makeTaskKey('agent-a', 'agent-a-chat')
+  const sentAt = Date.now()
+  const quietMs = 6 * 60_000
+
+  const { items } = buildSessionCatalogPage(
+    [
+      dbRow('agent-a', 'agent-a-chat', sentAt + quietMs, {
+        state: 'processing',
+        activeTaskId: 'task-a',
+      }),
+    ],
+    { userId: CATALOG_USER_ID, teamId: null, agent: null, limit: 1 }
+  )
+  act(() => {
+    fsm.dispatch(followedKey, { type: 'SEND_STARTED' })
+    fsm.dispatch(followedKey, { type: 'TASK_CREATED', taskId: 'task-a' })
+    // The task keeps running with no FSM event past the outbox grace.
+    seedCatalogSnapshots(fsm, items, { issueSeq: 1, issuedAt: sentAt + quietMs })
+  })
+  expect(fsm.getState(followedKey)?.phase).toBe('processing')
+  clerum.rpc.loadSessionMessages.mockClear()
+
+  act(() => onResume!())
+
+  await waitFor(() => expect(clerum.rpc.loadSessionMessages).toHaveBeenCalled())
+  const hosts = clerum.rpc.loadSessionMessages.mock.calls.map(call => call[0])
+  expect(hosts).toEqual(['agent-a'])
+})
