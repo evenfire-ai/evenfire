@@ -34,6 +34,7 @@ import {
   notificationGraceSecondsRemaining,
   purgeStaleSdkNotifications,
   resetUserNotificationPreferences,
+  storedChannelFallback,
   waitForChannelReaderTerminalDelivery,
   waitForDesktopNotificationAck,
 } from './sdkWorkloadFixture'
@@ -405,6 +406,23 @@ test.describe('Evenfire sandbox-ui — cross-user SDK notification delivery', ()
         }
       })
     } finally {
+      // Leave no opted-in preferences row for the next spec of test2. Soft
+      // assertions record a failure without throwing, so they never replace an
+      // error of the test body and the cleanups below still run.
+      if (recipientId) {
+        expect
+          .soft(
+            () => resetUserNotificationPreferences(recipientId),
+            'reset notification preferences'
+          )
+          .not.toThrow()
+        expect
+          .soft(
+            () => expect(storedChannelFallback(recipientId)).toBe(''),
+            'the spec leaves no opted-in row'
+          )
+          .not.toThrow()
+      }
       if (browser) await browser.close().catch(() => undefined)
       cleanupTelegramMediumBinding(TELEGRAM_BINDING)
       removeTelegramCommunicationChannel()

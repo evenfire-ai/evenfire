@@ -36,6 +36,7 @@ import {
   purgeStaleSdkNotifications,
   resetUserNotificationPreferences,
   restartSdkCallerWorkload,
+  storedChannelFallback,
   waitForChannelReaderTerminalDelivery,
   waitForDesktopNotificationAck,
   waitForSdkCallerNotification,
@@ -246,6 +247,20 @@ test.describe('Plugin Workload SDK notifications', () => {
         expect(delivered?.deliveredMedium).toBe('telegram')
       })
     } finally {
+      // Leave no opted-in preferences row for the next spec of this user. Soft
+      // assertions record a failure without throwing, so they never replace an
+      // error of the test body and the cleanups below still run.
+      if (userId) {
+        expect
+          .soft(() => resetUserNotificationPreferences(userId), 'reset notification preferences')
+          .not.toThrow()
+        expect
+          .soft(
+            () => expect(storedChannelFallback(userId)).toBe(''),
+            'the spec leaves no opted-in row'
+          )
+          .not.toThrow()
+      }
       cleanupSdkWorkloadRecipe(recipeName)
       cleanupTelegramMediumBinding(TELEGRAM_BINDING)
       removeTelegramCommunicationChannel()
