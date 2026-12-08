@@ -1560,6 +1560,99 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
     }
   )
 
+  it('a restore invitation the sign-in could not apply rolls the restore back and answers account_disabled', async () => {
+    // Never seeded, so the connection record exists only if the sign-in commits.
+    const registrationId = 'fake-member-restore-not-applied'
+    const fake = unseededFake(registrationId)
+    const teamId = await seedTeam('not-applied')
+    const { member, subject, removedVersion } = await removedUnlinkedMember('not-applied', [
+      { teamId, role: 'member' },
+    ])
+    const invitationId = await restoreInvitation(member, [{ teamId, role: 'member' }])
+    const proof = await invitationProof(
+      fake,
+      { sub: subject, email: member.email, email_verified: true },
+      { invitationId, invitedEmail: member.email }
+    )
+
+    // Resolution locks the restore invitation pending, so its acceptance
+    // finding no pending row is a fault: the single-use transition of the
+    // restore invitation is not run and answers no row. Every other
+    // statement runs, the restore's included.
+    const seen = { restoreWrites: 0, acceptancesDropped: 0 }
+    const droppingTheRestoreAcceptance: TransactionRunner = work =>
+      committed(db => {
+        const query: DbClient['query'] = async (text, values) => {
+          if (
+            /UPDATE invitations\s+SET status = 'accepted'/.test(text) &&
+            values?.[0] === invitationId
+          ) {
+            seen.acceptancesDropped += 1
+            return { command: 'UPDATE', rowCount: 0, oid: 0, rows: [], fields: [] } as never
+          }
+          const result = await db.query(text, values)
+          if (/SET lifecycle_state = 'active',\s+retired_at = NULL/.test(text)) {
+            seen.restoreWrites += 1
+          }
+          return result
+        }
+        return work(
+          new Proxy(db, {
+            get: (target, key) => (key === 'query' ? query : Reflect.get(target, key)),
+          })
+        )
+      })
+    const warnings: Array<{ fields: Record<string, unknown>; message: unknown }> = []
+    const warn = vi.spyOn(rootLogger, 'warn').mockImplementation(((
+      fields: Record<string, unknown>,
+      message: unknown
+    ) => {
+      warnings.push({ fields, message })
+    }) as never)
+    let outcome: OidcMemberSignInResult
+    try {
+      outcome = await signIn(fake, proof, { transaction: droppingTheRestoreAcceptance })
+    } finally {
+      warn.mockRestore()
+    }
+
+    // The restore ran, and only the restore invitation's acceptance was dropped.
+    expect(seen).toEqual({ restoreWrites: 1, acceptancesDropped: 1 })
+    expect(outcome).toEqual({ status: 'refused', reason: 'account_disabled' })
+    expect(
+      warnings.filter(entry => entry.fields.event === 'oidc_member_restore_invitation_not_applied')
+    ).toEqual([
+      {
+        fields: {
+          component: 'oidc_member_sign_in',
+          event: 'oidc_member_restore_invitation_not_applied',
+          userId: member.id,
+          invitationId,
+        },
+        message: expect.any(String),
+      },
+    ])
+    expect(JSON.stringify(warnings)).not.toContain(member.email)
+    // The rollback undoes the restore, the link and the connection record.
+    expect(await connectionCount(registrationId)).toBe(0)
+    expect(await linkCount(subject)).toBe(0)
+    expect(await userRow(member.id)).toMatchObject({
+      lifecycle_state: 'retired',
+      lifecycle_version: String(removedVersion),
+    })
+    expect(await memberships(member.id)).toEqual([
+      { team_id: teamId, role: 'member', status: 'deleted' },
+    ])
+    expect(await activeSessions(member.id)).toBe(0)
+    expect(await records(member.id)).toEqual([
+      { invitation_id: invitationId, status: 'pending', restored_lifecycle_version: null },
+    ])
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+  })
+
   it('a teamless restore signs in teamless', async () => {
     const previousTeam = await seedTeam('teamless-previous')
     const { member, subject, removedVersion } = await removedLinkedMember(defaultFake, 'teamless', [
