@@ -1836,8 +1836,9 @@ delivery worker (`claimUserBoundNotificationDeliveries`) does not read the store
 preference: for an approval from a `sandbox-recipes` host that has no provider binding
 medium, it can still push to the user's most recently updated active account when that
 account is a Telegram or Slack account. The approval stays pending and the user can
-decide it in the Desktop App. This routing is unchanged by migration `0162`; the
-migration only makes `teams` one of the stored media that have this effect.
+decide it in the Desktop App. This routing is unchanged by migration
+`0162_notification_preferred_medium_allows_teams`; the migration only makes `teams` one
+of the stored media that have this effect.
 
 Turning the fallback on needs the opt-in marker. A
 `PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
