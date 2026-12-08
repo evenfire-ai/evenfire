@@ -1,6 +1,7 @@
 import { type DbTransactionClient, withTransaction } from '../../db.js'
 import { verifyMemberPassword } from '../auth/passwordCredentialVerification.js'
 import type { TeamRole } from './types.js'
+import { acceptedSinceLatestRestoreSql } from './userRestoration.js'
 
 type MembershipRow = {
   team_id: string | null
@@ -43,6 +44,13 @@ export async function findFirstActiveMembership(
   )
 }
 
+/**
+ * Writes the address's accepted invitations into the user's memberships, the
+ * newest per team winning, over every row not deleted. After a restore only
+ * the invitations accepted since it count (spec §7, #1219): the restore chose
+ * the member's teams and roles, and an invitation accepted before it must not
+ * hand back a role the restore did not grant.
+ */
 async function healAcceptedInvitationMemberships(
   db: {
     query: (
@@ -55,7 +63,7 @@ async function healAcceptedInvitationMemberships(
 ) {
   await db.query(
     `INSERT INTO team_members(team_id, user_id, role, status)
-       SELECT assignment.team_id, $1, assignment.role, 'active'
+       SELECT assignment.team_id, $1::uuid, assignment.role, 'active'
          FROM (
           SELECT DISTINCT ON (COALESCE(it.team_id, i.team_id))
                  COALESCE(it.team_id, i.team_id) AS team_id,
@@ -67,6 +75,7 @@ async function healAcceptedInvitationMemberships(
         WHERE LOWER(i.email) = LOWER($2)
           AND COALESCE(it.team_id, i.team_id) IS NOT NULL
           AND i.status = 'accepted'
+          AND ${acceptedSinceLatestRestoreSql('i', '$1::uuid')}
         ORDER BY COALESCE(it.team_id, i.team_id), i.accepted_at DESC NULLS LAST, i.created_at DESC
          ) assignment
        ON CONFLICT (team_id, user_id) DO UPDATE SET
@@ -78,6 +87,10 @@ async function healAcceptedInvitationMemberships(
   )
 }
 
+/**
+ * Links the address's accepted invitations without an accepted user to this
+ * user. After a restore, as for the heal, only those accepted since it.
+ */
 async function linkAcceptedInvitationsToUser(
   db: {
     query: (
@@ -90,9 +103,10 @@ async function linkAcceptedInvitationsToUser(
 ) {
   await db.query(
     `UPDATE invitations
-        SET accepted_user_id = COALESCE(accepted_user_id, $2)
+        SET accepted_user_id = COALESCE(accepted_user_id, $2::uuid)
       WHERE LOWER(email) = LOWER($1)
-        AND status = 'accepted'`,
+        AND status = 'accepted'
+        AND ${acceptedSinceLatestRestoreSql('invitations', '$2::uuid')}`,
     [email, userId]
   )
 }

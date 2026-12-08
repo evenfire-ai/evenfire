@@ -11,6 +11,7 @@ import { authenticateExternalUserSession } from '../src/services/auth/externalSe
 import {
   createInvitationForTeams,
   createPasswordSetupInvitationForUser,
+  googleLoginData,
   listManagedMembersForUser,
   listUsers,
   restoreRemovedMemberFromControlUi,
@@ -547,6 +548,75 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
     expect(await newestPendingInvitationTeams(member.email)).toEqual([
       { team_id: laterTeam, role: 'member' },
     ])
+  })
+
+  it('Google login after a restore ignores invitations accepted before it (#1219)', async () => {
+    // Witness: a member never restored is healed from an accepted invitation
+    // by email, its role raised to the invitation's.
+    const plainTeam = await seedTeam('google-heal-plain')
+    const plain = await seedUser('google-heal-plain')
+    await addMember(plainTeam, plain.id, 'member')
+    const plainInvitation = await insertInvitation(plain.email, plainTeam, 'admin', 'accepted')
+    await expect(googleLoginData({ email: plain.email })).resolves.toMatchObject({
+      user: { id: plain.id },
+      membership: { team_id: plainTeam, role: 'admin' },
+    })
+    expect(await memberships(plain.id)).toEqual([
+      { team_id: plainTeam, role: 'admin', status: 'active' },
+    ])
+    expect(await invitationState(plainInvitation.id)).toEqual({
+      status: 'accepted',
+      accepted_user_id: plain.id,
+    })
+
+    // The same rows for a member a Control admin restores into the team as a member.
+    const team = await seedTeam('google-heal-restored')
+    const member = await seedUser('google-heal-restored')
+    await addMember(team, member.id, 'admin')
+    const previous = await insertInvitation(member.email, team, 'admin', 'accepted')
+    const removal = await remove(member, `google-heal-restored-${member.id}`)
+    await restoreRemovedMemberFromControlUi({
+      via: 'control_ui',
+      controlAdminId,
+      userId: member.id,
+      reason: 'Back from leave',
+      lifecycleVersion: removal.lifecycleVersion,
+      teams: [{ teamId: team, role: 'member' }],
+      idempotencyKey: `google-heal-restore-${member.id}`,
+      requestId: null,
+    })
+
+    await expect(googleLoginData({ email: member.email })).resolves.toMatchObject({
+      isNewUser: false,
+      user: { id: member.id },
+      membership: { team_id: team, role: 'member' },
+    })
+    expect(await memberships(member.id)).toEqual([
+      { team_id: team, role: 'member', status: 'active' },
+    ])
+    // Nor is the invitation from before the restore adopted by the restored row.
+    expect(await invitationState(previous.id)).toEqual({
+      status: 'accepted',
+      accepted_user_id: null,
+    })
+
+    // An invitation accepted after the restore is healed and adopted as before.
+    const laterTeam = await seedTeam('google-heal-later')
+    const later = await insertInvitation(member.email, laterTeam, 'admin', 'accepted')
+    await holder.pool.query(`UPDATE invitations SET accepted_at = NOW() WHERE id = $1::uuid`, [
+      later.id,
+    ])
+    await googleLoginData({ email: member.email })
+    expect(await memberships(member.id)).toEqual(
+      [
+        { team_id: team, role: 'member', status: 'active' },
+        { team_id: laterTeam, role: 'admin', status: 'active' },
+      ].sort((a, b) => a.team_id.localeCompare(b.team_id))
+    )
+    expect(await invitationState(later.id)).toEqual({
+      status: 'accepted',
+      accepted_user_id: member.id,
+    })
   })
 
   it('password setup resend after an invitation restore copies the restore invitation', async () => {

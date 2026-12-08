@@ -715,7 +715,8 @@ export async function findNewestQualifyingRestore(
 /**
  * SQL condition (spec §7, #1219): the accepted invitation `invitation` (a
  * table alias) of the user `userId` (a SQL expression) counts for the
- * password setup resend and its pending flag only if it was accepted after
+ * password setup resend and its pending flag, and for login's membership heal
+ * and invitation link, only if it was accepted after
  * the user's latest completed restore, or is that restore's own invitation,
  * accepted in the restore's transaction. With no completed restore every
  * accepted invitation counts; after one, an accepted invitation without an
