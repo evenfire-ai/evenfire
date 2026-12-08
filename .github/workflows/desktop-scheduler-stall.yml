@@ -56,7 +56,7 @@ jobs:
 
       - name: Install Desktop native build prerequisite
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libsecret-1-dev
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" bash -c 'sudo apt-get update && sudo apt-get install --yes libsecret-1-dev'
 
       - name: Install dependencies
         working-directory: desktop-app
@@ -76,7 +76,7 @@ jobs:
 
       - name: Install Playwright Chromium
         working-directory: desktop-app
-        run: npx playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" npx playwright install --with-deps chromium
 
       - name: List test files
         if: matrix.shard == 1

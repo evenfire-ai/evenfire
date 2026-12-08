@@ -109,6 +109,11 @@ jobs:
       # blocks the merge.
       - name: Test the push failure notification
         run: bash scripts/tests/test-notify-push-failure.sh
+      # Also here because the ruleset requires this job: this test pins the retry script that
+      # every step installing from the runner's Ubuntu mirror runs through, so a step that drops
+      # it, or a new install step without it, blocks the merge.
+      - name: Test the package install retry
+        run: bash scripts/tests/test-retry-package-install.sh
 
   # ─── sharded test suites ──────────────────────────────────────────────────
   # desktop-app, mcp-host and control-api are the slowest suites, so each one
@@ -152,7 +157,7 @@ jobs:
       # node-gyp requires libsecret development metadata on Linux.
       - name: Install Desktop native build prerequisite
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install --yes libsecret-1-dev
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" bash -c 'sudo apt-get update && sudo apt-get install --yes libsecret-1-dev'
 
       - name: Install dependencies
         working-directory: desktop-app
@@ -195,7 +200,7 @@ jobs:
 
       - name: Install Playwright Chromium
         working-directory: desktop-app
-        run: npx playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" npx playwright install --with-deps chromium
 
       - name: Test subscription login privacy
         if: matrix.shard == 1
@@ -837,7 +842,7 @@ jobs:
         if: matrix.service == 'external-rest-api'
         working-directory: tests/e2e/playwright
         timeout-minutes: 15
-        run: npx playwright install --with-deps chromium
+        run: bash "$GITHUB_WORKSPACE/scripts/ci/retry-package-install.sh" npx playwright install --with-deps chromium
 
       - name: Run Profile UI recovery browser journeys
         if: matrix.service == 'external-rest-api'
