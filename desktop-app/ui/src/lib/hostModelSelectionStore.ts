@@ -122,6 +122,12 @@ interface Entry {
   /** True when the last list fetch threw. Distinct from `data === null`, which
    *  is the host's own answer "I have no model endpoint". */
   loadFailed: boolean
+  /**
+   * Armed by a failed list fetch (mount, focus, retry), spent by the first
+   * proof of life of the host after it. The re-read it buys does not re-arm,
+   * so a failure costs at most one extra read however many proofs follow.
+   */
+  aliveRetryArmed: boolean
   confirmedRevision: number | null
   /** Newest selection known to be on the server (accepted write or fresh read). */
   lastConfirmedModel: string | null
@@ -166,6 +172,7 @@ function getEntry(agentRef: string, chatId: string | null): Entry {
       error: null,
       conflicted: false,
       loadFailed: false,
+      aliveRetryArmed: false,
       confirmedRevision: null,
       lastConfirmedModel: null,
       staleRead: false,
@@ -283,6 +290,17 @@ function notify(entry: Entry): void {
  * Cached immutable view for React subscriptions: stable between store changes,
  * which is what `useSyncExternalStore` requires.
  */
+/**
+ * Spends the entry's re-read for its last failed fetch. `true` once per
+ * failure, and only while that failure is still the entry's state.
+ */
+export function takeHostAliveRetry(agentRef: string, chatId: string | null): boolean {
+  const entry = entries.get(keyFor(agentRef, chatId))
+  if (!entry?.aliveRetryArmed || !entry.loadFailed || entry.fetchInFlight) return false
+  entry.aliveRetryArmed = false
+  return true
+}
+
 export function getHostModelSelectionSnapshot(
   agentRef: string,
   chatId: string | null
@@ -436,7 +454,7 @@ export async function loadHostModels(
   transport: HostModelSelectionTransport,
   agentRef: string,
   chatId: string | null,
-  options: { force?: boolean } = {}
+  options: { force?: boolean; hostAliveRetry?: boolean } = {}
 ): Promise<void> {
   await readHostModels(transport, agentRef, chatId, options)
 }
@@ -452,7 +470,7 @@ async function readHostModels(
   transport: HostModelSelectionTransport,
   agentRef: string,
   chatId: string | null,
-  options: { force?: boolean }
+  options: { force?: boolean; hostAliveRetry?: boolean }
 ): Promise<string | null | undefined> {
   if (!agentRef) return undefined
   const entry = getEntry(agentRef, chatId)
@@ -465,6 +483,7 @@ async function readHostModels(
   entry.fetchInFlight = true
   entry.loading = true
   entry.loadFailed = false
+  entry.aliveRetryArmed = false
   // A new attempt replaces the previous load failure. Any other error (a CAS
   // conflict, an allowlist rejection) stays visible: this read is not an answer
   // to it, and a forced reload is exactly how a conflict is re-checked.
@@ -516,6 +535,9 @@ async function readHostModels(
       // `undefined` stays `undefined` so the view reports `error`, never
       // `unavailable` (which is the host's own answer, not ours).
       entry.loadFailed = true
+      // The proof-of-life re-read does not re-arm itself: with a live host
+      // whose /models keeps failing, proofs keep coming and would loop.
+      entry.aliveRetryArmed = !options.hostAliveRetry
       entry.error = LOAD_FAILED_ERROR
     }
     return undefined
@@ -720,6 +742,7 @@ export function resetHostModelSelectionStore(): void {
     entry.error = null
     entry.conflicted = false
     entry.loadFailed = false
+    entry.aliveRetryArmed = false
     entry.confirmedRevision = null
     entry.lastConfirmedModel = null
     entry.staleRead = false

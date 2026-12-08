@@ -9,6 +9,7 @@ import {
   markHostModelSelectionChanged,
   selectHostModel,
   subscribeHostModelSelection,
+  takeHostAliveRetry,
 } from '../lib/hostModelSelectionStore'
 import { useChatStore } from './useChatStore'
 
@@ -101,9 +102,16 @@ export function useHostModels(agentRef: string, chatId: string): UseHostModelsRe
   }, [transport, agentRef, selectionChatId])
   // The chat-less read never wakes the host, so a sleeping host leaves it
   // failed; nothing else re-reads it once the host is up (a send, an activity
-  // open or the wake's status probe proves it alive).
+  // open or the wake's status probe proves it alive). Proofs of life arrive on
+  // every activity event and read, so a failure buys one re-read, and that
+  // re-read failing buys none.
   useOnHostAlive(agentRef, () => {
-    if (getHostModelSelectionSnapshot(agentRef, selectionChatId).state === 'error') void refresh()
+    if (takeHostAliveRetry(agentRef, selectionChatId)) {
+      void loadHostModels(transport, agentRef, selectionChatId, {
+        force: true,
+        hostAliveRetry: true,
+      })
+    }
   })
   useEffect(() => {
     const onFocus = () => {
