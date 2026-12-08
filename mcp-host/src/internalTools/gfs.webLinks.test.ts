@@ -544,6 +544,10 @@ describe('an image input demoted to a reference', () => {
 
   it('drops a webLink that does not open the image', async () => {
     const { content, source } = await delivered(BASE)
+    // Witness: the unchanged read keeps its webLink through the same projection.
+    expect(parseGfsResourceLink(demotedResource(content, source).webLink as string)?.uri).toBe(
+      source.gfsUri
+    )
     const other = JSON.parse(await run(BASE, LINKED[0]![1])) as { data: { webLink: string } }
     const parsed = JSON.parse(content) as { resource: Record<string, unknown> }
     parsed.resource.webLink = other.data.webLink

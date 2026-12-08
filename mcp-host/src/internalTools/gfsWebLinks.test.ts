@@ -1,6 +1,10 @@
 import { beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { normalizeProfileUiOrigin, parseGfsResourceLink } from '@clerum/desktop-app-links'
+import {
+  buildGfsResourceWebLink,
+  normalizeProfileUiOrigin,
+  parseGfsResourceLink,
+} from '@clerum/desktop-app-links'
 import { type GfscProducer, type GfscResource, gfscProducer } from './__tests__/gfscProducer'
 import {
   GFS_WEB_LINK_MAX_DEPTH,
@@ -290,6 +294,10 @@ describe('gfsResourceWebLink', () => {
     expect(gfsResourceWebLink(BASE, 'main', 'report.md')).toBeNull()
     expect(gfsResourceWebLink(BASE, 'has space', rid)).toBeNull()
     expect(gfsResourceWebLink(BASE, '', rid)).toBeNull()
+    // Witness: the canonical drive and rid do get a link.
+    expect(gfsResourceWebLink(BASE, 'main', rid)).toBe(
+      buildGfsResourceWebLink(BASE, `gfs://main/${rid}`)
+    )
   })
 })
 
@@ -312,6 +320,8 @@ describe('resolveProfileUiLinkBase', () => {
       expect(resolveProfileUiLinkBase(env(base), log)).toBeNull()
       expect(log.warn).not.toHaveBeenCalled()
     }
+    // Witness: a set variable does give a base.
+    expect(resolveProfileUiLinkBase(env(BASE), warn())).toBe(BASE)
   })
 
   it('warns once and has no base for an invalid value, without logging it', () => {
