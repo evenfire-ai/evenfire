@@ -18,7 +18,9 @@ import {
 } from '../../approval/approvalMode'
 import type { ApprovalModeInputs, GateCause } from '../../approval/gateCause'
 import type { ShellVerdict } from '../../approval/shellClassifier'
+import { ApprovalController } from '../../extensions/approvalController'
 import type { ApprovalConfig } from '../../extensions/approvalTypes'
+import { UnifiedApprovalGateController } from '../../extensions/mcpApprovalGateController'
 import { type Decision, type ToolLaneGuardrail, guardrailDecisionsTotal } from '../../guardrails'
 import type { AgentEventEmitter, Safety, Tool, ToolRegistry } from '../../interfaces'
 import { CronManageTool, STATELESS_CRON_FORBIDDEN_MESSAGE } from '../../tools/cronManage'
@@ -363,95 +365,237 @@ describe('admitToolCall in a Telegram, Slack or Teams session at allow_all', () 
     expect(session.pending_approval).toBeUndefined()
     expect(records()).toEqual([['tool', 'ask', SOURCE, 'executed', 'unmatched_ask', 'interactive']])
   })
+})
 
-  it('a Slack allow_all session on a stateless Host refuses cron_manage create and enable and runs cleanup', async () => {
-    const job = { id: 'job-1', name: 'nightly', schedule: '0 0 * * *', task: 'ping' } as CronJob
-    const scheduler = {
-      getAllJobs: vi.fn(() => [job]),
-      getJob: vi.fn(() => job),
-      createJob: vi.fn(),
-      deleteJob: vi.fn(() => true),
-      enableJob: vi.fn(() => true),
-      disableJob: vi.fn(() => true),
-      triggerJob: vi.fn(),
-    }
-    // Stateless and without CLERUM_STATELESS_ALLOW_CRON_MANAGE.
-    const cronTool = new CronManageTool(
-      scheduler as unknown as CronScheduler,
-      undefined,
-      true,
-      false
-    )
-    const tools = [cronTool]
-    let gateCause: GateCause | 'proceed' = 'cron_forced'
-    const beforeTool = vi.fn<LoopConfig['loopController']['beforeTool']>((name, args, id) =>
-      gateCause === 'proceed'
-        ? 'proceed'
-        : suspendGate(gateCause, { id: id ?? 'x', name, arguments: args })
-    )
-    let admitted = 0
-    async function admit(action: string, stateless = true): Promise<ToolCallAdmission> {
-      admitted += 1
-      return admitToolCall(
-        {
-          id: `cron-${admitted}`,
+/**
+ * The loop controller taskExecutor builds for an interactive channel task
+ * (`taskExecutor.ts:3058-3081`): the real gate inside the real
+ * ApprovalController, with one `stateless` value feeding the gate, the
+ * cron_manage tool and `inputs.statelessLifecycle()`, as the single
+ * `appConfig.statelessLifecycle` does in production (`taskExecutor.ts:2877, 3058`).
+ */
+function slackHost(options: {
+  stateless: boolean
+  allowStatelessCron?: boolean
+  approvalTools?: Record<string, boolean>
+  denials?: [string, string | null][]
+  extraTools?: Tool[]
+}) {
+  const job = { id: 'job-1', name: 'nightly', schedule: '0 0 * * *', task: 'ping' } as CronJob
+  const scheduler = {
+    getAllJobs: vi.fn(() => [job]),
+    getJob: vi.fn(() => job),
+    createJob: vi.fn(),
+    deleteJob: vi.fn(() => true),
+    enableJob: vi.fn(() => true),
+    disableJob: vi.fn(() => true),
+    triggerJob: vi.fn(),
+  }
+  const cronTool = new CronManageTool(
+    scheduler as unknown as CronScheduler,
+    undefined,
+    options.stateless,
+    options.allowStatelessCron === true
+  )
+  const tools: Tool[] = [cronTool, ...(options.extraTools ?? [])]
+  const toolRegistry = registry(tools)
+  const approvalConfig: ApprovalConfig | undefined = options.approvalTools
+    ? { defaultPolicy: 'channel_users', channels: {}, tools: options.approvalTools }
+    : undefined
+  const gate = new UnifiedApprovalGateController(toolRegistry, () => approvalConfig, undefined, {
+    statelessLifecycle: options.stateless,
+    cronManageGateOnly: false,
+  })
+  const session = conversation('slack-host-session', {
+    ...(options.denials ? { denials: new Map(options.denials) } : {}),
+  })
+  const controller = new ApprovalController(session, gate, {
+    honorDenials: true,
+    toolRegistry,
+    forcedApprovalGate: gate,
+    modeAware: true,
+  })
+  const decisions: ReturnType<LoopConfig['loopController']['beforeTool']>[] = []
+  const beforeTool = vi.fn<LoopConfig['loopController']['beforeTool']>((name, args, id) => {
+    const decision = controller.beforeTool(name, args, id)
+    decisions.push(decision)
+    return decision
+  })
+  const config = makeConfig({
+    tools,
+    approvalMode: modeInputs('slack', { stateless: options.stateless }),
+    beforeTool,
+    conversation: session,
+  })
+  return { config, beforeTool, decisions, cronTool, scheduler }
+}
+
+function cronCall(action: string): ToolCall {
+  return {
+    id: `cron-${action}`,
+    name: 'cron_manage',
+    arguments: { action, jobId: 'job-1', task: ARG_SENTINEL, schedule: '0 0 * * *' },
+  }
+}
+
+describe('cron_manage and the schedule input in a Slack allow_all session, through the real gate', () => {
+  // T1: the schedule input reads the tool name. An MCP tool whose arguments
+  // carry action create is an ordinary MCP call, not a stateless schedule.
+  it.each([
+    { host: 'stateless', stateless: true },
+    { host: 'stateful', stateless: false },
+  ])('an MCP call with action create runs on a $host Host', async ({ stateless }) => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const mcpTool = 'srv__issues'
+    const host = slackHost({ stateless, extraTools: [new StubTool(mcpTool)] })
+    const call: ToolCall = { id: 'mcp-create', name: mcpTool, arguments: { action: 'create' } }
+
+    const admission = await admitToolCall(call, host.config, 0)
+
+    expect(host.beforeTool).toHaveBeenCalledTimes(1)
+    expect(host.decisions[0]).toMatchObject({ type: 'suspend', cause: 'ordinary' })
+    expect(admission).toMatchObject({ kind: 'execute', cause: 'ordinary' })
+    // Cell X1: the allow-all execution log.
+    expect(l4Events(info)).toEqual([expect.objectContaining({ tool: mcpTool, cause: 'ordinary' })])
+  })
+
+  // R1-L1: every row is a combination the real gate produces.
+  it.each([
+    {
+      row: 'stateless with the flag: create',
+      allow: true,
+      action: 'create',
+      gateCause: 'cron_forced',
+    },
+    {
+      row: 'stateless with the flag: enable',
+      allow: true,
+      action: 'enable',
+      gateCause: 'cron_forced',
+    },
+    {
+      row: 'stateless with the flag, cron_manage denied: create',
+      allow: true,
+      action: 'create',
+      denials: [['cron_manage', 'U-denier']] as [string, string | null][],
+      gateCause: 'denied',
+    },
+    {
+      row: 'stateless with the flag, another tool denied: enable',
+      allow: true,
+      action: 'enable',
+      denials: [['shell_exec', 'U-denier']] as [string, string | null][],
+      gateCause: 'denials_active',
+    },
+    {
+      row: 'stateless without the flag, tools.cron_manage true: create',
+      allow: false,
+      action: 'create',
+      approvalTools: { cron_manage: true },
+      gateCause: 'admin_forced',
+    },
+    {
+      row: 'stateless without the flag, tools.cron_manage true: enable',
+      allow: false,
+      action: 'enable',
+      approvalTools: { cron_manage: true },
+      gateCause: 'admin_forced',
+    },
+    {
+      row: 'stateless without the flag, cron_manage denied: create',
+      allow: false,
+      action: 'create',
+      denials: [['cron_manage', 'U-denier']] as [string, string | null][],
+      gateCause: 'denied',
+    },
+    {
+      row: 'stateless without the flag, another tool denied: enable',
+      allow: false,
+      action: 'enable',
+      denials: [['shell_exec', 'U-denier']] as [string, string | null][],
+      gateCause: 'denials_active',
+    },
+  ])(
+    'X4 refuses the schedule: $row',
+    async ({ allow, action, approvalTools, denials, gateCause }) => {
+      const host = slackHost({
+        stateless: true,
+        allowStatelessCron: allow,
+        ...(approvalTools ? { approvalTools } : {}),
+        ...(denials ? { denials } : {}),
+      })
+      const call = cronCall(action)
+
+      const refused = await admitToolCall(call, host.config, 0)
+
+      expect(host.beforeTool).toHaveBeenCalledTimes(1)
+      expect(host.decisions[0]).toMatchObject({ type: 'suspend', cause: gateCause })
+      expect(refused).toEqual({
+        kind: 'result',
+        toolResult: {
+          tool_call_id: call.id,
           name: 'cron_manage',
-          arguments: { action, jobId: 'job-1', task: ARG_SENTINEL, schedule: '0 0 * * *' },
+          is_error: true,
+          content: STATELESS_TEXT,
         },
-        makeConfig({ tools, approvalMode: modeInputs('slack', { stateless }), beforeTool }),
-        0
+      })
+      expect('stopBatch' in refused).toBe(false)
+      expect(JSON.stringify(refused)).not.toContain(ARG_SENTINEL)
+      expect(host.scheduler.createJob).not.toHaveBeenCalled()
+      expect(host.scheduler.enableJob).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['create', 'enable'])(
+    'stateless without the flag: %s runs and the tool refuses it',
+    async action => {
+      const host = slackHost({ stateless: true, allowStatelessCron: false })
+
+      const proceeded = await admitToolCall(cronCall(action), host.config, 0)
+
+      expect(host.beforeTool).toHaveBeenCalledTimes(1)
+      expect(host.decisions[0]).toBe('proceed')
+      expect(proceeded).toMatchObject({ kind: 'execute', cause: 'none' })
+      const refusal = await host.cronTool.execute(
+        (proceeded as Extract<ToolCallAdmission, { kind: 'execute' }>).call.arguments
       )
+      expect(refusal.is_error).toBe(true)
+      expect(refusal.content).toContain(STATELESS_CRON_FORBIDDEN_MESSAGE)
+      expect(host.scheduler.createJob).not.toHaveBeenCalled()
+      expect(host.scheduler.enableJob).not.toHaveBeenCalled()
     }
+  )
 
-    // cron_forced (the flag is on), then an active denial replacing it (with
-    // the flag, R27; without it, R79) and admin_forced (R29): the gate stub
-    // produces each cause the real gate gives in those cases.
-    for (const cause of ['cron_forced', 'denied', 'denials_active', 'admin_forced'] as const) {
-      gateCause = cause
-      for (const action of ['create', 'enable']) {
-        const refused = await admit(action)
-        expect(refused).toEqual({
-          kind: 'result',
-          toolResult: {
-            tool_call_id: `cron-${admitted}`,
-            name: 'cron_manage',
-            is_error: true,
-            content: STATELESS_TEXT,
-          },
-        })
-        expect('stopBatch' in refused).toBe(false)
-        expect(JSON.stringify(refused)).not.toContain(ARG_SENTINEL)
-      }
-    }
-
-    gateCause = 'ordinary'
+  it.each([
+    { allow: true, cause: 'ordinary' },
+    { allow: false, cause: 'none' },
+  ])('stateless, flag $allow: cleanup actions run with cause $cause', async ({ allow, cause }) => {
+    const host = slackHost({ stateless: true, allowStatelessCron: allow })
     for (const action of ['delete', 'disable', 'list']) {
-      expect(await admit(action)).toMatchObject({ kind: 'execute', cause: 'ordinary' })
+      expect(await admitToolCall(cronCall(action), host.config, 0)).toMatchObject({
+        kind: 'execute',
+        cause,
+      })
     }
-    const cleanup = await admit('delete')
+    const cleanup = await admitToolCall(cronCall('delete'), host.config, 0)
     expect(cleanup.kind).toBe('execute')
-    await cronTool.execute(
+    await host.cronTool.execute(
       (cleanup as Extract<ToolCallAdmission, { kind: 'execute' }>).call.arguments
     )
+    expect(host.beforeTool).toHaveBeenCalledTimes(4)
+    expect(host.scheduler.deleteJob).toHaveBeenCalledTimes(1)
+  })
 
-    // Without the flag and with no denial the gate proceeds: N1, and the tool
-    // refuses the schedule itself.
-    gateCause = 'proceed'
-    const proceeded = await admit('create')
-    expect(proceeded).toMatchObject({ kind: 'execute', cause: 'none' })
-    const refusal = await cronTool.execute(
-      (proceeded as Extract<ToolCallAdmission, { kind: 'execute' }>).call.arguments
-    )
-    expect(refusal.is_error).toBe(true)
-    expect(refusal.content).toContain(STATELESS_CRON_FORBIDDEN_MESSAGE)
+  it('a stateful Host runs the same create (X1)', async () => {
+    const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
+    const host = slackHost({ stateless: false })
 
-    // A stateful Host runs the same create.
-    gateCause = 'cron_forced'
-    expect(await admit('create', false)).toMatchObject({ kind: 'execute' })
+    const admission = await admitToolCall(cronCall('create'), host.config, 0)
 
-    expect(beforeTool).toHaveBeenCalledTimes(admitted)
-    expect(scheduler.createJob).not.toHaveBeenCalled()
-    expect(scheduler.deleteJob).toHaveBeenCalledTimes(1)
+    expect(host.beforeTool).toHaveBeenCalledTimes(1)
+    expect(host.decisions[0]).toMatchObject({ type: 'suspend', cause: 'ordinary' })
+    expect(admission).toMatchObject({ kind: 'execute', cause: 'ordinary' })
+    expect(l4Events(info)).toEqual([expect.objectContaining({ tool: 'cron_manage' })])
   })
 })
 

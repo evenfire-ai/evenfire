@@ -1505,7 +1505,7 @@ describe('L2 and L4', () => {
       expect(l2[0]).toMatchObject({
         event: 'L2',
         session: approvalLogId(result.conversation.id),
-        storedMode: 'allow_all',
+        requestedMode: 'allow_all',
         previousEffectiveMode: 'allow_all',
         effectiveApprovalMode: 'manual',
       })

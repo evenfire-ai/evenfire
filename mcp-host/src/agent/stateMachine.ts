@@ -771,7 +771,7 @@ export class AgentStateMachine extends EventEmitter {
         {
           event: 'L2',
           session: approvalLogId(conversation.id),
-          storedMode: requested,
+          requestedMode: requested,
           previousEffectiveMode: synced.previous,
           effectiveApprovalMode: effective,
         },

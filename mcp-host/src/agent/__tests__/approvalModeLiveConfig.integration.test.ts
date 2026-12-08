@@ -557,7 +557,7 @@ describe('approver policy on a running channel session', () => {
       expect(conversation.task_approved_tools).toEqual(new Set(['cron_manage']))
       expect(l2Events(info)).toEqual([
         expect.objectContaining({
-          storedMode: 'allow_all',
+          requestedMode: 'allow_all',
           previousEffectiveMode: 'allow_all',
           effectiveApprovalMode: 'manual',
         }),
