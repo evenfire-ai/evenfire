@@ -167,48 +167,6 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   await waitFor(() => expect(deliver).toBeTypeOf('function'))
   const workspace = owner.getWorkspace()!
   const workspaceId = workspace.workspace.identity.workspaceIncarnation
-  let finishInitialRead!: (value: any) => void
-  const pendingInitialRead = new Promise<any>(resolve => {
-    finishInitialRead = resolve
-  })
-  const initial = owner.admitReadEntry(
-    workspaceId,
-    workspace.registry.begin()!,
-    { drive: 'main', resourceId: 'initial' },
-    () => true,
-    {
-      isCurrent: () => true,
-      canRead: () => true,
-      canExpose: () => true,
-      accepts: () => true,
-      onSessionExpired: () => {},
-      read: () => pendingInitialRead,
-    }
-  )
-  if (initial.kind !== 'admitted') throw new Error('initial admission failed')
-  act(() =>
-    capture.current!.setWorkspaceTabs(state =>
-      openEditorTab(state, {
-        id: 'initial-editor',
-        workspaceIncarnation: workspaceId,
-        entryIncarnation: initial.entry.id,
-      })
-    )
-  )
-  expect(await screen.findByText('Loading editor…')).toBeTruthy()
-  expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-  await act(async () =>
-    finishInitialRead({
-      kind: 'content',
-      text: 'initial text',
-      bytes: new TextEncoder().encode('initial text'),
-      version: 1,
-      codec: { bom: false, newline: 'lf' },
-      resource: { drive: 'main', resourceId: 'initial', name: 'initial.md' },
-    })
-  )
-  expect(await screen.findByDisplayValue('initial text')).toBeTruthy()
-  act(() => capture.current!.setWorkspaceTabs(state => closeWorkspaceTab(state, 'initial-editor')))
   let releaseRecovery: (() => void) | undefined
   let holdRecovery = false
   let readAllowed = true

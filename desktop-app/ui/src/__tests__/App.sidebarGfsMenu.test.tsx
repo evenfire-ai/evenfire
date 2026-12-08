@@ -42,13 +42,12 @@ import {
   appServiceAffordanceProducer,
   heldPermissionResponse,
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
-import { classifyEditorReadFailure } from '../../../src/gfs/editorOutcome.js'
-import { EditorContentError } from '../../../src/gfs/editorTransport.js'
 import { GfsClient } from '../../../src/gfs/uriHandler.js'
 import {
   cleanupNativeCommitTestHarness,
   createNativeCommitTestHarness,
 } from '../../../testSupport/appService.nativeCommitTestHarness'
+import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'
 import { isMenuItemEnabled } from '../test/gfsMenuItemState'
 import {
   type ChromiumFocusShim,
@@ -404,26 +403,30 @@ describe('App sidebar GFS resource menu', () => {
 
   it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
     const { bridge } = installBridge(undefined, true)
-    const resource = await resolveResource(
-      resolvedFile(NOTES_ID, 'notes.txt', { version: 3, bytes: 4 })
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    let releaseContent!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        releaseContent = resolve
+      })
     )
-    bridge.gfs.editorResolve = vi.fn(async () => ({ kind: 'resolved', resource }))
-    bridge.gfs.editorRead = vi.fn(async () => ({
-      kind: 'content',
-      resource,
-      text: 'test',
-      bytes: new TextEncoder().encode('test'),
-      version: 3,
-      codec: { bom: false, newline: 'lf' },
-    }))
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    Object.assign(bridge.gfs, producer.bridge)
     renderApp()
     await waitForShell()
     openExplorer()
     const menu = await openRowMenu('notes.txt')
     const permissionCalls = bridge.gfs.affordances.mock.calls.length
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    expect(await screen.findByText('Loading editor…')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+    await act(async () => releaseContent())
     const editor = await screen.findByRole('textbox', { name: /Edit notes.txt/ })
-    expect(editor).toHaveProperty('value', 'test')
+    expect(editor).toHaveProperty('value', producer.text)
     expect(bridge.gfs.affordances).toHaveBeenCalledTimes(permissionCalls)
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
     fireEvent.change(editor, { target: { value: 'my draft' } })
@@ -435,19 +438,13 @@ describe('App sidebar GFS resource menu', () => {
 
   it('opens the editor from the File View title menu', async () => {
     const { bridge } = installBridge(undefined, true)
-    const resource = await resolveResource(
-      resolvedFile(NOTES_ID, 'notes.txt', { version: 3, bytes: 4 })
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
     )
-    bridge.gfs.resolve = vi.fn(async () => resource)
-    bridge.gfs.editorResolve = vi.fn(async () => ({ kind: 'resolved', resource }))
-    bridge.gfs.editorRead = vi.fn(async () => ({
-      kind: 'content',
-      resource,
-      text: 'test',
-      bytes: new TextEncoder().encode('test'),
-      version: 3,
-      codec: { bom: false, newline: 'lf' },
-    }))
+    bridge.gfs.resolve = vi.fn(async () => producer.resource)
+    Object.assign(bridge.gfs, producer.bridge)
     renderApp()
     await waitForShell()
     openExplorer()
@@ -459,7 +456,7 @@ describe('App sidebar GFS resource menu', () => {
     fireEvent.click(edit)
     expect(await screen.findByRole('textbox', { name: /Edit notes.txt/ })).toHaveProperty(
       'value',
-      'test'
+      producer.text
     )
     expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
   })
@@ -468,15 +465,13 @@ describe('App sidebar GFS resource menu', () => {
     'keeps editor content concealed after a %s read',
     async reason => {
       const { bridge } = installBridge(undefined, true)
-      const resource = await resolveResource(
-        resolvedFile(NOTES_ID, 'notes.txt', { version: 3, bytes: 4 })
+      const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+      producer.setMode(reason === 'inconclusive' ? 'invalid' : 'denied')
+      bridge.auth.getSessionState = vi.fn(async () => producer.session)
+      bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+        producer.runtimeConfig.getDesktopRuntimeConfigState()
       )
-      bridge.gfs.editorResolve = vi.fn(async () => ({ kind: 'resolved', resource }))
-      const classified =
-        reason === 'inconclusive'
-          ? classifyEditorReadFailure(new EditorContentError('invalid_metadata'), 'content')
-          : reason
-      bridge.gfs.editorRead = vi.fn(async () => ({ kind: 'failure', reason: classified }))
+      Object.assign(bridge.gfs, producer.bridge)
       renderApp()
       await waitForShell()
       openExplorer()
