@@ -24,10 +24,12 @@ function meta(db: Database.Database): { db_id: string; epoch_seq: number; next_v
 }
 
 describe('migration 020 — session catalog outbox', () => {
-  it('sorts right after 019', () => {
+  // Appended after 021: the runner orders by list position and tracks names,
+  // so the shared 020 prefix with 020-conversation-attachments is harmless.
+  it('sorts right after 021', () => {
     const names = migrations.map(m => m.name)
     expect(migration.name).toBe('020-session-catalog-outbox')
-    expect(names[names.indexOf(migration.name) - 1]).toBe('019-sessions-approval-mode')
+    expect(names[names.indexOf(migration.name) - 1]).toBe('021-clear-cancelled-end-stamps')
   })
 
   it('creates the meta row once with an epoch the contract accepts; a re-run keeps the identity', () => {

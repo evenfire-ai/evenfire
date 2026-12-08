@@ -490,6 +490,8 @@ for each CommunicationChannel CRD:
 | `CLERUM_EMAIL_SMTP_HOST`       | No        | `{IMAP_HOST}` | SMTP server                              |
 | `CLERUM_EMAIL_SMTP_PORT`       | No        | `587`         | SMTP port (TLS)                          |
 | `CLERUM_POLL_INTERVAL_SECONDS` | No        | `2`           | Seconds between polling cycles           |
+| `CLERUM_CONVERSATION_QUEUE_MAX_DEPTH` | Yes | - (`64` in the ConfigMap) | Max messages queued or running per conversation |
+| `CLERUM_CONVERSATION_QUEUE_MAX_TOTAL` | Yes | - (`256` in the ConfigMap) | Max messages queued or running across all conversations; at least the depth |
 
 ### Dependencies
 
@@ -1401,6 +1403,8 @@ npm run dev
 cd channel-reader
 CLERUM_DEV_MODE=true \
 CLERUM_HOST_REF=chatllm \
+CLERUM_CONVERSATION_QUEUE_MAX_DEPTH=64 \
+CLERUM_CONVERSATION_QUEUE_MAX_TOTAL=256 \
 CLERUM_MCP_HOST_URL=http://localhost:8080 \
 CLERUM_TELEGRAM_BOT_TOKEN=123456:ABC... \
 CLERUM_CHANNEL='{"hostRef":"chatllm","telegram":[{"channelId":"test","userIds":["123456789"]}]}' \
@@ -1668,6 +1672,8 @@ User (Telegram)          channel-reader              mcp-host
      |<-- final response -----|                         |
 ```
 
+In a Telegram group or supergroup the prompt shows the commands with the bot username instead: "Send /approve@<bot username> or /deny@<bot username>, or use the buttons." See [Connect Telegram](../how-to/connect-telegram.md#approvals-over-telegram).
+
 All three calls carry the `x-clerum-edge-*` caller headers (`x-clerum-edge-caller: channel-reader`, `x-clerum-edge-host-ref: <host>`).
 
 **CLI fallback**: Direct `POST /v1/runtime/approvals/approve` and `POST /v1/runtime/approvals/deny` to mcp-host still works for scripts and admin UIs, provided the caller supplies the same `x-clerum-edge-*` headers.
@@ -1731,6 +1737,7 @@ CLERUM_DEV_MODE=true CLERUM_ENABLE_APPROVAL=true OPENAI_API_KEY=sk-... npm run d
 
 # Terminal 2: Start channel-reader with Telegram
 cd channel-reader
+CLERUM_CONVERSATION_QUEUE_MAX_DEPTH=64 CLERUM_CONVERSATION_QUEUE_MAX_TOTAL=256 \
 CLERUM_DEV_MODE=true CLERUM_HOST_REF=chatllm CLERUM_MCP_HOST_URL=http://localhost:8080 \
 CLERUM_CHANNEL='{"hostRef":"chatllm","telegram":[{"channelId":"test","userIds":["YOUR_USER_ID"]}]}' \
 CLERUM_TELEGRAM_BOT_TOKEN=your_token npm run dev
@@ -1742,6 +1749,8 @@ Then in Telegram:
 2. Bot sends notification: "Tool X requires approval. Reply /approve or /deny"
 3. Reply `/approve` — bot responds with the tool execution result
 4. Later calls still ask, unless the approval was `/approve always` for that exact tool
+
+These steps use a private chat. In a group, the notification shows the commands with the bot username (`/approve@<bot username>`, `/deny@<bot username>`), and the command must name the bot.
 
 **Option 2: CLI-based approval (for scripts/debugging)**
 

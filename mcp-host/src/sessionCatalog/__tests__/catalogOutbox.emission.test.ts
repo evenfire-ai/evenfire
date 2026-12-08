@@ -37,6 +37,20 @@ function expectValidEvent(row: CatalogOutboxRow | undefined) {
   return result.event
 }
 
+/**
+ * Ends a session the way production does: the obsolete-approval path is the
+ * only writer of an end stamp, since cancelling a pending approval no longer
+ * leaves one on a live session.
+ */
+async function endSession(h: CatalogHarness, sessionId: string): Promise<void> {
+  await h.handle.persistQueue.enqueueSync({
+    kind: 'end_obsolete_approval_session',
+    sessionId,
+    endedAt: Date.now() / 1000,
+    endReason: 'identity_revoked',
+  })
+}
+
 describe('session catalog emission (C2)', () => {
   let h: CatalogHarness
 
@@ -193,6 +207,29 @@ describe('session catalog emission (C2)', () => {
       requestId: 'req-missing',
     })
     expect(nextVersion(h.db)).toBe(versionBefore)
+  })
+
+  it('U-C2-end_obsolete_approval_session: ending a waiting session re-emits it ended, without a pending', async () => {
+    const { conv } = await openRpcSession(h, USER_A, 'chat-obsolete')
+    await h.manager.startTurn(conv, 'do it', 'task-1')
+    await h.manager.suspendForApproval(conv, approvalFor('req-obsolete'))
+    const before = outboxRow(h.db, conv.id)!
+    expect(expectValidEvent(before).pendingApproval).toBe(true)
+
+    const result = await h.handle.persistQueue.enqueueSync<{ ended: boolean }>({
+      kind: 'end_obsolete_approval_session',
+      sessionId: conv.id,
+      endedAt: Date.now() / 1000,
+      endReason: 'identity_revoked',
+    })
+    expect(result.ended).toBe(true)
+    const after = outboxRow(h.db, conv.id)!
+    expect(after.version).toBeGreaterThan(before.version)
+    expect(expectValidEvent(after)).toMatchObject({
+      state: 'ended',
+      activeTaskId: null,
+      pendingApproval: false,
+    })
   })
 
   it('U-C2-reap_processing_sessions: the boot reaper emits idle for each reaped session', async () => {
@@ -364,8 +401,8 @@ describe('session catalog emission (C2)', () => {
     const ended = await openRpcSession(h, USER_A, 'chat-ended')
     await h.manager.startTurn(ended.conv, 'x', 'task-1')
     await h.manager.suspendForApproval(ended.conv, approvalFor('req-ended'))
-    // Cancel-while-awaiting stamps ended_at, which makes the session sweepable.
-    await h.manager.clearPendingApproval(ended.key)
+    // Ending the session stamps ended_at, which makes it sweepable.
+    await endSession(h, ended.conv.id)
     const startedAtMs = Math.round(ended.conv.created_at.getTime())
 
     const waiting = await openRpcSession(h, USER_B, 'chat-waiting')
@@ -401,10 +438,10 @@ describe('session catalog emission (C2)', () => {
   })
 
   it('U-C2-sweep_closed_sessions: only the session pass emits a delete', async () => {
-    const { conv, key } = await openRpcSession(h, USER_A, 'chat-closed')
+    const { conv } = await openRpcSession(h, USER_A, 'chat-closed')
     await h.manager.startTurn(conv, 'x', 'task-1')
     await h.manager.suspendForApproval(conv, approvalFor('req-closed'))
-    await h.manager.clearPendingApproval(key)
+    await endSession(h, conv.id)
     const beforeSweep = outboxRow(h.db, conv.id)!
     const cutoffEpoch = Date.now() / 1000 + 3600
 

@@ -18,10 +18,14 @@ test.describe('optional QA recorder: Control UI settings journey', () => {
     const credentials = adminCredentials()
     await loginThroughUi(page, credentials)
 
-    // The sidebar 'Settings' link points at /settings/ui (CONTROL_ROUTES.settings.ui).
+    // The sidebar Settings menu item points at /settings/ui (CONTROL_ROUTES.settings.ui).
     // next.config.js rewrites /settings/ui -> /settings transparently, so the
     // browser URL stays /settings/ui while the app/settings/page.tsx shell renders.
-    await page.getByRole('link', { name: 'Settings', exact: true }).click()
+    await page
+      .locator('.cu-sidebar__footer')
+      .getByRole('button', { name: 'Settings', exact: true })
+      .click()
+    await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
     await expect(page).toHaveURL(/\/settings\/ui/, { timeout: 20_000 })
 
     // Assert the settings page shell. TablePanelHeader renders the title in a

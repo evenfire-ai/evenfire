@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import * as hook from '../../lib/hooks/usePublishScope'
+import { SettingsMenu } from '../SettingsMenu'
 import { Sidebar } from '../Sidebar'
 import { activeSidebarChildHref } from '../Sidebar/activeChild'
 import { SIDEBAR_TABS } from '../Sidebar/constants'
@@ -76,13 +78,83 @@ describe('Sidebar publisher gating', () => {
     ])
   })
 
+  it('closes the open menu when its trigger is clicked again', async () => {
+    const user = userEvent.setup()
+    render(<SettingsMenu onLogout={vi.fn()} />)
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    await user.click(trigger)
+    expect(screen.getByRole('menu')).toBeInTheDocument()
+    await user.click(trigger)
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
+  it.each([
+    ['Settings', false, 'After menu'],
+    ['Logout', false, 'After menu'],
+    ['Settings', true, 'Settings'],
+    ['Logout', true, 'Settings'],
+  ] as const)(
+    'dismisses on Tab from %s (shift=%s) and focuses %s',
+    async (item, shift, destination) => {
+      const user = userEvent.setup()
+      render(
+        <>
+          <button>Before menu</button>
+          <SettingsMenu onLogout={vi.fn()} />
+          <button>After menu</button>
+        </>
+      )
+      await user.click(screen.getByRole('button', { name: 'Settings' }))
+      if (item === 'Logout') await user.keyboard('{ArrowDown}')
+      expect(screen.getByRole('menuitem', { name: item })).toHaveFocus()
+      await user.tab({ shift })
+      expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+      expect(screen.getByRole('button', { name: destination })).toHaveFocus()
+    }
+  )
+
+  it('opens at the last item with ArrowUp and first item with ArrowDown', () => {
+    render(<Sidebar currentTab="hosts" onLogout={vi.fn()} />)
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    fireEvent.keyDown(trigger, { key: 'ArrowUp' })
+    expect(screen.getByRole('menuitem', { name: 'Logout' })).toHaveFocus()
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveFocus()
+  })
+
+  it('groups Settings above Logout and supports keyboard dismissal', () => {
+    const onLogout = vi.fn()
+    render(<Sidebar currentTab="hosts" onLogout={onLogout} />)
+    const trigger = screen.getByRole('button', { name: 'Settings' })
+    expect(screen.queryByText('Logout')).not.toBeInTheDocument()
+    fireEvent.click(trigger)
+    const items = screen.getAllByRole('menuitem')
+    expect(items.map(item => item.textContent)).toEqual(['Settings', 'Logout'])
+    expect(items[0]).toHaveFocus()
+    fireEvent.keyDown(items[0], { key: 'ArrowDown' })
+    expect(items[1]).toHaveFocus()
+    fireEvent.keyDown(items[1], { key: 'Escape' })
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+    fireEvent.click(trigger)
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Logout' }))
+    expect(onLogout).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('menu')).not.toBeInTheDocument()
+  })
+
   it('keeps Settings in the footer on its canonical route', () => {
     vi.mocked(hook.usePublishScope).mockReturnValue(
       publishScopeState({ scope: null, loading: false, error: false })
     )
     render(<Sidebar currentTab="settings" />)
 
-    expect(screen.getByRole('link', { name: 'Settings' })).toHaveAttribute('href', '/settings/ui')
+    fireEvent.click(screen.getByRole('button', { name: 'Settings' }))
+    expect(screen.getByRole('menuitem', { name: 'Settings' })).toHaveAttribute(
+      'href',
+      '/settings/ui'
+    )
   })
 
   it.each(['/llm-models', '/llm-models/model-id/edit', '/llm-models/discovery'])(
