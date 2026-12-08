@@ -844,7 +844,11 @@ describe('X4 — POST /v1/runtime/channel-attachments/ingest & handleMessageRout
     const mainSource = await fs.readFile(path.resolve(__dirname, '../main.ts'), 'utf8')
     const shutdownStart = mainSource.indexOf('async function shutdown(')
     expect(shutdownStart).toBeGreaterThan(-1)
-    const shutdownBody = mainSource.slice(shutdownStart, shutdownStart + 3_000)
+    // The whole function body, not a fixed window: other shutdown steps (the
+    // session catalog flush) sit between these calls and move them down.
+    const shutdownEnd = mainSource.indexOf('\n}\n', shutdownStart)
+    expect(shutdownEnd).toBeGreaterThan(shutdownStart)
+    const shutdownBody = mainSource.slice(shutdownStart, shutdownEnd)
 
     const rpcStopIdx = shutdownBody.indexOf('await rpcServer?.stop()')
     const waitIngestsIdx = shutdownBody.indexOf(
