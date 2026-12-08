@@ -1826,6 +1826,8 @@ only together with the marker, so a page or app that holds an old value cannot
 overwrite a newer one by saving another setting. A Desktop build older than the marker
 cannot turn the fallback on. Migration `0161_notification_channel_fallback_default_off`
 set the column default to `false` and turned the fallback off for every existing user.
+Migration `0162_notification_preferred_medium_allows_teams` lets the stored preferred
+medium be `teams` as well as `telegram` and `slack`, the three media the PUT accepts.
 
 Feature flag: `NOTIFICATIONS_DESKTOP_FIRST_ENABLED` (default `true`). When disabled,
 enqueue skips the grace hold so channel-reader can claim immediately.

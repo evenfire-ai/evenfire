@@ -23,6 +23,10 @@ import {
   NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
   applyNotificationChannelFallbackDefaultOff,
 } from './migrations/notificationChannelFallbackDefaultOff.js'
+import {
+  NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  applyNotificationPreferredMediumAllowsTeams,
+} from './migrations/notificationPreferredMediumAllowsTeams.js'
 import { rootLogger } from './observability/logger.js'
 import {
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
@@ -6811,6 +6815,12 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // Its ALTER TABLE needs an exclusive lock on a table every channel claim poll reads.
     version: NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
     apply: applyNotificationChannelFallbackDefaultOff,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on the same table, as 0161's does.
+    version: NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+    apply: applyNotificationPreferredMediumAllowsTeams,
     lockRetries: 2,
   },
 ]
