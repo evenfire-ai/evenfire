@@ -107,7 +107,8 @@ const CATALOG_SNAPSHOT_MAX_LIMIT = 200
 
 function readCatalogMeta(statements: PreparedStatements): CatalogMetaRow {
   const row = statements.catalogMetaRead.get() as CatalogMetaRow | undefined
-  // Migration 020 always inserts the row; its absence is a corrupt state.db.
+  // Migration 020-session-catalog-outbox always inserts the row; its absence is
+  // a corrupt state.db.
   if (!row) throw new Error('catalog_meta row is missing')
   return row
 }
