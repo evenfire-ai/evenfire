@@ -56,6 +56,7 @@ import {
   sessionCatalogRebuildTotal,
 } from './metrics'
 import { catalogRowFromSnapshot } from './outboxEvent'
+import { isCatalogContractError } from './publisher'
 import { prepareCatalogWire } from './wire'
 
 export const SESSION_CATALOG_REBUILD_PATH = '/api/v1/mcp-host/session-catalog/rebuild'
@@ -325,7 +326,7 @@ export class SessionCatalogRebuilder implements SnapshotPageWatermarks {
       await this.cancelRunning()
       return
     }
-    if (answer.status === 404) {
+    if ((answer.status === 403 || answer.status === 404) && !isCatalogContractError(answer.body)) {
       if (!this.warnedAbsent) {
         this.warnedAbsent = true
         logger.warn(

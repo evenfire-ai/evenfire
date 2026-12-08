@@ -5,7 +5,7 @@
  * contract. Each test names the window/event it covers; assertions are on
  * what control-api ends up holding and on the phases it received.
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -21,6 +21,7 @@ import {
 import { createSessionTitleRedactor } from '../../core/safety/sessionTitleRedaction'
 import type { CatalogMetaSnapshot, CatalogOutboxBatch } from '../../db/worker/protocol'
 import type { HostLifecycleState } from '../../lifecycle/statelessHeartbeat'
+import { logger } from '../../logger'
 import { sessionCatalogRebuildTotal, sessionCatalogRegressionTotal } from '../metrics'
 import { SessionCatalogPublisher } from '../publisher'
 import { SessionCatalogRebuilder, type SessionCatalogRebuilderOptions } from '../rebuilder'
@@ -42,6 +43,7 @@ import {
   fakeRebuildNet,
   sentPhases,
 } from './controlApiRebuildModel'
+import { gatewayCatchAll403 } from './gatewayCatchAll'
 
 const SECRET = { name: 'TITLE_FIXTURE_SECRET', value: 'fake-secret-value-for-titles' }
 const NONCE_1 = '261202010101-aaaa0001'
@@ -434,6 +436,25 @@ describe('SessionCatalogRebuilder', () => {
     expect(await regressionsApplied()).toBe(regressionsBefore)
     expect(await r.seq()).toBe(seqOfBatch + 1)
     expect(rigPub.unacked()).toBe(0)
+  })
+
+  it("a poll answered by the gateway's catch-all 403 (no rebuild route yet) is an absent endpoint: one warning, no run", async () => {
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-old-gateway')
+    r.model.register(NONCE_1)
+    const warns = vi.spyOn(logger, 'warn')
+    try {
+      r.net.responders.push(gatewayCatchAll403, gatewayCatchAll403)
+      await r.rebuilder.pollNow()
+      await r.rebuilder.pollNow()
+      const codes = warns.mock.calls.map(([fields]) => (fields as { code?: string }).code)
+      expect(codes.filter(code => code === 'catalog_rebuild_endpoint_absent')).toHaveLength(1)
+      expect(codes).not.toContain('catalog_rebuild_poll_status')
+    } finally {
+      warns.mockRestore()
+    }
+    expect(sentPhases(r.net)).toEqual([])
+    expect(r.rebuilder.wantsHold(r.clock.now)).toBe(false)
   })
 
   it('S-H21b: a whole page of rows that cannot leave the host does not cut the walk', async () => {

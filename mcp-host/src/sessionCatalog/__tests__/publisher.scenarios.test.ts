@@ -8,6 +8,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   MAX_TITLE_BYTES,
+  buildBindingMismatchError,
   buildIngestResponse,
   buildInvalidBatchError,
   buildStaleEpochError,
@@ -34,6 +35,7 @@ import {
   outboxRow,
 } from './catalogTestHelpers'
 import { ControlApiModel, bodyEpoch, bodyVersions, fakeCatalogFetch } from './controlApiModel'
+import { gatewayCatchAll403 } from './gatewayCatchAll'
 
 const SECRET = { name: 'TITLE_FIXTURE_SECRET', value: 'fake-secret-value-for-titles' }
 
@@ -219,7 +221,7 @@ describe('SessionCatalogPublisher', () => {
     )
   })
 
-  it('S-H3c: an envelope 400 or a non-binding 403 backs off: no bisection, no quarantine, no ack', async () => {
+  it('S-H3c: an envelope 400 backs off: no bisection, no quarantine, no ack', async () => {
     const r = rig()
     await openRpcSession(r.h, USER_A, 'chat-env-1')
     await openRpcSession(r.h, USER_A, 'chat-env-2')
@@ -228,10 +230,8 @@ describe('SessionCatalogPublisher', () => {
       body: buildInvalidBatchError({ reason: 'events_empty' }),
     }))
     await r.cycle()
-    r.net.responders.push(() => ({ status: 403, body: { error: 'forbidden' } }))
-    await r.cycle()
 
-    expect(r.net.bodies).toHaveLength(2)
+    expect(r.net.bodies).toHaveLength(1)
     expect(await r.meta()).toMatchObject({ pending: 2, quarantined: 0 })
   })
 
@@ -531,6 +531,41 @@ describe('SessionCatalogPublisher', () => {
 
     await r.cycle()
     expect(r.publisher.getState()).toMatchObject({ endpointAbsent: false, pendingCount: 0 })
+  })
+
+  it("S-H18b: the gateway's catch-all 403 (no catalog route yet) is an absent endpoint: no hold, one warning, no error", async () => {
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-old-gateway')
+    const errors = vi.spyOn(logger, 'error')
+    const warns = vi.spyOn(logger, 'warn')
+    try {
+      r.net.responders.push(gatewayCatchAll403, gatewayCatchAll403)
+      await r.cycle()
+      await r.cycle()
+      expect(r.publisher.getState()).toMatchObject({ endpointAbsent: true, pendingCount: 1 })
+      expect(r.publisher.wantsHold(r.clock.now)).toBe(false)
+      expect(errors).not.toHaveBeenCalled()
+      const absent = warns.mock.calls.filter(
+        ([fields]) => (fields as { code?: string }).code === 'catalog_endpoint_absent'
+      )
+      expect(absent).toHaveLength(1)
+    } finally {
+      errors.mockRestore()
+      warns.mockRestore()
+    }
+
+    // The route lands: the next answer clears the state and delivers.
+    await r.cycle()
+    expect(r.publisher.getState()).toMatchObject({ endpointAbsent: false, pendingCount: 0 })
+  })
+
+  it("a 403 with control-api's binding error still backs off, not absent", async () => {
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-binding')
+    r.net.responders.push(() => ({ status: 403, body: buildBindingMismatchError(0) }))
+    await r.cycle()
+    expect(r.publisher.getState()).toMatchObject({ endpointAbsent: false, pendingCount: 1 })
+    expect(r.publisher.wantsHold(r.clock.now)).toBe(true)
   })
 
   it('refreshes the token once on a 401 and retries with the new one', async () => {

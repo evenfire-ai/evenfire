@@ -30,6 +30,7 @@ import {
   parseIngestResponse,
   parseInvalidBatchError,
   parseStaleEpochError,
+  parseUnknownNonceError,
 } from '@clerum/session-catalog-contract'
 import type {
   CatalogMetaSnapshot,
@@ -410,7 +411,7 @@ export class SessionCatalogPublisher {
       this.endpointAbsent = false
       return this.onProcessed(batch, events, await readJson(response))
     }
-    if (status === 404) return this.onEndpointAbsent()
+    if (status === 403 || status === 404) return this.onForbiddenOrNotFound(status, response)
     if (status === 409) {
       const stale = parseStaleEpochError(await readJson(response))
       if (stale.ok) return this.onStaleEpoch(batch, stale.currentEpochSeq)
@@ -422,24 +423,28 @@ export class SessionCatalogPublisher {
     if (status === 413 || (await this.isPerEventRejection(status, response))) {
       return this.bisect(batch, events)
     }
-    if (status === 403) {
-      // Every event was checked against this host before it left, so a binding
-      // 403 means the token is bound to another host: no event is at fault.
-      // Bisecting would quarantine the whole outbox; backing off delivers it
-      // as soon as the token is right. No token refresh: a refreshed token
-      // keeps the same host binding, so it would only add a call per cycle.
-      const binding = parseBindingMismatchError(await readJson(response))
-      return this.backoff(
-        'envelope_rejected',
-        binding.ok ? 'catalog_host_binding_mismatch' : 'catalog_envelope_rejected',
-        status
-      )
-    }
     if (status === 400) {
       // Envelope rejection: no event of the batch is at fault, so none is quarantined.
       return this.backoff('envelope_rejected', 'catalog_envelope_rejected', status)
     }
     return this.backoff('unexpected_status', 'catalog_unexpected_status', status)
+  }
+
+  private async onForbiddenOrNotFound(
+    status: 403 | 404,
+    response: { json(): Promise<unknown> }
+  ): Promise<Delivery> {
+    const body = await readJson(response)
+    if (!isCatalogContractError(body)) return this.onEndpointAbsent()
+    if (status === 403 && parseBindingMismatchError(body).ok) {
+      // Every event was checked against this host before it left, so a binding
+      // 403 means the token is bound to another host: no event is at fault.
+      // Bisecting would quarantine the whole outbox; backing off delivers it
+      // as soon as the token is right. No token refresh: a refreshed token
+      // keeps the same host binding, so it would only add a call per cycle.
+      return this.backoff('envelope_rejected', 'catalog_host_binding_mismatch', status)
+    }
+    return this.backoff('envelope_rejected', 'catalog_envelope_rejected', status)
   }
 
   private async isPerEventRejection(
@@ -595,6 +600,22 @@ function epochSeqOf(hostEpoch: string): number {
   // The batch epoch comes from catalog_meta, which only ever holds a valid one.
   if (!parsed.ok) throw new Error('catalog batch carries an invalid host epoch')
   return parsed.epochSeqNumber
+}
+
+/**
+ * Whether a 403/404 body is one of the catalog contract's errors. Without one
+ * the endpoint is not there: the gateway answers a route it lacks with its
+ * catch-all 403 (an HTML page), and a control-api that predates the route with
+ * a 404. control-api's own 403 on these routes always carries the binding
+ * error, and its auth failures are 401.
+ */
+export function isCatalogContractError(body: unknown): boolean {
+  return (
+    parseBindingMismatchError(body).ok ||
+    parseInvalidBatchError(body).ok ||
+    parseStaleEpochError(body).ok ||
+    parseUnknownNonceError(body).ok
+  )
 }
 
 async function readJson(response: { json(): Promise<unknown> }): Promise<unknown> {

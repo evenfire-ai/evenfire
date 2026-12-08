@@ -21,6 +21,7 @@ import {
 } from './catalogTestHelpers'
 import { ControlApiModel, fakeCatalogFetch } from './controlApiModel'
 import { ControlApiRebuildModel, fakeRebuildNet } from './controlApiRebuildModel'
+import { gatewayCatchAll403 } from './gatewayCatchAll'
 
 const HOLD_MS = 120_000
 const INTERVAL_MS = 30_000
@@ -165,9 +166,9 @@ describe('catalogSync drain gate', () => {
     expect(heartbeat!.getState()).toBe('drained')
   })
 
-  it('S-H18: an absent endpoint never holds the drain', async () => {
+  it("S-H18: an absent endpoint (the gateway's catch-all 403) never holds the drain", async () => {
     const net = fakeCatalogFetch(new ControlApiModel(HOST))
-    for (let i = 0; i < 10; i += 1) net.responders.push(() => ({ status: 404, body: {} }))
+    for (let i = 0; i < 10; i += 1) net.responders.push(gatewayCatchAll403)
     wire({ net })
     await openRpcSession(h, USER_A, 'chat-old-gateway')
     await beatTwice()

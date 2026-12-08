@@ -32,7 +32,7 @@ import {
 } from '@clerum/session-catalog-contract'
 import type { SessionCatalogFetch } from '../publisher'
 import type { SessionCatalogRebuildFetch } from '../rebuilder'
-import { ControlApiModel, type ModelResponse } from './controlApiModel'
+import { ControlApiModel, type ModelResponse, bodyAsFetchReadsIt } from './controlApiModel'
 
 const PAGE_INDEX = { maxItems: MAX_REBUILD_ROWS } as const
 /** control-api's default absolute deadline of a rebuild, from registration. */
@@ -457,7 +457,7 @@ export function fakeRebuildNet(model: ControlApiRebuildModel): FakeRebuildNet {
         net.requests.push({ method: init.method, body: init.body, status: response.status })
         const held = net.beforeRespond?.(init.method, init.body)
         if (held) await Promise.race([held, rejectOnAbort(init.signal)])
-        return { status: response.status, json: async () => response.body }
+        return { status: response.status, json: async () => bodyAsFetchReadsIt(response.body) }
       } finally {
         inFlight -= 1
       }
