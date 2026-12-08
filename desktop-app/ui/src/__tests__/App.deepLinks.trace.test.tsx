@@ -1341,7 +1341,7 @@ describe('App deep-link scenario oracle', () => {
       })
       await h.settle('republished exact-once control')
       expect(h.vmNow().sessionGeneration).toBe(8)
-      for (const app of apps) {
+      for (let index = 0; index < apps.length; index += 1) {
         expect(h.hasDialog(APP_DIALOG)).toBe(true)
         await h.dismiss(APP_DIALOG)
         await h.settle('app dismissed exact-once control')
