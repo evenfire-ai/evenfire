@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from 'react'
+import { useOnHostAlive } from '@contexts/HostWakeContext'
 import {
   type HostModelSelectionTransport,
   type HostModelSelectionView,
@@ -98,6 +99,12 @@ export function useHostModels(agentRef: string, chatId: string): UseHostModelsRe
     if (getHostModelSelectionSnapshot(agentRef, selectionChatId).loading) return Promise.resolve()
     return loadHostModels(transport, agentRef, selectionChatId, { force: true })
   }, [transport, agentRef, selectionChatId])
+  // The chat-less read never wakes the host, so a sleeping host leaves it
+  // failed; nothing else re-reads it once the host is up (a send, an activity
+  // open or the wake's status probe proves it alive).
+  useOnHostAlive(agentRef, () => {
+    if (getHostModelSelectionSnapshot(agentRef, selectionChatId).state === 'error') void refresh()
+  })
   useEffect(() => {
     const onFocus = () => {
       void refresh()

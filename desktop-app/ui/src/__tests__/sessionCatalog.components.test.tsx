@@ -122,6 +122,38 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     await waitFor(() => expect(wakeCalls(bridge)).toEqual([[A, { fresh: false }]]))
   })
 
+  it('a chat-less model list that failed on a sleeping host loads once the host proves alive, without Retry or focus', async () => {
+    const bridge = installShellBridge()
+    // rpc-proxy's answer to a read without the wake scope on a suspended host.
+    const sleeping = await ipcHttpError('rpc:getHostModels', 502, 'Bad Gateway', {
+      error: 'Upstream host unavailable',
+    })
+    bridge.rpc.getHostModels.mockRejectedValue(sleeping)
+    bridge.rpc.wakeHost.mockResolvedValue(await ipcWakeAnswer('wake-requested'))
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+    act(() => {
+      recorder.vm!.handleSelectChatAgent(A)
+    })
+    await waitFor(() => expect(wakeCalls(bridge)).toEqual([[A, { fresh: false }]]))
+    await waitFor(() =>
+      expect(screen.getAllByLabelText(/^Models unavailable/).length).toBeGreaterThan(0)
+    )
+    expect(recorder.vm?.hostWakeStore.hostWakePhase(A)).toBe('waking')
+
+    // The host comes up and a producer (a send, an activity open, the wake's
+    // status probe) proves it alive.
+    bridge.rpc.getHostModels.mockClear()
+    bridge.rpc.getHostModels.mockResolvedValue({ models: [] })
+    act(() => {
+      const store = recorder.vm!.hostWakeStore
+      store.noteHostAlive(A, store.scopeGeneration())
+    })
+    await waitFor(() => expect(screen.queryAllByLabelText(/^Models unavailable/)).toEqual([]))
+    expect(bridge.rpc.getHostModels.mock.calls).toEqual([[A, '']])
+    expect(wakeCalls(bridge)).toHaveLength(1)
+  })
+
   it('the composer without a chat reads the model list chat-less on boot and on focus; a chat reads it with the chat', async () => {
     // Main issues a wake-capable token for the model read only when it names a
     // chat (appService.hostModels.test.ts); here the renderer side of that
