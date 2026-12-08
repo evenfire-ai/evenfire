@@ -9,20 +9,23 @@ import { readFileSync } from 'node:fs'
  * Three legitimate caller classes share that single per-host bucket:
  *   1. rpc-proxy's wake-and-hold retrigger loop (the mechanism's own
  *      backstop) — rpc-proxy/src/services/wakeAndHold.ts,
- *   2. Desktop prewarm bursts — desktop-app/src/appService.ts,
+ *   2. Desktop on-demand wakes — desktop-app/src/appService.ts (main-process
+ *      wake cache) and desktop-app/ui/src/lib/hostWakeStore.ts (re-emission),
  *   3. real user messages.
  * The rate limiter is mounted BEFORE the route handler and the
  * hostWakeCoalesceWindowMs coalescer runs INSIDE the handler (it coalesces
  * annotation projections, not HTTP calls), so EVERY raw call consumes
  * budget. The default budget must therefore cover the mechanism's raw-call
  * worst case with headroom — otherwise correctness-critical message wakes
- * get starved by the backstop + prewarm noise.
+ * get starved by the backstop + desktop wake noise.
  *
  * The rpc-proxy/deploy constants below are hard-coded mirrors of:
  *   - RPC_PROXY_WAKE_RETRIGGER_MS default  → rpc-proxy/src/config.ts
  *   - RPC_PROXY_WAKE_MAX_HOLD_MS default   → rpc-proxy/src/config.ts
  *   - replicas: 2                          → deploy/base/rpc-proxy/rpc-proxy.yaml
- *   - 1 + PREWARM_REEMIT_MAX_ATTEMPTS (=2) → desktop-app/src/appService.ts
+ *   - WAKE_CACHE_TTL_MS, WAKE_FRESH_MIN_INTERVAL_MS → desktop-app/src/appService.ts
+ *   - WAKE_REEMIT_AFTER_MS, WAKE_DEADLINE_MS and the one-shot re-emission
+ *                                          → desktop-app/ui/src/lib/hostWakeStore.ts
  * and each mirror is verified against the live source file (same idiom as
  * deploy.channelReaderControlApiBoundary.test.ts), so changing the rpc-proxy
  * cadence without re-deriving this budget fails HERE, in control-api CI.
@@ -32,8 +35,34 @@ import { readFileSync } from 'node:fs'
 const WAKE_RETRIGGER_MS = 15_000
 const WAKE_MAX_HOLD_MS = 48_000
 const RPC_PROXY_REPLICAS = 2
-const PREWARM_CALLS_PER_DEVICE = 3 // 1 initial + PREWARM_REEMIT_MAX_ATTEMPTS
-const PREWARM_CONCURRENT_DEVICES_BUDGET = 4
+const DESKTOP_WAKE_CACHE_TTL_MS = 60_000
+const DESKTOP_WAKE_FRESH_MIN_INTERVAL_MS = 5_000
+const DESKTOP_WAKE_REEMIT_AFTER_MS = 45_000
+const DESKTOP_WAKE_DEADLINE_MS = 90_000
+const DESKTOP_CONCURRENT_DEVICES_BUDGET = 4
+
+// Worst case of one device's automatic wakes of one host, in raw calls per
+// minute. Every wake POST, fresh or not, refreshes the main-process cache, so a
+// non-fresh wake (open, resume, explicit agent choice) only goes out when no
+// wake of that host went out in the last WAKE_CACHE_TTL_MS:
+//   intent:       1 (only as the first call of the window; a cached failure
+//                 is not re-asked by a non-fresh caller)
+//   availability: 1 (fresh; only while the store's phase is idle, and it arms
+//                 the wake, so a second opening finds the host pending)
+//   re-emission:  1 (fresh, WAKE_REEMIT_AFTER_MS after the arm; its own
+//                 answer never re-arms, so it fires once per arm)
+// The three line up only when the intent answer leaves the host idle (a
+// failure): intent at 0, availability right after it, re-emission 45s later.
+// Retry is a user gesture, like a message: at most 2 calls per click (its
+// fresh wake, and the availability wake its reconcile gets back), clicks
+// gated while the wake or reconcile is in flight, and host answers younger
+// than WAKE_FRESH_MIN_INTERVAL_MS reused.
+const DEVICE_INTENT_CALLS_PER_MIN = Math.ceil(60_000 / DESKTOP_WAKE_CACHE_TTL_MS)
+const DEVICE_AVAILABILITY_CALLS_PER_MIN = 1
+const DEVICE_REEMIT_CALLS_PER_MIN = DESKTOP_WAKE_REEMIT_AFTER_MS < 60_000 ? 1 : 0
+const DEVICE_AUTOMATIC_CALLS_PER_MIN =
+  DEVICE_INTENT_CALLS_PER_MIN + DEVICE_AVAILABILITY_CALLS_PER_MIN + DEVICE_REEMIT_CALLS_PER_MIN
+const RETRY_CALLS_PER_CLICK = 2
 
 // Worst case of the wake-and-hold mechanism alone, in raw calls:
 //   per instance: 1 initial + floor(maxHold / retrigger) retriggers = 4
@@ -108,14 +137,23 @@ describe('host-wake rate limit budget (cross-service derivation guard)', () => {
     expect(Number(replicas)).toBe(RPC_PROXY_REPLICAS)
   })
 
-  it('mirror matches the live desktop prewarm re-emit budget', () => {
+  it('mirrors match the live desktop wake cadence', () => {
     const appService = read('../../desktop-app/src/appService.ts')
-    const reemits = extractOne(
-      appService,
-      /PREWARM_REEMIT_MAX_ATTEMPTS\s*=\s*(\d+)/,
-      'desktop prewarm re-emit attempts'
+    const wakeStore = read('../../desktop-app/ui/src/lib/hostWakeStore.ts')
+    const ms = (source: string, name: string) =>
+      Number(
+        extractOne(source, new RegExp(`const ${name}\\s*=\\s*([\\d_]+)\\b`), name).replace(/_/g, '')
+      )
+    expect(ms(appService, 'WAKE_CACHE_TTL_MS')).toBe(DESKTOP_WAKE_CACHE_TTL_MS)
+    expect(ms(appService, 'WAKE_FRESH_MIN_INTERVAL_MS')).toBe(DESKTOP_WAKE_FRESH_MIN_INTERVAL_MS)
+    expect(ms(wakeStore, 'WAKE_REEMIT_AFTER_MS')).toBe(DESKTOP_WAKE_REEMIT_AFTER_MS)
+    expect(ms(wakeStore, 'WAKE_DEADLINE_MS')).toBe(DESKTOP_WAKE_DEADLINE_MS)
+    // The re-emission's own answer never re-arms: one re-emission per arm.
+    extractOne(
+      wakeStore,
+      /if \(reason === '(reemit)'\) return 'none'/,
+      'desktop one-shot wake re-emission'
     )
-    expect(1 + Number(reemits)).toBe(PREWARM_CALLS_PER_DEVICE)
   })
 
   it('default budget covers the derived worst case with headroom', async () => {
@@ -125,15 +163,26 @@ describe('host-wake rate limit budget (cross-service derivation guard)', () => {
     expect(HOLD_CALLS_PER_INSTANCE).toBe(4)
     expect(HOLD_CALLS_FLEET).toBe(8)
     expect(MECHANISM_CALLS_PER_MIN).toBeCloseTo(10.0, 3)
+    // The cache window covers a whole minute, the re-emission lands inside
+    // it, and the fresh floor sits well under the re-emission, which
+    // therefore always goes out.
+    expect(DESKTOP_WAKE_CACHE_TTL_MS).toBeGreaterThanOrEqual(60_000)
+    expect(DESKTOP_WAKE_REEMIT_AFTER_MS).toBeLessThan(DESKTOP_WAKE_DEADLINE_MS)
+    expect(DESKTOP_WAKE_FRESH_MIN_INTERVAL_MS).toBeLessThan(DESKTOP_WAKE_REEMIT_AFTER_MS)
+    expect(DEVICE_AUTOMATIC_CALLS_PER_MIN).toBe(3)
 
     // Invariant 1: >=3x the single-hold mechanism volume, so the backstop
     // alone can never come close to exhausting the bucket.
     expect(config.hostWakeRlPerMin).toBeGreaterThanOrEqual(3 * MECHANISM_CALLS_PER_MIN)
 
-    // Invariant 2: one held wake + prewarm bursts from a few concurrent
-    // devices + at least one real message must fit in a single minute.
+    // Invariant 2: one held wake + the automatic desktop wakes of a few
+    // concurrent devices + one Retry click + at least one real message must
+    // fit in a single minute.
     expect(config.hostWakeRlPerMin).toBeGreaterThanOrEqual(
-      MECHANISM_CALLS_PER_MIN + PREWARM_CALLS_PER_DEVICE * PREWARM_CONCURRENT_DEVICES_BUDGET + 1
+      MECHANISM_CALLS_PER_MIN +
+        DEVICE_AUTOMATIC_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
+        RETRY_CALLS_PER_CLICK +
+        1
     )
   })
 
