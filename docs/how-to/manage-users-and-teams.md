@@ -175,16 +175,15 @@ There is no "deactivate" for members. The options are:
   ends that one membership. The account stays.
 - **Remove member** (Members tab or member detail). The member's access ends
   at once: team memberships, sessions, connectors, Host and workflow access,
-  EvenDrive (GFS) grants and pending invitations are all revoked, and the old
-  password is cleared. If the member was the only person on some teams, you
+  EvenDrive (GFS) grants and pending invitations are all revoked. If the member was the only person on some teams, you
   can tick **Delete empty teams too**. With OIDC member sign-in configured, or
   if the account was ever linked to a control admin or an OIDC identity, the
   account is kept as removed. Otherwise it is hard-deleted. Its approval DM
   accounts are disabled either way.
 - **Restore a removed member** (Users → **Removed** → **Restore**). Choose the
   teams and roles and give a reason. The member comes back with only the
-  access you choose, not what they had before, and sets a new password or
-  signs in again. You can also invite the removed address again; Control asks
+  access you choose, not what they had before, and the old password is
+  cleared: they set a new one or sign in with the provider. You can also invite the removed address again; Control asks
   you to confirm first, and accepting the invitation restores the account.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
   no active members, and returns `team_not_empty` otherwise. Remove or delete
