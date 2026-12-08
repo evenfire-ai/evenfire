@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react'
 import type { PropsWithChildren, ReactElement } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { AuthContext } from '@contexts/AuthContext'
 import type { AuthContextValue } from '@contexts/AuthContext.types'
 import {
@@ -10,7 +10,6 @@ import {
   fireEvent,
   screen,
   render as testingLibraryRender,
-  waitFor,
 } from '@testing-library/react'
 import type { AppNotification } from '@/uiTypes'
 import { AppHeader } from '../index'
