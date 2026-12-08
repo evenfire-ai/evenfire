@@ -130,6 +130,53 @@ describe('C5 · wake triggers', () => {
   })
 })
 
+describe('scope reset · logout and team change forget every wake', () => {
+  it.each(['logout', 'team change'] as const)(
+    'after %s a waking host shows idle, and a wake answer of the previous scope does not bring it back',
+    async transition => {
+      const { clerum, handle, app } = await boot()
+      unmount = app.unmount
+      const wakeRequested = await ipcWakeAnswer('wake-requested')
+      const late = deferred<WakeHostResult>()
+      clerum.rpc.wakeHost.mockResolvedValueOnce(wakeRequested).mockReturnValueOnce(late.promise)
+      await act(async () => {
+        await app.result.current.hostWakeStore.requestWake(AGENT, { reason: 'intent' })
+      })
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+      let lateOutcome!: ReturnType<typeof app.result.current.hostWakeStore.requestWake>
+      act(() => {
+        lateOutcome = app.result.current.hostWakeStore.requestWake(AGENT, {
+          fresh: true,
+          reason: 'intent',
+        })
+      })
+      await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(2))
+
+      if (transition === 'logout') {
+        handle.getSessionState.mockResolvedValue({ authenticated: false, me: null })
+        handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
+        await act(async () => app.result.current.handleLogout())
+        await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
+      } else {
+        await act(async () => {
+          await app.result.current.handleEnsureTeamContext({ teamId: 'team-b' })
+        })
+        await waitFor(() => expect(app.result.current.currentTeamId).toBe('team-b'))
+      }
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle')
+
+      late.resolve(wakeRequested)
+      await act(async () => {
+        await expect(lateOutcome).resolves.toMatchObject({
+          result: 'wake-requested',
+          discardedBy: 'scope',
+        })
+      })
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle')
+    }
+  )
+})
+
 describe('C5 · composer.focus in the drawer (S-K1 [comp], controller half)', () => {
   it.each([
     [{ wake: false }, 0],
