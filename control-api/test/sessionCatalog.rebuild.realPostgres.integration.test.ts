@@ -399,6 +399,31 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     expect(await visible(hostRef)).toEqual([])
   })
 
+  // A Host restored to a checkpoint taken before the delete reports the
+  // session again under a new epoch: the snapshot row clears the tombstone of
+  // the earlier epoch instead of keeping it deleted.
+  it('S-10c: a snapshot row of a new epoch clears a tombstone of the earlier epoch', async () => {
+    const hostRef = newHostRef()
+    const nonce = newNonce()
+    const d = dbId()
+    await h.ingest(hostRef, `${d}.1`, [
+      upsertEvent(1, s(hostRef, 'c1')),
+      deleteEvent(2, s(hostRef, 'c1')),
+    ])
+    expect(await row(hostRef, 'c1')).toMatchObject({ deleted: true, version: 2 })
+    await h.register(hostRef, nonce)
+    const attempt = await started(await h.start(hostRef, nonce, `${d}.2`, 1))
+    expect(
+      (await h.rows(hostRef, nonce, attempt, 0, [snapshotRow(s(hostRef, 'c1'), 1)])).status
+    ).toBe(204)
+    expect(parseRebuildEndResponse((await h.end(hostRef, nonce, attempt, 1)).body)).toMatchObject({
+      status: 'completed',
+      rowCount: 1,
+    })
+    expect(await row(hostRef, 'c1')).toMatchObject({ deleted: false, version: 1 })
+    expect(await visible(hostRef)).toEqual(['c1'])
+  })
+
   it('S-13 (H13): a restarted Host raises the attempt; the old attempt is rejected and its unsent rows go', async () => {
     const hostRef = newHostRef()
     const nonce = newNonce()
