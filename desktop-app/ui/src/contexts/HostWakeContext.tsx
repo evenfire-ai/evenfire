@@ -1,4 +1,11 @@
-import { type ReactNode, createContext, useContext, useSyncExternalStore } from 'react'
+import {
+  type ReactNode,
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useSyncExternalStore,
+} from 'react'
 import type { HostWakePhase, HostWakeStore } from '@lib/hostWakeStore'
 
 const HostWakeContext = createContext<HostWakeStore | null>(null)
@@ -24,4 +31,20 @@ export function useHostWakePhase(agentRef: string | null | undefined): HostWakeP
   return useSyncExternalStore(store?.subscribe ?? subscribeNothing, () =>
     store && agentRef ? store.hostWakePhase(agentRef) : 'idle'
   )
+}
+
+/**
+ * Calls `onAlive` on every accepted proof of life of `agentRef`. Without a
+ * provider (isolated component tests) it never fires.
+ */
+export function useOnHostAlive(agentRef: string | null | undefined, onAlive: () => void): void {
+  const store = useContext(HostWakeContext)
+  const onAliveRef = useRef(onAlive)
+  onAliveRef.current = onAlive
+  useEffect(() => {
+    if (!store || !agentRef) return
+    return store.subscribeHostAlive(aliveRef => {
+      if (aliveRef === agentRef) onAliveRef.current()
+    })
+  }, [store, agentRef])
 }

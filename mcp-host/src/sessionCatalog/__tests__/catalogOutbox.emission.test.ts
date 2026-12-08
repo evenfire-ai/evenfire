@@ -11,9 +11,9 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { checkEventBinding, validateCatalogEvent } from '@clerum/session-catalog-contract'
 import { ConversationState } from '../../core/types'
-import { prepareStatements } from '../../db/statements'
 import type { CatalogOutboxRow, MessageRow } from '../../db/worker/protocol'
 import { catalogEventFromOutboxRow } from '../outboxEvent'
+import { SessionCatalogPublisher } from '../publisher'
 import {
   type CatalogHarness,
   HOST,
@@ -21,13 +21,16 @@ import {
   USER_B,
   approvalFor,
   catalogHarness,
+  legacyEndedRpcSession,
   nextVersion,
   openChannelSession,
   openRpcSession,
   outboxCount,
   outboxPayload,
   outboxRow,
+  reopenAfterRestart,
 } from './catalogTestHelpers'
+import { ControlApiModel, fakeCatalogFetch } from './controlApiModel'
 
 /** Every outbox row must pass the contract validator and its binding check. */
 function expectValidEvent(row: CatalogOutboxRow | undefined) {
@@ -60,26 +63,6 @@ function storedSession(h: CatalogHarness, sessionId: string) {
     .prepare('SELECT COUNT(*) AS n FROM pending_approvals WHERE session_id = ?')
     .get(sessionId) as { n: number }
   return { row, pendingApprovals: n }
-}
-
-/**
- * An rpc session ended as a state.db written before the end op refused rpc
- * sessions may hold one. The end op can no longer produce it, so the row is
- * ended with the op's own statement; the sweeps still have to tombstone it.
- */
-async function legacyEndedRpcSession(h: CatalogHarness, userId: string, chatId: string) {
-  const opened = await openRpcSession(h, userId, chatId)
-  await h.manager.startTurn(opened.conv, 'x', `task-${chatId}`)
-  await h.manager.completeTurn(opened.conv, 'done')
-  await h.handle.persistQueue.drainSessionKey(opened.key)
-  expect(
-    prepareStatements(h.db).endSessionAtomic.run({
-      id: opened.conv.id,
-      ended_at: Date.now() / 1000,
-      end_reason: 'identity_revoked',
-    }).changes
-  ).toBe(1)
-  return opened
 }
 
 const REFUSED = { ended: false, sessionId: null, refused: 'rpc_session' }
@@ -479,38 +462,42 @@ describe('session catalog emission (C2)', () => {
     expect(outboxRow(h.db, conv.id)).toEqual(beforeSweep)
   })
 
-  it('U-C2-sweep_expired: a legacy ended rpc session becomes a delete with both timestamps', async () => {
-    const ended = await legacyEndedRpcSession(h, USER_A, 'chat-legacy-expired')
-    const startedAtMs = Math.round(ended.conv.created_at.getTime())
-    const before = outboxRow(h.db, ended.conv.id)!
-    expect(before.kind).toBe('upsert')
+  it('U-C2-sweep_expired: a legacy ended rpc session goes without a tombstone; the live chat it shared stays', async () => {
+    const ended = await legacyEndedRpcSession(h, USER_A, 'chat-pair')
+    const live = await reopenAfterRestart(h, USER_A, 'chat-pair')
+    const model = new ControlApiModel(HOST)
+    const publisher = new SessionCatalogPublisher({
+      hostRef: HOST,
+      gatewayBaseUrl: 'https://gateway.example',
+      runOp: op => h.handle.persistQueue.enqueueSync(op),
+      getAccessToken: () => 'runtime-access',
+      redactTitle: title => title,
+      fetchImpl: fakeCatalogFetch(model).fetch,
+    })
+    await publisher.flushNow({ timeoutMs: 10_000 })
+    const key = ControlApiModel.key({ userId: USER_A, chatId: 'chat-pair' })
+    expect(model.rows.get(key)).toMatchObject({ deleted: false })
+    const versionBefore = nextVersion(h.db)
 
     const result = await h.handle.persistQueue.enqueueSync<{
       approvals_removed: number
       sessions_removed: number
     }>({ kind: 'sweep_expired', nowEpoch: Date.now() / 1000 + 10 * 24 * 3600, ttlSeconds: 1 })
     expect(result).toEqual({ approvals_removed: 0, sessions_removed: 1 })
+    expect(outboxRow(h.db, ended.conv.id)).toBeUndefined()
+    expect(nextVersion(h.db)).toBe(versionBefore)
 
-    const deleted = outboxRow(h.db, ended.conv.id)!
-    expect(deleted.kind).toBe('delete')
-    expect(deleted.version).toBeGreaterThan(before.version)
-    const event = expectValidEvent(deleted)
-    expect(event.kind).toBe('delete')
-    expect(event.startedAtMs).toBe(startedAtMs)
-    expect(event.lastActivityAtMs).toBeGreaterThanOrEqual(startedAtMs)
-    expect(JSON.parse(deleted.payload)).toEqual({
-      hostRef: HOST,
-      userId: USER_A,
-      chatId: 'chat-legacy-expired',
-      sessionKey: ended.key,
-      startedAt: event.startedAtMs,
-      lastActivityAt: event.lastActivityAtMs,
+    await publisher.flushNow({ timeoutMs: 10_000 })
+    await publisher.stop()
+    expect(model.rows.get(key)).toMatchObject({
+      deleted: false,
+      event: { sessionKey: live.key, state: 'idle' },
     })
   })
 
-  it('U-C2-sweep_closed_sessions: a legacy ended rpc session is deleted by the session pass only', async () => {
+  it('U-C2-sweep_closed_sessions: a legacy ended rpc session is deleted by the session pass with no tombstone', async () => {
     const ended = await legacyEndedRpcSession(h, USER_A, 'chat-legacy-closed')
-    const beforeSweep = outboxRow(h.db, ended.conv.id)!
+    const versionBefore = nextVersion(h.db)
     const cutoffEpoch = Date.now() / 1000 + 3600
 
     const first = await h.handle.persistQueue.enqueueSync<{
@@ -519,23 +506,14 @@ describe('session catalog emission (C2)', () => {
     }>({ kind: 'sweep_closed_sessions', cutoffEpoch, limit: 100 })
     expect(first.deleted_messages).toBeGreaterThan(0)
     expect(first.deleted_sessions).toBe(0)
-    expect(outboxRow(h.db, ended.conv.id)).toEqual(beforeSweep)
 
     const second = await h.handle.persistQueue.enqueueSync<{
       deleted_messages: number
       deleted_sessions: number
     }>({ kind: 'sweep_closed_sessions', cutoffEpoch, limit: 100 })
     expect(second).toEqual({ deleted_messages: 0, deleted_sessions: 1 })
-    const deleted = outboxRow(h.db, ended.conv.id)!
-    expect(deleted.kind).toBe('delete')
-    expect(deleted.version).toBeGreaterThan(beforeSweep.version)
-    expect(JSON.parse(deleted.payload)).toMatchObject({
-      hostRef: HOST,
-      userId: USER_A,
-      chatId: 'chat-legacy-closed',
-      sessionKey: ended.key,
-    })
-    expectValidEvent(deleted)
+    expect(outboxRow(h.db, ended.conv.id)).toBeUndefined()
+    expect(nextVersion(h.db)).toBe(versionBefore)
   })
 
   it('U-C2-schema: timestamps are integer ms and pendingApproval a JSON boolean', async () => {

@@ -89,12 +89,19 @@ export interface PreparedStatements {
 }
 
 /**
- * Which `sessions` rows feed the catalog: desktop (`rpc`) sessions with an owner
- * and a chat. Channel and cron sessions never leave the host.
+ * Which `sessions` rows feed the catalog: live desktop (`rpc`) sessions with an
+ * owner and a chat. Channel and cron sessions never leave the host.
+ *
+ * An `ended` rpc row only exists in a state.db written before the end op
+ * refused rpc sessions. The active-key index skips it, so its chat may hold a
+ * live session too; publishing both would put two rows of one chat in the same
+ * snapshot page, under one watermark, and control-api would keep whichever it
+ * applied last.
  */
 const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
          AND s.user_id IS NOT NULL
-         AND s.thread_id IS NOT NULL`
+         AND s.thread_id IS NOT NULL
+         AND s.state != 'ended'`
 
 /**
  * Post-commit projection of one `sessions` row (alias `s`) into the catalog
@@ -605,7 +612,7 @@ export function prepareStatements(db: Database): PreparedStatements {
        WHERE ended_at IS NOT NULL
          AND ended_at < ?
       RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
-                started_at, last_activity_at
+                started_at, last_activity_at, state
     `),
 
     ftsSearch: db.prepare(`
@@ -681,7 +688,7 @@ export function prepareStatements(db: Database): PreparedStatements {
             AND ended_at < @cutoff
           LIMIT @limit)
       RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
-                started_at, last_activity_at
+                started_at, last_activity_at, state
     `),
     insertChannelAttachment: db.prepare(`
       INSERT INTO conversation_attachments (
@@ -844,6 +851,9 @@ export function prepareStatements(db: Database): PreparedStatements {
     `),
     // The session row is already gone, so the projection comes from the
     // RETURNING values. A tombstone needs both timestamps (NOT NULL downstream).
+    // An ended row was never published (CATALOG_SESSION_FILTER_SQL), and its
+    // tombstone, keyed by user and chat downstream, could only delete the live
+    // session of the same chat: it writes nothing.
     catalogDelete: db.prepare(`
       INSERT INTO session_catalog_outbox
         (session_id, version, kind, payload, enqueued_at, quarantined_at)
@@ -862,6 +872,7 @@ export function prepareStatements(db: Database): PreparedStatements {
          AND @channel_type = 'rpc'
          AND @user_id IS NOT NULL
          AND @thread_id IS NOT NULL
+         AND @state != 'ended'
       ${CATALOG_OUTBOX_ON_CONFLICT_SQL}
     `),
     catalogBumpVersion: db.prepare(`

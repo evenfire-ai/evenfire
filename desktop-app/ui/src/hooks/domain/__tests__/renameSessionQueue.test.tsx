@@ -188,12 +188,14 @@ describe('rename pending queue (spec 15 §2.5)', () => {
     },
     {
       // A failed probe that is not an authorization answer is no data about
-      // access (a sleeping host answers 502/503 to the forward): the rename
+      // access (a sleeping host answers 500, or 504 on a timeout): the rename
       // is refused without holding the host.
       label: 'read unavailable',
       renameError: () => ipcGenericForbidden('rpc:renameSession'),
       readError: () =>
-        ipcHttpError('rpc:getHostStatus', 503, 'Service Unavailable', { error: 'unavailable' }),
+        ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+        }),
       shouldRevoke: false,
       shouldBeUncertain: false,
     },

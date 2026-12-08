@@ -9,6 +9,7 @@ import type {
   ReplaceChatMessagesOptions,
   WakeHostResult,
 } from '../../../../../../src/types'
+import { WAKE_ANSWER_NOT_STATELESS } from './ipcErrors'
 import type {} from './mockClerumStoreRoot'
 
 /**
@@ -182,7 +183,7 @@ export function installMockClerum(): MockClerum {
     // An always-on host by default: opening a chat asks for a wake, and this
     // answer arms nothing, so suites that do not exercise the wake keep their
     // pre-wake behaviour. Wake suites override it.
-    wakeHost: vi.fn(async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })),
+    wakeHost: vi.fn(async (): Promise<WakeHostResult> => WAKE_ANSWER_NOT_STATELESS),
     invalidateWake: vi.fn(async () => undefined),
     // A reachable host: the wake-free status probe answers 200.
     getHostStatus: vi.fn(async () => ({ hostRef: '', state: 'ready' })),

@@ -549,6 +549,7 @@ describe('All sessions tab', () => {
     await openChatFromSidebar(A, X)
     clickShowAll()
     await settle()
+    expectState('list open before New chat', activeTab()?.kind, 'sessions')
 
     mark('new-chat')
     fireEvent.click(screen.getByTestId('nav-new-chat'))

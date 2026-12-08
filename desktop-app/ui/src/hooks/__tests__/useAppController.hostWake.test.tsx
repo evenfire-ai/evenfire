@@ -5,7 +5,7 @@
  * cache is not in play here, so every `wakeHost` call is a request the
  * renderer chose to make. Errors come from the real main-process producers.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
 import type { SessionMessagesResult, WakeHostResult } from '../../../../src/types'
 import {
@@ -82,6 +82,19 @@ async function holdHost(
   expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
 }
 
+// main's answers to a wake, built by the real RpcProxyClient (`unavailable` is
+// main's own projection of a failure and stays written out below).
+let wakeRequested: WakeHostResult
+let notStateless: WakeHostResult
+beforeAll(async () => {
+  wakeRequested = await ipcWakeAnswer('wake-requested')
+  notStateless = await ipcWakeAnswer('not-stateless')
+})
+
+// The A3-124 chain crosses several reconciles and store writes; under a loaded
+// full-suite run the default 1s waitFor budget expired mid-chain.
+const WAKE_SETTLE = { timeout: 5_000 }
+
 let unmount: (() => void) | null = null
 
 afterEach(() => {
@@ -130,6 +143,53 @@ describe('C5 · wake triggers', () => {
   })
 })
 
+describe('scope reset · logout and team change forget every wake', () => {
+  it.each(['logout', 'team change'] as const)(
+    'after %s a waking host shows idle, and a wake answer of the previous scope does not bring it back',
+    async transition => {
+      const { clerum, handle, app } = await boot()
+      unmount = app.unmount
+      const wakeRequested = await ipcWakeAnswer('wake-requested')
+      const late = deferred<WakeHostResult>()
+      clerum.rpc.wakeHost.mockResolvedValueOnce(wakeRequested).mockReturnValueOnce(late.promise)
+      await act(async () => {
+        await app.result.current.hostWakeStore.requestWake(AGENT, { reason: 'intent' })
+      })
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('waking')
+      let lateOutcome!: ReturnType<typeof app.result.current.hostWakeStore.requestWake>
+      act(() => {
+        lateOutcome = app.result.current.hostWakeStore.requestWake(AGENT, {
+          fresh: true,
+          reason: 'intent',
+        })
+      })
+      await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledTimes(2))
+
+      if (transition === 'logout') {
+        handle.getSessionState.mockResolvedValue({ authenticated: false, me: null })
+        handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
+        await act(async () => app.result.current.handleLogout())
+        await waitFor(() => expect(app.result.current.isAuthenticated).toBe(false))
+      } else {
+        await act(async () => {
+          await app.result.current.handleEnsureTeamContext({ teamId: 'team-b' })
+        })
+        await waitFor(() => expect(app.result.current.currentTeamId).toBe('team-b'))
+      }
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle')
+
+      late.resolve(wakeRequested)
+      await act(async () => {
+        await expect(lateOutcome).resolves.toMatchObject({
+          result: 'wake-requested',
+          discardedBy: 'scope',
+        })
+      })
+      expect(app.result.current.hostWakeStore.hostWakePhase(AGENT)).toBe('idle')
+    }
+  )
+})
+
 describe('C5 · composer.focus in the drawer (S-K1 [comp], controller half)', () => {
   it.each([
     [{ wake: false }, 0],
@@ -155,7 +215,7 @@ describe('C5 · composer.focus in the drawer (S-K1 [comp], controller half)', ()
 
 describe('C5 · verifyHostAccess', () => {
   it.each<[string, () => Promise<WakeHostResult>, boolean]>([
-    ['202 releases the hold (A3-20)', async () => ({ status: 'wake-requested', ageMs: 0 }), false],
+    ['202 releases the hold (A3-20)', async () => wakeRequested, false],
     [
       'unavailable keeps it (A3-19b)',
       async () => ({ status: 'unavailable', ageMs: 0, reason: 'http-error' }),
@@ -195,7 +255,9 @@ describe('C5 · verifyHostAccess', () => {
     await holdHost(app, clerum)
     clerum.rpc.wakeHost.mockClear()
     clerum.rpc.getHostStatus.mockImplementation(async () => {
-      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+      throw await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+      })
     })
     act(() => {
       app.result.current.handleNavSelect('chat')
@@ -214,9 +276,7 @@ describe('C4 · wake-aware opening', () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     let hostUp = false
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => wakeRequested)
     clerum.rpc.loadSessionMessages.mockImplementation(
       async (_hostRef: string, _agent: string, chatId: string) => {
         if (!hostUp) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
@@ -247,9 +307,7 @@ describe('C4 · wake-aware opening', () => {
   it('V15: a retry due while the wake has failed does not run; the banner offers Retry', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => wakeRequested)
     clerum.rpc.loadSessionMessages.mockImplementation(async () => {
       throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
     })
@@ -283,9 +341,7 @@ describe('C4 · wake-aware opening', () => {
   it('A3-16: the retry of a chat the user left does not run', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => wakeRequested)
     clerum.rpc.loadSessionMessages.mockImplementation(async () => {
       throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
     })
@@ -310,9 +366,7 @@ describe('C4 · wake-aware opening', () => {
     unmount = app.unmount
     // An always-on answer leaves the host idle, so every availability error
     // reaches the idle branch.
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => notStateless)
     clerum.rpc.loadSessionMessages.mockImplementation(async () => {
       throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
     })
@@ -433,9 +487,7 @@ describe('C4 · wake-aware opening', () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     let hostUp = false
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => notStateless)
     clerum.rpc.loadSessionMessages.mockImplementation(
       async (_hostRef: string, _agent: string, chatId: string) => {
         if (!hostUp) throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
@@ -443,20 +495,26 @@ describe('C4 · wake-aware opening', () => {
       }
     )
     await openChat(app, 'c1')
-    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1))
-    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1), WAKE_SETTLE)
+    await waitFor(
+      () => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true),
+      WAKE_SETTLE
+    )
     // Hours later: a click on the open chat (reused switch) settles.
     hostUp = true
     act(() => {
       app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
     })
-    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    await waitFor(
+      () => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy(),
+      WAKE_SETTLE
+    )
     // The host sleeps again: the next click may ask one availability wake.
     hostUp = false
     act(() => {
       app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
     })
-    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2))
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2), WAKE_SETTLE)
   })
 
   it('A3-123: a click on the open chat joined to an unsettled background run chains its own wake-aware reconcile', async () => {
@@ -486,9 +544,7 @@ describe('C4 · wake-aware opening', () => {
     await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
     expect(onResume).not.toBeNull()
     clerum.rpc.wakeHost.mockClear()
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => wakeRequested)
     clerum.rpc.loadSessionMessages.mockImplementation(async () => {
       throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
     })
@@ -723,9 +779,7 @@ describe('C4 · wake-aware opening', () => {
     const booted = await boot()
     unmount = booted.app.unmount
     const { clerum, app } = booted
-    clerum.rpc.wakeHost.mockImplementation(
-      async (): Promise<WakeHostResult> => ({ status: 'wake-requested', ageMs: 0 })
-    )
+    clerum.rpc.wakeHost.mockImplementation(async (): Promise<WakeHostResult> => wakeRequested)
     await openChat(app, 'c1')
     // Let the opening's reconcile settle first: it is a proof of life too.
     await waitFor(() => expect(clerum.rpc.loadSessionMessages).toHaveBeenCalled())
@@ -777,12 +831,14 @@ describe('C4 · wake-aware opening', () => {
 })
 
 describe('C6 · wake-free probes', () => {
-  it('A3-48: a rename 403 with the probe answering 502 toasts without holding the host', async () => {
+  it('A3-48: a rename 403 with the probe answering 500 toasts without holding the host', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     clerum.rpc.renameSession.mockRejectedValueOnce(await ipcGenericForbidden('rpc:renameSession'))
     clerum.rpc.getHostStatus.mockImplementation(async () => {
-      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+      throw await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+      })
     })
     clerum.rpc.listSessions.mockClear()
     await act(async () => {
@@ -810,7 +866,7 @@ describe('C6 · wake-free probes', () => {
     expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
   })
 
-  it('A3-21: a send 403 with the probe answering 502 is returned without holding the host', async () => {
+  it('A3-21: a send 403 with the probe answering 500 is returned without holding the host', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     await openChat(app, 'c1')
@@ -818,7 +874,9 @@ describe('C6 · wake-free probes', () => {
       await ipcGenericForbidden('rpc:invokeHostMessage')
     )
     clerum.rpc.getHostStatus.mockImplementation(async () => {
-      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+      throw await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+      })
     })
     await act(async () => {
       await app.result.current.handleSendAgentMessage('hello')

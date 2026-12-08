@@ -416,7 +416,10 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       }
       const answer = await w.requestWake(agentRef, { fresh: true, reason: 'availability' })
       if (!stillOurs()) return 'stale_drop'
-      // The hold already governs the entry.
+      // The hold already governs the entry. Defensive: the only wake-aware
+      // caller's relevance (isOpeningActive) already fails on a held host, so
+      // its run ends in fetchWithRetry or stillOurs() before reaching here;
+      // this covers a caller whose relevance does not include the hold.
       if (answer.result === 'held') return 'noop'
       // Re-read the phase instead of comparing attempts: this very request
       // bumps the attempt, and another opening may have armed the wake meanwhile.
@@ -542,13 +545,18 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
     }
   }
 
+  // One predicate for both the run's mode and each caller's projection: a
+  // caller that could not start a wake-aware run does not see its phases.
+  const isWakeAwareCall = (args: ReconcileChatArgs): boolean =>
+    args.wakeAware === true && args.opening !== undefined && deps.wake !== undefined
+
   const projectFor = (
     args: ReconcileChatArgs,
     joined: boolean,
     runEntry: InFlightRun,
     result: RunResult
   ): ReconcileResult => {
-    const callerWakeAware = args.wakeAware === true && deps.wake !== undefined
+    const callerWakeAware = isWakeAwareCall(args)
     const outcome =
       !callerWakeAware && (result.outcome === 'waking' || result.outcome === 'failed')
         ? 'offline'
@@ -576,8 +584,7 @@ export function createReconcileChat(deps: ReconcileChatDeps): ReconcileChat {
       return existing.promise.then(result => projectFor(args, true, existing, result))
     }
     inFlightHint.set(chatKey, args.taskIdHint)
-    const wakeAware =
-      args.wakeAware === true && args.opening !== undefined && deps.wake !== undefined
+    const wakeAware = isWakeAwareCall(args)
     const entry: InFlightRun = {
       promise: Promise.resolve({ outcome: 'noop', settled: false }),
       wakeAware,

@@ -89,14 +89,105 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     expect(wakeCalls(bridge).map(([agentRef]) => agentRef)).toEqual([A])
   })
 
+  it('closing All sessions reveals the implicit default blank tab without a wake; clicking that tab wakes it', async () => {
+    addChats(
+      Array.from({ length: 16 }, (_, index) => ({
+        agentRef: B,
+        id: `chat-b${index + 1}`,
+        title: `Chat B${index + 1}`,
+        at: new Date(Date.UTC(2026, 9, 30 - index, 10)).toISOString(),
+      }))
+    )
+    const bridge = installShellBridge()
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+    expect(recorder.vm?.activeChatId).toBeNull()
+    const strip = () => within(screen.getByRole('toolbar', { name: 'Workspace tabs' }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show all' }))
+    await settle()
+    fireEvent.click(strip().getByRole('button', { name: /^Close All sessions/ }))
+    await settle()
+    await waitFor(() => expect(recorder.vm?.navItem).toBe('chat'))
+    expect(recorder.vm?.selectedAgent).toBe(A)
+    expect(wakeCalls(bridge), formatTimeline(recorder, 'close All sessions')).toEqual([])
+
+    // Positive witness: picking that same tab in the strip is the user's choice.
+    fireEvent.click(screen.getByRole('button', { name: 'Show all' }))
+    await settle()
+    expect(recorder.vm?.navItem).toBe('sessions')
+    const chatTabs = recorder.vm!.workspaceTabs.tabs.filter(tab => tab.kind === 'chat')
+    expect(chatTabs).toHaveLength(1)
+    fireEvent.click(strip().getByRole('button', { name: chatTabs[0]!.title }))
+    await waitFor(() => expect(wakeCalls(bridge)).toEqual([[A, { fresh: false }]]))
+  })
+
+  it('a chat-less model list that failed on a sleeping host loads once the host proves alive, without Retry or focus', async () => {
+    const bridge = installShellBridge()
+    // rpc-proxy's answer to a read without the wake scope on a suspended host.
+    const sleeping = await ipcHttpError('rpc:getHostModels', 502, 'Bad Gateway', {
+      error: 'Upstream host unavailable',
+    })
+    bridge.rpc.getHostModels.mockRejectedValue(sleeping)
+    bridge.rpc.wakeHost.mockResolvedValue(await ipcWakeAnswer('wake-requested'))
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+    act(() => {
+      recorder.vm!.handleSelectChatAgent(A)
+    })
+    await waitFor(() => expect(wakeCalls(bridge)).toEqual([[A, { fresh: false }]]))
+    await waitFor(() =>
+      expect(screen.getAllByLabelText(/^Models unavailable/).length).toBeGreaterThan(0)
+    )
+    expect(recorder.vm?.hostWakeStore.hostWakePhase(A)).toBe('waking')
+
+    // The host comes up and a producer (a send, an activity open, the wake's
+    // status probe) proves it alive.
+    bridge.rpc.getHostModels.mockClear()
+    bridge.rpc.getHostModels.mockResolvedValue({ models: [] })
+    act(() => {
+      const store = recorder.vm!.hostWakeStore
+      store.noteHostAlive(A, store.scopeGeneration())
+    })
+    await waitFor(() => expect(screen.queryAllByLabelText(/^Models unavailable/)).toEqual([]))
+    expect(bridge.rpc.getHostModels.mock.calls).toEqual([[A, '']])
+    expect(wakeCalls(bridge)).toHaveLength(1)
+  })
+
+  it('the composer without a chat reads the model list chat-less on boot and on focus; a chat reads it with the chat', async () => {
+    // Main issues a wake-capable token for the model read only when it names a
+    // chat (appService.hostModels.test.ts); here the renderer side of that
+    // contract: no gesture-free read names one, and no wake request leaves.
+    const bridge = installShellBridge()
+    const modelReads = () => bridge.rpc.getHostModels.mock.calls as Array<[string, string]>
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+    await waitFor(() => expect(modelReads()).toContainEqual([A, '']))
+    expect(recorder.vm?.activeChatId).toBeNull()
+
+    const bootReads = modelReads().length
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await settle()
+    expect(modelReads().length, 'the focus refresh re-reads the list').toBeGreaterThan(bootReads)
+    expect(modelReads().every(([, chatId]) => chatId === '')).toBe(true)
+    expect(wakeCalls(bridge)).toEqual([])
+
+    // Positive witness: an opened chat reads the list with its id.
+    clickSidebarRow(A, X)
+    await waitFor(() => expect(recorder.vm?.activeChatId).toBe(X))
+    await waitFor(() => expect(modelReads()).toContainEqual([A, X]))
+  })
+
   it('a hold that clears the selection makes ChatPage re-pick the host without waking it (A3-50)', async () => {
     const bridge = installShellBridge()
     await bootApp()
     await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
-    // A sleeping host: its wake-free status probe gets rpc-proxy's 502, which
+    // A sleeping host: its wake-free status probe gets rpc-proxy's 500, which
     // neither proves access nor revokes it, so the hold stays.
-    const sleeping = await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', {
-      error: 'Host unreachable',
+    const sleeping = await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+      error: 'Internal Server Error',
     })
     bridge.rpc.getHostStatus.mockClear()
     bridge.rpc.getHostStatus.mockRejectedValue(sleeping)
@@ -110,7 +201,7 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     })
     await settle()
     // The implicit re-pick checked A with exactly one status probe of its own
-    // (after the rename's), not a wake; the 502 keeps the hold and the selection.
+    // (after the rename's), not a wake; the 500 keeps the hold and the selection.
     expect(
       (bridge.rpc.getHostStatus.mock.calls as Array<[string]>).map(([agentRef]) => agentRef)
     ).toEqual([A, A])

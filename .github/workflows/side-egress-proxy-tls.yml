@@ -22,6 +22,7 @@ on:
       - packages/image-policy/**
       - packages/llm-providers/**
       - packages/network-policy-core/**
+      - packages/session-catalog-contract/**
       - packages/workflow-recipe-capability-policy/**
       - scripts/tests/test-nginx-egress-proxy-tls.sh
   push:

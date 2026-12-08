@@ -196,8 +196,8 @@ async function buildAnswers(): Promise<Answers> {
   return {
     active: await ipcWakeAnswer('active'),
     wakeRequested: await ipcWakeAnswer('wake-requested'),
-    asleep: await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', {
-      error: 'Host unreachable',
+    asleep: await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+      error: 'Internal Server Error',
     }),
     unreachable: await ipcHttpError('rpc:loadSessionMessages', 504, 'Gateway Timeout', {
       error: 'Host request timed out',
