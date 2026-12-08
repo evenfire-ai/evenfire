@@ -1035,9 +1035,17 @@ function eventSequence() {
     id.map(i => ev.title(i))
   )
   // Launch ids are unique per gesture in production: drop repeated intents.
+  // Main also settles each open once (only `slotMeasured` emits `sendOpen`, and
+  // a launch leaves `measuring` once): drop a second `openSettled` per launch.
   return fc.array(ev1, { maxLength: 40 }).map(events => {
     const seen = new Set<LaunchId>()
+    const settledOpens = new Set<LaunchId>()
     return events.filter(e => {
+      if (e.type === 'openSettled') {
+        if (settledOpens.has(e.launchId)) return false
+        settledOpens.add(e.launchId)
+        return true
+      }
       if (e.type !== 'intent' && e.type !== 'relaunch') return true
       if (seen.has(e.launch.launchId)) return false
       seen.add(e.launch.launchId)
