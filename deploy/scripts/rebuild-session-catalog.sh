@@ -35,6 +35,10 @@ Exit: 0 every Host completed; 1 a Host failed or this run was superseded;
 2 usage, a failed annotate or Host reads that keep failing (the table is still
 printed); 3 timed out. Neither 2 after the requests nor 3 means "run it
 again": a new run supersedes the one in progress. Ask again later.
+"Superseded" is reported only when this run's own superseded result is read.
+If a newer run's result replaces it before the next poll, this run waits
+until the timeout and exits 3: a changed request annotation is not taken as
+superseded, because a GitOps revert also changes it while the rebuild goes on.
 EOF
 }
 
