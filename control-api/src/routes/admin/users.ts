@@ -67,7 +67,11 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
     }
   })
 
-  /** Registered before every `/admin/users/:userId...` route so `removed` is never read as an id. */
+  /**
+   * Removed members. Only DELETE uses the bare `/admin/users/:userId` path, so
+   * no GET route reads `removed` as an id; a GET added there must be
+   * registered after this one.
+   */
   router.get('/admin/users/removed', async (req, res, next) => {
     try {
       const q = String(req.query.q || '')

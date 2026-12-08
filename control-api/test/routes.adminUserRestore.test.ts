@@ -72,7 +72,7 @@ describe('routes/admin/users removed members and restore', () => {
     })
   })
 
-  it('lists removed members through GET /admin/users/removed, not the :userId routes', async () => {
+  it('lists removed members through GET /admin/users/removed', async () => {
     svc.listRemovedMembers.mockResolvedValue([{ id: USER_ID }])
     const res = await request(buildApp()).get('/admin/users/removed?q=ann')
     expect(res.status).toBe(200)
