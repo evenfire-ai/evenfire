@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useHostWakePhase } from '@contexts/HostWakeContext'
 import { Button, StatusBanner } from '@components/Common'
@@ -13,13 +14,24 @@ type ChatHostStatusProps = {
  * pending the wake banner replaces only the "Offline" variant of the sync
  * indicator ("Syncing…" stays). Once the phase is idle again, an offline chat
  * shows the indicator with Retry, so a chat left without a transcript always
- * offers one. Both Retry buttons wait while a reconcile is in flight: each
- * click is a fresh wake request.
+ * offers one. Both Retry buttons wait while a reconcile is in flight and
+ * while their own click's wake and reconcile run (each click is a fresh wake
+ * request, up to 10s before the reconcile even starts), showing "Retrying…".
  */
 export function ChatHostStatus({ agentRef, syncing, offline }: ChatHostStatusProps) {
   const phase = useHostWakePhase(agentRef)
   const { handleRetryActiveChatWake } = useAgentChatActionsContext()
-  const retry = () => void handleRetryActiveChatWake()
+  // Keyed by host so a retry still running for the chat the user left does
+  // not hold the Retry of the one now shown.
+  const [retryingFor, setRetryingFor] = useState<string | null>(null)
+  const retrying = agentRef !== null && retryingFor === agentRef
+  const retry = () => {
+    setRetryingFor(agentRef)
+    void handleRetryActiveChatWake().finally(() => {
+      setRetryingFor(current => (current === agentRef ? null : current))
+    })
+  }
+  const retryLabel = retrying ? 'Retrying…' : 'Retry'
   const wakePending = phase !== 'idle'
   const showOffline = offline && !wakePending
   return (
@@ -29,8 +41,15 @@ export function ChatHostStatus({ agentRef, syncing, offline }: ChatHostStatusPro
           <StatusBanner tone={phase === 'failed' ? 'error' : 'info'} compact>
             <span>{phase === 'failed' ? 'Could not wake the agent' : 'Waking up the agent…'}</span>
             {phase === 'failed' ? (
-              <Button type="button" size="xs" variant="outline" disabled={syncing} onClick={retry}>
-                Retry
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={syncing}
+                loading={retrying}
+                onClick={retry}
+              >
+                {retryLabel}
               </Button>
             ) : null}
           </StatusBanner>
@@ -53,9 +72,10 @@ export function ChatHostStatus({ agentRef, syncing, offline }: ChatHostStatusPro
               variant="text"
               className="agent-chat-sync-indicator-action"
               disabled={syncing}
+              loading={retrying}
               onClick={retry}
             >
-              Retry
+              {retryLabel}
             </Button>
           ) : null}
         </div>

@@ -90,6 +90,46 @@ describe('ChatHostStatus', () => {
     expect(settled.retry).toHaveBeenCalledTimes(1)
   })
 
+  it.each([
+    ['the failed banner', 'availability', 'Could not wake the agent'],
+    ['the offline indicator', null, 'Offline — showing cached chat'],
+  ] as const)(
+    'Retry on %s waits for its own wake and reconcile, showing Retrying…',
+    async (_surface, failWith, text) => {
+      store = storeAnswering(
+        failWith
+          ? { status: 'unavailable', ageMs: 0, reason: 'timeout' }
+          : await ipcWakeAnswer('not-stateless')
+      )
+      if (failWith) {
+        await act(async () => {
+          await store!.requestWake(AGENT, { reason: failWith })
+        })
+      }
+      const { retry } = renderStatus(store, { offline: true })
+      let finish!: () => void
+      retry.mockImplementationOnce(
+        () =>
+          new Promise<undefined>(resolve => {
+            finish = () => resolve(undefined)
+          })
+      )
+      expect(screen.getByText(text)).toBeTruthy()
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      const busy = screen.getByRole('button', { name: 'Retrying…' }) as HTMLButtonElement
+      expect(busy.disabled).toBe(true)
+      fireEvent.click(busy)
+      expect(retry).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        finish()
+      })
+      expect((screen.getByRole('button', { name: 'Retry' }) as HTMLButtonElement).disabled).toBe(
+        false
+      )
+    }
+  )
+
   it('a proof of life turns the failed banner into the offline indicator with Retry', async () => {
     store = storeAnswering({ status: 'unavailable', ageMs: 0, reason: 'timeout' })
     await act(async () => {
