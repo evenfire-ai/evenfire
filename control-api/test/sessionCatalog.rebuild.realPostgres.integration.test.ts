@@ -314,16 +314,30 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     expect(await item(hostRef, 'c2')).toMatchObject({ turnCount: 6 })
   })
 
-  it('S-7 (H7): a snapshot row at exactly the stored version wins the tie and is kept by its mark', async () => {
+  it('S-7 (H7): a snapshot row at exactly the stored version is marked and kept through the swap', async () => {
     const hostRef = newHostRef()
     const nonce = newNonce()
     const epoch = `${dbId()}.1`
     await h.register(hostRef, nonce)
     const attempt = await started(await h.start(hostRef, nonce, epoch, 20))
-    await h.ingest(hostRef, epoch, [upsertEvent(20, s(hostRef, 'c1', { turnCount: 1 }))])
-    await h.rows(hostRef, nonce, attempt, 0, [snapshotRow(s(hostRef, 'c1', { turnCount: 7 }), 20)])
-    expect((await h.end(hostRef, nonce, attempt, 1)).status).toBe(200)
+    // A Host gives one version one content, so the live event and the
+    // snapshot row of v20 are the same session. Whether the tie rewrites the
+    // fields is then unobservable; what matters is that the row is marked.
+    const c1 = s(hostRef, 'c1', { turnCount: 7 })
+    await h.ingest(hostRef, epoch, [upsertEvent(20, c1)])
+    expect((await h.rows(hostRef, nonce, attempt, 0, [snapshotRow(c1, 20)])).status).toBe(204)
+    const marked = await db.admin.query<{ rebuild_mark: string | null }>(
+      `SELECT rebuild_mark FROM session_catalog WHERE host_ref = $1 AND chat_id = 'c1'`,
+      [hostRef]
+    )
+    expect(marked.rows).toEqual([{ rebuild_mark: `${nonce}:${attempt}` }])
     // version 20 <= V = 20: only the mark keeps it through the swap.
+    expect(parseRebuildEndResponse((await h.end(hostRef, nonce, attempt, 1)).body)).toEqual({
+      ok: true,
+      status: 'completed',
+      rowCount: 1,
+      error: null,
+    })
     expect(await visible(hostRef)).toEqual(['c1'])
     expect(await row(hostRef, 'c1')).toMatchObject({ version: 20 })
     expect(await item(hostRef, 'c1')).toMatchObject({ turnCount: 7 })
