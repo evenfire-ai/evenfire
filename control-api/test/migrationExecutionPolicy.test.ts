@@ -586,7 +586,7 @@ describe('D34 PR1 migration runner', () => {
     // 0153-0154, 0157 to 0161_user_restoration_operations); a version with it commits
     // its schema, each validation and its receipt separately: 0151 1 + 4 + 1,
     // 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
-    const transactions = 20 + 6 + 3 + 3 + 5
+    const transactions = 21 + 6 + 3 + 3 + 4
     expect(queries.filter(({ sql }) => sql === 'BEGIN')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'COMMIT')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'ROLLBACK')).toHaveLength(0)
