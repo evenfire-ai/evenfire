@@ -524,6 +524,19 @@ export function createAdminAuthRouter(): Router {
             )
             return { status: 409, body: { error: acceptedDesktopAccess.error } }
           }
+          if (acceptedDesktopAccess?.restored) {
+            // The Desktop invitation was a confirmed restore invitation, and
+            // its acceptance has committed. Never the email or the reason.
+            rootLogger.info(
+              {
+                event: 'member_restored',
+                userId: acceptedDesktopAccess.data.userId,
+                via: 'invitation',
+                operationId: acceptedDesktopAccess.restored.operationId,
+              },
+              'removed member restored'
+            )
+          }
           // An acceptance replay consumed no pending Desktop invitation: another
           // request already accepted it, possibly setting its own password. The
           // replay must not write a password over that request's credential.

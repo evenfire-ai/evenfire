@@ -5,6 +5,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
 import { initDb } from '../src/db.js'
+import { rootLogger } from '../src/observability/logger.js'
 import { createExternalInvitationsRouter } from '../src/routes/external/invitations.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
 import { authenticateExternalUserSession } from '../src/services/auth/externalSessionAuthentication.js'
@@ -22,7 +23,9 @@ import { verifyExternalSessionToken } from '../src/utils/auth/externalSessionAut
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
 
-const holder = vi.hoisted(() => ({ pool: null as unknown as Pool }))
+// `openTransactions` counts the mocked withTransaction calls still running,
+// so a log line can be checked to come after its transaction committed.
+const holder = vi.hoisted(() => ({ pool: null as unknown as Pool, openTransactions: 0 }))
 const flow = vi.hoisted(() => ({
   validateInvitationFlowToken: vi.fn(),
   storeDesktopAuthorizationToken: vi.fn(),
@@ -43,11 +46,18 @@ vi.mock('../src/db.js', async importOriginal => {
     ...real,
     pool: proxy,
     rateLimitPool: proxy,
-    withTransaction: (
+    withTransaction: async (
       work: Parameters<typeof real.withTransaction>[0],
       _txPool?: Parameters<typeof real.withTransaction>[1],
       options?: Parameters<typeof real.withTransaction>[2]
-    ) => real.withTransaction(work, holder.pool, options),
+    ) => {
+      holder.openTransactions += 1
+      try {
+        return await real.withTransaction(work, holder.pool, options)
+      } finally {
+        holder.openTransactions -= 1
+      }
+    },
   }
 })
 
@@ -421,6 +431,60 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
       await expect(bcrypt.compare(password, stored!)).resolves.toBe(true)
     }
   )
+
+  it('logs member_restored once the restoring acceptance has committed, never the email', async () => {
+    const member = await seedUser('restore-log')
+    const team = await seedTeam('restore-log-team')
+    await addMember(team, member.id, 'member')
+    await remove(member, `restore-log-${member.id}`)
+    const invitation = await restoreInvitation(member, team, 'member')
+    const logged: Array<{ payload: Record<string, unknown>; openTransactions: number }> = []
+    const info = vi.spyOn(rootLogger, 'info').mockImplementation(((
+      payload: Record<string, unknown>
+    ) => {
+      logged.push({ payload, openTransactions: holder.openTransactions })
+    }) as never)
+    const restoreLogs = () => logged.filter(entry => entry.payload.event === 'member_restored')
+    try {
+      const restored = await accept(invitation, member.email)
+
+      expect(restored.status).toBe(200)
+      expect(restored.body).toMatchObject({ userId: member.id, lifecycleState: 'active' })
+      expect(restored.body).not.toHaveProperty('restored')
+      const record = await holder.pool.query<{ id: string }>(
+        `SELECT id::text AS id FROM user_restoration_operations
+          WHERE target_user_id = $1::uuid AND status = 'completed'`,
+        [member.id]
+      )
+      expect(record.rows).toHaveLength(1)
+      expect(restoreLogs()).toEqual([
+        {
+          payload: {
+            event: 'member_restored',
+            userId: member.id,
+            via: 'invitation',
+            operationId: record.rows[0]!.id,
+          },
+          // Written after the acceptance's transaction, not inside it.
+          openTransactions: 0,
+        },
+      ])
+      expect(JSON.stringify(restoreLogs())).not.toContain(member.email)
+
+      // A replay of the same invitation restores nothing and logs nothing.
+      const replay = await accept(invitation, member.email)
+      expect(replay.status).toBe(200)
+      expect(replay.body).toMatchObject({ userId: member.id, replay: true })
+      // Nor does a plain acceptance by an active member.
+      const other = await seedUser('restore-log-plain')
+      const plain = await insertInvitation(other.email, team, 'member', 'pending')
+      const plainAccepted = await accept(plain, other.email)
+      expect(plainAccepted.status).toBe(200)
+      expect(restoreLogs()).toHaveLength(1)
+    } finally {
+      info.mockRestore()
+    }
+  })
 
   it('an invitation without a restore record still refuses a removed member', async () => {
     const member = await seedUser('restore-no-record')

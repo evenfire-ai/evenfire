@@ -1,6 +1,7 @@
 import { Router } from 'express'
 import type { K8sGateway } from '../../k8s.js'
 import type { UiAuthedRequest } from '../../middleware/controlUIAuth.js'
+import { rootLogger } from '../../observability/logger.js'
 import {
   DesktopUserRetirementError,
   UserRestorationError,
@@ -343,6 +344,19 @@ export function createAdminUsersRouter(gateway: K8sGateway): Router {
         idempotencyKey,
         requestId: req.correlationId ?? null,
       })
+      if (!result.replayed) {
+        // The restore's transaction has committed; a replay restored nothing.
+        // Never the email or the reason.
+        rootLogger.info(
+          {
+            event: 'member_restored',
+            userId: result.userId,
+            via: 'control_ui',
+            operationId: result.operationId,
+          },
+          'removed member restored'
+        )
+      }
       return res
         .status(200)
         .json({ restored: true, id: result.userId, lifecycleVersion: result.lifecycleVersion })

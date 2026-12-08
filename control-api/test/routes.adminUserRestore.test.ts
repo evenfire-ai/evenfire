@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
+import { rootLogger } from '../src/observability/logger.js'
 import { createAdminUsersRouter } from '../src/routes/admin/users.js'
 
 const svc = vi.hoisted(() => ({
@@ -83,6 +84,50 @@ describe('routes/admin/users removed members and restore', () => {
     const res = await post(buildApp(), validBody())
     expect(res.status).toBe(200)
     expect(res.body).toEqual({ restored: true, id: USER_ID, lifecycleVersion: 4 })
+  })
+
+  it('logs member_restored with the user, route and operation id, never the reason', async () => {
+    const info = vi.spyOn(rootLogger, 'info').mockImplementation(() => undefined as never)
+    try {
+      const res = await post(buildApp(), validBody())
+      expect(res.status).toBe(200)
+      const restoreLogs = info.mock.calls.filter(
+        ([payload]) => (payload as { event?: unknown }).event === 'member_restored'
+      )
+      expect(restoreLogs).toEqual([
+        [
+          { event: 'member_restored', userId: USER_ID, via: 'control_ui', operationId: 'op-1' },
+          expect.any(String),
+        ],
+      ])
+      expect(JSON.stringify(restoreLogs)).not.toContain('rejoin after leave')
+    } finally {
+      info.mockRestore()
+    }
+  })
+
+  it('does not log a replayed restore', async () => {
+    svc.restoreRemovedMemberFromControlUi.mockResolvedValue({
+      userId: USER_ID,
+      operationId: 'op-1',
+      lifecycleVersion: 4,
+      replayed: true,
+    })
+    const info = vi.spyOn(rootLogger, 'info').mockImplementation(() => undefined as never)
+    try {
+      const res = await post(buildApp(), validBody())
+      // The replay reached the route's success path.
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual({ restored: true, id: USER_ID, lifecycleVersion: 4 })
+      expect(svc.restoreRemovedMemberFromControlUi).toHaveBeenCalledTimes(1)
+      expect(
+        info.mock.calls.filter(
+          ([payload]) => (payload as { event?: unknown }).event === 'member_restored'
+        )
+      ).toEqual([])
+    } finally {
+      info.mockRestore()
+    }
   })
 
   it('passes the admin id, reason, version, teams, key and correlation id to the service', async () => {

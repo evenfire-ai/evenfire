@@ -948,26 +948,28 @@ async function lockAcceptanceUser(
  * invitation (spec §5.6). The caller holds the user row lock; the invitation
  * and the restore record are locked next, the acceptance's lock order. The
  * restore writes no team: the acceptance's upsert writes the invitation's.
+ * Returns the restore's operation id, or null when the member is not restored.
  */
 async function restoreForAcceptance(
   db: Pick<DbClient, 'query'>,
   user: InvitationUserRow,
   invitationId: string
-): Promise<'restored' | 'not_restored'> {
+): Promise<{ operationId: string } | null> {
   const qualifying = await findQualifyingRestore(db, {
     userId: user.id,
     lifecycleVersion: user.lifecycle_version,
     email: user.email,
     invitationId,
   })
-  if (!qualifying) return 'not_restored'
+  if (!qualifying) return null
   try {
-    await restoreRemovedMember(db, {
+    const restored = await restoreRemovedMember(db, {
       via: 'invitation',
       userId: user.id,
       restoreOperationId: qualifying.id,
       invitationId: qualifying.invitationId,
     })
+    return { operationId: restored.operationId }
   } catch (error) {
     // A conflict means the row no longer restores (spec §5.6 "Concurrency"):
     // the password path then answers user_retired, and the caller's savepoint
@@ -983,9 +985,8 @@ async function restoreForAcceptance(
       },
       'the restore invitation no longer restores the removed member'
     )
-    return 'not_restored'
+    return null
   }
-  return 'restored'
 }
 
 /**
@@ -1004,7 +1005,9 @@ async function restoreForAcceptance(
  * A removed (retired) user is refused `user_retired`, unless the invitation is
  * a confirmed restore invitation for that user (spec §5.6). Then the user is
  * restored first, in this transaction, and the acceptance goes on with the
- * restored row, re-read because its lifecycle_version changed.
+ * restored row, re-read because its lifecycle_version changed. The result's
+ * `restored` names the restore's operation id; it is for the caller's log
+ * line after commit and is never part of `data`, the response body.
  *
  * Every refusal decided after ensureInvitationUser rolls back to a savepoint
  * taken before it, so the user and profile rows inserted for a refused call,
@@ -1039,15 +1042,14 @@ async function acceptInvitationInTransaction(
   // §5.6): the restore runs before any invitation or membership write, and a
   // later refusal rolls it back with the savepoint. Otherwise a retirement,
   // also one that committed while this transaction waited on the lock, wins.
-  let restored = false
+  let restored: { operationId: string } | null = null
   if (user.lifecycle_state === 'retired') {
-    const restore = await restoreForAcceptance(db, user, candidate.id)
-    if (restore === 'not_restored') return refused('user_retired' as const)
+    restored = await restoreForAcceptance(db, user, candidate.id)
+    if (!restored) return refused('user_retired' as const)
     // The restore advanced lifecycle_version and cleared the password: the
     // response and the session must carry the restored row.
     user = await lockAcceptanceUser(db, user.id)
     if (!user) return refused('not_found' as const)
-    restored = true
   }
   if (user.lifecycle_state !== 'active') return refused('user_retired' as const)
 
@@ -1080,6 +1082,7 @@ async function acceptInvitationInTransaction(
       lifecycleState: user.lifecycle_state,
       lifecycleVersion: user.lifecycle_version,
     },
+    ...(restored ? { restored } : {}),
   }
 }
 
