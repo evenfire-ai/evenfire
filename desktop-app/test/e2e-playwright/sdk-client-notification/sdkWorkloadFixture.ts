@@ -414,12 +414,23 @@ export async function enableChannelFallback(sessionToken: string, userId: string
     { Authorization: `Bearer ${sessionToken}` }
   )
   expect(response.status, response.body).toBe(200)
-  const stored = profilesSql(`
+  expect(
+    storedChannelFallback(userId),
+    'the opt-in PUT should store channel_fallback_enabled = true'
+  ).toBe('true')
+}
+
+/**
+ * Reads the user's stored channel_fallback_enabled as text: 'true' or 'false'
+ * when a preferences row exists, '' when there is none. Throws when the
+ * database read fails (kubectl or psql exits non-zero or times out).
+ */
+export function storedChannelFallback(userId: string): string {
+  return profilesSql(`
     SELECT channel_fallback_enabled::text
       FROM user_notification_preferences
      WHERE user_id = ${sqlLiteral(userId)};
   `)
-  expect(stored, 'the opt-in PUT should store channel_fallback_enabled = true').toBe('true')
 }
 
 export function fetchNotificationDeliveryRow(notificationId: string): {
