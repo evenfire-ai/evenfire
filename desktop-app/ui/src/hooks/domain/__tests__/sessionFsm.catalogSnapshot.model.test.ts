@@ -14,14 +14,18 @@ import {
 
 /**
  * One chat's entry driven by interleaved local events and catalog pages, through
- * the real store, against a reference model written from the catalog rules:
+ * the real store, against a reference model written from the catalog design
+ * (sequence and grace, the general rule, the live-approval exception, the
+ * badge dedupe), not from the reducer's code:
  *
  * - a page lands only when its sequence is above the last one applied and the
  *   scope floor, and no local event falls within the outbox grace before it;
  * - a landed page replaces the phase, except a pending approval of the task the
  *   entry is already awaiting, which keeps its card and its dedupe;
- * - `source` is `catalog` only when a page set the entry and that page was not
- *   about the task this device follows; every local life event hands it back;
+ * - a page applied by that general rule marks the entry `catalog`, even when it
+ *   leaves the phase as it was; the live-approval exception leaves `source`
+ *   alone; every local life event that is not dropped as obsolete hands a
+ *   `catalog` entry back to `local`;
  * - an approval notifies once per request; a badge dedupe stands for one task
  *   and lapses when the entry leaves `awaiting_approval`.
  *
@@ -87,7 +91,7 @@ function freshModel(): Model {
 
 const stats = {
   pagesApplied: 0,
-  sameTaskKeptLocal: 0,
+  sameTaskMarkedCatalog: 0,
   liveCardKept: 0,
   graceRejected: 0,
   seqRejected: 0,
@@ -251,38 +255,55 @@ type PageRow = {
 function applyPage(m: Model, r: Real, page: Model['pages'][number], label: string) {
   const [item] = page.items
   if (!item) throw new Error('model: a page carries one row')
-  const effectiveLast = Math.max(m.lastSeq, m.floor)
-  const inGrace = m.lastLocalAt !== null && page.issuedAt - m.lastLocalAt < CATALOG_LAG_GRACE_MS
-  if (page.issueSeq <= effectiveLast) {
-    stats.seqRejected += 1
-  } else if (inGrace) {
-    stats.graceRejected += 1
-  } else {
+  const sourceBefore = m.source
+  let rule: 'refused' | 'live-approval' | 'general' = 'refused'
+
+  // Rule 1: the page is newer than the last one applied and the scope floor.
+  const newer = page.issueSeq > Math.max(m.lastSeq, m.floor)
+  // Rule 2: no local event within the outbox grace before the page was issued.
+  const quiet = m.lastLocalAt === null || page.issuedAt - m.lastLocalAt >= CATALOG_LAG_GRACE_MS
+  if (!newer) stats.seqRejected += 1
+  else if (!quiet) stats.graceRejected += 1
+  else {
     stats.pagesApplied += 1
     m.lastSeq = page.issueSeq
     const pageTask = item.activeTaskId
-    const livesSameApproval =
+    // Exception: a live approval of the same task. The entry is already awaiting
+    // that task and the page reports it pending, so the phase did not come from
+    // the catalog: phase, card, dedupe and source stay; only the sequence moves.
+    if (
       item.pendingApproval &&
       m.phase === 'awaiting_approval' &&
       pageTask !== undefined &&
       pageTask === m.task
-    if (livesSameApproval) {
+    ) {
+      rule = 'live-approval'
       if (m.card !== undefined) stats.liveCardKept += 1
     } else {
-      const followsSameTask = m.source !== 'catalog' && m.task !== undefined && pageTask === m.task
-      if (followsSameTask && m.source !== 'catalog') stats.sameTaskKeptLocal += 1
+      // General rule (D-17): the catalog's phase replaces the entry's, also
+      // downwards, and the entry becomes a catalog badge even when the phase is
+      // the one it already had.
+      rule = 'general'
+      if (m.source !== 'catalog' && m.task !== undefined && pageTask === m.task) {
+        stats.sameTaskMarkedCatalog += 1
+      }
+      const hadCard = m.card !== undefined
+      // A wildcard dedupe stands for one task: a page of another task drops it.
       if (m.notified && m.notified.requestId === undefined && m.notified.taskId !== pageTask) {
         m.notified = undefined
       }
-      const hadCard = m.card !== undefined
       m.phase = item.pendingApproval
         ? 'awaiting_approval'
-        : item.state === 'processing' || item.state === 'awaiting_approval'
-          ? item.state
-          : 'idle'
+        : item.state === 'processing'
+          ? 'processing'
+          : item.state === 'awaiting_approval'
+            ? 'awaiting_approval'
+            : 'idle'
       m.task = pageTask
       m.card = undefined
-      if (!followsSameTask) m.source = 'catalog'
+      m.source = 'catalog'
+      // A pending approval with a task arms the wildcard, unless a card already
+      // stood for an approval (its request is known; the page names none).
       if (item.pendingApproval && pageTask !== undefined && !hadCard) {
         m.notified = { taskId: pageTask }
       }
@@ -297,6 +318,13 @@ function applyPage(m: Model, r: Real, page: Model['pages'][number], label: strin
   }
   seedCatalogSnapshots(r.fsm, page.items, page)
   assertAgrees(m, r, label)
+  // D-17 stated on its own, apart from the state comparison above.
+  const observedSource = r.fsm.getState(KEY)?.source
+  if (rule === 'general' && r.fsm.getState(KEY)) {
+    expect(observedSource, `${label}: a general-rule page marks the entry catalog`).toBe('catalog')
+  } else if (rule === 'live-approval') {
+    expect(observedSource, `${label}: a live approval keeps its source`).toBe(sourceBefore)
+  }
 }
 
 class PageCommand implements fc.Command<Model, Real> {
@@ -457,7 +485,7 @@ describe('CATALOG_SNAPSHOT — reference model', () => {
     process.stdout.write(`[catalog-fsm-model] ${JSON.stringify(stats)}\n`)
     if (process.env.FC_SEED) return
     expect(stats.pagesApplied).toBeGreaterThan(0)
-    expect(stats.sameTaskKeptLocal).toBeGreaterThan(0)
+    expect(stats.sameTaskMarkedCatalog).toBeGreaterThan(0)
     expect(stats.liveCardKept).toBeGreaterThan(0)
     expect(stats.graceRejected).toBeGreaterThan(0)
     expect(stats.seqRejected).toBeGreaterThan(0)
