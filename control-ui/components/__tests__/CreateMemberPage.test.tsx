@@ -206,6 +206,57 @@ describe('CreateMemberPage', () => {
     await waitFor(() => expect(mockPush).toHaveBeenCalledWith('/users-and-teams/users'))
   })
 
+  it('keeps a failed restore re-invite in the dialog and toasts it, as the team page does', async () => {
+    vi.mocked(getAdminTeams).mockResolvedValueOnce({ items: [] })
+    const retired = JSON.stringify({
+      error: 'member_email_retired',
+      message:
+        'This email belongs to a removed member. Confirm to invite them again; accepting the invitation restores their account.',
+      email: 'jane@example.com',
+      removedAt: '2026-12-03T12:00:00.000Z',
+      userId: '11111111-1111-4111-8111-111111111111',
+    })
+    // The route's refusal once the address is no longer removed
+    // (control-api teamInvitations.ts sendMemberNotRemoved).
+    const notRemoved = JSON.stringify({
+      error: 'member_not_removed',
+      message: 'This email does not belong to a removed member.',
+      email: 'jane@example.com',
+    })
+    vi.mocked(inviteAdminTeamMember)
+      .mockRejectedValueOnce(
+        formatApiError(new Response(retired, { status: 409, statusText: 'Conflict' }), retired)
+      )
+      .mockRejectedValueOnce(
+        formatApiError(
+          new Response(notRemoved, { status: 409, statusText: 'Conflict' }),
+          notRemoved
+        )
+      )
+
+    render(<CreateMemberPage />)
+
+    fireEvent.change(screen.getByLabelText(/Name/), { target: { value: 'Jane Doe' } })
+    fireEvent.change(screen.getByLabelText(/Email/), { target: { value: 'Jane@Example.com' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Continue' }))
+    await waitFor(() => expect(screen.queryByText(/Loading teams/)).not.toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Send invite' }))
+
+    const dialog = await screen.findByRole('dialog', { name: 'Restore a removed member?' })
+    expect(screen.queryByRole('status')).toBeNull()
+    fireEvent.change(within(dialog).getByLabelText('Reason (required)'), {
+      target: { value: 'Rehired' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Invite and restore' }))
+
+    await waitFor(() => expect(inviteAdminTeamMember).toHaveBeenCalledTimes(2))
+    const message = 'This email does not belong to a removed member.'
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(message)
+    expect(await screen.findByRole('status')).toHaveTextContent(message)
+    expect(screen.getByRole('dialog', { name: 'Restore a removed member?' })).toBeInTheDocument()
+    expect(mockPush).not.toHaveBeenCalled()
+  })
+
   it('keeps the form when the re-invite confirmation is cancelled', async () => {
     vi.mocked(getAdminTeams).mockResolvedValueOnce({ items: [] })
     const body = JSON.stringify({

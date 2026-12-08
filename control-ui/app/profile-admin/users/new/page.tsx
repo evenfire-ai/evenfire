@@ -216,9 +216,11 @@ export default function CreateMemberPage() {
       router.push(CONTROL_ROUTES.usersAndTeams.users)
     } catch (confirmError) {
       // A 401 already went through the session-expiry handler.
-      if (!isSilentApiError(confirmError)) {
-        setRestoreInvitationError(describeRestoreInvitationError(confirmError))
-      }
+      if (isSilentApiError(confirmError)) return
+      // As on the team page: the dialog keeps the error and a toast shows it.
+      const message = describeRestoreInvitationError(confirmError)
+      setRestoreInvitationError(message)
+      showToast(message, { tone: 'error' })
     } finally {
       restoreInvitationSendingRef.current = false
       setRestoreInvitationSending(false)
