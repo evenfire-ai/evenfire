@@ -184,6 +184,7 @@ import {
   classifyAuthorizationFailureDetailed,
   communicationChannelRefForIdentity,
   isExternalChannelType,
+  logResolveFailure,
   workspaceOrTargetKeyForIdentity,
 } from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
@@ -1974,10 +1975,10 @@ export class TaskExecutor {
         this.logProviderWorkflowAccessDenied('request')
         return { kind: 'complete_without_session', content: this.workflowAccessDeniedResponse! }
       }
-      logger.warn(
-        { taskId: this.taskId, err: error },
-        'Transient error resolving external channel identity before session load'
-      )
+      logResolveFailure(detailed, msg.providerIdentity, {
+        fields: { taskId: this.taskId, err: error },
+        message: 'Transient error resolving external channel identity before session load',
+      })
       return { kind: 'transient_error' }
     }
 

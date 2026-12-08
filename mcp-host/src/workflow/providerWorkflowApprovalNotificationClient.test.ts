@@ -87,7 +87,7 @@ describe('workflow approval notification claim (X23)', () => {
     expect(url.searchParams.getAll('providerChannelId')).toEqual([])
   })
 
-  it('drops conversations an older channel-reader still lists for a Slack group', async () => {
+  it('ignores providerChannelIds on a Slack claim that names a communicationChannelRef', async () => {
     const result = await claimThroughRoute({
       medium: 'slack',
       providerChannelIds: ['C123'],

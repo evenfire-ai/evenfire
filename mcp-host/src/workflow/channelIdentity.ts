@@ -1,4 +1,5 @@
 import { WorkflowBrokerRequestError } from '../core/tools/workflowBrokerClient'
+import { logger } from '../logger'
 import type { ProviderIdentity } from '../server/types'
 import { communicationChannelRefOf } from '../session/types'
 
@@ -82,14 +83,25 @@ export function workspaceOrTargetKeyForIdentity(
   return hostRef || undefined
 }
 
-export type DetailedAuthorizationFailure = 'account_unresolved' | 'channel_access_denied' | 'error'
+export type DetailedAuthorizationFailure =
+  | 'account_unresolved'
+  | 'channel_access_denied'
+  | 'configuration'
+  | 'error'
+
+/** The code control-api answers with `403` when the Slack app lacks `users:read.email`. */
+const LOOKUP_PERMISSION_MISSING = 'lookup_permission_missing'
 
 /**
  * Each broker code is bound to the exact HTTP status control-api emits it with.
  * Splits `404 medium_account_not_found` (`account_unresolved`, workspace-wide)
  * from `403 communication_channel_access_denied` (`channel_access_denied`,
- * single-channel) while preserving `'error'` for 5xx/timeouts/unrecognized codes
- * (`X11`, `R80`).
+ * single-channel), and reports `403 lookup_permission_missing` (the Slack app
+ * lacks the `users:read.email` scope) as `configuration`, a failure that lasts
+ * until the app is reinstalled. Everything else (5xx, timeouts, unrecognized
+ * codes) is `'error'`. Callers treat `configuration` as they treat `'error'`:
+ * they fail closed without a notice to the sender, without a reconcile and
+ * without caching anything; only the log line differs (`logResolveFailure`).
  */
 export function classifyAuthorizationFailureDetailed(error: unknown): DetailedAuthorizationFailure {
   if (error instanceof WorkflowBrokerRequestError && error.code) {
@@ -99,8 +111,37 @@ export function classifyAuthorizationFailureDetailed(error: unknown): DetailedAu
     if (error.code === 'communication_channel_access_denied' && error.status === 403) {
       return 'channel_access_denied'
     }
+    if (error.code === LOOKUP_PERMISSION_MISSING && error.status === 403) {
+      return 'configuration'
+    }
   }
   return 'error'
+}
+
+/**
+ * Logs a resolve failure at a site that goes on as for `'error'`. A
+ * `configuration` failure repeats on every message from an unlinked sender
+ * until the Slack app is reinstalled, so it is one error-level line naming the medium, the
+ * CommunicationChannel ref and the code, in place of the site's own warn.
+ * Every other class logs the site's warn unchanged.
+ */
+export function logResolveFailure(
+  kind: DetailedAuthorizationFailure,
+  identity: ProviderIdentity | undefined | null,
+  siteWarn: { fields: Record<string, unknown>; message: string }
+): void {
+  if (kind === 'configuration') {
+    logger.error(
+      {
+        medium: identity?.medium ?? null,
+        communicationChannelRef: communicationChannelRefForIdentity(identity),
+        code: LOOKUP_PERMISSION_MISSING,
+      },
+      'Slack app lacks the users:read.email scope; sender identity cannot be resolved until the app is reinstalled'
+    )
+    return
+  }
+  logger.warn(siteWarn.fields, siteWarn.message)
 }
 
 export interface ChannelReconcileFilter {
