@@ -626,6 +626,71 @@ describeRealPostgres('OIDC plain sign-in with a pending invitation on real Postg
     expect(waited, 'the sign-in waited on the invitation lock').toBe(true)
   })
 
+  it('the newest pending invitation creates the account', async () => {
+    const alice = `${uniqueLabel('alice')}@fixture.test`
+    const subject = uniqueLabel('plain-newest-subject')
+    const olderTeamId = await seedTeam('plain-newest-older-team')
+    const newerTeamId = await seedTeam('plain-newest-newer-team')
+    const olderInvitationId = await seedInvitation({ email: alice, teamId: olderTeamId })
+    const newerInvitationId = await seedInvitation({ email: alice, teamId: newerTeamId })
+    // The newest is decided by created_at, then by the random id: make the order explicit.
+    await testPool.query(
+      `UPDATE invitations SET created_at = created_at - INTERVAL '1 hour' WHERE id = $1`,
+      [olderInvitationId]
+    )
+    const proof = await defaultFake.signIn({ sub: subject, email: alice, email_verified: true })
+    expect(proof.signInContext).toBeNull()
+
+    // Both invitations are applied to the new account, so which one created
+    // it shows only when they part between the unlocked read that picks it
+    // and its locked re-check: the older one is revoked, committed, right
+    // after that read. The newest still qualifies and creates the account;
+    // had the older one been picked, its re-check would withdraw the sign-in.
+    const picked: string[] = []
+    const revokingOlderAfterPick: TransactionRunner = work =>
+      committed(db => {
+        const query: DbTransactionClient['query'] = async (text, values) => {
+          const result = await db.query(text, values)
+          if (picked.length === 0 && /FROM invitations[\s\S]*ORDER BY created_at/.test(text)) {
+            picked.push(String((result.rows[0] as { id: unknown } | undefined)?.id))
+            const revoked = await testPool.query(
+              `UPDATE invitations SET status = 'revoked' WHERE id = $1 AND status = 'pending'`,
+              [olderInvitationId]
+            )
+            expect(revoked.rowCount).toBe(1)
+          }
+          return result
+        }
+        return work(
+          new Proxy(db, {
+            get: (target, key) => (key === 'query' ? query : Reflect.get(target, key)),
+          })
+        )
+      })
+
+    const result = signedIn(
+      await signIn(defaultFake, proof, { transaction: revokingOlderAfterPick })
+    )
+
+    expect(result.created).toStrictEqual({
+      account: true,
+      link: true,
+      byInvitation: true,
+      plainSignIn: true,
+    })
+    expect(result.invitationsApplied).toBe(1)
+    expect(await invitationState(newerInvitationId)).toEqual({
+      status: 'accepted',
+      accepted_user_id: result.userId,
+    })
+    expect(await invitationState(olderInvitationId)).toEqual({
+      status: 'revoked',
+      accepted_user_id: null,
+    })
+    expect(await membershipsOf(result.userId)).toEqual([{ team_id: newerTeamId, role: 'member' }])
+    expect(picked).toEqual([newerInvitationId])
+  })
+
   it('ignores case between the invitation address and the claim', async () => {
     const local = uniqueLabel('ana')
     const teamId = await seedTeam('plain-case-team')
