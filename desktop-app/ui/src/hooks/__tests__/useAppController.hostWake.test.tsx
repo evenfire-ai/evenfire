@@ -91,6 +91,10 @@ beforeAll(async () => {
   notStateless = await ipcWakeAnswer('not-stateless')
 })
 
+// The A3-124 chain crosses several reconciles and store writes; under a loaded
+// full-suite run the default 1s waitFor budget expired mid-chain.
+const WAKE_SETTLE = { timeout: 5_000 }
+
 let unmount: (() => void) | null = null
 
 afterEach(() => {
@@ -491,20 +495,26 @@ describe('C4 · wake-aware opening', () => {
       }
     )
     await openChat(app, 'c1')
-    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1))
-    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true))
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(1), WAKE_SETTLE)
+    await waitFor(
+      () => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBe(true),
+      WAKE_SETTLE
+    )
     // Hours later: a click on the open chat (reused switch) settles.
     hostUp = true
     act(() => {
       app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
     })
-    await waitFor(() => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy())
+    await waitFor(
+      () => expect(app.result.current.sessionStateByChatId.c1?.offlineMode).toBeFalsy(),
+      WAKE_SETTLE
+    )
     // The host sleeps again: the next click may ask one availability wake.
     hostUp = false
     act(() => {
       app.result.current.handleSelectChatAgent(AGENT, { chatId: 'c1' })
     })
-    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2))
+    await waitFor(() => expect(freshWakes(clerum.rpc.wakeHost)).toBe(2), WAKE_SETTLE)
   })
 
   it('A3-123: a click on the open chat joined to an unsettled background run chains its own wake-aware reconcile', async () => {
