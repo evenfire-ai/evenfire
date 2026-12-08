@@ -885,7 +885,10 @@ export class WorkflowService {
     return other.join('').trim().length < 100
   }
 
-  /** Not a call, and unflagged once stray tags and copied `Tool call:` lines are removed. */
+  /**
+   * Not a call, and unflagged once stray tags and copied `Tool call:` lines are removed. They are
+   * removed only for this check: a real answer is returned as the model wrote it.
+   */
   private static isRealAnswer(content: string, toolCallCount: number): boolean {
     const plain = content
       .replace(/<\/?(?:tool_call|arg_key|arg_value)>/g, '')
