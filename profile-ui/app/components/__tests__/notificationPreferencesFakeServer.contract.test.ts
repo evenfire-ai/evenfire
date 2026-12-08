@@ -6,6 +6,7 @@ import type { NotificationPreferenceMedium } from '@/app/types/profile'
 import {
   type FakeRow,
   type FakeServer,
+  SERVER_ACCOUNT_ID_RE,
   applyPut,
 } from './__fixtures__/notificationPreferencesFakeServer'
 
@@ -47,9 +48,37 @@ const table = JSON.parse(
 // '@unknown' is a well-formed id that names no account of the user.
 const UNKNOWN_ACCOUNT_ID = '7c6b0e8e-3f0a-4d55-9d0c-000000000000'
 
+// Every other '@' ref of the table gets a UUID, as control-api requires of a
+// preferredAccountId: the 12-digit index of the ref in the sorted list of refs,
+// so the map does not depend on the order of the cases.
+const REF_ACCOUNT_IDS = new Map(
+  [
+    ...new Set(
+      table.cases.flatMap(testCase => [
+        ...testCase.active.map(account => `@${account.ref}`),
+        testCase.stored?.account,
+        testCase.body.preferredAccountId,
+        testCase.expect.status === 200 ? testCase.expect.stored.account : null,
+        testCase.expect.status === 200 ? testCase.expect.view.preferredAccountId : null,
+      ])
+    ),
+  ]
+    .filter(
+      (ref): ref is string => typeof ref === 'string' && ref.startsWith('@') && ref !== '@unknown'
+    )
+    .sort()
+    .map((ref, index): [string, string] => [
+      ref,
+      `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    ])
+)
+
 function accountId(ref: string | null): string | null {
   if (ref === null || !ref.startsWith('@')) return ref
-  return ref === '@unknown' ? UNKNOWN_ACCOUNT_ID : `account-${ref.slice(1)}`
+  if (ref === '@unknown') return UNKNOWN_ACCOUNT_ID
+  const id = REF_ACCOUNT_IDS.get(ref)
+  if (id === undefined) throw new Error(`no account id for ${ref}`)
+  return id
 }
 
 function resolveBody(body: Record<string, unknown>): Record<string, unknown> {
@@ -64,6 +93,7 @@ function toFakeRow(row: TableRow | null): FakeRow | null {
 describe('Profile UI notification preferences fake server', () => {
   it('the fake answers every PUT case as the table says', () => {
     let checked = 0
+    let idsChecked = 0
     for (const testCase of table.cases) {
       const server: FakeServer = {
         row: toFakeRow(testCase.stored),
@@ -72,6 +102,14 @@ describe('Profile UI notification preferences fake server', () => {
           medium: account.medium,
           disabled: false,
         })),
+      }
+      for (const account of server.accounts) {
+        expect(account.id, testCase.id).toMatch(SERVER_ACCOUNT_ID_RE)
+        idsChecked += 1
+      }
+      if (server.row?.accountId) {
+        expect(server.row.accountId, testCase.id).toMatch(SERVER_ACCOUNT_ID_RE)
+        idsChecked += 1
       }
       const before = structuredClone(server.row)
       const expected = testCase.expect
@@ -98,5 +136,6 @@ describe('Profile UI notification preferences fake server', () => {
     }
     expect(checked).toBeGreaterThan(0)
     expect(checked).toBe(table.cases.length)
+    expect(idsChecked).toBeGreaterThan(0)
   })
 })

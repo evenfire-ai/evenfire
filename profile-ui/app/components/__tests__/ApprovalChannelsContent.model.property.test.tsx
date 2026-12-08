@@ -13,6 +13,7 @@ import type { NotificationPreferenceMedium, NotificationPreferences } from '@/ap
 import { ApprovalChannelsContent } from '../../settings/ApprovalChannelsContent'
 import {
   type FakeServer,
+  SERVER_ACCOUNT_ID_RE,
   activeAccounts,
   applyPut,
   disconnectAccount,
@@ -123,7 +124,11 @@ const FALLBACK_LABEL = /^Also send plugin notifications to my external channel/
 
 // ── Fake server ─────────────────────────────────────────────────────────────
 
-const ACCOUNT_IDS = ['account-telegram', 'account-slack', 'account-teams'] as const
+const ACCOUNT_IDS = [
+  '00000000-0000-4000-8000-000000000001',
+  '00000000-0000-4000-8000-000000000002',
+  '00000000-0000-4000-8000-000000000003',
+] as const
 const TEAMS_ACCOUNT_ID = ACCOUNT_IDS[2]
 
 /** A user with one active account of each medium and no preferences row. */
@@ -764,6 +769,10 @@ afterEach(() => {
 })
 
 describe('ApprovalChannelsContent — model-based oracle', () => {
+  it('feeds the fake account ids the server accepts', () => {
+    for (const id of ACCOUNT_IDS) expect(id).toMatch(SERVER_ACCOUNT_ID_RE)
+  })
+
   it(
     'page preferences controller model',
     async () => {

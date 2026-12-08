@@ -17,6 +17,15 @@ import type { NotificationPreferenceMedium, NotificationPreferences } from '@/ap
  * `tests/contracts/notification-preferences-put-cases.json`.
  */
 
+/**
+ * The shape control-api requires of a preferredAccountId (UUID_RE in
+ * control-api/src/services/userNotificationPreferencesService.ts). The fake does not test it: membership
+ * in the active accounts gives the server's answer for a malformed id. Fixtures that feed this fake use
+ * ids of this shape, and the tests that build them assert it.
+ */
+export const SERVER_ACCOUNT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
 export interface FakeAccount {
   id: string
   medium: NotificationPreferenceMedium
