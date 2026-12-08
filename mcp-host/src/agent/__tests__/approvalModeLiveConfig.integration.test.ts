@@ -841,4 +841,30 @@ describe('answering a parked card', () => {
       approve.mockRestore()
     }
   })
+
+  it('a Slack card answered on a Host with no ceiling resolves at allow_all', async () => {
+    const resume = vi.spyOn(TaskExecutor.prototype, 'resumeAfterApproval')
+    const approve = vi.spyOn(ConversationManager.prototype, 'approve')
+    try {
+      // The ceiling is removed while the card waits: the spec keeps its
+      // channels and drops modeCeiling.
+      const { modeCeiling: _removed, ...noCeiling } = policy('allow_all')
+      const slack = await parkRaiseAndAnswer('slack', 'manual', noCeiling)
+      // Witness: the frozen call ran once.
+      expect(vi.mocked(requestPinned)).toHaveBeenCalledTimes(1)
+      expect(resume).toHaveBeenCalledTimes(1)
+      expect(resume.mock.calls[0]?.[2]).toMatchObject({ effectiveMode: 'allow_all' })
+      expect(approve).toHaveBeenCalledTimes(1)
+      expect(approve.mock.calls[0]?.[3]).toMatchObject({ effectiveMode: 'allow_all' })
+      // The Always answer is ignored at allow_all: no name grant is stored.
+      expect(slack.ignored).toEqual([
+        expect.objectContaining({ reason: 'mode_not_manual', effectiveMode: 'allow_all' }),
+      ])
+      expect(slack.conversation.approval_mode).toBe('manual')
+      expect(slack.conversation.auto_approved_tools.has('http_request')).toBe(false)
+    } finally {
+      resume.mockRestore()
+      approve.mockRestore()
+    }
+  })
 })
