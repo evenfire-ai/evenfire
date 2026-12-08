@@ -21,8 +21,9 @@ type ChatHostStatusProps = {
 export function ChatHostStatus({ agentRef, syncing, offline }: ChatHostStatusProps) {
   const phase = useHostWakePhase(agentRef)
   const { handleRetryActiveChatWake } = useAgentChatActionsContext()
-  // Keyed by host so a retry still running for the chat the user left does
-  // not hold the Retry of the one now shown.
+  // Keyed by host: a retry still running holds the Retry of any chat of the
+  // same host shown meanwhile (at most its 10s wake plus the reconcile), and
+  // never the Retry of another host's chat.
   const [retryingFor, setRetryingFor] = useState<string | null>(null)
   const retrying = agentRef !== null && retryingFor === agentRef
   const retry = () => {
