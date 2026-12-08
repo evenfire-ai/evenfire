@@ -1572,7 +1572,7 @@ assert_edge_rollout_apply_guard_precedes_full_overlay() {
 assert_profile_ui_origin_follows_every_full_apply() {
   local f=scripts/minikube/full-setup.sh problems="" n line prev next reset_line ensure_line
   local migration_line first_write_line fenced_line restore_line verify_6d_line fenced_write_line
-  local converge_line scales
+  local converge_line scales seen expected_scales
   reset_line="$(grep -n 'reset-control-db-storage.sh' "$f" | head -1 | cut -d: -f1)"
   ensure_line="$(grep -n 'render-profile-ui-origin-patch.sh" ensure' "$f" | head -1 | cut -d: -f1)"
   [[ -n "$reset_line" && -n "$ensure_line" && "$ensure_line" -lt "$reset_line" ]] \
@@ -1596,17 +1596,31 @@ assert_profile_ui_origin_follows_every_full_apply() {
       # Reset apply: only comments and the six replica reassertions may sit
       # between the apply and the write.
       scales=0
+      seen=""
       next=""
       while IFS= read -r next; do
         next="$(sed -E 's/^[[:space:]]+//' <<<"$next")"
         case "$next" in
           '#'*) ;;
-          '$KC -n '*' scale deployment/'*) scales=$((scales + 1)) ;;
+          '$KC -n '*' scale deployment/'*)
+            scales=$((scales + 1))
+            seen+="$(sed -E 's/^\$KC -n ([^ ]+) scale deployment\/([^ ]+) --replicas="\$([A-Z_]+)".*/\1 \2 \3/' <<<"$next")"$'\n'
+            ;;
           *) break ;;
         esac
       done < <(sed -n "$((line + 1)),\$p" "$f")
       [[ "$next" = write_external_rest_api_origin && "$scales" = 6 ]] \
         || problems+="reset apply at line $line is not followed by the six replica reassertions and then the external-rest-api write; "
+      # Each reassertion restores its own deployment from its own saved count:
+      # a retargeted or swapped scale would keep the count at six.
+      expected_scales='control-plane control-api RESET_CONTROL_API_REPLICAS
+control-plane host-context-controller RESET_HCC_REPLICAS
+control-plane trace-maintenance-worker RESET_TRACE_REPLICAS
+control-plane workflow-recipes RESET_WORKFLOW_REPLICAS
+gfs gfsc-reader RESET_READER_REPLICAS
+gfs gfsc-writer RESET_WRITER_REPLICAS'
+      [[ "$(sort <<<"${seen%$'\n'}")" = "$expected_scales" ]] \
+        || problems+="reset apply at line $line does not restore each deployment from its RESET_*_REPLICAS; "
     else
       next="$(sed -n "$((line + 1))p" "$f" | sed -E 's/^[[:space:]]+//')"
       [ "$next" = write_external_rest_api_origin ] || problems+="apply at line $line is not followed by the external-rest-api write; "
