@@ -147,10 +147,11 @@ rollout of a host-context-controller and workflow-recipes that forward it restar
 recreates the eager Plugin Workload SDK mcp-host pods once.
 
 In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
-host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`, which
-reaches every Host pod, including those the controllers send no origin to, and so bypasses the
-controllers. With a usable origin, mcp-host adds a `webLink` next to each `gfsUri` in EvenDrive tool
-results (listings excepted). In agent turns it also tells the model to cite those links and only those.
+host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`.
+host-context-controller loads that ConfigMap into every Host pod it creates, including those it sends no
+origin to, so a value there bypasses the controllers (workflow-recipes pods do not load it). With a usable
+origin, mcp-host adds a `webLink` next to each `gfsUri` in EvenDrive tool results (listings excepted). In
+agent turns it also tells the model to cite those links and only those.
 Workflow steps receive the same links in their tool results but not that instruction. An invalid value, or
 a local-only one without the flag, is ignored with a warning at startup, and the Host behaves as if none
 was set.
