@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest'
-import { GfsServingHandler } from '../../../gfs-controller/src/api/serve.js'
+import { GfsServingHandler } from './serve.js'
 
 it('rejects a path URI before store and authorization while accepting both resource ID forms', async () => {
   const rid = 'a'.repeat(32)
