@@ -116,8 +116,11 @@ if [ "$ALL" = false ] && [ "${#HOSTS[@]}" -eq 0 ]; then
   usage_error "name at least one --host, or --all"
 fi
 
+# [[ =~ ]] anchors the whole value; grep matches each line on its own, so a
+# value with a newline would pass on its first line.
+DNS_NAME_RE='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
 is_dns_name() {
-  [ "${#1}" -le 253 ] && printf '%s' "$1" | grep -Eq '^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+  [ "${#1}" -le 253 ] && [[ $1 =~ $DNS_NAME_RE ]]
 }
 for ref in ${HOSTS[@]+"${HOSTS[@]}"}; do
   is_dns_name "$ref" || usage_error "invalid Host name: $ref"
@@ -130,7 +133,8 @@ fi
 is_dns_name "$HCC_NAMESPACE" || usage_error "invalid --hcc-namespace: $HCC_NAMESPACE"
 is_dns_name "$HCC_DEPLOYMENT" || usage_error "invalid --hcc-deployment: $HCC_DEPLOYMENT"
 
-printf '%s' "$TIMEOUT" | grep -Eq '^[0-9]{1,6}[smh]?$' || usage_error "invalid --timeout: $TIMEOUT"
+TIMEOUT_RE='^[0-9]{1,6}[smh]?$'
+[[ $TIMEOUT =~ $TIMEOUT_RE ]] || usage_error "invalid --timeout: $TIMEOUT"
 case "$TIMEOUT" in
   *s) TIMEOUT_SECONDS=$((10#${TIMEOUT%s})) ;;
   *m) TIMEOUT_SECONDS=$((10#${TIMEOUT%m} * 60)) ;;
@@ -193,7 +197,8 @@ fi
 
 # ─── request ──────────────────────────────────────────────────────────
 NONCE="$(date -u +%y%m%d%H%M%S)-$(openssl rand -hex 4)"
-printf '%s' "$NONCE" | grep -Eq '^[a-z0-9-]{8,64}$' || die "could not build a nonce"
+NONCE_RE='^[a-z0-9-]{8,64}$'
+[[ $NONCE =~ $NONCE_RE ]] || die "could not build a nonce"
 log "context=$CONTEXT namespace=$NAMESPACE nonce=$NONCE hosts=${#HOSTS[@]}"
 
 for ref in "${HOSTS[@]}"; do

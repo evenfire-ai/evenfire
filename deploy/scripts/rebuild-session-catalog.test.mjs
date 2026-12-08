@@ -284,6 +284,11 @@ test('usage errors exit 2 before any cluster call', () => {
     // A flag in a kubectl argument would escape the context allowlist.
     [['--host', 'agent-a', '--hcc-namespace', '--context=prod-context', '--no-wait']],
     [['--host', 'agent-a', '--hcc-deployment', '--context=prod-context', '--no-wait']],
+    // grep matches line by line: a value with a newline must fail as a whole.
+    [['--host', 'agent-a\n--context=prod-context', '--no-wait']],
+    [['--host', 'agent-a', '--namespace', 'hosts-ns\n--context=prod-context', '--no-wait']],
+    [['--host', 'agent-a', '--hcc-namespace', 'clerum\n--context=prod-context', '--no-wait']],
+    [['--host', 'agent-a', '--timeout', '5m\n0']],
   ]
   for (const [args, env] of cases) {
     const r = run(args, { hcc: hcc([]) }, env)
