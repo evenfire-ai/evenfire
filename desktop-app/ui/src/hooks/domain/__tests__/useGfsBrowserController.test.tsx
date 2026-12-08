@@ -10,6 +10,7 @@ import {
   useQueryClient,
 } from '@tanstack/react-query'
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { EditorDocumentOwner } from '@lib/editor/documentOwner'
 import { EditorEntryReadOwner } from '@lib/editor/entry'
 import { desktopQueryDefaults } from '@lib/queryClient'
 import {
@@ -3385,6 +3386,51 @@ describe('captured GFS authority callbacks', () => {
       </Harness>
     )
     const client = lastHarnessQueryClient!
+    const documentOwner = new EditorDocumentOwner()
+    documentOwner.publish(
+      {
+        authenticated: true,
+        me: userA,
+        sessionGeneration: 1,
+        sandboxUiSessionEpoch: 1,
+        editorService: {
+          environmentKey: 'dev',
+          restRouteBase: 'https://service.example.test',
+          configuredRpcOrigin: null,
+        },
+      } as never,
+      documentOwner.capture()
+    )
+    documentOwner.bindReadRestrictionIngress(client, vi.fn())
+    const workspace = documentOwner.getWorkspace()!
+    const resourceId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+    const tracked = documentOwner.admitReadEntry(
+      workspace.workspace.identity.workspaceIncarnation,
+      workspace.registry.begin()!,
+      { drive: 'main', resourceId },
+      () => true,
+      {
+        read: async () => ({
+          kind: 'content',
+          text: 'base',
+          bytes: new TextEncoder().encode('base'),
+          version: 1,
+          codec: { bom: false, newline: 'lf' },
+          resource: { drive: 'main', resourceId, name: 'note.md' } as never,
+        }),
+        isCurrent: () => true,
+        canRead: () => true,
+        canExpose: () => true,
+        accepts: () => true,
+        onSessionExpired: () => {},
+      }
+    )
+    if (tracked.kind !== 'admitted') throw new Error('expected editor entry admission')
+    const trackedReader = tracked.entry.value.reader
+    trackedReader.start()
+    await waitFor(() => expect(trackedReader.view()).toMatchObject({ text: 'base' }))
+    expect(trackedReader.restrictWrite()).toBe(true)
+    const trackedRestriction = trackedReader.writeRestrictionState()
     const scope = screen.getByTestId('session-scope').textContent!
     const key = desktopQueryKeys.gfsAccessState(scope, 1)
     await act(async () => {
@@ -3397,6 +3443,25 @@ describe('captured GFS authority callbacks', () => {
     await waitFor(() => expect(screen.getByTestId('access-state').textContent).toBe('active'))
     expect(client.getQueryData(key)).toBe('active')
     expect(owner.writeRestrictionState()).toEqual(initialRestriction)
+    expect(trackedReader.writeRestrictionState()).toEqual(trackedRestriction)
+    expect(
+      trackedReader.attachInput(
+        () => true,
+        () => 0
+      )
+    ).toBeNull()
+    const trackedSend = vi.fn(async () => ({ kind: 'refused' as const }))
+    expect(
+      trackedReader.startSave({
+        canSave: () => true,
+        eligibilityRevision: () => 0,
+        canAttribute: () => true,
+        attributionRevision: () => 0,
+        budgetMs: 300_000,
+        send: trackedSend,
+      })
+    ).toBe('unavailable')
+    expect(trackedSend).not.toHaveBeenCalled()
     expect(
       owner.attachInput(
         () => true,
@@ -3416,6 +3481,7 @@ describe('captured GFS authority callbacks', () => {
     ).toBe('unavailable')
     expect(send).not.toHaveBeenCalled()
     owner.dispose()
+    documentOwner.destroy()
     client.clear()
   })
 

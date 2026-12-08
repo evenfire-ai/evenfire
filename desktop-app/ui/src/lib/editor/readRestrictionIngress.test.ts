@@ -1629,8 +1629,11 @@ it('rejects a prior team denial yet applies the current blank-environment query 
       () => 0
     )!
     expect(input.accept(0, 'private draft')).toBe(true)
+    expect(entry.entry.value.reader.restrictWrite()).toBe(true)
+    const restrictionBeforeScopeChange = entry.entry.value.reader.writeRestrictionState()
     const pending = old.refetch()
     owner.publish(session('team-b'), owner.capture())
+    expect(entry.entry.value.reader.writeRestrictionState()).toEqual(restrictionBeforeScopeChange)
     finishOld(denied)
     await pending
     expect(entry.entry.value.reader.view()).toEqual({ kind: 'concealed' })
