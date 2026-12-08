@@ -53,16 +53,21 @@ const DESKTOP_CONCURRENT_DEVICES_BUDGET = 4
 //                 answer never re-arms, so it fires once per arm)
 // The three line up only when the intent answer leaves the host idle (a
 // failure): intent at 0, availability right after it, re-emission 45s later.
-// Retry is a user gesture, like a message: at most 2 calls per click (its
-// fresh wake, and the availability wake its reconcile gets back), clicks
-// gated while the wake or reconcile is in flight, and host answers younger
-// than WAKE_FRESH_MIN_INTERVAL_MS reused.
+// Two user gestures add calls, like a message does:
+//   Retry: at most 3 per click. From an offline idle chat its fresh wake can
+//     leave the host idle (a failure), the reconcile then gets its
+//     availability wake back, and that wake's arm re-emits once 45s later.
+//     Clicks are gated while the wake or reconcile is in flight, and host
+//     answers younger than WAKE_FRESH_MIN_INTERVAL_MS are reused.
+//   Explicit pick of a held host: 1 fresh wake (verifyHostAccess); its
+//     answer fills the cache, so the pick's own intent wake goes no further.
 const DEVICE_INTENT_CALLS_PER_MIN = Math.ceil(60_000 / DESKTOP_WAKE_CACHE_TTL_MS)
 const DEVICE_AVAILABILITY_CALLS_PER_MIN = 1
 const DEVICE_REEMIT_CALLS_PER_MIN = DESKTOP_WAKE_REEMIT_AFTER_MS < 60_000 ? 1 : 0
 const DEVICE_AUTOMATIC_CALLS_PER_MIN =
   DEVICE_INTENT_CALLS_PER_MIN + DEVICE_AVAILABILITY_CALLS_PER_MIN + DEVICE_REEMIT_CALLS_PER_MIN
-const RETRY_CALLS_PER_CLICK = 2
+const RETRY_CALLS_PER_CLICK = 3
+const HELD_HOST_PICK_CALLS = 1
 
 // Worst case of the wake-and-hold mechanism alone, in raw calls:
 //   per instance: 1 initial + floor(maxHold / retrigger) retriggers = 4
@@ -176,12 +181,20 @@ describe('host-wake rate limit budget (cross-service derivation guard)', () => {
     expect(config.hostWakeRlPerMin).toBeGreaterThanOrEqual(3 * MECHANISM_CALLS_PER_MIN)
 
     // Invariant 2: one held wake + the automatic desktop wakes of a few
-    // concurrent devices + one Retry click + at least one real message must
-    // fit in a single minute.
+    // concurrent devices + one Retry click + one pick of a held host + at
+    // least one real message must fit in a single minute.
+    expect(
+      MECHANISM_CALLS_PER_MIN +
+        DEVICE_AUTOMATIC_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
+        RETRY_CALLS_PER_CLICK +
+        HELD_HOST_PICK_CALLS +
+        1
+    ).toBe(27)
     expect(config.hostWakeRlPerMin).toBeGreaterThanOrEqual(
       MECHANISM_CALLS_PER_MIN +
         DEVICE_AUTOMATIC_CALLS_PER_MIN * DESKTOP_CONCURRENT_DEVICES_BUDGET +
         RETRY_CALLS_PER_CLICK +
+        HELD_HOST_PICK_CALLS +
         1
     )
   })
