@@ -138,6 +138,10 @@ export async function upsertUserNotificationPreferences(
   // field the request does not name ($7 medium named, $8 fallback named). A
   // stale client copy of true therefore cannot turn a stored false back on;
   // nothing is written.
+  // For a missing row the INSERT's WHERE applies the same rule and cannot see a
+  // row another request has not committed yet, so a first write of true without
+  // the marker that overlaps an opt-in in flight gets 409: the answer of the
+  // serial order in which it runs before that opt-in.
   const written = await db.query(
     `INSERT INTO user_notification_preferences
        (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled, updated_at)
