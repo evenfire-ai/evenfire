@@ -292,6 +292,10 @@ export async function revokeMemberAccessInTransaction(
     [userId]
   )
 
+  // `admin_desktop_access` is left alone on purpose: it is paired with a
+  // control_admin_invitations row and revoked with it (adminAuthService), and a
+  // removed member can't accept it (acceptance refuses `user_retired`, and it
+  // never qualifies as a restore, which needs a `member_invitation`).
   const invitations = await db.query(
     `UPDATE invitations
         SET status = 'revoked'
