@@ -675,6 +675,12 @@ fi
 require_write_confirmation || exit 2
 trap cleanup_on_exit EXIT
 
+# USER_REF is placed in SQL, JSON, sed and grep patterns below: accept only a UUID.
+is_uuid() {
+  local uuid_re='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+  [[ "$1" =~ $uuid_re ]]
+}
+
 is_psql_true() {
   case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
     t | true) return 0 ;;
@@ -853,6 +859,10 @@ header "Apply the SDK recipe fixture"
 USER_REF="${E2E_SDK_USER_REF:-$(resolve_e2e_desktop_user_id "$E2E_DESKTOP_USER_EMAIL")}"
 if [ -z "$USER_REF" ]; then
   fail "could not resolve desktop user id for ${E2E_DESKTOP_USER_EMAIL} — seed test data first"
+  exit 1
+fi
+if ! is_uuid "$USER_REF"; then
+  fail "SDK clientNotifications userRef is not a UUID (value not shown); set E2E_SDK_USER_REF to a user id"
   exit 1
 fi
 ok "SDK clientNotifications userRef targets desktop user ${USER_REF}"
