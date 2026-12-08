@@ -412,12 +412,12 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     })
   })
 
-  // ─── SDK routing of the stored preferred medium (X11) ───────────────────
-  // Every X11 test claims on Telegram: a claim on another medium needs a
+  // ─── SDK routing of the stored preferred medium ─────────────────────────
+  // Every test of this group claims on Telegram: a claim on another medium needs a
   // provider workspace, which these fixtures do not set. Each claim lists only
   // the channels of the test's own users.
 
-  it('X11: a stored medium with an active account wins over a more recently verified medium', async () => {
+  it('a stored medium with an active account wins over a more recently verified medium', async () => {
     // Preconditions: one poll; no concurrent claim; one account per medium;
     // distinct verified_at values.
     const user = await seedUser()
@@ -431,7 +431,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     expect(claimed.map(row => [row.id, row.medium])).toEqual([[delivery, 'telegram']])
   })
 
-  it('X11: without a stored medium the most recently verified medium is used', async () => {
+  it('without a stored medium the most recently verified medium is used', async () => {
     const userA = await seedUser()
     const userB = await seedUser()
     const slackA = await seedAccount(userA, {
@@ -461,7 +461,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     expect(await readDelivery(deliveryB)).toMatchObject({ status: 'queued', attempts: 0 })
   })
 
-  it('X11: a stored medium with no active account of it is skipped', async () => {
+  it('a stored medium with no active account of it is skipped', async () => {
     // Preconditions: one poll; no concurrent claim; one account per medium;
     // distinct verified_at values.
     const userC = await seedUser()
@@ -501,7 +501,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     expect(preferencesBefore.map(row => row.preferred_medium)).toEqual(['slack', 'slack'])
   })
 
-  it('X11: a disabled preferred account stays strict', async () => {
+  it('a disabled preferred account stays strict', async () => {
     const userE = await seedUser()
     const userF = await seedUser()
     const disabledTelegramE = await seedAccount(userE, {
@@ -530,7 +530,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     expect(await readDelivery(deliveryE)).toMatchObject({ status: 'queued', attempts: 0 })
   })
 
-  it('X11: an active account of the stored medium held by another user does not count', async () => {
+  it('an active account of the stored medium held by another user does not count', async () => {
     // Preconditions: one poll; no concurrent claim; one account per medium;
     // distinct verified_at values.
     const userG = await seedUser()
@@ -545,7 +545,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
     expect(claimed.map(row => [row.id, row.medium])).toEqual([[deliveryG, 'telegram']])
   })
 
-  it('X11: the approval arms keep excluding a user whose stored medium has no active account', async () => {
+  it('the approval arms keep excluding a user whose stored medium has no active account', async () => {
     const userI = await seedUser()
     const telegramI = await seedAccount(userI, { verifiedAt: '2026-01-01T00:00:00Z' })
     await setPreferences(userI, { fallback: false, medium: 'slack' })

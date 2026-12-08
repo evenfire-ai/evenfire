@@ -158,7 +158,7 @@ describeRealPostgres('notification preferences PUT on real PostgreSQL', () => {
     return result.rows[0]
   }
 
-  // ─── Preferences read (X6) and write (X12) ────────────────────────────
+  // ─── Preferences read and write ───────────────────────────────────────
 
   it('GET reports the stored medium and account', async () => {
     // R20: a stored medium with no active account of that medium is reported as stored.
@@ -371,7 +371,7 @@ describeRealPostgres('notification preferences PUT on real PostgreSQL', () => {
     expect(await readPreferences(toTrue.user)).toMatchObject({ channel_fallback_enabled: true })
   })
 
-  // ─── PUT case table (O3) ───────────────────────────────────────────────
+  // ─── PUT case table (tests/contracts/notification-preferences-put-cases.json) ───
 
   let executedPutCases = 0
 
@@ -460,7 +460,7 @@ describeRealPostgres('notification preferences PUT on real PostgreSQL', () => {
     expect(executedPutCases).toBe(putCases.length)
   })
 
-  // ─── Absent fields under a concurrent writer (O4) ──────────────────────
+  // ─── Absent fields under a concurrent writer ───────────────────────────
 
   it('a PUT that omits a field keeps the value a concurrent writer committed', async () => {
     const optInBody = { channelFallbackEnabled: true, channelFallbackOptIn: true }
