@@ -454,6 +454,20 @@ describe('ProfileAdminHome — members invitations', () => {
     expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Restore'])
   })
 
+  it('labels a removed member by display name in the row and the dialog', async () => {
+    vi.mocked(listRemovedUsers).mockResolvedValueOnce({
+      items: [{ ...removedMember, name: 'a.ruiz', displayName: 'Ana Ruiz' }],
+    })
+    await showRemovedMembers()
+
+    expect(screen.getByText('Ana Ruiz')).toBeInTheDocument()
+    expect(screen.queryByText('a.ruiz')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for removed member Ana Ruiz' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' }))
+    const dialog = screen.getByRole('dialog', { name: 'Restore member?' })
+    expect(dialog).toHaveTextContent('Ana Ruiz (ana@example.com) was removed on')
+  })
+
   it('searches removed members on the server', async () => {
     await showRemovedMembers()
 

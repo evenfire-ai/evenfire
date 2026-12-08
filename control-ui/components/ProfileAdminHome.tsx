@@ -828,10 +828,10 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
                     />
                   ) : (
                     removedSort.sortedRows.map(user => {
-                      const label = user.name || user.displayName || user.email
+                      const label = user.displayName || user.name || user.email
                       return (
                         <tr key={user.id}>
-                          <td>{user.name || user.displayName || '—'}</td>
+                          <td>{user.displayName || user.name || '—'}</td>
                           <td className="cu-table__cell-soft">{user.email}</td>
                           <td className="cu-table__cell-muted">
                             {`Removed on ${formatRemovedDate(user.removedAt)}`}
