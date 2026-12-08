@@ -9,6 +9,7 @@ import type {
 } from '../src/oidc/configuration.js'
 import type { VerifiedOidcIdentityProof } from '../src/oidc/protocol.js'
 import type { EffectiveUserAccessPolicy } from '../src/services/access/userAccessPolicy.js'
+import { s256Challenge } from '../src/services/auth/oidcDesktopSignInCode.js'
 import {
   type OidcMemberSignInResult,
   signInOidcMember,
@@ -318,6 +319,26 @@ describeRealPostgres('OIDC plain sign-in with a pending invitation on real Postg
     return result.rows[0]!.n
   }
 
+  async function desktopCodeCount(): Promise<number> {
+    const result = await testPool.query<{ n: number }>(
+      `SELECT count(*)::int AS n FROM oidc_desktop_sign_in_codes`
+    )
+    return result.rows[0]!.n
+  }
+
+  async function desktopCodesOf(userId: string) {
+    const result = await testPool.query<{
+      team_id: string | null
+      code_challenge: string
+      registration_id: string
+    }>(
+      `SELECT team_id::text AS team_id, code_challenge, registration_id
+         FROM oidc_desktop_sign_in_codes WHERE user_id = $1::uuid`,
+      [userId]
+    )
+    return result.rows
+  }
+
   /** Row count and content digest of every table a refusal must leave untouched. */
   async function watchedTables(): Promise<Record<string, string>> {
     const snapshot: Record<string, string> = {}
@@ -443,6 +464,69 @@ describeRealPostgres('OIDC plain sign-in with a pending invitation on real Postg
         { team_id: secondTeamId, role: 'inviter' },
       ])
     )
+  })
+
+  it('applies to a Desktop sign-in: email_verified true creates the invited account and mints a code for the invited team, false refuses writing nothing', async () => {
+    const codeChallenge = s256Challenge('fixture-plain-desktop-verifier-'.padEnd(43, 'v'))
+    // As the Desktop route runs it: the attempt carries its Desktop context,
+    // not an invitation, and completes with a one-use code.
+    const desktopSignIn = async (claims: FakeIdTokenClaims) => {
+      const proof = await defaultFake.signIn(claims)
+      return signInOidcMember(
+        {
+          proof: { ...proof, signInContext: { kind: 'desktop_sign_in', codeChallenge } },
+          provider: defaultFake.provider,
+          policy: policyOf(defaultFake),
+          completion: { kind: 'desktop_code', codeChallenge },
+        },
+        { transaction: committed }
+      )
+    }
+    const email = `${uniqueLabel('desktop-plain')}@fixture.test`
+    const subject = uniqueLabel('desktop-plain-subject')
+    const teamId = await seedTeam('desktop-plain-team')
+    const invitationId = await seedInvitation({ email, teamId })
+    const before = await watchedTables()
+    const codesBefore = await desktopCodeCount()
+
+    expect(await desktopSignIn({ sub: subject, email, email_verified: false })).toEqual({
+      status: 'refused',
+      reason: 'email_unverified',
+    })
+    expect(await watchedTables()).toEqual(before)
+    expect(await desktopCodeCount()).toBe(codesBefore)
+    expect(await userCount(email)).toBe(0)
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+
+    const minted = await desktopSignIn({ sub: subject, email, email_verified: true })
+    if (minted.status !== 'desktop_code_issued') {
+      throw new Error(`expected desktop_code_issued, got ${JSON.stringify(minted)}`)
+    }
+    expect(minted.created).toStrictEqual({
+      account: true,
+      link: true,
+      byInvitation: true,
+      plainSignIn: true,
+    })
+    expect(minted).toMatchObject({ teamless: false, invitationsApplied: 1 })
+    expect(await userCount(email)).toBe(1)
+    expect(await linkCount(subject)).toBe(1)
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'accepted',
+      accepted_user_id: minted.userId,
+    })
+    expect(await membershipsOf(minted.userId)).toEqual([{ team_id: teamId, role: 'member' }])
+    // The one code, for the invited team, bound to the Desktop's challenge.
+    expect(await desktopCodesOf(minted.userId)).toEqual([
+      {
+        team_id: teamId,
+        code_challenge: codeChallenge,
+        registration_id: defaultFake.provider.registrationId,
+      },
+    ])
   })
 
   it('refuses no_account for an xms_edov proof, a guest or no pending invitation, and email_unverified for email_verified false, writing nothing', async () => {
