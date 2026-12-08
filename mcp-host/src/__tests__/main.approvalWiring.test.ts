@@ -405,11 +405,12 @@ describe('main session reads: failover and the published approval spec', () => {
     const loaded = await loadMain()
     const { config } = await import('../config')
     config.devMode = false
-    // The env ceiling is manual, so a reader that took it would answer manual.
+    // The env ceiling is auto, so a reader that took it would answer auto. With
+    // no spec.approval, an rpc session reads the absent ceiling as manual.
     config.approvalConfig = {
       defaultPolicy: 'channel_users',
       channels: {},
-      modeCeiling: 'manual',
+      modeCeiling: 'auto',
     }
     await loaded.main.onHostChange(host({ approval: undefined }))
     const harness = await startServer(loaded)
@@ -422,7 +423,7 @@ describe('main session reads: failover and the published approval spec', () => {
     })
     // The seeded session stores manual, so the effective mode stays manual.
     expect(await listedSession(harness)).toMatchObject({
-      modeCeiling: 'allow_all',
+      modeCeiling: 'manual',
       effectiveApprovalMode: 'manual',
     })
   })
