@@ -1050,6 +1050,160 @@
         "status": 400,
         "error": "invalid_preferred_medium"
       }
+    },
+    {
+      "id": "T1-teams-account-insert",
+      "row": "BRF-R1",
+      "description": "A Teams account picked with its medium, no row (the Profile UI dialog body)",
+      "stored": null,
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tm1",
+          "medium": "teams"
+        }
+      ],
+      "body": {
+        "preferredMedium": "teams",
+        "preferredAccountId": "@tm1"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "teams",
+          "account": "@tm1",
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "teams",
+          "preferredAccountId": "@tm1",
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "slack",
+            "teams"
+          ]
+        }
+      }
+    },
+    {
+      "id": "T1-teams-account-update",
+      "row": "BRF-R2",
+      "description": "The same Teams pick over a stored row; the absent fallback keeps the stored true",
+      "stored": {
+        "medium": "slack",
+        "account": "@sl1",
+        "fallback": true
+      },
+      "active": [
+        {
+          "ref": "sl1",
+          "medium": "slack"
+        },
+        {
+          "ref": "tm1",
+          "medium": "teams"
+        }
+      ],
+      "body": {
+        "preferredMedium": "teams",
+        "preferredAccountId": "@tm1"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "teams",
+          "account": "@tm1",
+          "fallback": true
+        },
+        "view": {
+          "preferredMedium": "teams",
+          "preferredAccountId": "@tm1",
+          "channelFallbackEnabled": true,
+          "verifiedMedia": [
+            "slack",
+            "teams"
+          ]
+        }
+      }
+    },
+    {
+      "id": "T2-teams-medium-only",
+      "row": "BRF-R3",
+      "description": "Teams named as the medium alone, over a stored row (the Desktop Save body)",
+      "stored": {
+        "medium": "telegram",
+        "account": null,
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "tg1",
+          "medium": "telegram"
+        },
+        {
+          "ref": "tm1",
+          "medium": "teams"
+        }
+      ],
+      "body": {
+        "preferredMedium": "teams"
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": "teams",
+          "account": null,
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": "teams",
+          "preferredAccountId": null,
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "teams",
+            "telegram"
+          ]
+        }
+      }
+    },
+    {
+      "id": "T3-teams-stored-cleared",
+      "row": "BRF-R4",
+      "description": "A stored Teams pick cleared by medium and account null (Profile UI Automatic)",
+      "stored": {
+        "medium": "teams",
+        "account": "@tm1",
+        "fallback": false
+      },
+      "active": [
+        {
+          "ref": "tm1",
+          "medium": "teams"
+        }
+      ],
+      "body": {
+        "preferredMedium": null,
+        "preferredAccountId": null
+      },
+      "expect": {
+        "status": 200,
+        "stored": {
+          "medium": null,
+          "account": null,
+          "fallback": false
+        },
+        "view": {
+          "preferredMedium": null,
+          "preferredAccountId": null,
+          "channelFallbackEnabled": false,
+          "verifiedMedia": [
+            "teams"
+          ]
+        }
+      }
     }
   ]
 }

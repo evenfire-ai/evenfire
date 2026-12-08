@@ -58,13 +58,20 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
 
   async function seedAccount(
     userId: string,
-    options: { medium?: 'telegram' | 'slack'; channel?: string | null; verifiedAt?: string } = {}
+    options: {
+      medium?: 'telegram' | 'slack'
+      channel?: string | null
+      verifiedAt?: string
+      disabledAt?: string
+    } = {}
   ): Promise<{ id: string; channel: string | null }> {
     const channel = options.channel === undefined ? `chat-${randomUUID()}` : options.channel
     const result = await pool!.query<{ id: string }>(
       `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_channel_id, communication_channel_ref, verified_at)
-       VALUES ($1::uuid, $2, $3, $4, 'fixture-namespace/fixture-channel', $5::timestamptz)
+         (user_id, medium, provider_user_id, provider_channel_id, communication_channel_ref,
+          verified_at, disabled_at)
+       VALUES ($1::uuid, $2, $3, $4, 'fixture-namespace/fixture-channel', $5::timestamptz,
+               $6::timestamptz)
        RETURNING id`,
       [
         userId,
@@ -72,6 +79,7 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
         `provider-${randomUUID()}`,
         channel,
         options.verifiedAt ?? new Date().toISOString(),
+        options.disabledAt ?? null,
       ]
     )
     return { id: result.rows[0]!.id, channel }
@@ -121,6 +129,66 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
          FROM notification_deliveries
         WHERE id = $1`,
       [id]
+    )
+    return result.rows[0]!
+  }
+
+  // An approval delivery the non-conversational approval arms route: the request
+  // has no providerBinding, its trigger intent carries this suite's host ref, and
+  // the delivery names the request (and, for approval.updated, its terminal status).
+  async function seedApprovalDelivery(
+    userId: string,
+    eventType: 'approval.requested' | 'approval.updated'
+  ): Promise<string> {
+    const approvalRequestId = randomUUID()
+    const requestStatus = eventType === 'approval.requested' ? 'pending' : 'approved'
+    await pool!.query(
+      `INSERT INTO workflow_approval_requests (
+         id, recipe_namespace, recipe_name, expires_at, status,
+         target_user_id, payload, idempotency_key
+       ) VALUES ($1, 'sandbox-recipes', 'fallback-default-off', NOW() + INTERVAL '1 hour',
+                 $2, $3, $4::jsonb, $5)`,
+      [
+        approvalRequestId,
+        requestStatus,
+        userId,
+        JSON.stringify({ metadata: {} }),
+        `fallback-default-off-approval-${approvalRequestId}`,
+      ]
+    )
+    await pool!.query(
+      `INSERT INTO workflow_approval_trigger_intents (
+         approval_request_id, trigger_namespace, trigger_name, trigger_caller_key
+       ) VALUES ($1, 'sandbox-recipes', 'fallback-default-off', $2)`,
+      [approvalRequestId, HOST_REF]
+    )
+    const payload =
+      eventType === 'approval.requested'
+        ? { approvalRequestId }
+        : { approvalRequestId, status: requestStatus }
+    const result = await pool!.query<{ id: string }>(
+      `INSERT INTO notification_deliveries
+         (event_type, dedupe_key, audience, payload, status, attempts, next_attempt_at, expires_at)
+       VALUES ($1, $2, $3::jsonb, $4::jsonb, 'queued', 0,
+               NOW() - INTERVAL '1 minute', NOW() + INTERVAL '1 hour')
+       RETURNING id`,
+      [eventType, `approval-${randomUUID()}`, JSON.stringify({ userId }), JSON.stringify(payload)]
+    )
+    return result.rows[0]!.id
+  }
+
+  async function readPreferenceRow(userId: string) {
+    const result = await pool!.query<{
+      preferred_medium: string | null
+      preferred_account_id: string | null
+      channel_fallback_enabled: boolean
+      updated_at: string
+    }>(
+      `SELECT preferred_medium, preferred_account_id, channel_fallback_enabled,
+              updated_at::text AS updated_at
+         FROM user_notification_preferences
+        WHERE user_id = $1`,
+      [userId]
     )
     return result.rows[0]!
   }
@@ -342,5 +410,162 @@ describeRealPostgres('0161 notification channel fallback default off on real Pos
       status: 'sent',
       delivered_medium: 'desktop',
     })
+  })
+
+  // ─── SDK routing of the stored preferred medium (X11) ───────────────────
+  // Every X11 test claims on Telegram: a claim on another medium needs a
+  // provider workspace, which these fixtures do not set. Each claim lists only
+  // the channels of the test's own users.
+
+  it('X11: a stored medium with an active account wins over a more recently verified medium', async () => {
+    // Preconditions: one poll; no concurrent claim; one account per medium;
+    // distinct verified_at values.
+    const user = await seedUser()
+    const telegram = await seedAccount(user, { verifiedAt: '2026-01-01T00:00:00Z' })
+    const slack = await seedAccount(user, { medium: 'slack', verifiedAt: '2026-02-01T00:00:00Z' })
+    await setPreferences(user, { fallback: true, medium: 'telegram' })
+    const delivery = await seedSdkDelivery(user)
+
+    const claimed = await claimTelegram([telegram.channel, slack.channel])
+
+    expect(claimed.map(row => [row.id, row.medium])).toEqual([[delivery, 'telegram']])
+  })
+
+  it('X11: without a stored medium the most recently verified medium is used', async () => {
+    const userA = await seedUser()
+    const userB = await seedUser()
+    const slackA = await seedAccount(userA, {
+      medium: 'slack',
+      verifiedAt: '2026-01-01T00:00:00Z',
+    })
+    const telegramA = await seedAccount(userA, { verifiedAt: '2026-02-01T00:00:00Z' })
+    const telegramB = await seedAccount(userB, { verifiedAt: '2026-01-01T00:00:00Z' })
+    const slackB = await seedAccount(userB, {
+      medium: 'slack',
+      verifiedAt: '2026-02-01T00:00:00Z',
+    })
+    await setPreferences(userA, { fallback: true })
+    await setPreferences(userB, { fallback: true })
+    const deliveryA = await seedSdkDelivery(userA)
+    const deliveryB = await seedSdkDelivery(userB)
+
+    const claimed = await claimTelegram([
+      slackA.channel,
+      telegramA.channel,
+      telegramB.channel,
+      slackB.channel,
+    ])
+
+    // Liveness witness: the same call returned A's delivery.
+    expect(claimed.map(row => [row.id, row.medium])).toEqual([[deliveryA, 'telegram']])
+    expect(await readDelivery(deliveryB)).toMatchObject({ status: 'queued', attempts: 0 })
+  })
+
+  it('X11: a stored medium with no active account of it is skipped', async () => {
+    // Preconditions: one poll; no concurrent claim; one account per medium;
+    // distinct verified_at values.
+    const userC = await seedUser()
+    const userD = await seedUser()
+    const telegramC = await seedAccount(userC, { verifiedAt: '2026-01-01T00:00:00Z' })
+    const telegramD = await seedAccount(userD, { verifiedAt: '2026-01-01T00:00:00Z' })
+    // D's only Slack account is disabled and was verified after its Telegram account.
+    const disabledSlackD = await seedAccount(userD, {
+      medium: 'slack',
+      verifiedAt: '2026-02-01T00:00:00Z',
+      disabledAt: '2026-03-01T00:00:00Z',
+    })
+    await setPreferences(userC, { fallback: true, medium: 'slack' })
+    await setPreferences(userD, { fallback: true, medium: 'slack' })
+    const deliveryC = await seedSdkDelivery(userC)
+    const deliveryD = await seedSdkDelivery(userD)
+    const preferencesBefore = [await readPreferenceRow(userC), await readPreferenceRow(userD)]
+
+    const claimed = await claimTelegram([
+      telegramC.channel,
+      telegramD.channel,
+      disabledSlackD.channel,
+    ])
+
+    expect(
+      claimed.map(row => [row.id, row.medium]).sort((a, b) => a[0]!.localeCompare(b[0]!))
+    ).toEqual(
+      [
+        [deliveryC, 'telegram'],
+        [deliveryD, 'telegram'],
+      ].sort((a, b) => a[0]!.localeCompare(b[0]!))
+    )
+    // The claim does not write the stored row: the medium stays unbound.
+    expect([await readPreferenceRow(userC), await readPreferenceRow(userD)]).toEqual(
+      preferencesBefore
+    )
+    expect(preferencesBefore.map(row => row.preferred_medium)).toEqual(['slack', 'slack'])
+  })
+
+  it('X11: a disabled preferred account stays strict', async () => {
+    const userE = await seedUser()
+    const userF = await seedUser()
+    const disabledTelegramE = await seedAccount(userE, {
+      verifiedAt: '2026-01-01T00:00:00Z',
+      disabledAt: '2026-03-01T00:00:00Z',
+    })
+    const activeTelegramE = await seedAccount(userE, { verifiedAt: '2026-02-01T00:00:00Z' })
+    const telegramF = await seedAccount(userF, { verifiedAt: '2026-01-01T00:00:00Z' })
+    await setPreferences(userE, {
+      fallback: true,
+      medium: 'slack',
+      accountId: disabledTelegramE.id,
+    })
+    await setPreferences(userF, { fallback: true })
+    const deliveryE = await seedSdkDelivery(userE)
+    const deliveryF = await seedSdkDelivery(userF)
+
+    const claimed = await claimTelegram([
+      disabledTelegramE.channel,
+      activeTelegramE.channel,
+      telegramF.channel,
+    ])
+
+    // Liveness witness: the same call returned F's delivery.
+    expect(claimed.map(row => [row.id, row.medium])).toEqual([[deliveryF, 'telegram']])
+    expect(await readDelivery(deliveryE)).toMatchObject({ status: 'queued', attempts: 0 })
+  })
+
+  it('X11: an active account of the stored medium held by another user does not count', async () => {
+    // Preconditions: one poll; no concurrent claim; one account per medium;
+    // distinct verified_at values.
+    const userG = await seedUser()
+    const userH = await seedUser()
+    const telegramG = await seedAccount(userG, { verifiedAt: '2026-01-01T00:00:00Z' })
+    await seedAccount(userH, { medium: 'slack', verifiedAt: '2026-02-01T00:00:00Z' })
+    await setPreferences(userG, { fallback: true, medium: 'slack' })
+    const deliveryG = await seedSdkDelivery(userG)
+
+    const claimed = await claimTelegram([telegramG.channel])
+
+    expect(claimed.map(row => [row.id, row.medium])).toEqual([[deliveryG, 'telegram']])
+  })
+
+  it('X11: the approval arms keep excluding a user whose stored medium has no active account', async () => {
+    const userI = await seedUser()
+    const telegramI = await seedAccount(userI, { verifiedAt: '2026-01-01T00:00:00Z' })
+    await setPreferences(userI, { fallback: false, medium: 'slack' })
+    const requested = await seedApprovalDelivery(userI, 'approval.requested')
+    const updated = await seedApprovalDelivery(userI, 'approval.updated')
+
+    const first = await claimTelegram([telegramI.channel])
+
+    expect(first).toEqual([])
+    expect(await readDelivery(requested)).toMatchObject({ status: 'queued', attempts: 0 })
+    expect(await readDelivery(updated)).toMatchObject({ status: 'queued', attempts: 0 })
+
+    // Liveness witness: the same fixture is claimed by the approval arms once
+    // the stored medium no longer excludes it.
+    await pool!.query(
+      `UPDATE user_notification_preferences SET preferred_medium = NULL WHERE user_id = $1`,
+      [userI]
+    )
+    const second = await claimTelegram([telegramI.channel])
+
+    expect(second.map(row => row.id).sort()).toEqual([requested, updated].sort())
   })
 })
