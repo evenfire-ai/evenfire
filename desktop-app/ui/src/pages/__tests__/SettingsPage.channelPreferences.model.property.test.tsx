@@ -34,6 +34,9 @@ import { defaultSettingsProps, makeAuthValue } from './__fixtures__/settingsPage
  * - S1/S5: a stored field the user did not change is the same before and after
  *   the PUT, even when the held copy is stale (another surface changed it);
  * - S2: a stored `false` (or no row) becomes `true` only with the marker.
+ * Checked on every medium pick:
+ * - S-e: the select shows the medium the user picked, so a Save never sends
+ *   a medium the user did not pick (a Teams pick is never saved as `null`).
  * Checked at rest:
  * - L2: after a successful Save the form shows the saved answer and offers no
  *   Save;
@@ -43,16 +46,18 @@ import { defaultSettingsProps, makeAuthValue } from './__fixtures__/settingsPage
 
 const TELEGRAM_ACCOUNT = '00000000-0000-4000-8000-000000000001'
 const SLACK_ACCOUNT = '00000000-0000-4000-8000-000000000002'
+const TEAMS_ACCOUNT = '00000000-0000-4000-8000-000000000003'
 const ACTIVE = [
   { id: TELEGRAM_ACCOUNT, medium: 'telegram' as const },
   { id: SLACK_ACCOUNT, medium: 'slack' as const },
+  { id: TEAMS_ACCOUNT, medium: 'teams' as const },
 ]
 
 const SEED = 1766
 const GENERATED_RUNS = 60
 const TEST_TIMEOUT_MS = 180_000
 
-type DraftMedium = 'telegram' | 'slack' | null
+type DraftMedium = 'telegram' | 'slack' | 'teams' | null
 type FailureKind = '409' | '400' | 'network'
 
 type ClickContext = {
@@ -139,7 +144,7 @@ const saveButton = (w: World) =>
 const draftMedium = (w: World): DraftMedium => {
   const value = mediumSelect(w).value
   if (value === '') return null
-  if (value === 'telegram' || value === 'slack') return value
+  if (value === 'telegram' || value === 'slack' || value === 'teams') return value
   throw new Error(`unexpected preferred channel option ${value}`)
 }
 
@@ -294,6 +299,9 @@ class SetMediumDraft implements Cmd {
     await act(async () => {
       fireEvent.change(select, { target: { value: this.medium ?? '' } })
     })
+    if (draftMedium(w) !== this.medium) {
+      w.violations.push(`S-e: picked ${this.medium}, the select shows ${draftMedium(w)}`)
+    }
   }
   toString() {
     return `SetMediumDraft(${this.medium})`
@@ -448,7 +456,7 @@ class ResolveOne implements Cmd {
   }
 }
 
-const mediumArb = fc.constantFrom<DraftMedium>(null, 'telegram', 'slack')
+const mediumArb = fc.constantFrom<DraftMedium>(null, 'telegram', 'slack', 'teams')
 const times = (count: number, arbitrary: fc.Arbitrary<Cmd>) =>
   Array.from({ length: count }, () => arbitrary)
 
@@ -562,7 +570,7 @@ describe('SettingsPage channel preference Save (model)', () => {
   })
 
   it.each(Object.entries(EXAMPLES))(
-    'example %s holds S1, S2, S3, S5, L2 and Q1 at rest',
+    'example %s holds S1, S2, S3, S5, S-e, L2 and Q1 at rest',
     async (_name, [stored, commands]) => {
       const w = await mountWorld(exampleScheduler(), stored)
       try {
@@ -578,7 +586,7 @@ describe('SettingsPage channel preference Save (model)', () => {
   )
 
   it(
-    'generated edits, Saves, external writes and failures hold S1, S2, S3, S5, L2 and Q1',
+    'generated edits, Saves, external writes and failures hold S1, S2, S3, S5, S-e, L2 and Q1',
     async () => {
       const before = { ...totals }
       await fc.assert(
