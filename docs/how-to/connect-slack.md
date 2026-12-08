@@ -400,6 +400,19 @@ Email linking replaces `verify` for new people. The code link
 ([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
 person whose Slack email differs from their Evenfire email.
 
+Email linking trusts the email that Slack reports for the account. Whoever
+controls that email in your Slack workspace, its Owners and Admins, SCIM
+provisioning, or the SAML identity provider that manages its accounts, can
+link a Slack account to the Evenfire user with the same email.
+
+A link persists until it is removed. Evenfire does not check the email again,
+so a link stays when the Slack email changes later. A signed-in user lists
+their active Slack links with `GET /api/v1/external/workflow-approval-mediums`
+(the `identities` field) and removes one with
+`DELETE /api/v1/external/workflow-approval-mediums/identities/<id>`. Email
+linking does not link a removed Slack account again; the person can link it
+again with a code.
+
 For each Slack app:
 
 1. Add `users:read.email`: re-apply the manifest from the channel's edit page,
@@ -447,12 +460,15 @@ The release notes give the order for the rest of the upgrade:
 
 ## Confirm your Slack identity
 
-**Do this before trying to chat.** Until a conversation is confirmed, the agent
-answers nothing. `channel-reader` calls `authorizeProviderMessage` on every
-inbound message and drops anything it cannot tie to a linked identity, logging
-`Ignoring unauthorized slack message from <user> in <channel>`. The bot looks
-dead, but the events are arriving and being refused. `verify` is the only thing
-that works in an unconfirmed conversation.
+**Do this before trying to chat if email linking cannot link you**: your Slack
+email differs from your Evenfire email, or you removed the link. Until a sender
+is linked, the agent answers nothing. `channel-reader` calls
+`authorizeProviderMessage` on every inbound message and drops anything it
+cannot tie to a linked identity, logging
+`Ignoring unauthorized slack message from <user> in <channel>`. When control-api
+finds no Evenfire user for the sender, the app answers with a notice that
+points to **Social channels > Slack** in the Evenfire profile. `verify` works
+for a sender who is not linked yet.
 
 Slack conversations are bound to a user rather than configured by hand. Each
 person does this once per conversation:
@@ -654,6 +670,11 @@ A release that also changes the Telegram approval commands deploys `mcp-host`
 after `channel-reader`; see
 [Upgrade order in Connect Telegram](connect-telegram.md#upgrade-order).
 
+The release that adds email linking also deploys `mcp-host` after
+`channel-reader`, and control-ui last. Its order, the checks before and after
+it, and the window in which Slack approval notifications stop are in
+[Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
+
 Each wrong order leaves a window until the missing service is deployed:
 
 - **New reader, old control-api.** The reader asks control-api for the bot's
@@ -704,7 +725,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | Retrying in Slack changes nothing                          | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Nothing arrives at all                                     | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | Slack cannot verify the Request URL                        | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `Ignoring unauthorized slack message`                      | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| `Ignoring unauthorized slack message`                      | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, give them access to it. With no notice, the lookup did not finish: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`                                                                                                                                                                                     |
 | App answers only when tagged                               | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | Missing message events                                     | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | Every file shared with the app is reported as not readable | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
