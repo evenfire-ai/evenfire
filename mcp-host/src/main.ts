@@ -1000,7 +1000,7 @@ function publishApproval(host: HostCRD): void {
   if (!agent) return
   const effective = host.spec.approval || config.approvalConfig
   const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval
-  agent.setApprovalConfig(effective, hostSpec)
+  agent.setApprovalConfig(effective, hostSpec, true)
   validateApprovalConfig(effective, knownNativeToolNames, config.nativeTool.httpAllowlist)
 }
 
@@ -2017,7 +2017,15 @@ async function initializeAgent(): Promise<void> {
   const approvalCfg = currentHost?.spec.approval || config.approvalConfig
   if (currentHost) publishApproval(currentHost)
   else {
-    agent.setApprovalConfig(approvalCfg, config.devMode ? config.approvalConfig : undefined)
+    // Defensive default with no production producer: both boot paths
+    // (startDevMode, startProductionMode) set `currentHost` before
+    // `initializeAgent()`. Outside dev mode `hostLoaded` is false here, so the
+    // ceiling would read manual until the first Host event.
+    agent.setApprovalConfig(
+      approvalCfg,
+      config.devMode ? config.approvalConfig : undefined,
+      config.devMode
+    )
     validateApprovalConfig(approvalCfg, knownNativeToolNames, config.nativeTool.httpAllowlist)
   }
 

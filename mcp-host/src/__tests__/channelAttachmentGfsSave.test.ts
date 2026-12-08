@@ -480,10 +480,14 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
 
       // 4) Suspend on approval for saving retained PNG, then cold-restart pod!
       config.enableApproval = true
-      pod1.agent.setApprovalConfig({
-        defaultPolicy: 'allow_all',
-        tools: { clerum__gfs_save_attachment: true },
-      } as never)
+      pod1.agent.setApprovalConfig(
+        {
+          defaultPolicy: 'allow_all',
+          tools: { clerum__gfs_save_attachment: true },
+        } as never,
+        undefined,
+        false
+      )
       const turn4 = await pod1.send('Save receipt.png to folder-3')
       expect(turn4.success).toBe(true)
       expect(turn4.status).toBe('waiting_approval')
@@ -499,10 +503,14 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       tmpDir,
       llmResponder: async () => ({ content: 'Saved receipt.png after cold restart' }),
     })
-    pod2.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { clerum__gfs_save_attachment: true },
-    } as never)
+    pod2.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { clerum__gfs_save_attachment: true },
+      } as never,
+      undefined,
+      false
+    )
     try {
       await pod2.agent.bootstrap()
       const decision = await pod2.agent.handleApproval(
@@ -716,10 +724,14 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       },
     })
     runtime.agent.setGfsDownloadStore(mockGfsStore as never)
-    runtime.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    runtime.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const suspended = await runtime.send('Run gated task with GFS pin')
