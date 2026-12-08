@@ -43,6 +43,7 @@
  * reached. `SESSION_CATALOG_ORACLE_SEED` replays a reported failure.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import Database from 'better-sqlite3'
 import fc from 'fast-check'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -684,23 +685,33 @@ class CatalogSystem {
     await this.publisher.stop({ timeoutMs: 0 })
     await this.rebuilder.stop({ timeoutMs: 0 })
     await this.h.shutdown()
+    let restoredWatermark: number | null = null
     if (restore) {
       copyFileSync(this.backupPath, this.dbPath)
       for (const suffix of ['-wal', '-shm']) rmSync(`${this.dbPath}${suffix}`, { force: true })
+      // Read before boot: its cold-start reapers already emit on the restored
+      // timeline, and a version they take must not count as the backup's.
+      const file = new Database(this.dbPath, { readonly: true })
+      try {
+        restoredWatermark =
+          (
+            file.prepare('SELECT next_version FROM catalog_meta WHERE id = 1').get() as {
+              next_version: number
+            }
+          ).next_version - 1
+      } finally {
+        file.close()
+      }
     }
     await this.boot()
-    if (restore) {
+    if (restoredWatermark !== null) {
       // Versions above the backup's watermark belong to the lost timeline:
       // the restored state.db assigns them again to other states.
       this.restored = true
-      const watermark =
-        (
-          this.h.db.prepare('SELECT next_version FROM catalog_meta WHERE id = 1').get() as {
-            next_version: number
-          }
-        ).next_version - 1
       for (const history of this.emitted.values()) {
-        for (const version of [...history.keys()]) if (version > watermark) history.delete(version)
+        for (const version of [...history.keys()]) {
+          if (version > restoredWatermark) history.delete(version)
+        }
       }
     }
   }
