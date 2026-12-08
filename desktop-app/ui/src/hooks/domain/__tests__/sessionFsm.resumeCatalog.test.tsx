@@ -77,36 +77,45 @@ it('reconciles the chats this device follows, never the catalog-only badges', as
   expect(hosts).toEqual(['agent-a'])
 })
 
-it('still reconciles a chat followed here after a page about its task lands', async () => {
+it('skips a followed chat once a page of its task lands, but not a live approval kept by the page', async () => {
   const { result } = renderController()
   await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
   await waitFor(() => expect(onResume).not.toBeNull())
   const fsm = result.current.sessionFsmStore
-  const followedKey = makeTaskKey('agent-a', 'agent-a-chat')
-  const sentAt = Date.now()
+  const followed = makeTaskKey('agent-a', 'agent-a-chat')
+  const approving = makeTaskKey('agent-b', 'agent-b-chat')
   const quietMs = 6 * 60_000
+  const issuedAt = Date.now() + quietMs
 
   const { items } = buildSessionCatalogPage(
     [
-      dbRow('agent-a', 'agent-a-chat', sentAt + quietMs, {
-        state: 'processing',
-        activeTaskId: 'task-a',
+      dbRow('agent-a', 'agent-a-chat', issuedAt, { state: 'processing', activeTaskId: 'task-a' }),
+      dbRow('agent-b', 'agent-b-chat', issuedAt, {
+        state: 'awaiting_approval',
+        activeTaskId: 'task-b',
+        pendingApproval: true,
       }),
     ],
-    { userId: CATALOG_USER_ID, teamId: null, agent: null, limit: 1 }
+    { userId: CATALOG_USER_ID, teamId: null, agent: null, limit: 2 }
   )
   act(() => {
-    fsm.dispatch(followedKey, { type: 'SEND_STARTED' })
-    fsm.dispatch(followedKey, { type: 'TASK_CREATED', taskId: 'task-a' })
-    // The task keeps running with no FSM event past the outbox grace.
-    seedCatalogSnapshots(fsm, items, { issueSeq: 1, issuedAt: sentAt + quietMs })
+    fsm.dispatch(followed, { type: 'TASK_CREATED', taskId: 'task-a' })
+    fsm.dispatch(approving, {
+      type: 'STREAM_SUSPENDED',
+      taskId: 'task-b',
+      approval: { requestId: 'req-b', displayName: 'shell.exec' },
+    })
+    // Both chats stay quiet past the outbox grace before the page lands.
+    seedCatalogSnapshots(fsm, items, { issueSeq: 1, issuedAt })
   })
-  expect(fsm.getState(followedKey)?.phase).toBe('processing')
+  expect(fsm.getState(followed)?.source).toBe('catalog')
+  expect(fsm.getState(approving)?.source).not.toBe('catalog')
   clerum.rpc.loadSessionMessages.mockClear()
 
   act(() => onResume!())
 
   await waitFor(() => expect(clerum.rpc.loadSessionMessages).toHaveBeenCalled())
+  await waitFor(() => expect(fsm.getState(approving)?.syncing).toBe(false))
   const hosts = clerum.rpc.loadSessionMessages.mock.calls.map(call => call[0])
-  expect(hosts).toEqual(['agent-a'])
+  expect(hosts).toEqual(['agent-b'])
 })

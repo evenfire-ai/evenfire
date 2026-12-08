@@ -185,26 +185,20 @@ describe('CATALOG_SNAPSHOT seeding', () => {
     expect(badge(h.fsm)).toMatchObject({ state: 'processing', pendingApproval: undefined })
   })
 
-  it('keeps a chat followed here as local when a page reports the same task', () => {
-    const h = harness()
-    h.fsm.dispatch(KEY, { type: 'SEND_STARTED' })
-    h.fsm.dispatch(KEY, { type: 'TASK_CREATED', taskId: 't1' })
-
-    h.at(T0 + 6 * MIN)
-    seed(h.fsm, h.page({ state: 'awaiting_approval', activeTaskId: 't1', pendingApproval: true }))
-
-    expect(badge(h.fsm)).toMatchObject({ state: 'awaiting_approval', activeTaskId: 't1' })
-    expect(h.fsm.getState(KEY)?.source).not.toBe('catalog')
-  })
-
-  it('marks a followed chat as catalog when the page names another task', () => {
+  // A page applied by the general rule sets `catalog` even when it does not
+  // change the phase: resume must not wake a Host for every chat once followed.
+  it('marks a chat followed here as catalog when a later page reports the same task', () => {
     const h = harness()
     h.fsm.dispatch(KEY, { type: 'TASK_CREATED', taskId: 't1' })
 
     h.at(T0 + 6 * MIN)
-    seed(h.fsm, h.page({ state: 'processing', activeTaskId: 't2' }))
+    seed(h.fsm, h.page({ state: 'processing', activeTaskId: 't1' }))
 
-    expect(h.fsm.getState(KEY)).toMatchObject({ activeTaskId: 't2', source: 'catalog' })
+    expect(h.fsm.getState(KEY)).toMatchObject({
+      phase: 'processing',
+      activeTaskId: 't1',
+      source: 'catalog',
+    })
   })
 
   it.each([
