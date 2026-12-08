@@ -669,6 +669,8 @@ cluster_aligned
 era_drift
 run_sync verify-only --context "${PROFILE}" --ports-env "${PORTS_ENV}" --verify-cluster-origin
 assert_rc 0 'verify-only'
+assert_out_has 'carry the branch Profile UI origin' 'verify-only'
+assert_guard_read_everything 'verify-only'
 assert_no_era_write 'verify-only'
 if grep -Fq 'external-rest-api' "${LOG_FILE}"; then
   fail 'verify-only: must not touch profiles/external-rest-api'
