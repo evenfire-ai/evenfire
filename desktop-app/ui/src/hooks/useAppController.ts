@@ -417,8 +417,27 @@ export function useAppController() {
     isHostAccessBlocked,
     getHostAuthorityEpoch,
     hostAuthorityRevision,
+    isCurrentBlankDraftOwner: nav.isCurrentBlankDraftOwner,
+    publishFirstSendChat: nav.publishFirstSendChat,
     chatAuthorityTeamId: principalTeamId,
   })
+  const handleSendAgentMessage = useCallback(
+    async (text: string, workspaceTabId?: string | null) => {
+      if (
+        nav.selectedAgent &&
+        chat.isChatProjectionCurrent(nav.selectedAgent, null) &&
+        (!workspaceTabId || !nav.isCurrentBlankDraftOwner(workspaceTabId, nav.selectedAgent))
+      )
+        return
+      await chat.handleSendAgentMessage(text, workspaceTabId)
+    },
+    [
+      chat.handleSendAgentMessage,
+      chat.isChatProjectionCurrent,
+      nav.isCurrentBlankDraftOwner,
+      nav.selectedAgent,
+    ]
+  )
 
   // §4.7.4: the ONE central approval-decision function, bound to the chat
   // controller's FSM store. All four surfaces (desktop notification, in-app bell,
@@ -567,9 +586,14 @@ export function useAppController() {
 
   const getCatalogRefreshPromise = useCallback(() => {
     if (!catalogRefreshPromiseRef.current) {
-      catalogRefreshPromiseRef.current = window.clerum.access.refreshCatalog().finally(() => {
+      const refreshPromise = window.clerum.access.refreshCatalog().finally(() => {
         catalogRefreshPromiseRef.current = null
       })
+      // Keep the shared producer marked as observed while React Query's
+      // downstream error handler attaches. Callers still receive this same
+      // rejecting promise, so refresh state and awaited tasks retain the error.
+      void refreshPromise.catch(() => undefined)
+      catalogRefreshPromiseRef.current = refreshPromise
     }
     return catalogRefreshPromiseRef.current
   }, [])
@@ -1152,6 +1176,7 @@ export function useAppController() {
         // with the live app on the `apps` route and needs to swap the shared
         // <ChatPage>'s conversation in place, so it must not navigate away.
         keepNavItem?: boolean
+        workspaceTabId?: string
         navigationIntentAlreadyStarted?: boolean
       } = {}
     ) => {
@@ -1210,6 +1235,15 @@ export function useAppController() {
         return
       }
       const shouldSelectLatest = targetChatId ? false : options.selectLatest !== false
+      if (options.keepNavItem && !targetChatId) {
+        // The drawer needs an exact blank-chat placement even while the app tab
+        // remains active. Register it before publishing the agent selection so
+        // composer drafts bind to the live workspace owner from the first render.
+        const prepared = nav.prepareDrawerBlankChatTab(agentName, options.workspaceTabId)
+        if (options.workspaceTabId && !prepared) return
+      } else if (options.keepNavItem && targetChatId) {
+        nav.rememberDrawerChatBinding(agentName, targetChatId)
+      }
       const pendingSelectionOptions: {
         selectLatest: boolean
         suppressAutoSelect: boolean
@@ -1268,6 +1302,8 @@ export function useAppController() {
       fullSetStatus,
       nav.activateChatTab,
       nav.navItem,
+      nav.prepareDrawerBlankChatTab,
+      nav.rememberDrawerChatBinding,
       nav.selectedAgent,
       nav.setSelectedAgent,
       nav.setSelectedAgentRoute,
@@ -1702,12 +1738,15 @@ export function useAppController() {
     // Universal tab store (single writer; App composes the strip/reveal/reconcile
     // over these — `navItem` above is its read-only projection).
     workspaceTabs: nav.workspaceTabs,
+    getWorkspaceTabs: nav.getWorkspaceTabs,
     setWorkspaceTabs: nav.setWorkspaceTabs,
     captureWorkspaceNavigation: nav.captureWorkspaceNavigation,
     restoreWorkspaceNavigation: nav.restoreWorkspaceNavigation,
     navigationIntentSequence: nav.navigationIntentSequence,
     beginUserNavigationIntent: nav.beginUserNavigationIntent,
+    invalidateComposerViewIntent: chat.invalidateComposerViewIntent,
     isNavigationIntentCurrent: nav.isNavigationIntentCurrent,
+    isChatProjectionCurrent: chat.isChatProjectionCurrent,
     activeWorkspaceTab: nav.activeTab,
     nextWorkspaceTabId: nav.nextWorkspaceTabId,
     appsPickerActive: nav.appsPickerActive,
@@ -1715,6 +1754,7 @@ export function useAppController() {
     clearAppsPicker: nav.clearAppsPicker,
     activateWorkspaceChatTab: nav.activateChatTab,
     lastActiveChatTabId: nav.lastActiveChatTabId,
+    rememberDrawerChatTab: nav.rememberDrawerChatTab,
     openFilesSection: nav.openFilesSection,
     openPreviewSection: nav.openPreviewSection,
     beginConfirmedGfsResourceNavigation: nav.beginConfirmedGfsResourceNavigation,
@@ -1798,7 +1838,7 @@ export function useAppController() {
     handleSelectChat: chat.handleSelectChat,
     handleLoadOlderMessages: chat.handleLoadOlderMessages,
     loadMoreChatSessions: chat.loadMoreChatSessions,
-    handleSendAgentMessage: chat.handleSendAgentMessage,
+    handleSendAgentMessage,
     handleRetryFailedAgentSend: chat.handleRetryFailedAgentSend,
     handleRecoverFailedAgentSend: chat.handleRecoverFailedAgentSend,
     handleDiscardFailedAgentSend: chat.handleDiscardFailedAgentSend,

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   FILE_REFERENCE_MAX_COUNT,
   LOCATION_REFERENCE_MAX_COUNT,
@@ -201,6 +201,11 @@ export function useComposerAttachments({
   const [composerFileRefusals, setComposerFileRefusals] = useState<ComposerFileRefusal[]>([])
   const composerAttachmentOrderRef = useRef(0)
   const composerAttachmentRevisionRef = useRef(0)
+  const selectedAgentTransitionRef = useRef(0)
+  const committedSelectedAgentRef = useRef(selectedAgent)
+  const composerAttachmentResetReadyRef = useRef(false)
+  const [selectedAgentTransition, setSelectedAgentTransition] = useState(0)
+  const [resetReadyTransition, setResetReadyTransition] = useState<number | null>(null)
   // Mirrors of the state above. Admission of a file and the completion of its
   // asynchronous read decide from the latest attachments, not from the render
   // that started them.
@@ -208,6 +213,31 @@ export function useComposerAttachments({
   const composerImagesRef = useRef<ComposerImageAttachment[]>([])
   const composerReferencesRef = useRef<ComposerReferenceAttachment[]>([])
   composerReferencesRef.current = composerReferenceAttachments
+
+  // Invalidate the previous reset certificate at the selected-agent commit,
+  // before another layout observer can submit using the old attachment view.
+  // The monotonically increasing value distinguishes A→B→A from the first A.
+  useLayoutEffect(() => {
+    const transition = selectedAgentTransitionRef.current + 1
+    selectedAgentTransitionRef.current = transition
+    committedSelectedAgentRef.current = selectedAgent
+    setSelectedAgentTransition(transition)
+  }, [selectedAgent])
+
+  useLayoutEffect(() => {
+    composerAttachmentResetReadyRef.current =
+      committedSelectedAgentRef.current === selectedAgent &&
+      selectedAgentTransitionRef.current === selectedAgentTransition &&
+      resetReadyTransition === selectedAgentTransition
+  }, [
+    selectedAgent,
+    selectedAgentTransition,
+    resetReadyTransition,
+    composerImageAttachments,
+    composerFileAttachments,
+    composerFileRefusals,
+    composerReferenceAttachments,
+  ])
 
   const commitComposerFiles = useCallback(
     (update: (previous: ComposerFileAttachment[]) => ComposerFileAttachment[]) => {
@@ -283,9 +313,10 @@ export function useComposerAttachments({
   // per-agent). The parent clears its own error/resend banner on the same change.
   useEffect(() => {
     resetComposerAttachments()
+    setResetReadyTransition(selectedAgentTransition)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- match the agent-change
     // reset semantics of the original single effect (fires on selectedAgent only).
-  }, [selectedAgent])
+  }, [selectedAgent, selectedAgentTransition])
 
   const handleAddComposerImageAttachments = useCallback(
     (attachments: ComposerImageAttachment[]) => {
@@ -639,6 +670,11 @@ export function useComposerAttachments({
     composerFileAttachments,
     composerFileRefusals,
     composerAttachmentRevisionRef,
+    composerAttachmentResetReady:
+      committedSelectedAgentRef.current === selectedAgent &&
+      selectedAgentTransitionRef.current === selectedAgentTransition &&
+      resetReadyTransition === selectedAgentTransition,
+    composerAttachmentResetReadyRef,
     composerReferenceAttachments,
     resetComposerAttachments,
     clearComposerDraft,

@@ -3,6 +3,14 @@ import { describe, expect, it } from 'vitest'
 import { act, renderHook } from '@testing-library/react'
 import fc from 'fast-check'
 import { DESKTOP_ROUTES } from '../../../constants/navigation'
+import {
+  getComposerDraft,
+  getComposerDraftRevision,
+  isComposerDraftOwnerRetired,
+  moveComposerDraftOwnerToSaved,
+  resetComposerDraftStore,
+  setComposerDraft,
+} from '../../../lib/composerDraftStore'
 import { resolveGfsPreview } from '../../../lib/gfsPreview'
 import {
   activeWorkspaceTab,
@@ -14,6 +22,7 @@ import {
   openFilesTab,
   openPreviewTab,
   openSettingsTab,
+  selectWorkspaceTab,
   selectWorkspaceTabAt,
 } from '../../../lib/workspaceTabs'
 import type { SettingsSection, WorkspaceTabsState } from '../../../lib/workspaceTabs.types'
@@ -168,6 +177,281 @@ describe('useNavigationController never activates an app tab', () => {
       unmount()
     }
   })
+
+  it('reserves a live drawer blank chat without changing the active app tab', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      act(() =>
+        result.current.setWorkspaceTabs(
+          openAppTab(createEmptyWorkspaceTabsState(), {
+            id: 'app-tab',
+            appRef: 'ns/alpha',
+            title: 'Alpha',
+          })
+        )
+      )
+      const activeId = result.current.workspaceTabs.activeTabId
+      let first: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        first = result.current.prepareDrawerBlankChatTab('agent-a')
+      })
+      expect(result.current.workspaceTabs.activeTabId).toBe(activeId)
+      expect(activeWorkspaceTab(result.current.workspaceTabs)?.kind).toBe('app')
+      expect(result.current.workspaceTabs.tabs).toContainEqual(
+        expect.objectContaining({
+          id: first!.tabId,
+          kind: 'chat',
+          draftOwnerId: first!.draftOwnerId,
+          chat: { agentRef: 'agent-a', chatId: null },
+        })
+      )
+
+      let second: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        second = result.current.prepareDrawerBlankChatTab('agent-b')
+      })
+      expect(second!.tabId).toBe(first!.tabId)
+      expect(second!.draftOwnerId).toBe(first!.draftOwnerId)
+      expect(result.current.workspaceTabs.activeTabId).toBe(activeId)
+      expect(result.current.workspaceTabs.tabs.filter(tab => tab.kind === 'chat')).toHaveLength(1)
+      expect(result.current.workspaceTabs.tabs.find(tab => tab.id === first!.tabId)).toMatchObject({
+        chat: { agentRef: 'agent-b', chatId: null },
+        draftOwnerId: first!.draftOwnerId,
+      })
+    } finally {
+      unmount()
+    }
+  })
+
+  it('uses the addressed same-agent blank sibling as the drawer composer owner', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      const app = openAppTab(createEmptyWorkspaceTabsState(), {
+        id: 'app-tab',
+        appRef: 'ns/alpha',
+        title: 'Alpha',
+      })
+      const firstBlank = openChatTab(app, {
+        id: 'blank-a',
+        agentRef: 'agent-a',
+        chatId: null,
+      })
+      const appSelected = selectWorkspaceTab(firstBlank, 'app-tab')
+      const secondBlank = openChatTab(appSelected, {
+        id: 'blank-b',
+        agentRef: 'agent-a',
+        chatId: null,
+      })
+      const seeded = selectWorkspaceTab(secondBlank, 'app-tab')
+      act(() => result.current.setWorkspaceTabs(seeded))
+
+      let prepared: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        prepared = result.current.prepareDrawerBlankChatTab('agent-b', 'blank-b')
+      })
+
+      expect(prepared!.tabId).toBe('blank-b')
+      expect(prepared!.draftOwnerId).toBe(
+        secondBlank.tabs.find(tab => tab.id === 'blank-b')?.draftOwnerId
+      )
+      expect(result.current.lastActiveChatTabId).toBe('blank-b')
+      expect(activeWorkspaceTab(result.current.workspaceTabs)).toMatchObject({
+        id: 'app-tab',
+        kind: 'app',
+      })
+      expect(result.current.workspaceTabs.tabs.find(tab => tab.id === 'blank-a')).toMatchObject({
+        chat: { agentRef: 'agent-a', chatId: null },
+      })
+      expect(result.current.workspaceTabs.tabs.find(tab => tab.id === 'blank-b')).toMatchObject({
+        chat: { agentRef: 'agent-b', chatId: null },
+        draftOwnerId: prepared!.draftOwnerId,
+      })
+    } finally {
+      unmount()
+    }
+  })
+
+  it('does not implicitly retarget another agent’s occupied drawer blank', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      act(() => result.current.openFilesSection(null))
+      let original: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        original = result.current.prepareDrawerBlankChatTab('agent-a')
+      })
+      expect(setComposerDraft(null, 'owned by A', 'agent-a', original!.draftOwnerId)).toBe(true)
+      const activeId = result.current.workspaceTabs.activeTabId
+
+      let next: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        next = result.current.prepareDrawerBlankChatTab('agent-b')
+      })
+      expect(next!.draftOwnerId).not.toBe(original!.draftOwnerId)
+      expect(result.current.workspaceTabs.activeTabId).toBe(activeId)
+      expect(
+        result.current.workspaceTabs.tabs.find(tab => tab.id === original!.tabId)
+      ).toMatchObject({
+        chat: { agentRef: 'agent-a', chatId: null },
+      })
+      expect(getComposerDraft(null, 'agent-a', original!.draftOwnerId)).toBe('owned by A')
+      expect(getComposerDraft(null, 'agent-b', next!.draftOwnerId)).toBe('')
+    } finally {
+      unmount()
+    }
+  })
+
+  it('restores a retired blank slot with a fresh empty birth through Navigation', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      const original = createWorkspaceTabsState('restored-chat', 'agent-a')
+      const originalOwner = original.tabs[0]!.draftOwnerId!
+      act(() => result.current.setWorkspaceTabs(original))
+      expect(setComposerDraft(null, 'retired private text', 'agent-a', originalOwner)).toBe(true)
+      const snapshot = result.current.captureWorkspaceNavigation()
+      const survivingIntent = result.current.beginUserNavigationIntent()
+      let survivingRestore: number | null = null
+      act(() => {
+        survivingRestore = result.current.restoreWorkspaceNavigation(snapshot, survivingIntent)
+      })
+      expect(survivingRestore).not.toBeNull()
+      const surviving = activeWorkspaceTab(result.current.workspaceTabs)
+      expect(surviving?.draftOwnerId).toBe(originalOwner)
+      expect(getComposerDraft(null, 'agent-a', originalOwner)).toBe('retired private text')
+
+      const expectedIntent = result.current.beginUserNavigationIntent()
+
+      act(() => result.current.setWorkspaceTabs(createEmptyWorkspaceTabsState()))
+      expect(isComposerDraftOwnerRetired(originalOwner)).toBe(true)
+      let retiredRestore: number | null = null
+      act(() => {
+        retiredRestore = result.current.restoreWorkspaceNavigation(snapshot, expectedIntent)
+      })
+      expect(retiredRestore).not.toBeNull()
+
+      const restored = activeWorkspaceTab(result.current.workspaceTabs)
+      if (restored?.kind !== 'chat' || !restored.draftOwnerId) {
+        throw new Error('Navigation did not restore the blank chat slot')
+      }
+      expect(restored.id).toBe('restored-chat')
+      expect(restored.draftOwnerId).not.toBe(originalOwner)
+      expect(isComposerDraftOwnerRetired(originalOwner)).toBe(true)
+      expect(getComposerDraft(null, 'agent-a', restored.draftOwnerId)).toBe('')
+      expect(setComposerDraft(null, 'late retired input', 'agent-a', originalOwner)).toBe(false)
+      expect(setComposerDraft(null, 'fresh restored input', 'agent-a', restored.draftOwnerId)).toBe(
+        true
+      )
+      expect(getComposerDraft(null, 'agent-a', restored.draftOwnerId)).toBe('fresh restored input')
+    } finally {
+      unmount()
+    }
+  })
+
+  it('does not restore a drawer pointer to a fresh birth under the same tab ID', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      const withFiles = openFilesTab(createWorkspaceTabsState('sibling-chat', 'agent-a'), {
+        id: 'files',
+        path: null,
+      })
+      const withSaved = openChatTab(withFiles, {
+        id: 'saved-tab',
+        agentRef: 'agent-a',
+        chatId: 'saved-chat',
+      })
+      const siblings = openChatTab(selectWorkspaceTab(withSaved, 'files'), {
+        id: 'restored-chat',
+        agentRef: 'agent-a',
+        chatId: null,
+      })
+      const original = selectWorkspaceTab(siblings, 'files')
+      const owner = original.tabs.find(tab => tab.id === 'restored-chat')!.draftOwnerId!
+      const siblingOwner = original.tabs.find(tab => tab.id === 'sibling-chat')!.draftOwnerId!
+      act(() => {
+        result.current.setWorkspaceTabs(original)
+        expect(result.current.rememberDrawerChatTab('restored-chat')).toBe(true)
+      })
+      expect(setComposerDraft(null, 'sibling text', 'agent-a', siblingOwner)).toBe(true)
+      expect(setComposerDraft('saved-chat', 'saved text', 'agent-a')).toBe(true)
+      const snapshot = result.current.captureWorkspaceNavigation()
+      expect(snapshot.lastActiveChatTabId).toBe('restored-chat')
+      const survivingIntent = result.current.beginUserNavigationIntent()
+      act(() =>
+        expect(result.current.restoreWorkspaceNavigation(snapshot, survivingIntent)).not.toBeNull()
+      )
+      expect(result.current.lastActiveChatTabId).toBe('restored-chat')
+      const intent = result.current.beginUserNavigationIntent()
+      act(() =>
+        result.current.setWorkspaceTabs(state => ({
+          ...state,
+          tabs: state.tabs.filter(tab => tab.id !== 'restored-chat'),
+        }))
+      )
+      expect(isComposerDraftOwnerRetired(owner)).toBe(true)
+      act(() => expect(result.current.restoreWorkspaceNavigation(snapshot, intent)).not.toBeNull())
+      expect(
+        result.current.workspaceTabs.tabs.find(tab => tab.id === 'restored-chat')?.draftOwnerId
+      ).not.toBe(owner)
+      let prepared: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        prepared = result.current.prepareDrawerBlankChatTab(
+          'agent-a',
+          result.current.lastActiveChatTabId ?? undefined
+        )
+      })
+      expect(prepared!.draftOwnerId).toBe(siblingOwner)
+      expect(getComposerDraft(null, 'agent-a', siblingOwner)).toBe('sibling text')
+      expect(getComposerDraft('saved-chat', 'agent-a')).toBe('saved text')
+      expect(
+        result.current.workspaceTabs.tabs.find(tab => tab.id === 'saved-tab')?.chat?.chatId
+      ).toBe('saved-chat')
+      expect(result.current.workspaceTabs.activeTabId).toBe('files')
+    } finally {
+      unmount()
+    }
+  })
+
+  it.each(['full-page', 'drawer'] as const)(
+    'publishes a first-send saved binding synchronously on the %s',
+    surface => {
+      const { result, unmount } = renderHook(() => useNavigationController())
+      try {
+        act(() => result.current.activateChatTab('agent-a', null))
+        const origin = activeWorkspaceTab(result.current.getWorkspaceTabs())
+        if (!origin?.draftOwnerId) throw new Error('Missing blank owner')
+        const owner = origin.draftOwnerId
+        expect(setComposerDraft(null, 'exact first-send text', 'agent-a', owner)).toBe(true)
+        if (surface === 'drawer') act(() => result.current.openFilesSection(null))
+        const previousActive = result.current.getWorkspaceTabs().activeTabId
+        const revision = getComposerDraftRevision(null, 'agent-a', owner)
+        act(() => {
+          expect(moveComposerDraftOwnerToSaved(owner, 'agent-a', 'saved-first', revision)).toBe(
+            true
+          )
+          expect(result.current.publishFirstSendChat(owner, 'agent-a', 'saved-first')).toBe(true)
+          const live = result.current.getWorkspaceTabs()
+          expect(live.tabs.filter(tab => tab.chat?.chatId === 'saved-first')).toHaveLength(1)
+          expect(getComposerDraft('saved-first', 'agent-a')).toBe('exact first-send text')
+          if (surface === 'drawer') {
+            expect(live.activeTabId).toBe(previousActive)
+            const leftover = live.tabs.find(tab => tab.id === origin.id)
+            expect(leftover?.draftOwnerId).toBeTruthy()
+            expect(leftover?.draftOwnerId).not.toBe(owner)
+            expect(getComposerDraft(null, 'agent-a', leftover?.draftOwnerId)).toBe('')
+          } else {
+            expect(live.activeTabId).toBe(origin.id)
+            expect(activeWorkspaceTab(live)?.chat?.chatId).toBe('saved-first')
+          }
+          expect(result.current.publishFirstSendChat(owner, 'agent-a', 'other-chat')).toBe(false)
+        })
+        expect(result.current.lastActiveChatTabId).toBe(
+          result.current.getWorkspaceTabs().tabs.find(tab => tab.chat?.chatId === 'saved-first')?.id
+        )
+      } finally {
+        unmount()
+        resetComposerDraftStore()
+      }
+    }
+  )
 
   it('keeps every navigation writer off app tabs, from any store state', () => {
     fc.assert(

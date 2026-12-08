@@ -10,12 +10,16 @@
  * and keeps the raw error under Technical details.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, waitFor } from '@testing-library/react'
+import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import fc from 'fast-check'
 import {
   getComposerDraft,
+  getComposerDraftRevision,
+  isComposerDraftOwnerRetired,
   resetComposerDraftStore,
   setComposerDraft,
 } from '@lib/composerDraftStore'
+import { activeWorkspaceTab } from '@lib/workspaceTabs'
 import {
   installAppControllerClerum,
   renderAppController,
@@ -27,6 +31,7 @@ import {
   ipcHttpError,
 } from '../domain/__tests__/__fixtures__/ipcErrors'
 import { type MockClerum, uninstallMockClerum } from '../domain/__tests__/__fixtures__/mockClerum'
+import { useComposerDraft } from '../useComposerDraft'
 
 const AGENT = 'agent-x'
 const REFERENCE = {
@@ -145,8 +150,15 @@ describe('useAppController: a send the server rejects', () => {
 
   async function send(app: App, text: string) {
     await act(async () => {
-      await app.result.current.handleSendAgentMessage(text)
+      await sendFromCurrentComposer(app, text)
     })
+  }
+
+  function sendFromCurrentComposer(app: App, text: string) {
+    const active = activeWorkspaceTab(app.result.current.workspaceTabs)
+    const ownerId =
+      active?.kind === 'chat' && active.chat?.chatId === null ? active.draftOwnerId : undefined
+    return app.result.current.handleSendAgentMessage(text, ownerId)
   }
 
   const visibleUserTurns = (app: App, text: string) =>
@@ -201,7 +213,7 @@ describe('useAppController: a send the server rejects', () => {
     clerum.rpc.invokeHostMessage.mockImplementationOnce(() => post.promise)
     let pendingSend!: Promise<void>
     act(() => {
-      pendingSend = app.result.current.handleSendAgentMessage(text)
+      pendingSend = sendFromCurrentComposer(app, text)
     })
     await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(callsBefore + 1))
     return { post, pendingSend }
@@ -518,7 +530,7 @@ describe('useAppController: a send the server rejects', () => {
       clerum.rpc.subscribeHostActivity.mockImplementationOnce(() => activity.promise)
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage(text)
+        pendingSend = sendFromCurrentComposer(app, text)
       })
       await waitFor(() =>
         expect(clerum.rpc.subscribeHostActivity.mock.calls.length).toBeGreaterThan(
@@ -622,7 +634,7 @@ describe('useAppController: a send the server rejects', () => {
       clerum.rpc.subscribeHostActivity.mockImplementationOnce(() => activity.promise)
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage(text)
+        pendingSend = sendFromCurrentComposer(app, text)
       })
       // Witness: the send reached the subscription, inside the try.
       await waitFor(() =>
@@ -814,6 +826,1210 @@ describe('useAppController: a send the server rejects', () => {
     })
   })
 
+  it('a stale Retry cannot create or adopt a later blank owner cell', async () => {
+    const { app, clerum } = await boot()
+    const savedChatId = await createChat(app)
+    const failedText = 'saved text with a stale Retry action'
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await networkError())
+    await send(app, failedText)
+    await waitFor(() => expect(app.result.current.failedAgentSend?.content).toBe(failedText))
+    const staleRetry = app.result.current.handleRetryFailedAgentSend
+
+    act(() => {
+      app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false })
+    })
+    await waitFor(() => {
+      const active = activeWorkspaceTab(app.result.current.workspaceTabs)
+      expect(active?.kind === 'chat' ? active.chat?.chatId : undefined).toBeNull()
+    })
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (!blank || blank.kind !== 'chat' || !blank.draftOwnerId) {
+      throw new Error('The current New Chat has no exact draft owner')
+    }
+    const blankOwner = blank.draftOwnerId
+    const blankRevision = getComposerDraftRevision(null, AGENT, blankOwner)
+    setComposerDraft(null, 'current blank text', AGENT, blankOwner)
+    const revisionWithText = getComposerDraftRevision(null, AGENT, blankOwner)
+    const chatCreatesBeforeRetry = clerum.chat.create.mock.calls.length
+    const stagesBeforeRetry = clerum.chat.upsertMessages.mock.calls.length
+    const postsBeforeRetry = clerum.rpc.invokeHostMessage.mock.calls.length
+    const savedDraftBeforeRetry = getComposerDraft(savedChatId, AGENT)
+    const savedRevisionBeforeRetry = getComposerDraftRevision(savedChatId, AGENT)
+    const workspaceBeforeRetry = app.result.current.workspaceTabs
+
+    await act(async () => {
+      await staleRetry()
+    })
+
+    expect(clerum.chat.create).toHaveBeenCalledTimes(chatCreatesBeforeRetry)
+    expect(clerum.chat.upsertMessages).toHaveBeenCalledTimes(stagesBeforeRetry)
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(postsBeforeRetry)
+    expect(app.result.current.workspaceTabs).toBe(workspaceBeforeRetry)
+    expect(isComposerDraftOwnerRetired(blankOwner)).toBe(false)
+    expect(getComposerDraftRevision(null, AGENT, blankOwner)).toBe(revisionWithText)
+    expect(getComposerDraft(null, AGENT, blankOwner)).toBe('current blank text')
+    expect(getComposerDraft(savedChatId, AGENT)).toBe(savedDraftBeforeRetry)
+    expect(getComposerDraftRevision(savedChatId, AGENT)).toBe(savedRevisionBeforeRetry)
+    expect(revisionWithText).toBeGreaterThan(blankRevision)
+    expect(app.result.current.activeChatId).toBeNull()
+    expect(savedChatId).not.toBe(blank.chat?.chatId)
+    expect(setComposerDraft(null, 'valid edit after stale retry', AGENT, blankOwner)).toBe(true)
+    expect(getComposerDraft(null, AGENT, blankOwner)).toBe('valid edit after stale retry')
+  })
+
+  it('rejects stale Recover after switching chats and still recovers on the original chat', async () => {
+    const { app, clerum } = await boot()
+    const otherChatId = await createChat(app)
+    expect(setComposerDraft(otherChatId, 'other chat draft', AGENT)).toBe(true)
+    act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+    await waitFor(() => expect(app.result.current.activeChatId).toBeNull())
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+    const failedText = 'failed input for the original chat'
+    expect(setComposerDraft(null, failedText, AGENT, blank.draftOwnerId)).toBe(true)
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await networkError())
+    await send(app, failedText)
+    const failedChatId = app.result.current.activeChatId
+    if (!failedChatId) throw new Error('The first send did not create a saved chat')
+    expect(failedChatId).not.toBe(otherChatId)
+    await waitFor(() => expect(app.result.current.failedAgentSend?.content).toBe(failedText))
+    const staleRecover = app.result.current.handleRecoverFailedAgentSend
+
+    await act(async () => {
+      await app.result.current.handleSelectChat(otherChatId)
+    })
+    await waitFor(() => expect(app.result.current.activeChatId).toBe(otherChatId))
+    const postsBeforeRecover = clerum.rpc.invokeHostMessage.mock.calls.length
+    act(() => staleRecover())
+    expect(getComposerDraft(otherChatId, AGENT)).toBe('other chat draft')
+    expect(getComposerDraft(failedChatId, AGENT)).toBe('')
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(postsBeforeRecover)
+
+    await act(async () => {
+      await app.result.current.handleSelectChat(failedChatId)
+    })
+    await waitFor(() => expect(app.result.current.failedAgentSend?.content).toBe(failedText))
+    const savedTab = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (savedTab?.kind !== 'chat') throw new Error('Missing saved chat tab')
+    act(() => app.result.current.handleRecoverFailedAgentSend(savedTab.draftOwnerId ?? savedTab.id))
+    expect(getComposerDraft(failedChatId, AGENT)).toBe(failedText)
+    expect(getComposerDraft(otherChatId, AGENT)).toBe('other chat draft')
+    await waitFor(() => expect(app.result.current.failedAgentSend).toBeNull())
+  })
+
+  it.each(['agent-x', 'agent-y'] as const)(
+    'ends only the denied Host handoff when a held rename rejects for %s',
+    async deniedAgent => {
+      const { app, clerum, handle } = await boot()
+      const otherChatId = await createChat(app)
+      if (deniedAgent !== AGENT) await clerum.chat.create(deniedAgent, 'other-agent-chat')
+      const renameGate = deferred<void>()
+      const renameStarted = deferred<void>()
+      clerum.rpc.renameSession.mockImplementationOnce(async () => {
+        renameStarted.resolve()
+        await renameGate.promise
+      })
+      let rename!: Promise<void>
+      act(() => {
+        rename = app.result.current.handleRenameChatForAgent(
+          deniedAgent,
+          deniedAgent === AGENT ? otherChatId : 'other-agent-chat',
+          'updated title'
+        )
+      })
+      await renameStarted.promise
+      act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+      await waitFor(() => expect(app.result.current.activeChatId).toBeNull())
+      const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+      if (!blank?.draftOwnerId) throw new Error('Missing first-send blank owner')
+      const owner = blank.draftOwnerId
+      const draft = renderHook(() => useComposerDraft(null, AGENT, owner))
+      act(() => expect(draft.result.current[1]('accepted input').accepted).toBe(true))
+      const lastActiveGate = deferred<void>()
+      const lastActiveStarted = deferred<string>()
+      const setLastActive = clerum.chat.setLastActive.getMockImplementation()
+      if (!setLastActive) throw new Error('Missing last-active producer')
+      clerum.chat.setLastActive.mockImplementationOnce(async (agent, chatId) => {
+        await setLastActive(agent, chatId)
+        lastActiveStarted.resolve(chatId)
+        await lastActiveGate.promise
+      })
+      let sending!: Promise<void>
+      try {
+        act(() => {
+          sending = app.result.current.handleSendAgentMessage('accepted input', owner)
+        })
+        const savedId = await lastActiveStarted.promise
+        expect(clerum.chat.setLastActive).toHaveBeenCalled()
+        act(() => expect(draft.result.current[1]('legal handoff input').accepted).toBe(true))
+        expect(getComposerDraft(savedId, AGENT)).toBe('legal handoff input')
+        const refreshCatalog = handle.refreshCatalog.getMockImplementation() as
+          | Window['clerum']['access']['refreshCatalog']
+          | undefined
+        if (!refreshCatalog) throw new Error('Missing catalog refresh producer')
+        let gapAccepted: boolean | null = null
+        let gapDraft: string | null = null
+        let selectedAtGap: string | null = null
+        handle.refreshCatalog.mockImplementationOnce(async () => {
+          selectedAtGap = app.result.current.selectedAgent
+          gapAccepted = draft.result.current[1]('input during Host hold').accepted
+          gapDraft = getComposerDraft(savedId, AGENT)
+          return refreshCatalog()
+        })
+        const denial = await ipcHostAccessRevoked('rpc:renameSession')
+        await act(async () => {
+          renameGate.reject(denial)
+          await rename
+        })
+        expect(app.result.current.isHostAccessBlocked(deniedAgent)).toBe(true)
+        expect(selectedAtGap).toBe(AGENT)
+        expect(gapDraft).toBe(
+          deniedAgent === AGENT ? 'legal handoff input' : 'input during Host hold'
+        )
+        expect(gapAccepted).toBe(deniedAgent !== AGENT)
+        let accepted = false
+        act(() => {
+          accepted = draft.result.current[1]('input after Host denial').accepted
+        })
+        expect(getComposerDraft(savedId, AGENT)).toBe(
+          deniedAgent === AGENT ? 'legal handoff input' : 'input after Host denial'
+        )
+        expect(accepted).toBe(deniedAgent !== AGENT)
+        expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+      } finally {
+        lastActiveGate.resolve()
+        await act(async () => await sending)
+        draft.unmount()
+      }
+    }
+  )
+
+  it('returns a rejected first send to its moved saved chat after another chat is selected', async () => {
+    const { app, clerum } = await boot()
+    const otherChatId = await createChat(app)
+    expect(setComposerDraft(otherChatId, 'unrelated saved draft', AGENT)).toBe(true)
+    act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+    await waitFor(() => expect(app.result.current.activeChatId).toBeNull())
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+    const acceptedText = 'first send for the moved chat'
+    expect(setComposerDraft(null, acceptedText, AGENT, blank.draftOwnerId)).toBe(true)
+    const { post, pendingSend } = await sendHeldAtPost(app, clerum, acceptedText)
+    const movedChatId = app.result.current.activeChatId
+    if (!movedChatId) throw new Error('The first send did not create a saved chat')
+    expect(movedChatId).not.toBe(otherChatId)
+    expect(getComposerDraft(movedChatId, AGENT)).toBe('')
+
+    await act(async () => {
+      await app.result.current.handleSelectChat(otherChatId)
+    })
+    await waitFor(() => expect(app.result.current.activeChatId).toBe(otherChatId))
+    await act(async () => {
+      post.reject(await http401())
+      await pendingSend
+    })
+
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      threadId: movedChatId,
+      content: acceptedText,
+    })
+    expect(getComposerDraft(movedChatId, AGENT)).toBe(acceptedText)
+    expect(getComposerDraft(otherChatId, AGENT)).toBe('unrelated saved draft')
+    expect(app.result.current.activeChatId).toBe(otherChatId)
+  })
+
+  it('does not promote an attachment-only send after its empty owner is retired', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const { app, clerum } = await boot()
+    await addReference(app)
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+    const ownerId = blank.draftOwnerId
+    expect(getComposerDraftRevision(null, AGENT, ownerId)).toBe(0)
+    const create = clerum.chat.create.getMockImplementation()
+    if (!create) throw new Error('Expected the chat creation producer')
+    const gate = deferred<void>()
+    const started = deferred<void>()
+    clerum.chat.create.mockImplementationOnce(async (agentRef, chatId) => {
+      const created = await create(agentRef, chatId)
+      started.resolve()
+      await gate.promise
+      return created
+    })
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+    let sending!: Promise<void>
+    try {
+      act(() => {
+        sending = app.result.current.handleSendAgentMessage('', ownerId)
+      })
+      await started.promise
+      act(() => {
+        app.result.current.setWorkspaceTabs(state => ({
+          ...state,
+          tabs: state.tabs.filter(tab => tab.id !== blank.id),
+          activeTabId: null,
+        }))
+      })
+      expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+      await act(async () => {
+        gate.resolve()
+        await sending
+      })
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+      expect(app.result.current.activeChatId).toBeNull()
+      expect(getComposerDraft(null, AGENT, ownerId)).toBe('')
+    } finally {
+      gate.resolve()
+      if (sending) await sending
+    }
+  })
+
+  it('rejects Send from an unselected live blank sibling', async () => {
+    const { app, clerum } = await boot()
+    const first = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (first?.kind !== 'chat' || !first.draftOwnerId) throw new Error('Missing first blank owner')
+    const firstText = 'first blank input'
+    expect(setComposerDraft(null, firstText, AGENT, first.draftOwnerId)).toBe(true)
+    const oldSend = app.result.current.handleSendAgentMessage
+    act(() => app.result.current.openFilesSection(null))
+    await act(async () => {
+      app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false })
+    })
+    const second = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (second?.kind !== 'chat' || !second.draftOwnerId || second.id === first.id)
+      throw new Error('Missing second blank owner')
+    expect(setComposerDraft(null, 'second blank input', AGENT, second.draftOwnerId)).toBe(true)
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+    await act(async () => oldSend(firstText, first.draftOwnerId))
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    expect(getComposerDraft(null, AGENT, first.draftOwnerId)).toBe(firstText)
+    expect(getComposerDraft(null, AGENT, second.draftOwnerId)).toBe('second blank input')
+    await act(async () =>
+      app.result.current.handleSendAgentMessage('second blank input', second.draftOwnerId)
+    )
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].content).toBe('second blank input')
+  })
+
+  it('rejects an old blank Send after a saved chat is selected before render', async () => {
+    const { app, clerum } = await boot()
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+    const text = 'blank input before saved selection'
+    expect(setComposerDraft(null, text, AGENT, blank.draftOwnerId)).toBe(true)
+    await clerum.chat.create(AGENT, 'saved-selection')
+    const lastActive = deferred<void>()
+    clerum.chat.setLastActive.mockImplementationOnce(() => lastActive.promise)
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+    const staleSend = app.result.current.handleSendAgentMessage
+    let selecting!: Promise<void>
+    try {
+      await act(async () => {
+        selecting = app.result.current.handleSelectChat('saved-selection')
+        await staleSend(text, blank.draftOwnerId)
+      })
+      expect(clerum.chat.setLastActive).toHaveBeenCalled()
+      expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+      expect(getComposerDraft(null, AGENT, blank.draftOwnerId)).toBe(text)
+      await act(async () => {
+        lastActive.resolve()
+        await selecting
+      })
+      await waitFor(() => expect(app.result.current.activeChatId).toBe('saved-selection'))
+      await act(async () => {
+        await app.result.current.handleSendAgentMessage('saved chat control')
+      })
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: 'saved-selection',
+        content: 'saved chat control',
+      })
+    } finally {
+      lastActive.resolve()
+      await selecting
+    }
+  })
+
+  it('keeps the accepted first-send destination across scheduled creation and selection', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const firstResolved = new Set<string>()
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        const { app, clerum } = await boot()
+        const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+        if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+        const ownerId = blank.draftOwnerId
+        const exactText = '  scheduled first-send body  '
+        expect(setComposerDraft(null, exactText, AGENT, ownerId)).toBe(true)
+        const create = clerum.chat.create.getMockImplementation()
+        if (!create) throw new Error('Expected the real chat creation producer')
+        clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+          const created = await create(agentRef, chatId)
+          return scheduler.schedule(Promise.resolve(created), 'created chat')
+        })
+        const lastActive = clerum.chat.setLastActive.getMockImplementation()
+        const stage = clerum.chat.upsertMessages.getMockImplementation()
+        const subscribeActivity = clerum.rpc.subscribeHostActivity.getMockImplementation()
+        if (!lastActive || !stage || !subscribeActivity)
+          throw new Error('Expected the real chat storage and activity producers')
+        clerum.chat.setLastActive.mockImplementation(async (...args) => {
+          const result = await lastActive(...args)
+          return scheduler.schedule(Promise.resolve(result), 'last active')
+        })
+        let messageWrite = 0
+        clerum.chat.upsertMessages.mockImplementation(async (...args) => {
+          const writeNumber = ++messageWrite
+          const result = await stage(...args)
+          return scheduler.schedule(Promise.resolve(result), `message write ${writeNumber}`)
+        })
+        clerum.rpc.subscribeHostActivity.mockImplementation(async (...args) => {
+          const unsubscribe = await subscribeActivity(...args)
+          return scheduler.schedule(Promise.resolve(unsubscribe), 'activity subscription')
+        })
+        clerum.rpc.invokeHostMessage.mockImplementation(() =>
+          scheduler.schedule(Promise.resolve({ response: 'accepted' }), 'host response')
+        )
+        let sending!: Promise<void>
+        let sendFinished = false
+        act(() => {
+          sending = sendFromCurrentComposer(app, exactText)
+        })
+        void sending.then(() => {
+          sendFinished = true
+        })
+        await waitFor(() => expect(scheduler.count()).toBe(1))
+        const selecting = scheduler.schedule(Promise.resolve(), 'select agent-y').then(() => {
+          act(() => app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false }))
+        })
+        try {
+          for (let round = 0; round < 30 && (!sendFinished || scheduler.count() > 0); round += 1) {
+            if (scheduler.count() === 0) {
+              await waitFor(() => expect(sendFinished || scheduler.count() > 0).toBe(true))
+            }
+            await act(async () => {
+              if (scheduler.count() > 0) await scheduler.waitOne()
+            })
+          }
+          expect(sendFinished).toBe(true)
+          await act(async () => {
+            await selecting
+            await sending
+          })
+          await waitFor(() => expect(app.result.current.selectedAgent).toBe('agent-y'))
+          expect(clerum.chat.create).toHaveBeenCalledOnce()
+          expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+          const [agent, request] = clerum.rpc.invokeHostMessage.mock.calls[0]!
+          expect(agent).toBe(AGENT)
+          expect(request.content).toBe(exactText.trim())
+          expect(request.threadId).toBe(clerum.chat.create.mock.calls[0]?.[1])
+          expect(getComposerDraft(null, 'agent-y', ownerId)).toBe('')
+          const report = scheduler.report()
+          expect(report.every(entry => entry.status === 'resolved')).toBe(true)
+          expect(report.map(entry => entry.label)).toEqual(
+            expect.arrayContaining([
+              'created chat',
+              'select agent-y',
+              'last active',
+              'message write 1',
+              'activity subscription',
+              'host response',
+            ])
+          )
+          firstResolved.add(scheduler.report()[0]!.label)
+        } finally {
+          app.unmount()
+          cleanup()
+          resetComposerDraftStore()
+          uninstallMockClerum()
+          unmount = undefined
+        }
+      }),
+      { numRuns: 12, seed: 13301 }
+    )
+    expect(firstResolved).toEqual(new Set(['created chat', 'select agent-y']))
+  })
+
+  it('preserves the blank across scheduled Host verification and superseding selection', async () => {
+    const observed = new Set<string>()
+    const allowedOrders = new Set<string>()
+    await fc.assert(
+      fc.asyncProperty(
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        async (allow, supersede, verifyFirst) => {
+          const scheduler = fc.schedulerFor(supersede ? (verifyFirst ? [1, 2] : [2, 1]) : [1])
+          const { app, clerum } = await boot()
+          const denial = await ipcHostAccessDenied('rpc:listSessions')
+          clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
+            if (hostRef === 'agent-y') throw denial
+            return { items: [] }
+          })
+          act(() => app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false }))
+          await waitFor(() => expect(app.result.current.isHostAccessBlocked('agent-y')).toBe(true))
+          act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+          await waitFor(() => expect(app.result.current.selectedAgent).toBe(AGENT))
+          const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+          if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+          const ownerId = blank.draftOwnerId
+          const exactText = '  held verification @mention\nsecond line  '
+          expect(setComposerDraft(null, exactText, AGENT, ownerId)).toBe(true)
+          const revision = getComposerDraftRevision(null, AGENT, ownerId)
+          clerum.rpc.listSessions.mockImplementation(async (hostRef: string, _hosts, query) => {
+            if (hostRef === 'agent-y' && isFollowUpRead(query)) {
+              await scheduler.schedule(Promise.resolve(), 'verify agent-y')
+              if (!allow) throw denial
+            }
+            return { items: [] }
+          })
+          try {
+            act(() => app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false }))
+            await waitFor(() => expect(scheduler.count()).toBe(1))
+            expect(
+              clerum.rpc.listSessions.mock.calls.some(
+                ([hostRef, , query]) => hostRef === 'agent-y' && isFollowUpRead(query)
+              )
+            ).toBe(true)
+            if (supersede) scheduler.schedule(Promise.resolve(), 'select agent-x')
+            while (scheduler.count() > 0) {
+              await act(async () => {
+                await scheduler.waitOne()
+              })
+              const resolved = scheduler.report().filter(entry => entry.status === 'resolved')
+              const latest = resolved.at(-1)!.label
+              if (latest === 'select agent-x') {
+                act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+              }
+            }
+            const expectedAgent = supersede || !allow ? AGENT : 'agent-y'
+            await waitFor(() => expect(app.result.current.selectedAgent).toBe(expectedAgent))
+            expect(activeWorkspaceTab(app.result.current.workspaceTabs)?.draftOwnerId).toBe(ownerId)
+            expect(getComposerDraft(null, expectedAgent, ownerId)).toBe(exactText)
+            expect(getComposerDraftRevision(null, expectedAgent, ownerId)).toBe(revision)
+            expect(clerum.chat.create).not.toHaveBeenCalled()
+            expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+            observed.add(`${allow ? 'allow' : 'deny'}:${supersede ? 'supersede' : 'current'}`)
+            if (allow && supersede) allowedOrders.add(scheduler.report()[0]!.label)
+          } finally {
+            app.unmount()
+            cleanup()
+            resetComposerDraftStore()
+            uninstallMockClerum()
+            unmount = undefined
+          }
+        }
+      ),
+      { numRuns: 32, seed: 13304 }
+    )
+    expect(observed).toEqual(
+      new Set(['allow:current', 'deny:current', 'allow:supersede', 'deny:supersede'])
+    )
+    expect(allowedOrders).toEqual(new Set(['verify agent-y', 'select agent-x']))
+  }, 60_000)
+
+  it('does not return a rejected first send after its moved chat is deleted', async () => {
+    const { app, clerum } = await boot()
+    const otherChatId = await createChat(app)
+    expect(setComposerDraft(otherChatId, 'surviving chat draft', AGENT)).toBe(true)
+    act(() => app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+    await waitFor(() => expect(app.result.current.activeChatId).toBeNull())
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+    const acceptedText = 'first send whose saved chat is deleted'
+    expect(setComposerDraft(null, acceptedText, AGENT, blank.draftOwnerId)).toBe(true)
+    const { post, pendingSend } = await sendHeldAtPost(app, clerum, acceptedText)
+    const movedChatId = app.result.current.activeChatId
+    if (!movedChatId) throw new Error('The first send did not create a saved chat')
+    expect(movedChatId).not.toBe(otherChatId)
+    expect(getComposerDraft(movedChatId, AGENT)).toBe('')
+
+    const deletion = await app.result.current.captureChatDeleteFence(AGENT)
+    await act(async () => {
+      await app.result.current.handleDeleteChatForAgent(AGENT, movedChatId, deletion)
+    })
+    expect(clerum.chat.delete).toHaveBeenCalledOnce()
+    await act(async () => {
+      post.reject(await http401())
+      await pendingSend
+    })
+
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+    expect(getComposerDraft(movedChatId, AGENT)).toBe('')
+    const acceptedLateWrite = setComposerDraft(movedChatId, 'late write', AGENT)
+    expect(getComposerDraft(movedChatId, AGENT)).toBe('')
+    expect(acceptedLateWrite).toBe(false)
+    expect(getComposerDraft(otherChatId, AGENT)).toBe('surviving chat draft')
+    expect(setComposerDraft(otherChatId, 'valid later edit', AGENT)).toBe(true)
+    expect(getComposerDraft(otherChatId, AGENT)).toBe('valid later edit')
+  })
+
+  it('keeps a deleted moved draft empty across scheduled delete and rejection orderings', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    const firstResolved = new Set<string>()
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        const { app, clerum } = await boot()
+        const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+        if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+        const acceptedText = 'scheduled rejection and deletion'
+        expect(setComposerDraft(null, acceptedText, AGENT, blank.draftOwnerId)).toBe(true)
+        const { post, pendingSend } = await sendHeldAtPost(app, clerum, acceptedText)
+        const chatId = app.result.current.activeChatId
+        if (!chatId) throw new Error('The first send did not create a saved chat')
+        const deletion = await app.result.current.captureChatDeleteFence(AGENT)
+        const rejection = await http401()
+        scheduler.schedule(Promise.resolve(), 'delete')
+        scheduler.schedule(Promise.resolve(), 'reject')
+        let deleted = false
+        try {
+          for (let step = 0; step < 2; step += 1) {
+            await scheduler.waitOne()
+            const label = scheduler.report()[step]!.label
+            if (step === 0) firstResolved.add(label)
+            if (label === 'delete') {
+              await act(async () => {
+                await app.result.current.handleDeleteChatForAgent(AGENT, chatId, deletion)
+              })
+              deleted = true
+              expect(clerum.chat.delete).toHaveBeenCalledOnce()
+              expect(getComposerDraft(chatId, AGENT)).toBe('')
+            } else {
+              await act(async () => {
+                post.reject(rejection)
+                await pendingSend
+              })
+              expect(getComposerDraft(chatId, AGENT)).toBe(deleted ? '' : acceptedText)
+            }
+          }
+          expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+          expect(getComposerDraft(chatId, AGENT)).toBe('')
+          const acceptedLateInput = setComposerDraft(chatId, 'late input', AGENT)
+          expect(getComposerDraft(chatId, AGENT)).toBe('')
+          expect(acceptedLateInput).toBe(false)
+        } finally {
+          post.reject(rejection)
+          await pendingSend
+          app.unmount()
+          cleanup()
+          resetComposerDraftStore()
+          uninstallMockClerum()
+          unmount = undefined
+        }
+      }),
+      { numRuns: 12, seed: 13302 }
+    )
+    expect(firstResolved).toEqual(new Set(['delete', 'reject']))
+  })
+
+  it('matches a command journal for blank editing, navigation, sending and deletion', async () => {
+    vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+    type Agent = 'agent-x' | 'agent-y'
+    type Model = {
+      agent: Agent
+      text: string
+      revision: number
+      clock: number
+      sibling: { agent: Agent; text: string } | null
+      phase: 'blank' | 'pending' | 'saved' | 'deleted' | 'reset'
+      pending: { agent: Agent; text: string; revision: number; superseded: boolean } | null
+      hasSent: boolean
+      hasVerified: boolean
+    }
+    type DraftProps = { chatId: string | null; agent: Agent; ownerId: string }
+    type Real = {
+      app: App
+      clerum: MockClerum
+      ownerId: string
+      tabId: string
+      chatId: string | null
+      scheduler: fc.Scheduler
+      pendingSend: Promise<void> | null
+      siblingOwnerId: string | null
+      draft: ReturnType<typeof renderHook<ReturnType<typeof useComposerDraft>, DraftProps>>
+    }
+    type Cmd = fc.AsyncCommand<Model, Real>
+    const seen = new Set<string>()
+    const scheduledKinds = new Set<string>()
+    const latestSendOrders = new Set<string>()
+    const syncDraft = (model: Model, real: Real) => {
+      real.draft.rerender({ chatId: real.chatId, agent: model.agent, ownerId: real.ownerId })
+      expect(real.draft.result.current[0]).toBe(model.text)
+      expect(getComposerDraftRevision(real.chatId, model.agent, real.ownerId)).toBe(model.revision)
+      if (model.sibling && real.siblingOwnerId) {
+        expect(getComposerDraft(null, model.sibling.agent, real.siblingOwnerId)).toBe(
+          model.sibling.text
+        )
+      }
+    }
+    const settle = async (real: Real, operation: Promise<unknown>) => {
+      let finished = false
+      void operation.then(
+        () => {
+          finished = true
+        },
+        () => {
+          finished = true
+        }
+      )
+      for (let round = 0; round < 30 && (!finished || real.scheduler.count() > 0); round += 1) {
+        if (real.scheduler.count() === 0) {
+          await waitFor(() => expect(finished || real.scheduler.count() > 0).toBe(true))
+        }
+        await act(async () => {
+          if (real.scheduler.count() > 0) await real.scheduler.waitOne()
+        })
+      }
+      expect(finished).toBe(true)
+      await act(async () => {
+        await operation
+      })
+    }
+    const edit = (value: string): Cmd => ({
+      check: model => model.phase !== 'deleted' && model.phase !== 'reset',
+      async run(model, real) {
+        seen.add('edit')
+        if (model.phase === 'pending') seen.add('edit while held')
+        if (model.phase === 'pending' && model.text !== value) seen.add('changed edit while held')
+        let accepted = false
+        act(() => {
+          accepted = real.draft.result.current[1](value).accepted
+        })
+        expect(accepted).toBe(true)
+        if (model.text !== value) model.revision = ++model.clock
+        model.text = value
+        syncDraft(model, real)
+      },
+      toString: () => `edit(${JSON.stringify(value)})`,
+    })
+    const select = (agent: Agent): Cmd => ({
+      check: model => model.phase === 'blank' || model.phase === 'pending',
+      async run(model, real) {
+        seen.add('selection')
+        if (model.phase === 'pending') seen.add('selection while held')
+        if (model.phase === 'pending' && model.agent !== agent)
+          seen.add('different agent while held')
+        await act(async () => {
+          real.app.result.current.handleSelectChatAgent(agent, { selectLatest: false })
+        })
+        await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(agent))
+        expect(activeWorkspaceTab(real.app.result.current.workspaceTabs)?.draftOwnerId).toBe(
+          real.ownerId
+        )
+        model.agent = agent
+        if (model.pending) model.pending.superseded = true
+        syncDraft(model, real)
+      },
+      toString: () => `select(${agent})`,
+    })
+    const supersedeVerification: Cmd = {
+      check: model =>
+        model.phase === 'blank' && model.agent === AGENT && !model.hasSent && !model.hasVerified,
+      async run(model, real) {
+        seen.add('superseded host verification')
+        model.hasVerified = true
+        const denial = await ipcHostAccessDenied('rpc:listSessions')
+        const originalList = real.clerum.rpc.listSessions.getMockImplementation()
+        real.clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
+          if (hostRef === 'agent-y') throw denial
+          return { items: [] }
+        })
+        try {
+          act(() =>
+            real.app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false })
+          )
+          await waitFor(() =>
+            expect(real.app.result.current.isHostAccessBlocked('agent-y')).toBe(true)
+          )
+          act(() => real.app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+          await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(AGENT))
+          real.clerum.rpc.listSessions.mockImplementation(
+            async (hostRef: string, _hosts, query) => {
+              if (hostRef === 'agent-y' && isFollowUpRead(query))
+                await real.scheduler.schedule(Promise.resolve(), 'host-verification')
+              return { items: [] }
+            }
+          )
+          act(() =>
+            real.app.result.current.handleSelectChatAgent('agent-y', { selectLatest: false })
+          )
+          await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+          act(() => real.app.result.current.handleSelectChatAgent(AGENT, { selectLatest: false }))
+          await act(async () => real.scheduler.waitOne())
+          await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(AGENT))
+          expect(activeWorkspaceTab(real.app.result.current.workspaceTabs)?.draftOwnerId).toBe(
+            real.ownerId
+          )
+          syncDraft(model, real)
+        } finally {
+          if (originalList) real.clerum.rpc.listSessions.mockImplementation(originalList)
+        }
+      },
+      toString: () => 'supersede held host verification',
+    }
+    const latest: Cmd = {
+      check: model => model.phase === 'blank' && !model.hasSent,
+      async run(model, real) {
+        seen.add('latest open')
+        await edit('input before latest').run(model, real)
+        const target: Agent = model.agent === 'agent-x' ? 'agent-y' : 'agent-x'
+        const originalIndex = real.clerum.chat.getIndex.getMockImplementation()
+        real.clerum.chat.getIndex.mockImplementation((agentRef: string) =>
+          real.scheduler.schedule(real.clerum.readIndex(agentRef), 'latest-index')
+        )
+        try {
+          act(() => real.app.result.current.handleSelectChatAgent(target, { selectLatest: true }))
+          await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+          await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(target))
+          model.agent = target
+          syncDraft(model, real)
+          await edit('input while latest is held').run(model, real)
+          seen.add('input during latest open')
+          await act(async () => real.scheduler.waitOne())
+          expect(real.app.result.current.activeChatId).toBeNull()
+          expect(activeWorkspaceTab(real.app.result.current.workspaceTabs)?.draftOwnerId).toBe(
+            real.ownerId
+          )
+          model.agent = target
+          syncDraft(model, real)
+        } finally {
+          if (originalIndex) real.clerum.chat.getIndex.mockImplementation(originalIndex)
+        }
+      },
+      toString: () => 'open latest from empty catalog',
+    }
+    const layout: Cmd = {
+      check: model => (model.phase === 'blank' || model.phase === 'pending') && !model.hasSent,
+      async run(model, real) {
+        seen.add('layout')
+        if (model.phase === 'pending') seen.add('layout while held')
+        act(() => real.app.result.current.openFilesSection(null))
+        act(() => expect(real.app.result.current.selectWorkspaceTabById(real.tabId)).toBe(true))
+        await waitFor(() =>
+          expect(activeWorkspaceTab(real.app.result.current.workspaceTabs)?.draftOwnerId).toBe(
+            real.ownerId
+          )
+        )
+        if (model.pending) model.pending.superseded = true
+        syncDraft(model, real)
+      },
+      toString: () => 'files-and-return',
+    }
+    const clear: Cmd = {
+      check: model => model.phase !== 'deleted' && model.phase !== 'reset' && model.text !== '',
+      async run(model, real) {
+        seen.add('clear')
+        if (model.phase === 'pending') seen.add('clear while held')
+        act(() => expect(real.draft.result.current[1]('').accepted).toBe(true))
+        model.text = ''
+        model.revision = ++model.clock
+        syncDraft(model, real)
+      },
+      toString: () => 'clear',
+    }
+    const sendCommand: Cmd = {
+      check: model => model.phase === 'blank' && model.text.trim().length > 0,
+      async run(model, real) {
+        seen.add('send')
+        if (model.sibling) seen.add('send with sibling')
+        const capturedAgent = model.agent
+        const capturedText = model.text.trim()
+        const callsBefore = real.clerum.rpc.invokeHostMessage.mock.calls.length
+        let sending!: Promise<void>
+        act(() => {
+          sending = real.app.result.current.handleSendAgentMessage(model.text, real.ownerId)
+        })
+        await settle(real, sending)
+        expect(real.clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(callsBefore + 1)
+        const [agent, request] = real.clerum.rpc.invokeHostMessage.mock.calls.at(-1)!
+        expect(agent).toBe(capturedAgent)
+        expect(request.content).toBe(capturedText)
+        real.chatId = String(request.threadId ?? '')
+        expect(real.chatId).toBeTruthy()
+        expect(real.app.result.current.activeChatId).toBe(real.chatId)
+        model.text = ''
+        model.revision = ++model.clock
+        model.phase = 'saved'
+        model.hasSent = true
+        syncDraft(model, real)
+      },
+      toString: () => 'send',
+    }
+    const sendDuringLatest: Cmd = {
+      check: model => model.phase === 'blank' && !model.hasSent,
+      async run(model, real) {
+        seen.add('send during latest')
+        await edit('send while latest is held').run(model, real)
+        const target: Agent = model.agent === 'agent-x' ? 'agent-y' : 'agent-x'
+        const reportStart = real.scheduler.report().length
+        const originalIndex = real.clerum.chat.getIndex.getMockImplementation()
+        real.clerum.chat.getIndex.mockImplementation((agentRef: string) =>
+          real.scheduler.schedule(real.clerum.readIndex(agentRef), 'latest-index')
+        )
+        try {
+          act(() => real.app.result.current.handleSelectChatAgent(target, { selectLatest: true }))
+          await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+          await waitFor(() => expect(real.app.result.current.selectedAgent).toBe(target))
+          model.agent = target
+          syncDraft(model, real)
+          await sendCommand.run(model, real)
+          const order = real.scheduler
+            .report()
+            .slice(reportStart)
+            .filter(entry => entry.label === 'latest-index' || entry.label === 'create')
+            .map(entry => entry.label)
+          expect(order).toContain('latest-index')
+          expect(order).toContain('create')
+          latestSendOrders.add(order[0]!)
+        } finally {
+          if (originalIndex) real.clerum.chat.getIndex.mockImplementation(originalIndex)
+        }
+      },
+      toString: () => 'send while latest index is held',
+    }
+    const holdSend: Cmd = {
+      check: model => model.phase === 'blank' && model.text.trim().length > 0,
+      async run(model, real) {
+        seen.add('hold send')
+        model.pending = {
+          agent: model.agent,
+          text: model.text,
+          revision: model.revision,
+          superseded: false,
+        }
+        act(() => {
+          real.pendingSend = real.app.result.current.handleSendAgentMessage(
+            model.text,
+            real.ownerId
+          )
+        })
+        await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+        model.phase = 'pending'
+      },
+      toString: () => 'hold send at creation',
+    }
+    const releaseSend: Cmd = {
+      check: model => model.phase === 'pending',
+      async run(model, real) {
+        seen.add('release send')
+        const pending = model.pending!
+        await settle(real, real.pendingSend!)
+        const [agent, request] = real.clerum.rpc.invokeHostMessage.mock.calls.at(-1)!
+        expect(agent).toBe(pending.agent)
+        expect(request.content).toBe(pending.text.trim())
+        expect(request.threadId).toBeTruthy()
+        const unchanged = model.revision === pending.revision
+        if (!pending.superseded && !unchanged) seen.add('changed origin without supersession')
+        if (!pending.superseded && unchanged) {
+          real.chatId = String(request.threadId)
+          model.phase = 'saved'
+          expect(real.app.result.current.activeChatId).toBe(real.chatId)
+        } else {
+          model.phase = 'blank'
+          expect(real.app.result.current.activeChatId).toBeNull()
+        }
+        if (unchanged) {
+          model.text = ''
+          model.revision = ++model.clock
+        }
+        model.pending = null
+        model.hasSent = true
+        real.pendingSend = null
+        syncDraft(model, real)
+      },
+      toString: () => 'release held send',
+    }
+    const remove: Cmd = {
+      check: model => model.phase === 'saved',
+      async run(model, real) {
+        seen.add('delete')
+        const chatId = real.chatId!
+        const staleWriter = real.draft.result.current[1]
+        const deletion = await real.app.result.current.captureChatDeleteFence(model.agent)
+        let deleting!: Promise<unknown>
+        act(() => {
+          deleting = real.app.result.current.handleDeleteChatForAgent(model.agent, chatId, deletion)
+        })
+        await settle(real, deleting)
+        expect(real.clerum.chat.delete).toHaveBeenCalled()
+        let staleAccepted = true
+        act(() => {
+          staleAccepted = staleWriter('obsolete input').accepted
+        })
+        expect(getComposerDraft(chatId, model.agent)).toBe('')
+        expect(staleAccepted).toBe(false)
+        if (model.sibling && real.siblingOwnerId) {
+          seen.add('delete with sibling')
+          expect(getComposerDraft(null, model.sibling.agent, real.siblingOwnerId)).toBe(
+            model.sibling.text
+          )
+        }
+        model.phase = 'deleted'
+        model.text = ''
+      },
+      toString: () => 'delete',
+    }
+    const editDuringHeldSend: Cmd = {
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        await edit('captured before hold').run(model, real)
+        await holdSend.run(model, real)
+        await edit('newer while held').run(model, real)
+        await releaseSend.run(model, real)
+      },
+      toString: () => 'edit, hold send, edit, release',
+    }
+    const selectDuringHeldSend: Cmd = {
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        await edit('captured before selection').run(model, real)
+        await holdSend.run(model, real)
+        await select(model.agent === 'agent-x' ? 'agent-y' : 'agent-x').run(model, real)
+        await releaseSend.run(model, real)
+      },
+      toString: () => 'edit, hold send, select another agent, release',
+    }
+    const addSibling: Cmd = {
+      check: model => model.phase === 'blank' && !model.hasSent && model.sibling === null,
+      async run(model, real) {
+        seen.add('sibling')
+        act(() => real.app.result.current.openFilesSection(null))
+        await act(async () => {
+          real.app.result.current.handleSelectChatAgent(model.agent, { selectLatest: false })
+        })
+        const sibling = activeWorkspaceTab(real.app.result.current.workspaceTabs)
+        if (sibling?.kind !== 'chat' || !sibling.draftOwnerId || sibling.id === real.tabId)
+          throw new Error('The second blank owner was not created')
+        real.siblingOwnerId = sibling.draftOwnerId
+        real.draft.rerender({ chatId: null, agent: model.agent, ownerId: sibling.draftOwnerId })
+        act(() => expect(real.draft.result.current[1]('sibling draft').accepted).toBe(true))
+        model.clock += 1
+        model.sibling = { agent: model.agent, text: 'sibling draft' }
+        act(() => expect(real.app.result.current.selectWorkspaceTabById(real.tabId)).toBe(true))
+        await waitFor(() =>
+          expect(activeWorkspaceTab(real.app.result.current.workspaceTabs)?.draftOwnerId).toBe(
+            real.ownerId
+          )
+        )
+        syncDraft(model, real)
+      },
+      toString: () => 'create and edit a sibling, then return',
+    }
+    const siblingSendDelete: Cmd = {
+      check: model => model.phase === 'blank' && !model.hasSent && model.sibling === null,
+      async run(model, real) {
+        await addSibling.run(model, real)
+        await edit('origin with sibling').run(model, real)
+        await sendCommand.run(model, real)
+        await remove.run(model, real)
+      },
+      toString: () => 'edit sibling, send origin, delete origin',
+    }
+    const signOut: Cmd = {
+      check: model =>
+        model.phase === 'blank' || model.phase === 'pending' || model.phase === 'saved',
+      async run(model, real) {
+        seen.add('sign out')
+        const pendingSend = real.pendingSend
+        const postsBefore = real.clerum.rpc.invokeHostMessage.mock.calls.length
+        const staleWriter = real.draft.result.current[1]
+        await act(async () => real.app.result.current.handleLogout())
+        await waitFor(() => expect(real.app.result.current.isAuthenticated).toBe(false))
+        if (pendingSend) {
+          seen.add('sign out during held send')
+          await settle(real, pendingSend)
+          expect(real.clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(postsBefore)
+          real.pendingSend = null
+          model.pending = null
+        }
+        let staleAccepted = true
+        act(() => {
+          staleAccepted = staleWriter('old principal input').accepted
+        })
+        expect(getComposerDraft(real.chatId, model.agent, real.ownerId)).toBe('')
+        expect(staleAccepted).toBe(false)
+        if (model.sibling && real.siblingOwnerId) {
+          seen.add('sign out with sibling')
+          expect(getComposerDraft(null, model.sibling.agent, real.siblingOwnerId)).toBe('')
+        }
+        model.phase = 'reset'
+        model.text = ''
+      },
+      toString: () => 'sign out and reject old writers',
+    }
+    const siblingSignOut: Cmd = {
+      check: model => model.phase === 'blank' && !model.hasSent && model.sibling === null,
+      async run(model, real) {
+        await addSibling.run(model, real)
+        await edit('principal draft').run(model, real)
+        await signOut.run(model, real)
+      },
+      toString: () => 'edit sibling and origin, then sign out',
+    }
+    const heldSendSignOut: Cmd = {
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        await edit('held through sign out').run(model, real)
+        await clear.run(model, real)
+        await edit('held through sign out').run(model, real)
+        await holdSend.run(model, real)
+        await signOut.run(model, real)
+      },
+      toString: () => 'hold first send, sign out, release create',
+    }
+    const command = fc.oneof(
+      fc.constantFrom('first', '  spaced @mention  ', '').map(edit),
+      fc.constantFrom<Agent>('agent-x', 'agent-y').map(select),
+      fc.constant(layout),
+      fc.constant(latest),
+      fc.constant(supersedeVerification),
+      fc.constant(clear),
+      fc.constant(sendCommand),
+      fc.constant(sendDuringLatest),
+      fc.constant(holdSend),
+      fc.constant(releaseSend),
+      fc.constant(editDuringHeldSend),
+      fc.constant(selectDuringHeldSend),
+      fc.constant(addSibling),
+      fc.constant(siblingSendDelete),
+      fc.constant(signOut),
+      fc.constant(siblingSignOut),
+      fc.constant(heldSendSignOut),
+      fc.constant(remove)
+    )
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.commands([command], { maxCommands: 12 }),
+        async (scheduler, commands) => {
+          const { app, clerum, handle } = await boot()
+          const signedInState = handle.getSessionState.getMockImplementation()! as () => Promise<{
+            authenticated: boolean
+            me: unknown | null
+          }>
+          let signedIn = true
+          handle.getSessionState.mockImplementation(async () =>
+            signedIn ? signedInState() : { authenticated: false, me: null }
+          )
+          handle.logout.mockImplementation(async () => {
+            signedIn = false
+            return { ok: true, sessionGeneration: 2 }
+          })
+          const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+          if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+          const create = clerum.chat.create.getMockImplementation()!
+          const lastActive = clerum.chat.setLastActive.getMockImplementation()!
+          const stage = clerum.chat.upsertMessages.getMockImplementation()!
+          const removeChat = clerum.chat.delete.getMockImplementation()!
+          const subscribe = clerum.rpc.subscribeHostActivity.getMockImplementation()!
+          clerum.chat.create.mockImplementation(async (...args) =>
+            scheduler.schedule(create(...args), 'create')
+          )
+          clerum.chat.setLastActive.mockImplementation(async (...args) =>
+            scheduler.schedule(lastActive(...args), 'last-active')
+          )
+          clerum.chat.upsertMessages.mockImplementation(async (...args) =>
+            scheduler.schedule(stage(...args), 'message-write')
+          )
+          clerum.chat.delete.mockImplementation(async (...args) =>
+            scheduler.schedule(removeChat(...args), 'delete')
+          )
+          clerum.rpc.subscribeHostActivity.mockImplementation(async (...args) =>
+            scheduler.schedule(subscribe(...args), 'activity')
+          )
+          clerum.rpc.invokeHostMessage.mockImplementation(() =>
+            scheduler.schedule(Promise.resolve({ response: 'accepted' }), 'post')
+          )
+          const ownerId = blank.draftOwnerId
+          const draft = renderHook(
+            ({ chatId, agent, ownerId }: DraftProps) => useComposerDraft(chatId, agent, ownerId),
+            { initialProps: { chatId: null, agent: 'agent-x', ownerId } as DraftProps }
+          )
+          const model: Model = {
+            agent: 'agent-x',
+            text: '',
+            revision: 0,
+            clock: 0,
+            sibling: null,
+            phase: 'blank',
+            pending: null,
+            hasSent: false,
+            hasVerified: false,
+          }
+          const real: Real = {
+            app,
+            clerum,
+            ownerId,
+            tabId: blank.id,
+            chatId: null,
+            scheduler,
+            pendingSend: null,
+            siblingOwnerId: null,
+            draft,
+          }
+          try {
+            await fc.asyncModelRun(() => ({ model, real }), commands)
+            if (model.phase === 'pending') await releaseSend.run(model, real)
+            await settle(real, Promise.resolve())
+            if (model.phase !== 'deleted' && model.phase !== 'reset') syncDraft(model, real)
+            for (const entry of scheduler.report()) {
+              expect(entry.status).toBe('resolved')
+              scheduledKinds.add(entry.label)
+            }
+          } finally {
+            draft.unmount()
+            app.unmount()
+            cleanup()
+            resetComposerDraftStore()
+            uninstallMockClerum()
+            unmount = undefined
+          }
+        }
+      ),
+      { numRuns: 80, seed: 13303 }
+    )
+    for (const kind of [
+      'edit',
+      'layout',
+      'selection',
+      'superseded host verification',
+      'latest open',
+      'input during latest open',
+      'send during latest',
+      'clear',
+      'send',
+      'hold send',
+      'release send',
+      'delete',
+      'sibling',
+      'send with sibling',
+      'delete with sibling',
+      'sign out',
+      'sign out with sibling',
+      'sign out during held send',
+      'edit while held',
+      'selection while held',
+      'changed edit while held',
+      'different agent while held',
+      'changed origin without supersession',
+    ]) {
+      expect(seen.has(kind), `generated command was exercised: ${kind}`).toBe(true)
+    }
+    expect(latestSendOrders).toEqual(new Set(['latest-index', 'create']))
+    expect(scheduledKinds).toEqual(
+      new Set([
+        'create',
+        'last-active',
+        'message-write',
+        'delete',
+        'activity',
+        'post',
+        'host-verification',
+        'latest-index',
+      ])
+    )
+  }, 60_000)
+
   it('a removal the store refuses fails loud and keeps the turn, also through a later reconcile', async () => {
     const { app, clerum } = await boot()
     const chatId = await createChatWithServerTurn(app, clerum)
@@ -873,6 +2089,60 @@ describe('useAppController: a send the server rejects', () => {
     expect(clerum.chat.replaceMessages.mock.calls.length).toBeGreaterThan(replaceCallsBefore)
     expect.soft(visibleUserTurns(app, text), 'visible turn after the reconcile').toHaveLength(1)
   })
+
+  it.each(['last-active', 'stage'] as const)(
+    'does not resurrect a deleted first-send draft after held %s completes',
+    async boundary => {
+      vi.spyOn(HTMLMediaElement.prototype, 'play').mockResolvedValue()
+      const { app, clerum } = await boot()
+      const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+      if (blank?.kind !== 'chat' || !blank.draftOwnerId) throw new Error('Missing blank owner')
+      const text = 'captured before deletion'
+      expect(setComposerDraft(null, text, AGENT, blank.draftOwnerId)).toBe(true)
+      const gate = deferred<void>()
+      const entered = deferred<void>()
+      if (boundary === 'last-active') {
+        clerum.chat.setLastActive.mockImplementationOnce(async () => {
+          entered.resolve()
+          await gate.promise
+        })
+      } else {
+        const originalStage = clerum.chat.upsertMessages.getMockImplementation()!
+        clerum.chat.upsertMessages.mockImplementationOnce(async (...args) => {
+          entered.resolve()
+          await gate.promise
+          return originalStage(...args)
+        })
+      }
+      let sending!: Promise<void>
+      try {
+        act(() => {
+          sending = app.result.current.handleSendAgentMessage(text, blank.draftOwnerId)
+        })
+        await entered.promise
+        expect(clerum.chat.create).toHaveBeenCalledOnce()
+        if (boundary === 'last-active') expect(clerum.chat.setLastActive).toHaveBeenCalled()
+        else expect(clerum.chat.upsertMessages).toHaveBeenCalled()
+        const chatId = String(clerum.chat.create.mock.calls[0]?.[1] ?? '')
+        expect(chatId).toBeTruthy()
+        const fence = await app.result.current.captureChatDeleteFence(AGENT)
+        await act(async () => {
+          await app.result.current.handleDeleteChatForAgent(AGENT, chatId, fence)
+        })
+        expect(clerum.chat.delete).toHaveBeenCalledOnce()
+        await act(async () => {
+          gate.resolve()
+          await sending
+        })
+        expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+        expect(getComposerDraft(chatId, AGENT)).toBe('')
+        expect(setComposerDraft(chatId, 'late deleted input', AGENT)).toBe(false)
+      } finally {
+        gate.resolve()
+        if (sending) await sending
+      }
+    }
+  )
 
   it('a loss of access answered after the chat was deleted', async () => {
     const { app, clerum } = await boot()
@@ -937,7 +2207,7 @@ describe('useAppController: a send the server rejects', () => {
       clerum.rpc.subscribeHostActivity.mockImplementationOnce(() => activity.promise)
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage('text deleted before the POST')
+        pendingSend = sendFromCurrentComposer(app, 'text deleted before the POST')
       })
       await waitFor(() =>
         expect(clerum.rpc.subscribeHostActivity.mock.calls.length).toBeGreaterThan(
@@ -1064,7 +2334,7 @@ describe('useAppController: a send the server rejects', () => {
       clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await http401())
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage(text)
+        pendingSend = sendFromCurrentComposer(app, text)
       })
       await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledTimes(1))
       await act(async () => app.result.current.handleLogout())
@@ -1095,7 +2365,7 @@ describe('useAppController: a send the server rejects', () => {
       )
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage(text)
+        pendingSend = sendFromCurrentComposer(app, text)
       })
       await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledTimes(1))
       const draftBeforeSwitch = getComposerDraft(chatId, AGENT)
@@ -1140,7 +2410,7 @@ describe('useAppController: a send the server rejects', () => {
       clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await http401())
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage(text)
+        pendingSend = sendFromCurrentComposer(app, text)
       })
       await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledTimes(1))
       await act(async () => app.result.current.handleLogout())
@@ -1380,7 +2650,7 @@ describe('useAppController: a send the server rejects', () => {
     )
     let pendingSend!: Promise<void>
     act(() => {
-      pendingSend = app.result.current.handleSendAgentMessage(text)
+      pendingSend = sendFromCurrentComposer(app, text)
     })
     await waitFor(() =>
       expect(clerum.rpc.listSessions.mock.calls.some(([, , query]) => isFollowUpRead(query))).toBe(
@@ -1452,7 +2722,7 @@ describe('useAppController: a send the server rejects', () => {
       clerum.rpc.subscribeHostActivity.mockImplementationOnce(() => activity.promise)
       let pendingSend!: Promise<void>
       act(() => {
-        pendingSend = app.result.current.handleSendAgentMessage(text)
+        pendingSend = sendFromCurrentComposer(app, text)
       })
       await waitFor(() =>
         expect(clerum.rpc.subscribeHostActivity.mock.calls.length).toBeGreaterThan(
@@ -1686,7 +2956,7 @@ describe('useAppController: a send the server rejects', () => {
     )
     let pendingSend!: Promise<void>
     act(() => {
-      pendingSend = app.result.current.handleSendAgentMessage(text)
+      pendingSend = sendFromCurrentComposer(app, text)
     })
     await waitFor(() =>
       expect(clerum.rpc.listSessions.mock.calls.some(([, , query]) => isFollowUpRead(query))).toBe(

@@ -199,6 +199,8 @@ afterEach(() => {
     failedAgentSend: null,
     activeChatId: null,
     workspaceChatTabId: null,
+    composerDraftOwnerId: null,
+    requiresWorkspaceDraftOwner: false,
     activeMessageCount: 0,
     composerFocusRequestId: 0,
   })
@@ -229,6 +231,19 @@ describe.each([
   ['inline new-chat', true],
   ['docked conversation', false],
 ])('ComposerPanel %s', (_name, inline) => {
+  it('disables editing and Send while a feature blank has no exact workspace owner', () => {
+    composerState.requiresWorkspaceDraftOwner = true
+    const setDraft = vi.spyOn(draftState, 'set')
+    render(<ComposerPanel inline={inline} />)
+
+    expect((screen.getByTestId('chat-input') as HTMLTextAreaElement).disabled).toBe(true)
+    expect((screen.getByTestId('send-button') as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.keyDown(screen.getByTestId('chat-input'), { key: 'Enter', code: 'Enter' })
+    fireEvent.click(screen.getByTestId('send-button'))
+    expect(actionsMock.handleSendAgentMessage).not.toHaveBeenCalled()
+    expect(setDraft).not.toHaveBeenCalled()
+  })
+
   it('grows, caps scrolling, and shrinks its text viewport without covering it with actions', () => {
     const { container, rerender } = render(<ComposerPanel inline={inline} />)
     const textarea = screen.getByTestId('chat-input') as HTMLTextAreaElement

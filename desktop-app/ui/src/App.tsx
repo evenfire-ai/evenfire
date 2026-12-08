@@ -68,7 +68,10 @@ import { useWindowFocusBridge } from '@hooks/useWindowFocusBridge'
 import { createChatLinkActivation } from '@lib/chatLinkActivation'
 import type { ChatLocalMatch } from '@lib/chatLocalSearch'
 import { buildLoadedChatSemanticModels } from '@lib/chatMessageSemantics'
-import { releaseComposerDraftForWorkspaceTab } from '@lib/composerDraftStore'
+import {
+  hasComposerDraftForWorkspaceOwner,
+  releaseComposerDraftForWorkspaceTab,
+} from '@lib/composerDraftStore'
 import { findConversationEntry, openConversationTitle } from '@lib/conversationEntry'
 import type { Launch, LaunchId, LaunchOutcome } from '@lib/embedOwnership.types'
 import { createEmbedOwnershipMachine } from '@lib/embedOwnershipMachine'
@@ -286,6 +289,16 @@ function DesktopUpdateRequiredDialog({
         ) : null}
       </section>
     </div>
+  )
+}
+
+function isSameWorkspaceTabForGesture(visible: WorkspaceTab, live: WorkspaceTab): boolean {
+  if (visible.id !== live.id || visible.kind !== live.kind) return false
+  if (visible.kind !== 'chat') return true
+  return (
+    visible.draftOwnerId === live.draftOwnerId &&
+    visible.chat?.chatId === live.chat?.chatId &&
+    (visible.chat?.chatId == null || visible.chat.agentRef === live.chat?.agentRef)
   )
 }
 
@@ -783,7 +796,12 @@ export function App() {
                   keepNavItem: true,
                   ...navigationIntentOption,
                 }
-              : { selectLatest: false, keepNavItem: true, ...navigationIntentOption }
+              : {
+                  selectLatest: false,
+                  keepNavItem: true,
+                  workspaceTabId: tab.id,
+                  ...navigationIntentOption,
+                }
           )
         }
         return
@@ -814,8 +832,9 @@ export function App() {
   // then reveal its content.
   const handleSelectWorkspaceTab = React.useCallback(
     (id: string) => {
-      const tab = workspaceTabsRef.current.tabs.find(candidate => candidate.id === id)
-      if (!tab) return
+      const visible = workspaceTabsRef.current.tabs.find(candidate => candidate.id === id)
+      const tab = vm.getWorkspaceTabs().tabs.find(candidate => candidate.id === id)
+      if (!visible || !tab || !isSameWorkspaceTabForGesture(visible, tab)) return
       vm.beginUserNavigationIntent()
       // Re-clicking the active app tab relaunches it only when its view is gone;
       // a live view is left as it is (Refresh is the explicit reload).
@@ -825,31 +844,36 @@ export function App() {
         ACTIVE_TAB_LAUNCH
       )
     },
-    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent]
+    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
   )
 
   // Drawer switcher selection: reveal the chat IN the drawer (keepNavItem), never
   // stealing focus from the active app tab.
   const handleSelectDrawerChatTab = React.useCallback(
     (id: string) => {
-      const tab = workspaceTabsRef.current.tabs.find(
+      const visible = workspaceTabsRef.current.tabs.find(
         candidate => candidate.id === id && candidate.kind === 'chat'
       )
-      if (tab) {
+      const tab = vm.getWorkspaceTabs().tabs.find(candidate => candidate.id === id)
+      if (visible && tab && isSameWorkspaceTabForGesture(visible, tab)) {
         vm.beginUserNavigationIntent()
         revealWorkspaceTab(tab, true, true)
       }
     },
-    [revealWorkspaceTab, vm.beginUserNavigationIntent]
+    [revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
   )
 
   const handleCloseWorkspaceTab = React.useCallback(
     (id: string) => {
-      const current = workspaceTabsRef.current
+      const visibleTab = workspaceTabsRef.current.tabs.find(tab => tab.id === id)
+      const current = vm.getWorkspaceTabs()
+      const closingTab = current.tabs.find(tab => tab.id === id)
+      if (!visibleTab || !closingTab || !isSameWorkspaceTabForGesture(visibleTab, closingTab))
+        return
       const wasActive = current.activeTabId === id
       const projected = closeWorkspaceTab(current, id)
       if (projected === current) return
-      releaseComposerDraftForWorkspaceTab(id)
+      releaseComposerDraftForWorkspaceTab(closingTab.draftOwnerId ?? id)
       if (wasActive || activeGfsDeepLinkRef.current?.ownerTabId === id) {
         vm.beginUserNavigationIntent()
       }
@@ -863,7 +887,7 @@ export function App() {
         ACTIVATED_TAB_LAUNCH
       )
     },
-    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent]
+    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
   )
 
   // Session-only strip reorder (drag & drop / keyboard). It never changes the
@@ -876,7 +900,8 @@ export function App() {
   )
 
   const handleNewWorkspaceChatTab = React.useCallback(() => {
-    const sourceTab = vm.activeWorkspaceTab
+    const liveWorkspaceTabs = vm.getWorkspaceTabs()
+    const sourceTab = activeWorkspaceTab(liveWorkspaceTabs)
     const agentRef = vm.selectedAgent
     vm.beginUserNavigationIntent()
     const sourceHasResource = Boolean(
@@ -885,12 +910,14 @@ export function App() {
     )
     if (sourceHasResource) {
       const destination = prepareNewChatWorkspaceTab(
-        workspaceTabsRef.current,
+        liveWorkspaceTabs,
         nextChatTabId(),
         agentRef,
-        chatDrawerDivertableRef.current
+        chatDrawerDivertableRef.current,
+        undefined,
+        hasComposerDraftForWorkspaceOwner
       )
-      if (prefillNewConversationWithGfsResource(sourceTab, agentRef, destination.tabId)) {
+      if (prefillNewConversationWithGfsResource(sourceTab, agentRef, destination.draftOwnerId)) {
         workspaceTabsRef.current = destination.state
         setWorkspaceTabs(destination.state)
       }
@@ -929,6 +956,7 @@ export function App() {
     nextChatTabId,
     setWorkspaceTabs,
     vm.clearAppsPicker,
+    vm.getWorkspaceTabs,
     vm.beginUserNavigationIntent,
     vm.activeWorkspaceTab,
     vm.handleSelectChatAgent,
@@ -981,6 +1009,12 @@ export function App() {
         selectLatest: false,
         keepNavItem: true,
       })
+    } else if (lastChatTab?.chat?.agentRef && !lastChatTab.chat.chatId) {
+      vm.handleSelectChatAgent(lastChatTab.chat.agentRef, {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: lastChatTab.id,
+      })
     } else if (vm.selectedAgent) {
       // Re-reveal the current drawer chat in place.
       vm.handleSelectChatAgent(vm.selectedAgent, {
@@ -993,8 +1027,9 @@ export function App() {
   }, [vm.activeChatId, vm.handleSelectChatAgent, vm.lastActiveChatTabId, vm.selectedAgent])
 
   const closeChatDrawer = React.useCallback(() => {
+    vm.invalidateComposerViewIntent?.()
     setChatDrawerOpen(false)
-  }, [])
+  }, [vm.invalidateComposerViewIntent])
 
   const toggleChatDrawer = React.useCallback(() => {
     if (chatDrawerVisibleRef.current) {
@@ -1145,6 +1180,13 @@ export function App() {
   // observing the re-widen, turning "suppressed" into "never returns".
   const chatDrawerDivertable = drawerAvailable && !chatDrawerResize.panelTooNarrow
   chatDrawerVisibleRef.current = chatDrawerVisible
+  const previousChatDrawerVisibleRef = React.useRef(chatDrawerVisible)
+  React.useLayoutEffect(() => {
+    if (previousChatDrawerVisibleRef.current && !chatDrawerVisible) {
+      vm.invalidateComposerViewIntent?.()
+    }
+    previousChatDrawerVisibleRef.current = chatDrawerVisible
+  }, [chatDrawerVisible, vm.invalidateComposerViewIntent])
   chatDrawerDivertableRef.current = chatDrawerDivertable
   // Effective ready gate (§A2): app tabs wait for the embed's bounds ack
   // (`chatDrawerReady`, flipped by handleSandboxUiBoundsApplied); DOM tabs are
@@ -2981,6 +3023,14 @@ export function App() {
   // in sync. `reconcileWorkspaceChatTab` is idempotent (returns the same
   // reference when already aligned), so this never ping-pongs with the reveal
   // paths and never drives a chat switch itself.
+  const lastChatReconciliationRef = React.useRef<{
+    workspace: typeof workspaceTabs
+    agentRef: string
+    chatId: string | null
+    title: string | undefined
+    navItem: typeof vm.navItem
+    drawerVisible: boolean
+  } | null>(null)
   React.useEffect(() => {
     if ((vm.navItem !== DESKTOP_ROUTES.chat && !chatDrawerVisible) || !vm.selectedAgent) return
     const active = {
@@ -2993,23 +3043,75 @@ export function App() {
         vm.activeChatId
       )?.title,
     }
+    const previous = lastChatReconciliationRef.current
+    if (
+      previous?.workspace === workspaceTabs &&
+      previous.agentRef === active.agentRef &&
+      previous.chatId === active.chatId &&
+      previous.title === active.title &&
+      previous.navItem === vm.navItem &&
+      previous.drawerVisible === chatDrawerVisible
+    )
+      return
     const id = nextChatTabId()
     setWorkspaceTabs(state => {
-      const reconciled = reconcileWorkspaceChatTab(state, active, id)
-      if (reconciled === state) return state
+      if (
+        state !== workspaceTabs ||
+        !vm.isNavigationIntentCurrent(vm.navigationIntentSequence) ||
+        !vm.isChatProjectionCurrent(active.agentRef, active.chatId)
+      ) {
+        return state
+      }
+      const currentActive = activeWorkspaceTab(state)
+      const addressedBlank =
+        currentActive?.kind === 'chat' && currentActive.chat?.chatId === null
+          ? currentActive
+          : chatDrawerVisible
+            ? state.tabs.find(
+                tab =>
+                  tab.id === vm.lastActiveChatTabId &&
+                  tab.kind === 'chat' &&
+                  tab.chat?.chatId === null
+              )
+            : undefined
+      if (
+        active.chatId === null &&
+        addressedBlank?.draftOwnerId &&
+        addressedBlank.chat?.agentRef != null &&
+        addressedBlank.chat.agentRef !== active.agentRef
+      )
+        return state
+      const reconciled = reconcileWorkspaceChatTab(
+        state,
+        active,
+        id,
+        hasComposerDraftForWorkspaceOwner
+      )
       // Drawer mode: the active tab is the app tab. Keep the chat tab reconcile
       // created/aligned (so the switcher lists it) but DON'T let it steal the
       // active slot — activating a chat tab would flip navItem to chat and tear
       // the embed down.
-      const current = activeWorkspaceTab(state)
-      if (current && current.kind !== 'chat') {
+      if (currentActive && currentActive.kind !== 'chat') {
         // Drawer mode: keep the app tab active. When reconcile only moved
-        // `activeTabId` (the tab list is unchanged), return `state` unchanged so
-        // the idempotent same-reference bail this effect relies on still holds —
-        // rebuilding an equal object would force one extra render per change.
-        return reconciled.tabs === state.tabs
-          ? state
-          : { tabs: reconciled.tabs, activeTabId: state.activeTabId }
+        // `activeTabId` (so the tab list is unchanged), preserve the exact state
+        // reference so this effect remains idempotent.
+        const result =
+          reconciled.tabs === state.tabs
+            ? state
+            : { tabs: reconciled.tabs, activeTabId: state.activeTabId }
+        lastChatReconciliationRef.current = {
+          workspace: result,
+          ...active,
+          navItem: vm.navItem,
+          drawerVisible: chatDrawerVisible,
+        }
+        return result
+      }
+      lastChatReconciliationRef.current = {
+        workspace: reconciled,
+        ...active,
+        navItem: vm.navItem,
+        drawerVisible: chatDrawerVisible,
       }
       return reconciled
     })
@@ -3017,10 +3119,15 @@ export function App() {
     chatDrawerVisible,
     nextChatTabId,
     setWorkspaceTabs,
+    workspaceTabs,
     vm.activeChatId,
     vm.chatList,
     vm.latestChatSessions,
     vm.navItem,
+    vm.navigationIntentSequence,
+    vm.isNavigationIntentCurrent,
+    vm.isChatProjectionCurrent,
+    vm.lastActiveChatTabId,
     vm.selectedAgent,
   ])
 
@@ -3114,8 +3221,14 @@ export function App() {
       }
       const command = getDesktopCommand(commandId)
       if (origin !== 'palette' && hasBlockingDesktopDialog()) return
-      const state = workspaceTabsRef.current
-      if (!isDesktopCommandEligible(command, desktopCommandContext)) return
+      const state = vm.getWorkspaceTabs()
+      if (
+        !isDesktopCommandEligible(command, {
+          ...desktopCommandContext,
+          tabCount: state.tabs.length,
+        })
+      )
+        return
       // Universal tab commands: activate a tab then reveal its content (chat load
       // / app relaunch / DOM route). `tabs.*` cycle over ALL tabs; `chat.*` are
       // chat-specific.
@@ -3302,6 +3415,7 @@ export function App() {
       vm.handleLogout,
       vm.handleSelectChatAgent,
       vm.beginUserNavigationIntent,
+      vm.getWorkspaceTabs,
       vm.isAuthenticated,
       vm.navItem,
       vm.selectedAgent,
@@ -3727,20 +3841,38 @@ export function App() {
   }, [])
 
   const activeWorkspaceTabForComposer = activeWorkspaceTab(workspaceTabs)
-  const composerWorkspaceChatTabId = chatDrawerVisible
+  const drawerComposerTab = chatDrawerVisible
     ? (workspaceTabs.tabs.find(
+        tab =>
+          tab.id === vm.lastActiveChatTabId &&
+          tab.kind === 'chat' &&
+          (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
+          (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
+      ) ??
+      workspaceTabs.tabs.find(
         tab =>
           tab.kind === 'chat' &&
           (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
           (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
-      )?.id ?? null)
+      ))
+    : undefined
+  const composerWorkspaceChatTabId = chatDrawerVisible
+    ? (drawerComposerTab?.id ?? null)
     : activeWorkspaceTabForComposer?.kind === 'chat'
       ? activeWorkspaceTabForComposer.id
+      : null
+  const composerDraftOwnerId = chatDrawerVisible
+    ? (drawerComposerTab?.draftOwnerId ?? null)
+    : activeWorkspaceTabForComposer?.kind === 'chat'
+      ? (activeWorkspaceTabForComposer.draftOwnerId ?? null)
       : null
   const chatComposerStateValue = React.useMemo(
     () => ({
       activeChatId: vm.activeChatId,
       workspaceChatTabId: composerWorkspaceChatTabId,
+      composerDraftOwnerId,
+      requiresWorkspaceDraftOwner:
+        !vm.activeChatId && (vm.navItem === DESKTOP_ROUTES.chat || chatDrawerVisible),
       composerImageAttachments: vm.composerImageAttachments,
       composerFileAttachments: vm.composerFileAttachments,
       composerFileRefusals: vm.composerFileRefusals,
@@ -3755,6 +3887,9 @@ export function App() {
     [
       vm.activeChatId,
       composerWorkspaceChatTabId,
+      composerDraftOwnerId,
+      vm.navItem,
+      chatDrawerVisible,
       vm.composerImageAttachments,
       vm.composerFileAttachments,
       vm.composerFileRefusals,
@@ -3969,9 +4104,16 @@ export function App() {
   const drawerActiveChatTabId =
     chatWorkspaceTabs.find(
       tab =>
+        tab.id === vm.lastActiveChatTabId &&
         (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
         (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
-    )?.id ?? null
+    )?.id ??
+    chatWorkspaceTabs.find(
+      tab =>
+        (tab.chat?.agentRef ?? null) === vm.selectedAgent &&
+        (tab.chat?.chatId ?? null) === (vm.activeChatId ?? null)
+    )?.id ??
+    null
 
   const desktopUpdateRequiredDialog =
     vm.isAuthenticated && vm.desktopReleaseStatus?.updateRequired ? (

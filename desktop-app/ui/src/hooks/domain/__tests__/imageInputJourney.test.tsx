@@ -86,12 +86,12 @@ async function waitForPersistedReply(chatId: string) {
 
 describe('#654 visual send and recovery', () => {
   it('blocks pending images after selecting a text-only model, before creating a chat', async () => {
-    const { result } = await mountedVisualController()
+    const { result, draftOwnerId } = await mountedVisualController()
     await act(async () => {
       await selectHostModel(modelTransport, 'agent-x', null, 'glm-5.3')
     })
     await act(async () => {
-      await result.current.handleSendAgentMessage('inspect')
+      await result.current.handleSendAgentMessage('inspect', draftOwnerId)
     })
     expect(bridge.chat.create).not.toHaveBeenCalled()
     expect(bridge.rpc.invokeHostMessage).not.toHaveBeenCalled()
@@ -106,14 +106,14 @@ describe('#654 visual send and recovery', () => {
         reply = resolve
       })
     )
-    const { result, spies } = await mountedVisualController()
+    const { result, spies, draftOwnerId } = await mountedVisualController()
     let send!: Promise<void>
     act(() => {
-      send = result.current.handleSendAgentMessage('inspect this image')
+      send = result.current.handleSendAgentMessage('inspect this image', draftOwnerId)
     })
     await waitFor(() => expect(bridge.rpc.invokeHostMessage).toHaveBeenCalledTimes(1))
     const chat = result.current.activeChatId!
-    act(() => setComposerDraft(chat, 'a newer draft'))
+    act(() => setComposerDraft(chat, 'a newer draft', 'agent-x'))
     await act(async () => {
       reply({
         error: { code: 'LLM_IMAGE_INPUT_UNKNOWN', message: 'Evidence changed', retryable: false },
@@ -129,13 +129,13 @@ describe('#654 visual send and recovery', () => {
       chatId: chat,
       content: 'inspect this image',
     })
-    expect(getComposerDraft(chat)).toBe('a newer draft')
+    expect(getComposerDraft(chat, 'agent-x')).toBe('a newer draft')
     act(() => result.current.handleRecoverFailedAgentSend())
-    expect(getComposerDraft(chat)).toBe('a newer draft')
+    expect(getComposerDraft(chat, 'agent-x')).toBe('a newer draft')
     expect(spies.pushToast).toHaveBeenCalledWith(expect.stringContaining('current draft'), 'error')
-    act(() => setComposerDraft(chat, ''))
+    act(() => setComposerDraft(chat, '', 'agent-x'))
     act(() => result.current.handleRecoverFailedAgentSend())
-    expect(getComposerDraft(chat)).toBe('inspect this image')
+    expect(getComposerDraft(chat, 'agent-x')).toBe('inspect this image')
     expect(result.current.composerImageAttachments[0]?.dataBase64).toBe(image.dataBase64)
     expect(result.current.failedAgentSend).toBeNull()
     expect(bridge.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
@@ -145,9 +145,9 @@ describe('#654 visual send and recovery', () => {
     bridge.rpc.invokeHostMessage.mockResolvedValueOnce({
       error: { code: 'LLM_IMAGE_INPUT_UNKNOWN', message: 'Evidence changed', retryable: false },
     })
-    const { result, spies } = await mountedVisualController()
+    const { result, spies, draftOwnerId } = await mountedVisualController()
     await act(async () => {
-      await result.current.handleSendAgentMessage('inspect this image')
+      await result.current.handleSendAgentMessage('inspect this image', draftOwnerId)
     })
     const chat = result.current.activeChatId!
     expect(result.current.failedAgentSend?.attachments[0]?.dataBase64).toBe(image.dataBase64)
@@ -181,9 +181,9 @@ describe('#654 visual send and recovery', () => {
         retryable: false,
       },
     })
-    const { result } = await mountedVisualController()
+    const { result, draftOwnerId } = await mountedVisualController()
     await act(async () => {
-      await result.current.handleSendAgentMessage('inspect')
+      await result.current.handleSendAgentMessage('inspect', draftOwnerId)
     })
     const originalChat = result.current.activeChatId!
     await waitFor(() => expect(bridge.hasProgressHandler('visual-task')).toBe(true))
@@ -223,13 +223,13 @@ describe('#654 visual send and recovery', () => {
       modelSelectionRevision: 1,
     })
     bridge.rpc.getTaskResult.mockResolvedValue({ status: 'completed', response: 'ok' })
-    const { result } = await mountedVisualController()
+    const { result, draftOwnerId } = await mountedVisualController()
     await act(async () => {
       await selectHostModel(modelTransport, 'agent-x', null, 'glm-5.3-vision')
     })
 
     await act(async () => {
-      await result.current.handleSendAgentMessage('first image')
+      await result.current.handleSendAgentMessage('first image', draftOwnerId)
     })
     const chatId = result.current.activeChatId!
     await waitFor(() => expect(bridge.hasProgressHandler('visual-task-1')).toBe(true))
@@ -276,10 +276,10 @@ describe('#654 visual send and recovery', () => {
       modelSelectionRevision: 0,
     })
     bridge.rpc.getTaskResult.mockResolvedValue({ status: 'completed', response: 'ok' })
-    const { result } = await mountedVisualController()
+    const { result, draftOwnerId } = await mountedVisualController()
 
     await act(async () => {
-      await result.current.handleSendAgentMessage('first image')
+      await result.current.handleSendAgentMessage('first image', draftOwnerId)
     })
     const chatId = result.current.activeChatId!
     await waitFor(() => expect(bridge.hasProgressHandler('visual-task-1')).toBe(true))
@@ -331,10 +331,10 @@ describe('#654 visual send and recovery', () => {
         reject = rejectPromise
       })
     )
-    const { result } = await mountedVisualController()
+    const { result, draftOwnerId } = await mountedVisualController()
     let send!: Promise<void>
     act(() => {
-      send = result.current.handleSendAgentMessage('private draft for this session')
+      send = result.current.handleSendAgentMessage('private draft for this session', draftOwnerId)
     })
     await waitFor(() => expect(bridge.rpc.invokeHostMessage).toHaveBeenCalled())
     act(() => result.current.resetChat())

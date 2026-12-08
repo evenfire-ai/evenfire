@@ -10,6 +10,11 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
+import {
+  getComposerDraft,
+  resetComposerDraftStore,
+  setComposerDraft,
+} from '@lib/composerDraftStore'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -27,6 +32,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  resetComposerDraftStore()
   vi.restoreAllMocks()
   vi.useRealTimers()
   uninstallMockClerum()
@@ -234,6 +240,30 @@ describe('sendAgentMessage — auto-title on send (B10)', () => {
 })
 
 describe('sendAgentMessage — new chat target', () => {
+  it('clears the saved-chat draft for a send from a persisted chat tab', async () => {
+    const savedChatId = 'persisted-chat-draft-send'
+    await clerum.chat.create('agent-x', savedChatId)
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'saved chat reply' })
+    const { result, draftOwnerId } = renderController({ navItem: 'chat' })
+    await settleMount()
+    await act(async () => {
+      result.current.setPendingChatSelection('agent-x', savedChatId)
+    })
+    expect(result.current.activeChatId).toBe(savedChatId)
+
+    expect(setComposerDraft(savedChatId, 'persisted chat text', 'agent-x')).toBe(true)
+    await act(async () => {
+      await result.current.handleSendAgentMessage('persisted chat text', draftOwnerId)
+    })
+
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      threadId: savedChatId,
+      content: 'persisted chat text',
+    })
+    expect(getComposerDraft(savedChatId, 'agent-x')).toBe('')
+  })
+
   it('keeps a retained raw send callback off the prior chat after New chat clears it', async () => {
     const priorChatId = 'prior-chat'
     await clerum.chat.create('agent-x', priorChatId)
@@ -247,7 +277,7 @@ describe('sendAgentMessage — new chat target', () => {
     ])
 
     clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'fresh reply' })
-    const { result, rerender, unmount } = renderController({ navItem: 'agents' })
+    const { result, rerender, unmount, draftOwnerId } = renderController({ navItem: 'agents' })
     await settleMount()
     await act(async () => {
       result.current.setPendingChatSelection('agent-x', priorChatId)
@@ -270,7 +300,7 @@ describe('sendAgentMessage — new chat target', () => {
     expect(result.current.chatMessages).toEqual([])
 
     await act(async () => {
-      await retainedRawSend('start the next conversation')
+      await retainedRawSend('start the next conversation', draftOwnerId)
     })
 
     const request = clerum.rpc.invokeHostMessage.mock.calls.at(-1)?.[1] as

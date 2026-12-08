@@ -39,6 +39,7 @@ import { useClickOutside } from '@hooks/useClickOutside'
 import { useComposerDraft } from '@hooks/useComposerDraft'
 import { useFlyoutPosition } from '@hooks/useFlyoutPosition'
 import { useHostModels } from '@hooks/useHostModels'
+import { endComposerDraftHandoff } from '@lib/composerDraftStore'
 import { formatFileSize } from '@lib/composerFileAdmission'
 import { readImageHeaderDimensions } from '@lib/imageHeaderDimensions'
 import {
@@ -182,6 +183,8 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
     failedAgentSend,
     activeChatId,
     workspaceChatTabId,
+    composerDraftOwnerId,
+    requiresWorkspaceDraftOwner,
     activeMessageCount,
     composerFocusRequestId,
   } = useChatComposerStateContext()
@@ -233,9 +236,22 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   const [draft, setDraft] = useComposerDraft(
     activeChatId,
     selectedAgent ?? undefined,
-    workspaceChatTabId
+    composerDraftOwnerId ?? workspaceChatTabId,
+    requiresWorkspaceDraftOwner
   )
+  const hasWorkspaceDraftOwner = Boolean(composerDraftOwnerId ?? workspaceChatTabId)
+  const canEditDraft =
+    !requiresWorkspaceDraftOwner || Boolean(activeChatId) || hasWorkspaceDraftOwner
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null)
+  const draftOwnerId = composerDraftOwnerId ?? workspaceChatTabId
+  const bindComposerInput = useCallback(
+    (input: HTMLTextAreaElement | null) => {
+      if (!input && composerInputRef.current && !activeChatId && draftOwnerId)
+        endComposerDraftHandoff(draftOwnerId)
+      composerInputRef.current = input
+    },
+    [activeChatId, draftOwnerId]
+  )
   const autoFocusFrameRef = useRef<number | null>(null)
   const composerInputWidthRef = useRef<number | null>(null)
   const composerFileInputRef = useRef<HTMLInputElement | null>(null)
@@ -442,13 +458,15 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   }, [composerFocusRequestId])
 
   const handleDraftChange = useCallback(
-    (value: string) => {
+    (value: string, input: HTMLTextAreaElement) => {
+      if (!input.isConnected || input !== composerInputRef.current) return
       const result = setDraft(value)
+      if (!result.accepted) input.value = draft
       // Clear any pending send error as the user resumes typing. No re-render up-tree
       // unless an error is actually present.
       if (result.accepted) clearComposerSendError()
     },
-    [clearComposerSendError, setDraft]
+    [clearComposerSendError, draft, setDraft]
   )
 
   // The controller clears the draft store only when the send is actually accepted
@@ -466,12 +484,21 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // until each chip is ready or removed.
   const filesBlockedForSend = composerFileAttachments.some(file => file.status !== 'ready')
   const handleSend = useCallback(() => {
-    if (imagesBlockedForSend || filesBlockedForSend) {
+    if (!canEditDraft || imagesBlockedForSend || filesBlockedForSend) {
       return
     }
-    if (workspaceChatTabId) void onSend(draft, workspaceChatTabId)
+    const draftOwnerId = composerDraftOwnerId ?? workspaceChatTabId
+    if (draftOwnerId) void onSend(draft, draftOwnerId)
     else void onSend(draft)
-  }, [onSend, draft, imagesBlockedForSend, filesBlockedForSend, workspaceChatTabId])
+  }, [
+    onSend,
+    draft,
+    canEditDraft,
+    imagesBlockedForSend,
+    filesBlockedForSend,
+    composerDraftOwnerId,
+    workspaceChatTabId,
+  ])
 
   const handleComposerKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1001,18 +1028,18 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
         <div className="composer-textarea-viewport">
           <textarea
             key={activeChatId ?? 'no-chat'}
-            ref={composerInputRef}
+            ref={bindComposerInput}
             data-testid="chat-input"
             aria-label="Agent message composer"
             value={draft}
             onChange={event => {
-              handleDraftChange(event.target.value)
+              handleDraftChange(event.target.value, event.currentTarget)
               resizeComposerInput()
             }}
             onPaste={handleComposerPaste}
             onKeyDown={handleComposerKeyDown}
             rows={3}
-            disabled={isDegraded}
+            disabled={isDegraded || !canEditDraft}
             placeholder={
               isDegraded
                 ? 'Agent degraded — fix the LLM Secret to resume.'
@@ -1367,6 +1394,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
               className="composer-send-button composer-send-button-compact composer-send-icon-btn"
               onClick={handleSend}
               disabled={
+                !canEditDraft ||
                 isDegraded ||
                 agentSending ||
                 imagesBlockedForSend ||
@@ -1476,7 +1504,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
         <div className="composer-footer">
           <div className="action-row">
             <Button
-              onClick={() => onRecoverFailedSend(workspaceChatTabId)}
+              onClick={() => onRecoverFailedSend(composerDraftOwnerId ?? workspaceChatTabId)}
               disabled={agentSending}
               size="xs"
               variant="ghost"

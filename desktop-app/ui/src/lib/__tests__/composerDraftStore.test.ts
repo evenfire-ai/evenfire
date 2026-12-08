@@ -5,21 +5,401 @@ import {
   claimPendingResourceComposerPrefill,
   clearAllComposerDrafts,
   clearComposerDraft,
+  clearComposerDraftOwner,
+  completeComposerDraftHandoff,
+  discardComposerDraft,
+  finishComposerDraftSend,
   getComposerDraft,
   getComposerDraftOwnerConflict,
+  getComposerDraftOwnerRevision,
   getComposerDraftRevision,
+  isComposerDraftOwnerRetired,
+  isSavedComposerDraftRevisionCurrent,
+  moveComposerDraftOwnerToSaved,
   releaseComposerDraftForWorkspaceTab,
+  releaseMovedComposerDraftReturn,
   resetComposerDraftStore,
+  restoreMovedComposerDraft,
   setComposerDraft,
   setResourceComposerPrefill,
   subscribeComposerDraft,
+  syncComposerDraftOwners,
 } from '../composerDraftStore'
+import { prefillNewConversationWithGfsResource } from '../gfsConversationPrefill'
+import { createWorkspaceTabsState, openFilesTab } from '../workspaceTabs'
 
 afterEach(() => {
   resetComposerDraftStore()
 })
 
 describe('composerDraftStore', () => {
+  it('checks a moved empty saved cell without accepting an absent or discarded binding', () => {
+    const ownerId = 'empty-moved-owner'
+    expect(isSavedComposerDraftRevisionCurrent('chat-a', 'agent-a', 0)).toBe(false)
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', 0)).toBe(true)
+    expect(clearComposerDraftOwner(ownerId, 0)).toBe(true)
+    expect(isSavedComposerDraftRevisionCurrent('chat-a', 'agent-a', 0)).toBe(true)
+    expect(isSavedComposerDraftRevisionCurrent('chat-a', 'agent-b', 0)).toBe(false)
+    discardComposerDraft('agent-a', 'chat-a')
+    expect(isSavedComposerDraftRevisionCurrent('chat-a', 'agent-a', 0)).toBe(false)
+  })
+
+  it('rejects return to an empty moved cell after all drafts are cleared', () => {
+    const ownerId = 'moved-owner-before-global-clear'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'accepted', 'agent-a', ownerId)).toBe(true)
+    const acceptedRevision = getComposerDraftOwnerRevision(ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', acceptedRevision)).toBe(true)
+    expect(clearComposerDraftOwner(ownerId, acceptedRevision)).toBe(true)
+    const clearRevision = getComposerDraftRevision('chat-a', 'agent-a')
+    expect(isSavedComposerDraftRevisionCurrent('chat-a', 'agent-a', clearRevision)).toBe(true)
+
+    clearAllComposerDrafts()
+
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerId, clearRevision, 'old')).toBe(
+      false
+    )
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('')
+  })
+
+  it('returns a moved payload only to its unchanged saved pair after the editor detaches', () => {
+    const ownerId = 'moved-owner-after-detach'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'accepted', 'agent-a', ownerId)).toBe(true)
+    const acceptedRevision = getComposerDraftOwnerRevision(ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', acceptedRevision)).toBe(true)
+    expect(clearComposerDraftOwner(ownerId, acceptedRevision)).toBe(true)
+    const clearRevision = getComposerDraftRevision('chat-a', 'agent-a')
+    syncComposerDraftOwners([])
+    expect(restoreMovedComposerDraft('chat-a', 'agent-b', ownerId, clearRevision, 'old')).toBe(
+      false
+    )
+    expect(restoreMovedComposerDraft('chat-b', 'agent-a', ownerId, clearRevision, 'old')).toBe(
+      false
+    )
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerId, clearRevision, 'accepted')).toBe(
+      true
+    )
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('accepted')
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerId, clearRevision, 'old')).toBe(
+      false
+    )
+    discardComposerDraft('agent-a', 'chat-a')
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerId, clearRevision, 'old')).toBe(
+      false
+    )
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('')
+  })
+
+  it('does not return a moved empty payload to a foreign saved cell at the same revision', () => {
+    const ownerA = 'empty-owner-a'
+    const ownerB = 'empty-owner-b'
+    syncComposerDraftOwners(
+      [ownerA, ownerB],
+      [],
+      new Map([
+        [ownerA, 'agent-a'],
+        [ownerB, 'agent-b'],
+      ])
+    )
+    expect(moveComposerDraftOwnerToSaved(ownerA, 'agent-a', 'chat-a', 0)).toBe(true)
+    expect(moveComposerDraftOwnerToSaved(ownerB, 'agent-b', 'chat-b', 0)).toBe(true)
+    expect(clearComposerDraftOwner(ownerA, 0)).toBe(true)
+    expect(clearComposerDraftOwner(ownerB, 0)).toBe(true)
+    syncComposerDraftOwners([])
+
+    expect(restoreMovedComposerDraft('chat-b', 'agent-b', ownerA, 0, 'wrong destination')).toBe(
+      false
+    )
+    expect(getComposerDraft('chat-b', 'agent-b')).toBe('')
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerA, 0, 'right destination')).toBe(
+      true
+    )
+  })
+
+  it('releases only the matching moved return authority when an attempt ends', () => {
+    const ownerId = 'moved-owner-with-return-authority'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', 0)).toBe(true)
+    expect(clearComposerDraftOwner(ownerId, 0)).toBe(true)
+    releaseMovedComposerDraftReturn(ownerId, 'agent-a', 'chat-b')
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerId, 0, '')).toBe(true)
+    releaseMovedComposerDraftReturn(ownerId, 'agent-a', 'chat-a')
+    expect(restoreMovedComposerDraft('chat-a', 'agent-a', ownerId, 0, 'late')).toBe(false)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('')
+  })
+
+  it('clears a pending send when reset allows a workspace owner id to be reused', () => {
+    const ownerId = 'reused-after-store-reset'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'submitted draft', 'agent-a', ownerId)).toBe(true)
+    const revision = getComposerDraftRevision(null, 'agent-a', ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', revision)).toBe(true)
+
+    resetComposerDraftStore()
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'new owner input', 'agent-a', ownerId)).toBe(true)
+    expect(getComposerDraft(null, 'agent-a', ownerId)).toBe('new owner input')
+
+    syncComposerDraftOwners([])
+    expect(setComposerDraft(null, 'late old owner input', 'agent-a', ownerId)).toBe(false)
+    expect(getComposerDraft(null, 'agent-a', ownerId)).toBe('')
+  })
+
+  it('terminally discards only the exact saved agent and chat binding', () => {
+    setComposerDraft('shared-id', 'agent a text', 'agent-a')
+    setComposerDraft('shared-id', 'agent b text', 'agent-b')
+
+    discardComposerDraft('agent-a', 'shared-id')
+
+    expect(getComposerDraft('shared-id', 'agent-a')).toBe('')
+    expect(setComposerDraft('shared-id', 'late agent a write', 'agent-a')).toBe(false)
+    expect(getComposerDraft('shared-id', 'agent-b')).toBe('agent b text')
+
+    const ownerId = 'deleted-owner'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    setComposerDraft(null, 'owner-bound text', 'agent-a', ownerId)
+    expect(
+      moveComposerDraftOwnerToSaved(
+        ownerId,
+        'agent-a',
+        'shared-id',
+        getComposerDraftRevision(null, 'agent-a', ownerId)
+      )
+    ).toBe(true)
+    discardComposerDraft('agent-a', 'shared-id')
+    expect(setComposerDraft(null, 'late owner-bound write', 'agent-a', ownerId)).toBe(false)
+    clearAllComposerDrafts()
+    expect(setComposerDraft('shared-id', 'late post-clear write', 'agent-a')).toBe(false)
+  })
+
+  it('moves one blank cell to its saved binding without changing revision and rejects its retired writer', () => {
+    const ownerId = 'blank-birth-a'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    setComposerDraft(null, 'typed before send', 'agent-a', ownerId)
+    const capturedRevision = getComposerDraftRevision(null, 'agent-a', ownerId)
+
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', capturedRevision)).toBe(true)
+    expect(getComposerDraft(null, 'agent-a', ownerId)).toBe('typed before send')
+    expect(getComposerDraftRevision(null, 'agent-a', ownerId)).toBe(capturedRevision)
+
+    setComposerDraft(null, 'newer follow-up', 'agent-a', ownerId)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('newer follow-up')
+    expect(getComposerDraftRevision('chat-a', 'agent-a')).toBeGreaterThan(capturedRevision)
+
+    syncComposerDraftOwners([])
+    expect(clearComposerDraftOwner(ownerId, capturedRevision)).toBe(false)
+    completeComposerDraftHandoff(ownerId, 'chat-a', 'agent-a')
+    expect(setComposerDraft(null, 'late stale input', 'agent-a', ownerId)).toBe(false)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('newer follow-up')
+  })
+
+  it('notifies the still-mounted blank editor when its moved saved cell changes', () => {
+    const ownerId = 'blank-birth-same-frame'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    setComposerDraft(null, 'submitted text', 'agent-a', ownerId)
+    const revision = getComposerDraftRevision(null, 'agent-a', ownerId)
+    let notifications = 0
+    const unsubscribe = subscribeComposerDraft(null, () => notifications++, 'agent-a', ownerId)
+
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', revision)).toBe(true)
+    const beforeFollowup = notifications
+    expect(setComposerDraft(null, 'typed in the commit gap', 'agent-a', ownerId)).toBe(true)
+    expect(notifications).toBeGreaterThan(beforeFollowup)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('typed in the commit gap')
+
+    unsubscribe()
+  })
+
+  it('completes the handoff for the exact saved agent and chat pair', () => {
+    const ownerId = 'blank-birth-complete-handoff'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    setComposerDraft(null, 'submitted text', 'agent-a', ownerId)
+    const revision = getComposerDraftRevision(null, 'agent-a', ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', revision)).toBe(true)
+
+    syncComposerDraftOwners([], [{ ownerId, chatId: 'chat-a' }])
+    completeComposerDraftHandoff(ownerId, 'chat-b', 'agent-a')
+    expect(setComposerDraft(null, 'still current', 'agent-a', ownerId)).toBe(true)
+
+    const capturedRevision = getComposerDraftOwnerRevision(ownerId)
+    expect(setComposerDraft('chat-a', 'newer current text', 'agent-a')).toBe(true)
+    expect(clearComposerDraftOwner(ownerId, capturedRevision)).toBe(false)
+    completeComposerDraftHandoff(ownerId, 'chat-a', 'agent-a')
+    expect(setComposerDraft(null, 'late stale input', 'agent-a', ownerId)).toBe(false)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('newer current text')
+  })
+
+  it('retires a pending handoff when a saved-chat retry consumes its draft', () => {
+    const ownerId = 'blank-birth-retry-after-handoff'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'retry this text', 'agent-a', ownerId)).toBe(true)
+    const revision = getComposerDraftOwnerRevision(ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-retry', revision)).toBe(true)
+
+    // A failure after promotion can leave Navigation between the blank and
+    // saved owner publications. The mounted saved composer completes its
+    // handoff, then a successful retry clears through the saved chat key.
+    syncComposerDraftOwners([])
+    completeComposerDraftHandoff(ownerId, 'chat-retry', 'agent-a')
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(false)
+    expect(clearComposerDraft('chat-retry', 'agent-a', 'saved-chat-tab')).toBe(true)
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+    expect(setComposerDraft(null, 'late closed-tab edit', 'agent-a', ownerId)).toBe(false)
+    expect(getComposerDraft('chat-retry', 'agent-a')).toBe('')
+  })
+
+  it('does not clear a pending handoff through a different saved chat target', () => {
+    const ownerId = 'blank-birth-chat-scope'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'chat A text', 'agent-a', ownerId)).toBe(true)
+    const revision = getComposerDraftOwnerRevision(ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', revision)).toBe(true)
+    syncComposerDraftOwners([])
+
+    expect(setComposerDraft('chat-b', 'chat B text', 'agent-a')).toBe(true)
+    expect(clearComposerDraft('chat-b', 'agent-a', ownerId)).toBe(true)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('chat A text')
+    expect(getComposerDraft('chat-b', 'agent-a')).toBe('')
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(false)
+
+    expect(clearComposerDraft('chat-a', 'agent-a', 'saved-chat-tab')).toBe(true)
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+  })
+
+  it('preserves a newer saved-chat edit while finalizing the completed handoff', () => {
+    const ownerId = 'blank-birth-preserve-edit-after-handoff'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'accepted draft', 'agent-a', ownerId)).toBe(true)
+    const acceptedRevision = getComposerDraftOwnerRevision(ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-edit', acceptedRevision)).toBe(
+      true
+    )
+    syncComposerDraftOwners([])
+    completeComposerDraftHandoff(ownerId, 'chat-edit', 'agent-a')
+    expect(setComposerDraft('chat-edit', 'newer saved edit', 'agent-a')).toBe(true)
+
+    expect(clearComposerDraft('chat-edit', 'agent-a', 'saved-chat-tab', acceptedRevision)).toBe(
+      false
+    )
+    expect(getComposerDraft('chat-edit', 'agent-a')).toBe('newer saved edit')
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+    expect(setComposerDraft(null, 'late stale edit', 'agent-a', ownerId)).toBe(false)
+  })
+
+  it('rejects an old agent writer while retaining the same blank cell across A to B to A', () => {
+    const ownerId = 'blank-birth-retarget'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'text and @mention', 'agent-a', ownerId)).toBe(true)
+    const revision = getComposerDraftRevision(null, 'agent-a', ownerId)
+
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-b']]))
+    expect(getComposerDraft(null, 'agent-b', ownerId)).toBe('text and @mention')
+    expect(getComposerDraftRevision(null, 'agent-b', ownerId)).toBe(revision)
+    expect(setComposerDraft(null, 'stale agent A edit', 'agent-a', ownerId)).toBe(false)
+
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(getComposerDraft(null, 'agent-a', ownerId)).toBe('text and @mention')
+    expect(getComposerDraftRevision(null, 'agent-a', ownerId)).toBe(revision)
+  })
+
+  it('consumes an unchanged live owner revision across retargeting and preserves newer edits', () => {
+    const ownerId = 'blank-birth-consume-after-retarget'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'accepted text', 'agent-a', ownerId)).toBe(true)
+    const capturedRevision = getComposerDraftOwnerRevision(ownerId)
+
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-b']]))
+    expect(getComposerDraftOwnerRevision(ownerId)).toBe(capturedRevision)
+    expect(clearComposerDraftOwner(ownerId, capturedRevision)).toBe(true)
+    expect(getComposerDraft(null, 'agent-b', ownerId)).toBe('')
+    expect(getComposerDraftOwnerRevision(ownerId)).toBeGreaterThan(capturedRevision)
+
+    expect(setComposerDraft(null, 'new accepted text', 'agent-b', ownerId)).toBe(true)
+    const newerRevision = getComposerDraftOwnerRevision(ownerId)
+    expect(clearComposerDraftOwner(ownerId, capturedRevision)).toBe(false)
+    expect(getComposerDraft(null, 'agent-b', ownerId)).toBe('new accepted text')
+    expect(getComposerDraftOwnerRevision(ownerId)).toBe(newerRevision)
+
+    const promotedOwnerId = 'blank-birth-consume-after-promotion'
+    syncComposerDraftOwners([promotedOwnerId], [], new Map([[promotedOwnerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'promoted text', 'agent-a', promotedOwnerId)).toBe(true)
+    const promotedRevision = getComposerDraftOwnerRevision(promotedOwnerId)
+    expect(
+      moveComposerDraftOwnerToSaved(promotedOwnerId, 'agent-a', 'chat-a', promotedRevision)
+    ).toBe(true)
+
+    syncComposerDraftOwners([])
+    completeComposerDraftHandoff(promotedOwnerId, 'chat-a', 'agent-a')
+    expect(isComposerDraftOwnerRetired(promotedOwnerId)).toBe(false)
+    expect(getComposerDraftOwnerRevision(promotedOwnerId)).toBe(promotedRevision)
+    expect(clearComposerDraftOwner(promotedOwnerId, promotedRevision)).toBe(true)
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('')
+    expect(isComposerDraftOwnerRetired(promotedOwnerId)).toBe(true)
+
+    const editedOwnerId = 'blank-birth-preserve-newer-edit-after-promotion'
+    syncComposerDraftOwners([editedOwnerId], [], new Map([[editedOwnerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'accepted text', 'agent-a', editedOwnerId)).toBe(true)
+    const acceptedRevision = getComposerDraftOwnerRevision(editedOwnerId)
+    expect(
+      moveComposerDraftOwnerToSaved(editedOwnerId, 'agent-a', 'chat-b', acceptedRevision)
+    ).toBe(true)
+    syncComposerDraftOwners([], [{ ownerId: editedOwnerId, chatId: 'chat-b' }])
+    completeComposerDraftHandoff(editedOwnerId, 'chat-b', 'agent-a')
+    expect(setComposerDraft('chat-b', 'newer follow-up', 'agent-a')).toBe(true)
+    expect(clearComposerDraftOwner(editedOwnerId, acceptedRevision)).toBe(false)
+    expect(getComposerDraft('chat-b', 'agent-a')).toBe('newer follow-up')
+    expect(isComposerDraftOwnerRetired(editedOwnerId)).toBe(true)
+  })
+
+  it('withdraws the blank owner after send without interrupting its saved-chat handoff', () => {
+    const ownerId = 'blank-birth-withdraw-after-send'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    expect(setComposerDraft(null, 'accepted text', 'agent-a', ownerId)).toBe(true)
+    const revision = getComposerDraftOwnerRevision(ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', revision)).toBe(true)
+    syncComposerDraftOwners([], [{ ownerId, chatId: 'chat-a' }])
+
+    const listener = vi.fn()
+    const unsubscribe = subscribeComposerDraft('chat-a', listener, 'agent-a', ownerId)
+    finishComposerDraftSend('chat-a', 'agent-a', ownerId)
+
+    expect(listener).not.toHaveBeenCalled()
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+    expect(getComposerDraft(null, 'agent-a', ownerId)).toBe('')
+    expect(setComposerDraft(null, 'late blank edit', 'agent-a', ownerId)).toBe(false)
+    expect(getComposerDraft('chat-a', 'agent-a', ownerId)).toBe('accepted text')
+    expect(setComposerDraft('chat-a', 'saved follow-up', 'agent-a', ownerId)).toBe(true)
+    expect(getComposerDraft('chat-a', 'agent-a', ownerId)).toBe('saved follow-up')
+
+    unsubscribe()
+    syncComposerDraftOwners([])
+    expect(getComposerDraft('chat-a', 'agent-a')).toBe('saved follow-up')
+  })
+
+  it('retires the prior blank birth on an email-only principal navigation reset without a global clear', () => {
+    const priorWorkspace = createWorkspaceTabsState('chat-tab-1', 'agent-a')
+    const priorOwner = priorWorkspace.tabs[0]!.draftOwnerId!
+    syncComposerDraftOwners([priorOwner], [], new Map([[priorOwner, 'agent-a']]))
+    setComposerDraft(null, 'principal A private text', 'agent-a', priorOwner)
+
+    // App keys this reset by id plus email while the draft hook's passive clear
+    // is keyed by user id. Model the same id with the new email as Navigation's
+    // existing reset to a fresh blank birth, without calling clearAllComposerDrafts.
+    const nextPrincipalWorkspace = createWorkspaceTabsState('chat-tab-1', 'agent-a')
+    const nextOwner = nextPrincipalWorkspace.tabs[0]!.draftOwnerId!
+    expect(nextOwner).not.toBe(priorOwner)
+    syncComposerDraftOwners([nextOwner], [], new Map([[nextOwner, 'agent-a']]))
+
+    expect(isComposerDraftOwnerRetired(priorOwner)).toBe(true)
+    expect(getComposerDraft(null, 'agent-a', priorOwner)).toBe('')
+    expect(setComposerDraft(null, 'late prior principal input', 'agent-a', priorOwner)).toBe(false)
+    expect(getComposerDraft(null, 'agent-a', nextOwner)).toBe('')
+    expect(setComposerDraft(null, 'fresh principal input', 'agent-a', nextOwner)).toBe(true)
+    expect(getComposerDraft(null, 'agent-a', nextOwner)).toBe('fresh principal input')
+  })
+
   it('returns an empty string for a chat with no draft', () => {
     expect(getComposerDraft('chat-1')).toBe('')
     expect(getComposerDraft(null)).toBe('')
@@ -75,6 +455,27 @@ describe('composerDraftStore', () => {
     )
   })
 
+  it('rejects a resource prefill aimed at a retired birth while a fresh birth is live', () => {
+    const retiredBirth = 'prefill-retired-birth'
+    const freshBirth = 'prefill-fresh-birth'
+    const resourceUri = `gfs://main/${'a'.repeat(32)}`
+    const sourceTab = openFilesTab(createWorkspaceTabsState('seed-chat'), {
+      id: 'prefill-source',
+      path: resourceUri,
+    }).tabs.find(tab => tab.id === 'prefill-source')!
+
+    syncComposerDraftOwners([retiredBirth], [], new Map([[retiredBirth, 'agent-a']]))
+    syncComposerDraftOwners([])
+    syncComposerDraftOwners([freshBirth], [], new Map([[freshBirth, 'agent-a']]))
+
+    expect(isComposerDraftOwnerRetired(retiredBirth)).toBe(true)
+    expect(prefillNewConversationWithGfsResource(sourceTab, 'agent-a', retiredBirth)).toBe(false)
+    expect(getComposerDraft(null, 'agent-a', retiredBirth)).toBe('')
+    expect(getComposerDraft(null, 'agent-a', freshBirth)).toBe('')
+    expect(prefillNewConversationWithGfsResource(sourceTab, 'agent-a', freshBirth)).toBe(true)
+    expect(getComposerDraft(null, 'agent-a', freshBirth)).toBe(resourceUri)
+  })
+
   it('keeps an existing tab draft when a pending resource prefill is claimed', () => {
     fc.assert(
       fc.property(fc.string({ minLength: 1, maxLength: 24 }), suffix => {
@@ -83,14 +484,14 @@ describe('composerDraftStore', () => {
         const pending = `gfs://main/pending-${suffix}`
 
         expect(setResourceComposerPrefill('tab-a', existing, 'agent-a')).toBe(true)
-        expect(setResourceComposerPrefill('tab-a', pending, null)).toBe(true)
+        expect(setResourceComposerPrefill('tab-a', pending, null)).toBe(false)
         expect(setResourceComposerPrefill('tab-b', 'gfs://main/sibling', 'agent-a')).toBe(true)
 
         claimPendingResourceComposerPrefill('tab-a', 'agent-a')
 
         expect(getComposerDraft(null, 'agent-a', 'tab-a')).toBe(existing)
         expect(getComposerDraft(null, 'agent-a', 'tab-b')).toBe('gfs://main/sibling')
-        expect(getComposerDraft(null, undefined, 'tab-a')).toBe('')
+        expect(getComposerDraft(null, undefined, 'tab-a')).toBe(existing)
       }),
       { numRuns: 100 }
     )
@@ -104,20 +505,22 @@ describe('composerDraftStore', () => {
     expect(getComposerDraft(null, 'agent-a', 'tab-a')).toBe('gfs://main/resource')
   })
 
-  it('keeps different agent drafts and prefill revisions independent within one reused tab', () => {
+  it('keeps one draft and revision across agent changes within one tab owner', () => {
     expect(setResourceComposerPrefill('reused-tab', 'gfs://main/agent-a', 'agent-a')).toBe(true)
     const revisionA = getComposerDraftRevision(null, 'agent-a', 'reused-tab')
 
     expect(setComposerDraft(null, 'draft for agent B', 'agent-b', 'reused-tab')).toBe(true)
 
-    expect(getComposerDraft(null, 'agent-a', 'reused-tab')).toBe('gfs://main/agent-a')
+    expect(getComposerDraft(null, 'agent-a', 'reused-tab')).toBe('draft for agent B')
     expect(getComposerDraft(null, 'agent-b', 'reused-tab')).toBe('draft for agent B')
-    expect(getComposerDraftRevision(null, 'agent-a', 'reused-tab')).toBe(revisionA)
-    expect(getComposerDraftRevision(null, 'agent-b', 'reused-tab')).toBeGreaterThan(revisionA)
+    expect(getComposerDraftRevision(null, 'agent-a', 'reused-tab')).toBeGreaterThan(revisionA)
+    expect(getComposerDraftRevision(null, 'agent-b', 'reused-tab')).toBe(
+      getComposerDraftRevision(null, 'agent-a', 'reused-tab')
+    )
 
     expect(clearComposerDraft(null, 'agent-a', 'reused-tab')).toBe(true)
     expect(getComposerDraft(null, 'agent-a', 'reused-tab')).toBe('')
-    expect(getComposerDraft(null, 'agent-b', 'reused-tab')).toBe('draft for agent B')
+    expect(getComposerDraft(null, 'agent-b', 'reused-tab')).toBe('')
   })
 
   it('keeps the legacy draft out of a workspace tab until that tab claims the key', () => {
