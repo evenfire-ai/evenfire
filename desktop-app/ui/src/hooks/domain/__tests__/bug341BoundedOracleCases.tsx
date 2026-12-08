@@ -73,6 +73,7 @@ const props: SidebarNavProps = {
   onCompactMenuOpenChange: vi.fn(),
   onCollapsedChange: vi.fn(),
   onNewChat: vi.fn(),
+  onShowAllSessions: vi.fn(),
   onOpenSandboxUiApp: vi.fn(),
   onSelect: vi.fn(),
   onOpenFilesSection: vi.fn(),
