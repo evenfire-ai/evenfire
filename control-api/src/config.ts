@@ -1349,7 +1349,8 @@ export const config: Config = {
   // cover RAW calls (the arithmetic above counts raw calls). 150/min is >=3x
   // the single-hold mechanism volume and covers one held wake plus the
   // automatic desktop wakes of a few concurrent devices (4 x 3 = 12), one
-  // Retry click (3), one pick of a held host (1) and a real message (27).
+  // Retry click (3), one pick of a held host (1) and a real message (1): 27
+  // calls per minute in all.
   // Derivation is regression-guarded by test/config.hostWakeRateLimit.test.ts.
   hostWakeRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_WAKE_RL_PER_MIN', 150),
   hostMessageRlPerMin: positiveIntegerFromEnv('CONTROL_API_HOST_MESSAGE_RL_PER_MIN', 60),
