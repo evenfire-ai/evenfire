@@ -1851,6 +1851,11 @@ only together with the marker, so a page or app that holds an old value cannot
 overwrite a newer one by saving another setting. A Desktop build older than the marker
 cannot turn the fallback on. Migration `0161_notification_channel_fallback_default_off`
 set the column default to `false` and turned the fallback off for every existing user.
+The migration runs as a Job before the control-api rollout. Until the rollout has
+replaced every pod of the previous version, such a pod still accepts a PUT with
+`channelFallbackEnabled: true` and no marker, so a client that saves its settings
+during that window can store `true` again for its user after the migration turned it
+off.
 Migration `0162_notification_preferred_medium_allows_teams` lets the stored preferred
 medium be `teams` as well as `telegram` and `slack`, the three media the PUT accepts.
 
