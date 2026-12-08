@@ -2416,6 +2416,10 @@
     "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from teams gets the fixed reply and stores nothing"
   },
   {
+    "suite": "incomingAdmission.test.ts",
+    "fullName": "fixed reply to the approval-mode text in Telegram, Slack and Teams telegram: approval-mode allow-all gets the fixed reply with effective manual (designated_approvers without the sender)"
+  },
+  {
     "suite": "approvalMode.test.ts",
     "fullName": "approver policy in the channel cap cli_only caps every email session at manual, a listed approver included"
   },

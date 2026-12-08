@@ -2247,7 +2247,7 @@ describe('fixed reply to the approval-mode text in Telegram, Slack and Teams', (
       )
     )
   )(
-    '%s: %s gets the fixed reply with effective %s',
+    '%s: %s gets the fixed reply with effective %s (%s)',
     async (channel, command, effective, _label, live) => {
       const run = fixedRun(live)
 
