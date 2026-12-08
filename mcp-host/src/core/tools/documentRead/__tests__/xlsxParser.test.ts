@@ -918,6 +918,11 @@ describe('XLSX allocation failures from a part stream', () => {
         .listeners('message')
         .find(listener => !listenersBefore.has(listener)) as (job: XlsxJob) => Promise<void>
       expect(handler).toBeDefined()
+      // The test calls the handler itself. Left on `process`, the worker's
+      // listener would also receive Vitest's own IPC replies (the forks pool
+      // shares this channel), such as the module fetch the handler's dynamic
+      // import triggers, and fail on their missing `bytes`.
+      process.removeListener('message', handler)
       process.send = ((message: unknown) => {
         sends.push(message)
         return true
