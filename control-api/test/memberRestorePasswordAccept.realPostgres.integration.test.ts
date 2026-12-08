@@ -700,12 +700,12 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
   })
 
   it('a password_reset invitation never restores a removed member, even with a confirmed restore record', async () => {
-    const member = await seedUser('restore-password-reset')
+    const member = await seedUser('restore-reset-link')
     await holder.pool.query(
       `UPDATE users SET password_hash = 'fixture-pre-removal-hash' WHERE id = $1::uuid`,
       [member.id]
     )
-    const team = await seedTeam('restore-password-reset-team')
+    const team = await seedTeam('restore-reset-link-team')
     await addMember(team, member.id, 'member')
     const removal = await remove(member, `restore-password-reset-${member.id}`)
     // No route sends a removed member a password reset, and removal revokes

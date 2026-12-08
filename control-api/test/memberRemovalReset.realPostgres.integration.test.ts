@@ -369,7 +369,7 @@ describeRealPostgres('member removal resets access on real PostgreSQL', () => {
 
   it('password login after removal does not rebuild memberships from accepted invitations', async () => {
     const email = `removal-password-${randomUUID()}@fixture.test`
-    const teamId = await seedTeam('removal-password-team')
+    const teamId = await seedTeam('removal-login-team')
     const invitation = await createSilentInvitationForTeams({
       inviteeName: 'Removed Member',
       email,
