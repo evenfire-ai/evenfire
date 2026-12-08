@@ -280,6 +280,19 @@ describe('EvenDrive links through a complete task', () => {
     expect(text.endsWith('Create a summary file here')).toBe(true)
   })
 
+  it('with a base and GFS tools but no clerum__gfs_stat names no stat route', async () => {
+    configure(BASE, ['gfs.write'])
+    const { deps, providerCalls, providerTools } = await runTask(undefined)
+    expect(deps.onFail).not.toHaveBeenCalled()
+    const toolNames = providerTools[0]!.map(tool => tool.name)
+    // Witness: the turn has GFS tools, just not the one the stat route needs.
+    expect(toolNames.some(name => name.startsWith('clerum__gfs_'))).toBe(true)
+    expect(toolNames).not.toContain('clerum__gfs_stat')
+    const text = lastUserText(providerCalls[0]!)
+    expect(text.split('\n')).toContain(gfsLinkInstruction(BASE))
+    expect(text).not.toContain('clerum__gfs_stat')
+  })
+
   it('with a base but no GFS tools and nothing referenced leaves the turn as it was', async () => {
     configure(BASE)
     const { deps, providerCalls, providerTools } = await runTask(undefined)
