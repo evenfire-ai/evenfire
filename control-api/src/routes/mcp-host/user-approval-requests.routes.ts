@@ -7,7 +7,10 @@ import {
   createRateLimitEnforcer,
   rateLimitMiddleware,
 } from '../../middleware/rateLimitMiddleware.js'
-import { hostOwnsCommunicationChannel } from '../../services/communicationChannelReader.js'
+import {
+  createCommunicationChannelOwnerCache,
+  readCommunicationChannelOwner,
+} from '../../services/communicationChannelReader.js'
 import { resolveExternalChannelSender } from '../../services/externalChannelIdentityService.js'
 import {
   acknowledgeNotificationDelivery,
@@ -435,6 +438,10 @@ function canAccessApprovalBinding(
   )
 }
 
+/** How long the Slack delivery claim trusts the owner Host it read for a CommunicationChannel. */
+const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
+const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
+
 function classifyMcpHostCaller(
   callerKey: string
 ): 'sandbox-workflow-recipe' | 'first-party-mcp-host' {
@@ -460,6 +467,17 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceMediumResolve = (req: Request, res: Response, callerKey: string) =>
     enforceMediumResolveRateLimit(req, res, `medium-resolve:${callerKey}`)
+  // channel-reader claims each polled Slack channel every cycle, so the claim
+  // route keeps the owner of each CommunicationChannel for a short time instead
+  // of reading it from the apiserver on every claim. The resolve path does not
+  // use it and reads the owner live.
+  const communicationChannelOwners = createCommunicationChannelOwnerCache({
+    ttlMs: COMMUNICATION_CHANNEL_OWNER_TTL_MS,
+    maxEntries: COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES,
+    readOwner: communicationChannelRef =>
+      readCommunicationChannelOwner({ gateway, communicationChannelRef }),
+    now: () => performance.now(),
+  })
 
   router.post(
     '/workflow-approvals/request',
@@ -991,16 +1009,13 @@ export function createUserApprovalRequestsRoutes(
 
           // A Slack plugin delivery is addressed to a user, not to a Host: only the
           // CommunicationChannel records its owner Host, so the caller must own the
-          // polled channel before any delivery of it is claimed.
+          // polled channel, as read within the last 30 seconds, before any
+          // delivery of it is claimed.
           const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
           if (
             normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
             communicationChannelRef !== null &&
-            !(await hostOwnsCommunicationChannel({
-              gateway,
-              hostRef: callerKey,
-              communicationChannelRef,
-            }))
+            !(await communicationChannelOwners.ownerIs(communicationChannelRef, callerKey))
           ) {
             res.status(403).json({ error: 'communication_channel_access_denied' })
             return

@@ -136,8 +136,8 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
   }
 
   /** Queues one approval.requested delivery for a user with a Slack identity. */
-  async function queuedDelivery(pollingHostRef: string): Promise<string> {
-    const { providerBinding, scenario } = contract.slackChannelPoll
+  async function queuedDelivery(pollingHostRef: string, providerUserId: string): Promise<string> {
+    const { providerBinding } = contract.slackChannelPoll
     const user = await pool.query<{ id: string }>(
       `INSERT INTO users (email) VALUES ($1) RETURNING id`,
       [`approver-${randomBytes(4).toString('hex')}@fixture.example.test`]
@@ -147,7 +147,7 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       `INSERT INTO external_channel_identities
          (user_id, medium, provider_scope_id, provider_account_id, origin)
        VALUES ($1, 'slack', $2, $3, 'email')`,
-      [userId, providerBinding.providerWorkspaceId, scenario.providerUserId]
+      [userId, providerBinding.providerWorkspaceId, providerUserId]
     )
     const metadata = { workflowTrigger: { providerBinding } }
     const approval = await pool.query<{ id: string }>(
@@ -195,7 +195,7 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
     const token = issueMcpHostControlJwt(SANDBOX_NS, 'source-recipe', [pollingHostRef], {
       scopes: ['workflow:approval:resolve'],
     }).token
-    const deliveryId = await queuedDelivery(pollingHostRef)
+    const deliveryId = await queuedDelivery(pollingHostRef, scenario.providerUserId)
     const replay = (gateway: MockGateway) =>
       request(routeApp(gateway))
         .get(`${controlApiClaim.path}${controlApiClaim.search}`)
@@ -230,5 +230,95 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       providerChannelId: 'C123',
       providerWorkspaceId: 'T123',
     })
+  })
+
+  it('after a channel moves, the new Host claims at once, the old Host stops within 30 seconds, and resolve refuses the old Host at once', async () => {
+    const { controlApiClaim, providerBinding, scenario } = contract.slackChannelPoll
+    const { namespace, name } = scenario.communicationChannel
+    const oldHost = 'moving-host-old'
+    const newHost = 'moving-host-new'
+    const tokenFor = (hostRef: string) =>
+      issueMcpHostControlJwt(SANDBOX_NS, 'source-recipe', [hostRef], {
+        scopes: ['workflow:approval:resolve'],
+      }).token
+    // One router, so one owner cache, for the whole sequence.
+    const gateway = await gatewayWithChannelOwnedBy(oldHost)
+    const app = routeApp(gateway)
+    const reads = vi.spyOn(gateway, 'getResource')
+    const channelReads = () =>
+      reads.mock.calls.filter(([plural]) => plural === 'communicationchannels').length
+    const claim = (hostRef: string) =>
+      request(app)
+        .get(`${controlApiClaim.path}${controlApiClaim.search}`)
+        .set('Authorization', `Bearer ${tokenFor(hostRef)}`)
+    const claimedIds = (body: { deliveries: Array<{ id: string }> }) =>
+      body.deliveries.map(delivery => delivery.id)
+    // The owner cache runs on performance.now(); time moves only through it.
+    const realNow = performance.now.bind(performance)
+    let shift = 0
+    const clock = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + shift)
+    try {
+      // Witness: before the move the old Host claims its delivery, after one read.
+      const beforeMove = await queuedDelivery(oldHost, 'U-moving-old-1')
+      const first = await claim(oldHost)
+      expect(first.status).toBe(200)
+      expect(claimedIds(first.body)).toEqual([beforeMove])
+      expect(channelReads()).toBe(1)
+
+      await gateway.updateResource(
+        'communicationchannels',
+        name,
+        { spec: { hostRef: newHost } },
+        namespace
+      )
+
+      // Inside the 30 seconds the old Host is still answered from its entry.
+      // The real clock also runs, so the shift stays clear of the bound.
+      shift = 29_000
+      const stale = await queuedDelivery(oldHost, 'U-moving-old-2')
+      const staleClaim = await claim(oldHost)
+      expect(staleClaim.status).toBe(200)
+      expect(claimedIds(staleClaim.body)).toEqual([stale])
+      expect(channelReads()).toBe(1)
+
+      // Resolve reads the owner live: the old Host is refused at once.
+      const resolved = await request(app)
+        .post('/api/v1/workflow-approval-mediums/resolve')
+        .set('Authorization', `Bearer ${tokenFor(oldHost)}`)
+        .send({
+          providerIdentity: {
+            medium: 'slack',
+            providerUserId: 'U-moving-sender',
+            providerWorkspaceId: providerBinding.providerWorkspaceId,
+            providerChannelId: 'D-moving-sender',
+            providerChannelType: 'im',
+            providerTarget: {
+              hostRef: oldHost,
+              communicationChannelNamespace: namespace,
+              communicationChannelName: name,
+            },
+          },
+        })
+      expect(resolved.status).toBe(403)
+      expect(resolved.body).toEqual({ error: 'communication_channel_access_denied' })
+      expect(channelReads()).toBe(2)
+
+      // The new Host claims at once, while the old Host's entry is unexpired.
+      const moved = await queuedDelivery(newHost, 'U-moving-new')
+      const newClaim = await claim(newHost)
+      expect(newClaim.status).toBe(200)
+      expect(claimedIds(newClaim.body)).toEqual([moved])
+      expect(channelReads()).toBe(3)
+
+      // The new owner's read replaced the entry: the old Host is refused.
+      const left = await queuedDelivery(oldHost, 'U-moving-old-3')
+      const refused = await claim(oldHost)
+      expect(refused.status).toBe(403)
+      expect(refused.body).toEqual({ error: 'communication_channel_access_denied' })
+      expect(channelReads()).toBe(4)
+      expect(await deliveryRow(left)).toEqual({ status: 'queued', attempts: 0 })
+    } finally {
+      clock.mockRestore()
+    }
   })
 })

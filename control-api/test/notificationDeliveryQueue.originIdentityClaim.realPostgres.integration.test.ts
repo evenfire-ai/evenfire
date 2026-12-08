@@ -955,7 +955,9 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(read).toHaveBeenCalledTimes(2)
     expect(await row(id)).toEqual({ status: 'queued', attempts: 0 })
 
-    // b: witness: the owner Host claims the row a1, a2 and a3 left queued.
+    // b: witness: the owner Host claims the row a1, a2 and a3 left queued. The
+    // owner Host that a1 and a2 read is kept for 30 seconds, so this claim
+    // reads nothing.
     const b = await poll({ hostRef: owner })
     expect(b.status).toBe(200)
     const deliveries = b.body.deliveries as Array<Record<string, unknown>>
@@ -966,22 +968,30 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
       providerChannelId: s.channelId,
       providerWorkspaceId: s.workspaceId,
     })
-    expect(read).toHaveBeenCalledTimes(3)
+    expect(read).toHaveBeenCalledTimes(2)
     expect(await row(id)).toEqual({ status: 'retrying', attempts: 1 })
 
     // c1: a channel that does not exist is refused like a foreign one.
     const c1 = await poll({ hostRef: owner, ref: `channels/unseeded-${suffix()}` })
     expect(c1.status).toBe(403)
     expect(c1.body).toEqual({ error: 'communication_channel_access_denied' })
-    expect(read).toHaveBeenCalledTimes(4)
+    expect(read).toHaveBeenCalledTimes(3)
 
-    // c2: a failed channel read is an error answer and claims nothing.
+    // c2: a failed channel read is an error answer and claims nothing. A new
+    // router holds no owner yet, so the owner's claim must read.
     gateway.failGetResource('communicationchannels', { statusCode: 503 })
     const fresh = await pluginDelivery()
-    const c2 = await poll({ hostRef: owner })
+    const c2 = await request(routeApp(gateway))
+      .get('/workflow-approval-notifications/deliveries')
+      .query({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      })
+      .set('Authorization', `Bearer ${controlToken(owner)}`)
     expect(c2.status).toBe(500)
     expect(c2.body.error).toBe('Internal Server Error')
     expect(await row(fresh)).toEqual({ status: 'queued', attempts: 0 })
-    expect(read).toHaveBeenCalledTimes(5)
+    expect(read).toHaveBeenCalledTimes(4)
   })
 })
