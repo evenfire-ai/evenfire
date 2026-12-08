@@ -84,6 +84,7 @@ interface DeletedSessionRow {
   session_key: string
   started_at: number
   last_activity_at: number | null
+  state: string
 }
 
 function enqueueCatalogDelete(statements: PreparedStatements, row: DeletedSessionRow): void {

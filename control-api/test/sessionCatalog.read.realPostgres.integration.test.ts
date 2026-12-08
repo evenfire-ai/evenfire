@@ -68,6 +68,10 @@ const RATE_LIMITED_CONTRACT_FILE = fileURLToPath(
   new URL('./fixtures/session-catalog/control-api.rate-limited.json', import.meta.url)
 )
 const RETRY_AFTER_SENTINEL = 'FIXTURE_RETRY_AFTER'
+/** What the external-rest-api relay test replays: the DELETE's real 409 at the hidden cap. */
+const HIDDEN_LIMIT_CONTRACT_FILE = fileURLToPath(
+  new URL('./fixtures/session-catalog/control-api.hidden-limit.json', import.meta.url)
+)
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 function newHostRef(): string {
@@ -226,7 +230,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
   })
 
   describe('C7 authorization (S1)', () => {
-    it('lists only Hosts granted to the user or to the current team with an active membership', async () => {
+    it('lists only Hosts granted to an active user or to its current team with an active membership', async () => {
       const userId = await db.seedUser()
       const [own, viaTeam, viaDeletedTeam, viaOtherTeam, ungranted] = Array.from(
         { length: 5 },
@@ -260,9 +264,9 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       expect(keys(await readAll(db.runtime, { userId, teamId: deletedTeamId }))).toEqual([
         `${own}/c`,
       ])
-      // A user that is no longer active keeps no user grant.
+      // A user that is no longer active keeps no grant, its own or its team's.
       await retireUser(userId)
-      expect(keys(await readAll(db.runtime, { userId, teamId }))).toEqual([`${viaTeam}/c`])
+      expect(keys(await readAll(db.runtime, { userId, teamId }))).toEqual([])
     })
 
     it('another user never sees a row, even with the same Host granted', async () => {
@@ -460,6 +464,31 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         { numRuns: 25 }
       )
     })
+
+    // The generator rarely puts two Hosts on the same ms at a page break, so
+    // the host_ref tiebreak of the keyset is pinned by its own scenario: the
+    // break falls between two Hosts whose rows share the ms and the chat id.
+    it('a page break between two Hosts on the same ms keeps the row of the later Host', async () => {
+      const userId = await db.seedUser()
+      const [first, second] = [newHostRef(), newHostRef()].sort(codePointOrder)
+      for (const hostRef of [first, second]) {
+        await grantUserAgent(db.admin, userId, hostRef)
+        await ingest(hostRef, [
+          upsertEvent(
+            1,
+            session({ userId, hostRef, chatId: 'c', lastActivityAtMs: 1_700_000_000_000 })
+          ),
+        ])
+      }
+
+      const page = await readPage(db.runtime, { userId, limit: 1 })
+      expect(keys(page.items)).toEqual([`${first}/c`])
+      expect(page.nextCursor).toBeDefined()
+      expect(keys(await readAll(db.runtime, { userId, limit: 1 }))).toEqual([
+        `${first}/c`,
+        `${second}/c`,
+      ])
+    })
   })
 
   describe('C8 hide', () => {
@@ -631,6 +660,15 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         .set('x-user-session-token', sessionToken)
       expect(del.status).toBe(409)
       expect(del.body).toEqual({ error: 'hidden_limit' })
+      await expectContractFile(
+        {
+          'DELETE /external/users/:userId/sessions/:agent/:chatId hidden-limit': {
+            status: del.status,
+            body: { contentType: del.headers['content-type'], text: del.text },
+          },
+        },
+        HIDDEN_LIMIT_CONTRACT_FILE
+      )
       // An already hidden key stays idempotent at the cap.
       await request(value)
         .delete(`/external/users/${userId}/sessions/host-cap/a`)

@@ -1,3 +1,4 @@
+import type { Logger } from 'pino'
 import { decryptAes256Gcm, deriveAes256GcmKey, encryptAes256Gcm } from '../../oauth/encryption.js'
 
 const KEY_VERSION_PATTERN = /^[A-Za-z0-9._-]{1,32}$/
@@ -10,25 +11,56 @@ export type EncryptedTitle = { ciphertext: Buffer; nonce: Buffer; keyVersion: st
 
 export type TitleIdentity = { hostRef: string; userId: string; chatId: string }
 
+/** Why titles are unavailable: the key is unset, or set but unusable. */
+export type SessionCatalogTitleKeyProblem = 'key_absent' | 'key_malformed' | 'key_version_malformed'
+
 /**
- * A missing or malformed key makes titles unavailable instead of failing the
- * process: the catalog still serves sessions, just without titles.
+ * Reads the title key from the environment. A missing or malformed key makes
+ * titles unavailable instead of failing the process: the catalog still serves
+ * sessions, just without titles. `problem` says which, never the key itself.
  */
-export function sessionCatalogTitleCryptoConfig(
-  env: NodeJS.ProcessEnv = process.env
-): SessionCatalogTitleCryptoConfig {
+export function inspectSessionCatalogTitleKey(env: NodeJS.ProcessEnv = process.env): {
+  config: SessionCatalogTitleCryptoConfig
+  problem: SessionCatalogTitleKeyProblem | null
+} {
   const keyVersion = env.SESSION_CATALOG_TITLE_KEY_VERSION?.trim() || 'v1'
   const keyHex = env.SESSION_CATALOG_TITLE_ENCRYPTION_KEY?.trim()
-  if (!keyHex || !KEY_VERSION_PATTERN.test(keyVersion)) return { available: false }
+  if (!keyHex) return { config: { available: false }, problem: 'key_absent' }
+  if (!KEY_VERSION_PATTERN.test(keyVersion)) {
+    return { config: { available: false }, problem: 'key_version_malformed' }
+  }
   let key: Buffer
   try {
     key = deriveAes256GcmKey(keyHex)
   } catch {
     // The derive error only says the hex is malformed; it is reported as
-    // unavailability (the title_unavailable metric) rather than a crash.
-    return { available: false }
+    // unavailability (the startup warning and the title_unavailable metric)
+    // rather than a crash.
+    return { config: { available: false }, problem: 'key_malformed' }
   }
-  return { available: true, key, keyVersion }
+  return { config: { available: true, key, keyVersion }, problem: null }
+}
+
+export function sessionCatalogTitleCryptoConfig(
+  env: NodeJS.ProcessEnv = process.env
+): SessionCatalogTitleCryptoConfig {
+  return inspectSessionCatalogTitleKey(env).config
+}
+
+/**
+ * Warns once at startup when titles will be unavailable, so a missing or
+ * malformed key in a deployment shows before the first batch with titles.
+ */
+export function warnIfSessionCatalogTitlesUnavailable(
+  log: Pick<Logger, 'warn'>,
+  env: NodeJS.ProcessEnv = process.env
+): void {
+  const { problem } = inspectSessionCatalogTitleKey(env)
+  if (problem === null) return
+  log.warn(
+    { event: 'session_catalog_titles_unavailable', reason: problem },
+    'session catalog titles are disabled: the title encryption key is not usable'
+  )
 }
 
 // The identity and key version are bound as AAD so a ciphertext copied to

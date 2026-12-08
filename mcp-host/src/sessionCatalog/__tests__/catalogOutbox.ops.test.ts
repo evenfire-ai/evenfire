@@ -20,11 +20,13 @@ import {
   USER_A,
   USER_B,
   catalogHarness,
+  legacyEndedRpcSession,
   nextVersion,
   openChannelSession,
   openRpcSession,
   outboxCount,
   outboxRow,
+  reopenAfterRestart,
 } from './catalogTestHelpers'
 
 function epochSeq(hostEpoch: string): number {
@@ -174,6 +176,25 @@ describe('session catalog worker ops (C3)', () => {
       after = page.lastSessionId!
     }
     expect(seen).toEqual(ids)
+  })
+
+  it('catalog_snapshot_page: a legacy ended rpc row is left out, so its live sibling is the only row of the chat', async () => {
+    // The active-key index skips ended rows, so the same chat reopens as a new
+    // session next to the ended one. Both pages carry one watermark: two rows
+    // for the chat would leave control-api to pick by its own row order.
+    const ended = await legacyEndedRpcSession(h, USER_A, 'chat-pair')
+    const live = await reopenAfterRestart(h, USER_A, 'chat-pair')
+    expect(live.conv.id).not.toBe(ended.conv.id)
+    // An ended row with no live sibling is not published either.
+    await legacyEndedRpcSession(h, USER_B, 'chat-ended-alone')
+
+    const page = await run<CatalogSnapshotPage>({ kind: 'catalog_snapshot_page', limit: 200 })
+    const published = page.rows.map(row => {
+      const { chatId, state } = JSON.parse(row.payload) as { chatId: string; state: string }
+      return { sessionId: row.sessionId, chatId, state }
+    })
+    expect(published).toEqual([{ sessionId: live.conv.id, chatId: 'chat-pair', state: 'idle' }])
+    expect(page.rawCount).toBe(1)
   })
 
   it('catalog_snapshot_page: the projection reads sessions and pending_approvals, never messages (K3)', () => {

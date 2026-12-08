@@ -88,7 +88,10 @@ The new access discovery endpoints are forwarding-only endpoints that preserve c
   cap), except a 429: either of control-api's limiters (the per-session edge one, with a text
   body, and the per-user one on hides, with a JSON body) reaches the client as
   `429 {error: "rate_limited", retryAfterSeconds}` with `Retry-After` and the quota headers
-  control-api sent, reporting nothing left.
+  control-api sent, reporting nothing left. A chatId of `.` or `..` is valid for the catalog
+  but cannot be a path segment: HTTP clients resolve dot segments and this edge rejects them
+  (encoded or not) with 400 before calling control-api, so such a session is hidden with
+  `POST /api/v1/me/sessions/hidden`, never with the single `DELETE`.
 - `GET /api/v1/team/contexts` forwards to `control-api` `GET /api/v1/external/teams/:teamId/contexts`.
 - `GET /api/v1/team/agents` forwards to `control-api` `GET /api/v1/external/teams/:teamId/agents`.
 
