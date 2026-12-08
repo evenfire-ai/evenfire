@@ -691,7 +691,9 @@ test('usage errors exit 2 without calling kubectl', () => {
 // The check the Pods run, on real trees. Each tree's listing is asserted
 // before its token so a wrong fixture cannot pass as a wrong token.
 function tree(build) {
-  const root = mkdtempSync(path.join(tmpdir(), 'host-layout-check-tree-'))
+  // Pin the letters UID into every root. mkdtemp's random suffix can contain
+  // them, and the check-script test below substitutes that token.
+  const root = mkdtempSync(path.join(tmpdir(), 'host-layout-check-tree-UID-'))
   build(root)
   return root
 }
@@ -724,7 +726,9 @@ test('check-script classifies split, foreign and refused trees', () => {
     const root = tree(build)
     try {
       assert.deepEqual(listDir(root), listing, name)
-      assert.equal(check(root), expected.replaceAll('ROOT', root).replaceAll('UID', uid), name)
+      // UID before ROOT. The path itself contains the letters UID, so replacing
+      // UID after the path is inserted rewrites the directory name.
+      assert.equal(check(root), expected.replaceAll('UID', uid).replaceAll('ROOT', root), name)
       assert.deepEqual(listDir(root), listing, `${name}: the check changed the tree`)
     } finally {
       chmodTree(root)

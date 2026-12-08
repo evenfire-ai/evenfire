@@ -11,7 +11,10 @@ import type {
   ConversationSessionMessages,
   ConversationSessionSummary,
 } from '../core/conversation/conversationStore'
-import { pendingApprovalWireFields } from '../core/conversation/pendingApprovalView'
+import {
+  pendingApprovalDisplayNameOverride,
+  pendingApprovalWireFields,
+} from '../core/conversation/pendingApprovalView'
 import { type Conversation, ConversationState } from '../core/types'
 import { projectApprovalInputPreview } from '../progress/approvalInputPreview'
 import { getDisplayName } from '../progress/intentExtraction'
@@ -156,7 +159,8 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
       session.state === ConversationState.AwaitingApproval && approval
         ? {
             requestId: approval.request_id,
-            displayName: getDisplayName(approval.tool_name),
+            displayName:
+              pendingApprovalDisplayNameOverride(approval) ?? getDisplayName(approval.tool_name),
             // U5 — the connect_required discriminator lets a reconnecting desktop
             // rebuild a "Connect <server>" suspension after a cold restart, and
             // alwaysApproveAllowed:false hides "Always approve" exactly when the

@@ -109,23 +109,23 @@ every read and write is an authorized, audited API call rather than a raw mount.
 
 Shared packages under [`packages/`](packages/) (npm name `@clerum/<dir>`):
 
-| Package                                                                          | Purpose                                                                                             |
-| -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------- |
-| [codex-catalog-projection](packages/codex-catalog-projection/)                   | Codex model allowlist snapshot and execution projection, used by HCC, mcp-host and workflow-recipes |
-| [desktop-app-links](packages/desktop-app-links/)                                 | `evenfire://app/...` link contract shared by the Desktop App and Profile UI                         |
-| [display-field](packages/display-field/)                                         | Validation for free-text display fields (control/bidi characters, length)                           |
-| [external-channel-contracts](packages/external-channel-contracts/)               | External Channels contracts: receipt claims, admission, origin route, principal, fixtures           |
-| [frontend-components](packages/frontend-components/)                             | React table, record-list and edit-dialog components shared by Control UI and Profile UI             |
-| [gfs-interaction-policy](packages/gfs-interaction-policy/)                       | Browser-safe GFS upload naming/collision/retry policy, `FileReference` v1, file classifier          |
-| [grok-provider-attempt-contract](packages/grok-provider-attempt-contract/)       | Grok subscription wire contract: limits, origins, request hashing, ticket and receipt types         |
-| [image-policy](packages/image-policy/)                                           | Container image reference policy for plugins and workflow coordinators                              |
-| [jwt-key-policy](packages/jwt-key-policy/)                                       | RSA JWT key identity policy and local development key storage                                       |
-| [llm-provider-attempt-contract](packages/llm-provider-attempt-contract/)         | Codex subscription wire contract: limits, request hashing, ticket and receipt types                 |
-| [llm-providers](packages/llm-providers/)                                         | Canonical LLM provider ids, credential slots and display metadata                                   |
-| [network-policy-core](packages/network-policy-core/)                             | Sliding-window egress IP accumulation for FQDN NetworkPolicies                                      |
-| [workflow-recipe-capability-policy](packages/workflow-recipe-capability-policy/) | Linux capability policy for WorkflowRecipe and McpServer workloads                                  |
-| [workflow-runtime-core](packages/workflow-runtime-core/)                         | Internal workflow runtime protocol primitives                                                       |
-| [workflow-sdk](packages/workflow-sdk/)                                           | TypeScript SDK for workflow coordinator pods (also built as the `clerum-workflow-base` image)       |
+| Package                                                                          | Purpose                                                                                                                       |
+| -------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| [codex-catalog-projection](packages/codex-catalog-projection/)                   | Codex model allowlist snapshot and execution projection, used by HCC, mcp-host and workflow-recipes                           |
+| [desktop-app-links](packages/desktop-app-links/)                                 | `evenfire://` link contract and EvenDrive share-link builder, used by Desktop App, Profile UI and External REST API (origin). |
+| [display-field](packages/display-field/)                                         | Validation for free-text display fields (control/bidi characters, length)                                                     |
+| [external-channel-contracts](packages/external-channel-contracts/)               | External Channels contracts: receipt claims, admission, origin route, principal, fixtures                                     |
+| [frontend-components](packages/frontend-components/)                             | React table, record-list and edit-dialog components shared by Control UI and Profile UI                                       |
+| [gfs-interaction-policy](packages/gfs-interaction-policy/)                       | Browser-safe GFS upload naming/collision/retry policy, `FileReference` v1, file classifier                                    |
+| [grok-provider-attempt-contract](packages/grok-provider-attempt-contract/)       | Grok subscription wire contract: limits, origins, request hashing, ticket and receipt types                                   |
+| [image-policy](packages/image-policy/)                                           | Container image reference policy for plugins and workflow coordinators                                                        |
+| [jwt-key-policy](packages/jwt-key-policy/)                                       | RSA JWT key identity policy and local development key storage                                                                 |
+| [llm-provider-attempt-contract](packages/llm-provider-attempt-contract/)         | Codex subscription wire contract: limits, request hashing, ticket and receipt types                                           |
+| [llm-providers](packages/llm-providers/)                                         | Canonical LLM provider ids, credential slots and display metadata                                                             |
+| [network-policy-core](packages/network-policy-core/)                             | Sliding-window egress IP accumulation for FQDN NetworkPolicies                                                                |
+| [workflow-recipe-capability-policy](packages/workflow-recipe-capability-policy/) | Linux capability policy for WorkflowRecipe and McpServer workloads                                                            |
+| [workflow-runtime-core](packages/workflow-runtime-core/)                         | Internal workflow runtime protocol primitives                                                                                 |
+| [workflow-sdk](packages/workflow-sdk/)                                           | TypeScript SDK for workflow coordinator pods (also built as the `clerum-workflow-base` image)                                 |
 
 Product-level treatment of `control-ui`, `desktop-app`, and `profile-ui` as the
 platform's three human surfaces: [docs/surfaces/README.md](docs/surfaces/README.md).
