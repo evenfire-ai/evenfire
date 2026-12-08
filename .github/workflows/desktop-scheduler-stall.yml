@@ -22,6 +22,7 @@ on:
       # Files the job runs from outside desktop-app.
       - '.nvmrc'
       - 'scripts/ci/install-test-producer-dependencies.sh'
+      - 'scripts/ci/discover-test-producers.mjs'
       - 'scripts/ci/verify-vitest-shards.mjs'
       - 'scripts/ci/assert-pinned-vitest-suites.mjs'
       - 'scripts/testing/bind-loopback-in-tests.mjs'
