@@ -5,9 +5,10 @@
  * exact output of the gateway's image (nginx:1.30.7-alpine) for that location,
  * captured with `server_tokens` at its default as in the gateway's config.
  * gatewayCatchAll.test.ts pins those premises against the deployed manifests:
- * if the image, the catch-all or an `error_page 403` changes, recapture it.
+ * if the gateway stops being nginx, or the catch-all or an `error_page 403`
+ * changes, recapture it. A version bump needs nothing: only the version line
+ * of the page changes, and any body without a contract error classifies the same.
  */
-export const GATEWAY_IMAGE = 'nginx:1.30.7-alpine'
 
 export const GATEWAY_CATCH_ALL_403_BODY =
   '<html>\r\n' +

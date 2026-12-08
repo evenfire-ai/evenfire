@@ -2,12 +2,14 @@
  * The premises of the gateway catch-all fixture, checked against the deployed
  * manifests: the workflow-approval gateway serves the session catalog routes,
  * ends in a bare `return 403` catch-all with no error page of its own, and
- * runs the image the fixture was captured from.
+ * runs nginx. The image tag is not pinned: a version bump only changes the
+ * version line of the page, and any body without a contract error classifies
+ * the same.
  */
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { GATEWAY_CATCH_ALL_403_BODY, GATEWAY_IMAGE } from './gatewayCatchAll'
+import { GATEWAY_CATCH_ALL_403_BODY } from './gatewayCatchAll'
 
 const CONTROL_PLANE = path.resolve(__dirname, '../../../../deploy/base/control-plane')
 
@@ -30,14 +32,12 @@ describe('gateway catch-all fixture premises', () => {
     expect(config).not.toMatch(/server_tokens/)
   })
 
-  it('runs the image the body was captured from', () => {
+  it('runs nginx, whose built-in page the body is (any version: the classifier ignores it)', () => {
     const deployment = readFileSync(
       path.join(CONTROL_PLANE, 'nginx-workflow-approval-gateway.yaml'),
       'utf8'
     )
-    expect(deployment).toContain(`image: ${GATEWAY_IMAGE}`)
-    expect(GATEWAY_CATCH_ALL_403_BODY).toContain(
-      `nginx/${GATEWAY_IMAGE.split(':')[1]!.split('-')[0]}`
-    )
+    expect(deployment).toMatch(/^\s+image: nginx:/m)
+    expect(GATEWAY_CATCH_ALL_403_BODY).toContain('<center>nginx/')
   })
 })
