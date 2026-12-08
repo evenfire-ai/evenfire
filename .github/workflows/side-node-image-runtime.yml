@@ -1,0 +1,124 @@
+name: Node image runtime
+
+# Builds each Node runtime image and checks the Node version, the Host native
+# modules and the fixture payloads inside it. Not a required check. It runs on
+# a pull request only when the pull request changes one of its inputs (the
+# paths below), and in full on every push to dev and main.
+# scripts/tests/test-ci-side-workflows.sh, in the required Repo hygiene job,
+# pins these triggers and fails when the paths miss an input it can derive: a
+# Dockerfile, a COPY source, an ignore-file candidate, a path a step names,
+# the reusable workflow the notify-failure job calls.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/side-node-image-runtime.yml
+      - .github/workflows/notify-push-failure.yml
+      - .nvmrc
+      - .dockerignore
+      - mcp-host/**
+      - mcp-host/Dockerfile.dockerignore
+      - mcp-host/Dockerfile.slim.dockerignore
+      - mcp-host/Dockerfile.full.dockerignore
+      - mcp-host/Dockerfile.desktop.dockerignore
+      - packages/action-context-contracts/**
+      - packages/codex-catalog-projection/**
+      - packages/gfs-interaction-policy/**
+      - packages/grok-provider-attempt-contract/**
+      - packages/llm-provider-attempt-contract/**
+      - packages/llm-providers/**
+      - mcp-servers/playwright/**
+      - mcp-servers/playwright/.dockerignore
+      - mcp-servers/playwright/Dockerfile.dockerignore
+      - hooks/reference-guardrail-hook/**
+      - hooks/reference-guardrail-hook/.dockerignore
+      - hooks/reference-guardrail-hook/Dockerfile.dockerignore
+      - workflow-recipes/samples/sandbox-ui-test-harness/**
+      - workflow-recipes/samples/sandbox-ui-test-harness/.dockerignore
+      - workflow-recipes/samples/sandbox-ui-test-harness/Dockerfile.dockerignore
+      - scripts/tests/http-fixture-image-smoke.cjs
+  push:
+    branches: [dev, main]
+  workflow_dispatch:
+
+# A newer push to the same pull request cancels the older run: a superseded run
+# only wastes runners. Push runs never share a group (the group is unique per
+# run) and never cancel, so every push to dev and main runs the job in full. The
+# group is prefixed with the workflow name because concurrency groups are
+# repo-wide. This is ci-public.yml's block, copied verbatim.
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('{0}-pr-{1}', github.workflow, github.event.pull_request.number) || format('{0}-{1}', github.workflow, github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  node-runtime-images:
+    name: Node image runtime (${{ matrix.variant.name }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        variant:
+          - name: host-alpine
+            dockerfile: mcp-host/Dockerfile
+            context: .
+            host: true
+          - name: host-slim
+            dockerfile: mcp-host/Dockerfile.slim
+            context: .
+            host: true
+          - name: host-full
+            dockerfile: mcp-host/Dockerfile.full
+            context: .
+            host: true
+          - name: host-desktop
+            dockerfile: mcp-host/Dockerfile.desktop
+            context: .
+            host: true
+          - name: playwright-test
+            dockerfile: mcp-servers/playwright/Dockerfile
+            context: mcp-servers/playwright
+          - name: reference-hook
+            dockerfile: hooks/reference-guardrail-hook/Dockerfile
+            context: hooks/reference-guardrail-hook
+          - name: sandbox-ui
+            dockerfile: workflow-recipes/samples/sandbox-ui-test-harness/Dockerfile
+            context: workflow-recipes/samples/sandbox-ui-test-harness
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Build the final runtime image
+        run: timeout 2400 docker build --pull -f '${{ matrix.variant.dockerfile }}' -t runtime-smoke '${{ matrix.variant.context }}'
+      - name: Verify the effective Node runtime
+        run: |
+          actual=$(timeout 30 docker run --rm --network none --entrypoint node runtime-smoke -p 'process.versions.node')
+          printf 'NODE_RUNTIME=%s\n' "$actual"
+          test "$actual" = "$(tr -d '[:space:]' < .nvmrc)"
+      - name: Verify Host native modules and default SDK transport
+        if: matrix.variant.host == true
+        run: |
+          timeout 60 docker run --rm -i --network none --entrypoint node --workdir /app/mcp-host runtime-smoke --input-type=commonjs < mcp-host/test/image-runtime-smoke.cjs
+
+      - name: Verify patched test Playwright with a real browser session
+        if: matrix.variant.name == 'playwright-test'
+        run: |
+          docker image inspect runtime-smoke --format '{{.Id}}'
+          timeout 90 docker run --rm -i --pull=never --network none --cap-drop ALL --security-opt no-new-privileges --memory=1g --cpus=1 --entrypoint node --workdir /app runtime-smoke --input-type=commonjs < mcp-servers/playwright/test/runtime-smoke.cjs
+
+      - name: Verify HTTP payloads in the upgraded fixture images
+        if: matrix.variant.name == 'reference-hook' || matrix.variant.name == 'sandbox-ui'
+        run: timeout 45 docker run --rm -i --pull=never --network none --cap-drop ALL --security-opt no-new-privileges --memory=256m --cpus=1 --entrypoint node runtime-smoke --input-type=commonjs - '${{ matrix.variant.name }}' < scripts/tests/http-fixture-image-smoke.cjs
+
+  # One Telegram message to the deploy channel when a push run on dev or main
+  # has a failed or cancelled job; GitHub reports a job that reached its
+  # timeout-minutes as cancelled, so failure() alone would miss it. It never
+  # runs on pull_request or workflow_dispatch. See notify-push-failure.yml.
+  notify-failure:
+    name: Notify push failure
+    needs: [node-runtime-images]
+    if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      actions: read
+    uses: ./.github/workflows/notify-push-failure.yml
+    secrets:
+      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}

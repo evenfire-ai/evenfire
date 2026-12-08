@@ -24,7 +24,8 @@ describe('channel credential parent-save planning', () => {
           'telegram-bot-token': { status: 'replaced', value: '  telegram-next  ' },
           'slack-signing-secret': { status: 'replaced', value: 'slack-next' },
         },
-        ['telegram', 'slack']
+        ['telegram', 'slack'],
+        null
       ).operations
     ).toEqual([
       {
@@ -49,7 +50,8 @@ describe('channel credential parent-save planning', () => {
         'telegram-bot-token': { status: 'untouched' },
         'slack-signing-secret': { status: 'restored' },
       },
-      ['telegram', 'slack']
+      ['telegram', 'slack'],
+      null
     )
     expect(plan).toEqual({ operations: [], invalidLabels: [] })
   })
@@ -57,7 +59,8 @@ describe('channel credential parent-save planning', () => {
   it('rejects blank replacements without retaining the value in an error', () => {
     const plan = buildCredentialOperationPlan(
       { 'telegram-bot-token': { status: 'replaced', value: '   ' } },
-      ['telegram']
+      ['telegram'],
+      null
     )
     expect(plan.operations).toEqual([])
     expect(plan.invalidLabels).toEqual(['Telegram bot token'])
@@ -65,11 +68,44 @@ describe('channel credential parent-save planning', () => {
   })
 
   it('rejects operations whose provider is absent from the proposed channel', () => {
-    const plan = buildCredentialOperationPlan({ 'slack-bot-token': { status: 'cleared' } }, [
-      'telegram',
-    ])
+    const plan = buildCredentialOperationPlan(
+      { 'slack-bot-token': { status: 'cleared' } },
+      ['telegram'],
+      null
+    )
     expect(plan.operations).toEqual([])
     expect(plan.invalidLabels).toEqual(['Slack Bot User OAuth Token'])
+  })
+
+  it('writes a stored key even when the proposed channel does not configure its provider (CX-3)', () => {
+    // A stale Slack label with stored Slack keys and no Slack settings: the
+    // credentials API accepts the write, so the page must not refuse it.
+    const plan = buildCredentialOperationPlan(
+      { 'slack-bot-token': { status: 'cleared' } },
+      ['telegram'],
+      ['slack-bot-token']
+    )
+    expect(plan.invalidLabels).toEqual([])
+    expect(plan.operations).toEqual([
+      { kind: 'clear', key: 'slack-bot-token', label: 'Slack Bot User OAuth Token' },
+    ])
+  })
+
+  it('still refuses a key that is not stored for a provider the channel does not configure', () => {
+    const plan = buildCredentialOperationPlan(
+      {
+        'slack-signing-secret': { status: 'replaced', value: 'slack-next' },
+        'slack-bot-token': { status: 'cleared' },
+      },
+      ['telegram'],
+      ['slack-bot-token']
+    )
+    // Witness: the stored key next to it was planned.
+    expect(plan.operations).toEqual([
+      { kind: 'clear', key: 'slack-bot-token', label: 'Slack Bot User OAuth Token' },
+    ])
+    expect(plan.invalidLabels).toEqual(['Slack Signing Secret'])
+    expect(JSON.stringify(plan)).not.toContain('slack-next')
   })
 
   it('cleans only successful fields after a partial save', () => {

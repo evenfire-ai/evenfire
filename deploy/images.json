@@ -54,7 +54,7 @@
       "name": "external-rest-api",
       "path": "external-rest-api",
       "rooted": true,
-      "source_paths": ["external-rest-api/**", "packages/jwt-key-policy/**"],
+      "source_paths": ["external-rest-api/**", "packages/jwt-key-policy/**", "packages/desktop-app-links/**"],
       "published": true,
       "deployed_to_minikube": true
     },
@@ -189,6 +189,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -212,6 +213,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -234,6 +236,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
@@ -257,6 +260,7 @@
       "source_paths": [
         "workflow-recipes/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-sdk/**",
         "packages/workflow-recipe-capability-policy/**",
