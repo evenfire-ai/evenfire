@@ -26,7 +26,12 @@ import type { AppRecorder, AppSnapshot } from './__fixtures__/appViewModelRecord
  * Scenarios for the sidebar "Chats" item (`nav-chat`) when the last chat tab is a
  * persisted chat X of agent A but the selection is elsewhere. S-9 and S-16 assert
  * what the user ends up seeing: the active tab, the selected agent, the shown chat,
- * and that the click seeded no blank chat tab. The S-10 group runs with the host
+ * and that the click seeded no blank chat tab. They are path regressions, not
+ * coverage of the retained agent: off the chat route no chat is active, so the
+ * focused chat's switch re-selects A in the click's own batch and the outcome is
+ * the same whether "Chats" keeps or clears the selection. Keeping the agent is
+ * observable only from the chat route itself, which App.showAllSessions.repro
+ * covers. The S-10 group runs with the host
  * of the focused chat on an access hold. There the ChatPage autoselect can open a
  * blank tab over the focused chat, a known defect present before this change
  * (GitHub #1749): each such scenario asserts only that no other agent's chat is
@@ -240,7 +245,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
     await tearDownShellEnvironment()
   })
 
-  it('S-9: from Settings → Agents with B selected, Chats resumes X of A without a blank tab', async () => {
+  it('S-9 (path regression): from Settings → Agents with B selected, Chats resumes X of A without a blank tab', async () => {
     installShellBridge()
     await bootApp()
     const xTabId = await openChatXFromSidebar()
@@ -473,7 +478,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
     })
   })
 
-  it('S-16: X full screen → "Agent details" → Chats resumes X of A without a blank tab', async () => {
+  it('S-16 (path regression): X full screen → "Agent details" → Chats resumes X of A without a blank tab', async () => {
     installShellBridge()
     await bootApp()
     const xTabId = await openChatXFromSidebar()
