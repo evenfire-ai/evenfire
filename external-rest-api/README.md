@@ -50,6 +50,7 @@ Environment variables:
 - `EXTERNAL_REST_API_MEMBER_REGISTRATION_SERVICE_BASE_URL`: Base URL for internal calls to `member-registration-service`.
 - `EXTERNAL_REST_API_MEMBER_REGISTRATION_SERVICE_SERVICE_TOKEN`: Shared bearer token used when `external-rest-api` authenticates to `member-registration-service`.
 - `EXTERNAL_REST_API_MEMBER_REGISTRATION_SERVICE_SERVICE_NAME`: Service identity sent in `x-service-token` for `member-registration-service` internal auth checks.
+- `EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS`: Profile session cookie retention in seconds (default `2592000`, 30 days). Use a practical positive safe integer, for example `604800` for seven days; an unset or blank value uses the default and an invalid value fails startup. The current parser has no upper-bound check, and extremely large values can fail when Express serializes the cookie expiry. This setting does not extend the signed token's expiry.
 - `EXTERNAL_REST_API_JWT_PUBLIC_KEY`: RSA public key used to verify session JWTs locally in `external-rest-api` (RS256).
 - `EXTERNAL_REST_API_JWT_ISSUER`: Expected `iss` claim for session JWT verification.
 - `EXTERNAL_REST_API_JWT_AUDIENCE`: Expected `aud` claim for session JWT verification.
