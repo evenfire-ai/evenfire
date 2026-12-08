@@ -305,12 +305,11 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
   async function unmatched() {
     const { rows } = await pool.query(
-      `SELECT communication_channel_ref, provider_email, attempt_count
+      `SELECT communication_channel_ref, attempt_count
          FROM external_channel_unmatched_senders ORDER BY communication_channel_ref`
     )
     return rows as Array<{
       communication_channel_ref: string
-      provider_email: string | null
       attempt_count: number
     }>
   }
@@ -377,7 +376,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('T02: a sender whose email matches no user is recorded as unmatched with its email', async () => {
+  it('T02: a sender whose email matches no user is recorded as unmatched', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
 
@@ -390,11 +389,37 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])
     expect(await identities()).toEqual([])
+    expect(slack.usersInfoCalls).toBe(1)
+  })
+
+  it("an unmatched sender's row holds no email", async () => {
+    addChannel('slack-a', [])
+    slack.email = 'unmatched-address@fixture.example.test'
+
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 404,
+      error: 'medium_account_not_found',
+    })
+
+    // The whole row, every column, as Postgres stores it.
+    const { rows } = await pool.query<{ row: Record<string, unknown> }>(
+      `SELECT to_jsonb(u) AS row FROM external_channel_unmatched_senders u`
+    )
+    expect(rows).toHaveLength(1)
+    const row = rows[0]!.row
+    expect(row).toMatchObject({
+      communication_channel_ref: 'channels/slack-a',
+      provider_scope_id: WORKSPACE,
+      provider_account_id: SENDER,
+      attempt_count: 1,
+    })
+    expect(JSON.stringify(row)).not.toContain('unmatched-address')
+    expect(JSON.stringify(row).toLowerCase()).not.toContain('@fixture.example.test')
     expect(slack.usersInfoCalls).toBe(1)
   })
 
@@ -416,36 +441,146 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'gone@example.test',
         attempt_count: 1,
       },
     ])
   })
 
-  it('T04: no profile email is unmatched with a NULL email; a foreign team writes nothing (R125)', async () => {
+  it('T04: no profile email is unmatched', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = null
     await expect(resolve('slack-a')).resolves.toMatchObject({ ok: false, status: 404 })
     expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-a', provider_email: null, attempt_count: 1 },
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
     ])
+    expect(await identities()).toEqual([])
+    expect(slack.usersInfoCalls).toBe(1)
+  })
 
-    await pool.query('TRUNCATE external_channel_unmatched_senders')
+  it('a sender of another Slack team is recorded once and not looked up again that day', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    // The sender's email would match Ana; the team decides.
     slack.email = 'ana@example.test'
     slack.senderTeamId = 'T0OTHER1'
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: false, status: 404 })
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: false, status: 404 })
-    slack.senderTeamId = null
-    await expect(resolve('slack-a')).resolves.toMatchObject({ ok: false, status: 404 })
+    const notFound = { ok: false, status: 404, error: 'medium_account_not_found' }
+
+    await expect(resolve('slack-a')).resolves.toEqual(notFound)
+    expect(slack.authCalls).toBe(1)
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(gatewayReads.getSecret).toBe(1)
+    expect(await unmatched()).toEqual([
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
+    ])
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
-    expect(await unmatched()).toEqual([])
-    expect(slack.usersInfoCalls).toBe(4)
 
-    slack.senderTeamId = WORKSPACE
-    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
-    expect((await identities())[0]?.origin).toBe('email')
+    // The next message that day: no Secret read and no Slack call.
+    await expect(resolve('slack-a')).resolves.toEqual(notFound)
+    expect(slack.authCalls).toBe(1)
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(gatewayReads.getSecret).toBe(1)
+    expect(await unmatched()).toEqual([
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
+    ])
+
+    // A users.info answer without a team is recorded the same way.
+    slack.senderTeamId = null
+    await expect(resolve('slack-b')).resolves.toEqual(notFound)
+    expect(slack.usersInfoCalls).toBe(2)
+    await expect(resolve('slack-b')).resolves.toEqual(notFound)
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await unmatched()).toEqual([
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
+      { communication_channel_ref: 'channels/slack-b', attempt_count: 2 },
+    ])
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+  })
+
+  it('a workspace mismatch, a missing scope and a failed lookup write nothing', async () => {
+    addChannel('slack-a', [])
+    slack.email = 'nobody@example.test'
+
+    // The message's workspace is not the bot's team: the lookup stops at auth.test.
+    await expect(resolve('slack-a', { workspaceId: 'T0FAKE1' })).resolves.toEqual({
+      ok: false,
+      status: 404,
+      error: 'medium_account_not_found',
+    })
+    expect(slack.authCalls).toBe(1)
+    expect(slack.usersInfoCalls).toBe(0)
+    expect(await unmatched()).toEqual([])
+
+    // The token lacks users:read.email.
+    slack.scopes = 'users:read'
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 403,
+      error: 'lookup_permission_missing',
+    })
+    expect(slack.authCalls).toBe(2)
+    expect(slack.usersInfoCalls).toBe(0)
+    expect(await unmatched()).toEqual([])
+
+    // users.info fails.
+    slack.scopes = 'users:read,users:read.email'
+    slack.usersInfoStatus = 500
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 502,
+      error: 'email_lookup_failed',
+    })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await unmatched()).toEqual([])
+
+    // The bot token is missing: the Secret was read, Slack was not called.
+    tokenPresent = false
+    const secretReadsBefore = gatewayReads.getSecret
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 502,
+      error: 'email_lookup_failed',
+    })
+    expect(gatewayReads.getSecret).toBe(secretReadsBefore + 1)
+    expect(slack.authCalls).toBe(3)
+    expect(await unmatched()).toEqual([])
+    expect(await identities()).toEqual([])
+  })
+
+  it('the row is refreshed after a day and removed when the key is linked', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    slack.senderTeamId = 'T0OTHER1'
+    const notFound = { ok: false, status: 404, error: 'medium_account_not_found' }
+
+    await expect(resolve('slack-a')).resolves.toEqual(notFound)
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await unmatched()).toEqual([
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
+    ])
+
+    // After a day the lookup runs again and refreshes the row.
+    await pool.query(
+      `UPDATE external_channel_unmatched_senders SET looked_up_at = now() - interval '25 hours'`
+    )
+    await expect(resolve('slack-a')).resolves.toEqual(notFound)
+    expect(slack.usersInfoCalls).toBe(2)
+    const refreshed = await pool.query<{ attempt_count: number; fresh: boolean }>(
+      `SELECT attempt_count, looked_up_at > now() - interval '1 hour' AS fresh
+         FROM external_channel_unmatched_senders`
+    )
+    expect(refreshed.rows).toEqual([{ attempt_count: 2, fresh: true }])
+
+    // A code link of the key removes its unmatched rows.
+    expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
+    expect(await unmatched()).toEqual([])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
   })
 
   it('T05: a token without users:read.email answers 403 with nothing written and nothing cached', async () => {
@@ -648,7 +783,6 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 3,
       },
     ])
@@ -684,12 +818,10 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
       {
         communication_channel_ref: 'channels/slack-b',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])
@@ -875,10 +1007,10 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     )
     await pool.query(
       `INSERT INTO external_channel_unmatched_senders
-         (communication_channel_ref, medium, provider_scope_id, provider_account_id, provider_email,
+         (communication_channel_ref, medium, provider_scope_id, provider_account_id,
           attempt_count, first_seen_at, last_seen_at, looked_up_at)
-       VALUES ('channels/slack-a', 'slack', $1, 'U0OTHER1', NULL, 1, now(), now(), now()),
-              ('channels/slack-b', 'slack', $1, 'U0OTHER1', NULL, 1, now(), now(), now())`,
+       VALUES ('channels/slack-a', 'slack', $1, 'U0OTHER1', 1, now(), now(), now()),
+              ('channels/slack-b', 'slack', $1, 'U0OTHER1', 1, now(), now(), now())`,
       [WORKSPACE]
     )
 
