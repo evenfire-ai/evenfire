@@ -1819,8 +1819,9 @@ Turning the fallback on needs the opt-in marker. A
 `PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
 also carry `channelFallbackOptIn: true`, unless the stored value is already `true`;
 otherwise control-api writes nothing and answers `409 channel_fallback_opt_in_required`.
-`preferredMedium` and `channelFallbackEnabled` are optional: a field that is absent
-keeps its stored value, and a body that names no preference field is answered with 400.
+`preferredMedium`, `preferredAccountId` and `channelFallbackEnabled` are optional: a field
+that is absent keeps its stored value, and a body that names none of the three is answered
+with `400 invalid_preferred_medium`.
 The Desktop App and Profile UI send only the field the user changed, and send `true`
 only together with the marker, so a page or app that holds an old value cannot
 overwrite a newer one by saving another setting. A Desktop build older than the marker
