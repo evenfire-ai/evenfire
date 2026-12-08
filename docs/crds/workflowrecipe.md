@@ -457,7 +457,7 @@ Step fields (`spec.steps[]`, max 100 steps):
 | `maxIterations`          | integer  | `50`    | 1–100. Maximum LLM tool-calling iterations for this step.                                                                                                    |
 | `agent.provider`         | string   | --      | Per-step provider override. Same enum as [`spec.agent.provider`](#39-agent-configuration-specagent).                                                        |
 | `agent.model`            | string   | --      | Per-step model override. `^[A-Za-z0-9._:/-]{1,128}$`.                                                                                                        |
-| `agent.soul`             | string   | --      | This step's system prompt, cleared after each attempt. Max 65,536 bytes of UTF-8 (WRC answers 422; the built-in coordinator fails the run before its first step). |
+| `agent.soul`             | string   | --      | This step's system prompt, cleared after each attempt. Max 65,536 bytes of UTF-8 (WRC answers 422; the built-in coordinator fails the run before its first step). The CRD's `maxLength` counts characters, so a multibyte soul can pass admission and still be refused. |
 | `requiresApproval`       | object   | --      | Human approval gate. See [§3.1.2](#312-step-approval-gates-stepsrequiresapproval).                                                                           |
 
 `step.agent` cannot be combined with `run` (CEL). Defaults above are CRD
