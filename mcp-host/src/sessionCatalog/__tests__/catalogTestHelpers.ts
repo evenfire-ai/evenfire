@@ -67,7 +67,8 @@ export async function openRpcSession(
 /**
  * An rpc session ended as a state.db written before the end op refused rpc
  * sessions may hold one. The end op can no longer produce it, so the row is
- * ended with the op's own statement.
+ * ended with the op's own statement. Such a row predates the outbox and has
+ * no outbox row: the one its live phase wrote here is acked away.
  */
 export async function legacyEndedRpcSession(
   h: CatalogHarness,
@@ -84,6 +85,13 @@ export async function legacyEndedRpcSession(
     end_reason: 'identity_revoked',
   })
   if (ended.changes !== 1) throw new Error(`could not end session ${opened.conv.id}`)
+  const live = outboxRow(h.db, opened.conv.id)
+  if (live) {
+    await h.handle.persistQueue.enqueueSync({
+      kind: 'catalog_outbox_ack',
+      pairs: [{ sessionId: live.sessionId, version: live.version }],
+    })
+  }
   return opened
 }
 
