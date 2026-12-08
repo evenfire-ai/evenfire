@@ -754,11 +754,16 @@ export function App() {
   // pending-selection machine, §4 — never reimplemented); app tabs are launched
   // by the seam from the committed store, not here; DOM tabs (files/settings)
   // render from the derived `navItem`, so this only drops the app chrome.
+  // `clicked`: the user picked this very tab. Only then is a blank chat tab's
+  // agent a choice to wake its host; a reveal that follows a close, a keyboard
+  // tab command or a composer shortcut shows a tab the implicit default may
+  // have seeded, so it does not wake.
   const revealWorkspaceTab = React.useCallback(
     (
       tab: WorkspaceTab | undefined,
       inDrawer = chatDrawerVisibleRef.current,
-      navigationIntentAlreadyStarted = false
+      navigationIntentAlreadyStarted = false,
+      clicked = false
     ) => {
       if (!tab || tab.kind === 'files' || tab.kind === 'settings' || tab.kind === 'preview') {
         if (!inDrawer) leaveSandboxForChat()
@@ -780,6 +785,7 @@ export function App() {
       const navigationIntentOption = navigationIntentAlreadyStarted
         ? { navigationIntentAlreadyStarted: true }
         : {}
+      const blankWakeOption = clicked ? {} : { wake: false }
       if (inDrawer) {
         // Swap the shared <ChatPage>'s conversation in place, keeping the live
         // app mounted and the `apps` route active. A blank tab with no agent
@@ -795,7 +801,12 @@ export function App() {
                   keepNavItem: true,
                   ...navigationIntentOption,
                 }
-              : { selectLatest: false, keepNavItem: true, ...navigationIntentOption }
+              : {
+                  selectLatest: false,
+                  keepNavItem: true,
+                  ...navigationIntentOption,
+                  ...blankWakeOption,
+                }
           )
         }
         return
@@ -813,7 +824,7 @@ export function App() {
           agentRef,
           chatId
             ? { chatId, title: tab.title, selectLatest: false, ...navigationIntentOption }
-            : { selectLatest: false, ...navigationIntentOption }
+            : { selectLatest: false, ...navigationIntentOption, ...blankWakeOption }
         )
       } else {
         vm.handleNavSelect(DESKTOP_ROUTES.chat)
@@ -833,7 +844,7 @@ export function App() {
       // a live view is left as it is (Refresh is the explicit reload).
       activateAndLaunch(
         state => selectWorkspaceTab(state, id),
-        () => revealWorkspaceTab(tab, false, true),
+        () => revealWorkspaceTab(tab, false, true, true),
         ACTIVE_TAB_LAUNCH
       )
     },
@@ -849,7 +860,7 @@ export function App() {
       )
       if (tab) {
         vm.beginUserNavigationIntent()
-        revealWorkspaceTab(tab, true, true)
+        revealWorkspaceTab(tab, true, true, true)
       }
     },
     [revealWorkspaceTab, vm.beginUserNavigationIntent]

@@ -89,6 +89,39 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     expect(wakeCalls(bridge).map(([agentRef]) => agentRef)).toEqual([A])
   })
 
+  it('closing All sessions reveals the implicit default blank tab without a wake; clicking that tab wakes it', async () => {
+    addChats(
+      Array.from({ length: 16 }, (_, index) => ({
+        agentRef: B,
+        id: `chat-b${index + 1}`,
+        title: `Chat B${index + 1}`,
+        at: new Date(Date.UTC(2026, 9, 30 - index, 10)).toISOString(),
+      }))
+    )
+    const bridge = installShellBridge()
+    await bootApp()
+    await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
+    expect(recorder.vm?.activeChatId).toBeNull()
+    const strip = () => within(screen.getByRole('toolbar', { name: 'Workspace tabs' }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Show all' }))
+    await settle()
+    fireEvent.click(strip().getByRole('button', { name: /^Close All sessions/ }))
+    await settle()
+    await waitFor(() => expect(recorder.vm?.navItem).toBe('chat'))
+    expect(recorder.vm?.selectedAgent).toBe(A)
+    expect(wakeCalls(bridge), formatTimeline(recorder, 'close All sessions')).toEqual([])
+
+    // Positive witness: picking that same tab in the strip is the user's choice.
+    fireEvent.click(screen.getByRole('button', { name: 'Show all' }))
+    await settle()
+    expect(recorder.vm?.navItem).toBe('sessions')
+    const chatTabs = recorder.vm!.workspaceTabs.tabs.filter(tab => tab.kind === 'chat')
+    expect(chatTabs).toHaveLength(1)
+    fireEvent.click(strip().getByRole('button', { name: chatTabs[0]!.title }))
+    await waitFor(() => expect(wakeCalls(bridge)).toEqual([[A, { fresh: false }]]))
+  })
+
   it('the composer without a chat reads the model list chat-less on boot and on focus; a chat reads it with the chat', async () => {
     // Main issues a wake-capable token for the model read only when it names a
     // chat (appService.hostModels.test.ts); here the renderer side of that
