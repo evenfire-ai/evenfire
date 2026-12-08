@@ -10,8 +10,11 @@ const references = [
   ['profile-ui/lib/', 'profile-ui'],
   ['rpc-proxy/node_modules/.bin/tsx', 'rpc-proxy'],
   ['workflow-recipes/src/', 'workflow-recipes'],
+  ['gfs-controller/src/', 'gfs-controller'],
+  // This helper dynamically loads the GFS producer modules used by Desktop tests.
+  ['createEditorMainProducerFixture', 'gfs-controller'],
 ]
-const producerOrder = ['control-api', 'profile-ui', 'rpc-proxy', 'workflow-recipes']
+const producerOrder = ['control-api', 'profile-ui', 'rpc-proxy', 'workflow-recipes', 'gfs-controller']
 const commentLine = /^[\t\v\f\r ]*(?:\/\/|\/\*|\*)/
 
 /** Discover the installer's declared producer references without following links. */
