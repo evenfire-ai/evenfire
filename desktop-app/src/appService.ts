@@ -3591,9 +3591,10 @@ export class AppService {
     const parsed = parseHideBatchResponse(raw)
     if (!parsed.ok) throw new Error(`Invalid session catalog hide response (${parsed.reason})`)
     // The renderer acknowledges the batch from this answer, so one that does not
-    // account for the items sent is refused rather than acknowledged in part.
-    if (parsed.hidden + parsed.rejected.length > sent.length) {
-      throw new Error('Invalid session catalog hide response (count_exceeds_batch)')
+    // account for every item sent (too many or too few) is refused rather than
+    // acknowledged in part: an unaccounted item would be acked as hidden for good.
+    if (parsed.hidden + parsed.rejected.length !== sent.length) {
+      throw new Error('Invalid session catalog hide response (count_mismatch)')
     }
     const rejectedPositions = new Set<number>()
     for (const entry of parsed.rejected) {
