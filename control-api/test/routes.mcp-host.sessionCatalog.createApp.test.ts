@@ -34,9 +34,13 @@ vi.mock('../src/services/notificationEmitter.js', () => ({
   enqueueApprovalUpdatedNotification: vi.fn().mockResolvedValue(undefined),
 }))
 
+// Express routes case-insensitively and with a trailing slash, so each alias
+// that reaches the handler must also skip the global parser.
 const PATHS = [
   '/api/v1/mcp-host/session-catalog/events',
   '/api/v1//mcp-host/session-catalog/events',
+  '/API/V1/MCP-HOST/SESSION-CATALOG/EVENTS',
+  '/api/v1/mcp-host/session-catalog/events/',
 ] as const
 
 // A batch the validator accepts, padded with an ignored envelope key: if the
@@ -255,6 +259,8 @@ describe('createApp POST /api/v1/mcp-host/session-catalog/rebuild body cap', () 
   const REBUILD_PATHS = [
     '/api/v1/mcp-host/session-catalog/rebuild',
     '/api/v1//mcp-host/session-catalog/rebuild',
+    '/API/V1/MCP-HOST/SESSION-CATALOG/REBUILD',
+    '/api/v1/mcp-host/session-catalog/rebuild/',
   ] as const
   for (const path of REBUILD_PATHS) {
     it(`answers 413 body_too_large past ${MAX_INGEST_BODY_BYTES} bytes before the JWT (${path})`, async () => {

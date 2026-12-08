@@ -54,6 +54,7 @@ import {
   stopRegistryPullSecretReconcileCron,
 } from './services/registryPullSecretReconcileCron.js'
 import { countHostsNeedingRebuild } from './services/sessionCatalog/readService.js'
+import { warnIfSessionCatalogTitlesUnavailable } from './services/sessionCatalog/titleCrypto.js'
 import { runSlackSharedWorkspaceStartupCheck } from './services/slackSharedWorkspaceCheck.js'
 import {
   reconcileSubscriptionCatalogsFromEnv,
@@ -163,6 +164,7 @@ async function main(): Promise<void> {
   ensureStartupActive()
   logger.info({ event: 'control_api_database_ready' }, 'Database schema ready')
   setSessionCatalogNeedsRebuildSource(() => countHostsNeedingRebuild(pool))
+  warnIfSessionCatalogTitlesUnavailable(rootLogger.child({ module: 'session-catalog' }))
   await bootstrapConfiguredPr2Readiness()
   ensureStartupActive()
   const userAccessPolicy = await resolveEffectiveUserAccessPolicy()

@@ -50,6 +50,19 @@ const RATE_LIMITED_RECORDS = JSON.parse(
     'utf8'
   )
 ) as Record<string, RateLimitedRecord>
+// control-api's real 409 for a DELETE at the user's hidden-session cap.
+const HIDDEN_LIMIT_RECORD = JSON.parse(
+  readFileSync(
+    new URL(
+      '../../control-api/test/fixtures/session-catalog/control-api.hidden-limit.json',
+      import.meta.url
+    ),
+    'utf8'
+  )
+)['DELETE /external/users/:userId/sessions/:agent/:chatId hidden-limit'] as {
+  status: number
+  body: { contentType: string; text: string }
+}
 const EDGE_LIMITED = 'GET /external/users/:userId/sessions rate-limited'
 const USER_LIMITED = 'POST /external/users/:userId/sessions/hidden user-rate-limited'
 
@@ -314,5 +327,18 @@ describe('GET/DELETE/POST /me/sessions (C9 pass-through)', () => {
     const { url, init } = call()
     expect(init.method).toBe('DELETE')
     expect(url.pathname).toBe(`/api/v1/external/users/${USER_ID}/sessions/agent-a/chat-1`)
+  })
+
+  it("relays control-api's 409 hidden_limit of a DELETE at the cap", async () => {
+    const { status, body } = HIDDEN_LIMIT_RECORD
+    mocks.controlApiFetch.mockResolvedValue(
+      new Response(body.text, { status, headers: { 'content-type': body.contentType } })
+    )
+    const res = await request(createApp())
+      .delete('/api/v1/me/sessions/agent-a/chat-1')
+      .set('authorization', 'Bearer session-test-token')
+    expect(res.status).toBe(409)
+    expect(res.body).toEqual({ error: 'hidden_limit' })
+    expect(call().url.pathname).toBe(`/api/v1/external/users/${USER_ID}/sessions/agent-a/chat-1`)
   })
 })
