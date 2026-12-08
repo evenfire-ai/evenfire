@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -811,46 +811,130 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
   }, 180_000)
 
   describe('T19 (R52): runtime role access to the new tables', () => {
-    function deploymentRelationQuery(profileFile: string): string {
-      const script = readFileSync(
-        new URL('../../deploy/scripts/run-control-api-db-migration.sh', import.meta.url),
-        'utf8'
+    const migrationScript = readFileSync(
+      new URL('../../deploy/scripts/run-control-api-db-migration.sh', import.meta.url),
+      'utf8'
+    )
+    const sequenceProfileFile = fileURLToPath(
+      new URL(
+        '../../deploy/scripts/control-api-runtime-sequence-access-profiles.tsv',
+        import.meta.url
       )
-      const start = script.indexOf('\nruntime_access_contract_values() {')
-      const end = script.indexOf('\nverify_trace_maintenance_access_contract() {', start)
-      if (start < 0 || end < 0) throw new Error('Deployment runtime access verifier is missing')
+    )
+
+    // The deployment script's own functions, from `start` up to the trace
+    // maintenance verifier, with the given stand-ins defined first.
+    function deploymentScript(start: string, standIns: string): string {
+      const from = migrationScript.indexOf(`\n${start}() {`)
+      const to = migrationScript.indexOf('\nverify_trace_maintenance_access_contract() {', from)
+      if (from < 0 || to < 0) throw new Error('Deployment runtime access verifier is missing')
+      return `set -euo pipefail
+RUNTIME_ACCESS_PROFILES_FILE="$1"
+RUNTIME_SEQUENCE_ACCESS_PROFILES_FILE="$2"
+die() { printf '%s\\n' "$*" >&2; exit 1; }
+${standIns}
+${migrationScript.slice(from, to)}
+verify_runtime_access_contract`
+    }
+
+    // Runs verify_runtime_access_contract as the deployment runs it: its two
+    // queries are answered by this database, and its own comparison decides
+    // the exit code.
+    async function runDeploymentContract(
+      pool: Pool,
+      profileFile: string
+    ): Promise<{ relations: string; status: number | null; stderr: string }> {
       const output = execFileSync(
         'bash',
         [
           '-c',
-          `set -euo pipefail
-RUNTIME_ACCESS_PROFILES_FILE="$1"
-RUNTIME_SEQUENCE_ACCESS_PROFILES_FILE="$2"
-die() { printf '%s\\n' "$*" >&2; exit 1; }
-assert_db_query_equals() { printf '%s\\0' "$3"; }
-${script.slice(start, end)}
-verify_runtime_access_contract`,
+          deploymentScript(
+            'runtime_access_contract_values',
+            `assert_db_query_equals() { printf '%s\\0' "$3"; }`
+          ),
           'deployment-runtime-access',
           profileFile,
-          fileURLToPath(
-            new URL(
-              '../../deploy/scripts/control-api-runtime-sequence-access-profiles.tsv',
-              import.meta.url
-            )
-          ),
+          sequenceProfileFile,
         ],
         { encoding: 'utf8', timeout: 10_000 }
       )
       const queries = output.split('\0').filter(Boolean)
       expect(queries).toHaveLength(2)
-      return queries[0]!
+      const [relations, sequences] = queries as [string, string]
+      const answer = async (sql: string) =>
+        String((await pool.query({ text: sql, rowMode: 'array' })).rows[0][0])
+      const result = spawnSync(
+        'bash',
+        [
+          '-c',
+          deploymentScript(
+            'assert_db_query_equals',
+            `db_query() {
+  case "$1" in
+    *'expected_access(relation_name, access_profile)'*) printf '%s\\n' "$RELATION_ANSWER" ;;
+    *'expected_access(sequence_name, access_profile)'*) printf '%s\\n' "$SEQUENCE_ANSWER" ;;
+    *) die "unexpected deployment query" ;;
+  esac
+}`
+          ),
+          'deployment-runtime-access',
+          profileFile,
+          sequenceProfileFile,
+        ],
+        {
+          encoding: 'utf8',
+          timeout: 10_000,
+          env: {
+            PATH: process.env.PATH,
+            RELATION_ANSWER: await answer(relations),
+            SEQUENCE_ANSWER: await answer(sequences),
+          },
+        }
+      )
+      if (result.error) throw result.error
+      return { relations, status: result.status, stderr: result.stderr }
+    }
+
+    // As control_api_runtime, in a transaction rolled back at the end: insert
+    // an identity, then delete it.
+    async function identityDeleteAsRuntime(
+      pool: Pool
+    ): Promise<{ inserted: number | null; deleted: number | null } | { refused: string }> {
+      const client = await pool.connect()
+      try {
+        await client.query('BEGIN')
+        await client.query('SET LOCAL ROLE control_api_runtime')
+        const inserted = await client.query<{ id: string }>(
+          `INSERT INTO external_channel_identities(
+             user_id, medium, provider_scope_id, provider_account_id, origin
+           ) VALUES ($1, 'slack', 'T-rerun', 'U-rerun', 'email') RETURNING id`,
+          [randomUUID()]
+        )
+        try {
+          const deleted = await client.query(
+            'DELETE FROM external_channel_identities WHERE id = $1',
+            [inserted.rows[0]!.id]
+          )
+          return { inserted: inserted.rowCount, deleted: deleted.rowCount }
+        } catch (error) {
+          const code = (error as { code?: unknown }).code
+          if (typeof code !== 'string') throw error
+          return { refused: code }
+        }
+      } finally {
+        try {
+          await client.query('ROLLBACK')
+        } finally {
+          client.release()
+        }
+      }
     }
 
     const profileFile = fileURLToPath(
       new URL('../../deploy/scripts/control-api-runtime-access-profiles.tsv', import.meta.url)
     )
 
-    it('lets control_api_runtime select, insert, update and delete', async () => {
+    it('the runtime role cannot delete an identity', async () => {
       const pool = await createDatabase('mig0161_runtime')
       await runInitDb(pool)
       const client = await pool.connect()
@@ -865,20 +949,32 @@ verify_runtime_access_contract`,
           [user]
         )
         const id = inserted.rows[0]!.id
-        await client.query(
+        const updated = await client.query(
           `UPDATE external_channel_identities
               SET disabled_at = now(), disabled_reason = 'user_unlink' WHERE id = $1`,
           [id]
         )
+        expect(updated.rowCount).toBe(1)
         const selected = await client.query(
           'SELECT disabled_reason FROM external_channel_identities WHERE id = $1',
           [id]
         )
         expect(selected.rows).toEqual([{ disabled_reason: 'user_unlink' }])
-        expect(
-          (await client.query('DELETE FROM external_channel_identities WHERE id = $1', [id]))
-            .rowCount
-        ).toBe(1)
+
+        await client.query('SAVEPOINT identity_delete')
+        const refusal = await client
+          .query('DELETE FROM external_channel_identities WHERE id = $1', [id])
+          .then(
+            result => ({ deleted: result.rowCount }),
+            (error: { code?: unknown }) => ({ code: error.code })
+          )
+        expect(refusal).toEqual({ code: '42501' })
+        await client.query('ROLLBACK TO SAVEPOINT identity_delete')
+        const kept = await client.query(
+          'SELECT disabled_reason FROM external_channel_identities WHERE id = $1',
+          [id]
+        )
+        expect(kept.rows).toEqual([{ disabled_reason: 'user_unlink' }])
 
         await client.query(
           `INSERT INTO external_channel_unmatched_senders(
@@ -924,7 +1020,7 @@ verify_runtime_access_contract`,
       expect(privileges.rows).toEqual([
         {
           relation: 'external_channel_identities',
-          privileges: ['SELECT', 'INSERT', 'UPDATE', 'DELETE'],
+          privileges: ['SELECT', 'INSERT', 'UPDATE'],
         },
         {
           relation: 'external_channel_unmatched_senders',
@@ -933,37 +1029,58 @@ verify_runtime_access_contract`,
       ])
     }, 120_000)
 
-    it('passes the deployment access contract with each new table legacy_dml, and fails with one line removed', async () => {
-      const profile = readFileSync(profileFile, 'utf8')
-      for (const relation of [
-        'external_channel_identities',
-        'external_channel_unmatched_senders',
-      ]) {
-        expect(profile.split('\n')).toContain(`${relation}\tlegacy_dml`)
-      }
+    it('the deployment access contract passes with identities as link_lifecycle and fails when the profile disagrees with the grant', async () => {
+      const lines = readFileSync(profileFile, 'utf8').split('\n')
+      expect(lines).toContain('external_channel_identities\tlink_lifecycle')
+      expect(lines).toContain('external_channel_unmatched_senders\tlegacy_dml')
       const pool = await createDatabase('mig0161_contract')
       await runInitDb(pool)
-      const violations = async (sql: string) =>
-        Number((await pool.query({ text: sql, rowMode: 'array' })).rows[0][0])
 
-      expect(await violations(deploymentRelationQuery(profileFile))).toBe(0)
+      const passed = await runDeploymentContract(pool, profileFile)
+      expect(passed.relations).toContain(`('external_channel_identities', 'link_lifecycle')`)
+      expect(passed.relations).toContain(`('external_channel_unmatched_senders', 'legacy_dml')`)
+      expect(passed.status).toBe(0)
+      expect(passed.stderr).not.toContain('differ from the explicit access contract')
 
       const directory = mkdtempSync(join(tmpdir(), 'mig0161-profile-'))
       try {
-        for (const relation of [
-          'external_channel_identities',
-          'external_channel_unmatched_senders',
-        ]) {
-          const trimmed = join(directory, `${relation}.tsv`)
-          const lines = profile.split('\n')
-          const kept = lines.filter(line => line !== `${relation}\tlegacy_dml`)
-          expect(kept).toHaveLength(lines.length - 1)
-          writeFileSync(trimmed, kept.join('\n'))
-          expect(await violations(deploymentRelationQuery(trimmed))).toBe(1)
+        for (const [relation, profile, disagreeing] of [
+          ['external_channel_identities', 'link_lifecycle', 'legacy_dml'],
+          ['external_channel_unmatched_senders', 'legacy_dml', 'link_lifecycle'],
+        ] as const) {
+          const changedFile = join(directory, `${relation}.tsv`)
+          const changed = lines.map(line =>
+            line === `${relation}\t${profile}` ? `${relation}\t${disagreeing}` : line
+          )
+          expect(changed).toContain(`${relation}\t${disagreeing}`)
+          writeFileSync(changedFile, changed.join('\n'))
+          const failed = await runDeploymentContract(pool, changedFile)
+          expect(failed.relations).toContain(`('${relation}', '${disagreeing}')`)
+          expect(failed.status).toBe(1)
+          expect(failed.stderr).toContain(
+            "control_api_runtime relation privileges differ from the explicit access contract (expected 0, got '1')\n"
+          )
         }
       } finally {
         rmSync(directory, { recursive: true, force: true })
       }
+    }, 120_000)
+
+    it('a rerun of the schema step removes DELETE granted by an earlier version', async () => {
+      const pool = await createDatabase('mig0161_rerun_grant')
+      await runInitDb(pool)
+      // The grant an earlier version of the schema step gave the runtime role.
+      await pool.query('GRANT DELETE ON TABLE external_channel_identities TO control_api_runtime')
+      expect(await identityDeleteAsRuntime(pool)).toEqual({ inserted: 1, deleted: 1 })
+
+      await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
+        EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+      ])
+      expect((await schemaState(pool)).receipt).toBe(false)
+      await runInitDb(pool)
+      expect((await schemaState(pool)).receipt).toBe(true)
+
+      expect(await identityDeleteAsRuntime(pool)).toEqual({ refused: '42501' })
     }, 120_000)
   })
 })

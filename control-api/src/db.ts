@@ -3509,7 +3509,8 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
  *   records how the link was made; `disabled_reason` is set exactly when
  *   `disabled_at` is. `user_id` has no foreign key, as
  *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
- *   disabled identity stays as history.
+ *   disabled identity stays as history. The runtime role cannot delete an
+ *   identity; a link ends by disabling its row.
  * - `external_channel_unmatched_senders` records senders the email lookup did
  *   not match, or whose Slack team is not the bot's, per External channel ref
  *   and provider key. It stores no email address.
@@ -3517,7 +3518,7 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
  *   link projects; code-confirmed rows keep the default `false`.
  * - The active-account unique index excludes Slack; Slack gets its own unique
  *   index that adds the channel ref, so one Slack account has one active row
- *   per External channel.
+ *   per conversation and External channel.
  * - `users_lower_email_idx` serves the case-insensitive email match.
  *
  * Backfill, Slack only (Teams rows are not read):
@@ -3604,9 +3605,11 @@ async function applyExternalChannelIdentitiesSchema(db: DbClient): Promise<void>
       FROM PUBLIC;
     REVOKE ALL PRIVILEGES ON TABLE external_channel_identities, external_channel_unmatched_senders
       FROM trace_maintenance_runtime, workflow_recipes_runtime;
+    GRANT SELECT, INSERT, UPDATE ON TABLE external_channel_identities TO control_api_runtime;
     GRANT SELECT, INSERT, UPDATE, DELETE
-      ON TABLE external_channel_identities, external_channel_unmatched_senders
+      ON TABLE external_channel_unmatched_senders
       TO control_api_runtime;
+    REVOKE DELETE ON TABLE external_channel_identities FROM control_api_runtime;
     REVOKE TRUNCATE, REFERENCES, TRIGGER
       ON TABLE external_channel_identities, external_channel_unmatched_senders
       FROM control_api_runtime;
