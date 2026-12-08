@@ -133,6 +133,12 @@ function serverRow(
   }
 }
 
+/**
+ * Folds `page` into `prev` by the table above. A tail is applied to `chain`
+ * as given and carries no chain id of its own, so the merge cannot tell a tail
+ * of a chain a later head replaced: the caller must drop a tail whose request
+ * was made for a chain id other than the feed's current one.
+ */
 export function mergeCatalogFeedPage(
   prev: readonly CatalogFeedRow[],
   chain: CatalogFeedChain,
