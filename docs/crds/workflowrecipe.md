@@ -1475,6 +1475,14 @@ spec:
 - Runtime: a coordinator with `publishTargets` fails loudly if the GFS access token is not wired (_"GFS_ACCESS_FILE is required when spec.gfs.publishTargets is configured"_).
 - Runtime: mounts exceeding the host identity's scopes surface as `PendingMount`; the recipe is **not** escalated.
 
+**Where a published file is recorded**
+
+The published file is not written onto the WorkflowRecipe status. The coordinator pod `<recipe-name>-coordinator` (namespace `sandbox-recipes`, label `clerum.io/component: workflow-coordinator`) logs one structured info line, `Workflow outputs published to EvenDrive`, when at least one publish target stored a file it could describe. Each entry has `drive`, `gfsUri` and `name` from the Global File System response. `webLink`, when present, is the Profile UI share link (`/open/files?uri=…`) for that `gfsUri`. A recipe with no `publishTargets` logs nothing new.
+
+workflow-recipes copies `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` into `WRC_PROFILE_UI_BASE_URL` and forwards it only to a coordinator that publishes, as `EVENFIRE_WORKFLOW_PROFILE_UI_BASE_URL`. It also sets `EVENFIRE_WORKFLOW_ALLOW_LOOPBACK_PROFILE_UI` to `true` only when `WRC_ALLOW_LOOPBACK_PROFILE_UI` is exactly `true`. That flag is set in the minikube overlay and unset in `deploy/base`. Without a usable origin the entries are still logged, without `webLink`. A local-only origin counts as unusable unless the flag is set: a link built from it would open on the reader's own computer. An origin that is not an `http(s)` origin without credentials, a path, a query or a fragment is ignored the same way; the warning names the variable and not the value. `deploy/base` ships a loopback Profile UI origin and does not set the flag, so a base install logs no `webLink`. See [How users reach the platform](../deploy/production.md#how-users-reach-the-platform).
+
+If a later target fails, or the run is cancelled after an earlier target stored a file, the same info line lists the files already stored, and the run is still failed or cancelled. A publish whose response does not include `drive`, `gfsUri` and `name` is kept — the warning names the target drive and the HTTP status, not the body — and left off the list. A `gfsUri` that cannot form a link stays on the list without `webLink`, with a warning that names the `gfsUri`.
+
 ## 4. Conditional Resource Inclusion
 
 **Inspired by**: kro `includeWhen`, Helm `{{- if }}`

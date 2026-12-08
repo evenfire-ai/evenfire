@@ -134,6 +134,23 @@ and old `/contexts` links redirect to Agents. The former **Publisher** screens n
 **Marketplace › your org** (`/publisher/*` redirects there). A **Traces**
 section (`/traces/*`) exists but is hidden from the sidebar.
 
+**Settings** in the table is a footer menu, not a direct navigation link.
+Opening it shows **Settings**, which goes to `/settings/ui`, and **Logout**.
+
+The Agents list has a **Type** column, and the agent page shows the same
+label. **Stateful** is the default: the process keeps running and is never
+scaled to zero. The create wizard leaves `spec.lifecycle` off when you keep
+Stateful; absent or `false` both show **Stateful**. **Stateless** is
+`spec.lifecycle.stateless: true`: session state is persisted and the
+controller may scale the agent to zero while idle, then wake it on demand.
+The create wizard offers **Stateful (always on)** and **Stateless (suspends
+when idle)**, and says that communication channels keep an agent always-on
+and that a desktop agent stays stateful. The controller rejects stateless
+for a Host that has channels or a desktop (`StatelessEnableRejected`).
+EvenDrive's grant picker labels a first-party agent `name (Stateful)` or
+`name (Stateless)`. See
+[`spec.lifecycle.stateless`](../crds/host.md).
+
 Secret **values are write-only from the UI**: the Secrets screen lets an
 admin create or replace a value, but never displays one back.
 

@@ -175,8 +175,10 @@ click a folder to go into it. The breadcrumb at the top shows where you are.
   To give one file less access than its folder, put it in a separate folder
   with more limited access.
 - **Preview.** Images, Markdown, and videos open in a preview tab.
-- **Links.** **Copy link** copies a link to an item. On **Shared with me**,
+- **Links.** **Copy link** copies a web link to an item. On **Shared with me**,
   **Open EvenDrive link** lets you paste a link to go straight to that item.
+  In a chat, choosing that web link — or a `gfs://` link — opens the file or
+  folder in the app. See [Links that open the app](#links-that-open-the-app).
 
 For how EvenDrive storage works behind the scenes (the GlobalFileSystem), see
 [Shared and global files](shared-and-global-files.md).
@@ -263,6 +265,17 @@ In EvenDrive, **Copy link** on a file or folder copies a web link of the form
 `https://<profile-ui>/open/files?uri=…`. Opening it in a browser hands it to
 the Desktop App as an `evenfire://files?uri=…` link, which opens that file or
 folder (as long as the person has access to it).
+
+Choosing that same web link in a chat message opens the file or folder in this
+app directly. A `gfs://` link in chat does the same. A previewable file opens
+in a preview tab; a folder, or a file the app does not preview, opens in
+Files. The host in the web link is not checked: the app opens the EvenDrive
+resource the link names, with your own access. If it cannot, the app shows
+**Could not open this EvenDrive location** and does not open a browser. A link
+that is not exactly that shape — a different path, an extra query parameter, a
+fragment, or a username in the address — still opens in the browser. An
+`evenfire://` link in a chat message does nothing; those links are for the
+operating system, not for a message.
 
 ## Settings
 
