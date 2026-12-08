@@ -84,15 +84,18 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * Resolves a Slack sender to an Evenfire user for the mcp-host resolve route.
  *
  * When `providerTarget.hostRef` is not one of the caller's `hostRefs`, the
- * route answers as before 0161_external_channel_identities (R126): the
+ * route answers as before 0161_external_channel_identities: the
  * identity-only account lookup, the account's channel ref equal to the
  * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
  * (2b) a key blocked by a user or admin unlink, then the receiving channel's
  * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) an unmatched row of the
- * receiving channel looked up in the last day, (4) the Slack email lookup and
- * match, (5) the access check for the receiving channel and the projection of
- * an account row for it.
+ * receiving channel looked up in the last day answers 404 with no lookup,
+ * (4) the Slack email lookup and match: a sender with no email, with an email
+ * that matches no single active user, or of a Slack team other than the bot's
+ * is recorded as unmatched; a message workspace other than the bot's team, a
+ * missing scope or a failed lookup writes nothing, (5) the access check for
+ * the receiving channel and the projection of an account row for it.
  */
 export async function resolveExternalChannelSender(
   input: ResolveExternalChannelSenderInput,
@@ -159,15 +162,34 @@ export async function resolveExternalChannelSender(
   if (await countRecentUnmatchedSender(channel.ref, key)) return NOT_FOUND
 
   const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId, scopeId)
-  if (!lookup.ok) return lookup.result
-  const matchedUserId = lookup.email ? await matchActiveUserByEmail(pool, lookup.email) : null
-  if (!matchedUserId) {
-    await upsertUnmatchedSender(channel.ref, key)
-    return NOT_FOUND
+  switch (lookup.kind) {
+    case 'failed':
+      return LOOKUP_FAILED
+    case 'permission_missing':
+      return PERMISSION_MISSING
+    case 'workspace_mismatch':
+      return NOT_FOUND
+    case 'external_team':
+    case 'no_email':
+      await upsertUnmatchedSender(channel.ref, key)
+      return NOT_FOUND
+    case 'email': {
+      const matchedUserId = await matchActiveUserByEmail(pool, lookup.email)
+      if (!matchedUserId) {
+        await upsertUnmatchedSender(channel.ref, key)
+        return NOT_FOUND
+      }
+      const linkedUserId = await linkIdentityByEmail(key, matchedUserId)
+      if (!linkedUserId) return NOT_FOUND
+      return finishResolve(input, deps, linkedUserId, null)
+    }
+    default: {
+      const unhandled: never = lookup
+      throw new Error(
+        `Unhandled Slack sender lookup outcome: ${(unhandled as { kind: string }).kind}`
+      )
+    }
   }
-  const linkedUserId = await linkIdentityByEmail(key, matchedUserId)
-  if (!linkedUserId) return NOT_FOUND
-  return finishResolve(input, deps, linkedUserId, null)
 }
 
 async function finishResolve(
@@ -280,23 +302,32 @@ export async function matchActiveUserByEmail(db: DbClient, email: string): Promi
   return result.rows.length === 1 ? (result.rows[0] as { id: string }).id : null
 }
 
-type SlackLookup =
-  | { ok: true; email: string | null }
-  | { ok: false; result: ResolveExternalChannelSenderResult }
+/** The cause the Slack sender lookup ends with; the caller decides the answer and the write. */
+type SlackLookupOutcome =
+  | { kind: 'email'; email: string }
+  | { kind: 'no_email' }
+  | { kind: 'external_team' }
+  | { kind: 'workspace_mismatch' }
+  | { kind: 'permission_missing' }
+  | { kind: 'failed' }
 
 /**
  * Step 4: the bot token of the receiving channel, `auth.test` for its team and
  * scopes (the team must equal the message's workspace `providerScopeId` before
- * `users.info` is called), then `users.info` for the sender's email. Each
- * failure is logged with its provider error code only.
+ * `users.info` is called), then `users.info` for the sender's email. Returns
+ * one outcome per cause: `failed` (token unreadable or missing, or a Slack call
+ * that failed), `workspace_mismatch` (the message's workspace is not the bot's
+ * team), `permission_missing` (no `users:read.email` scope), `external_team`
+ * (the sender's team is missing or is not the bot's team), `no_email` or
+ * `email`. Each failure is logged with its provider error code only.
  */
 async function lookupSlackSenderEmail(
   gateway: K8sGateway,
   channel: ReceivingChannel,
   providerUserId: string,
   providerScopeId: string
-): Promise<SlackLookup> {
-  const failed = (reason: string, err?: unknown): SlackLookup => {
+): Promise<SlackLookupOutcome> {
+  const failed = (reason: string, err?: unknown): SlackLookupOutcome => {
     log.warn(
       {
         communicationChannelRef: channel.ref,
@@ -305,7 +336,7 @@ async function lookupSlackSenderEmail(
       },
       'slack email lookup failed'
     )
-    return { ok: false, result: LOOKUP_FAILED }
+    return { kind: 'failed' }
   }
   let botToken: string | null
   try {
@@ -326,10 +357,10 @@ async function lookupSlackSenderEmail(
       { communicationChannelRef: channel.ref, workspaceMatch: false },
       'slack message workspace differs from the bot team'
     )
-    return { ok: false, result: NOT_FOUND }
+    return { kind: 'workspace_mismatch' }
   }
   if (!auth.scopes?.includes(SLACK_EMAIL_SCOPE)) {
-    return { ok: false, result: PERMISSION_MISSING }
+    return { kind: 'permission_missing' }
   }
   let info: Awaited<ReturnType<typeof slackUsersInfoEmail>>
   try {
@@ -343,9 +374,9 @@ async function lookupSlackSenderEmail(
       { communicationChannelRef: channel.ref, teamMatch: false },
       'slack sender team differs from the bot team'
     )
-    return { ok: false, result: NOT_FOUND }
+    return { kind: 'external_team' }
   }
-  return { ok: true, email: info.email }
+  return info.email ? { kind: 'email', email: info.email } : { kind: 'no_email' }
 }
 
 function isNotFoundError(err: unknown): boolean {
