@@ -27,9 +27,10 @@ import type { AppRecorder, AppSnapshot } from './__fixtures__/appViewModelRecord
  * persisted chat X of agent A but the selection is elsewhere. S-9 and S-16 assert
  * what the user ends up seeing: the active tab, the selected agent, the shown chat,
  * and that the click seeded no blank chat tab. The S-10 group runs with the host
- * of the focused chat on an access hold, where the end state is already broken
- * before this change: it asserts that no other agent's chat is shown or loaded and
- * that the tab trace matches the unchanged behavior, not the final selection.
+ * of the focused chat on an access hold. There the ChatPage autoselect can open a
+ * blank tab over the focused chat, a known defect present before this change
+ * (GitHub #1749): each such scenario asserts only that no other agent's chat is
+ * shown or loaded, and a sibling `it.fails` pins the behavior the fix must reach.
  */
 const recorder = vi.hoisted(
   (): AppRecorder => ({
@@ -302,40 +303,65 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       expectBaseTraceForOrderB(ctx.xTabId, clickIndex, ipcMark, ctx.bridge)
     })
 
-    it('S-10c: B selected, A held, B newest → the autoselect opens a blank of B and X stays A/X (base trace)', async () => {
+    /**
+     * B selected, A held, B newest: Chats focuses X of A and the access check of
+     * A passes. The first commit of the click has no agent selected, and the
+     * ChatPage autoselect picks the newest agent (B) and opens a blank of B over
+     * X. That blank is a known defect of the autoselect (GitHub #1749), present
+     * before this change: S-10c asserts only what must hold regardless, and
+     * S-10c-defect pins the behavior the fix must reach.
+     */
+    async function runS10cToRest() {
       setChatTimes({ [Z]: '2026-11-21T10:00:00.000Z' })
       const ctx = await startWithAHeldAndBSelected()
+      const tabsBefore = latest().tabs
       const { clickIndex } = clickChatsWithMark(ctx.bridge)
       await settle()
+      expectFirstCommitClearsAgent(clickIndex)
 
       mark('verify-ok')
       ctx.holdA.value = false
       ctx.heldA.splice(0).forEach(read => read.resolve(sessionsFor(A)))
       await settle()
+      return { ...ctx, clickIndex, tabsBefore }
+    }
 
-      // A blank is outside the tab identity: the reconcile may later fill the
-      // blank of B with B's latest chat, so the assertion is that one was opened
-      // and stays the active tab.
-      const final = latest()
-      const blankOfBOpened = recorder.timeline
-        .slice(clickIndex)
-        .some(
-          s =>
-            s.activeTabId === final.activeTabId &&
-            tabEntry(s, s.activeTabId) === `${s.activeTabId}:chat(${B}/BLANK)`
-        )
+    it('S-10c: B selected, A held, B newest; the access check of A passes → X stays A/X', async () => {
+      const ctx = await runS10cToRest()
       expectState(
         'S-10c',
-        {
-          selectedAgent: final.selectedAgent,
-          blankOfBOpenedAndActive: blankOfBOpened,
-          xTabStaysAX: xTabStaysAXSince(ctx.xTabId, clickIndex),
-        },
-        { selectedAgent: B, blankOfBOpenedAndActive: true, xTabStaysAX: true }
+        { xTabStaysAX: xTabStaysAXSince(ctx.xTabId, ctx.clickIndex) },
+        { xTabStaysAX: true }
       )
     })
 
-    it('S-10d: a switch to B queued before render does not win over Chats focusing X of A', async () => {
+    // Known defect (GitHub #1749): flip to `it` once the autoselect stops opening
+    // a blank over the chat that Chats focused.
+    it.fails(
+      'S-10c-defect (#1749): Chats keeps X of A active and opens no blank of B',
+      async () => {
+        const ctx = await runS10cToRest()
+        const final = latest()
+        expectState(
+          'S-10c-defect',
+          {
+            selectedAgent: final.selectedAgent,
+            activeTabId: final.activeTabId,
+            blankTabsCreated: blankTabsCreatedSince(recorder, ctx.clickIndex, ctx.tabsBefore),
+          },
+          { selectedAgent: A, activeTabId: ctx.xTabId, blankTabsCreated: [] }
+        )
+      }
+    )
+
+    /**
+     * A switch to B queued before render races Chats focusing X of A. The race
+     * commits `selectedAgent = null` once, and the selection effect's autoselect
+     * turns that transient null into a blank of A before X is focused again: the
+     * same autoselect defect (GitHub #1749), present before this change. S-10d
+     * asserts what must hold regardless; S-10d-defect pins the fixed behavior.
+     */
+    async function runS10dRace() {
       const bridge = installShellBridge()
       // Reads of B are held while `holdB` is set; A always answers.
       let holdB = false
@@ -402,8 +428,12 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
         handleNavSelect(DESKTOP_ROUTES.chat)
       })
       await settle()
+      return { bridge, xTabId, tabsBefore, raceIndex, ipcMark }
+    }
 
-      const since = recorder.timeline.slice(raceIndex)
+    it('S-10d: a switch to B queued before render does not win over Chats focusing X of A', async () => {
+      const ctx = await runS10dRace()
+      const since = recorder.timeline.slice(ctx.raceIndex)
       const final = latest()
       expectState(
         'S-10d',
@@ -411,30 +441,34 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
           // Positive evidence the continuation ran: it opened the agents settings tab.
           continuationRan: since.some(s => /:settings/.test(s.tabs)),
           commitsWithBAndXActive: since.filter(
-            s => s.selectedAgent === B && s.activeTabId === xTabId
+            s => s.selectedAgent === B && s.activeTabId === ctx.xTabId
           ).length,
-          loadsOfB: loadsOfAgentSince(bridge, ipcMark, B),
+          loadsOfB: loadsOfAgentSince(ctx.bridge, ctx.ipcMark, B),
           finalIsB: final.selectedAgent === B,
-          // Fixes the base behavior, a preexisting defect: the race commits
-          // `selectedAgent = null` once, and the selection effect's autoselect
-          // turns that transient null into a blank of A before X is focused again.
           rest: {
             selectedAgent: final.selectedAgent,
             activeTabId: final.activeTabId,
             activeChatId: final.activeChatId,
           },
-          blankTabsCreated: blankTabsCreatedSince(recorder, raceIndex, tabsBefore).map(entry =>
-            entry.slice(entry.indexOf(':') + 1)
-          ),
         },
         {
           continuationRan: true,
           commitsWithBAndXActive: 0,
           loadsOfB: [],
           finalIsB: false,
-          rest: { selectedAgent: A, activeTabId: xTabId, activeChatId: X },
-          blankTabsCreated: [`chat(${A}/BLANK)`],
+          rest: { selectedAgent: A, activeTabId: ctx.xTabId, activeChatId: X },
         }
+      )
+    })
+
+    // Known defect (GitHub #1749): flip to `it` once the autoselect stops turning
+    // the race's transient null into a blank of A.
+    it.fails('S-10d-defect (#1749): the race opens no blank tab', async () => {
+      const ctx = await runS10dRace()
+      expectState(
+        'S-10d-defect',
+        blankTabsCreatedSince(recorder, ctx.raceIndex, ctx.tabsBefore),
+        []
       )
     })
   })
