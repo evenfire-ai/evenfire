@@ -677,6 +677,85 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
     })
   })
 
+  it('a password_reset invitation never restores a removed member, even with a confirmed restore record', async () => {
+    const member = await seedUser('restore-password-reset')
+    await holder.pool.query(
+      `UPDATE users SET password_hash = 'fixture-pre-removal-hash' WHERE id = $1::uuid`,
+      [member.id]
+    )
+    const team = await seedTeam('restore-password-reset-team')
+    await addMember(team, member.id, 'member')
+    const removal = await remove(member, `restore-password-reset-${member.id}`)
+    // No route sends a removed member a password reset, and removal revokes
+    // pending ones. The directory service still attaches a Control admin's
+    // confirmed restore record to any purpose: the worst case, written after
+    // the removal so it is pending.
+    const created = (await createInvitationForTeams({
+      inviteeName: 'Removed Member',
+      email: member.email,
+      purpose: 'password_reset',
+      teamAssignments: [],
+      fallbackRole: 'member',
+      restore: { controlAdminId, userId: member.id, reason: 'Back from leave' },
+    })) as { id: string }
+    const stored = await holder.pool.query<{ token: string; status: string; purpose: string }>(
+      `SELECT token, status, purpose FROM invitations WHERE id = $1::uuid`,
+      [created.id]
+    )
+    expect(stored.rows[0]).toMatchObject({ status: 'pending', purpose: 'password_reset' })
+    const reset: Invitation = {
+      id: created.id,
+      flowToken: flowTokenFor(stored.rows[0]!.token, member.email),
+    }
+    const pendingRecord = {
+      invitation_id: reset.id,
+      status: 'pending',
+      restored_lifecycle_version: null,
+      completed: false,
+    }
+    expect(await records(member.id)).toEqual([pendingRecord])
+
+    // The invitation acceptance refuses a password reset before any restore.
+    const accepted = await accept(reset, member.email)
+    expect(accepted.status).toBe(400)
+    expect(accepted.body).toEqual({ error: 'not_pending' })
+    // The password reset path refuses a removed member.
+    const passwordSet = await request(app())
+      .post('/external/invitations/password-token')
+      .send({
+        email: member.email,
+        token: reset.flowToken,
+        invitationId: reset.id,
+        password: `fixture-Reset-Password-${member.id}`,
+      })
+    expect(passwordSet.status).toBe(401)
+    expect(passwordSet.body).toEqual({ error: 'user_retired' })
+
+    expect(await userRow(member.id)).toEqual({
+      lifecycle_state: 'retired',
+      lifecycle_version: String(removal.lifecycleVersion),
+      password_hash: 'fixture-pre-removal-hash',
+      retired_at: expect.any(Date),
+      retirement_operation_id: expect.any(String),
+    })
+    expect(await records(member.id)).toEqual([pendingRecord])
+    expect(await invitationState(reset.id)).toEqual({ status: 'pending', accepted_user_id: null })
+    expect(await memberships(member.id)).toEqual([
+      { team_id: team, role: 'member', status: 'deleted' },
+    ])
+    expect(await activeSessionCount(member.id)).toBe(0)
+
+    // Positive control: a confirmed member invitation restores the same member.
+    const confirmed = await restoreInvitation(member, team, 'member')
+    const restored = await accept(confirmed, member.email)
+    expect(restored.status).toBe(200)
+    expect(restored.body).toMatchObject({
+      userId: member.id,
+      lifecycleState: 'active',
+      authGeneration: removal.lifecycleVersion + 1,
+    })
+  })
+
   it('a replay of an old accepted invitation never restores (#1348)', async () => {
     const team = await seedTeam('restore-replay-team')
     const firstEmail = `restore-replay-${randomUUID()}@fixture.test`
