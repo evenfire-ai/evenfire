@@ -759,8 +759,12 @@ describe('dbWorker dispatcher', () => {
     await dispatch(
       {
         kind: 'insert_session',
+        // A channel session: only those end (an rpc one is refused).
         payload: {
-          ...makeSession('conv-ended', 'u-e:rpc:agent:default'),
+          ...makeSession('conv-ended', 'u-e:telegram:chat-e:default'),
+          source: 'telegram',
+          channel_type: 'telegram',
+          channel_id: 'chat-e',
           state: 'idle',
           active_task_id: 'task-old',
         },

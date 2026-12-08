@@ -1159,6 +1159,18 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           if (!target) {
             return { ended: false, sessionId: null }
           }
+          // A desktop (rpc) session never ends. The active-key index skips
+          // 'ended' rows, so an ended rpc row could sit next to a live one for
+          // the same chat, and its sweep tombstone (a higher catalog version)
+          // would delete the live chat in control-api. Refusing here, at the
+          // only writer of 'ended', keeps that pair from ever existing.
+          // Its pending approvals stay too: the session is live and they are
+          // its state. No caller strands them on disk after dropping them from
+          // memory: the identity reconcile, the only caller, matches tasks by
+          // external medium (telegram/slack/teams), and a desktop task has none.
+          if (target.channel_type === 'rpc') {
+            return { ended: false, sessionId: null, refused: 'rpc_session' }
+          }
           s.deletePendingApprovalsBySession.run({ session_id: target.id })
           s.endSessionAtomic.run({
             id: target.id,
