@@ -280,7 +280,7 @@ describe('profile-admin agent compatibility access', () => {
     await screen.findByText('Danger zone')
     expect(
       screen.getByText(
-        'Removing this member ends their access at once: their teams, sessions, connectors and Host access are removed. You can restore the account later from Removed members; it comes back with only the access you choose.'
+        'Removing this member ends their access at once: their teams, sessions, connectors and Host access are removed. If the account is kept as removed, you can restore it later from Removed members; it comes back with only the access you choose.'
       )
     ).toBeInTheDocument()
     expect(screen.queryByText(/Permanently delete/)).not.toBeInTheDocument()
@@ -289,7 +289,7 @@ describe('profile-admin agent compatibility access', () => {
 
     const dialog = screen.getByRole('alertdialog', { name: 'Remove member?' })
     expect(dialog).toHaveTextContent(
-      'Remove Member One (member@example.com)? They lose access at once: their teams, sessions, connectors and Host access are removed. You can restore the account later from Removed members; it comes back with only the access you choose.'
+      'Remove Member One (member@example.com)? They lose access at once: their teams, sessions, connectors and Host access are removed. If the account is kept as removed, you can restore it later from Removed members; it comes back with only the access you choose.'
     )
     expect(dialog).not.toHaveTextContent(/cannot be undone/)
     expect(within(dialog).getByRole('button', { name: 'Remove member' })).toBeInTheDocument()

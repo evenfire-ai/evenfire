@@ -1277,8 +1277,8 @@ export function ProfileAdminHome({ activeTab, highlightedAdminId = '' }: Profile
               Remove{' '}
               <strong>{userToDelete.displayName || userToDelete.name || userToDelete.email}</strong>{' '}
               ({userToDelete.email})? They lose access at once: their teams, sessions, connectors
-              and Host access are removed. You can restore the account later from Removed members;
-              it comes back with only the access you choose.
+              and Host access are removed. If the account is kept as removed, you can restore it
+              later from Removed members; it comes back with only the access you choose.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>

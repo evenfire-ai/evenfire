@@ -421,7 +421,7 @@ describe('ProfileAdminHome — members invitations', () => {
 
     const dialog = screen.getByRole('alertdialog', { name: 'Remove member?' })
     expect(dialog).toHaveTextContent(
-      'Remove Accepted Invitee (accepted@example.com)? They lose access at once: their teams, sessions, connectors and Host access are removed. You can restore the account later from Removed members; it comes back with only the access you choose.'
+      'Remove Accepted Invitee (accepted@example.com)? They lose access at once: their teams, sessions, connectors and Host access are removed. If the account is kept as removed, you can restore it later from Removed members; it comes back with only the access you choose.'
     )
     expect(dialog).not.toHaveTextContent(/permanently/i)
     await waitFor(() => expect(screen.getByRole('button', { name: 'Remove member' })).toBeEnabled())

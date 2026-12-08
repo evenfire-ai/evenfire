@@ -820,8 +820,8 @@ export default function UserDetailsPage() {
               </p>
               <p className="cu-muted" style={{ fontSize: '0.8125rem', marginBottom: '0.75rem' }}>
                 Removing this member ends their access at once: their teams, sessions, connectors
-                and Host access are removed. You can restore the account later from Removed members;
-                it comes back with only the access you choose.
+                and Host access are removed. If the account is kept as removed, you can restore it
+                later from Removed members; it comes back with only the access you choose.
               </p>
               <button
                 type="button"
@@ -1355,8 +1355,9 @@ export default function UserDetailsPage() {
             <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
               Remove <strong>{userName || emailDraft || userId}</strong>
               {emailDraft ? ` (${emailDraft})` : ''}? They lose access at once: their teams,
-              sessions, connectors and Host access are removed. You can restore the account later
-              from Removed members; it comes back with only the access you choose.
+              sessions, connectors and Host access are removed. If the account is kept as removed,
+              you can restore it later from Removed members; it comes back with only the access you
+              choose.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
