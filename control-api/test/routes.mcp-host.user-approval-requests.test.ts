@@ -2116,6 +2116,174 @@ describe('User Approval Request Routes', () => {
       expect(notificationDeliveryQueueService.claimNotificationDeliveries).not.toHaveBeenCalled()
     })
 
+    describe('owner of the polled CommunicationChannel', () => {
+      const CHANNEL_NS = 'channels'
+      const OTHER_CALLER_RECIPE = 'other-caller-recipe'
+
+      function ownerToken() {
+        return issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      }
+
+      function otherHostToken() {
+        return mcpHostJwt.issueMcpHostControlJwt(
+          SANDBOX_NS,
+          OTHER_CALLER_RECIPE,
+          [`${SANDBOX_NS}/${OTHER_CALLER_RECIPE}`],
+          { scopes: ['workflow:approval:resolve'] }
+        ).token
+      }
+
+      async function createChannel(name: string, hostRef: string) {
+        await gateway.createResource(
+          'communicationchannels',
+          { metadata: { name }, spec: { hostRef } },
+          CHANNEL_NS
+        )
+      }
+
+      function slackClaim(token: string, communicationChannelRef: string) {
+        return request(app)
+          .get('/api/v1/workflow-approval-notifications/deliveries')
+          .set('Authorization', `Bearer ${token}`)
+          .query({
+            medium: 'slack',
+            providerWorkspaceId: 'T0FIXTURE',
+            communicationChannelRef,
+            limit: '10',
+          })
+      }
+
+      function channelReads(spy: { mock: { calls: unknown[][] } }): number {
+        return spy.mock.calls.filter(call => call[0] === 'communicationchannels').length
+      }
+
+      /** Moves the monotonic clock the route reads; `Date` and timers are untouched. */
+      function shiftMonotonicClock() {
+        const realNow = performance.now.bind(performance)
+        let offset = 0
+        const spy = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + offset)
+        return {
+          advance(ms: number) {
+            offset += ms
+          },
+          restore() {
+            spy.mockRestore()
+          },
+        }
+      }
+
+      beforeEach(() => {
+        vi.mocked(notificationDeliveryQueueService.claimNotificationDeliveries).mockResolvedValue(
+          []
+        )
+      })
+
+      it('the Slack claim reads the channel owner once inside 30 seconds', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+
+        const first = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        const second = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        const telegram = await request(app)
+          .get('/api/v1/workflow-approval-notifications/deliveries')
+          .set('Authorization', `Bearer ${ownerToken()}`)
+          .query({ medium: 'telegram', providerChannelId: ['telegram-chat-1'], limit: '10' })
+
+        expect(first.status).toBe(200)
+        expect(second.status).toBe(200)
+        expect(telegram.status).toBe(200)
+        expect(channelReads(read)).toBe(1)
+        expect(read).toHaveBeenCalledWith('communicationchannels', 'cc-a', CHANNEL_NS)
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).toHaveBeenCalledTimes(
+          3
+        )
+      })
+
+      it('the owner is read again after 30 seconds', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+        const clock = shiftMonotonicClock()
+        try {
+          const first = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+          expect(first.status).toBe(200)
+          expect(channelReads(read)).toBe(1)
+
+          clock.advance(29_000)
+          const inside = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+          expect(inside.status).toBe(200)
+          expect(channelReads(read)).toBe(1)
+
+          clock.advance(1_000)
+          const after = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+          expect(after.status).toBe(200)
+          expect(channelReads(read)).toBe(2)
+        } finally {
+          clock.restore()
+        }
+      })
+
+      it('a claim by another Host, for a missing channel or a malformed ref is refused, and the next such claim reads again', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+
+        // Witness: the owner's claim passes and stores the owner.
+        const owner = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        expect(owner.status).toBe(200)
+        expect(channelReads(read)).toBe(1)
+
+        // Another Host is refused from a live read every time.
+        for (const expectedReads of [2, 3]) {
+          const other = await slackClaim(otherHostToken(), `${CHANNEL_NS}/cc-a`)
+          expect(other.status).toBe(403)
+          expect(other.body).toEqual({ error: 'communication_channel_access_denied' })
+          expect(channelReads(read)).toBe(expectedReads)
+        }
+
+        // A missing channel is refused and remembered as nothing: once it is
+        // created for the caller, the next claim reads it and passes.
+        for (const expectedReads of [4, 5]) {
+          const missing = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-missing`)
+          expect(missing.status).toBe(403)
+          expect(missing.body).toEqual({ error: 'communication_channel_access_denied' })
+          expect(channelReads(read)).toBe(expectedReads)
+        }
+        await createChannel('cc-missing', SANDBOX_CALLER)
+        const created = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-missing`)
+        expect(created.status).toBe(200)
+        expect(channelReads(read)).toBe(6)
+
+        // A malformed ref is refused with no read, each time.
+        for (let i = 0; i < 2; i += 1) {
+          const malformed = await slackClaim(ownerToken(), `${CHANNEL_NS} /cc-a`)
+          expect(malformed.status).toBe(403)
+          expect(malformed.body).toEqual({ error: 'communication_channel_access_denied' })
+          expect(channelReads(read)).toBe(6)
+        }
+
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).toHaveBeenCalledTimes(
+          2
+        )
+      })
+
+      it('a failed owner read answers 500 and stores nothing', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+        gateway.failGetResource('communicationchannels', { statusCode: 503 })
+
+        const failed = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        expect(failed.status).toBe(500)
+        expect(channelReads(read)).toBe(1)
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).not.toHaveBeenCalled()
+
+        const next = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        expect(next.status).toBe(200)
+        expect(channelReads(read)).toBe(2)
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).toHaveBeenCalledTimes(
+          1
+        )
+      })
+    })
+
     it('claims notification deliveries for the mcp-host caller using workflow-control JWT', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       const getResourceSpy = vi.spyOn(gateway, 'getResource')

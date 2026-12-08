@@ -343,10 +343,12 @@ async function updateTerminalNotificationDelivery(
             )
           )
           OR (
-            -- X23, R110: a Slack conversational delivery whose binding carries
-            -- its CommunicationChannel ref was claimed through an identity;
-            -- acknowledge and fail match the same identity, binding
-            -- conversation and workspace.
+            -- A Slack conversational delivery whose binding carries its
+            -- CommunicationChannel ref was claimed through an identity.
+            -- Acknowledge and fail match any active identity of the audience
+            -- whose provider account is the caller's value, in the binding
+            -- conversation and workspace, for the Host whose trigger intent
+            -- created the approval.
             $2 = 'slack'
             AND event_type IN ('approval.requested', 'approval.updated', 'workflow.run.completed')
             AND EXISTS (

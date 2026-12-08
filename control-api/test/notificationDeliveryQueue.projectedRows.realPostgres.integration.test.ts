@@ -10,7 +10,11 @@ import {
   claimNotificationDeliveries,
   claimUserBoundNotificationDeliveries,
 } from '../src/services/notificationDeliveryQueueService.js'
-import { enqueuePluginWorkloadSdkNotification } from '../src/services/notificationEmitter.js'
+import {
+  enqueueApprovalRequestedNotification,
+  enqueueApprovalUpdatedNotification,
+  enqueuePluginWorkloadSdkNotification,
+} from '../src/services/notificationEmitter.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
@@ -217,9 +221,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
     binding: Binding | null
     status?: string
   }): Promise<string> {
-    const payload = {
-      metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
-    }
+    const payload = approvalPayload(input.binding)
     const result = await pool.query<{ id: string }>(
       `INSERT INTO workflow_approval_requests
          (recipe_namespace, recipe_name, expires_at, status, target_user_id, payload,
@@ -238,67 +240,69 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
     return approvalRequestId
   }
 
-  async function enqueue(input: {
-    eventType: string
-    userId: string
-    payload: Record<string, unknown>
-  }): Promise<string> {
-    const result = await pool.query<{ id: string }>(
-      `INSERT INTO notification_deliveries (event_type, dedupe_key, audience, payload, status)
-       VALUES ($1, $2, $3, $4, 'queued')
-       RETURNING id`,
-      [
-        input.eventType,
-        `dedupe-${randomUUID()}`,
-        JSON.stringify({ userId: input.userId }),
-        JSON.stringify(input.payload),
-      ]
-    )
-    return result.rows[0]!.id
+  function approvalPayload(binding: Binding | null) {
+    return {
+      message: 'Approve the recipe run',
+      metadata: binding ? { workflowTrigger: { providerBinding: binding } } : {},
+    }
   }
 
-  // Same payload shapes notificationEmitter.ts writes for approval events.
+  /** The one delivery a producer wrote under `dedupeKey`. */
+  async function producedDelivery(dedupeKey: string): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT id FROM notification_deliveries WHERE dedupe_key = $1`,
+      [dedupeKey]
+    )
+    expect(rows).toHaveLength(1)
+    return rows[0]!.id
+  }
+
+  // The approval service's producer writes the delivery, with the approval's
+  // expiry and metadata.
   async function requestedDelivery(userId: string, binding: Binding | null): Promise<string> {
     const approvalRequestId = await createApproval({ userId, binding })
-    return enqueue({
-      eventType: 'approval.requested',
-      userId,
-      payload: {
-        approvalRequestId,
-        metadata: binding ? { workflowTrigger: { providerBinding: binding } } : {},
-      },
+    const approval = await pool.query<{ expires_at: string }>(
+      `SELECT expires_at FROM workflow_approval_requests WHERE id = $1`,
+      [approvalRequestId]
+    )
+    await enqueueApprovalRequestedNotification(pool as unknown as DbClient, {
+      approvalRequestId,
+      recipeNamespace: 'sandbox-recipes',
+      recipeName: 'r1',
+      targetUserId: userId,
+      payload: approvalPayload(binding),
+      expiresAt: approval.rows[0]!.expires_at,
     })
+    return producedDelivery(`${approvalRequestId}:approval.requested`)
   }
 
   async function updatedDelivery(userId: string, binding: Binding | null): Promise<string> {
     const approvalRequestId = await createApproval({ userId, binding, status: 'approved' })
-    return enqueue({
-      eventType: 'approval.updated',
-      userId,
-      payload: { approvalRequestId, status: 'approved' },
+    await enqueueApprovalUpdatedNotification(pool as unknown as DbClient, {
+      approvalRequestId,
+      recipeNamespace: 'sandbox-recipes',
+      recipeName: 'r1',
+      targetUserId: userId,
+      status: 'approved',
     })
+    return producedDelivery(`${approvalRequestId}:approval.updated:approved`)
   }
 
+  // The workflow_runs trigger writes the delivery when the run reaches a
+  // final phase.
   async function runCompletedDelivery(userId: string, binding: Binding): Promise<string> {
     const approvalRequestId = await createApproval({ userId, binding, status: 'consumed' })
     const run = await pool.query<{ run_id: string }>(
       `INSERT INTO workflow_runs
          (recipe_namespace, recipe_name, phase, actor_type, trigger_source, approval_request_id)
-       VALUES ('sandbox-recipes', 'r1', 'Succeeded', 'user', 'onDemand', $1)
+       VALUES ('sandbox-recipes', 'r1', 'Running', 'user', 'onDemand', $1)
        RETURNING run_id`,
       [approvalRequestId]
     )
-    return enqueue({
-      eventType: 'workflow.run.completed',
-      userId,
-      payload: {
-        approvalRequestId,
-        workflowRunId: run.rows[0]!.run_id,
-        phase: 'Succeeded',
-        providerMedium: binding.medium,
-        providerChannelId: binding.providerChannelId,
-      },
-    })
+    await pool.query(`UPDATE workflow_runs SET phase = 'Succeeded' WHERE run_id = $1`, [
+      run.rows[0]!.run_id,
+    ])
+    return producedDelivery(`workflow.run.completed:${run.rows[0]!.run_id}:Succeeded`)
   }
 
   // The real producer (enqueuePluginWorkloadSdkNotification) writes the row.
