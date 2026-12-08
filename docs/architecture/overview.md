@@ -1812,8 +1812,15 @@ Delivery is dual-path:
    in Profile UI (**Settings → Approval channels**). After the desktop grace window
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
    rows only for users who opted in, and delivers to the user's preferred account when
-   one is stored; otherwise to an account of the preferred medium, or of the medium of
-   the most recently verified account.
+   one is stored; otherwise to an account of the preferred medium when the user has an
+   active account of that medium, or else of the medium of the most recently verified
+   active account. A stored preferred medium with no active account of the user (left
+   behind when its last account is disconnected) is skipped this way. Its consequences:
+   the stored medium is not rewritten and the preferences GET keeps returning it; the
+   approval claim does not apply the skip, so for such a user without a preferred account
+   it keeps matching no account, as before; and approval and plugin notification deliveries share one claim
+   limit per poll, so a plugin notification the skip admits can move an approval
+   delivery to the next poll.
 
 Turning the fallback on needs the opt-in marker. A
 `PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
