@@ -467,6 +467,10 @@ export class SessionCatalogPublisher {
     if (parsed.lastAppliedVersion > batch.watermark) {
       return this.raiseEpoch(epochSeqOf(batch.hostEpoch) + 1, 'applied')
     }
+    // Today control-api processes a whole batch and answers with its last
+    // version, so this filter keeps every event. It stays because the contract
+    // means "processed through": a control-api that processed only a prefix
+    // must not get the rest acked off the outbox.
     const pairs = events
       .filter(entry => entry.row.version <= parsed.appliedThroughVersion)
       .map(entry => ({ sessionId: entry.row.sessionId, version: entry.row.version }))
