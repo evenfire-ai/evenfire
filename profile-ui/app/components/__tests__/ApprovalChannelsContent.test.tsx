@@ -3,13 +3,37 @@ import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom/vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { preferredAccountOptionLabel } from '@lib/approvalChannels'
 import type {
   ApprovalChannelTarget,
   WorkflowApprovalMediumAccount,
 } from '@/app/types/approvalChannels'
-import type { NotificationPreferences } from '@/app/types/profile'
+import type { NotificationPreferenceMedium, NotificationPreferences } from '@/app/types/profile'
 import { ApprovalChannelsContent } from '../../settings/ApprovalChannelsContent'
+
+type PutCase = {
+  id: string
+  stored: unknown
+  active: Array<{ ref: string; medium: NotificationPreferenceMedium }>
+  body: Record<string, unknown>
+}
+
+// The shared PUT case table, read at runtime as the fake server's contract test
+// reads it: the image build type-checks this file with only profile-ui/ in its
+// context, where the repository contract is absent.
+function putCase(id: string): PutCase {
+  const table = JSON.parse(
+    readFileSync(
+      resolve(process.cwd(), '../tests/contracts/notification-preferences-put-cases.json'),
+      'utf8'
+    )
+  ) as { cases: PutCase[] }
+  const found = table.cases.find(candidate => candidate.id === id)
+  if (!found) throw new Error(`case ${id} is missing from the PUT case table`)
+  return found
+}
 
 const mocks = vi.hoisted(() => ({
   getNotificationPreferences: vi.fn(),
@@ -414,6 +438,58 @@ describe('Approval channels plugin notification fallback', () => {
     expect(
       await screen.findByText(preferredAccountOptionLabel(telegramAccount))
     ).toBeInTheDocument()
+  })
+
+  it('a Teams account is saved with the body of the shared case table', async () => {
+    // The page is the producer of row T1-teams-account-insert: its accounts and
+    // its stored state are the row's, and the body it sends must be the row's.
+    const row = putCase('T1-teams-account-insert')
+    expect(row.stored).toBeNull()
+    const accountIdOf = (ref: string) => `account-${ref}`
+    const accounts: WorkflowApprovalMediumAccount[] = row.active.map(account => ({
+      ...slackAccount,
+      id: accountIdOf(account.ref),
+      medium: account.medium,
+      providerChannelId: `channel-${account.ref}`,
+      displayName: `Channel ${account.ref}`,
+    }))
+    const teamsAccount = accounts.find(account => account.medium === 'teams')!
+    expect(teamsAccount).toBeDefined()
+    const expectedBody = Object.fromEntries(
+      Object.entries(row.body).map(([key, value]) => [
+        key,
+        typeof value === 'string' && value.startsWith('@') ? accountIdOf(value.slice(1)) : value,
+      ])
+    )
+    expect(expectedBody.preferredAccountId).toBe(teamsAccount.id)
+    const verifiedMedia = [...new Set(accounts.map(account => account.medium))].sort()
+    mocks.listWorkflowApprovalMediums.mockResolvedValue(accounts)
+    // No stored row: the GET reports no medium, no account and the fallback off.
+    mocks.getNotificationPreferences.mockResolvedValue({
+      preferredMedium: null,
+      preferredAccountId: null,
+      channelFallbackEnabled: false,
+      verifiedMedia,
+    })
+    mocks.updateNotificationPreferences.mockResolvedValue({
+      preferredMedium: 'teams',
+      preferredAccountId: teamsAccount.id,
+      channelFallbackEnabled: false,
+      verifiedMedia,
+    })
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit preferred channel' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit preferred approval channel' })
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Preferred channel' }), {
+      target: { value: teamsAccount.id },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1))
+    expect(putBody(0)).toStrictEqual(expectedBody)
+    expect(await screen.findByText(preferredAccountOptionLabel(teamsAccount))).toBeInTheDocument()
   })
 
   it('disables the checkbox and the Edit button while an update is pending', async () => {
