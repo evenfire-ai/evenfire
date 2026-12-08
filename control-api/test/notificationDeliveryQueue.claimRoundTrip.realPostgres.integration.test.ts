@@ -321,4 +321,107 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       clock.mockRestore()
     }
   })
+
+  it('ack and fail are refused for another user, workspace, conversation or Host', async () => {
+    const { controlApiClaim } = contract.slackChannelPoll
+    const host = 'terminal-host'
+    const tokenFor = (hostRef: string) =>
+      issueMcpHostControlJwt(SANDBOX_NS, 'source-recipe', [hostRef], {
+        scopes: ['workflow:approval:resolve'],
+      }).token
+    const app = routeApp(await gatewayWithChannelOwnedBy(host))
+    type Values = {
+      providerUserId: string
+      providerChannelId: string
+      providerWorkspaceId: string
+    }
+    const cases: Array<{
+      action: 'ack' | 'fail'
+      wrong: string
+      refused: (values: Values) => Values
+      hostRef: string
+    }> = []
+    for (const action of ['ack', 'fail'] as const) {
+      cases.push(
+        {
+          action,
+          wrong: 'user',
+          hostRef: host,
+          refused: v => ({ ...v, providerUserId: 'U-not-the-approver' }),
+        },
+        {
+          action,
+          wrong: 'workspace',
+          hostRef: host,
+          refused: v => ({ ...v, providerWorkspaceId: 'T-other-workspace' }),
+        },
+        {
+          action,
+          wrong: 'conversation',
+          hostRef: host,
+          refused: v => ({ ...v, providerChannelId: 'C-other-conversation' }),
+        },
+        { action, wrong: 'Host', hostRef: 'other-terminal-host', refused: v => v }
+      )
+    }
+    // One claimed delivery per case, all claimed by the Host in one poll.
+    const deliveryIds: string[] = []
+    for (const [index] of cases.entries()) {
+      deliveryIds.push(await queuedDelivery(host, `U-terminal-${index}`))
+    }
+    const claimed = await request(app)
+      .get(`${controlApiClaim.path}${controlApiClaim.search}`)
+      .set('Authorization', `Bearer ${tokenFor(host)}`)
+    expect(claimed.status).toBe(200)
+    const deliveries = claimed.body.deliveries as Array<Values & { id: string }>
+    expect(deliveries.map(delivery => delivery.id).sort()).toEqual([...deliveryIds].sort())
+
+    const snapshot = async (id: string) => {
+      const { rows } = await pool.query<{ status: string; attempts: number; next: number }>(
+        `SELECT status, attempts, extract(epoch FROM next_attempt_at)::float8 AS next
+           FROM notification_deliveries WHERE id = $1`,
+        [id]
+      )
+      return rows[0]
+    }
+    const terminal = (action: 'ack' | 'fail', id: string, hostRef: string, values: Values) =>
+      request(app)
+        .post(`/api/v1/workflow-approval-notifications/deliveries/${id}/${action}`)
+        .set('Authorization', `Bearer ${tokenFor(hostRef)}`)
+        .send({ medium: 'slack', ...values })
+
+    for (const [index, testCase] of cases.entries()) {
+      const label = `${testCase.action} for another ${testCase.wrong}`
+      const delivery = deliveries.find(row => row.id === deliveryIds[index])!
+      const values: Values = {
+        providerUserId: delivery.providerUserId,
+        providerChannelId: delivery.providerChannelId,
+        providerWorkspaceId: delivery.providerWorkspaceId,
+      }
+      const claimedRow = await snapshot(delivery.id)
+      expect.soft({ label, row: claimedRow }).toMatchObject({
+        label,
+        row: { status: 'retrying', attempts: 1 },
+      })
+
+      const refused = await terminal(
+        testCase.action,
+        delivery.id,
+        testCase.hostRef,
+        testCase.refused(values)
+      )
+      expect.soft({ label, status: refused.status }).toEqual({ label, status: 404 })
+      expect.soft({ label, row: await snapshot(delivery.id) }).toEqual({ label, row: claimedRow })
+
+      // Witness: the same call with the claimed values succeeds.
+      const accepted = await terminal(testCase.action, delivery.id, host, values)
+      expect.soft({ label, status: accepted.status }).toEqual({ label, status: 204 })
+      const after = await snapshot(delivery.id)
+      if (testCase.action === 'ack') {
+        expect.soft({ label, status: after.status }).toEqual({ label, status: 'sent' })
+      } else {
+        expect.soft({ label, moved: after.next > claimedRow.next }).toEqual({ label, moved: true })
+      }
+    }
+  })
 })
