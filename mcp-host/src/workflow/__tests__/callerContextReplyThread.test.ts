@@ -224,10 +224,10 @@ describe('caller context reply thread (X110)', () => {
   })
 })
 
-// T38 (E11, X23): the caller context carries the CommunicationChannel ref from
+// The caller context carries the CommunicationChannel ref from
 // the message's providerTarget, and workflow_trigger writes it into the
 // providerBinding the delivery claim later matches against the polling channel.
-describe('binding communicationChannelRef (T38)', () => {
+describe('binding communicationChannelRef', () => {
   afterEach(() => {
     vi.unstubAllGlobals()
     fetchMock.mockReset()

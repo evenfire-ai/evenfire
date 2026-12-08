@@ -733,7 +733,7 @@ const SESSION_CASES: SessionCase[] = [
     '/approve@bot_a'
   ),
   // Two bots in one Telegram group are two CommunicationChannels and so two
-  // mcp-host sessions (X25); T50 below pins that B's prompt keeps A's entry.
+  // mcp-host sessions; the storePendingApproval describe below pins that B's prompt keeps A's entry.
   {
     name: 'Slack thread',
     trigger: (h, n) =>
@@ -1831,7 +1831,7 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
 /**
  * The Message fields that place one message in an mcp-host session: sender,
  * channel type, channel id, thread id and, for slack, teams and telegram, the
- * receiving CommunicationChannel's providerTarget (X25).
+ * receiving CommunicationChannel's providerTarget.
  */
 type SessionFields = {
   sender: string
@@ -1946,7 +1946,7 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
   )
 })
 
-// ── T50: one mcp-host session per CommunicationChannel (X25, R143) ──────────
+// ── One mcp-host session per CommunicationChannel ──────────
 
 /** A Telegram trigger through `bot` whose providerTarget name is replaced by `name`. */
 async function triggerTelegramWithTargetName(
@@ -1970,7 +1970,7 @@ async function triggerTelegramWithTargetName(
   return triggerWaiting(h, () => h.reader.handleMessages([msg]), taskId, requestId, msg.sender)
 }
 
-describe('T50: storePendingApproval retires only the entries of the same CommunicationChannel', () => {
+describe('storePendingApproval retires only the entries of the same CommunicationChannel', () => {
   it("bot B's prompt keeps bot A's entry; A's second prompt retires only A's first", async () => {
     const h = harness()
     const triggerA1 = update(BASIC_GROUP, 'run tool 1')
@@ -2082,7 +2082,7 @@ describe('T50: storePendingApproval retires only the entries of the same Communi
 })
 
 /**
- * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
  * readers in this file are built without initialize(), so this binds every CommunicationChannel
  * the tests use to its medium's adapter, the adapter the removed default fallback returned.
  */

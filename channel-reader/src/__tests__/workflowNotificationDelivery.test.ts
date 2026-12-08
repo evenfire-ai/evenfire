@@ -240,7 +240,7 @@ describe('WorkflowApprovalCoordinator â€” plugin_workload_sdk.notification pollâ
     expect(notificationDeliveryClient.acknowledge).not.toHaveBeenCalled()
   })
 
-  it('A09: records a failure, not an ack, when the Telegram bot is not connected', async () => {
+  it('records a failure, not an ack, when the Telegram bot is not connected', async () => {
     // A real adapter that was never connected: its bot is null, as after the
     // long-poll stops. Without a runId it would return quietly.
     const telegram = new TelegramAdapter()

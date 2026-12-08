@@ -1,5 +1,5 @@
 /**
- * X23 claim contract, mcp-host half: the body channel-reader's coordinator
+ * Claim contract, mcp-host half: the body channel-reader's coordinator
  * posts for a claim group goes through the real claim route
  * (`handleWorkflowApprovalNotificationClaimRoute`) and the real client
  * (`claimProviderWorkflowApprovalNotifications`) to the control-api URL.
@@ -61,7 +61,7 @@ async function claimThroughRoute(body: Record<string, unknown>) {
   return { status: out.captured.statusCode, body: out.captured.jsonBody, claimHandler, urls }
 }
 
-describe('workflow approval notification claim (X23)', () => {
+describe('workflow approval notification claim', () => {
   it('claims a Slack group by communicationChannelRef and workspace, with no providerChannelId', async () => {
     // The body WorkflowApprovalCoordinator.pollNotifications posts for a Slack CC.
     const result = await claimThroughRoute({

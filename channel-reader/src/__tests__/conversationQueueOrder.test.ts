@@ -89,7 +89,7 @@ describe('per-conversation FIFO queue', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['slack', stubSlackAdapter()]]),
     })
-    // A10: a Slack hand-off is accepted only for a CommunicationChannel with a Slack adapter of
+    // A Slack hand-off is accepted only for a CommunicationChannel with a Slack adapter of
     // its own. The reader is built without initialize(), so bind slack-a to the `slack` key.
     ;(
       reader as unknown as { adapterKeysByCommunicationChannel: Map<string, string> }

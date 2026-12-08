@@ -22,12 +22,12 @@ import {
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
-// External Channels PR04 on real PostgreSQL: projected account rows (X09,
-// written by the Slack sender resolve) in the notification claims.
-// - T27 (R74, R75, R121): the Slack plugin-notification claim reaches only
+// On real PostgreSQL: projected account rows, written by the Slack sender
+// resolve, in the notification claims.
+// - The Slack plugin-notification claim reaches only
 //   code-confirmed conversations of the polled CommunicationChannel; the
 //   Telegram claim branches give the base results for the same fixtures.
-// - T39 (a), (b) (R124): a projected row is never a user's default delivery
+// - A projected row is never a user's default delivery
 //   target in the Telegram default-medium subqueries or the user-bound claim.
 // Every case calls the claim services directly, never the Slack claim route.
 
@@ -337,7 +337,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
 
   describe('Telegram', () => {
     beforeEach(async () => {
-      // Base tables only: this block also runs on the base SHA (T27 oracle).
+      // Base tables only: this block also runs on the base SHA (the base oracle).
       await pool.query(
         `TRUNCATE notification_deliveries, workflow_runs, workflow_approval_trigger_intents,
                   workflow_approval_requests, workflow_approval_medium_accounts,
@@ -345,7 +345,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       )
     })
 
-    it('T27 Telegram: every claim branch gives the base result for the same fixtures', async () => {
+    it('Telegram: every claim branch gives the base result for the same fixtures', async () => {
       const userId = await insertUser('telegram-approver@example.test')
       await insertAccount({
         userId,
@@ -405,7 +405,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
   describe('Slack projected rows', () => {
     const channels = new Map<string, string[]>()
 
-    // CommunicationChannel double (addendum r2 section 3): the CC's
+    // CommunicationChannel double: the CC's
     // `spec.hostRef` equals the target's `hostRef`, and an absent CC is a
     // rejection with statusCode 404.
     const gateway = {
@@ -447,7 +447,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       return `${NS}/${name}`
     }
 
-    // The X09 row comes from the real resolve service. The module is loaded
+    // The projected row comes from the real resolve service. The module is loaded
     // here, not at the top of the file, so the Telegram block above runs
     // unchanged on the base SHA, where this module does not exist.
     async function resolve(sender: string, channelName: string, conversation: string) {
@@ -518,7 +518,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       return rows
     }
 
-    // The X09 row of (user, conversation): projected, verified_at equal to
+    // The projected row of (user, conversation): projected, verified_at equal to
     // updated_at, and newer on both columns than every other row of the user.
     async function expectNewestProjectedRow(userId: string, conversation: string) {
       const { rows } = await pool.query<{
@@ -550,7 +550,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       })
     }
 
-    it('T27 Slack: a plugin notification goes to the code-confirmed conversation, never to a projected row (R74, R75, R121)', async () => {
+    it('Slack: a plugin notification goes to the code-confirmed conversation, never to a projected row', async () => {
       const ana = await insertUser('ana@example.test')
       const bob = await insertUser('bob@example.test')
       const carol = await insertUser('carol@example.test')
@@ -639,7 +639,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       ])
     })
 
-    it('T39 (a): the Telegram default-medium subqueries ignore a newer projected Slack row (R124)', async () => {
+    it('the Telegram default-medium subqueries ignore a newer projected Slack row', async () => {
       const u = await insertUser('u-telegram@example.test')
       addChannel('slack-b', [u])
       await insertCodeIdentity(u, 'U0USER1', 2)
@@ -705,7 +705,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       expect(rows).toHaveLength(3)
     })
 
-    it('T39 (b): the user-bound claim neither targets nor prefers a projected row (R124)', async () => {
+    it('the user-bound claim neither targets nor prefers a projected row', async () => {
       const u = await insertUser('u-bound@example.test')
       const v = await insertUser('v-email@example.test')
       const w = await insertUser('w-control@example.test')

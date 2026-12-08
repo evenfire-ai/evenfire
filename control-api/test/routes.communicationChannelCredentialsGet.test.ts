@@ -186,7 +186,7 @@ describe('GET /admin/communication-channels/:name/credentials — names only', (
   })
 })
 
-// T30 (X17): the Slack email permission state of a channel, from one direct
+// The Slack email permission state of a channel, from one direct
 // `auth.test` call against a local Slack fake.
 describe('GET /admin/communication-channels/:name/slack-email-permission', () => {
   let answer: { status: number; scopes: string | null }

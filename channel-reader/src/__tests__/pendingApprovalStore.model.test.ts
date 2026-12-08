@@ -708,7 +708,7 @@ function taskOf(model: Model, taskId: string): Task {
 /**
  * The session of one copy's entry, as channel-reader groups it
  * (`mcpHostSessionOf`): the task's conversation plus the CommunicationChannel
- * that delivered the copy, on Telegram, Slack and Teams (X25). Email has no
+ * that delivered the copy, on Telegram, Slack and Teams. Email has no
  * CommunicationChannel part.
  */
 function copySession(task: Task, copy: Copy): string {
@@ -2175,7 +2175,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
 })
 
 /**
- * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
  * readers in this file are built without initialize(), so this binds every CommunicationChannel
  * the tests use to its medium's adapter, the adapter the removed default fallback returned.
  */

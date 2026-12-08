@@ -194,8 +194,8 @@ describe('token-leak redaction', () => {
     for (const line of lines) expect(line).not.toContain(token)
   })
 
-  // T24 (External Channels PR04, R66, X15): the email link reads a provider
-  // mailbox field; a logged object that carries it keeps no address.
+  // The email link reads a provider mailbox field; a logged object that carries
+  // it keeps no address.
   it('removes email addresses at the top level, one level down and under profile', () => {
     const paths = [
       'email',

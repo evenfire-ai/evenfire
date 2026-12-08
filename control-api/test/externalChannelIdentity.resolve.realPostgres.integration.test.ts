@@ -24,10 +24,9 @@ import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/ser
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
-// External Channels PR04 (P-RES), C6.2 scenario tests for the Slack sender
-// resolve (X08), the code-link confirm (X01, X02) and the key-wide disablers,
-// on real PostgreSQL with a local Slack Web API fake and a CommunicationChannel
-// gateway double. Each test names its T number.
+// Scenario tests for the Slack sender resolve, the code-link confirm and the
+// key-wide disablers, on real PostgreSQL with a local Slack Web API fake and a
+// CommunicationChannel gateway double.
 
 const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
 
@@ -354,7 +353,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     })
   }
 
-  it('T01: an email-matching sender resolves, gets an email identity and a projected row', async () => {
+  it('an email-matching sender resolves, gets an email identity and a projected row', async () => {
     const ana = await insertUser('Ana@Example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
@@ -376,7 +375,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('T02: a sender whose email matches no user is recorded as unmatched', async () => {
+  it('a sender whose email matches no user is recorded as unmatched', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
 
@@ -423,7 +422,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('T03: two users differing in case, or a retired user, are not a match', async () => {
+  it('two users differing in case, or a retired user, are not a match', async () => {
     addChannel('slack-a', [])
     await insertUser('Twin@Example.test')
     await insertUser('twin@example.test')
@@ -446,7 +445,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('T04: no profile email is unmatched', async () => {
+  it('no profile email is unmatched', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = null
@@ -583,7 +582,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('T05: a token without users:read.email answers 403 with nothing written and nothing cached', async () => {
+  it('a token without users:read.email answers 403 with nothing written and nothing cached', async () => {
     addChannel('slack-a', [])
     slack.scopes = 'users:read'
     const missing = {
@@ -603,7 +602,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([])
   })
 
-  it('T06: provider failures and a missing token answer 502 and are repeated on the next message', async () => {
+  it('provider failures and a missing token answer 502 and are repeated on the next message', async () => {
     addChannel('slack-a', [])
     const failed = { ok: false, status: 502, error: 'email_lookup_failed' }
     slack.authStatus = 500
@@ -625,7 +624,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([])
   })
 
-  it('T07: a sender with an account row, or with only an identity, resolves without a lookup', async () => {
+  it('a sender with an account row, or with only an identity, resolves without a lookup', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.scopes = 'users:read'
@@ -639,7 +638,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.authCalls).toBe(0)
   })
 
-  it('T56 (site A): a CommunicationChannel read error propagates through the resolve; a missing channel is still refused', async () => {
+  it('a CommunicationChannel read error propagates through the resolve; a missing channel is still refused', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     await insertIdentity(ana, 'code')
@@ -668,7 +667,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
   })
 
-  it('T61 (A02): a channel of another Host is refused before its credentials are read', async () => {
+  it('a channel of another Host is refused before its credentials are read', async () => {
     const ana = await insertUser('ana@example.test')
     slack.email = 'ana@example.test'
     addChannel('slack-b', [ana], 'host-b')
@@ -706,7 +705,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.authCalls).toBe(1)
   })
 
-  it("T62 (A01): a message whose workspace is not the bot's team links nothing", async () => {
+  it("a message whose workspace is not the bot's team links nothing", async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
@@ -745,7 +744,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('T08: a recent unmatched row answers 404 without a lookup; after a day the lookup runs again', async () => {
+  it('a recent unmatched row answers 404 without a lookup; after a day the lookup runs again', async () => {
     addChannel('slack-a', [])
     slack.email = 'late@example.test'
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
@@ -768,7 +767,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([])
   })
 
-  it('T08 (R16, X12): a lookup after the day bound that still finds no match restarts the bound', async () => {
+  it('a lookup after the day bound that still finds no match restarts the bound', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
     await resolve('slack-a')
@@ -788,7 +787,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('R124: a projected row is not an account the user can pick; a code-linked row is', async () => {
+  it('a projected row is not an account the user can pick; a code-linked row is', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -807,7 +806,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(getVerifiedMediumAccountById(ana, rows.rows[1]!.id)).resolves.toBeNull()
   })
 
-  it('T09: an unmatched row of channel A does not stop the lookup through channel B', async () => {
+  it('an unmatched row of channel A does not stop the lookup through channel B', async () => {
     addChannel('slack-a', [])
     addChannel('slack-b', [])
     slack.email = 'nobody@example.test'
@@ -827,7 +826,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('T12: an identity whose user cannot access the receiving channel answers 403 and writes no row', async () => {
+  it('an identity whose user cannot access the receiving channel answers 403 and writes no row', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [])
     slack.email = 'ana@example.test'
@@ -845,7 +844,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(gatewayReads.getResource).toBeGreaterThanOrEqual(1)
   })
 
-  it('T13: messages through channels A and B keep one active row per channel', async () => {
+  it('messages through channels A and B keep one active row per channel', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -874,7 +873,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.authCalls).toBe(0)
   })
 
-  it('T14: a code link through B after A adds a row; a key bound to another user refuses', async () => {
+  it('a code link through B after A adds a row; a key bound to another user refuses', async () => {
     const ana = await insertUser('ana@example.test')
     const bob = await insertUser('bob@example.test')
     addChannel('slack-a', [ana])
@@ -895,7 +894,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       error: 'medium_identity_already_bound',
     })
     // Through a channel where the key has no account row, only the identity
-    // refuses Bob (X02 across conversations).
+    // refuses Bob, across conversations.
     await expect(codeLink(bob, 'slack-c')).resolves.toEqual({
       ok: false,
       error: 'medium_identity_already_bound',
@@ -907,7 +906,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('T16: unlinks disable the key; an admin removal or user unlink blocks the email match', async () => {
+  it('unlinks disable the key; an admin removal or user unlink blocks the email match', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -923,7 +922,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       [ana, rows.rows[1]!.id]
     )
 
-    // Admin unlink of the code row disables the whole key (admin_removal, R119).
+    // Admin unlink of the code row disables the whole key (admin_removal).
     await expect(disableVerifiedMediumAccount({ userId: ana, accountId: codeRowId })).resolves.toBe(
       true
     )
@@ -943,14 +942,14 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.authCalls).toBe(lookupsBefore)
     expect(await unmatched()).toEqual([])
 
-    // R97: a code link after an admin removal creates a new identity, as at base.
+    // A code link after an admin removal creates a new identity, as at base.
     expect(await codeLink(ana, 'slack-a')).toMatchObject({ ok: true })
     expect((await identities()).map(row => [row.origin, row.active])).toEqual([
       ['code', false],
       ['code', true],
     ])
 
-    // User unlink (E5) of an active row: user_unlink, key-wide.
+    // User unlink of an active row: user_unlink, key-wide.
     const active = await pool.query<{ id: string }>(
       `SELECT id FROM workflow_approval_medium_accounts WHERE disabled_at IS NULL`
     )
@@ -975,7 +974,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       [null, true],
     ])
 
-    // E5b: the identity unlink disables the key again.
+    // The identity unlink disables the key again.
     const identityId = await pool.query<{ id: string }>(
       `SELECT id FROM external_channel_identities WHERE disabled_at IS NULL`
     )
@@ -991,7 +990,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect((await accounts()).every(row => !row.active)).toBe(true)
   })
 
-  it('T17: deleting channel A disables its rows, clears pointers and its unmatched rows; B and identities stay', async () => {
+  it('deleting channel A disables its rows, clears pointers and its unmatched rows; B and identities stay', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -1034,7 +1033,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(0)
   })
 
-  it('T21 (R126): a caller that does not own providerTarget.hostRef gets the base answer', async () => {
+  it('a caller that does not own providerTarget.hostRef gets the base answer', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
@@ -1054,7 +1053,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect((await identities())[0]?.origin).toBe('email')
   })
 
-  it('T44 (X01 retire): retiring a user disables its identity and every row of the key', async () => {
+  it('retiring a user disables its identity and every row of the key', async () => {
     const userId = await insertUser('retire-fixture@example.test')
     const actorId = randomUUID()
     await pool.query(

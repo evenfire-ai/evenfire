@@ -143,14 +143,14 @@ async function seedAttachment(params: {
   threadId?: string
   linkedUserId?: string
   expiresAtEpoch?: number
-  /** A literal key for a row an earlier writer left (T51). */
+  /** A literal key for a row an earlier writer left. */
   sessionKey?: string
 }): Promise<{ attachmentId: string; sessionKey: string }> {
   const medium = params.medium ?? 'telegram'
   const sender = params.sender ?? 'u-prov'
   const channelId = params.channelId ?? 'chat-appr'
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
-  // X25: the session of makeIdentity's CommunicationChannel (channels/<medium>-bot).
+  // The session of makeIdentity's CommunicationChannel (channels/<medium>-bot).
   // Callers seed Telegram rows only, so no Teams channel id normalisation applies.
   const sessionKey =
     params.sessionKey ??
@@ -804,14 +804,14 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  // T42 (X26, R134): a 403 `communication_channel_access_denied` for CommunicationChannel A
+  // A 403 `communication_channel_access_denied` for CommunicationChannel A
   // ends A's records only. control-api answers that 403 from
   // control-api/src/routes/mcp-host/user-approval-requests.routes.ts:929 and :950
   // (`code: 'communication_channel_access_denied'`, pinned by
   // control-api/test/routes.mcp-host.user-approval-requests.test.ts:1536); the broker
   // client turns it into WorkflowBrokerRequestError(403, code, message), as S80 above does.
   it.each([['authorize'], ['handleIncomingMessage'], ['task-result poll']] as const)(
-    'T42: a 403 for CommunicationChannel A at the %s site ends A and keeps every record of CC B',
+    'a 403 for CommunicationChannel A at the %s site ends A and keeps every record of CC B',
     async site => {
       config.serverPort = 0
       // main.ts's own result map, so the poll site reads A's entry.
@@ -1465,7 +1465,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   )
 
-  it('T47 (X25, R140): one task of CC A reads its attachment, suspends, is decided, releases its session, and the next message through A runs', async () => {
+  it('one task of CC A reads its attachment, suspends, is decided, releases its session, and the next message through A runs', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,
@@ -1517,7 +1517,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
           filename: 'notes.txt',
           declaredMediaType: 'text/plain',
         },
-        stream: Readable.from([Buffer.from('T47 attachment body')]),
+        stream: Readable.from([Buffer.from('attachment body of the suspended task')]),
         caller: { caller: 'channel-reader', channelType: 'slack', channelId: 'C47', sender: 'S47' },
       })
       expect(ingestRes.status).toBe(200)
@@ -1579,7 +1579,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('T46 (X25, R139): a cold boot loads the pending approval of a per-CC session, and its decision completes', async () => {
+  it('a cold boot loads the pending approval of a per-CC session, and its decision completes', async () => {
     const responder = async (messages: ChatMessage[]) => {
       const last = messages[messages.length - 1]
       if (last?.role === 'user' && last.content.includes('GATE')) {
@@ -1645,7 +1645,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('T46 (X25, R139), approval-mode command first: the session row the admission writer creates for CC A carries the per-CC channel id, so a cold boot loads its approval', async () => {
+  it('approval-mode command first: the session row the admission writer creates for CC A carries the per-CC channel id, so a cold boot loads its approval', async () => {
     const responder = async (messages: ChatMessage[]) => {
       const last = messages[messages.length - 1]
       if (last?.role === 'user' && last.content.includes('GATE')) {
@@ -1685,7 +1685,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       resolveTaskModel: () => ({ provider: { getProviderType: () => 'openai' }, model: 'gpt-4o' }),
       resolveImageInput: () => undefined,
       applySessionModelSelection: async () => {
-        throw new Error('T46 sends no model selection')
+        throw new Error('the cold-boot decision sends no model selection')
       },
       dispatch: dispatchSpy,
       fileReferenceGfs: () => ({ status: 'unsupported' }),
@@ -1743,7 +1743,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it("T49 (X25, R141), pod half: a cron job created through CC A runs in CC A's session, one created through CC B in CC B's, an origin-less job in system:cron, with no identity call on the cron turns", async () => {
+  it("pod half: a cron job created through CC A runs in CC A's session, one created through CC B in CC B's, an origin-less job in system:cron, with no identity call on the cron turns", async () => {
     const responder = async (messages: ChatMessage[]) => {
       const last = messages[messages.length - 1]
       const make = last?.role === 'user' ? last.content.match(/MAKE-CRON-(A|B)/) : null
@@ -1904,7 +1904,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('T52 (X25, R145): a base-key task paused before the deploy resumes from its stored row and releases its own session, while a new message through CC A runs in the per-CC session', async () => {
+  it('a base-key task paused before the deploy resumes from its stored row and releases its own session, while a new message through CC A runs in the per-CC session', async () => {
     const responder = async (messages: ChatMessage[]) => {
       const last = messages[messages.length - 1]
       if (last?.role === 'user' && last.content.includes('GATE')) {
@@ -2003,7 +2003,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('T51 (X25, R144): the first messages after the deploy open one new session per CC; the base-key session and its attachment stay with the old key', async () => {
+  it('the first messages after the deploy open one new session per CC; the base-key session and its attachment stay with the old key', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,
@@ -2046,7 +2046,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const { attachmentId } = await seedAttachment({
         store: pod.attachmentStore,
         storeHandle: pod.storeHandle,
-        bytes: Buffer.from('T51 attachment of the base-key session'),
+        bytes: Buffer.from('attachment of the base-key session'),
         filename: 'old.txt',
         declaredMediaType: 'text/plain',
         sender: 'S51',
@@ -2087,7 +2087,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('T54 (X25, R147): one provider event delivered through CC A and CC B admits one task in the first CC session, and a 403 for A ends it', async () => {
+  it('one provider event delivered through CC A and CC B admits one task in the first CC session, and a 403 for A ends it', async () => {
     const pod = buildPod({
       dbPath,
       tmpDir,

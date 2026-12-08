@@ -11,9 +11,8 @@ import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrati
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
-// T18 and T19 of the External Channels PR04 spec: migration 0161 on real
-// PostgreSQL, through initDb's own runner, against a fresh database and against
-// databases at 0160 seeded with approval-medium rows.
+// Migration 0161 on real PostgreSQL, through initDb's own runner, against a
+// fresh database and against databases at 0160 seeded with approval-medium rows.
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -290,7 +289,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     ])
   }, 120_000)
 
-  it('T18 (R45, R47, R48, R49, R50): backfills Slack identities from a seeded 0160 database', async () => {
+  it('backfills Slack identities from a seeded 0160 database', async () => {
     const pool = await databaseAt0160('mig0161_seeded')
     const team = 'T0161'
     const userA = randomUUID()
@@ -301,7 +300,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     await insertUser(pool, userB)
     await insertRetiredUser(pool, retiredUser, userA)
 
-    // R45: one user's active rows in two conversations of one key.
+    // One user's active rows in two conversations of one key.
     const k1First = await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
@@ -320,7 +319,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/cc-b',
       createdAt: '2026-02-01T00:00:00Z',
     })
-    // R47 and the R49 "only a row 0161 disabled" variant: an active NULL-ref row,
+    // The "only a row 0161 disabled" variant: an active NULL-ref row,
     // B's preferred account.
     const nullRef = await insertAccount(pool, {
       userId: userB,
@@ -331,7 +330,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: null,
     })
     await preferAccount(pool, userB, nullRef)
-    // R47: an active row with no workspace, A's preferred account.
+    // An active row with no workspace, A's preferred account.
     const nullWorkspace = await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
@@ -341,7 +340,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/cc-a',
     })
     await preferAccount(pool, userA, nullWorkspace)
-    // R48: Teams rows, one with a NULL ref, one disabled.
+    // Teams rows, one with a NULL ref, one disabled.
     const teamsNullRef = await insertAccount(pool, {
       userId: userA,
       medium: 'teams',
@@ -367,7 +366,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/teams-cc',
       disabledAt: '2026-03-01T00:00:00Z',
     })
-    // R49, active user: two rows disabled at different times.
+    // Active user: two rows disabled at different times.
     await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
@@ -388,7 +387,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       createdAt: '2025-02-01T00:00:00Z',
       disabledAt: '2025-07-01T00:00:00Z',
     })
-    // R49, retired user.
+    // Retired user.
     await insertAccount(pool, {
       userId: retiredUser,
       medium: 'slack',
@@ -398,7 +397,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/cc-a',
       disabledAt: '2025-08-01T00:00:00Z',
     })
-    // R49, user that no longer exists.
+    // User that no longer exists.
     await insertAccount(pool, {
       userId: missingUser,
       medium: 'slack',
@@ -408,7 +407,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/cc-a',
       disabledAt: '2025-08-02T00:00:00Z',
     })
-    // R49, two users' rows of one key.
+    // Two users' rows of one key.
     await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
@@ -427,7 +426,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/cc-b',
       disabledAt: '2025-09-02T00:00:00Z',
     })
-    // R49, a key with an active row: the disabled row of another user gives none.
+    // A key with an active row: the disabled row of another user gives none.
     await insertAccount(pool, {
       userId: userB,
       medium: 'slack',
@@ -480,7 +479,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       reason: row.disabled_reason,
     }))
     const expected = [
-      // R45: one active code identity for K1.
+      // One active code identity for K1.
       {
         user: userA,
         medium: 'slack',
@@ -490,7 +489,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
         disabledAt: null,
         reason: null,
       },
-      // R49 active user: the latest disabled_at of that user's rows.
+      // Active user: the latest disabled_at of that user's rows.
       {
         user: userA,
         medium: 'slack',
@@ -555,13 +554,13 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       new Date('2026-01-01T00:00:00Z')
     )
     // No Teams identity, and no identity for the keys 0161 disabled or the
-    // workspace-less row (R47, R48, R49 last variant).
+    // workspace-less row.
     expect(backfilled.filter(row => row.medium === 'teams')).toEqual([])
     expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K2')
     expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K3')
     expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K10')
 
-    // R47: both legacy Slack rows disabled, and their preferred pointers cleared.
+    // Both legacy Slack rows disabled, and their preferred pointers cleared.
     expect(before.get(nullRef)!.disabled_at).toBeNull()
     expect(after.get(nullRef)!.disabled_at).not.toBeNull()
     expect(before.get(nullWorkspace)!.disabled_at).toBeNull()
@@ -579,7 +578,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       if (id === nullRef || id === nullWorkspace) continue
       expect(row.disabled_at).toEqual(before.get(id)!.disabled_at)
     }
-    // R48: Teams rows untouched.
+    // Teams rows untouched.
     expect(after.get(teamsNullRef)!.disabled_at).toBeNull()
     expect(after.get(teamsWithRef)!.disabled_at).toBeNull()
     expect(after.get(teamsDisabled)!.disabled_at).toEqual(new Date('2026-03-01T00:00:00Z'))
@@ -587,7 +586,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(after.get(k1Second)!.disabled_at).toBeNull()
     expect(after.get(k9Active)!.disabled_at).toBeNull()
 
-    // R50: a rerun of 0161 keeps every identity, adds none, and gives the
+    // A rerun of 0161 keeps every identity, adds none, and gives the
     // key whose only row the first run disabled no identity.
     await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
       EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
@@ -598,7 +597,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(await accounts(pool)).toEqual(after)
   }, 180_000)
 
-  it('T18 (X02, X07): the indexes 0161 creates', async () => {
+  it('the indexes 0161 creates', async () => {
     const pool = await createDatabase('mig0161_indexes')
     await runInitDb(pool)
     const user = randomUUID()
@@ -633,26 +632,26 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     await insertAccount(pool, {
       userId: user,
       medium: 'slack',
-      providerUserId: 'U-X02',
-      workspace: 'T-X02',
-      channel: 'D-X02',
+      providerUserId: 'U-index-check',
+      workspace: 'T-index-check',
+      channel: 'D-index-check',
       ref: 'ns/cc-a',
     })
     await insertAccount(pool, {
       userId: user,
       medium: 'slack',
-      providerUserId: 'U-X02',
-      workspace: 'T-X02',
-      channel: 'D-X02',
+      providerUserId: 'U-index-check',
+      workspace: 'T-index-check',
+      channel: 'D-index-check',
       ref: 'ns/cc-b',
     })
     await expect(
       insertAccount(pool, {
         userId: user,
         medium: 'slack',
-        providerUserId: 'U-X02',
-        workspace: 'T-X02',
-        channel: 'D-X02',
+        providerUserId: 'U-index-check',
+        workspace: 'T-index-check',
+        channel: 'D-index-check',
         ref: 'ns/cc-a',
       })
     ).rejects.toMatchObject({
@@ -663,18 +662,18 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     await insertAccount(pool, {
       userId: user,
       medium: 'teams',
-      providerUserId: 'aad-X02',
-      workspace: 'tenant-X02',
-      channel: 'conv-X02',
+      providerUserId: 'aad-index-check',
+      workspace: 'tenant-index-check',
+      channel: 'conv-index-check',
       ref: 'ns/teams-a',
     })
     await expect(
       insertAccount(pool, {
         userId: user,
         medium: 'teams',
-        providerUserId: 'aad-X02',
-        workspace: 'tenant-X02',
-        channel: 'conv-X02',
+        providerUserId: 'aad-index-check',
+        workspace: 'tenant-index-check',
+        channel: 'conv-index-check',
         ref: 'ns/teams-b',
       })
     ).rejects.toMatchObject({ code: '23505', constraint: 'idx_wama_active_provider_identity' })
@@ -685,7 +684,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
         `INSERT INTO external_channel_identities(
            user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
            disabled_reason
-         ) VALUES ($1, 'slack', 'T-X01', 'U-X01', 'code',
+         ) VALUES ($1, 'slack', 'T-identity-key', 'U-identity-key', 'code',
                    CASE WHEN $2 THEN now() END, CASE WHEN $2 THEN 'user_unlink' END)`,
         [userId, disabled]
       )
@@ -701,7 +700,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       pool.query(
         `INSERT INTO external_channel_identities(
            user_id, medium, provider_scope_id, provider_account_id, origin, disabled_reason
-         ) VALUES ($1, 'slack', 'T-X01', 'U-X01b', 'code', 'retire')`,
+         ) VALUES ($1, 'slack', 'T-identity-key', 'U-identity-key-b', 'code', 'retire')`,
         [user]
       )
     ).rejects.toMatchObject({ code: '23514' })
@@ -709,7 +708,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       pool.query(
         `INSERT INTO external_channel_identities(
            user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at
-         ) VALUES ($1, 'slack', 'T-X01', 'U-X01c', 'code', now())`,
+         ) VALUES ($1, 'slack', 'T-identity-key', 'U-identity-key-c', 'code', now())`,
         [user]
       )
     ).rejects.toMatchObject({ code: '23514' })
@@ -717,44 +716,44 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       (
         await pool.query(
           `SELECT COUNT(*)::int AS count FROM external_channel_identities
-            WHERE provider_account_id = 'U-X01'`
+            WHERE provider_account_id = 'U-identity-key'`
         )
       ).rows[0]
     ).toEqual({ count: 3 })
   }, 120_000)
 
-  it('T18 (R46): a Slack key held by two users aborts 0161 with the count only, and the rerun after an admin unlink completes', async () => {
+  it('a Slack key held by two users aborts 0161 with the count only, and the rerun after an admin unlink completes', async () => {
     const pool = await databaseAt0160('mig0161_conflict')
     const userA = randomUUID()
     const userB = randomUUID()
     await insertUser(pool, userA)
     await insertUser(pool, userB)
-    const team = 'T-R46-team'
-    const providerUser = 'U-R46-account'
+    const team = 'T-shared-key-team'
+    const providerUser = 'U-shared-key-account'
     await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
       providerUserId: providerUser,
       workspace: team,
-      channel: 'D-R46-a',
-      ref: 'ns/cc-r46-a',
+      channel: 'D-shared-key-a',
+      ref: 'ns/cc-shared-key-a',
     })
     const rowB = await insertAccount(pool, {
       userId: userB,
       medium: 'slack',
       providerUserId: providerUser,
       workspace: team,
-      channel: 'D-R46-b',
-      ref: 'ns/cc-r46-b',
+      channel: 'D-shared-key-b',
+      ref: 'ns/cc-shared-key-b',
     })
     // A NULL-ref row 0161 disables before it counts the conflict: the
     // witness that the abort rolled back 0161's own writes.
     const nullRef = await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
-      providerUserId: 'U-R46-legacy',
+      providerUserId: 'U-shared-key-legacy',
       workspace: team,
-      channel: 'D-R46-legacy',
+      channel: 'D-shared-key-legacy',
       ref: null,
     })
 
@@ -769,7 +768,14 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(message).toContain(
       `${EXTERNAL_CHANNEL_IDENTITIES_MIGRATION} aborted: 1 Slack account(s) have active approval-medium rows of more than one user`
     )
-    for (const identifier of [userA, userB, team, providerUser, 'ns/cc-r46', 'D-R46']) {
+    for (const identifier of [
+      userA,
+      userB,
+      team,
+      providerUser,
+      'ns/cc-shared-key',
+      'D-shared-key',
+    ]) {
       expect(message).not.toContain(identifier)
     }
     expect(await schemaState(pool)).toEqual({
@@ -786,10 +792,10 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     )
     expect(legacy.rows).toEqual([{ disabled_at: null }])
 
-    // E4, the admin unlink, on one of the two rows; then the rerun completes.
-    // R46: control-api at 0161 does not start after the abort, so E4 runs on
-    // the rolled-back release. This is that release's E4 statement
-    // (`disableVerifiedMediumAccount` before PR04); the PR04 E4 also writes
+    // The admin unlink, on one of the two rows; then the rerun completes.
+    // control-api at 0161 does not start after the abort, so the admin unlink runs
+    // on the rolled-back release. This is that release's admin unlink statement
+    // (`disableVerifiedMediumAccount` before this change); the new admin unlink also writes
     // `external_channel_identities`, which does not exist until 0161 completes.
     const unlinked = await pool.query(
       `UPDATE workflow_approval_medium_accounts
@@ -810,7 +816,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     ).toEqual([{ user: userA, account: providerUser, reason: null }])
   }, 180_000)
 
-  describe('T19 (R52): runtime role access to the new tables', () => {
+  describe('runtime role access to the new tables', () => {
     const migrationScript = readFileSync(
       new URL('../../deploy/scripts/run-control-api-db-migration.sh', import.meta.url),
       'utf8'
@@ -945,7 +951,7 @@ verify_runtime_access_contract`
         const inserted = await client.query<{ id: string }>(
           `INSERT INTO external_channel_identities(
              user_id, medium, provider_scope_id, provider_account_id, origin
-           ) VALUES ($1, 'slack', 'T-T19', 'U-T19', 'email') RETURNING id`,
+           ) VALUES ($1, 'slack', 'T-runtime-role', 'U-runtime-role', 'email') RETURNING id`,
           [user]
         )
         const id = inserted.rows[0]!.id
@@ -980,21 +986,21 @@ verify_runtime_access_contract`
           `INSERT INTO external_channel_unmatched_senders(
              communication_channel_ref, medium, provider_scope_id, provider_account_id,
              attempt_count, first_seen_at, last_seen_at, looked_up_at
-           ) VALUES ('ns/cc', 'slack', 'T-T19', 'U-T19', 1, now(), now(), now())`
+           ) VALUES ('ns/cc', 'slack', 'T-runtime-role', 'U-runtime-role', 1, now(), now(), now())`
         )
         await client.query(
           `UPDATE external_channel_unmatched_senders
-              SET attempt_count = attempt_count + 1 WHERE provider_account_id = 'U-T19'`
+              SET attempt_count = attempt_count + 1 WHERE provider_account_id = 'U-runtime-role'`
         )
         const unmatched = await client.query(
           `SELECT attempt_count FROM external_channel_unmatched_senders
-            WHERE provider_account_id = 'U-T19'`
+            WHERE provider_account_id = 'U-runtime-role'`
         )
         expect(unmatched.rows).toEqual([{ attempt_count: 2 }])
         expect(
           (
             await client.query(
-              `DELETE FROM external_channel_unmatched_senders WHERE provider_account_id = 'U-T19'`
+              `DELETE FROM external_channel_unmatched_senders WHERE provider_account_id = 'U-runtime-role'`
             )
           ).rowCount
         ).toBe(1)

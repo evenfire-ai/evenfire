@@ -411,7 +411,7 @@ function memberSignInConfigured(): boolean {
  */
 async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Promise<void> {
   // The user's active Slack identities go first, with every row of their keys
-  // (`retire`, X01), so no later email match resolves to the retired user.
+  // (`retire`), so no later email match resolves to the retired user.
   const identities = await db.query(
     `SELECT provider_scope_id AS "providerScopeId",
             provider_account_id AS "providerAccountId"

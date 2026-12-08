@@ -628,9 +628,9 @@ describe('unresolved notice link', () => {
   })
 })
 
-// T23 (R64, X14): one notice for every refused Slack or Teams sender, worded
+// One notice for every refused Slack or Teams sender, worded
 // the same on both media apart from the provider name, and naming no email.
-describe('unresolved sender notice copy (T23)', () => {
+describe('unresolved sender notice copy', () => {
   const slackCopy =
     "I can't accept messages from this Slack account. Contact your organization's admin. " +
     'If you use Evenfire with a different email, link this account from your Evenfire ' +

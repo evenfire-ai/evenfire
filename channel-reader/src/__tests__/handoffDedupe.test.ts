@@ -103,7 +103,7 @@ function stubSlackAdapter(): ChannelAdapter {
 }
 
 /**
- * A10: a Slack hand-off is accepted only for a CommunicationChannel with a Slack adapter of its
+ * A Slack hand-off is accepted only for a CommunicationChannel with a Slack adapter of its
  * own. The readers here are built without initialize(), so bind each channel to the `slack` key.
  */
 function bindSlackChannels(reader: ChannelReader, names: string[]): void {

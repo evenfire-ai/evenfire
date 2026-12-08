@@ -451,7 +451,7 @@ export async function removeSlackAssociations(params: {
 /**
  * The Profile targets of each Slack account: the target of the account's
  * External channel (`communication_channel_ref`), when the user can still see
- * it (X24). A row the email link projected carries no provider user in the
+ * it. A row the email link projected carries no provider user in the
  * channel's `spec.slack[].userIds`, so the ref, not that list, decides; a
  * deleted channel leaves no target.
  */

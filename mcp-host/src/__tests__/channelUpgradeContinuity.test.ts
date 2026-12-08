@@ -248,11 +248,11 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
     await fs.rm(tmpDir, { recursive: true, force: true })
   })
 
-  it('S100: pre-020 session survives the migration untouched; the first message starts a per-CommunicationChannel session (X25, OR-6)', async () => {
+  it('S100: pre-020 session survives the migration untouched; the first message starts a per-CommunicationChannel session', async () => {
     buildPre020Db(dbPath, PRE020_IDLE_ROWS)
     const preSessionId = fixtureSessionId(PRE020_IDLE_ROWS)
     const preTurnCount = PRE020_IDLE_ROWS.sessions![0]!.turn_count as number
-    // X25 (owner ruling OR-6): the turn's CommunicationChannel (channels/telegram-bot)
+    // By owner ruling, the turn's CommunicationChannel (channels/telegram-bot)
     // is part of the key, so the first message after the deploy starts a new session
     // instead of continuing the base-key session the fixture captured.
     const sessionKey = '700100:telegram:700100|cc=channels/telegram-bot:default'
@@ -349,7 +349,7 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
       expect(gateResolver).toHaveBeenCalledTimes(1)
       expect(llm).toHaveBeenCalledTimes(1)
 
-      // The pre-020 session is kept as the migration left it (OR-6: not migrated).
+      // The pre-020 session is kept as the migration left it (not migrated, by owner ruling).
       expect(sessionRows(storeHandle.worker.db, PRE020_SESSION_KEY)).toEqual([
         {
           id: preSessionId,
@@ -385,7 +385,7 @@ describe('Channel conversation continuity across migration 020 and relink (S100,
   it('S108: relink keeps the session, sends its earlier turns to the model and hides bound data', async () => {
     const liveUser = { current: 'linked-a' }
     const rt = buildRuntime({ dbPath, kind: 'sqlite', liveUser })
-    // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+    // The session of the turn's CommunicationChannel (channels/telegram-bot).
     const sessionKey = '700100:telegram:700100|cc=channels/telegram-bot:default'
     const listing = vi.spyOn(rt.storeHandle.store, 'listActiveChannelAttachments')
     try {

@@ -209,7 +209,7 @@ describe('Telegram workflow approval medium verification', () => {
     await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(false)
   })
 
-  it('T58 (site T-A): a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
+  it('a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
     const gateway = new MockGateway('channels')
     await seedTelegramChannel(gateway)
     const input = {

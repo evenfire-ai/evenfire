@@ -18,9 +18,9 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { MockGateway } from './mockGateway.js'
 import './realPostgres.requirement.ts'
 
-// External Channels PR04, T35 of C6-and-gates-r11 on real PostgreSQL: the
-// decision side of X23 and X02 (a text reply resolves requests, not account
-// rows, R127).
+// On real PostgreSQL: the decision side of the Slack approval identity match
+// and of per-channel Slack rows (a text reply resolves requests, not account
+// rows).
 
 const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
 
@@ -73,7 +73,7 @@ function suffix(): string {
   return randomBytes(4).toString('hex')
 }
 
-describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)', () => {
+describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
   let adminPool: Pool
   let pool: Pool
   const database = `decision_identity_${randomBytes(6).toString('hex')}`
@@ -243,7 +243,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
       .set('Authorization', `Bearer ${token}`)
   }
 
-  it('T35 (f): an approver with rows for two bots in one conversation resolves one pending request once (R127)', async () => {
+  it('an approver with rows for two bots in one conversation resolves one pending request once', async () => {
     const s = scenario()
     const userId = await createUser()
     for (const ref of [s.ref, s.otherRef]) {
@@ -251,7 +251,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
         userId,
         medium: 'slack',
         workspaceId: s.workspaceId,
-        accountId: 'U-R127',
+        accountId: 'U-two-bots',
         channelId: s.channelId,
         ref,
       })
@@ -267,7 +267,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     const token = controlToken(s.hostRef)
     const identity = {
       medium: 'slack',
-      providerUserId: 'U-R127',
+      providerUserId: 'U-two-bots',
       providerWorkspaceId: s.workspaceId,
       providerChannelId: s.channelId,
     }
@@ -289,11 +289,11 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     expect(ambiguous.body).toEqual({ error: 'pending_workflow_approval_ambiguous' })
   })
 
-  it('T35 (f): a Telegram user with two active rows (two chats) resolves the binding-chat request', async () => {
+  it('a Telegram user with two active rows (two chats) resolves the binding-chat request', async () => {
     const s = scenario()
     const userId = await createUser()
     const chatId = `-100${parseInt(suffix(), 16)}`
-    // Two active Telegram rows: the binding chat and another chat (R127).
+    // Two active Telegram rows: the binding chat and another chat.
     await createRow({
       userId,
       medium: 'telegram',
@@ -406,7 +406,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     return { result, eventResult: event.rows[0]?.result ?? null }
   }
 
-  it('T35 (a): a Slack button whose binding has a ref is accepted through the identity, with no account row', async () => {
+  it('a Slack button whose binding has a ref is accepted through the identity, with no account row', async () => {
     const setup = await slackDecisionSetup()
     const { result, eventResult } = await decide({
       ...setup,
@@ -427,7 +427,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     expect(rows.rowCount).toBe(0)
   })
 
-  it('T35 (c): another ref alias, a disabled identity, SVS false, or a caller without the CC host is refused', async () => {
+  it('another ref alias, a disabled identity, SVS false, or a caller without the CC host is refused', async () => {
     const refusals: Array<{ result: unknown; eventResult: string | null }> = []
     {
       const setup = await slackDecisionSetup()
@@ -794,7 +794,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     return Number(rows[0].count)
   }
 
-  it('T57 (site B): a CommunicationChannel read error rolls the Slack decision back; a missing channel is still refused', async () => {
+  it('a CommunicationChannel read error rolls the Slack decision back; a missing channel is still refused', async () => {
     const setup = await slackDecisionSetup()
     const evt = `slack:${setup.s.workspaceId}:${setup.s.channelId}:evt-${suffix()}`
 
@@ -840,7 +840,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve (X23, X02)
     expect(empty.gateway.getResource).toHaveBeenCalledTimes(1)
   })
 
-  it('T60 (site T-B inside the decision transaction): a CommunicationChannel read error rolls an alias-only Telegram DM decision back', async () => {
+  it('inside the decision transaction, a CommunicationChannel read error rolls an alias-only Telegram DM decision back', async () => {
     const s = scenario()
     const userId = await createUser()
     const chatId = String(parseInt(suffix(), 16))

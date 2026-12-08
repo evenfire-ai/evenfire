@@ -111,7 +111,7 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
         AND war.status = 'pending'
         AND war.expires_at > NOW()
         AND war.recipe_name = $5
-        -- X02, R127: an approver with several active rows in the conversation
+        -- An approver with several active rows in the conversation
         -- (one per bot) still matches each request once.
         AND EXISTS (
               SELECT 1
@@ -225,7 +225,7 @@ async function updateTerminalNotificationDelivery(
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
-                         -- X23: a Slack binding with a ref is acknowledged
+                         -- A Slack binding with a ref is acknowledged
                          -- through identities (clause below).
                          AND (
                                $2 <> 'slack'

@@ -92,7 +92,7 @@ function identity(lane: ChannelLaneId): ProviderIdentity {
 
 function channelKey(lane: ChannelLaneId): string {
   const { sender, chat } = CHANNEL_LANES[lane]
-  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
   return `${SENDER_IDS[sender]}:telegram:${chat}|cc=channels/telegram-bot:default`
 }
 

@@ -161,7 +161,7 @@ export async function claimUserBoundNotificationDeliveries(params: {
            FROM workflow_approval_medium_accounts wama
           WHERE wama.medium = $1
             AND wama.disabled_at IS NULL
-            -- R124: a projected row (written by resolve, X09) is never a
+            -- A projected row (written by resolve) is never a
             -- user's default delivery target.
             AND NOT wama.projected
             AND wama.provider_channel_id IS NOT NULL
@@ -365,7 +365,7 @@ export async function claimNotificationDeliveries(params: {
   if (!medium) {
     throw new Error('unsupported_notification_medium')
   }
-  // Slack pollers claim per CommunicationChannel (X23): the poll carries the
+  // Slack pollers claim per CommunicationChannel: the poll carries the
   // channel's `ns/name` ref and the adapter's workspace, never a conversation
   // list. Teams and Telegram keep polling by conversation ids.
   const communicationChannelRef =
@@ -543,7 +543,7 @@ export async function claimNotificationDeliveries(params: {
                   OR wama.provider_channel_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}'
                 )
         UNION ALL
-         -- Slack conversational approvals (X23). The binding names the origin
+         -- Slack conversational approvals. The binding names the origin
          -- conversation, its workspace and the CommunicationChannel that
          -- triggered the run; the approver is matched through an active
          -- external channel identity in that workspace, not through a
@@ -964,7 +964,7 @@ export async function claimNotificationDeliveries(params: {
             AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
             AND COALESCE(unp.channel_fallback_enabled, true) = true
             AND wama.provider_channel_id IS NOT NULL
-            -- Slack (X23, R121): code-confirmed conversations of the polled
+            -- Slack: code-confirmed conversations of the polled
             -- CommunicationChannel only; a projected row (written by resolve
             -- before any code confirm) never receives a plugin notification.
             AND (
@@ -998,7 +998,7 @@ export async function claimNotificationDeliveries(params: {
             )
        ),
        candidates AS (
-         -- Slack (X23, E279 (3)): one row per delivery, the oldest matching
+         -- Slack: one row per delivery, the oldest matching
          -- identity (account row in the compatibility and plugin branches),
          -- so LIMIT counts deliveries and the returned providerUserId is
          -- stable. Teams and Telegram keep the base rows.

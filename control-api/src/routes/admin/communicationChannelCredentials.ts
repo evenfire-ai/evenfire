@@ -86,7 +86,7 @@ export function registerCommunicationChannelCredentialsRoutes(
 
   /**
    * Whether the channel's Slack bot token holds `users:read.email`, which the
-   * email link of senders needs (X17). One `auth.test` call per request;
+   * email link of senders needs. One `auth.test` call per request;
    * `unknown` when the token is absent or the call fails.
    */
   router.get(

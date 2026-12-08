@@ -144,7 +144,7 @@ describe('notificationDeliveryQueueService', () => {
       "war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' = $6::text"
     )
     expect(claimSql).toContain('SELECT DISTINCT ON (cr.id) cr.*')
-    // Slack polls per CommunicationChannel (X23): the conversation list is not sent.
+    // Slack polls per CommunicationChannel: the conversation list is not sent.
     expect(txQuery).toHaveBeenCalledWith(expect.any(String), [
       'slack',
       [],
@@ -320,7 +320,7 @@ describe('notificationDeliveryQueueService', () => {
     expect(mockedWithTransaction).not.toHaveBeenCalled()
   })
 
-  it('rejects Slack delivery claims without a CommunicationChannel ref (X23)', async () => {
+  it('rejects Slack delivery claims without a CommunicationChannel ref', async () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'slack',

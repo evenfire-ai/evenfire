@@ -317,8 +317,8 @@ export async function listVerifiedMediumAccounts(
 }
 
 // Ownership + active guard in one query: the account must exist, belong to the
-// user, and not be disabled. Rows the email link projected (X09) are not
-// selectable as a preferred account (R124). Used to validate a preferred_account_id before it
+// user, and not be disabled. Rows the email link projected are not
+// selectable as a preferred account. Used to validate a preferred_account_id before it
 // is persisted on user_notification_preferences.
 export async function getVerifiedMediumAccountById(
   userId: string,
@@ -348,7 +348,7 @@ export async function disableVerifiedMediumAccount(params: {
 }): Promise<boolean> {
   return withTransaction(async db => {
     // An admin unlink of a Slack row removes the person's Slack key: its
-    // identity (`admin_removal`) and every active row of the key (X01).
+    // identity (`admin_removal`) and every active row of the key.
     const slackKey = await db.query(
       `SELECT provider_workspace_id AS "providerScopeId",
               provider_user_id AS "providerAccountId"

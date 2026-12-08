@@ -223,7 +223,7 @@ async function createHarness(opts: {
     const channelId = params.channelId ?? 'chat-101'
     const sender = params.sender ?? 'tg-user-1'
     const linkedUserId = params.linkedUserId ?? linkedMap[sender] ?? 'linked-user-a'
-    // X25: the session of the identity's CommunicationChannel (channels/chan-<medium>).
+    // The session of the identity's CommunicationChannel (channels/chan-<medium>).
     // Callers ingest Telegram and Slack files only, so no Teams normalisation applies.
     const sessionKey = `${sender}:${channelType}:${channelId}|cc=channels/chan-${channelType}:${params.sessionThreadId ?? 'default'}`
     const put = await putTestBuffer(attachmentStore, {

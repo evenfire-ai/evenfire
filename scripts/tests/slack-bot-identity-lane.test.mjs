@@ -113,7 +113,7 @@ test('the apps config refuses a missing field and a shared token', () => {
   assert.throws(() => server.validateAppsConfig(shared), /same token/)
 })
 
-// T33: the fake provider over HTTP, as control-api calls it. `serve` listens on
+// The fake provider over HTTP, as control-api calls it. `serve` listens on
 // a free port; requests carry the bot token as a bearer header, as
 // control-api's slackAuthTest does (POST, JSON content type). Slack reads
 // users.info's `user` from the query string or a form body.
@@ -149,12 +149,12 @@ async function slackCall(root, method, token, { query = '', form = null } = {}) 
   return { status: response.status, scopes: response.headers.get('x-oauth-scopes'), body: await response.json() }
 }
 
-test('T33: the fixture links the human by an email and grants both apps users:read.email', () => {
+test('the fixture links the human by an email and grants both apps users:read.email', () => {
   assert.equal(HUMAN_EMAIL, 'admin@evenfire.local')
   for (const key of ['A', 'B']) assert.ok(fixture.apps[key].scopes.includes(EMAIL_SCOPE), key)
 })
 
-test('T33: auth.test carries each app scopes in x-oauth-scopes', async () => {
+test('auth.test carries each app scopes in x-oauth-scopes', async () => {
   await withFakeProvider(fixture, async ({ apps, root }) => {
     for (const key of ['A', 'B']) {
       const answer = await slackCall(root, 'auth.test', apps.apps[key].token)
@@ -170,7 +170,7 @@ test('T33: auth.test carries each app scopes in x-oauth-scopes', async () => {
   })
 })
 
-test('T33: users.info answers the human email and team_id, by query or form body', async () => {
+test('users.info answers the human email and team_id, by query or form body', async () => {
   await withFakeProvider(fixture, async ({ apps, root }) => {
     const token = apps.apps.A.token
     const answers = [
@@ -200,7 +200,7 @@ test('T33: users.info answers the human email and team_id, by query or form body
   })
 })
 
-test('T33: an app without users:read.email gets no email and no such scope, as Slack answers', async () => {
+test('an app without users:read.email gets no email and no such scope, as Slack answers', async () => {
   const narrowed = structuredClone(fixture)
   narrowed.apps.A.scopes = narrowed.apps.A.scopes.filter(scope => scope !== EMAIL_SCOPE)
   await withFakeProvider(narrowed, async ({ apps, root }) => {

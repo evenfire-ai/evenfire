@@ -214,7 +214,7 @@ describe('External turn workspace and GFS root keyed by sender (S106, S107)', ()
       expect(out.success).toBe(true)
 
       // Witness: the turn ran with the admitted linked id bound.
-      // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+      // The session of the turn's CommunicationChannel (channels/telegram-bot).
       const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
       expect(listing).toHaveBeenCalledWith(
         sessionKey,

@@ -87,7 +87,7 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
+      // The user's active Slack identities, read before the account disable.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
@@ -153,7 +153,7 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
+      // The user's active Slack identities, read before the account disable.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
@@ -252,7 +252,7 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: false }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
+      // The user's active Slack identities, read before the account disable.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
@@ -285,7 +285,7 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
+      // The user's active Slack identities, read before the account disable.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
@@ -357,7 +357,7 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser(7))
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: true }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
+      // The user's active Slack identities, read before the account disable.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
@@ -399,7 +399,7 @@ describe('retireDesktopUser', () => {
       .mockResolvedValueOnce({ rows: [{ id: OPERATION_ID }], rowCount: 1 })
       .mockResolvedValueOnce(activeUser())
       .mockResolvedValueOnce({ rows: [{ has_operator_link_history: false }], rowCount: 1 })
-      // The user's active Slack identities, read before the account disable (X01 retire).
+      // The user's active Slack identities, read before the account disable.
       .mockResolvedValueOnce({ rows: [], rowCount: 0 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })
       .mockResolvedValueOnce({ rows: [], rowCount: 1 })

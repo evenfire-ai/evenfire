@@ -164,7 +164,7 @@ async function confirmMediumLinkSessionInTransaction(
   | { ok: false; error: string }
 > {
   // Lock order shared with the retire and the email match: the session's
-  // user `FOR SHARE` before the session `FOR UPDATE` (X01).
+  // user `FOR SHARE` before the session `FOR UPDATE`.
   const peek = await db.query(
     `SELECT user_id AS "userId"
        FROM workflow_approval_medium_challenges
@@ -250,7 +250,7 @@ async function confirmMediumLinkSessionInTransaction(
 }
 
 /**
- * X01: the Slack key's identity for a code confirm, before the account write.
+ * The Slack key's identity for a code confirm, before the account write.
  * Another user's active identity refuses the confirm; this user's is kept;
  * this user's `user_unlink` row is re-activated with `origin = 'code'`;
  * otherwise a new `origin = 'code'` identity is inserted. A write deletes the
@@ -338,7 +338,7 @@ async function upsertVerifiedMediumAccount(
   }
 }
 
-// Slack rows are unique per External channel (X02); every other medium per
+// Slack rows are unique per External channel; every other medium per
 // conversation.
 function isActiveProviderIdentityConflict(err: unknown): boolean {
   const pgErr = err as { code?: string; constraint?: string }

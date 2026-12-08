@@ -142,7 +142,7 @@ async function seedAttachment(params: {
   const sender = params.sender ?? 'tg-user-1'
   const channelId = params.channelId ?? 'chat-gfs'
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
-  // X25: the session of the turn identity's CommunicationChannel (channels/tg).
+  // The session of the turn identity's CommunicationChannel (channels/tg).
   const sessionKey = `${sender}:telegram:${channelId}|cc=channels/tg:default`
   const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
   const classification = classifyBytes({

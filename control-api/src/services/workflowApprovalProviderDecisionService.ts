@@ -316,7 +316,7 @@ export async function recordProviderApprovalDecision(
     }
 
     const eventRef = { db, medium: identity.medium, providerEventId }
-    // X23: a Slack button (alias only, no direct ref) for a request whose
+    // A Slack button (alias only, no direct ref) for a request whose
     // binding carries its CommunicationChannel ref is matched through the
     // clicker's identity; every other decision keeps the account-row match.
     const providerTarget = input.mediumIdentity.providerTarget

@@ -148,7 +148,7 @@ describe('resolveCronTaskSessionKey', () => {
   })
 })
 
-describe('T49 (X25): a cron job runs in the session of the CommunicationChannel that created it', () => {
+describe('a cron job runs in the session of the CommunicationChannel that created it', () => {
   const CC_A = {
     hostRef: 'ns/host-a',
     communicationChannelNamespace: 'channels',
@@ -217,7 +217,7 @@ describe('T49 (X25): a cron job runs in the session of the CommunicationChannel 
     expect(resolveTaskSessionKey(originless)).toBe(`system:cron:${originless.cronJobId}:default`)
   })
 
-  it("A17: a job created during a cron turn of A's job keeps A's target and runs in A's session", async () => {
+  it("a job created during a cron turn of A's job keeps A's target and runs in A's session", async () => {
     const parent = await createAndFire(creatingMessage(CC_A, 'm-cron-parent'))
     // The cron turn's own message: top-level providerTarget, no providerIdentity.
     expect(parent.sourceMessage?.providerIdentity).toBeUndefined()

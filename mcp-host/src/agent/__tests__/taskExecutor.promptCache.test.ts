@@ -116,7 +116,7 @@ describe('S112: prompt cache across a relink', () => {
       }).execute()
     const snapshot = vi.spyOn(ScopedWorkspace.prototype, 'snapshotDailyLogs')
     const setSpy = vi.spyOn(promptCache, 'set')
-    // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+    // The session of the turn's CommunicationChannel (channels/telegram-bot).
     const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
 
     try {

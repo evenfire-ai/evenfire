@@ -112,7 +112,7 @@ describe('deriveUserKeyFromSessionKey', () => {
   })
 })
 
-describe('T51 (X25, R144): per-CommunicationChannel keys keep the base user key', () => {
+describe('per-CommunicationChannel keys keep the base user key', () => {
   const CC_A = {
     hostRef: 'ns/host-a',
     communicationChannelNamespace: 'channels',

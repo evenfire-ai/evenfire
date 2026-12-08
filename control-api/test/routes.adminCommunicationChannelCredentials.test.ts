@@ -4,7 +4,7 @@ import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 
-// The CC delete disables the channel's account rows in the database (X16);
+// The CC delete disables the channel's account rows in the database;
 // these route tests have no database, so the service is replaced and its call
 // asserted where the delete succeeds.
 const identityMocks = vi.hoisted(() => ({

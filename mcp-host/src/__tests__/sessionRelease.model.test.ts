@@ -2,7 +2,7 @@
  * Issue #1640 R1-L20 (L20-M): model-based test of the session suspend/release
  * key. `fc.commands` drives enqueues, decisions, cancels and cold boots over
  * two channel senders, one rpc sender, two origin-less cron jobs and one
- * origin-backed cron job, plus the CommunicationChannel lanes of C6.3b (X25, X26):
+ * origin-backed cron job, plus the CommunicationChannel lanes:
  * a Telegram group through CC A' and CC B' and a Slack conversation of workspace W
  * through CC A and CC B. `Deny403` reaches one of main.ts's three sites that
  * resolve the sender (the authorize handler, a new message over the RPC route,
@@ -74,7 +74,7 @@ import { parseSessionKey } from '../session/types'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
 import { deriveUserKey, deriveUserKeyFromSessionKey } from '../workspace/userKey'
 
-// The resolve client is the HTTP boundary of the authorize handler (C6.3b).
+// The resolve client is the HTTP boundary of the authorize handler.
 vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
   resolveProviderWorkflowCallerContext: vi.fn(),
 }))
@@ -109,9 +109,9 @@ const LINKED_USER = 'linked-l20m'
 const CHANNELS: Record<ChannelLane, { sender: string; chat: string }> = {
   ch0: { sender: 'tg-l20m-1', chat: 'chat-l20m-1' },
   ch1: { sender: 'tg-l20m-2', chat: 'chat-l20m-2' },
-  // ch0's conversation, delivered through a second CommunicationChannel (X25).
+  // ch0's conversation, delivered through a second CommunicationChannel.
   ch0b: { sender: 'tg-l20m-1', chat: 'chat-l20m-1' },
-  // One Slack conversation of workspace W through CC A and CC B (C6.3b).
+  // One Slack conversation of workspace W through CC A and CC B.
   sA: { sender: 'U-l20m-s', chat: 'C-l20m-s' },
   sB: { sender: 'U-l20m-s', chat: 'C-l20m-s' },
 }
@@ -139,7 +139,7 @@ const CRON_ORIGIN = {
   channelType: 'telegram',
   channelId: 'chat-l20m-cron',
   sender: 'tg-l20m-cron',
-  // cronManage.ts copies the creating message's CommunicationChannel target (X25, R141).
+  // cronManage.ts copies the creating message's CommunicationChannel target.
   providerTarget: {
     hostRef: 'ns/host-l20m',
     communicationChannelNamespace: 'channels',
@@ -380,13 +380,13 @@ function processorInternals(processor: SessionProcessor) {
 
 function laneKey(m: Model, lane: Lane): string {
   if (isChannelLane(lane)) {
-    // X25: the session of the turn's CommunicationChannel.
+    // The session of the turn's CommunicationChannel.
     return `${CHANNELS[lane].sender}:${MEDIUM_OF[lane]}:${CHANNELS[lane].chat}|cc=channels/${CC_OF[lane]}:default`
   }
   if (lane === 'rpc') {
     return `${RPC.sender}:rpc:${RPC.channelId}:default`
   }
-  // The origin carries its CommunicationChannel target: the origin CC's session (R141).
+  // The origin carries its CommunicationChannel target: the origin CC's session.
   // A job created through a CC runs in that CC's session of its conversation.
   if (isCcCronLane(lane))
     return `${CRON_SLACK.sender}:slack:${CRON_SLACK.chat}|cc=channels/${CRON_CC[lane]}:default`
@@ -857,14 +857,14 @@ const recordWitness = { comparisons: 0 }
 /** Sessions seen at rest holding the fires of a CC's cron job (witness of the cron check). */
 const cronWitness = { firesInOriginSession: 0 }
 
-/** Runs in which CC A and CC B of one conversation both admitted a turn (C6.3b witness). */
-const x25Witness = { runsWithTwoCcs: 0 }
+/** Runs in which CC A and CC B of one conversation both admitted a turn (witness). */
+const twoCcWitness = { runsWithTwoCcs: 0 }
 
 /**
- * C6.3b, C4 "Session per CC (X25)" and "Two-bots", at rest, from the SQLite rows:
- * every session row's key carries its `channel_id` column (R139); no session
+ * The session-per-CC and two-bots invariants, at rest, from the SQLite rows:
+ * every session row's key carries its `channel_id` column; no session
  * holds turns admitted through two CommunicationChannels; each per-CC key gives
- * the user key of its sender and medium (R144).
+ * the user key of its sender and medium.
  */
 function checkSessionPerCc(m: Model, real: Real): void {
   const db = real.rt.storeHandle.worker.db
@@ -910,7 +910,7 @@ function checkSessionPerCc(m: Model, real: Real): void {
       expect(row.channel_id).toBe(`${CHANNELS.ch0b.chat}|cc=channels/telegram-bot-b`)
     }
   }
-  if (ccA && ccB) x25Witness.runsWithTwoCcs++
+  if (ccA && ccB) twoCcWitness.runsWithTwoCcs++
   // A cron job runs in the session of the CC its creating turn came through:
   // its origin keeps that CC, and no session holds the fires of both CCs' jobs.
   for (const lane of ['cronA', 'cronB'] as const) {
@@ -930,7 +930,7 @@ function checkSessionPerCc(m: Model, real: Real): void {
       cronWitness.firesInOriginSession++
     }
   }
-  // X26 (R134, R132): every session that held a record a reconcile ended is ended.
+  // Every session that held a record a reconcile ended is ended.
   for (const key of m.endedKeys) {
     const row = rows.find(r => r.session_key === key)
     expect(row).toBeDefined()
@@ -939,7 +939,7 @@ function checkSessionPerCc(m: Model, real: Real): void {
         .state
     ).toBe('ended')
   }
-  // R147: the second delivery of one event attached to the first task.
+  // The second delivery of one event attached to the first task.
   for (const event of real.sameEvents) {
     expect(event.response?.taskId).toBe(event.firstTaskId)
   }
@@ -1287,7 +1287,7 @@ function endLaneTasks(m: Model, lanes: readonly ChannelLane[]): number {
   return ended
 }
 
-/** Reconciles that ended at least one record, and revokes issued (C6.3b witness). */
+/** Reconciles that ended at least one record, and revokes issued (witness). */
 const reconcileWitness = { endingRecords: 0, revokes: 0 }
 
 /** The other Slack CommunicationChannel of the shared conversation. */
@@ -1388,7 +1388,7 @@ class Deny403Cmd implements fc.AsyncCommand<Model, Real> {
 }
 
 /**
- * A 404 `medium_account_not_found` for the Slack sender (T41 (iii) at model
+ * A 404 `medium_account_not_found` for the Slack sender (at model
  * level): the filter has no CC ref, so the records of CC A and CC B end.
  */
 class UnlinkCmd implements fc.AsyncCommand<Model, Real> {
@@ -1415,7 +1415,7 @@ class UnlinkCmd implements fc.AsyncCommand<Model, Real> {
 
 /**
  * One provider event (one `messageId`) delivered through CC A and then CC B
- * (R147): the delivery dedupe key carries no CC, so the second delivery
+ * in turn: the delivery dedupe key carries no CC, so the second delivery
  * attaches to the first task and admits nothing.
  */
 class SameEventCmd implements fc.AsyncCommand<Model, Real> {
@@ -1646,7 +1646,7 @@ function commandArb(withTimeout: boolean) {
       // The timeout run leaves cancels out: it checks L-1 and L-2 only.
       ...(withTimeout ? [] : [fc.nat({ max: 5 }).map(i => new CancelRunningCmd(i))]),
       fc.constant(new DrainCmd()),
-      // C6.3b (X25, X26): revokes and one event through two CCs.
+      // Revokes and one event through two CCs.
       fc
         .record({
           lane: fc.constantFrom<ChannelLane>('sA', 'sB', 'ch0', 'ch0b'),
@@ -1853,11 +1853,11 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
   })
 
   it(
-    'keeps L-1, L-2, S-1, S-2, S-5 and the X25 session-per-CC predicates at rest',
+    'keeps L-1, L-2, S-1, S-2, S-5 and the session-per-CC predicates at rest',
     { timeout: 600_000 },
     async () => {
       let runsWithSuspension = 0
-      x25Witness.runsWithTwoCcs = 0
+      twoCcWitness.runsWithTwoCcs = 0
       reconcileWitness.endingRecords = 0
       reconcileWitness.revokes = 0
       recordWitness.comparisons = 0
@@ -1875,9 +1875,9 @@ describe('R1-L20 · L20-M: session suspend/release key model', () => {
         { numRuns: 60, seed: 16400020 }
       )
       expect(runsWithSuspension).toBeGreaterThan(0)
-      // C6.3b witness: some runs admitted turns through both CCs of one conversation.
-      expect(x25Witness.runsWithTwoCcs).toBeGreaterThan(0)
-      // C6.3b witness: some revokes ended at least one record.
+      // Witness: some runs admitted turns through both CCs of one conversation.
+      expect(twoCcWitness.runsWithTwoCcs).toBeGreaterThan(0)
+      // Witness: some revokes ended at least one record.
       expect(reconcileWitness.endingRecords).toBeGreaterThan(0)
       // Witnesses: live records were compared with the model, and dispatched
       // tasks read their file and image attachments back.

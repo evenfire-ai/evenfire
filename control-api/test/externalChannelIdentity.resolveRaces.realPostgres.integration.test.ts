@@ -18,12 +18,12 @@ import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
-// External Channels PR04, C6.2 T15: concurrent Slack sender resolves on real
-// PostgreSQL (R30-R32), the key's unmatched rows deleted by a match and by a
-// code link (R114), and a code link that commits while a no-match lookup waits
-// on `users.info` (R120). Every resolve goes through the real mcp-host resolve
+// Concurrent Slack sender resolves on real
+// PostgreSQL, the key's unmatched rows deleted by a match and by a
+// code link, and a code link that commits while a no-match lookup waits
+// on `users.info`. Every resolve goes through the real mcp-host resolve
 // route (`POST /workflow-approval-mediums/resolve`) with an mcp-host control
-// token, as C6.1 requires. The harness copies the resolve suite's Slack Web API
+// token, as the test plan requires. The harness copies the resolve suite's Slack Web API
 // fake and `db.js` binding. Each concurrent request runs on its own pool
 // client: the service takes them from the shared pool, and the race helper
 // checks that two distinct backends wait on the lock.
@@ -442,7 +442,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     }
   }
 
-  it('T15 R30: concurrent first messages through channels A and B that match write one identity and two account rows', async () => {
+  it('concurrent first messages through channels A and B that match write one identity and two account rows', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -478,7 +478,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([])
   })
 
-  it('T15 R31: concurrent first messages through channels A and B with no match write one unmatched row per channel', async () => {
+  it('concurrent first messages through channels A and B with no match write one unmatched row per channel', async () => {
     addChannel('slack-a', [])
     addChannel('slack-b', [])
     slack.email = 'nobody@example.test'
@@ -505,7 +505,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await accounts()).toEqual([])
   })
 
-  it('T15 R32: concurrent messages through one channel with no match write one unmatched row counted twice after two lookups', async () => {
+  it('concurrent messages through one channel with no match write one unmatched row counted twice after two lookups', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
 
@@ -526,7 +526,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await identities()).toEqual([])
   })
 
-  it('T15 R114: an email match through A deletes the unmatched rows of the key in every channel', async () => {
+  it('an email match through A deletes the unmatched rows of the key in every channel', async () => {
     addChannel('slack-a', [])
     addChannel('slack-b', [])
     slack.email = 'ana@example.test'
@@ -560,7 +560,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([])
   })
 
-  it('T15 R114: a code link deletes the unmatched rows of the key in every channel', async () => {
+  it('a code link deletes the unmatched rows of the key in every channel', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -584,7 +584,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([])
   })
 
-  it('T15 R120: a code link committed while a no-match lookup waits leaves one unmatched row; the next message resolves through step 2', async () => {
+  it('a code link committed while a no-match lookup waits leaves one unmatched row; the next message resolves through step 2', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'nobody@example.test'

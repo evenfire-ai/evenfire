@@ -327,7 +327,7 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
   if (row.medium === 'slack' && row.providerWorkspaceId) {
     // A user unlink of a Slack row removes the user's Slack key: its identity
     // (`user_unlink`) and every active row of the key, then each disabled
-    // row's channel association (X01).
+    // row's channel association.
     const providerWorkspaceId = row.providerWorkspaceId
     const keyRows = await withTransaction(db =>
       disableSlackIdentityKey(

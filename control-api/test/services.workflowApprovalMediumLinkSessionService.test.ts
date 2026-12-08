@@ -186,8 +186,8 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   // The confirm reads the session unlocked, locks the session's user, re-reads
-  // the session `FOR UPDATE`, then writes the Slack identity before the account
-  // (X01). The fake answers by statement so each test names what it returns.
+  // the session `FOR UPDATE`, then writes the Slack identity before the account.
+  // The fake answers by statement so each test names what it returns.
   function scriptedConfirmDb(answers: {
     sessionWorkspace: string | null
     identities?: Array<Record<string, unknown>>

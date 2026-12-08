@@ -19,7 +19,7 @@ export async function listVerifiedMediumAccountsWithPreference(
             communication_channel_ref AS "communicationChannelRef",
             display_name AS "displayName",
             disabled_at AS "disabledAt",
-            -- R124: a projected row (written by resolve, X09) is never the
+            -- A projected row (written by resolve) is never the
             -- preferred row; the most recent non-projected row is.
             (
               NOT projected

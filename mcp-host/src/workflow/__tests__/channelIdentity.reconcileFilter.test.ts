@@ -1,5 +1,5 @@
 /**
- * T53 (X26, R146): the CommunicationChannel term of
+ * The CommunicationChannel term of
  * `matchesChannelReconcileTarget`. A 403 `communication_channel_access_denied`
  * filter names the denied CC and ends only its records; a filter without a CC
  * (404 `medium_account_not_found`, a resolved relink) keeps matching every CC.
@@ -46,7 +46,7 @@ function filter(overrides: Partial<ChannelReconcileFilter>): ChannelReconcileFil
   }
 }
 
-describe('T53: matchesChannelReconcileTarget and the CommunicationChannel ref', () => {
+describe('matchesChannelReconcileTarget and the CommunicationChannel ref', () => {
   it('a 403 filter for CC A matches A and the CC-less record, not B', () => {
     const matched = RECORDS.map(r =>
       matchesChannelReconcileTarget(r, filter({ communicationChannelRef: 'channels/cc-a' }))

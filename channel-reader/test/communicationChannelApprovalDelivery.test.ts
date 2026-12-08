@@ -273,7 +273,7 @@ describe('CommunicationChannel approval delivery path', () => {
     expect(rpcClient.sendWorkflowApprovalDecision).not.toHaveBeenCalled()
   })
 
-  it('does not poll, and logs, a Slack channel whose adapter has no auth.test team_id (R115)', async () => {
+  it('does not poll, and logs, a Slack channel whose adapter has no auth.test team_id', async () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const adapter: ChannelAdapter = {
       channelType: 'slack',
@@ -329,10 +329,10 @@ describe('CommunicationChannel approval delivery path', () => {
   })
 })
 
-// T25, channel-reader half (R67-R69, R115, X23): one claim group per Slack
+// The channel-reader half of the claim: one claim group per Slack
 // CommunicationChannel, scoped by the channel's ref and the workspace its own
 // adapter's auth.test returned; Teams groups keep their conversation lists.
-describe('workflow approval claim groups (T25)', () => {
+describe('workflow approval claim groups', () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
@@ -349,7 +349,7 @@ describe('workflow approval claim groups (T25)', () => {
   const slackB: CommunicationChannelCRD = {
     name: 'slack-b',
     namespace: 'channels',
-    // No spec.slack[] entries at all (R69: email-linked approvers only).
+    // No spec.slack[] entries at all (email-linked approvers only).
     spec: { hostRef: 'chatllm', slackSettings: { botHandle: 'evenfire-b' } },
   }
   const teams: CommunicationChannelCRD = {
@@ -481,7 +481,7 @@ describe('workflow approval claim groups (T25)', () => {
     )
   })
 
-  // Security finding (automated review) and A10: a CC without an initialized
+  // Security finding (automated review) and a review finding: a CC without an initialized
   // adapter of its own is not polled with the medium's default adapter, which
   // belongs to another CC: for Slack it would claim with another workspace, for
   // Telegram and Teams it would claim the CC's deliveries and send them with
@@ -551,7 +551,7 @@ describe('workflow approval claim groups (T25)', () => {
     }
   )
 
-  // A10 (T-A10-1): the same rule for Telegram and Teams, through the real
+  // The same rule for Telegram and Teams, through the real
   // ChannelReader resolver and coordinator. CC B's group has a queued delivery,
   // so a claim through the default adapter would also send it.
   const telegramA: CommunicationChannelCRD = {
@@ -616,7 +616,7 @@ describe('workflow approval claim groups (T25)', () => {
       { ...row, label: 'an adapter key that is not initialized', bindKeyB: true },
     ])
   )(
-    'A10: does not poll a $medium CC with $label through the default adapter',
+    'does not poll a $medium CC with $label through the default adapter',
     async ({
       medium,
       channelA,

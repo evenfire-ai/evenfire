@@ -1272,7 +1272,7 @@ export function createAdminResourcesRouter(
       }
 
       if (plural === 'communicationchannels') {
-        // X16: the channel's account rows can no longer authorize; disable them,
+        // The channel's account rows can no longer authorize; disable them,
         // clear preferences that point at them and drop its unmatched senders.
         // Identities stay. A failure here is the route's error: the CR is gone
         // and the operator must see that the rows were not disabled.

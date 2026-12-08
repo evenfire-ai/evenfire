@@ -11,7 +11,7 @@
  * mcp-host/src/messageHandler.ts call resolveCanonicalSessionKey with the
  * message. Only the grouping is compared, never the key strings.
  *
- * The second block (T45, X25) pins the key strings of the per-CommunicationChannel
+ * The second block pins the key strings of the per-CommunicationChannel
  * session channel id, mcp-host only.
  */
 import { describe, expect, it } from 'vitest'
@@ -62,7 +62,7 @@ describe('resolveCanonicalSessionKey groups the shared vectors as they say', () 
     expect(SESSION_KEY_VECTORS.pairs.length).toBeGreaterThanOrEqual(9)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => pair.sameSession)).toBe(true)
     expect(SESSION_KEY_VECTORS.pairs.some(pair => !pair.sameSession)).toBe(true)
-    // X25: the CommunicationChannel pairs are present.
+    // The CommunicationChannel pairs are present.
     expect(SESSION_KEY_VECTORS.pairs.filter(pair => pair.a.providerTarget).length).toBe(3)
   })
 
@@ -107,7 +107,7 @@ function viaCc(
   return resolveCanonicalSessionKey({ ...fields, providerIdentity: { providerTarget } })
 }
 
-describe('T45 (X25): per-CommunicationChannel session keys', () => {
+describe('per-CommunicationChannel session keys', () => {
   it.each([
     [
       'slack, no thread, CC A',
@@ -245,7 +245,7 @@ describe('T45 (X25): per-CommunicationChannel session keys', () => {
       viaCc({ sender: 'u1', channelType: 'rpc', channelId: 'agent-1', threadId: 'chat-1' }, CC_A),
       'u1:rpc:agent-1:chat-1',
     ],
-  ])('R142: %s keeps the base key', (_label, key, expectedKey) => {
+  ])('%s keeps the base key', (_label, key, expectedKey) => {
     expect(key).toBe(expectedKey)
     expect(key).not.toContain('|cc=')
   })

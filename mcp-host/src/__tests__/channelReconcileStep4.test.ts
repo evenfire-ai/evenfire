@@ -129,7 +129,7 @@ describe('S110: Step 4 with no session id ends the session only on revocation', 
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
-  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
   const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
 
   beforeEach(async () => {
@@ -268,7 +268,7 @@ function wMessage(
 }
 
 function wKey(sender: string, chat: string): string {
-  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
   return `${sender}:telegram:${chat}|cc=channels/telegram-bot:default`
 }
 

@@ -66,7 +66,7 @@ describe('userIdFromStructuredSessionKey', () => {
   })
 })
 
-describe('T45 (X25): the SQLite projection of a per-CommunicationChannel key', () => {
+describe('the SQLite projection of a per-CommunicationChannel key', () => {
   it('recovers the owner when the channel_id column carries the same |cc= suffix as the key', () => {
     expect(
       userIdFromStructuredSessionKey({

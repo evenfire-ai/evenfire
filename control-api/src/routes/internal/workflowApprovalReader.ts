@@ -934,7 +934,7 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           return
         }
 
-        // X23: a Slack request whose binding carries its CommunicationChannel
+        // A Slack request whose binding carries its CommunicationChannel
         // ref is decided through the clicker's identity (the same predicate as
         // the strict decision path, advisory here: no lock, no host check).
         if (medium === 'slack') {

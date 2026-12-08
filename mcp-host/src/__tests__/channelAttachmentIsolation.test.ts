@@ -227,7 +227,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       }),
     })
 
-    // X25: the session of the identity's CommunicationChannel (channels/slack-chan).
+    // The session of the identity's CommunicationChannel (channels/slack-chan).
     const sessionKey = 'U_PROV:slack:D_ISO_1|cc=channels/slack-chan:default'
 
     try {
@@ -1193,7 +1193,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
 
     try {
-      // X25: the session of slackIdentity's CommunicationChannel (channels/slack-chan).
+      // The session of slackIdentity's CommunicationChannel (channels/slack-chan).
       const abortKey = 'U_BR11_ABORT:slack:D_BR11_ABORT|cc=channels/slack-chan:default'
       const setSpy = vi.spyOn(stack.promptCache, 'set')
       let enteredRead!: () => void

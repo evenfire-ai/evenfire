@@ -404,7 +404,7 @@ describe('channel-reader hand-off dedupe and mention model', () => {
 })
 
 /**
- * A10: a ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
  * readers in this file are built without initialize(), so this binds every CommunicationChannel
  * the tests use to its medium's adapter, the adapter the removed default fallback returned.
  */

@@ -8,8 +8,8 @@ import * as api from '../../lib/api'
 import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
 
 /**
- * T31 (R85, R112): the Slack email permission notice on the channel edit page
- * (X18) and the Slack copy of the "Confirmed conversations" panel (X22).
+ * The Slack email permission notice on the channel edit page
+ * and the Slack copy of the "Confirmed conversations" panel.
  */
 
 const navigation = vi.hoisted(() => ({
@@ -88,7 +88,7 @@ const permissionPath = (name: string) =>
   `/api/v1/admin/communication-channels/${name}/slack-email-permission`
 
 /**
- * Mocks the page's reads. `permission` is what X17 answers: a body, or an
+ * Mocks the page's reads. `permission` is what the email-permission read answers: a body, or an
  * Error the request rejects with.
  */
 function mockChannel(name: string, spec: ChannelSpec, permission: unknown) {
@@ -132,7 +132,7 @@ function selectProvider(name: string) {
   fireEvent.click(screen.getByRole('option', { name }))
 }
 
-describe('Slack email permission on the channel edit page (X18)', () => {
+describe('Slack email permission on the channel edit page', () => {
   it('missing: an error that names users:read.email and links the email-linking runbook', async () => {
     mockChannel('slack-channel', SLACK_SPEC, { state: 'missing' })
     await renderLoadedPage()
@@ -145,7 +145,7 @@ describe('Slack email permission on the channel edit page (X18)', () => {
       RUNBOOK_URL
     )
     expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
-    // One X17 read per page load, to the edit page's admin path.
+    // One email-permission read per page load, to the edit page's admin path.
     expect(readsOf(permissionPath('slack-channel'))).toBe(1)
   })
 
@@ -205,7 +205,7 @@ describe('Slack email permission on the channel edit page (X18)', () => {
           method === 'PUT' && path === '/api/v1/admin/communication-channels/slack-channel'
       )
     expect(puts).toHaveLength(1)
-    // Still one read: the save's own re-reads do not repeat X17.
+    // Still one read: the save's own re-reads do not repeat the email-permission read.
     expect(readsOf(permissionPath('slack-channel'))).toBe(1)
   })
 
@@ -240,7 +240,7 @@ describe('Slack email permission on the channel edit page (X18)', () => {
   })
 })
 
-describe('"Confirmed conversations" panel copy (X22)', () => {
+describe('"Confirmed conversations" panel copy', () => {
   it('Slack takes the new subtitle; Teams and Telegram keep the base copy', async () => {
     mockChannel('slack-channel', ALL_PROVIDERS_SPEC, { state: 'granted' })
     await renderLoadedPage()
@@ -283,8 +283,8 @@ describe('"Confirmed conversations" panel copy (X22)', () => {
   })
 })
 
-describe('channels table (X18: no indicator, no request)', () => {
-  it('renders the Slack rows with no permission indicator and no X17 request', () => {
+describe('channels table (no indicator, no request)', () => {
+  it('renders the Slack rows with no permission indicator and no email-permission request', () => {
     const fetchSpy = vi.spyOn(globalThis, 'fetch')
     const slackItem = (name: string) => ({
       metadata: { name, namespace: 'channels' },

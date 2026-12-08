@@ -1777,9 +1777,9 @@ describe('ChannelReader stop with a stuck queue job', () => {
   })
 })
 
-// A10: a handoff for a CommunicationChannel with no initialized adapter of its
+// A handoff for a CommunicationChannel with no initialized adapter of its
 // own is refused at entry; the medium's default adapter belongs to another CC.
-describe('ChannelReader handoff for a CC with no adapter of its own (A10)', () => {
+describe('ChannelReader handoff for a CC with no adapter of its own', () => {
   function stubAdapter(channelType: 'slack' | 'teams'): ChannelAdapter {
     return {
       channelType,
@@ -1819,7 +1819,7 @@ describe('ChannelReader handoff for a CC with no adapter of its own (A10)', () =
     }
   }
 
-  it('A10: Slack enrollment for a CC with no adapter of its own returns 503 and confirms nothing', async () => {
+  it('Slack enrollment for a CC with no adapter of its own returns 503 and confirms nothing', async () => {
     const { reader, rpc, adapterA, defaultAdapter } = readerWithBoundAndDefault('slack')
     const enrollment = (name: string, nonce: string) => ({
       kind: 'slack.enrollment' as const,
@@ -1846,7 +1846,7 @@ describe('ChannelReader handoff for a CC with no adapter of its own (A10)', () =
     expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
   })
 
-  it('A10: a slack.message handoff for a CC with no adapter of its own returns 503', async () => {
+  it('a slack.message handoff for a CC with no adapter of its own returns 503', async () => {
     const { reader, rpc, defaultAdapter } = readerWithBoundAndDefault('slack')
     const message = (name: string, ts: string) => ({
       kind: 'slack.message' as const,
@@ -1876,7 +1876,7 @@ describe('ChannelReader handoff for a CC with no adapter of its own (A10)', () =
     expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
   })
 
-  it('A10: a teams.message handoff for a CC with no adapter of its own returns 503', async () => {
+  it('a teams.message handoff for a CC with no adapter of its own returns 503', async () => {
     const { reader, rpc, defaultAdapter } = readerWithBoundAndDefault('teams')
     const message = (name: string, id: string): TeamsMessageHandoff => ({
       kind: 'teams.message',

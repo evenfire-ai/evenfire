@@ -128,7 +128,7 @@ describe('workflowApprovalTelegramChannelGateService', () => {
     ).resolves.toEqual({ ok: false, error: 'communication_channel_not_found' })
   })
 
-  it('T59 (site T-B): a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
+  it('a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
     const gateway = await gatewayWithTelegramChannel()
     const call = (providerTarget: typeof TARGET) =>
       verifyTelegramOperationalChannelBinding({

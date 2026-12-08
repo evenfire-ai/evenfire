@@ -22,10 +22,10 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import { MockGateway } from './mockGateway.js'
 import './realPostgres.requirement.ts'
 
-// External Channels PR04, X23 on real PostgreSQL: a Slack approval delivery is
+// On real PostgreSQL: a Slack approval delivery is
 // claimed by the poller of the binding's CommunicationChannel and matched to
 // the approver through an active external channel identity in the binding
-// workspace (T25, T26, T28 of C6-and-gates-r11).
+// workspace.
 
 const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
 
@@ -78,7 +78,7 @@ function suffix(): string {
   return randomBytes(4).toString('hex')
 }
 
-describeRealPostgres('Slack approval delivery matched through identities (X23)', () => {
+describeRealPostgres('Slack approval delivery matched through identities', () => {
   let adminPool: Pool
   let pool: Pool
   const database = `ndq_origin_identity_${randomBytes(6).toString('hex')}`
@@ -380,7 +380,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     }
   }
 
-  it('T25: each event type is claimed once by the binding ref through an email identity with no account row in the origin', async () => {
+  it('each event type is claimed once by the binding ref through an email identity with no account row in the origin', async () => {
     const s = scenario()
     const userId = await createUser()
     await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-EMAIL-1' })
@@ -406,7 +406,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     }
   })
 
-  it('T25: a team audience is claimed through the second active member, the only one with an identity', async () => {
+  it('a team audience is claimed through the second active member, the only one with an identity', async () => {
     const s = scenario()
     const first = await createUser()
     const second = await createUser()
@@ -436,7 +436,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     })
   })
 
-  it('T25: a code-linked approver with an account row in the origin is claimed once', async () => {
+  it('a code-linked approver with an account row in the origin is claimed once', async () => {
     const s = scenario()
     const userId = await createUser()
     await createIdentity({
@@ -474,7 +474,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     ])
   })
 
-  it('T26 (a): only the group of the binding ref claims; another CC on the same Host claims nothing', async () => {
+  it('only the group of the binding ref claims; another CC on the same Host claims nothing', async () => {
     const s = scenario()
     const userId = await createUser()
     await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-TWO-BOTS' })
@@ -512,7 +512,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(bindingBot.map(row => row.id)).toEqual([delivery])
   })
 
-  it('T26 (c): an identity in another workspace does not match; a matching delivery in the same poll does', async () => {
+  it('an identity in another workspace does not match; a matching delivery in the same poll does', async () => {
     const s = scenario()
     const foreign = await createUser()
     const local = await createUser()
@@ -540,7 +540,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(claimed.map(row => row.id)).toEqual([witness])
   })
 
-  it('T26 (d): a binding without a ref is claimed only through the compatibility condition, with the base expiry check', async () => {
+  it('a binding without a ref is claimed only through the compatibility condition, with the base expiry check', async () => {
     const s = scenario()
     const withRow = await createUser()
     const withoutRow = await createUser()
@@ -589,7 +589,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     ])
   })
 
-  it('T26 (g): a run.completed of a binding without a ref is claimed past war.expires_at (base check)', async () => {
+  it('a run.completed of a binding without a ref is claimed past war.expires_at (base check)', async () => {
     const s = scenario()
     const userId = await createUser()
     await createAccountRow({
@@ -615,7 +615,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(claimed.map(row => row.id)).toEqual([delivery])
   })
 
-  it('T26 (e): a team audience gives one row per delivery, the oldest identity, and LIMIT counts deliveries', async () => {
+  it('a team audience gives one row per delivery, the oldest identity, and LIMIT counts deliveries', async () => {
     const s = scenario()
     const members = [await createUser(), await createUser(), await createUser()]
     const teamId = await createTeam(members.map(userId => ({ userId, status: 'active' as const })))
@@ -657,7 +657,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(claimed.map(row => row.providerUserId)).toEqual(['U-OLDEST', 'U-OLDEST'])
   })
 
-  it('T26 (f): ack and fail through the real routes match the identity the claim delivered', async () => {
+  it('ack and fail through the real routes match the identity the claim delivered', async () => {
     const s = scenario()
     const userId = await createUser()
     await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-ACK' })
@@ -732,9 +732,9 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(reclaimed.map(row => row.id)).toEqual([failed])
   })
 
-  // T37: the same test runs on the base SHA and on the change; Teams keeps the
-  // base claim, ack, fail and decision behaviour in PR04 (R73, R108, R111).
-  describe('T37 Teams base comparison', () => {
+  // The same test runs on the base SHA and on the change; Teams keeps the
+  // base claim, ack, fail and decision behaviour in this change.
+  describe('Teams base comparison', () => {
     async function teamsSetup() {
       const s = scenario()
       const tenant = `tenant-${suffix()}`
@@ -762,7 +762,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
       )
     }
 
-    it('T37 (a, b): Teams claim by poll-group conversations, then ack and fail through the real routes', async () => {
+    it('Teams claim by poll-group conversations, then ack and fail through the real routes', async () => {
       const { s, tenant, conversation, userId, binding } = await teamsSetup()
       await teamsRow(userId, tenant, conversation, s.ref)
       const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
@@ -818,7 +818,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
       expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
     })
 
-    it('T37 (c): a Teams button decision without a row in C is refused; with the row it is recorded', async () => {
+    it('a Teams button decision without a row in C is refused; with the row it is recorded', async () => {
       const alias = (ref: string) => createHash('sha256').update(ref).digest('hex').slice(0, 16)
       const decide = async (setup: Awaited<ReturnType<typeof teamsSetup>>) => {
         const approvalRequestId = await createApproval({
@@ -864,10 +864,10 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     })
   })
 
-  it('T28: a Slack claim without a ref is refused; another Host gets nothing; a lapsed delivery stays unclaimed', async () => {
+  it('a Slack claim without a ref is refused; another Host gets nothing; a lapsed delivery stays unclaimed', async () => {
     const s = scenario()
     const userId = await createUser()
-    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-T28' })
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-no-ref-claim' })
     const binding: Binding = {
       medium: 'slack',
       providerChannelId: s.channelId,
@@ -902,7 +902,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(claimed.map(row => row.id)).toEqual([live])
   })
 
-  it('T28: the claim route answers 400 communication_channel_ref_required for a Slack poll without a ref (old mcp-host contract)', async () => {
+  it('the claim route answers 400 communication_channel_ref_required for a Slack poll without a ref (old mcp-host contract)', async () => {
     const s = scenario()
     const token = controlToken(s.hostRef)
     const app = routeApp(await gatewayWithChannel(s.ref, s.hostRef))
@@ -930,7 +930,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     expect(accepted.body).toEqual({ deliveries: [] })
   })
 
-  it('T28 (c): a plugin delivery is claimed only by the Host that owns the polled CommunicationChannel', async () => {
+  it('a plugin delivery is claimed only by the Host that owns the polled CommunicationChannel', async () => {
     const s = scenario()
     const owner = s.hostRef
     const foreign = `${SANDBOX_NS}/foreign-${suffix()}`

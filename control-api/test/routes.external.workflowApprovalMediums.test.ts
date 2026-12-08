@@ -116,7 +116,7 @@ describe('external workflow approval medium routes', () => {
     externalIdentityMock.listActiveSlackIdentities.mockResolvedValue([])
   })
 
-  it('lists the caller active Slack identities beside the accounts (X24)', async () => {
+  it('lists the caller active Slack identities beside the accounts', async () => {
     preferenceServiceMock.listVerifiedMediumAccountsWithPreference.mockResolvedValueOnce([])
     providerEventMock.attachTelegramTargetsToAccounts.mockResolvedValueOnce([])
     externalIdentityMock.listActiveSlackIdentities.mockResolvedValueOnce([
@@ -148,7 +148,7 @@ describe('external workflow approval medium routes', () => {
     expect(externalIdentityMock.listActiveSlackIdentities).toHaveBeenCalledWith('user-1')
   })
 
-  it('unlinks the caller own Slack identity and removes the associations of its rows (E5b)', async () => {
+  it('unlinks the caller own Slack identity and removes the associations of its rows', async () => {
     externalIdentityMock.unlinkOwnSlackIdentity.mockResolvedValueOnce({
       key: { providerScopeId: 'T-fixture', providerAccountId: 'U-fixture' },
       rows: [
@@ -175,7 +175,7 @@ describe('external workflow approval medium routes', () => {
     })
   })
 
-  it('answers 404 for an identity that is not the caller active one, and 400 for a bad id (E5b)', async () => {
+  it('answers 404 for an identity that is not the caller active one, and 400 for a bad id', async () => {
     externalIdentityMock.unlinkOwnSlackIdentity.mockResolvedValueOnce(null)
 
     await request(makeApp())

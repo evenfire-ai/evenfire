@@ -85,7 +85,7 @@ describe('slackAppManifest', () => {
     expect(scopes).toHaveLength(15)
   })
 
-  it('requests users:read.email, which email linking requires (T32)', () => {
+  it('requests users:read.email, which email linking requires', () => {
     // Without it users.info omits the email and control-api answers
     // lookup_permission_missing: the channel links nobody new.
     expect(listItemsUnder(yaml, 'bot:')).toContain('users:read.email')

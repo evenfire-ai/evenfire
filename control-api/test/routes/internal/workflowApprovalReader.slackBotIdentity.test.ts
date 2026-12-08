@@ -356,9 +356,9 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(authTestRequests()).toHaveLength(1)
   })
 
-  // T34 (External Channels PR04, R89): `slackAuthTest` also returns the
-  // `x-oauth-scopes` header as `scopes`; the cache keeps `userId` only, so the
-  // verify-signature body is the same with and without the header.
+  // `slackAuthTest` also returns the `x-oauth-scopes` header as `scopes`; the
+  // cache keeps `userId` only, so the verify-signature body is the same with and
+  // without the header.
   it('an auth.test answer that carries x-oauth-scopes leaves the success body unchanged', async () => {
     const targetId = await seedSlackTarget(gateway)
     const requestPaths: string[] = []

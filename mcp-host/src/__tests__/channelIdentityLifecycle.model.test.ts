@@ -116,13 +116,13 @@ function identity(idx: SenderIdx): ProviderIdentity {
 }
 
 function chatKey(idx: SenderIdx): string {
-  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
   return `${SENDERS[idx].sender}:telegram:${SENDERS[idx].chat}|cc=channels/telegram-bot:default`
 }
 
 /**
  * The base key of a sender's chat: the pre-020 session's key, and the session of a
- * cron job whose origin carries no CommunicationChannel target (X25, OR-6).
+ * cron job whose origin carries no CommunicationChannel target.
  */
 function baseKey(idx: SenderIdx): string {
   return `${SENDERS[idx].sender}:telegram:${SENDERS[idx].chat}:default`
@@ -430,7 +430,7 @@ async function checkInvariants(m: Model, real: Real): Promise<void> {
     }
   }
   // A sender's approvals wait in its per-CC session or, for the pre-020 one, in
-  // its base-key session (X25, OR-6).
+  // its base-key session.
   for (const idx of [0, 1] as const) {
     const expected = [chatKey(idx), baseKey(idx)]
       .flatMap(key => {
@@ -513,7 +513,7 @@ class MessageCmd implements fc.AsyncCommand<Model, Real> {
     expect(calls).toHaveLength(1)
     await observeTurn(m, real, key)
     if (this.suspend) {
-      // The pre-020 approval, if any, waits in the base-key session (X25, OR-6).
+      // The pre-020 approval, if any, waits in the base-key session.
       const pending = real.rt.agent
         .getPendingApprovals()
         .filter(a => a.userId === SENDERS[this.idx].sender && a.requestId !== PRE020_REQUEST_ID)
@@ -650,7 +650,7 @@ class CronFireCmd implements fc.AsyncCommand<Model, Real> {
   constructor(readonly idx: SenderIdx) {}
   check(m: Model): boolean {
     // The origin below carries no CommunicationChannel target: the job runs in
-    // the base-key session (X25).
+    // the base-key session.
     return modelSession(m, baseKey(this.idx)).pending === null
   }
   async run(m: Model, real: Real): Promise<void> {
@@ -714,7 +714,7 @@ async function createReal(
     buildPre020Db(dbPath, rows)
     const id = rows.sessions![0]!.id as string
     model.fixtureSessionId = id
-    // X25 (OR-6): the pre-020 session keeps its base key; channel turns run in
+    // The pre-020 session keeps its base key; channel turns run in
     // the per-CC session.
     expect(baseKey(0)).toBe(PRE020_SESSION_KEY)
     expect(chatKey(0)).not.toBe(PRE020_SESSION_KEY)

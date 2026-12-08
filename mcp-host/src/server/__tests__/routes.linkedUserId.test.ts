@@ -169,7 +169,7 @@ describe('client-supplied linkedUserId never binds the turn (S119)', () => {
   let tmpDir: string
   let dbPath: string
   const origEnableApproval = config.enableApproval
-  // X25: the session of the turn's CommunicationChannel (channels/telegram-bot).
+  // The session of the turn's CommunicationChannel (channels/telegram-bot).
   const sessionKey = `${SENDER}:telegram:${CHAT}|cc=channels/telegram-bot:default`
 
   beforeEach(async () => {

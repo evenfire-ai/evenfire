@@ -315,7 +315,7 @@ export async function hasUsableClientNotificationRecipients(
 
   // Opaque targetRef delivery is backed by verified, non-disabled medium
   // identities; arbitrary strings are intentionally not treated as usable.
-  // A projected row (written by resolve, X09; R124) is not a verified target.
+  // A projected row (written by resolve) is not a verified target.
   const mediumAccounts = await db.query(
     `SELECT 1
        FROM workflow_approval_medium_accounts

@@ -338,7 +338,7 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
           )
           const items = await attachTeamsTargetsToAccounts(gateway, claims.userId, slackAttached)
           // The user's active Slack identities, each unlinkable through
-          // DELETE /external/workflow-approval-mediums/identities/:id (X24).
+          // DELETE /external/workflow-approval-mediums/identities/:id.
           const identities = await listActiveSlackIdentities(claims.userId)
           return res.status(200).json({ items, identities })
         } catch (err) {
@@ -478,8 +478,8 @@ export function createExternalWorkflowApprovalMediumsRouter(gateway: K8sGateway)
     }
   )
 
-  // E5b: the caller unlinks one of its own active Slack identities, which
-  // disables the identity and every row of its key (`user_unlink`, X01). Another
+  // The caller unlinks one of its own active Slack identities, which
+  // disables the identity and every row of its key (`user_unlink`). Another
   // user's or an inactive identity answers 404, as the account delete does.
   router.delete(
     '/external/workflow-approval-mediums/identities/:id',

@@ -1415,7 +1415,7 @@ export class AgentStateMachine extends EventEmitter {
       } else if (filter.liveLinkedUserId === null) {
         // Revocation only: an `identity_changed` reconcile with no session id
         // ends nothing, because the session is keyed by sender and
-        // CommunicationChannel, not by linked user (owner decision D1).
+        // CommunicationChannel, not by linked user (an owner decision).
         await store.endObsoleteApprovalSession({
           sessionKey,
           endReason,

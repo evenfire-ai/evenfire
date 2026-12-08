@@ -293,7 +293,7 @@ export async function deleteUnmatchedSendersOfKey(
   )
 }
 
-/** X07: exactly one active user whose email equals `email`, ignoring case. */
+/** Exactly one active user whose email equals `email`, ignoring case. */
 export async function matchActiveUserByEmail(db: DbClient, email: string): Promise<string | null> {
   const result = await db.query(
     `SELECT id FROM users WHERE lower(email) = lower($1) AND lifecycle_state = 'active' LIMIT 2`,
@@ -512,7 +512,7 @@ export async function insertIdentity(
 }
 
 /**
- * X09: the account row of (conversation, receiving channel) for a user whose
+ * The account row of (conversation, receiving channel) for a user whose
  * identity is still active, `projected = true`. False when a disabler committed
  * after the identity was read.
  */
@@ -554,7 +554,7 @@ async function projectSlackAccountRow(params: {
  * Key-wide disable, inside the caller's transaction: the key's active identity
  * first, then every active Slack account row of the key, then, for the
  * unlinks (not the retire, whose base path leaves preferences as they are),
- * any preference pointing at a disabled row (R119). Returns the disabled
+ * any preference pointing at a disabled row. Returns the disabled
  * account rows.
  */
 export async function disableSlackIdentityKey(
@@ -630,7 +630,7 @@ export async function listActiveSlackIdentities(
 }
 
 /**
- * E5b: the caller unlinks one of its own active identities, which disables the
+ * The caller unlinks one of its own active identities, which disables the
  * key (`user_unlink`). False when the identity is not the caller's or is not
  * active. Returns the key and its disabled account rows for the association
  * cleanup.
@@ -658,7 +658,7 @@ export async function unlinkOwnSlackIdentity(params: {
 }
 
 /**
- * X16: after a CommunicationChannel is deleted, its active account rows are
+ * After a CommunicationChannel is deleted, its active account rows are
  * disabled, preferences pointing at them cleared and its unmatched rows
  * deleted, in one transaction. Identities stay.
  */
@@ -684,7 +684,7 @@ export async function disableCommunicationChannelAccounts(ref: string): Promise<
 export type SlackEmailPermissionState = 'granted' | 'missing' | 'unknown'
 
 /**
- * X17: whether a Slack channel's bot token holds `users:read.email`, from one
+ * Whether a Slack channel's bot token holds `users:read.email`, from one
  * direct `auth.test` call. `unknown` when the token is absent or unreadable or
  * the call fails; `missing` when the scopes header lacks the scope or is absent.
  */

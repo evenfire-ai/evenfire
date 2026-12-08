@@ -219,7 +219,7 @@ function channelAliasForRef(ref: string): string {
   return createHash('sha256').update(ref).digest('hex').slice(0, CHANNEL_ALIAS_LEN)
 }
 
-// X23 (E280, E286): a Slack button decision whose request binding carries its
+// A Slack button decision whose request binding carries its
 // CommunicationChannel ref matches the clicker through an active external
 // channel identity in the click's workspace, not through a per-conversation
 // account row. One predicate for the advisory can-approve check (reader) and

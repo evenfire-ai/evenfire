@@ -140,7 +140,7 @@ const PROVIDER_USER = 'pbt-u1'
 const CHANNEL_C1 = 'C1-pbt'
 const CHANNEL_C2 = 'C2-pbt'
 const WORKSPACE_W1 = 'W1-pbt'
-// X25: the session of pbtIdentity's CommunicationChannel (channels/slack-pbt).
+// The session of pbtIdentity's CommunicationChannel (channels/slack-pbt).
 const SESSION_KEY_C1 = `${PROVIDER_USER}:slack:${CHANNEL_C1}|cc=channels/slack-pbt:default`
 
 function pbtIdentity(channelId = CHANNEL_C1): ProviderIdentity {

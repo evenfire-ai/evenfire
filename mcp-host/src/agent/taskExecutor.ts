@@ -2019,7 +2019,7 @@ export class TaskExecutor {
     }
 
     // The session stays keyed by sender and CommunicationChannel, and the
-    // workspace and GFS caller root by (sender, medium) (owner decision D1): a
+    // workspace and GFS caller root by (sender, medium) (an owner decision): a
     // linked-id change neither rotates the session nor moves the workspace.
     // The verified id scopes linked data (attachments, search).
     this.resolvedLinkedUserId = liveLinkedUserId
