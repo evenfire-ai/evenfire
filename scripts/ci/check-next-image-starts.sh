@@ -4,7 +4,12 @@
 # with every capability dropped and no privilege escalation (the securityContext
 # in deploy/base). It passes when / answers 2xx or 3xx before the timeout and
 # npm is not in the image. It fails when the container exits, when / never
-# answers, or when npm is present (the runtime stage removes it).
+# answers, or when npm is present (the runtime stage removes it). Once / has
+# answered, three more requests must each answer within 1 s, the probes'
+# timeoutSeconds.
+#
+# It runs without the pods' environment and secrets, so it shows the image
+# starts and serves /, not that it starts with the cluster's configuration.
 #
 # Usage: scripts/ci/check-next-image-starts.sh <image> [timeout-seconds]
 # The port is the one TCP port the image EXPOSEs (the pod's containerPort),
@@ -59,6 +64,20 @@ case "$status" in
     exit 1
     ;;
 esac
+
+# The readiness and liveness probes in deploy/base give each request 1 s.
+for _ in 1 2 3; do
+  probe=$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 1 \
+    "http://${host}/" || true)
+  case "$probe" in
+    2?? | 3??) ;;
+    *)
+      docker logs "$name" >&2 || true
+      echo "check-next-image-starts: $image did not answer / within 1 s once up, as the probes require (status: ${probe:-none})" >&2
+      exit 1
+      ;;
+  esac
+done
 
 if docker exec "$name" sh -c 'command -v npm || command -v npx' >/dev/null 2>&1; then
   echo "check-next-image-starts: $image still has npm or npx" >&2
