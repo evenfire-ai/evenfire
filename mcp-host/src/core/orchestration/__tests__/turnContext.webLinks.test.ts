@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import { parseGfsResourceLink } from '@clerum/desktop-app-links'
+import { buildGfsResourceWebLink, parseGfsResourceLink } from '@clerum/desktop-app-links'
 import {
   buildGfsFileReference,
   buildGfsLocationReference,
@@ -278,6 +278,10 @@ describe('turn context EvenDrive links', () => {
     expect(lines.referencedFiles.map(f => f.availability)).toEqual(['available', 'stale'])
     const text = block({ ...lines, profileUiBaseUrl: BASE })
     expect(webLinkOf(line(text, 'referenced_file:', '"old.md"'))).toBeUndefined()
+    // Witness: the available reference in the same block is linked.
+    expect(webLinkOf(line(text, 'referenced_file:', '"notes.md"'))).toBe(
+      buildGfsResourceWebLink(BASE, `gfs://${DRIVE}/${FILE_RID}`)
+    )
   })
 
   it('gives no link to a folder that is not available', async () => {
