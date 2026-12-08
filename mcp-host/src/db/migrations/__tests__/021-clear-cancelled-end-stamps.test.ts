@@ -118,7 +118,7 @@ describe('Migration 021 — clear end stamps a cancel left on live sessions (#17
       const result = runMigrations(db)
 
       expect(result).toEqual({
-        applied: [migration021.name, '020-session-catalog-outbox'],
+        applied: [migration021.name, '022-session-catalog-outbox'],
         pending: [],
       })
       expect(
