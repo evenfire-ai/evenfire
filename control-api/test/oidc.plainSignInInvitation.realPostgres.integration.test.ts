@@ -579,6 +579,56 @@ describeRealPostgres('OIDC plain sign-in with a pending invitation on real Postg
     }
   })
 
+  it('refuses not_eligible without the required claim although an invitation is pending, writing nothing', async () => {
+    // Never seeded: eligibility is decided before the connection record is written.
+    const registrationId = 'fake-plain-invitation-required-claim'
+    const fake = createOidcMemberSignInFakeProvider({
+      memberSignInEnv: {
+        CONTROL_API_OIDC_REGISTRATION_ID: registrationId,
+        CONTROL_API_OIDC_REQUIRED_CLAIM_NAME: 'groups',
+        CONTROL_API_OIDC_REQUIRED_CLAIM_VALUE: 'evenfire-members',
+      },
+    })
+    expect(policyOf(fake)).toMatchObject({
+      accountCreation: 'disabled',
+      requiredClaim: { name: 'groups', value: 'evenfire-members' },
+    })
+    const alice = `${uniqueLabel('alice')}@fixture.test`
+    const subject = uniqueLabel('plain-required-claim-subject')
+    const teamId = await seedTeam('plain-required-claim-team')
+    const invitationId = await seedInvitation({ email: alice, teamId })
+    const claims = { sub: subject, email: alice, email_verified: true }
+    const proof = await fake.signIn(claims)
+    expect(proof.signInContext).toBeNull()
+    const before = await watchedTables()
+
+    expect(await signIn(fake, proof)).toEqual({ status: 'refused', reason: 'not_eligible' })
+    expect(await watchedTables()).toEqual(before)
+    expect(await connectionCount(registrationId)).toBe(0)
+    expect(await userCount(alice)).toBe(0)
+    expect(await linkCount(subject)).toBe(0)
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
+
+    // Positive control: with the claim, the same plain sign-in creates the
+    // account from the pending invitation.
+    const withClaim = await fake.signIn({ ...claims, groups: ['evenfire-members'] })
+    const result = signedIn(await signIn(fake, withClaim))
+    expect(result.created).toStrictEqual({
+      account: true,
+      link: true,
+      byInvitation: true,
+      plainSignIn: true,
+    })
+    expect(await invitationState(invitationId)).toEqual({
+      status: 'accepted',
+      accepted_user_id: result.userId,
+    })
+    expect(await membershipsOf(result.userId)).toEqual([{ team_id: teamId, role: 'member' }])
+  })
+
   it('a withdrawn invitation still answers no_account', async () => {
     // Never seeded, so the connection record exists only if the sign-in commits.
     const registrationId = 'fake-plain-invitation-revoke-race'
