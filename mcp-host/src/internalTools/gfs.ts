@@ -94,8 +94,9 @@ function ok(content: unknown): InternalToolResult {
 /**
  * Tools whose results carry no `webLink`. A listing returns up to a thousand
  * entries and each link adds about 80 bytes against the tool-output budget;
- * when the model needs one entry's link, clerum__gfs_stat gives it. Removing a
- * name here is all it takes to link that tool's results.
+ * when the model needs one entry's link, clerum__gfs_stat gives it. The
+ * EvenDrive link instruction (gfsLinkInstruction in turnContext.ts) names
+ * these tools in its own text, so a change here must change that sentence too.
  */
 export const GFS_TOOLS_WITHOUT_WEB_LINKS: ReadonlySet<string> = new Set([
   'clerum__gfs_accessible',
