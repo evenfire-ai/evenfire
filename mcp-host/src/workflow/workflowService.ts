@@ -878,6 +878,7 @@ export class WorkflowService {
 
   /** `Tool call:` lines, each alone or with its JSON arguments, and under 100 other characters. */
   private static isToolCallLines(text: string): boolean {
+    // `[ \t]` here and in isRealAnswer, not the rule's `\s`: a match must not take the next line.
     const parts = text.split(/^Tool call:[ \t].*$/im)
     if (parts.length < 2) return false
     const other = parts.filter(part => WorkflowService.parseJsonValue(part.trim()) === undefined)
