@@ -12,8 +12,10 @@
  *
  * So any proof of life after the wake was asked leaves the host idle, also
  * from `failed`, and an `expired` written late over a host that already
- * answered is never seen. `expired` is the only thing a timer writes, and only
- * for the `attempt` that armed it.
+ * answered is never seen. A timer acts only for the `attempt` that armed it:
+ * the deadline writes `expired`, or `lastAliveAt` when its status probe gets a
+ * 200; the 45s re-emission writes nothing, except clearing the wake when the
+ * host turns out not to be stateless (`not-stateless`).
  *
  * Proof of life is an answer from the host itself (a transcript read, an
  * accepted send, an activity-stream `open`/`activity`, a status probe 200).
