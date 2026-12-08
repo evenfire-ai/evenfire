@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import express from 'express'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
@@ -17,6 +18,7 @@ import {
   parseUnknownNonceError,
   serializeRebuildPhase,
 } from '@clerum/session-catalog-contract'
+import { config } from '../src/config.js'
 import { initDb } from '../src/db.js'
 import {
   sessionCatalogIngestDroppedTotal,
@@ -28,6 +30,9 @@ import {
   sessionCatalogResultAnnotationFailedTotal,
   setSessionCatalogNeedsRebuildSource,
 } from '../src/observability/metrics.js'
+import { createAuthMcpHostRoutes } from '../src/routes/auth/mcp-host/index.js'
+import { WAKE_REQUESTED_ANNOTATION } from '../src/services/hostWakeAction.js'
+import { K8sNotFoundError } from '../src/services/resourceService.js'
 import { countHostsNeedingRebuild } from '../src/services/sessionCatalog/readService.js'
 import {
   registerSessionCatalogRebuild,
@@ -46,6 +51,7 @@ import {
   upsertEvent,
 } from './helpers/sessionCatalogRealPostgres.js'
 import {
+  HCC_REBUILDS_PATH,
   RebuildHarness,
   internalControlToken,
   pausingPool,
@@ -53,6 +59,59 @@ import {
 } from './helpers/sessionCatalogRebuildHarness.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
+
+// The production routes reach the wake generation through the core pool. It
+// answers from this suite's database only while `target` is set, and is the
+// real core pool otherwise.
+const corePoolRoute = vi.hoisted(() => ({ target: undefined as unknown }))
+vi.mock('../src/db.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/db.js')>()
+  const routed = new Proxy(actual.pool, {
+    get(base, prop) {
+      const target = (corePoolRoute.target ?? base) as typeof base
+      const value = Reflect.get(target, prop, target)
+      return typeof value === 'function' ? value.bind(target) : value
+    },
+  })
+  return { ...actual, pool: routed, corePool: routed }
+})
+
+/**
+ * The Kubernetes side of executeHostWake: Host objects by name, as the
+ * apiserver answers them, and every annotation patch, in order.
+ */
+class HostLifecycleGateway {
+  readonly hosts = new Map<string, unknown>()
+  readonly wakePatches: Array<{ name: string; key: string; value: number; namespace?: string }> = []
+  readonly resultPatches: Array<{ name: string; annotations: Record<string, string> }> = []
+
+  async getResource(plural: string, name: string): Promise<unknown> {
+    if (plural !== 'hosts') throw new Error(`unexpected plural ${plural}`)
+    const host = this.hosts.get(name)
+    if (host === undefined) throw new K8sNotFoundError(`hosts/${name} not found`)
+    return host
+  }
+
+  async patchAnnotationMonotonic(
+    _plural: string,
+    name: string,
+    key: string,
+    value: number,
+    namespace?: string
+  ): Promise<unknown> {
+    this.wakePatches.push({ name, key, value, namespace })
+    return {}
+  }
+
+  async patchResourceAnnotations(
+    _plural: string,
+    name: string,
+    annotations: Record<string, string>
+  ): Promise<unknown> {
+    this.resultPatches.push({ name, annotations })
+    return {}
+  }
+}
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -1158,6 +1217,53 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     h.wake.next = async () => ({ kind: 'active', wakeGeneration: null })
     expect(await statusOf(hostRef2)).toMatchObject({ status: 'running', error: null })
     expect(h.gateway.values(hostRef2)).toEqual([])
+  })
+
+  // Every other scenario injects the wake. This one mounts the routes as
+  // app.ts does, so the registration reaches executeHostWake on the gateway
+  // createAuthMcpHostRoutes received, and the wake generation on the database.
+  it('S-21 (C5): the production routes wake a suspended Host and fail the rebuild of an unknown one', async () => {
+    const gateway = new HostLifecycleGateway()
+    const suspended = newHostRef()
+    gateway.hosts.set(suspended, {
+      metadata: { name: suspended, namespace: config.hostsNamespace },
+      spec: { lifecycle: { stateless: true } },
+      status: { lifecycle: { state: 'suspended' } },
+    })
+    const unknown = newHostRef()
+    const app = express()
+    app.use('/auth', express.json())
+    app.use(createAuthMcpHostRoutes(gateway as never))
+    const register = (hostRef: string, nonce: string) =>
+      request(app)
+        .post(HCC_REBUILDS_PATH)
+        .set('Authorization', `Bearer ${internalControlToken()}`)
+        .send({ hostRef, nonce })
+
+    corePoolRoute.target = runtimePool
+    try {
+      const woken = await register(suspended, newNonce())
+      expect(woken.status).toBe(201)
+      expect(parseRebuildRegisterResponse(woken.body)).toMatchObject({ status: 'pending' })
+      expect(gateway.wakePatches).toEqual([
+        {
+          name: suspended,
+          key: WAKE_REQUESTED_ANNOTATION,
+          value: 1,
+          namespace: config.hostsNamespace,
+        },
+      ])
+
+      const nonce = newNonce()
+      const failed = await register(unknown, nonce)
+      expect(parseRebuildRegisterResponse(failed.body)).toMatchObject({
+        status: 'failed',
+        latest: { nonce, status: 'failed' },
+      })
+      expect(gateway.resultPatches.map(p => p.name)).toEqual([unknown])
+    } finally {
+      corePoolRoute.target = undefined
+    }
   })
 
   it('S-37 (C5): a wake that fails in Kubernetes leaves the rebuild pending for the next read', async () => {
