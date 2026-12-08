@@ -184,10 +184,10 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     const bridge = installShellBridge()
     await bootApp()
     await waitFor(() => expect(recorder.vm?.selectedAgent).toBe(A))
-    // A sleeping host: its wake-free status probe gets rpc-proxy's 502, which
+    // A sleeping host: its wake-free status probe gets rpc-proxy's 500, which
     // neither proves access nor revokes it, so the hold stays.
-    const sleeping = await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', {
-      error: 'Host unreachable',
+    const sleeping = await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+      error: 'Internal Server Error',
     })
     bridge.rpc.getHostStatus.mockClear()
     bridge.rpc.getHostStatus.mockRejectedValue(sleeping)
@@ -201,7 +201,7 @@ describe('S-K1 [comp] · starting on the chat route wakes no host', () => {
     })
     await settle()
     // The implicit re-pick checked A with exactly one status probe of its own
-    // (after the rename's), not a wake; the 502 keeps the hold and the selection.
+    // (after the rename's), not a wake; the 500 keeps the hold and the selection.
     expect(
       (bridge.rpc.getHostStatus.mock.calls as Array<[string]>).map(([agentRef]) => agentRef)
     ).toEqual([A, A])

@@ -33,7 +33,9 @@ const idle = (): SessionMessagesResult => ({ agent: AGENT, chatId: CHAT, state: 
 const wakeAnswer = (result: WakeHostResult) => async () => result
 
 async function statusBadGateway(): Promise<Error> {
-  return ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'upstream unavailable' })
+  return ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+    error: 'Internal Server Error',
+  })
 }
 
 function setup(options: {

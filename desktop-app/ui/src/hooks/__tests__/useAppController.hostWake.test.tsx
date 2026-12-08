@@ -242,7 +242,9 @@ describe('C5 · verifyHostAccess', () => {
     await holdHost(app, clerum)
     clerum.rpc.wakeHost.mockClear()
     clerum.rpc.getHostStatus.mockImplementation(async () => {
-      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+      throw await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+      })
     })
     act(() => {
       app.result.current.handleNavSelect('chat')
@@ -824,12 +826,14 @@ describe('C4 · wake-aware opening', () => {
 })
 
 describe('C6 · wake-free probes', () => {
-  it('A3-48: a rename 403 with the probe answering 502 toasts without holding the host', async () => {
+  it('A3-48: a rename 403 with the probe answering 500 toasts without holding the host', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     clerum.rpc.renameSession.mockRejectedValueOnce(await ipcGenericForbidden('rpc:renameSession'))
     clerum.rpc.getHostStatus.mockImplementation(async () => {
-      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+      throw await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+      })
     })
     clerum.rpc.listSessions.mockClear()
     await act(async () => {
@@ -857,7 +861,7 @@ describe('C6 · wake-free probes', () => {
     expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
   })
 
-  it('A3-21: a send 403 with the probe answering 502 is returned without holding the host', async () => {
+  it('A3-21: a send 403 with the probe answering 500 is returned without holding the host', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     await openChat(app, 'c1')
@@ -865,7 +869,9 @@ describe('C6 · wake-free probes', () => {
       await ipcGenericForbidden('rpc:invokeHostMessage')
     )
     clerum.rpc.getHostStatus.mockImplementation(async () => {
-      throw await ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'asleep' })
+      throw await ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+        error: 'Internal Server Error',
+      })
     })
     await act(async () => {
       await app.result.current.handleSendAgentMessage('hello')

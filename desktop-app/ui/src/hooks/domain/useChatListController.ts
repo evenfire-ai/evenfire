@@ -1368,9 +1368,9 @@ export function useChatListController({
             return
           }
           // Wake-free probe with the send's tolerance: only an authorization
-          // answer says anything about access. A sleeping host answers 502 to
-          // the forward after access already resolved, which is no data, not a
-          // reason to hold the host.
+          // answer says anything about access. A sleeping host answers 500 (504
+          // on a timeout) to the forward after access already resolved, which
+          // is no data, not a reason to hold the host.
           let readDenied = false
           try {
             await window.clerum.rpc.getHostStatus(entry.agentRef, undefined, {
