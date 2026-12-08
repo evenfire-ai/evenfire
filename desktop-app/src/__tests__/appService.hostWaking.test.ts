@@ -64,7 +64,7 @@ vi.mock('../tokenStore.js', () => ({
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-session-token'
   ;(svc as unknown as { me: unknown }).me = { id: 1, teamId: 'team-1' }
   return svc
 }
@@ -95,7 +95,7 @@ function drainingApiError(): ApiError {
 describe('AppService.invokeHostMessage host-availability plumbing', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    mockGetOrIssue.mockResolvedValue({ token: 'rpc-token' })
+    mockGetOrIssue.mockResolvedValue({ token: 'synthetic-rpc-token' })
   })
 
   it('maps a structured host_waking 503 to a stable error carrying the code token', async () => {
@@ -132,13 +132,13 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
     expect(mockInvokeHostMessage).toHaveBeenCalledTimes(2)
     expect(mockGetOrIssue).toHaveBeenNthCalledWith(
       1,
-      'session-token',
+      'synthetic-session-token',
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['myhost']
     )
     expect(mockGetOrIssue).toHaveBeenNthCalledWith(
       2,
-      'session-token',
+      'synthetic-session-token',
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['myhost']
     )
@@ -176,7 +176,7 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
     // The contextualRequest is a field allow-list; `model` must be threaded
     // through explicitly so the runtime can validate+persist the session model.
     expect(mockInvokeHostMessage).toHaveBeenCalledWith(
-      'rpc-token',
+      'synthetic-rpc-token',
       'myhost',
       expect.objectContaining({ content: 'hi', model: 'claude-opus-4-8' }),
       { idempotencyKey: expect.any(String) }
@@ -199,7 +199,7 @@ describe('AppService.invokeHostMessage host-availability plumbing', () => {
 describe('AppService.loadSessionMessages host-availability plumbing', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    mockGetOrIssue.mockResolvedValue({ token: 'rpc-token' })
+    mockGetOrIssue.mockResolvedValue({ token: 'synthetic-rpc-token' })
   })
 
   it('maps a structured host_waking 503 to the stable waking error', async () => {
