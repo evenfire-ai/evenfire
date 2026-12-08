@@ -265,6 +265,8 @@ function reduceCatalogSnapshot(
     notified: keptNotified,
     source: followsSameTask ? state.source : 'catalog',
   }
+  // The dedupe is keyed by task: a page without one arms nothing, so the first
+  // live descriptor of that approval notifies once more.
   if (event.pendingApproval && event.activeTaskId !== undefined && !state.pendingApproval) {
     next.notified = { taskId: event.activeTaskId }
   }
