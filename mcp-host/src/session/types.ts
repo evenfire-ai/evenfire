@@ -90,9 +90,14 @@ export function sessionChannelIdFor(
 
 /**
  * Serialize a SessionKey to a string for use as a Map key.
- * channel-reader mirrors this grouping in mcpHostSessionOf (channel-reader/src/main.ts);
- * the grouping includes the CommunicationChannel ref, which the session channel
- * id carries, so `mcpHostSessionOf` must read it too.
+ * channel-reader groups messages by mcp-host session in mcpHostSessionOf
+ * (channel-reader/src/main.ts); the grouping includes the CommunicationChannel
+ * ref, which the session channel id carries, so `mcpHostSessionOf` reads it too.
+ * The two sides differ on Teams: the session channel id here comes from
+ * `sessionChannelIdFor`, which strips a `;messageid=` suffix
+ * (`normalizeSessionChannelId`), while `mcpHostSessionOf` groups on the raw
+ * channel id and does not strip it. Two Teams messages whose channel ids differ
+ * only in that suffix share one session here and are two groups there.
  */
 export function serializeSessionKey(key: SessionKey): string {
   return `${key.userId}:${key.channelType}:${key.channelId || 'default'}:${key.threadId || 'default'}`

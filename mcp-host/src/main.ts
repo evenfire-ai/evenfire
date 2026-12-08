@@ -211,6 +211,7 @@ import {
   classifyAuthorizationFailureDetailed,
   communicationChannelRefForIdentity,
   isExternalChannelType,
+  logResolveFailure,
   workspaceOrTargetKeyForIdentity,
 } from './workflow/channelIdentity'
 import { getOutputDir, setOutputDirHostAccessor } from './workflow/internalTools'
@@ -2470,10 +2471,11 @@ async function handleIncomingMessage(
           model,
         }
       }
-      logger.warn(
-        { channelType: message.channelType, err: error },
-        '[Main] Transient error resolving external-channel sender identity before admission:'
-      )
+      logResolveFailure(kind, identity, {
+        fields: { channelType: message.channelType, err: error },
+        message:
+          '[Main] Transient error resolving external-channel sender identity before admission:',
+      })
       return {
         success: false,
         error: {
@@ -2745,11 +2747,12 @@ async function handleTaskResult(
             model: result.model,
           }
         }
-        // Transient broker error: keep entry intact and do not disclose body.
-        logger.warn(
-          { taskId, channelType: result.source.channelType, err: error },
-          '[Main] Transient error verifying identity for task result poll:'
-        )
+        // Transient broker error or a missing Slack scope: keep entry intact and
+        // do not disclose body.
+        logResolveFailure(kind, identity, {
+          fields: { taskId, channelType: result.source.channelType, err: error },
+          message: '[Main] Transient error verifying identity for task result poll:',
+        })
         return {
           success: true,
           status: 'pending',
@@ -2875,7 +2878,8 @@ async function handleProviderWorkflowApprovalDecision(
 /**
  * An unlinked or access-denied identity reaches us as a THROWN 404/403 from the
  * broker, not as a null context. Only these map to 'unresolved'; everything else
- * (5xx, timeouts, network failures, unrecognized codes) is 'error', which keeps
+ * (5xx, timeouts, network failures, unrecognized codes, and a Slack app without
+ * the users:read.email scope, class 'configuration') is 'error', which keeps
  * channel-reader silent so a control-api outage never tells linked users they are
  * unlinked.
  */
@@ -2942,10 +2946,10 @@ export async function handleProviderMessageAuthorization(
         communicationChannelRef: communicationChannelRefForIdentity(identity),
       })
     }
-    logger.warn(
-      { reason: reason, err: error },
-      '[Main] Provider message authorization failed closed ():'
-    )
+    logResolveFailure(detailed, identity, {
+      fields: { reason: reason, err: error },
+      message: '[Main] Provider message authorization failed closed ():',
+    })
     return { authorized: false, reason }
   }
 }
