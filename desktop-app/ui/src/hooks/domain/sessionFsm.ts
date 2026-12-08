@@ -148,7 +148,11 @@ export interface SessionFsmReducerResult {
  * Per-chat bookkeeping for the session catalog, kept by the store next to the
  * projected state: changing it must not re-render the badges, and it outlives a
  * `RESET` (a held or revoked Host) so a page the outbox has not caught up with
- * still cannot revive what this device just saw. Removed only with the chat.
+ * still cannot revive what this device just saw. Removed with the chat
+ * (`CHAT_DELETED`) and by `store.reset()` (a new authority scope). After a scope
+ * reset the sequence floor refuses pages requested earlier, but a page requested
+ * later is not held back by the grace, so within the outbox lag it can still
+ * show an approval this device decided before the scope changed.
  */
 export interface SessionFsmCatalogClock {
   /** Wall clock of the last event other than `CATALOG_SNAPSHOT`, or null. */
