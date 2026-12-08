@@ -230,7 +230,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
   })
 
   describe('C7 authorization (S1)', () => {
-    it('lists only Hosts granted to the user or to the current team with an active membership', async () => {
+    it('lists only Hosts granted to an active user or to its current team with an active membership', async () => {
       const userId = await db.seedUser()
       const [own, viaTeam, viaDeletedTeam, viaOtherTeam, ungranted] = Array.from(
         { length: 5 },
@@ -264,9 +264,9 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       expect(keys(await readAll(db.runtime, { userId, teamId: deletedTeamId }))).toEqual([
         `${own}/c`,
       ])
-      // A user that is no longer active keeps no user grant.
+      // A user that is no longer active keeps no grant, its own or its team's.
       await retireUser(userId)
-      expect(keys(await readAll(db.runtime, { userId, teamId }))).toEqual([`${viaTeam}/c`])
+      expect(keys(await readAll(db.runtime, { userId, teamId }))).toEqual([])
     })
 
     it('another user never sees a row, even with the same Host granted', async () => {
