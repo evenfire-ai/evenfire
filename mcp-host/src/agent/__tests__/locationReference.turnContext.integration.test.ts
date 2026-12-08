@@ -6,7 +6,7 @@
  * resolver's answer to a captured gfsc `toView` envelope, and the GFS scopes
  * come from the Host token the registry reads.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { parseGfsResourceLink } from '@clerum/desktop-app-links'
 import { buildGfsLocationReference } from '@clerum/gfs-interaction-policy'
 import { config as appConfig } from '../../config'
@@ -141,10 +141,20 @@ describe('referenced_folder lines through a complete task', () => {
     enableApproval: appConfig.enableApproval,
     dynamicToolsEnabled: appConfig.dynamicToolsEnabled,
     promptCacheEnabled: appConfig.promptCacheEnabled,
+    profileUiBaseUrl: appConfig.profileUiBaseUrl,
   }
+  const savedNativeToolBase = appConfig.nativeTool.profileUiBaseUrl
+
+  // The exact lines below are the ones without EvenDrive links: a base from
+  // the environment would add a webLink and the link instruction.
+  beforeEach(() => {
+    Object.assign(appConfig, { profileUiBaseUrl: null })
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: null })
+  })
 
   afterEach(() => {
     Object.assign(appConfig, saved)
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: savedNativeToolBase })
     if (previousAccess === undefined) delete process.env[ACCESS_ENV]
     else process.env[ACCESS_ENV] = previousAccess
   })
