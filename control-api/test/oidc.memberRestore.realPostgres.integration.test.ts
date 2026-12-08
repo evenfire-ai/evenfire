@@ -323,6 +323,27 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
     return created.id
   }
 
+  /**
+   * A pending restore record a Control admin confirmed for `invitationId`,
+   * written by SQL: the directory service writes one only for a member
+   * invitation. It binds to the member's current removal, as the service's
+   * would, so it qualifies in every respect the invitation does not decide.
+   */
+  async function insertRestoreRecord(member: Member, invitationId: string): Promise<void> {
+    const inserted = await testPool.query(
+      `INSERT INTO user_restoration_operations (
+         target_user_id, actor_control_admin_id, reason, via, invitation_id,
+         retired_lifecycle_version, retirement_operation_id, teams, status
+       )
+       SELECT u.id, $2::uuid, 'oidc member restore fixture reason', 'invitation', $3::uuid,
+              u.lifecycle_version, u.retirement_operation_id, '[]'::jsonb, 'pending'
+         FROM users u
+        WHERE u.id = $1::uuid AND u.lifecycle_state = 'retired'`,
+      [member.id, actorId, invitationId]
+    )
+    expect(inserted.rowCount).toBe(1)
+  }
+
   /** A pending member invitation with no restore record, written by the directory's insert. */
   async function plainInvitation(email: string, teamId: string): Promise<string> {
     const created = await insertInvitationForTeams(testPool, {
@@ -1148,6 +1169,72 @@ describeRealPostgres('OIDC sign-in completes a confirmed restore on real Postgre
       ])
     )
   })
+
+  it.each(['from its link', 'plain'] as const)(
+    'an admin Desktop access invitation with a confirmed restore record never restores (%s)',
+    async attempt => {
+      // Never seeded, so the connection record tells a committed refusal (one
+      // record) from a restore that ran and was rolled back (none).
+      const registrationId = `fake-member-restore-desktop-access-${attempt === 'plain' ? 'plain' : 'link'}`
+      const fake = unseededFake(registrationId)
+      const teamId = await seedTeam('desktop-access')
+      const { member, subject, removedVersion } = await removedUnlinkedMember('desktop-access', [
+        { teamId, role: 'member' },
+      ])
+      // Written by the directory's insert as a Control admin invite with
+      // Desktop access writes it, after the removal, so it is pending.
+      const desktopAccess = await insertInvitationForTeams(testPool, {
+        inviteeName: member.email,
+        email: member.email,
+        teamAssignments: [{ teamId, role: 'member' }],
+        fallbackRole: 'member',
+        purpose: 'admin_desktop_access',
+        status: 'pending',
+      })
+      const invitationId = desktopAccess.invitation.id
+      await insertRestoreRecord(member, invitationId)
+      const pendingRecord = {
+        invitation_id: invitationId,
+        status: 'pending',
+        restored_lifecycle_version: null,
+      }
+      expect(await records(member.id)).toEqual([pendingRecord])
+      const claims = { sub: subject, email: member.email, email_verified: true }
+      const proofFor = (invitation: string) =>
+        attempt === 'plain'
+          ? fake.signIn(claims)
+          : invitationProof(fake, claims, { invitationId: invitation, invitedEmail: member.email })
+
+      expect(await signIn(fake, await proofFor(invitationId))).toEqual({
+        status: 'refused',
+        reason: 'account_disabled',
+      })
+
+      // The refusal committed: the record never qualified, so no restore ran
+      // for the sign-in to roll back.
+      expect(await connectionCount(registrationId)).toBe(1)
+      expect(await linkCount(subject)).toBe(0)
+      expect(await lifecycleOf(member.id)).toEqual({ state: 'retired', version: removedVersion })
+      expect(await records(member.id)).toEqual([pendingRecord])
+      expect(await invitationState(invitationId)).toEqual({
+        status: 'pending',
+        accepted_user_id: null,
+      })
+      expect(await memberships(member.id)).toEqual([
+        { team_id: teamId, role: 'member', status: 'deleted' },
+      ])
+      expect(await activeSessions(member.id)).toBe(0)
+
+      // Positive control: a confirmed member invitation restores the same member.
+      const confirmed = await restoreInvitation(member, [{ teamId, role: 'member' }])
+      const restored = signedIn(await signIn(fake, await proofFor(confirmed)))
+      expect(restored).toMatchObject({
+        userId: member.id,
+        created: { restored: { invitationId: confirmed } },
+      })
+      expect(await lifecycleOf(member.id)).toEqual({ state: 'active', version: removedVersion + 1 })
+    }
+  )
 
   it('a restore confirmed by a Control admin who was disabled since answers account_disabled', async () => {
     const confirmingAdminId = randomUUID()

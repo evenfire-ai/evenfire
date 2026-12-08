@@ -19,6 +19,7 @@ import {
   retireDesktopUser,
   setInvitationPasswordForUser,
 } from '../src/services/directory/index.js'
+import { insertInvitationForTeams } from '../src/services/directory/invitationStore.js'
 import { verifyExternalSessionToken } from '../src/utils/auth/externalSessionAuthToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.js'
@@ -761,6 +762,72 @@ describeRealPostgres('password acceptance of a removed member on real PostgreSQL
     })
     expect(await records(member.id)).toEqual([pendingRecord])
     expect(await invitationState(reset.id)).toEqual({ status: 'pending', accepted_user_id: null })
+    expect(await memberships(member.id)).toEqual([
+      { team_id: team, role: 'member', status: 'deleted' },
+    ])
+    expect(await activeSessionCount(member.id)).toBe(0)
+
+    // Positive control: a confirmed member invitation restores the same member.
+    const confirmed = await restoreInvitation(member, team, 'member')
+    const restored = await accept(confirmed, member.email)
+    expect(restored.status).toBe(200)
+    expect(restored.body).toMatchObject({
+      userId: member.id,
+      lifecycleState: 'active',
+      authGeneration: removal.lifecycleVersion + 1,
+    })
+  })
+
+  it('an admin Desktop access invitation never restores a removed member, even with a confirmed restore record', async () => {
+    const member = await seedUser('restore-desktop-access')
+    await holder.pool.query(
+      `UPDATE users SET password_hash = 'fixture-pre-removal-hash' WHERE id = $1::uuid`,
+      [member.id]
+    )
+    const team = await seedTeam('restore-desktop-access-team')
+    await addMember(team, member.id, 'member')
+    const removal = await remove(member, `restore-desktop-access-${member.id}`)
+    // Written by the directory's insert as a Control admin invite with Desktop
+    // access writes it, sent after the removal, so it is pending. Acceptance
+    // does not refuse this purpose up front, as it does a password reset, so
+    // only the qualifying-restore predicate stands between it and a restore.
+    const desktopAccess = await insertInvitationForTeams(holder.pool, {
+      inviteeName: member.email,
+      email: member.email,
+      teamAssignments: [{ teamId: team, role: 'member' }],
+      fallbackRole: 'member',
+      purpose: 'admin_desktop_access',
+      status: 'pending',
+    })
+    const invitation: Invitation = {
+      id: desktopAccess.invitation.id,
+      flowToken: flowTokenFor(desktopAccess.invitation.token, member.email),
+    }
+    await insertRestoreRecord(member, invitation.id)
+    const pendingRecord = {
+      invitation_id: invitation.id,
+      status: 'pending',
+      restored_lifecycle_version: null,
+      completed: false,
+    }
+    expect(await records(member.id)).toEqual([pendingRecord])
+
+    const refused = await accept(invitation, member.email)
+
+    expect(refused.status).toBe(401)
+    expect(refused.body).toEqual({ error: 'Unauthorized' })
+    expect(await userRow(member.id)).toEqual({
+      lifecycle_state: 'retired',
+      lifecycle_version: String(removal.lifecycleVersion),
+      password_hash: 'fixture-pre-removal-hash',
+      retired_at: expect.any(Date),
+      retirement_operation_id: expect.any(String),
+    })
+    expect(await records(member.id)).toEqual([pendingRecord])
+    expect(await invitationState(invitation.id)).toEqual({
+      status: 'pending',
+      accepted_user_id: null,
+    })
     expect(await memberships(member.id)).toEqual([
       { team_id: team, role: 'member', status: 'deleted' },
     ])
