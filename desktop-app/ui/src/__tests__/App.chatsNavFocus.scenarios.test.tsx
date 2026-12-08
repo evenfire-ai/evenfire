@@ -475,6 +475,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       const ctx = await runS10dRace()
       const since = recorder.timeline.slice(ctx.raceIndex)
       const final = latest()
+      const blanks = blankTabsCreatedSince(recorder, ctx.raceIndex, ctx.tabsBefore)
       expectState(
         'S-10d',
         {
@@ -490,6 +491,10 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
             activeTabId: final.activeTabId,
             activeChatId: final.activeChatId,
           },
+          // At most the one blank of A of the known defect (#1749); never a blank
+          // of another agent. The defect pin below asserts that none appears.
+          blanksOfOtherAgents: blanks.filter(entry => !entry.endsWith(`:chat(${A}/BLANK)`)),
+          atMostOneBlank: blanks.length <= 1,
         },
         {
           continuationRan: true,
@@ -497,6 +502,8 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
           loadsOfB: [],
           finalIsB: false,
           rest: { selectedAgent: A, activeTabId: ctx.xTabId, activeChatId: X },
+          blanksOfOtherAgents: [],
+          atMostOneBlank: true,
         }
       )
     })
