@@ -2017,6 +2017,16 @@ const sharedSlotTypeTaughtArb = fc
   )
   .map(args => new TypeTaughtCommand(...args))
 
+/**
+ * The property's seed. The coverage witnesses below are counts over the
+ * generated runs, so with a fresh random seed on every run they were a lottery:
+ * 11 of 200 seeds left a witness at zero, 10 of them `notWaitingPromptNotices`.
+ * Pinned, a witness miss can only come from a change to the generator or the
+ * store. Seed 1126 reaches every witness at least 7 times. `FC_SEED=<n>`
+ * explores another seed.
+ */
+const SEED = process.env.FC_SEED ? Number(process.env.FC_SEED) : 1126
+
 const COVERAGE_WITNESSES = [
   'slotSharedAcrossSessions',
   'telegramSlotSharedAcrossSessions',
@@ -2157,7 +2167,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
             }
           }
         ),
-        { numRuns: 2000 }
+        { numRuns: 2000, seed: SEED }
       )
     } finally {
       vi.useRealTimers()
@@ -2169,7 +2179,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
     expect(runs).toBe(2000)
     // Coverage witnesses: every outcome and gap the invariants cover was reached.
     for (const name of COVERAGE_WITNESSES) {
-      expect(coverage[name] ?? 0, name).toBeGreaterThan(0)
+      expect(coverage[name] ?? 0, `${name} (seed ${SEED})`).toBeGreaterThan(0)
     }
   }, 300_000)
 })
