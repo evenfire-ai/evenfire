@@ -488,13 +488,32 @@ describe('createSessionRouteHandlers — approval mode view', () => {
       effectiveApprovalMode: 'manual',
     })
 
-    hostSpec = undefined
+    // Hand-built snapshot: an allow_all spec with hostLoaded=false. No
+    // production path produces this pair. It is the one step of this test in
+    // which only the hostLoaded rule gives the manual ceiling, so it pins that
+    // the route passes the live snapshot to readModeCeiling unchanged.
     hostLoaded = false
     const unread = await handleSessionsList('user-A', {})
-    expect(unread.items[0]).toMatchObject({
-      approvalMode: 'auto',
-      modeCeiling: 'manual',
-      effectiveApprovalMode: 'manual',
-    })
+    expect(unread.items).toHaveLength(2)
+    for (const chatId of ['chat-1', 'chat-2']) {
+      expect(unread.items.find(item => item.chatId === chatId)).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
+
+    // The agent's state before its first Host read: no spec, not loaded. The
+    // route is served only after that read, so this pins the defensive default.
+    hostSpec = undefined
+    const unreadNoSpec = await handleSessionsList('user-A', {})
+    expect(unreadNoSpec.items).toHaveLength(2)
+    for (const item of unreadNoSpec.items) {
+      expect(item).toMatchObject({
+        approvalMode: 'auto',
+        modeCeiling: 'manual',
+        effectiveApprovalMode: 'manual',
+      })
+    }
   })
 })
