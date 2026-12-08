@@ -5049,6 +5049,7 @@ export function App() {
                                       onSelect={handleSidebarNavSelect}
                                       onOpenFilesSection={vm.openFilesSection}
                                       onOpenPreviewSection={vm.openPreviewSection}
+                                      onEditFile={handleEditGfsResource}
                                       onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
                                       pushToast={vm.pushToast}
                                       toggleRequestId={sidebarToggleRequestId}
@@ -5285,7 +5286,14 @@ export function App() {
                                           (!activeEditorTab.editor ||
                                             !activeEditorEntry ||
                                             !activeEditorBinding ||
-                                            !activeEditorVisible) && (
+                                            !activeEditorVisible) &&
+                                          (activeEditorEntry &&
+                                          activeEditorBinding?.isCurrent() &&
+                                          activeEditorEntry.value.reader.status() === 'loading' ? (
+                                            <section className="page" aria-label="Editor">
+                                              <p role="status">Loading editor…</p>
+                                            </section>
+                                          ) : (
                                             <section
                                               className="page"
                                               aria-label="Editor unavailable"
@@ -5320,7 +5328,7 @@ export function App() {
                                                 </Button>
                                               ) : null}
                                             </section>
-                                          )}
+                                          ))}
                                         {vm.navItem === DESKTOP_ROUTES.connectors && (
                                           <McpServersPage />
                                         )}

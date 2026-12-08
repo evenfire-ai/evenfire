@@ -18,6 +18,7 @@ import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { ERROR_TOAST_DURATION_MS } from '@constants/toasts'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { destroyEditorDocumentOwner } from '@lib/editor/documentOwner'
 import { resolveGfsPreview } from '@lib/gfsPreview'
 import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
@@ -41,6 +42,8 @@ import {
   appServiceAffordanceProducer,
   heldPermissionResponse,
 } from '@/gfs/__fixtures__/permissionProducerFixtures'
+import { classifyEditorReadFailure } from '../../../src/gfs/editorOutcome.js'
+import { EditorContentError } from '../../../src/gfs/editorTransport.js'
 import { GfsClient } from '../../../src/gfs/uriHandler.js'
 import {
   cleanupNativeCommitTestHarness,
@@ -137,11 +140,40 @@ async function flushFrames() {
   }
 }
 
-function installBridge(desktopEnvironmentHandoffProducer?: any) {
+function installBridge(desktopEnvironmentHandoffProducer?: any, editorReady = false) {
   const { handle } = installAppControllerClerum({
     agentNames: ['agent-x'],
     desktopEnvironmentHandoffProducer,
+    ...(editorReady
+      ? {
+          runtimeConfigState: {
+            configured: true,
+            isLocalhost: false,
+            selectorVisible: true,
+            activeOptionId: null,
+            currentConfig: {
+              externalRestApiBaseUrl: 'https://service.example.test',
+              rpcProxyBaseUrl: '',
+            },
+            envKey: 'dev',
+            storagePath: '/harness/runtime-configs',
+            options: [],
+          },
+        }
+      : {}),
   })
+  if (editorReady) {
+    const original = handle.getSessionState.getMockImplementation()! as () => Promise<object>
+    handle.getSessionState.mockImplementation(async () => ({
+      ...(await original()),
+      sandboxUiSessionEpoch: 1,
+      editorService: {
+        environmentKey: 'dev',
+        restRouteBase: 'https://service.example.test',
+        configuredRpcOrigin: null,
+      },
+    }))
+  }
   // Main's generation is the one its session state publishes.
   const sessionState = handle.getSessionState as () => Promise<{ sessionGeneration: number }>
   handle.getSessionGeneration.mockImplementation(
@@ -362,12 +394,99 @@ describe('App sidebar GFS resource menu', () => {
   afterEach(async () => {
     vi.useRealTimers()
     cleanup()
+    destroyEditorDocumentOwner(document)
     await new Promise(resolve => window.setTimeout(resolve, 0))
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
     uninstallMockClerum()
     await cleanupNativeCommitTestHarness()
   })
+
+  it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
+    const { bridge } = installBridge(undefined, true)
+    const resource = await resolveResource(
+      resolvedFile(NOTES_ID, 'notes.txt', { version: 3, bytes: 4 })
+    )
+    bridge.gfs.editorResolve = vi.fn(async () => ({ kind: 'resolved', resource }))
+    bridge.gfs.editorRead = vi.fn(async () => ({
+      kind: 'content',
+      resource,
+      text: 'test',
+      bytes: new TextEncoder().encode('test'),
+      version: 3,
+      codec: { bom: false, newline: 'lf' },
+    }))
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    const menu = await openRowMenu('notes.txt')
+    const permissionCalls = bridge.gfs.affordances.mock.calls.length
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    const editor = await screen.findByRole('textbox', { name: /Edit notes.txt/ })
+    expect(editor).toHaveProperty('value', 'test')
+    expect(bridge.gfs.affordances).toHaveBeenCalledTimes(permissionCalls)
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    fireEvent.change(editor, { target: { value: 'my draft' } })
+    const reopened = await openRowMenu('notes.txt')
+    fireEvent.click(within(reopened).getByRole('menuitem', { name: 'Edit' }))
+    expect(await screen.findByDisplayValue('my draft')).toBeTruthy()
+    expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens the editor from the File View title menu', async () => {
+    const { bridge } = installBridge(undefined, true)
+    const resource = await resolveResource(
+      resolvedFile(NOTES_ID, 'notes.txt', { version: 3, bytes: 4 })
+    )
+    bridge.gfs.resolve = vi.fn(async () => resource)
+    bridge.gfs.editorResolve = vi.fn(async () => ({ kind: 'resolved', resource }))
+    bridge.gfs.editorRead = vi.fn(async () => ({
+      kind: 'content',
+      resource,
+      text: 'test',
+      bytes: new TextEncoder().encode('test'),
+      version: 3,
+      codec: { bom: false, newline: 'lf' },
+    }))
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    fireEvent.click(await screen.findByRole('button', { name: 'notes.txt' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Options for notes.txt' }))
+    const menu = await screen.findByRole('menu', { name: 'Actions for notes.txt' })
+    const edit = await within(menu).findByRole('menuitem', { name: 'Edit' })
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(edit)
+    expect(await screen.findByRole('textbox', { name: /Edit notes.txt/ })).toHaveProperty(
+      'value',
+      'test'
+    )
+    expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['denied', 'inconclusive'])(
+    'keeps editor content concealed after a %s read',
+    async reason => {
+      const { bridge } = installBridge(undefined, true)
+      const resource = await resolveResource(
+        resolvedFile(NOTES_ID, 'notes.txt', { version: 3, bytes: 4 })
+      )
+      bridge.gfs.editorResolve = vi.fn(async () => ({ kind: 'resolved', resource }))
+      const classified =
+        reason === 'inconclusive'
+          ? classifyEditorReadFailure(new EditorContentError('invalid_metadata'), 'content')
+          : reason
+      bridge.gfs.editorRead = vi.fn(async () => ({ kind: 'failure', reason: classified }))
+      renderApp()
+      await waitForShell()
+      openExplorer()
+      const menu = await openRowMenu('notes.txt')
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+      expect(await screen.findByRole('region', { name: 'Editor unavailable' })).toBeTruthy()
+      expect(bridge.gfs.editorRead).toHaveBeenCalledTimes(1)
+      expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()
+    }
+  )
 
   it('crossing the compact threshold with the menu open keeps the native view hidden', async () => {
     const { bridge } = installBridge()
@@ -1262,7 +1381,7 @@ describe('App sidebar GFS resource menu', () => {
     const ENABLED: Record<Row, Partial<Record<Bits, LevelKeys>>> = {
       notes: {
         ok: {
-          panel: ['share', 'rename', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
       },
@@ -1272,7 +1391,7 @@ describe('App sidebar GFS resource menu', () => {
           submenu: ['copy-link'],
         },
         ok: {
-          panel: ['share', 'rename', 'move', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'move', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
         error: {
@@ -1280,7 +1399,7 @@ describe('App sidebar GFS resource menu', () => {
           submenu: ['copy-link'],
         },
         okWithoutParent: {
-          panel: ['share', 'rename', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
       },
@@ -1288,24 +1407,28 @@ describe('App sidebar GFS resource menu', () => {
 
     /**
      * The keys the keyboard walks: every offered item, enabled or greyed out
-     * with a reason. They depend on the row alone, never on its bits.
+     * with a reason. Edit appears once write eligibility is known.
      */
     const SUMMARY_FOCUSABLE: LevelKeys = {
       panel: ['share', 'rename', 'move', 'preview', 'download', 'delete'],
       submenu: ['share-access', 'copy-link'],
     }
+    const SUMMARY_EDIT_FOCUSABLE: LevelKeys = {
+      panel: ['share', 'rename', 'move', 'edit', 'preview', 'download', 'delete'],
+      submenu: ['share-access', 'copy-link'],
+    }
     const FOCUSABLE: Record<Row, Partial<Record<Bits, LevelKeys>>> = {
       notes: {
         ok: {
-          panel: ['share', 'rename', 'preview', 'download', 'delete'],
+          panel: ['share', 'rename', 'edit', 'preview', 'download', 'delete'],
           submenu: ['share-access', 'copy-link'],
         },
       },
       summary: {
         pending: SUMMARY_FOCUSABLE,
-        ok: SUMMARY_FOCUSABLE,
+        ok: SUMMARY_EDIT_FOCUSABLE,
         error: SUMMARY_FOCUSABLE,
-        okWithoutParent: SUMMARY_FOCUSABLE,
+        okWithoutParent: SUMMARY_EDIT_FOCUSABLE,
       },
     }
 
@@ -1347,6 +1470,7 @@ describe('App sidebar GFS resource menu', () => {
               share: handler,
               delete: handler,
               preview: handler,
+              edit: row === 'notes' || settled ? handler : undefined,
               download: handler,
             },
           })

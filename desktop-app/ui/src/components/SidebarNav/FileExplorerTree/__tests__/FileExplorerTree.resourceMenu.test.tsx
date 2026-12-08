@@ -78,6 +78,7 @@ function installClerum(gfs: Record<string, unknown>) {
 
 const overlayHistory: boolean[] = []
 const previewsOpened: unknown[] = []
+const editorsOpened: unknown[] = []
 
 function Shell() {
   const overlay = useGfsActionOverlay(true)
@@ -91,6 +92,7 @@ function Shell() {
       <FileExplorerTree
         onOpenFolder={() => undefined}
         onOpenPreview={preview => previewsOpened.push(preview)}
+        onEdit={resource => editorsOpened.push(resource)}
         pushToast={() => undefined}
         onGfsMenuOpenChange={overlay.onGfsMenuOpenChange}
       />
@@ -157,6 +159,7 @@ function itemState(menu: HTMLElement, name: string) {
 beforeEach(() => {
   overlayHistory.length = 0
   previewsOpened.length = 0
+  editorsOpened.length = 0
 })
 
 afterEach(() => {
@@ -165,7 +168,7 @@ afterEach(() => {
 })
 
 describe('FileExplorerTree row resource menu', () => {
-  async function folderWithTwoFiles() {
+  async function folderWithTwoFiles(unreadable = false) {
     const bits = deferredAffordances()
     installClerum({
       listAccessible: vi.fn(async () =>
@@ -175,7 +178,10 @@ describe('FileExplorerTree row resource menu', () => {
       ),
       listChildren: vi.fn(async () =>
         listChildrenPage([
-          childView('file-a', 'a.txt', 'file', { parentResourceId: 'folder-d' }),
+          childView('file-a', 'a.txt', 'file', {
+            parentResourceId: 'folder-d',
+            readable: !unreadable,
+          }),
           childView('file-b', 'b.bin', 'file', { parentResourceId: 'folder-d' }),
         ])
       ),
@@ -183,9 +189,50 @@ describe('FileExplorerTree row resource menu', () => {
     })
     renderShell()
     fireEvent.click(await screen.findByRole('button', { name: 'Expand Docs' }))
-    await screen.findByRole('button', { name: 'a.txt' })
+    await screen.findByRole('button', { name: /a.txt/ })
     return bits
   }
+
+  it('offers Edit for a writable supported file and closes the menu on activation', async () => {
+    const bits = await folderWithTwoFiles()
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'a.txt' }))
+    const menu = await screen.findByRole('menu', { name: 'Actions for a.txt' })
+    await bits.release('file-a', ['read', 'write'])
+    await bits.release('folder-d', ['read'])
+    await waitFor(() => expect(itemState(menu, 'Edit')).toBe('enabled'))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    expect(editorsOpened).toEqual([expect.objectContaining({ resourceId: 'file-a' })])
+    expect(screen.queryByRole('menu', { name: 'Actions for a.txt' })).toBeNull()
+  })
+
+  it('uses the existing write eligibility for a child marked unreadable', async () => {
+    const bits = await folderWithTwoFiles(true)
+    fireEvent.contextMenu(screen.getByRole('button', { name: /a.txt/ }))
+    const menu = await screen.findByRole('menu', { name: 'Actions for a.txt' })
+    await bits.release('file-a', ['write'])
+    await bits.release('folder-d', ['read'])
+    await waitFor(() => expect(itemState(menu, 'Edit')).toBe('enabled'))
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    expect(editorsOpened).toEqual([
+      expect.objectContaining({ resourceId: 'file-a', readable: false }),
+    ])
+  })
+
+  it('omits Edit for a read-only file and for an unsupported file', async () => {
+    const bits = await folderWithTwoFiles()
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'a.txt' }))
+    const first = await screen.findByRole('menu', { name: 'Actions for a.txt' })
+    await bits.release('file-a', ['read'])
+    await bits.release('folder-d', ['read'])
+    await waitFor(() => expect(itemState(first, 'Rename')).toBe('unavailable'))
+    expect(itemState(first, 'Edit')).toBe('absent')
+    fireEvent.contextMenu(screen.getByRole('button', { name: 'b.bin' }))
+    const second = await screen.findByRole('menu', { name: 'Actions for b.bin' })
+    await bits.release('file-b', ['read', 'write'])
+    await waitFor(() => expect(itemState(second, 'Rename')).toBe('enabled'))
+    expect(itemState(second, 'Edit')).toBe('absent')
+    expect(editorsOpened).toEqual([])
+  })
 
   it('keeps bit-dependent items inert while pending and drops bits that arrive for an older opening', async () => {
     const bits = await folderWithTwoFiles()

@@ -90,7 +90,9 @@ describe('FilePreviewPage header Edit', () => {
     const { affordances } = setup({ onEdit })
     await ready()
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Edit' }))
+    expect(screen.queryByRole('menu', { name: 'Actions for notes.md' })).toBeNull()
     expect(onEdit).toHaveBeenCalledWith(
       expect.objectContaining({ resourceId, gfsUri: resourceUri, name: 'notes.md', version: 7 })
     )
@@ -104,7 +106,7 @@ describe('FilePreviewPage header Edit', () => {
     const { affordances } = setup(options)
     await ready('name' in options ? options.name : undefined)
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
   })
 
   it('withdraws Edit when current write authority changes', async () => {
@@ -112,14 +114,14 @@ describe('FilePreviewPage header Edit', () => {
     const { affordances, client } = setup({ onEdit })
     await ready()
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    const edit = await screen.findByRole('button', { name: 'Edit' })
+    const edit = await screen.findByRole('menuitem', { name: 'Edit' })
     act(() =>
       client.setQueryData(
         desktopQueryKeys.gfsAffordances('preview-edit-user:main', resourceId, 'main', 1),
         delegationAffordances(new Set(['read']), false)
       )
     )
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull())
+    await waitFor(() => expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull())
     fireEvent.click(edit)
     expect(onEdit).not.toHaveBeenCalled()
   })
@@ -128,7 +130,8 @@ describe('FilePreviewPage header Edit', () => {
     const onEdit = vi.fn()
     const user = userEvent.setup()
     setup({ onEdit })
-    const edit = await screen.findByRole('button', { name: 'Edit' })
+    await ready()
+    const edit = await screen.findByRole('menuitem', { name: 'Edit' })
     edit.focus()
     await user.keyboard('{Enter}')
     expect(onEdit).toHaveBeenCalledWith(expect.objectContaining({ resourceId }))
@@ -143,7 +146,7 @@ describe('FilePreviewPage header Edit', () => {
     })
     await ready()
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
   })
 
   it('omits Edit when the resource resolve is denied', async () => {
@@ -156,7 +159,9 @@ describe('FilePreviewPage header Edit', () => {
     })
     await screen.findByRole('button', { name: 'Options for notes.md' })
     await waitFor(() => expect(resolve).toHaveBeenCalledWith(resourceUri))
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Options for notes.md' }))
+    expect(screen.getByRole('menu', { name: 'Actions for notes.md' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
     expect(onEdit).not.toHaveBeenCalled()
   })
 
@@ -168,14 +173,16 @@ describe('FilePreviewPage header Edit', () => {
     })
     await ready()
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
   })
 
   it('omits Edit when the current preview is unavailable', async () => {
     const onEdit = vi.fn()
     setup({ onEdit, unavailable: true })
     expect(await screen.findByRole('button', { name: 'Options for unavailable file' })).toBeTruthy()
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Options for unavailable file' }))
+    expect(screen.getByRole('menu', { name: 'Actions for unavailable file' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
     expect(onEdit).not.toHaveBeenCalled()
   })
 
@@ -185,7 +192,9 @@ describe('FilePreviewPage header Edit', () => {
     affordances.mockImplementation(() => new Promise(() => {}))
     await screen.findByRole('button', { name: 'Options for notes.md' })
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Options for notes.md' }))
+    expect(screen.getByRole('menu', { name: 'Actions for notes.md' })).toBeTruthy()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
   })
 
   it('does not project an old resolved file while the new resource resolve is pending', async () => {
@@ -205,10 +214,10 @@ describe('FilePreviewPage header Edit', () => {
     })
     await ready()
     await waitFor(() => expect(affordances).toHaveBeenCalledWith(resourceId, 'main'))
-    expect(screen.getByRole('button', { name: 'Edit' })).toBeTruthy()
+    expect(screen.getByRole('menuitem', { name: 'Edit' })).toBeTruthy()
     view.rerender(<FilePreviewPage {...props} gfsUri={nextUri} fileName="next.md" />)
     await waitFor(() => expect(resolve).toHaveBeenCalledWith(nextUri))
-    expect(screen.queryByRole('button', { name: 'Edit' })).toBeNull()
+    expect(screen.queryByRole('menuitem', { name: 'Edit' })).toBeNull()
     expect(onEdit).not.toHaveBeenCalled()
     await act(async () => finishNext(await resolveResource(resolvedFile(nextId, 'next.md'))))
   })

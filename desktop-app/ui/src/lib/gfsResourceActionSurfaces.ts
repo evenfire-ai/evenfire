@@ -177,6 +177,7 @@ export type SidebarRowActionHandlers = {
   share: Handler
   delete: Handler
   preview: Handler
+  edit?: Handler
   download: Handler
 }
 
@@ -222,6 +223,7 @@ export function sidebarRowActionOptions(
       share: inHost(handlers.share),
       delete: inHost(handlers.delete),
       preview: handlers.preview,
+      edit: handlers.edit,
       download: inHost(handlers.download),
     },
     moveApplicable: Boolean(input.parentResourceId),
@@ -245,6 +247,7 @@ export type FilePreviewActionHandlers = {
   'copy-link': Handler
   'open-route': Handler | undefined
   'copy-content': Handler
+  edit?: Handler
   share: Handler
   rename: Handler
   move: Handler
@@ -297,6 +300,7 @@ export function filePreviewActionOptions(
       'open-route': handlers['open-route'],
       'copy-content':
         !input.accessBlocked && input.copyContentSupported ? handlers['copy-content'] : undefined,
+      edit: handlers.edit,
       share: resolved(handlers.share),
       rename: resolved(handlers.rename),
       move: resolved(handlers.move),

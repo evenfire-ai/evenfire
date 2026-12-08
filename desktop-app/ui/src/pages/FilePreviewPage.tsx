@@ -248,6 +248,15 @@ export function FilePreviewPage({
     setCopyContentReady(Boolean(copy))
   }, [])
 
+  const editorResource = previewResourceActions.editorResource
+  const canEdit =
+    onEdit &&
+    editorResource &&
+    isEditorSupportedName(editorResource.name) &&
+    typeof editorResource.bytes === 'number' &&
+    Number.isSafeInteger(editorResource.bytes) &&
+    editorResource.bytes >= 0 &&
+    editorResource.bytes <= MAX_EDITOR_BYTES
   const resourceActions = buildGfsResourceActions(
     filePreviewActionOptions({
       uri: gfsUri,
@@ -269,23 +278,11 @@ export function FilePreviewPage({
         'copy-link': () => void handleCopyLink(),
         'open-route': onOpenRoute,
         'copy-content': () => void handleCopyContent(),
+        edit: canEdit ? () => onEdit(editorResource) : undefined,
         ...previewResourceActions.handlers,
       },
     })
   )
-  const editorResource = previewResourceActions.editorResource
-  const editAction =
-    onEdit &&
-    editorResource &&
-    isEditorSupportedName(editorResource.name) &&
-    typeof editorResource.bytes === 'number' &&
-    Number.isSafeInteger(editorResource.bytes) &&
-    editorResource.bytes >= 0 &&
-    editorResource.bytes <= MAX_EDITOR_BYTES ? (
-      <Button onClick={() => onEdit(editorResource)} size="sm" variant="outline">
-        Edit
-      </Button>
-    ) : undefined
   const menuResourceName = denied || unavailable || accessRevoked ? 'unavailable file' : fileName
   const fileActionsMenu = (
     <GfsResourceMenu actions={getGfsMenuActions(resourceActions)} resourceName={menuResourceName} />
@@ -413,7 +410,6 @@ export function FilePreviewPage({
                   mimeType={mimeType ?? ''}
                   onDownloadError={handleDownloadError}
                   onCopyContentReady={handleCopyContentReady}
-                  headerActions={editAction}
                   titleActions={fileActionsMenu}
                   permissionProgress={permissionProgress}
                   headingLevel={2}
@@ -428,7 +424,6 @@ export function FilePreviewPage({
                   gfsUri={gfsUri}
                   onDownloadError={handleDownloadError}
                   onCopyContentReady={handleCopyContentReady}
-                  headerActions={editAction}
                   titleActions={fileActionsMenu}
                   permissionProgress={permissionProgress}
                   headingLevel={2}
@@ -443,7 +438,6 @@ export function FilePreviewPage({
                   gfsUri={gfsUri}
                   mimeType={mimeType ?? ''}
                   onDownloadError={handleDownloadError}
-                  headerActions={editAction}
                   titleActions={fileActionsMenu}
                   permissionProgress={permissionProgress}
                   headingLevel={2}
