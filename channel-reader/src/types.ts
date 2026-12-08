@@ -453,6 +453,13 @@ export interface ChannelAdapter {
   sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
 
   /**
+   * Slack only: the workspace (`team_id`) the bot token's `auth.test` returned
+   * at connect, or null when the adapter is not connected or `auth.test`
+   * failed. A Slack workflow approval claim polls this workspace.
+   */
+  connectedTeamId?(): string | null
+
+  /**
    * Download raw bytes for a single inbound provider attachment descriptor
    * using snapshotted credentials safe across CRD adapter restarts.
    */

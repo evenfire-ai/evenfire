@@ -10,6 +10,7 @@ import type {
 import { telegramWorkflowResultCallbackData } from '../telegramCallbackData'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../types'
 import { WorkflowApprovalCoordinator } from '../workflowApprovalCoordinator'
+import { buildNotificationPollTargets } from '../workflowApprovalProviderChannels'
 
 const WORKFLOW_RUN_ID = '11111111-2222-3333-4444-555555555555'
 
@@ -83,10 +84,11 @@ function coordinatorFor(params: {
       },
     },
   ]
+  const targets = buildNotificationPollTargets(channels, () => params.adapter)
   const coordinator = new WorkflowApprovalCoordinator({
     rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
     notificationDeliveryClient,
-    getBoundAdapterForChannel: () => params.adapter,
+    getNotificationPollTargets: () => targets,
     getChannels: () => channels,
     sendReply: vi.fn(),
   })
@@ -561,15 +563,13 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
         },
       },
     ]
+    const targets = buildNotificationPollTargets(channels, (_medium, channelRef) =>
+      channelRef.name === 'cc-first' ? first : channelRef.name === 'cc-second' ? second : undefined
+    )
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
       notificationDeliveryClient,
-      getBoundAdapterForChannel: (_medium, channelRef) =>
-        channelRef.name === 'cc-first'
-          ? first
-          : channelRef.name === 'cc-second'
-            ? second
-            : undefined,
+      getNotificationPollTargets: () => targets,
       getChannels: () => channels,
       sendReply: vi.fn(),
     })
@@ -854,5 +854,161 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     )
     expect(content).not.toContain('<!channel>')
     expect(content).not.toContain('<@')
+  })
+})
+
+describe('WorkflowApprovalCoordinator poll targets', () => {
+  /** The structured lines logCaughtError wrote through `spy` with message `msg`. */
+  function structuredLines(
+    spy: { mock: { calls: unknown[][] } },
+    msg: string
+  ): Array<Record<string, unknown>> {
+    return spy.mock.calls
+      .map(call => {
+        try {
+          return JSON.parse(String(call[0])) as Record<string, unknown>
+        } catch {
+          return null
+        }
+      })
+      .filter((line): line is Record<string, unknown> => line !== null && line.msg === msg)
+  }
+
+  it('Telegram and Teams claims are unchanged, and a failed fetch does not stop the next channel', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const telegram = adapter('telegram')
+      const teams = adapter('teams')
+      const channels: CommunicationChannelCRD[] = [
+        {
+          name: 'cc-teams',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'agent-a',
+            teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' }],
+          },
+        },
+        {
+          name: 'cc-telegram',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'agent-a',
+            telegram: [
+              { channelId: 'chat-a', chatType: 'private' },
+              { channelId: 'chat-b', chatType: 'group' },
+            ],
+          },
+        },
+      ]
+      let fetchFailures = 0
+      const notificationDeliveryClient = {
+        fetchDeliveries: vi.fn(async (params: { medium: string }) => {
+          if (params.medium === 'telegram') {
+            fetchFailures += 1
+            throw new Error('claim failed')
+          }
+          return []
+        }),
+        acknowledge: vi.fn(),
+        fail: vi.fn(),
+      }
+      const targets = buildNotificationPollTargets(channels, medium =>
+        medium === 'telegram' ? telegram : medium === 'teams' ? teams : undefined
+      )
+      const coordinator = new WorkflowApprovalCoordinator({
+        rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
+        notificationDeliveryClient,
+        getNotificationPollTargets: () => targets,
+        getChannels: () => channels,
+        sendReply: vi.fn(),
+      })
+
+      await coordinator.pollNotifications()
+
+      // Witness: the Telegram claim threw once and the error was logged.
+      expect(fetchFailures).toBe(1)
+      expect(structuredLines(errorSpy, 'workflow_notification_fetch_failed')).toEqual([
+        expect.objectContaining({ medium: 'telegram' }),
+      ])
+      expect(notificationDeliveryClient.fetchDeliveries.mock.calls).toEqual([
+        [
+          {
+            medium: 'telegram',
+            providerChannelIds: ['chat-a', 'chat-b'],
+            providerWorkspaceId: null,
+            hostRef: 'agent-a',
+            limit: expect.any(Number),
+          },
+        ],
+        [
+          {
+            medium: 'teams',
+            providerChannelIds: ['19:room-1@thread.tacv2'],
+            providerWorkspaceId: 'tenant-1',
+            hostRef: 'agent-a',
+            limit: expect.any(Number),
+          },
+        ],
+      ])
+    } finally {
+      errorSpy.mockRestore()
+    }
+  })
+
+  it('a Teams group without a tenant is logged once per adapter initialization', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const teams = adapter('teams')
+      const channels: CommunicationChannelCRD[] = [
+        {
+          name: 'cc-teams',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'agent-a',
+            teams: [
+              { channelId: '19:no-tenant@thread.tacv2' },
+              { channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' },
+            ],
+          },
+        },
+      ]
+      const notificationDeliveryClient = {
+        fetchDeliveries: vi.fn(async () => []),
+        acknowledge: vi.fn(),
+        fail: vi.fn(),
+      }
+      // One adapter initialization builds the targets once; two cycles poll them.
+      const targets = buildNotificationPollTargets(channels, () => teams)
+      const coordinator = new WorkflowApprovalCoordinator({
+        rpcClient: { sendWorkflowApprovalDecision: vi.fn(), resolveWorkflowApproval: vi.fn() },
+        notificationDeliveryClient,
+        getNotificationPollTargets: () => targets,
+        getChannels: () => channels,
+        sendReply: vi.fn(),
+      })
+
+      await coordinator.pollNotifications()
+      await coordinator.pollNotifications()
+
+      // Witness: the Teams group with a tenant is claimed in both cycles.
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(2)
+      expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenNthCalledWith(2, {
+        medium: 'teams',
+        providerChannelIds: ['19:room-1@thread.tacv2'],
+        providerWorkspaceId: 'tenant-1',
+        hostRef: 'agent-a',
+        limit: expect.any(Number),
+      })
+      expect(structuredLines(warnSpy, 'workflow_notification_group_skipped')).toEqual([
+        expect.objectContaining({
+          medium: 'teams',
+          communicationChannel: 'channels/cc-teams',
+          providerChannelId: '19:no-tenant@thread.tacv2',
+          message: 'tenant id is required for workflow approval delivery',
+        }),
+      ])
+    } finally {
+      warnSpy.mockRestore()
+    }
   })
 })

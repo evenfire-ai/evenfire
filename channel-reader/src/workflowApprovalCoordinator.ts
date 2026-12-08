@@ -14,7 +14,7 @@ import type {
 import { formatNotificationDelivery } from './workflowApprovalNotificationFormatter'
 import { WorkflowApprovalPendingApprovals } from './workflowApprovalPendingApprovals'
 import {
-  getConfiguredProviderChannelGroups,
+  type NotificationPollTarget,
   hostRefForProviderIdentity,
 } from './workflowApprovalProviderChannels'
 
@@ -28,29 +28,16 @@ type WorkflowApprovalNotificationClient = Pick<
   'fetchDeliveries' | 'acknowledge' | 'fail'
 >
 
-/**
- * The `auth.test` workspace of a Slack adapter, or null when the adapter does
- * not report one (not connected, `auth.test` failed, or not a SlackAdapter).
- */
-function connectedSlackTeamId(adapter: ChannelAdapter): string | null {
-  const reader = (adapter as { connectedTeamId?: unknown }).connectedTeamId
-  if (typeof reader !== 'function') return null
-  const teamId: unknown = reader.call(adapter)
-  return typeof teamId === 'string' && teamId.trim() ? teamId.trim() : null
-}
-
 export type WorkflowApprovalCoordinatorOptions = {
   rpcClient: WorkflowApprovalRpcClient
   notificationDeliveryClient: WorkflowApprovalNotificationClient | null
   /**
-   * The adapter bound to this CommunicationChannel, never a default adapter.
-   * Every medium polls only through this lookup; a channel without one is not
-   * polled.
+   * The poll targets of the last completed adapter initialization
+   * (`buildNotificationPollTargets`). The reader replaces the array when it
+   * builds new targets and when it shuts its adapters down, so a poll that
+   * finds another array has to stop.
    */
-  getBoundAdapterForChannel: (
-    medium: NotificationDeliveryMedium,
-    channelRef: { namespace: string; name: string }
-  ) => ChannelAdapter | undefined
+  getNotificationPollTargets: () => readonly NotificationPollTarget[]
   getChannels: () => CommunicationChannelCRD[]
   sendReply: (message: Message, content: string) => Promise<void>
 }
@@ -73,10 +60,7 @@ function optionalString(value: unknown): string | null {
 export class WorkflowApprovalCoordinator {
   private readonly rpcClient: WorkflowApprovalRpcClient
   private readonly notificationDeliveryClient: WorkflowApprovalNotificationClient | null
-  private readonly getBoundAdapterForChannel: (
-    medium: NotificationDeliveryMedium,
-    channelRef: { namespace: string; name: string }
-  ) => ChannelAdapter | undefined
+  private readonly getNotificationPollTargets: () => readonly NotificationPollTarget[]
   private readonly getChannels: () => CommunicationChannelCRD[]
   private readonly sendReply: (message: Message, content: string) => Promise<void>
   private readonly pendingWorkflowApprovals = new WorkflowApprovalPendingApprovals()
@@ -84,7 +68,7 @@ export class WorkflowApprovalCoordinator {
   constructor(options: WorkflowApprovalCoordinatorOptions) {
     this.rpcClient = options.rpcClient
     this.notificationDeliveryClient = options.notificationDeliveryClient
-    this.getBoundAdapterForChannel = options.getBoundAdapterForChannel
+    this.getNotificationPollTargets = options.getNotificationPollTargets
     this.getChannels = options.getChannels
     this.sendReply = options.sendReply
   }
@@ -173,79 +157,34 @@ export class WorkflowApprovalCoordinator {
   async pollNotifications(): Promise<void> {
     if (!this.notificationDeliveryClient) return
 
-    for (const medium of ['telegram', 'slack', 'teams'] as const) {
-      const providerChannelGroups = getConfiguredProviderChannelGroups(medium, this.getChannels())
-      if (providerChannelGroups.length === 0) continue
+    const targets = this.getNotificationPollTargets()
+    for (const target of targets) {
+      // The reader replaces the target array when its adapters shut down (or
+      // new targets are built). A claim after that could go out through an
+      // adapter that is being disconnected, so the poll ends here instead.
+      if (this.getNotificationPollTargets() !== targets) return
 
-      for (const providerChannelGroup of providerChannelGroups) {
-        const channelRef = {
-          namespace: providerChannelGroup.communicationChannelNamespace,
-          name: providerChannelGroup.communicationChannelName,
-        }
-        const communicationChannel = `${channelRef.namespace}/${channelRef.name}`
-        // Only the adapter bound to this channel may poll it: the bot that posts
-        // the channel's deliveries must be the channel's own, and a Slack claim
-        // also takes its workspace from the polling adapter. The medium's default
-        // adapter belongs to another channel. The group is skipped before the
-        // claim, so its deliveries stay queued until the channel has its adapter.
-        const adapter = this.getBoundAdapterForChannel(medium, channelRef)
-        if (!adapter) {
-          logCaughtError(
-            'warn',
-            'workflow_notification_group_skipped',
-            new Error('CommunicationChannel has no initialized adapter of its own'),
-            { medium, communicationChannel }
-          )
-          continue
-        }
+      let deliveries: NotificationDelivery[]
+      try {
+        deliveries = await this.notificationDeliveryClient.fetchDeliveries({
+          ...target.claim,
+          limit: config.notificationDeliveryPollLimit,
+        })
+      } catch (err) {
+        logCaughtError('error', 'workflow_notification_fetch_failed', err, {
+          medium: target.medium,
+        })
+        continue
+      }
 
-        let claim: Parameters<WorkflowApprovalNotificationClient['fetchDeliveries']>[0]
-        if (medium === 'slack') {
-          // A Slack group claims by the channel's ref in the workspace its own
-          // bot token belongs to (auth.test team_id), never spec.slack[].workspaceId.
-          const communicationChannelRef = providerChannelGroup.communicationChannelRef
-          const teamId = connectedSlackTeamId(adapter)
-          if (!communicationChannelRef || !teamId) {
-            logCaughtError(
-              'warn',
-              'workflow_notification_group_skipped',
-              new Error('Slack adapter has no auth.test team_id'),
-              { medium, communicationChannel }
-            )
-            continue
-          }
-          claim = {
-            medium,
-            providerChannelIds: [],
-            providerWorkspaceId: teamId,
-            communicationChannelRef,
-            hostRef: providerChannelGroup.hostRef,
-            limit: config.notificationDeliveryPollLimit,
-          }
-        } else {
-          claim = {
-            medium,
-            providerChannelIds: providerChannelGroup.providerChannelIds,
-            providerWorkspaceId: providerChannelGroup.providerWorkspaceId,
-            hostRef: providerChannelGroup.hostRef,
-            limit: config.notificationDeliveryPollLimit,
-          }
-        }
-
-        let deliveries: NotificationDelivery[]
-        try {
-          deliveries = await this.notificationDeliveryClient.fetchDeliveries(claim)
-        } catch (err) {
-          logCaughtError('error', 'workflow_notification_fetch_failed', err, { medium })
-          continue
-        }
-
-        for (const delivery of deliveries) {
-          await this.deliverNotification(adapter, delivery, medium, providerChannelGroup.hostRef, {
-            namespace: providerChannelGroup.communicationChannelNamespace,
-            name: providerChannelGroup.communicationChannelName,
-          })
-        }
+      for (const delivery of deliveries) {
+        await this.deliverNotification(
+          target.adapter,
+          delivery,
+          target.medium,
+          target.hostRef,
+          target.channelRef
+        )
       }
     }
   }

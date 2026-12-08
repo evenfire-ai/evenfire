@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { SlackAdapter } from '../channels/slack'
 import { TeamsAdapter } from '../channels/teams'
+import type { ResolvedCredentials } from '../credentials'
 import type { TeamsMessageHandoff } from '../handoffServer'
 import {
   ChannelReader,
@@ -9,7 +11,7 @@ import {
 } from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
-import type { ChannelAdapter, Message } from '../types'
+import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../types'
 
 vi.mock('../progressClient', () => ({
   createProgressStream: vi.fn(),
@@ -56,7 +58,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
 /**
  * Binds an adapter key to a CommunicationChannel the way initializeAdapters
  * does, so the reader resolves that channel to its own adapter. Production
- * always binds; a reader built with an `adapters` map binds nothing.
+ * always binds; a reader built with an `adapters` map binds nothing. It builds
+ * no workflow approval poll target: initializeAdapters builds those.
  */
 function bindCommunicationChannelAdapter(
   reader: ChannelReader,
@@ -1903,5 +1906,302 @@ describe('ChannelReader handoff for a CC with no adapter of its own (A10)', () =
     await reader.flushConversationQueues()
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(defaultAdapter.sendMessage).not.toHaveBeenCalled()
+  })
+})
+
+describe('ChannelReader workflow approval poll targets', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function deliveryClient() {
+    return {
+      fetchDeliveries: vi.fn(async (_claim: unknown) => []),
+      acknowledge: vi.fn(async () => undefined),
+      fail: vi.fn(async () => undefined),
+    }
+  }
+
+  function plainAdapter(channelType: 'telegram' | 'slack' | 'email'): ChannelAdapter {
+    return {
+      channelType,
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'sent-1'),
+      editMessage: vi.fn(),
+    }
+  }
+
+  function structuredLines(
+    spy: { mock: { calls: unknown[][] } },
+    msg: string
+  ): Array<Record<string, unknown>> {
+    return spy.mock.calls
+      .map(call => {
+        try {
+          return JSON.parse(String(call[0])) as Record<string, unknown>
+        } catch {
+          return null
+        }
+      })
+      .filter((line): line is Record<string, unknown> => line !== null && line.msg === msg)
+  }
+
+  function pollTargetsOf(reader: ChannelReader): readonly unknown[] {
+    return (reader as unknown as { notificationPollTargets: readonly unknown[] })
+      .notificationPollTargets
+  }
+
+  const telegramChannel: CommunicationChannelCRD = {
+    name: 'telegram-cc',
+    namespace: 'channels',
+    spec: { hostRef: 'chatllm', telegram: [{ channelId: 'chat-1', userIds: ['123456'] }] },
+  }
+  const slackChannel: CommunicationChannelCRD = {
+    name: 'slack-cc',
+    namespace: 'channels',
+    spec: { hostRef: 'chatllm', slackSettings: { botHandle: 'evenfire' } },
+  }
+  const teamsChannel: CommunicationChannelCRD = {
+    name: 'teams-cc',
+    namespace: 'channels',
+    spec: {
+      hostRef: 'chatllm',
+      teamsSettings: { appId: 'app-1', tenantId: 'tenant-1' },
+      teams: [{ channelId: '19:room-1@thread.tacv2', tenantId: 'tenant-1' }],
+    },
+  }
+  const credentialsByChannel: Record<string, ResolvedCredentials> = {
+    'telegram-cc': { telegramBotToken: 'fixture-telegram-token' },
+    'slack-cc': { slackBotToken: 'fixture-slack-token' },
+    'teams-cc': { teamsAppPassword: 'fixture-teams-password' },
+  }
+  const credentialsResolver = {
+    resolve: async (channel: CommunicationChannelCRD) => credentialsByChannel[channel.name] ?? {},
+  }
+
+  it('no channel configuration builds no poll target', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const client = deliveryClient()
+    const reader = new ChannelReader({
+      rpcClient: rpcClient(),
+      notificationDeliveryClient: client,
+      channels: [{ name: 'idle-cc', namespace: 'channels', spec: { hostRef: 'chatllm' } }],
+      credentialsResolver,
+    })
+
+    await reader.initializeAdapters()
+    await reader.pollCycle()
+
+    // Witness: initializeAdapters returned at its "no channel adapters" check.
+    expect(
+      warn.mock.calls.filter(call =>
+        String(call[0]).startsWith('[Main] No channel adapters to initialize yet')
+      )
+    ).toHaveLength(1)
+    expect(pollTargetsOf(reader)).toEqual([])
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(0)
+  })
+
+  it('a connect that throws keeps polling the channels connected before it', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const slackConnect = vi
+      .spyOn(SlackAdapter.prototype, 'connect')
+      .mockRejectedValue(new Error('slack connect failed'))
+    const client = deliveryClient()
+    const reader = new ChannelReader({
+      rpcClient: rpcClient(),
+      notificationDeliveryClient: client,
+      // Telegram connects before Slack; the Slack adapter is built by
+      // initializeAdapters and its connect throws.
+      adapters: new Map([['telegram:channels/telegram-cc', plainAdapter('telegram')]]),
+      channels: [slackChannel, telegramChannel],
+      credentialsResolver,
+    })
+
+    await expect(reader.initializeAdapters()).rejects.toThrow('slack connect failed')
+    // Witness: the Slack connect was attempted and rejected.
+    expect(slackConnect).toHaveBeenCalledTimes(1)
+
+    await reader.pollCycle()
+
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(1)
+    expect(client.fetchDeliveries).toHaveBeenCalledWith({
+      medium: 'telegram',
+      providerChannelIds: ['chat-1'],
+      providerWorkspaceId: null,
+      hostRef: 'chatllm',
+      limit: expect.any(Number),
+    })
+    expect(client.fetchDeliveries).not.toHaveBeenCalledWith(
+      expect.objectContaining({ medium: 'slack' })
+    )
+  })
+
+  describe('a shutdown during adapter initialization installs no poll targets', () => {
+    /**
+     * Holds the Slack connect of the adapter initializeAdapters builds, and
+     * keeps that adapter off the network.
+     */
+    function holdSlackConnect() {
+      let releaseConnect: () => void = () => {
+        throw new Error('the Slack connect was not started')
+      }
+      const connect = vi.spyOn(SlackAdapter.prototype, 'connect').mockImplementation(
+        () =>
+          new Promise<void>(resolve => {
+            releaseConnect = resolve
+          })
+      )
+      vi.spyOn(SlackAdapter.prototype, 'fetchMessages').mockResolvedValue([])
+      vi.spyOn(SlackAdapter.prototype, 'disconnect').mockResolvedValue(undefined)
+      return { connect, release: () => releaseConnect() }
+    }
+
+    function watcherFor(channels: CommunicationChannelCRD[]) {
+      return {
+        listChannels: vi.fn(async () => channels),
+        startWatch: vi.fn(async () => undefined),
+        stopWatch: vi.fn(),
+        getChannels: vi.fn(() => channels),
+      }
+    }
+
+    /**
+     * Lands stop() in the held Slack connect of `run`, then releases the
+     * connect so that Teams binds and connects after the shutdown cleared the
+     * maps.
+     */
+    async function expectSupersededRun(params: {
+      reader: ChannelReader
+      client: ReturnType<typeof deliveryClient>
+      slackConnect: ReturnType<typeof holdSlackConnect>
+      run: Promise<void>
+      log: { mock: { calls: unknown[][] } }
+      warn: { mock: { calls: unknown[][] } }
+    }) {
+      const { reader, client, slackConnect, run, log, warn } = params
+      // The run is held in the Slack connect, before Teams binds and connects.
+      await vi.waitFor(() => expect(slackConnect.connect).toHaveBeenCalledTimes(1))
+      const shutdownAdapters = vi.spyOn(reader, 'shutdownAdapters')
+
+      const stop = reader.stop()
+      await vi.waitFor(() => expect(shutdownAdapters).toHaveBeenCalledTimes(1))
+      slackConnect.release()
+      await run
+      await stop
+
+      // Witness: the held connect resolved and the run reached its last log
+      // line, after Teams bound and connected.
+      expect(
+        log.mock.calls.filter(call => String(call[0]).startsWith('[Main] Initialized '))
+      ).toEqual([['[Main] Initialized 2 channel adapter(s)']])
+      expect(pollTargetsOf(reader)).toEqual([])
+      expect(structuredLines(warn, 'workflow_notification_group_skipped')).toEqual([])
+
+      await reader.pollCycle()
+
+      expect(client.fetchDeliveries).toHaveBeenCalledTimes(0)
+    }
+
+    it('from restart()', async () => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const client = deliveryClient()
+      const slackConnect = holdSlackConnect()
+      const channels = [slackChannel, teamsChannel]
+      const reader = new ChannelReader({
+        rpcClient: rpcClient(),
+        notificationDeliveryClient: client,
+        channels,
+        credentialsResolver,
+      })
+      ;(reader as unknown as { watcher: ReturnType<typeof watcherFor> }).watcher =
+        watcherFor(channels)
+
+      const run = reader.restart()
+
+      await expectSupersededRun({ reader, client, slackConnect, run, log, warn })
+    })
+
+    it('from start()', async () => {
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const client = deliveryClient()
+      const slackConnect = holdSlackConnect()
+      const channels = [slackChannel, teamsChannel]
+      const reader = new ChannelReader({
+        rpcClient: rpcClient(),
+        notificationDeliveryClient: client,
+        credentialsResolver,
+      })
+      // start() without the cluster: initialize() would build the CRD watcher
+      // and the Secret-backed credentials resolver.
+      vi.spyOn(reader, 'initialize').mockResolvedValue(undefined)
+      ;(reader as unknown as { watcher: ReturnType<typeof watcherFor> }).watcher =
+        watcherFor(channels)
+
+      const run = reader.start()
+
+      await expectSupersededRun({ reader, client, slackConnect, run, log, warn })
+    })
+  })
+
+  it('a rejected disconnect leaves no poll target until the next initialization', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const client = deliveryClient()
+    const email = plainAdapter('email')
+    email.disconnect = vi.fn(async () => {
+      throw new Error('logout failed')
+    })
+    const telegram = plainAdapter('telegram')
+    const emailChannel: CommunicationChannelCRD = {
+      name: 'email-cc',
+      namespace: 'channels',
+      spec: {
+        hostRef: 'chatllm',
+        email: [{ channelId: 'inbox', emails: ['approver@example.com'] }],
+      },
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpcClient(),
+      notificationDeliveryClient: client,
+      adapters: new Map([
+        ['telegram:channels/telegram-cc', telegram],
+        ['email', email],
+      ]),
+      channels: [telegramChannel, emailChannel],
+      credentialsResolver: {
+        resolve: async (channel: CommunicationChannelCRD) =>
+          channel.name === 'email-cc'
+            ? { emailUsername: 'fixture-mailbox', emailPassword: 'fixture-email-password' }
+            : (credentialsByChannel[channel.name] ?? {}),
+      },
+    })
+    const telegramClaim = {
+      medium: 'telegram',
+      providerChannelIds: ['chat-1'],
+      providerWorkspaceId: null,
+      hostRef: 'chatllm',
+      limit: expect.any(Number),
+    }
+    await reader.initializeAdapters()
+    await reader.pollCycle()
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(1)
+
+    await expect(reader.shutdownAdapters()).rejects.toThrow('logout failed')
+    // Witness: the email adapter's disconnect rejected.
+    expect(email.disconnect).toHaveBeenCalledTimes(1)
+    await reader.pollCycle()
+
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(1)
+
+    await reader.initializeAdapters()
+    await reader.pollCycle()
+
+    expect(client.fetchDeliveries).toHaveBeenCalledTimes(2)
+    expect(client.fetchDeliveries).toHaveBeenNthCalledWith(1, telegramClaim)
+    expect(client.fetchDeliveries).toHaveBeenNthCalledWith(2, telegramClaim)
   })
 })

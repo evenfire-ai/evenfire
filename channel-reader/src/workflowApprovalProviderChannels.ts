@@ -1,15 +1,23 @@
-import type { NotificationDeliveryMedium } from './notificationDeliveryClient'
+import type {
+  NotificationDeliveryClient,
+  NotificationDeliveryMedium,
+} from './notificationDeliveryClient'
 import { logCaughtError } from './safeLog'
-import type { CommunicationChannelCRD, CommunicationChannelSpec, ProviderIdentity } from './types'
+import type {
+  ChannelAdapter,
+  CommunicationChannelCRD,
+  CommunicationChannelSpec,
+  ProviderIdentity,
+} from './types'
 
 /**
  * One claim group: the deliveries one CommunicationChannel polls for.
  *
  * Telegram and Teams groups list the configured conversations
  * (`providerChannelIds`) and, for Teams, the tenant. A Slack group lists no
- * conversation: it carries the channel's `communicationChannelRef`, and the
- * coordinator adds the workspace from the channel's own Slack adapter
- * (`auth.test` `team_id`) when it polls.
+ * conversation: it carries the channel's `communicationChannelRef`, and
+ * `buildNotificationPollTargets` adds the workspace from the channel's own
+ * Slack adapter (`auth.test` `team_id`) when the adapters are initialized.
  */
 export type ConfiguredProviderChannelGroup = {
   hostRef: string
@@ -165,4 +173,104 @@ export function getConfiguredProviderChannelGroups(
     communicationChannelName: group.communicationChannelName,
     providerChannelIds: Array.from(group.providerChannelIds),
   }))
+}
+
+/** The claim a poll target sends; the poll adds the `limit` it reads at poll time. */
+export type NotificationPollClaim = Omit<
+  Parameters<NotificationDeliveryClient['fetchDeliveries']>[0],
+  'limit'
+>
+
+/**
+ * One (medium, CommunicationChannel) the reader claims workflow approval
+ * deliveries for, with the adapter bound to that channel and the claim built
+ * from it.
+ */
+export type NotificationPollTarget = {
+  medium: NotificationDeliveryMedium
+  adapter: ChannelAdapter
+  hostRef: string
+  channelRef: { namespace: string; name: string }
+  claim: NotificationPollClaim
+}
+
+/**
+ * The poll targets of the configured channels, in poll order (telegram, slack,
+ * teams; channel order within a medium). Only the adapter bound to a channel
+ * may poll it: the bot that posts the channel's deliveries must be the
+ * channel's own, and a Slack claim also takes its workspace from that adapter.
+ * The medium's default adapter belongs to another channel and is never used.
+ *
+ * A configured group without a bound adapter, or a Slack group whose adapter
+ * has no `auth.test` team, gets no target and one warn line per build. Its
+ * deliveries stay queued until a later build gives the channel its adapter.
+ */
+export function buildNotificationPollTargets(
+  channels: CommunicationChannelCRD[],
+  boundAdapterFor: (
+    medium: NotificationDeliveryMedium,
+    channelRef: { namespace: string; name: string }
+  ) => ChannelAdapter | undefined
+): NotificationPollTarget[] {
+  const targets: NotificationPollTarget[] = []
+  for (const medium of ['telegram', 'slack', 'teams'] as const) {
+    for (const group of getConfiguredProviderChannelGroups(medium, channels)) {
+      const channelRef = {
+        namespace: group.communicationChannelNamespace,
+        name: group.communicationChannelName,
+      }
+      const communicationChannel = `${channelRef.namespace}/${channelRef.name}`
+      const adapter = boundAdapterFor(medium, channelRef)
+      if (!adapter) {
+        logCaughtError(
+          'warn',
+          'workflow_notification_group_skipped',
+          new Error('CommunicationChannel has no initialized adapter of its own'),
+          { medium, communicationChannel }
+        )
+        continue
+      }
+      if (medium === 'slack') {
+        // A Slack group claims by the channel's ref in the workspace its own
+        // bot token belongs to (auth.test team_id), never spec.slack[].workspaceId.
+        const teamId = adapter.connectedTeamId?.()?.trim()
+        if (!teamId) {
+          logCaughtError(
+            'warn',
+            'workflow_notification_group_skipped',
+            new Error('Slack adapter has no auth.test team_id'),
+            { medium, communicationChannel }
+          )
+          continue
+        }
+        targets.push({
+          medium,
+          adapter,
+          hostRef: group.hostRef,
+          channelRef,
+          claim: {
+            medium,
+            providerChannelIds: [],
+            providerWorkspaceId: teamId,
+            communicationChannelRef: communicationChannel,
+            hostRef: group.hostRef,
+          },
+        })
+        continue
+      }
+      targets.push({
+        medium,
+        adapter,
+        hostRef: group.hostRef,
+        channelRef,
+        claim: {
+          medium,
+          providerChannelIds: group.providerChannelIds,
+          providerWorkspaceId: group.providerWorkspaceId,
+          hostRef: group.hostRef,
+        },
+      })
+    }
+  }
+  return targets
 }

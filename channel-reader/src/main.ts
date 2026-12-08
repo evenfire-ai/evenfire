@@ -62,7 +62,11 @@ import {
   parseWorkflowApprovalDecisionCallback,
   parseWorkflowApprovalDecisionCommand,
 } from './workflowApprovalDecision'
-import { hasSlackChannelConfig } from './workflowApprovalProviderChannels'
+import {
+  type NotificationPollTarget,
+  buildNotificationPollTargets,
+  hasSlackChannelConfig,
+} from './workflowApprovalProviderChannels'
 
 // Only import k8s client in production mode
 let CommunicationChannelWatcher: typeof import('./k8sClient').CommunicationChannelWatcher
@@ -674,14 +678,21 @@ function mcpHostSessionChannelRefOf(msg: Message): string {
 /**
  * The mcp-host session a message belongs to, grouped by five fields: sender,
  * channel type, channel id, thread id, and the CommunicationChannel ref of
- * its `providerTarget`. This matches the mcp-host session key of the X25
- * contract: the four fields rpcClient sends, with `|cc=<namespace>/<name>`
- * added to the session channel id on Slack, Teams and Telegram when the
- * message's `providerTarget` has a non-blank hostRef, namespace and name. Two
- * bots (two CommunicationChannels) in one conversation are then two sessions
- * for one sender. Only the grouping matters here, not the string;
+ * its `providerTarget`. This follows the mcp-host session key: the four
+ * fields rpcClient sends, with `|cc=<namespace>/<name>` added to the session
+ * channel id on Slack, Teams and Telegram when the message's `providerTarget`
+ * has a non-blank hostRef, namespace and name. Two bots (two
+ * CommunicationChannels) in one conversation are then two sessions for one
+ * sender. Only the grouping matters here, not the string;
  * tests/contracts/mcp-host-session-key-vectors.json pins pairs both sides must
  * group alike.
+ *
+ * One difference: mcp-host strips a Teams `;messageid=` suffix from the
+ * channel id before it adds `|cc=` (`normalizeSessionChannelId` in
+ * mcp-host/src/session/types.ts). This function groups on the raw
+ * `msg.channelId` and does not strip it, so two Teams messages whose
+ * conversation ids differ only in that suffix share one mcp-host session but
+ * are two groups here. The vectors file has no such pair.
  */
 function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([
@@ -858,6 +869,26 @@ export class ChannelReader {
   private adapterKeysByRuntimeChannel: Map<string, string> = new Map()
   /** Default adapter route key by provider for legacy/generic delivery paths. */
   private defaultAdapterKeyByChannelType: Map<ChannelType, string> = new Map()
+  /**
+   * The workflow approval poll targets, built once per initializeAdapters run
+   * from the adapters and bindings that run set up. shutdownAdapters replaces
+   * the array with an empty one before it disconnects any adapter.
+   */
+  private notificationPollTargets: readonly NotificationPollTarget[] = []
+  /**
+   * Incremented by every shutdownAdapters call, before its first await. An
+   * initializeAdapters run installs its poll targets only if no shutdown began
+   * since the run started, so a run that a shutdown overtook (a stop during a
+   * connect) leaves the list empty.
+   *
+   * Accepted window: when stop()'s shutdownAdapters begins while restart() is
+   * still in its queue drain or its own shutdownAdapters, before restart's
+   * initializeAdapters captures this value, that run is not overtaken. It can
+   * install targets before stop's shutdown clears the adapter maps, and the
+   * loop's pollCycle can claim through them until the process exits. A claim
+   * sent then is retried by control-api 30 s later, at the cost of one attempt.
+   */
+  private notificationPollTargetsGeneration = 0
   /** Last full Slack conversation scan by CommunicationChannel target key. */
   private lastSlackVerificationScanAtByTarget: Map<string, number> = new Map()
   private handoffServer: http.Server | null = null
@@ -883,8 +914,7 @@ export class ChannelReader {
       rpcClient: this.rpcClient,
       notificationDeliveryClient: this.notificationDeliveryClient,
       getChannels: () => this.channels,
-      getBoundAdapterForChannel: (medium, channelRef) =>
-        this.adapterForCommunicationChannelRef(medium, channelRef),
+      getNotificationPollTargets: () => this.notificationPollTargets,
       sendReply: async (message, content) => {
         await this.sendReply(message, content)
       },
@@ -953,275 +983,294 @@ export class ChannelReader {
    * returns. The CRD watcher will trigger a restart when channels appear.
    */
   async initializeAdapters(): Promise<void> {
+    const generation = this.notificationPollTargetsGeneration
     console.log('[Main] Initializing channel adapters...')
+    this.notificationPollTargets = []
     this.adapterKeysByCommunicationChannel.clear()
     this.adapterKeysByRuntimeChannel.clear()
     this.defaultAdapterKeyByChannelType.clear()
 
-    for (const channel of this.channels) {
-      this.validateChannelConfig(channel)
-    }
-
-    const ccsWithTelegram = this.channels.filter(
-      c =>
-        (c.spec.telegram && c.spec.telegram.length > 0) ||
-        (c.spec.telegramSettings &&
-          typeof c.spec.telegramSettings === 'object' &&
-          !Array.isArray(c.spec.telegramSettings))
-    )
-    const ccsWithEmail = this.channels.filter(c => c.spec.email && c.spec.email.length > 0)
-    const ccsWithSlack = this.channels.filter(c => hasSlackChannelConfig(c.spec))
-    const ccsWithTeams = this.channels.filter(c => hasTeamsChannelConfig(c.spec))
-
-    console.log(`[Main] needsTelegram: ${ccsWithTelegram.length > 0}`)
-    console.log(`[Main] needsEmail: ${ccsWithEmail.length > 0}`)
-    console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
-    console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
-
-    if (
-      ccsWithTelegram.length === 0 &&
-      ccsWithEmail.length === 0 &&
-      ccsWithSlack.length === 0 &&
-      ccsWithTeams.length === 0
-    ) {
-      console.warn(
-        '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
-      )
-      return
-    }
-
-    // Build per-channel-type credential winner. Conflict policy: pick the
-    // CC whose name sorts first (localeCompare en) and log a warning.
-    const resolved = new Map<string, ResolvedCredentials>()
-    if (this.credentialsResolver) {
-      for (const cc of this.channels) {
-        resolved.set(cc.name, await this.credentialsResolver.resolve(cc))
+    // The poll targets are built in `finally`, so the early returns below and a
+    // connect that throws part-way still build them from the channels bound so
+    // far. A run overtaken by shutdownAdapters installs nothing.
+    try {
+      for (const channel of this.channels) {
+        this.validateChannelConfig(channel)
       }
-    }
 
-    const pickToken = (
-      ccs: CommunicationChannelCRD[],
-      channelType: 'telegram' | 'slack' | 'email',
-      pluck: (r: ResolvedCredentials) => string | undefined
-    ): { creds: ResolvedCredentials | undefined; sourceChannel?: CommunicationChannelCRD } => {
-      const withCreds = ccs
-        .map(cc => ({
-          cc,
-          name: cc.name,
-          token: pluck(resolved.get(cc.name) ?? {}),
-          creds: resolved.get(cc.name),
-        }))
-        .filter(({ token }) => !!token)
-        .sort((a, b) => a.name.localeCompare(b.name, 'en'))
-      if (withCreds.length === 0) return { creds: undefined }
-      const distinctTokens = new Set(withCreds.map(c => c.token))
-      if (distinctTokens.size > 1) {
-        const losers = withCreds
-          .slice(1)
-          .map(c => c.name)
-          .join(', ')
+      const ccsWithTelegram = this.channels.filter(
+        c =>
+          (c.spec.telegram && c.spec.telegram.length > 0) ||
+          (c.spec.telegramSettings &&
+            typeof c.spec.telegramSettings === 'object' &&
+            !Array.isArray(c.spec.telegramSettings))
+      )
+      const ccsWithEmail = this.channels.filter(c => c.spec.email && c.spec.email.length > 0)
+      const ccsWithSlack = this.channels.filter(c => hasSlackChannelConfig(c.spec))
+      const ccsWithTeams = this.channels.filter(c => hasTeamsChannelConfig(c.spec))
+
+      console.log(`[Main] needsTelegram: ${ccsWithTelegram.length > 0}`)
+      console.log(`[Main] needsEmail: ${ccsWithEmail.length > 0}`)
+      console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
+      console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
+
+      if (
+        ccsWithTelegram.length === 0 &&
+        ccsWithEmail.length === 0 &&
+        ccsWithSlack.length === 0 &&
+        ccsWithTeams.length === 0
+      ) {
         console.warn(
-          `[Main] WARN: multiple CCs with different credentialsSecretRef for ${channelType}; using ${withCreds[0].name}'s token (losers: ${losers}). PR2 will lift this.`
+          '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
         )
+        return
       }
-      return { creds: withCreds[0].creds, sourceChannel: withCreds[0].cc }
-    }
 
-    if (ccsWithTelegram.length > 0) {
-      const withTelegramCreds = ccsWithTelegram
-        .map(cc => ({
-          cc,
-          token: resolved.get(cc.name)?.telegramBotToken,
-        }))
-        .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-          Boolean(entry.token)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-      for (const entry of withTelegramCreds) {
-        const current = groupsByToken.get(entry.token) ?? []
-        current.push(entry.cc)
-        groupsByToken.set(entry.token, current)
-      }
-      const telegramCredentialGroups = [...groupsByToken.entries()]
-      if (telegramCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${telegramCredentialGroups.length} Telegram adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const [telegramBotToken, ccs] of telegramCredentialGroups) {
-        const sourceChannel = ccs[0]!
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const adapterKey = `telegram:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('telegram', cc, adapterKey)
+      // Build per-channel-type credential winner. Conflict policy: pick the
+      // CC whose name sorts first (localeCompare en) and log a warning.
+      const resolved = new Map<string, ResolvedCredentials>()
+      if (this.credentialsResolver) {
+        for (const cc of this.channels) {
+          resolved.set(cc.name, await this.credentialsResolver.resolve(cc))
         }
-        this.defaultAdapterKeyByChannelType.set(
-          'telegram',
-          this.defaultAdapterKeyByChannelType.get('telegram') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new TelegramAdapter(this.rpcClient)
-        await adapter.connect({
-          telegramBotToken,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
       }
-    }
 
-    if (ccsWithEmail.length > 0) {
-      const { creds } = pickToken(ccsWithEmail, 'email', r => r.emailUsername)
-      if (creds?.emailUsername && creds?.emailPassword) {
-        const adapter = this.adapters.get('email') ?? new EmailAdapter()
-        await adapter.connect({
-          emailUsername: creds.emailUsername,
-          emailPassword: creds.emailPassword,
-        })
-        this.adapters.set('email', adapter)
-        for (const cc of ccsWithEmail) {
-          this.bindAdapterToCommunicationChannel('email', cc, 'email')
+      const pickToken = (
+        ccs: CommunicationChannelCRD[],
+        channelType: 'telegram' | 'slack' | 'email',
+        pluck: (r: ResolvedCredentials) => string | undefined
+      ): { creds: ResolvedCredentials | undefined; sourceChannel?: CommunicationChannelCRD } => {
+        const withCreds = ccs
+          .map(cc => ({
+            cc,
+            name: cc.name,
+            token: pluck(resolved.get(cc.name) ?? {}),
+            creds: resolved.get(cc.name),
+          }))
+          .filter(({ token }) => !!token)
+          .sort((a, b) => a.name.localeCompare(b.name, 'en'))
+        if (withCreds.length === 0) return { creds: undefined }
+        const distinctTokens = new Set(withCreds.map(c => c.token))
+        if (distinctTokens.size > 1) {
+          const losers = withCreds
+            .slice(1)
+            .map(c => c.name)
+            .join(', ')
+          console.warn(
+            `[Main] WARN: multiple CCs with different credentialsSecretRef for ${channelType}; using ${withCreds[0].name}'s token (losers: ${losers}). PR2 will lift this.`
+          )
         }
-        this.defaultAdapterKeyByChannelType.set('email', 'email')
+        return { creds: withCreds[0].creds, sourceChannel: withCreds[0].cc }
       }
-    }
 
-    if (ccsWithSlack.length > 0) {
-      const withSlackCreds = ccsWithSlack
-        .map(cc => ({
-          cc,
-          token: resolved.get(cc.name)?.slackBotToken,
-        }))
-        .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-          Boolean(entry.token)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-      for (const entry of withSlackCreds) {
-        const current = groupsByToken.get(entry.token) ?? []
-        current.push(entry.cc)
-        groupsByToken.set(entry.token, current)
-      }
-      const slackCredentialGroups = [...groupsByToken.entries()]
-      if (slackCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${slackCredentialGroups.length} Slack adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const [slackBotToken, ccs] of slackCredentialGroups) {
-        const sourceChannel = ccs[0]!
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const adapterKey = `slack:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('slack', cc, adapterKey)
+      if (ccsWithTelegram.length > 0) {
+        const withTelegramCreds = ccsWithTelegram
+          .map(cc => ({
+            cc,
+            token: resolved.get(cc.name)?.telegramBotToken,
+          }))
+          .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
+            Boolean(entry.token)
+          )
+          .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
+        const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
+        for (const entry of withTelegramCreds) {
+          const current = groupsByToken.get(entry.token) ?? []
+          current.push(entry.cc)
+          groupsByToken.set(entry.token, current)
         }
-        this.defaultAdapterKeyByChannelType.set(
-          'slack',
-          this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
-        )
-        const slackVerificationClient = this.rpcClient.confirmSlackLinkSession
-          ? {
-              confirmSlackLinkSession: (
-                params: Parameters<RPCClient['confirmSlackLinkSession']>[0]
-              ) => this.rpcClient.confirmSlackLinkSession!(params),
-            }
-          : null
-        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter(slackVerificationClient)
-        await adapter.connect({
-          slackBotToken,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
-      }
-    }
-
-    if (ccsWithTeams.length > 0) {
-      const withTeamsCreds = ccsWithTeams
-        .map(cc => ({
-          cc,
-          appId: cc.spec.teamsSettings?.appId?.trim(),
-          tenantId: cc.spec.teamsSettings?.tenantId?.trim(),
-          password: resolved.get(cc.name)?.teamsAppPassword,
-        }))
-        .filter(
-          (
-            entry
-          ): entry is {
-            cc: CommunicationChannelCRD
-            appId: string
-            tenantId: string
-            password: string
-          } => Boolean(entry.appId && entry.tenantId && entry.password)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByCredential = new Map<string, typeof withTeamsCreds>()
-      for (const entry of withTeamsCreds) {
-        const key = `${entry.tenantId}\0${entry.appId}\0${entry.password}`
-        const current = groupsByCredential.get(key) ?? []
-        current.push(entry)
-        groupsByCredential.set(key, current)
-      }
-      const teamsCredentialGroups = [...groupsByCredential.values()]
-      if (teamsCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${teamsCredentialGroups.length} Teams adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const entries of teamsCredentialGroups) {
-        const source = entries[0]!
-        const ccs = entries.map(entry => entry.cc)
-        const sourceChannel = source.cc
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const serviceUrls = new Map<string, string>()
-        for (const cc of ccs) {
-          for (const group of cc.spec.teams ?? []) {
-            const conversationId = group.channelId?.trim()
-            const serviceUrl = group.serviceUrl?.trim()
-            if (conversationId && serviceUrl) serviceUrls.set(conversationId, serviceUrl)
+        const telegramCredentialGroups = [...groupsByToken.entries()]
+        if (telegramCredentialGroups.length > 1) {
+          console.log(
+            `[Main] Initializing ${telegramCredentialGroups.length} Telegram adapters from CommunicationChannel credentials`
+          )
+        }
+        for (const [telegramBotToken, ccs] of telegramCredentialGroups) {
+          const sourceChannel = ccs[0]!
+          const providerTargets = ccs
+            .map(cc => providerTargetFromChannel(cc))
+            .filter((target): target is ProviderTargetIdentity => target !== null)
+          const adapterKey = `telegram:${sourceChannel.namespace}/${sourceChannel.name}`
+          for (const cc of ccs) {
+            this.bindAdapterToCommunicationChannel('telegram', cc, adapterKey)
           }
+          this.defaultAdapterKeyByChannelType.set(
+            'telegram',
+            this.defaultAdapterKeyByChannelType.get('telegram') ?? adapterKey
+          )
+          const adapter = this.adapters.get(adapterKey) ?? new TelegramAdapter(this.rpcClient)
+          await adapter.connect({
+            telegramBotToken,
+            providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
+            providerTargets,
+          })
+          this.adapters.set(adapterKey, adapter)
         }
-        const adapterKey = `teams:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('teams', cc, adapterKey)
+      }
+
+      if (ccsWithEmail.length > 0) {
+        const { creds } = pickToken(ccsWithEmail, 'email', r => r.emailUsername)
+        if (creds?.emailUsername && creds?.emailPassword) {
+          const adapter = this.adapters.get('email') ?? new EmailAdapter()
+          await adapter.connect({
+            emailUsername: creds.emailUsername,
+            emailPassword: creds.emailPassword,
+          })
+          this.adapters.set('email', adapter)
+          for (const cc of ccsWithEmail) {
+            this.bindAdapterToCommunicationChannel('email', cc, 'email')
+          }
+          this.defaultAdapterKeyByChannelType.set('email', 'email')
         }
-        this.defaultAdapterKeyByChannelType.set(
-          'teams',
-          this.defaultAdapterKeyByChannelType.get('teams') ?? adapterKey
+      }
+
+      if (ccsWithSlack.length > 0) {
+        const withSlackCreds = ccsWithSlack
+          .map(cc => ({
+            cc,
+            token: resolved.get(cc.name)?.slackBotToken,
+          }))
+          .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
+            Boolean(entry.token)
+          )
+          .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
+        const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
+        for (const entry of withSlackCreds) {
+          const current = groupsByToken.get(entry.token) ?? []
+          current.push(entry.cc)
+          groupsByToken.set(entry.token, current)
+        }
+        const slackCredentialGroups = [...groupsByToken.entries()]
+        if (slackCredentialGroups.length > 1) {
+          console.log(
+            `[Main] Initializing ${slackCredentialGroups.length} Slack adapters from CommunicationChannel credentials`
+          )
+        }
+        for (const [slackBotToken, ccs] of slackCredentialGroups) {
+          const sourceChannel = ccs[0]!
+          const providerTargets = ccs
+            .map(cc => providerTargetFromChannel(cc))
+            .filter((target): target is ProviderTargetIdentity => target !== null)
+          const adapterKey = `slack:${sourceChannel.namespace}/${sourceChannel.name}`
+          for (const cc of ccs) {
+            this.bindAdapterToCommunicationChannel('slack', cc, adapterKey)
+          }
+          this.defaultAdapterKeyByChannelType.set(
+            'slack',
+            this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
+          )
+          const slackVerificationClient = this.rpcClient.confirmSlackLinkSession
+            ? {
+                confirmSlackLinkSession: (
+                  params: Parameters<RPCClient['confirmSlackLinkSession']>[0]
+                ) => this.rpcClient.confirmSlackLinkSession!(params),
+              }
+            : null
+          const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter(slackVerificationClient)
+          await adapter.connect({
+            slackBotToken,
+            providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
+            providerTargets,
+          })
+          this.adapters.set(adapterKey, adapter)
+        }
+      }
+
+      if (ccsWithTeams.length > 0) {
+        const withTeamsCreds = ccsWithTeams
+          .map(cc => ({
+            cc,
+            appId: cc.spec.teamsSettings?.appId?.trim(),
+            tenantId: cc.spec.teamsSettings?.tenantId?.trim(),
+            password: resolved.get(cc.name)?.teamsAppPassword,
+          }))
+          .filter(
+            (
+              entry
+            ): entry is {
+              cc: CommunicationChannelCRD
+              appId: string
+              tenantId: string
+              password: string
+            } => Boolean(entry.appId && entry.tenantId && entry.password)
+          )
+          .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
+        const groupsByCredential = new Map<string, typeof withTeamsCreds>()
+        for (const entry of withTeamsCreds) {
+          const key = `${entry.tenantId}\0${entry.appId}\0${entry.password}`
+          const current = groupsByCredential.get(key) ?? []
+          current.push(entry)
+          groupsByCredential.set(key, current)
+        }
+        const teamsCredentialGroups = [...groupsByCredential.values()]
+        if (teamsCredentialGroups.length > 1) {
+          console.log(
+            `[Main] Initializing ${teamsCredentialGroups.length} Teams adapters from CommunicationChannel credentials`
+          )
+        }
+        for (const entries of teamsCredentialGroups) {
+          const source = entries[0]!
+          const ccs = entries.map(entry => entry.cc)
+          const sourceChannel = source.cc
+          const providerTargets = ccs
+            .map(cc => providerTargetFromChannel(cc))
+            .filter((target): target is ProviderTargetIdentity => target !== null)
+          const serviceUrls = new Map<string, string>()
+          for (const cc of ccs) {
+            for (const group of cc.spec.teams ?? []) {
+              const conversationId = group.channelId?.trim()
+              const serviceUrl = group.serviceUrl?.trim()
+              if (conversationId && serviceUrl) serviceUrls.set(conversationId, serviceUrl)
+            }
+          }
+          const adapterKey = `teams:${sourceChannel.namespace}/${sourceChannel.name}`
+          for (const cc of ccs) {
+            this.bindAdapterToCommunicationChannel('teams', cc, adapterKey)
+          }
+          this.defaultAdapterKeyByChannelType.set(
+            'teams',
+            this.defaultAdapterKeyByChannelType.get('teams') ?? adapterKey
+          )
+          const adapter = this.adapters.get(adapterKey) ?? new TeamsAdapter()
+          await adapter.connect({
+            teamsAppId: source.appId,
+            teamsTenantId: source.tenantId,
+            teamsAppPassword: source.password,
+            teamsServiceUrlsByConversationId: serviceUrls,
+            providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
+            providerTargets,
+          })
+          this.adapters.set(adapterKey, adapter)
+        }
+      }
+
+      if (this.adapters.size === 0) {
+        console.warn(
+          '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
         )
-        const adapter = this.adapters.get(adapterKey) ?? new TeamsAdapter()
-        await adapter.connect({
-          teamsAppId: source.appId,
-          teamsTenantId: source.tenantId,
-          teamsAppPassword: source.password,
-          teamsServiceUrlsByConversationId: serviceUrls,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
+        return
+      }
+
+      console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
+    } finally {
+      if (this.notificationPollTargetsGeneration === generation) {
+        this.notificationPollTargets = buildNotificationPollTargets(
+          this.channels,
+          (medium, channelRef) => this.adapterForCommunicationChannelRef(medium, channelRef)
+        )
       }
     }
-
-    if (this.adapters.size === 0) {
-      console.warn(
-        '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
-      )
-      return
-    }
-
-    console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
   }
 
   /**
    * Shutdown all channel adapters.
    */
   async shutdownAdapters(): Promise<void> {
+    // One synchronous step before any await: an in-flight poll stops at its
+    // next target, and an initializeAdapters run that started earlier installs
+    // no targets.
+    this.notificationPollTargetsGeneration += 1
+    this.notificationPollTargets = []
     console.log('[Main] Shutting down channel adapters...')
 
     await Promise.all([...new Set(this.adapters.values())].map(adapter => adapter.disconnect()))
@@ -1286,7 +1335,8 @@ export class ChannelReader {
    * belongs to another channel: it would send with another channel's bot, and a
    * Slack workflow approval claim, which takes its workspace from the adapter
    * that polls it, would claim with another channel's workspace. Each caller
-   * makes a miss loud (a skipped poll group, a 503 handoff, a warning).
+   * makes a miss loud (an exclusion line when the poll targets are built, a
+   * 503 handoff, a warning).
    */
   private adapterForCommunicationChannelRef(
     channelType: ChannelType,
