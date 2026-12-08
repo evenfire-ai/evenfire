@@ -572,6 +572,26 @@ function hostContainerSecurityContext(): k8s.V1SecurityContext {
     seccompProfile: { type: 'RuntimeDefault' },
   }
 }
+
+/**
+ * Without a base the Host template stays byte-identical, so removing the
+ * ConfigMap key does not leave a stray variable behind. The flag only travels
+ * with a base: on its own it has nothing to unlock.
+ */
+export function mcpHostProfileUiEnv(source: {
+  mcpHostProfileUiBaseUrl: string | undefined
+  mcpHostAllowLoopbackProfileUi: boolean
+}): k8s.V1EnvVar[] {
+  if (!source.mcpHostProfileUiBaseUrl) return []
+  const env: k8s.V1EnvVar[] = [
+    { name: 'MCP_HOST_PROFILE_UI_BASE_URL', value: source.mcpHostProfileUiBaseUrl },
+  ]
+  if (source.mcpHostAllowLoopbackProfileUi) {
+    env.push({ name: 'MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI', value: 'true' })
+  }
+  return env
+}
+
 const log = hccLogger.child({ module: 'host-reconciler' })
 
 function throwCleanupFailures(failures: unknown[], message: string): void {
@@ -3828,6 +3848,7 @@ export class HostReconciler {
         value: MCP_HOST_RUNTIME_AUTH_STATE_PATH,
       },
       { name: 'MCP_HOST_GATEWAY_URL', value: config.mcpHostGatewayUrl },
+      ...mcpHostProfileUiEnv(config),
     ]
     // mcp-host refuses to construct the grok-subscription provider unless this
     // switch is on. Emit it only when this Host's Grok projection mints

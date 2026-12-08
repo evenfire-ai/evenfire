@@ -2,11 +2,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ChatLinkActivationContext } from '@contexts/ChatLinkActivationContext'
 import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react'
+import { buildGfsResourceWebLink } from '@clerum/desktop-app-links'
 import { useNavigationController } from '@hooks/domain/useNavigationController'
 import { createChatLinkActivation } from '@lib/chatLinkActivation'
 import { activeWorkspaceTab } from '@lib/workspaceTabs'
 import { resolveResource, resolvedDirectory } from '@/gfs/__fixtures__/gfsProducerFixtures'
-import { buildLoadedChatSemanticModels } from '../../../lib/chatMessageSemantics'
+import {
+  buildLoadedChatSemanticModels,
+  canonicalChatLinkHref,
+} from '../../../lib/chatMessageSemantics'
 import type { AgentChatMessage } from '../../../uiTypes'
 import { ChatThread } from '../ChatThread'
 
@@ -77,6 +81,7 @@ vi.mock('@components/MessageArtifactActions', () => ({
 }))
 
 const REPORTED_GFS_HREF = 'gfs://main/859df99de46b407bb0ec4b0f7cb424a5'
+const SHARE_LINK = buildGfsResourceWebLink('https://drive.example/', REPORTED_GFS_HREF)
 
 function renderThread(thread: Array<{ role: 'user' | 'assistant'; content: string }>) {
   messages = thread.map((entry, index) => ({
@@ -237,7 +242,7 @@ describe('ChatThread link activation with the real core (S-4)', () => {
     delete (window as { clerum?: unknown }).clerum
   })
 
-  it('opens the resolved folder in Files even when the chat unmounts before the resolve settles', async () => {
+  async function mountRealCore() {
     const resource = await resolveResource(resolvedDirectory('dir0', 'Folder 0'))
     let settleResolve!: () => void
     const resolveForNavigation = vi.fn(
@@ -246,6 +251,7 @@ describe('ChatThread link activation with the real core (S-4)', () => {
           settleResolve = () => resolve({ status: 'resolved', resource })
         })
     )
+    const openUrl = vi.fn(async (_url: string) => {})
     let userNavigationGeneration = 0
     Object.defineProperty(window, 'clerum', {
       configurable: true,
@@ -255,7 +261,7 @@ describe('ChatThread link activation with the real core (S-4)', () => {
           getUserNavigationGeneration: () => userNavigationGeneration,
           resolveForNavigation,
         },
-        app: { openUrl: vi.fn(async () => {}) },
+        app: { openUrl },
         sandboxUi: { setVisible: vi.fn() },
       } as unknown as Window['clerum'],
     })
@@ -270,6 +276,20 @@ describe('ChatThread link activation with the real core (S-4)', () => {
       resolveForNavigation: uri => window.clerum.gfs.resolveForNavigation(uri),
       openUrl: url => window.clerum.app.openUrl(url),
     })
+    return {
+      resource,
+      resolveForNavigation,
+      openUrl,
+      nav,
+      pushToast,
+      activate,
+      settle: () => settleResolve(),
+    }
+  }
+
+  it('opens the resolved folder in Files even when the chat unmounts before the resolve settles', async () => {
+    const { resource, resolveForNavigation, nav, pushToast, activate, settle } =
+      await mountRealCore()
     messages = [
       { id: 'a-0', role: 'assistant', content: `[folder](${REPORTED_GFS_HREF})`, timestamp: 1 },
     ]
@@ -285,11 +305,61 @@ describe('ChatThread link activation with the real core (S-4)', () => {
     thread.unmount()
     expect(screen.queryByRole('link', { name: 'folder' })).toBeNull()
 
-    await act(async () => settleResolve())
+    await act(async () => settle())
 
     const active = activeWorkspaceTab(nav.result.current.workspaceTabs)
     expect(active?.kind).toBe('files')
     expect(active?.files?.path).toBe(resource.gfsUri)
     expect(pushToast).not.toHaveBeenCalled()
+  })
+
+  function renderAssistantLink(activate: (href: string) => Promise<void>, href: string) {
+    messages = [{ id: 'a-0', role: 'assistant', content: `[shared](${href})`, timestamp: 1 }]
+    groupedMessages = [{ role: 'assistant', items: messages }]
+    render(
+      <ChatLinkActivationContext.Provider value={activate}>
+        <ChatThread />
+      </ChatLinkActivationContext.Provider>
+    )
+  }
+
+  it.each([
+    ['as built', SHARE_LINK],
+    ['with an upper-case host', SHARE_LINK.replace('drive.example', 'DRIVE.EXAMPLE')],
+    ['with an explicit :443 port', SHARE_LINK.replace('drive.example/', 'drive.example:443/')],
+    ['with an IDN host', SHARE_LINK.replace('drive.example', 'bücher.example')],
+    [
+      'over http from another origin',
+      SHARE_LINK.replace('https://drive.example/', 'http://elsewhere.test/'),
+    ],
+    [
+      'with an upper-case resource id',
+      SHARE_LINK.replace(/[0-9a-f]{32}/, rid => rid.toUpperCase()),
+    ],
+  ])('opens an EvenDrive share link %s in Files, not the browser', async (_, href) => {
+    const { resource, resolveForNavigation, openUrl, nav, pushToast, activate, settle } =
+      await mountRealCore()
+    renderAssistantLink(activate, href)
+
+    expect(fireEvent.click(screen.getByRole('link', { name: 'shared' }))).toBe(false)
+    expect(resolveForNavigation.mock.calls).toEqual([[REPORTED_GFS_HREF]])
+    await act(async () => settle())
+
+    const active = activeWorkspaceTab(nav.result.current.workspaceTabs)
+    expect(active?.kind).toBe('files')
+    expect(active?.files?.path).toBe(resource.gfsUri)
+    expect(openUrl).not.toHaveBeenCalled()
+    expect(pushToast).not.toHaveBeenCalled()
+  })
+
+  it('hands a share link the parser refuses to the browser as rendered', async () => {
+    const { resolveForNavigation, openUrl, activate } = await mountRealCore()
+    const href = `${SHARE_LINK}&ref=chat`
+    renderAssistantLink(activate, href)
+
+    expect(fireEvent.click(screen.getByRole('link', { name: 'shared' }))).toBe(false)
+    await act(async () => {})
+    expect(openUrl.mock.calls).toEqual([[canonicalChatLinkHref(href)]])
+    expect(resolveForNavigation).not.toHaveBeenCalled()
   })
 })

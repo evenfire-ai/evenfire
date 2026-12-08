@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { pathToFileURL } from 'node:url'
 
@@ -138,7 +139,21 @@ export function createApprovedToolsFixture({ catalogSize = 83, runId = randomUUI
   return server
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+// Node resolves symlinks in import.meta.url but not in argv[1]. Comparing with
+// the real path of argv[1] keeps a symlinked invocation from silently doing
+// nothing and exiting 0.
+function invokedAsMain() {
+  if (!process.argv[1]) return false
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href
+  } catch (error) {
+    // argv[1] is not a file (node -e, stdin): this module was imported, not run.
+    if (error.code === 'ENOENT') return false
+    throw error
+  }
+}
+
+if (invokedAsMain()) {
   const port = Number(process.env.PORT ?? 8080)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('PORT must be 1..65535')
   const server = createApprovedToolsFixture({

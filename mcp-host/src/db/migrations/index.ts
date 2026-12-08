@@ -17,6 +17,8 @@ import * as pendingApprovalAuthorizationScope from './016-pending-approval-autho
 import * as sessionParentIndex from './017-session-parent-index'
 import * as sessionDeniedTools from './018-session-denied-tools'
 import * as sessionsApprovalMode from './019-sessions-approval-mode'
+import * as conversationAttachments from './020-conversation-attachments'
+import * as clearCancelledEndStamps from './021-clear-cancelled-end-stamps'
 import * as sessionCatalogOutbox from './020-session-catalog-outbox'
 
 /**
@@ -48,5 +50,7 @@ export const migrations: Array<{
   sessionParentIndex,
   sessionDeniedTools,
   sessionsApprovalMode,
+  conversationAttachments,
+  clearCancelledEndStamps,
   sessionCatalogOutbox,
 ]

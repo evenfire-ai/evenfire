@@ -4,6 +4,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { buildGfsResourceWebLink } from '@clerum/desktop-app-links'
 import { GFS_FILE_UPLOAD_PROTOCOL_MAX_BYTES } from '@constants/gfsFileUpload'
 import { desktopQueryKeys } from '@hooks/domain/queryKeys'
@@ -33,6 +35,13 @@ import {
 import { createPointerDriver } from '../../__tests__/__fixtures__/pointerDriver'
 import { expectUnavailable, isMenuItemEnabled } from '../../test/gfsMenuItemState'
 import { FilesPage } from '../FilesPage'
+
+const desktopStyles = readFileSync(resolve(__dirname, '../../styles.css'), 'utf8')
+
+function desktopCssRule(selector: string) {
+  const match = desktopStyles.match(new RegExp(`${selector}\\s*\\{([^}]*)\\}`))
+  return match?.[1] ?? ''
+}
 
 const hookMock = vi.hoisted(() => ({
   useGfsBrowserController: vi.fn(),
@@ -248,6 +257,10 @@ function renderFilesPage(
       />
     </QueryClientProvider>
   )
+}
+
+function zipProgressNotification() {
+  return document.querySelector('.toast-stack--bottom .toast')
 }
 
 function uploadInput(): HTMLInputElement {
@@ -4772,8 +4785,8 @@ describe('FilesPage', () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'Download as zip' }))
     })
 
-    // The job is in flight with a visible status strip before anything saved.
-    expect(screen.getByTestId('gfs-zip-progress').getAttribute('role')).toBe('status')
+    // The job is in flight with a visible status notification before anything saved.
+    expect(zipProgressNotification()?.getAttribute('role')).toBe('status')
     // Walk the throttled listing + download (500 ms of spacing per request).
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5_000)
@@ -4781,11 +4794,12 @@ describe('FilesPage', () => {
     await act(async () => {
       await Promise.resolve()
     })
-    expect(screen.queryByTestId('gfs-zip-progress')).toBeNull()
+    expect(zipProgressNotification()).toBeNull()
 
     expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined, {
-      signal: expect.any(AbortSignal),
+      subscribeAbort: expect.any(Function),
     })
+    expect(listChildren.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     // The payload never reaches the renderer: the walk hands the main
     // process a name and a URI, and the main process does the transfer.
     expect(zipStream.appendFromUri).toHaveBeenCalledWith(
@@ -4794,9 +4808,10 @@ describe('FilesPage', () => {
       'gfs://main/doc-1',
       {
         maxBytes: 512 * 1024 * 1024,
-        signal: expect.any(AbortSignal),
+        subscribeAbort: expect.any(Function),
       }
     )
+    expect(zipStream.appendFromUri.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     // The streamed save path: the entry reached the main-process writer and
     // finish saved the archive — no renderer anchor download for zips.
     expect(appendedNames).toEqual(['Assets/plan.md'])
@@ -4809,6 +4824,105 @@ describe('FilesPage', () => {
       'warn',
       expect.anything()
     )
+  })
+
+  it('keeps folder ZIP progress in one fixed notification while active', async () => {
+    vi.useFakeTimers()
+    let resolveAppend!: (result: { name: string; bytes: number }) => void
+    const appendResult = new Promise<{ name: string; bytes: number }>(resolve => {
+      resolveAppend = resolve
+    })
+    const firstPage = listChildrenPage([
+      childView('doc-1', 'plan.md', 'file', {
+        parentResourceId: 'folder-1',
+        path: '/Assets/plan.md',
+      }),
+    ])
+    let resolveListing!: (page: typeof firstPage) => void
+    const listingResult = new Promise<typeof firstPage>(resolve => {
+      resolveListing = resolve
+    })
+    const listChildren = vi.fn(() => listingResult)
+    const pushToast = vi.fn()
+    const zipStream = {
+      start: vi.fn(async () => ({ jobId: 'job-1' })),
+      appendFromUri: vi.fn(async () => appendResult),
+      finish: vi.fn(async () => ({ saved: true, filePath: '/saved/Assets.zip', entryCount: 1 })),
+      abort: vi.fn(async () => ({ aborted: true })),
+    }
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: { gfs: { listChildren, zipStream } },
+    })
+    hookMock.useGfsBrowserController.mockReturnValue({
+      ...baseController(),
+      accessibleResources: [
+        {
+          resourceId: 'folder-1',
+          rid: 'folder-1',
+          gfsUri: 'gfs://main/folder-1',
+          drive: 'main',
+          parentResourceId: null,
+          name: 'Assets',
+          kind: 'directory',
+          path: '/Assets',
+          version: 0,
+          bytes: 0,
+          sources: ['grant'],
+          permissions: ['read'],
+          coversDescendants: false,
+        },
+      ],
+    })
+
+    const rendered = renderFilesPage(pushToast)
+    const driveContent = rendered.container.querySelector('.da-gfs-drive')
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Options for Assets' }))
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Download as zip' }))
+    })
+
+    const initialNotification = zipProgressNotification() as HTMLElement | null
+    expect(initialNotification).not.toBeNull()
+    expect(initialNotification?.textContent).toContain(
+      'Preparing Assets.zip — reading folder contents…'
+    )
+    const notificationStack = initialNotification?.closest('.toast-stack') as HTMLElement | null
+    expect(notificationStack).not.toBeNull()
+    expect(notificationStack?.classList.contains('toast-stack--bottom')).toBe(true)
+    expect(desktopCssRule('.toast-stack')).toContain('position: fixed')
+    expect(desktopCssRule('.toast-stack--bottom')).toContain('top: auto')
+    expect(desktopCssRule('.toast-stack--bottom')).toContain('bottom: var(--space-3)')
+    expect(screen.getByRole('button', { name: 'Stop preparing zip' })).toBeTruthy()
+
+    await act(async () => {
+      resolveListing(firstPage)
+      await vi.advanceTimersByTimeAsync(5_000)
+    })
+    const updatedNotification = zipProgressNotification() as HTMLElement | null
+    expect(updatedNotification).toBe(initialNotification)
+    expect(updatedNotification?.textContent).toContain('downloading 1 of 1 file')
+    expect(zipProgressNotification()).toBe(initialNotification)
+
+    // It remains visible beyond the ordinary toast lifetime while the stream is pending.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(12_000)
+    })
+    expect(zipProgressNotification()).toBe(initialNotification)
+    expect(screen.getByRole('button', { name: 'Options for Assets' })).toBeTruthy()
+    expect(driveContent).not.toBeNull()
+
+    await act(async () => {
+      resolveAppend({ name: 'Assets/plan.md', bytes: 4 })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    expect(zipProgressNotification()).toBeNull()
+    expect(pushToast).toHaveBeenCalledTimes(1)
+    expect(pushToast).toHaveBeenCalledWith('Downloaded Assets.zip (1 file)', 'success')
   })
 
   it('refuses a folder zip over the size limit with a clear message and saves nothing', async () => {
@@ -4861,7 +4975,7 @@ describe('FilesPage', () => {
     await act(async () => {
       await Promise.resolve()
     })
-    expect(screen.queryByTestId('gfs-zip-progress')).toBeNull()
+    expect(zipProgressNotification()).toBeNull()
 
     expect(appendFromUri).not.toHaveBeenCalled()
     expect(click).not.toHaveBeenCalled()
@@ -4913,17 +5027,18 @@ describe('FilesPage', () => {
     await act(async () => {
       await Promise.resolve()
     })
-    expect(screen.queryByTestId('gfs-zip-progress')).toBeNull()
+    expect(zipProgressNotification()).toBeNull()
 
     expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined, {
-      signal: expect.any(AbortSignal),
+      subscribeAbort: expect.any(Function),
     })
+    expect(listChildren.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     expect(appendFromUri).not.toHaveBeenCalled()
     expect(click).not.toHaveBeenCalled()
     expect(pushToast).toHaveBeenCalledWith('"Empty" has no downloadable files.', 'info')
   })
 
-  it('stops a running folder zip from the progress strip without saving (M3)', async () => {
+  it('stops a running folder zip from its progress notification without saving (M3)', async () => {
     vi.useFakeTimers()
     const listChildren = vi.fn(async () =>
       listChildrenPage([
@@ -4975,7 +5090,7 @@ describe('FilesPage', () => {
 
     // The job is live with a visible stop affordance; use it before the
     // throttled download slot frees, so nothing reaches the save path.
-    expect(screen.getByTestId('gfs-zip-progress')).toBeTruthy()
+    expect(zipProgressNotification()).not.toBeNull()
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: 'Stop preparing zip' }))
       await Promise.resolve()
@@ -4987,7 +5102,7 @@ describe('FilesPage', () => {
       await Promise.resolve()
     })
 
-    expect(screen.queryByTestId('gfs-zip-progress')).toBeNull()
+    expect(zipProgressNotification()).toBeNull()
     expect(pushToast).toHaveBeenCalledWith('Stopped preparing Assets.zip.', 'info')
     expect(pushToast).not.toHaveBeenCalledWith(expect.stringContaining('Downloaded'), 'success')
     expect(click).not.toHaveBeenCalled()
@@ -5003,7 +5118,7 @@ describe('FilesPage', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'Download as zip' }))
     })
-    expect(screen.getByTestId('gfs-zip-progress')).toBeTruthy()
+    expect(zipProgressNotification()).not.toBeNull()
     expect(listChildren).toHaveBeenCalledTimes(2)
   })
 
@@ -5051,7 +5166,7 @@ describe('FilesPage', () => {
     await act(async () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'Download as zip' }))
     })
-    expect(screen.getByTestId('gfs-zip-progress')).toBeTruthy()
+    expect(zipProgressNotification()).not.toBeNull()
     expect(listChildren).toHaveBeenCalledTimes(1)
 
     // Navigating away: the unmount cleanup must stop the walk.
@@ -5176,7 +5291,7 @@ describe('FilesPage', () => {
       fireEvent.click(screen.getByRole('menuitem', { name: 'Download as zip' }))
       await Promise.resolve()
     })
-    expect(screen.getByTestId('gfs-zip-progress')).toBeTruthy()
+    expect(zipProgressNotification()).not.toBeNull()
 
     // A folder's children land while the walk is still running: the prefetch
     // effect re-runs, but must not spend the shared budget the walk holds.
@@ -5190,8 +5305,9 @@ describe('FilesPage', () => {
 
     expect(listChildren).toHaveBeenCalledTimes(1)
     expect(listChildren).toHaveBeenCalledWith('folder-1', 'main', undefined, {
-      signal: expect.any(AbortSignal),
+      subscribeAbort: expect.any(Function),
     })
+    expect(listChildren.mock.calls[0]?.[3]).not.toHaveProperty('signal')
     expect(listChildren).not.toHaveBeenCalledWith('folder-p', 'main', undefined)
   })
 

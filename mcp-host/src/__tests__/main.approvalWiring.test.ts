@@ -596,4 +596,50 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(handleApproval).toHaveBeenCalledTimes(1)
     expect(handleApproval).toHaveBeenCalledWith(USER, 'req-shell', false, 'rpc', HOST, 'command')
   })
+
+  it("TS-02 · answers 200 with the agent's { success: false, error } when the approval is not pending (approve and deny)", async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    await loaded.main.onHostChange(host({}))
+    const harness = await startServer(loaded)
+    const handleApproval = vi.spyOn(loaded.agent, 'handleApproval')
+    const handleDenial = vi.spyOn(loaded.agent, 'handleDenial')
+
+    const approveRes = await fetch(`${harness.baseUrl}/v1/runtime/approvals/approve`, {
+      method: 'POST',
+      headers: edgeHeaders(),
+      body: JSON.stringify({ requestId: 'req-ts02-missing' }),
+    })
+
+    expect(approveRes.status).toBe(200)
+    expect(await approveRes.json()).toEqual({
+      success: false,
+      error: 'No pending approval for request req-ts02-missing',
+      code: 'approval_not_pending',
+    })
+    expect(handleApproval).toHaveBeenCalledTimes(1)
+    expect(handleApproval).toHaveBeenCalledWith(
+      USER,
+      'req-ts02-missing',
+      false,
+      'rpc',
+      HOST,
+      undefined
+    )
+
+    const denyRes = await fetch(`${harness.baseUrl}/v1/runtime/approvals/deny`, {
+      method: 'POST',
+      headers: edgeHeaders(),
+      body: JSON.stringify({ requestId: 'req-ts02-missing' }),
+    })
+
+    expect(denyRes.status).toBe(200)
+    expect(await denyRes.json()).toEqual({
+      success: false,
+      error: 'No pending approval for request req-ts02-missing',
+      code: 'approval_not_pending',
+    })
+    expect(handleDenial).toHaveBeenCalledTimes(1)
+    expect(handleDenial).toHaveBeenCalledWith(USER, 'req-ts02-missing', 'rpc', HOST)
+  })
 })
