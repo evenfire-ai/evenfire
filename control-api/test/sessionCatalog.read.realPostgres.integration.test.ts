@@ -460,6 +460,31 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         { numRuns: 25 }
       )
     })
+
+    // The generator rarely puts two Hosts on the same ms at a page break, so
+    // the host_ref tiebreak of the keyset is pinned by its own scenario: the
+    // break falls between two Hosts whose rows share the ms and the chat id.
+    it('a page break between two Hosts on the same ms keeps the row of the later Host', async () => {
+      const userId = await db.seedUser()
+      const [first, second] = [newHostRef(), newHostRef()].sort(codePointOrder)
+      for (const hostRef of [first, second]) {
+        await grantUserAgent(db.admin, userId, hostRef)
+        await ingest(hostRef, [
+          upsertEvent(
+            1,
+            session({ userId, hostRef, chatId: 'c', lastActivityAtMs: 1_700_000_000_000 })
+          ),
+        ])
+      }
+
+      const page = await readPage(db.runtime, { userId, limit: 1 })
+      expect(keys(page.items)).toEqual([`${first}/c`])
+      expect(page.nextCursor).toBeDefined()
+      expect(keys(await readAll(db.runtime, { userId, limit: 1 }))).toEqual([
+        `${first}/c`,
+        `${second}/c`,
+      ])
+    })
   })
 
   describe('C8 hide', () => {
