@@ -1164,6 +1164,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             ended_at: op.endedAt,
             end_reason: op.endReason,
           })
+          enqueueCatalogUpsert(s, target.id)
           return { ended: true, sessionId: target.id }
         })
         return tx.immediate()
