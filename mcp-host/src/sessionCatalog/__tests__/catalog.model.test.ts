@@ -883,6 +883,12 @@ class CatalogSystem {
   }
 }
 
+const CONNECT_AT_REST: readonly Action[] = [
+  { t: 'open', user: 0, chat: 0, rpc: true },
+  { t: 'start', i: 0 },
+  { t: 'suspendConnect', i: 0 },
+]
+
 class Step implements fc.AsyncCommand<Reference, CatalogSystem> {
   constructor(readonly action: Action) {}
   check(): boolean {
@@ -1007,6 +1013,16 @@ describe('session catalog A6 oracle', () => {
       ),
       {
         numRuns: RUNS,
+        // A pendingConnect left at rest needs a connect suspension that no
+        // later step resolves, which random runs reach only now and then; the
+        // example reaches it in every run so the S12 coverage check below is
+        // deterministic while the random runs keep exploring.
+        examples: [
+          [
+            fc.sample(fc.scheduler(), { seed: 1, numRuns: 1 })[0]!,
+            CONNECT_AT_REST.map(action => new Step(action)),
+          ],
+        ],
         // Replays a reported failure: SESSION_CATALOG_ORACLE_SEED=<seed>.
         ...(process.env.SESSION_CATALOG_ORACLE_SEED
           ? { seed: Number(process.env.SESSION_CATALOG_ORACLE_SEED) }
