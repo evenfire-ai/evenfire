@@ -331,12 +331,47 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       return { ...ctx, clickIndex, tabsBefore }
     }
 
-    it('S-10c: B selected, A held, B newest; the access check of A passes → X stays A/X', async () => {
+    /**
+     * The state at rest is either the known defect (B selected over a blank of B
+     * that was opened as the active tab) or the fixed one (X active, A selected,
+     * no blank). Any third outcome is a regression, not the defect.
+     */
+    function s10cOutcome(ctx: Awaited<ReturnType<typeof runS10cToRest>>) {
+      const final = latest()
+      const blanks = blankTabsCreatedSince(recorder, ctx.clickIndex, ctx.tabsBefore)
+      if (final.selectedAgent === A && final.activeTabId === ctx.xTabId && blanks.length === 0) {
+        return 'fixed'
+      }
+      const activeOpenedAsBlankOfB = recorder.timeline
+        .slice(ctx.clickIndex)
+        .some(
+          s =>
+            s.activeTabId === final.activeTabId &&
+            tabEntry(s, s.activeTabId) === `${s.activeTabId}:chat(${B}/BLANK)`
+        )
+      const onlyBlankIsTheActiveOfB =
+        blanks.length === 1 && blanks[0] === `${final.activeTabId}:chat(${B}/BLANK)`
+      if (final.selectedAgent === B && activeOpenedAsBlankOfB && onlyBlankIsTheActiveOfB) {
+        return 'defect-1749'
+      }
+      return `other: ${JSON.stringify({
+        selectedAgent: final.selectedAgent,
+        activeTabId: final.activeTabId,
+        activeChatId: final.activeChatId,
+        blanks,
+      })}`
+    }
+
+    it('S-10c: B selected, A held, B newest; the access check of A passes → X stays A/X and the rest is the #1749 defect or its fix', async () => {
       const ctx = await runS10cToRest()
+      const outcome = s10cOutcome(ctx)
       expectState(
         'S-10c',
-        { xTabStaysAX: xTabStaysAXSince(ctx.xTabId, ctx.clickIndex) },
-        { xTabStaysAX: true }
+        {
+          xTabStaysAX: xTabStaysAXSince(ctx.xTabId, ctx.clickIndex),
+          knownOutcome: outcome === 'fixed' || outcome === 'defect-1749' ? 'known' : outcome,
+        },
+        { xTabStaysAX: true, knownOutcome: 'known' }
       )
     })
 
