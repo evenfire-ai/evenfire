@@ -250,7 +250,7 @@ local key data.
 - `CONTROL_API_ADMIN_JWT_PRIVATE_KEY`: RSA private key used to sign `control-ui` admin JWTs (RS256).
 - `CONTROL_API_ADMIN_JWT_ISSUER`: expected `iss` for admin JWT signing and verification.
 - `CONTROL_API_ADMIN_JWT_AUDIENCE`: expected `aud` for admin JWTs (`control-ui`).
-- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds.
+- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds (default 604800, seven days).
 - `CONTROL_API_ADMIN_AUTH_MAX_FAILURES`: failed login attempts before temporary account lock.
 - `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`: account lock duration after too many failed attempts.
 - `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME`: bootstrap admin username inserted/updated at startup.
