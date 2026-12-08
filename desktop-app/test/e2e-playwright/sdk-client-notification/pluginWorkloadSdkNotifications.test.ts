@@ -57,6 +57,19 @@ const TELEGRAM_BINDING: TelegramMediumBinding = {
   providerChannelId: TELEGRAM_PROVIDER_USER_ID,
 }
 
+// Second seeded E2E user, resolved the same way as the cross-user delivery
+// suite (evenfireSandboxUiCrossUserDelivery.test.ts) so both suites address
+// the same account.
+const SECOND_EMAIL = process.env.E2E_SECOND_USER_EMAIL || 'test2@clerum.io'
+
+// Private binding of the second user. Its id differs from
+// TELEGRAM_PROVIDER_USER_ID and TELEGRAM_CHAT_ID, so each user's Telegram
+// account and fake chat stay separate inside the one CommunicationChannel.
+const CONTROL_BINDING: TelegramMediumBinding = {
+  providerUserId: '654321',
+  providerChannelId: '654321',
+}
+
 test.describe('Plugin Workload SDK notifications', () => {
   test('positive: SDK workload calls the LLM and the user reads the notification in the Desktop bell', async () => {
     test.setTimeout(360_000)
@@ -263,6 +276,210 @@ test.describe('Plugin Workload SDK notifications', () => {
       }
       cleanupSdkWorkloadRecipe(recipeName)
       cleanupTelegramMediumBinding(TELEGRAM_BINDING)
+      removeTelegramCommunicationChannel()
+      restoreChannelReaderTelegramApiRoot()
+      removeFakeTelegramProvider()
+    }
+  })
+
+  test('negative: a user who has not opted in gets no Telegram delivery after the desktop grace window', async () => {
+    // Twice the single-recipe fallback test: this test logs in, enrolls, applies
+    // a recipe and waits for a notification once per user.
+    test.setTimeout(840_000)
+    const runId = Date.now().toString(36)
+    const recipeNameA = makeScopedSdkRecipeName(`optout-a-${runId}`)
+    const recipeNameB = makeScopedSdkRecipeName(`optout-b-${runId}`)
+    let userIdA = ''
+    let userTokenA = ''
+    let userIdB = ''
+    let notificationIdA = ''
+    let notificationIdB = ''
+
+    try {
+      await test.step('Precondition: one Telegram channel, user A not opted in, user B opted in', async () => {
+        await clearSession()
+        cleanupSdkWorkloadRecipe(recipeNameA)
+        cleanupSdkWorkloadRecipe(recipeNameB)
+        cleanupTelegramMediumBinding(TELEGRAM_BINDING)
+        cleanupTelegramMediumBinding(CONTROL_BINDING)
+        removeTelegramCommunicationChannel()
+
+        installFakeTelegramProvider()
+        configureChannelReaderTelegramApiRoot()
+        // One CommunicationChannel with both bindings: channel-reader claims for
+        // both chats in the same claim statement.
+        applyTelegramCommunicationChannel(HOST_REF, [
+          {
+            providerChannelId: TELEGRAM_BINDING.providerChannelId,
+            providerUserId: TELEGRAM_BINDING.providerUserId,
+          },
+          {
+            providerChannelId: CONTROL_BINDING.providerChannelId,
+            providerUserId: CONTROL_BINDING.providerUserId,
+          },
+        ])
+        waitForChannelReader(HOST_REF)
+        expectChannelReaderLoadedTelegram(HOST_REF)
+        await expect
+          .poll(() => fakeTelegramPollingCount(), {
+            timeout: 30_000,
+            intervals: [500, 1_000, 2_000],
+            message: 'channel-reader should be polling fake Telegram before fallback',
+          })
+          .toBeGreaterThan(0)
+
+        // User A, the user under test: no preferences row, so the SDK claim
+        // (unp.channel_fallback_enabled IS TRUE) excludes their deliveries.
+        const loginA = await loginAs(E2E_EMAIL)
+        userIdA = loginA.userId
+        userTokenA = loginA.userToken
+        expect(userIdA).toMatch(/^[0-9a-f-]{36}$/)
+        ensureUserCanAccessAgent(userIdA, HOST_REF)
+        resetUserNotificationPreferences(userIdA)
+        expect(storedChannelFallback(userIdA), 'user A has not opted in').toBe('')
+        purgeStaleSdkNotifications(userIdA)
+        // User A needs an active Telegram account in the channel allowlist:
+        // without it the claim's account join excludes the delivery and the
+        // negative assertions below would hold for the wrong reason.
+        await enrollTelegramMedium(userTokenA, userIdA, TELEGRAM_BINDING)
+        expect(workflowApprovalMediumAccountCount(TELEGRAM_BINDING)).toBe(1)
+
+        // User B, the control: opted in through the product PUT.
+        const loginB = await loginAs(SECOND_EMAIL)
+        userIdB = loginB.userId
+        expect(userIdB).toMatch(/^[0-9a-f-]{36}$/)
+        expect(userIdB).not.toBe(userIdA)
+        ensureUserCanAccessAgent(userIdB, HOST_REF)
+        resetUserNotificationPreferences(userIdB)
+        await enableChannelFallback(loginB.userToken, userIdB)
+        purgeStaleSdkNotifications(userIdB)
+        await enrollTelegramMedium(loginB.userToken, userIdB, CONTROL_BINDING)
+        expect(workflowApprovalMediumAccountCount(CONTROL_BINDING)).toBe(1)
+
+        applySdkWorkloadRecipe(recipeNameA, userIdA)
+        await createSdkWorkloadGrants(recipeNameA, userIdA)
+        applySdkWorkloadRecipe(recipeNameB, userIdB)
+        await createSdkWorkloadGrants(recipeNameB, userIdB)
+      })
+
+      await test.step('SDK workloads enqueue a notification for user A, then one for user B', async () => {
+        restartSdkCallerWorkload(recipeNameA)
+        notificationIdA = await waitForSdkCallerNotification(recipeNameA)
+        expect(fetchNotificationDeliveryRow(notificationIdA)).toMatchObject({
+          eventType: 'plugin_workload_sdk.notification',
+          status: 'queued',
+          userId: userIdA,
+          deliveredMedium: null,
+        })
+
+        // Restarted only after user A's notification is queued.
+        restartSdkCallerWorkload(recipeNameB)
+        notificationIdB = await waitForSdkCallerNotification(recipeNameB)
+        expect(fetchNotificationDeliveryRow(notificationIdB)).toMatchObject({
+          eventType: 'plugin_workload_sdk.notification',
+          status: 'queued',
+          userId: userIdB,
+          deliveredMedium: null,
+        })
+      })
+
+      await test.step('Grace windows elapse: the opted-in user B is delivered through Telegram', async () => {
+        expireNotificationGraceWindow(notificationIdA)
+        expireNotificationGraceWindow(notificationIdB)
+
+        // Liveness witness: channel-reader ran a claim statement after both
+        // grace windows had elapsed and delivered user B's notification to
+        // user B's chat.
+        await expect
+          .poll(
+            () =>
+              fakeTelegramSentMessages(CONTROL_BINDING.providerChannelId).some(message =>
+                message.text.includes(SDK_NOTIFICATION_BODY)
+              ),
+            {
+              timeout: 90_000,
+              intervals: [1_000, 2_000, 5_000],
+              message: "fake Telegram should receive the SDK notification body in user B's chat",
+            }
+          )
+          .toBe(true)
+        await waitForChannelReaderTerminalDelivery(notificationIdB, userIdB)
+        expect(fetchNotificationDeliveryRow(notificationIdB)).toMatchObject({
+          status: 'sent',
+          userId: userIdB,
+          deliveredMedium: 'telegram',
+        })
+      })
+
+      await test.step('The user who has not opted in gets no Telegram delivery', async () => {
+        // Both chats belong to one CommunicationChannel, so the claim statement
+        // that delivered user B's notification also evaluated user A's, whose
+        // grace window had already elapsed. It stays queued because the
+        // opt-in predicate excludes it.
+        expect(fetchNotificationDeliveryRow(notificationIdA)).toMatchObject({
+          status: 'queued',
+          userId: userIdA,
+          deliveredMedium: null,
+        })
+        expect(
+          fakeTelegramSentMessages(TELEGRAM_BINDING.providerChannelId).filter(message =>
+            message.text.includes(SDK_NOTIFICATION_BODY)
+          )
+        ).toHaveLength(0)
+      })
+
+      await test.step('After user A opts in, the same notification is delivered through Telegram', async () => {
+        // Only the opt-in changes: the account, the elapsed grace window and the
+        // unexpired delivery already held, so the opt-in predicate is what
+        // excluded the notification before.
+        await enableChannelFallback(userTokenA, userIdA)
+
+        await expect
+          .poll(
+            () =>
+              fakeTelegramSentMessages(TELEGRAM_BINDING.providerChannelId).some(message =>
+                message.text.includes(SDK_NOTIFICATION_BODY)
+              ),
+            {
+              timeout: 90_000,
+              intervals: [1_000, 2_000, 5_000],
+              message: "fake Telegram should receive the SDK notification body in user A's chat",
+            }
+          )
+          .toBe(true)
+        await waitForChannelReaderTerminalDelivery(notificationIdA, userIdA)
+        expect(fetchNotificationDeliveryRow(notificationIdA)).toMatchObject({
+          status: 'sent',
+          userId: userIdA,
+          deliveredMedium: 'telegram',
+        })
+      })
+    } finally {
+      // A failed run must leave no queued delivery for either user: once a user
+      // opts in, channel-reader would claim it and send it to the next run's
+      // fake inbox. Soft assertions record a failure without throwing, so they
+      // never replace an error of the test body and the cleanups below still
+      // run.
+      for (const userId of [userIdA, userIdB]) {
+        if (userId) {
+          expect
+            .soft(() => purgeStaleSdkNotifications(userId), 'purge queued SDK notifications')
+            .not.toThrow()
+          expect
+            .soft(() => resetUserNotificationPreferences(userId), 'reset notification preferences')
+            .not.toThrow()
+          expect
+            .soft(
+              () => expect(storedChannelFallback(userId)).toBe(''),
+              'the spec leaves no opted-in row'
+            )
+            .not.toThrow()
+        }
+      }
+      cleanupSdkWorkloadRecipe(recipeNameA)
+      cleanupSdkWorkloadRecipe(recipeNameB)
+      cleanupTelegramMediumBinding(TELEGRAM_BINDING)
+      cleanupTelegramMediumBinding(CONTROL_BINDING)
       removeTelegramCommunicationChannel()
       restoreChannelReaderTelegramApiRoot()
       removeFakeTelegramProvider()
