@@ -1,5 +1,5 @@
 /**
- * Migration 020 — outbox of the cross-agent session catalog.
+ * Migration 022 — outbox of the cross-agent session catalog.
  *
  * `session_catalog_outbox` holds one row per `rpc` session (PK `session_id`,
  * not `session_key`: a key can come back after a delete under a new id). Every
@@ -16,7 +16,7 @@
 import type { Database } from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 
-export const name = '020-session-catalog-outbox'
+export const name = '022-session-catalog-outbox'
 
 export function up(db: Database): void {
   db.exec(`
