@@ -287,10 +287,6 @@ function notify(entry: Entry): void {
 }
 
 /**
- * Cached immutable view for React subscriptions: stable between store changes,
- * which is what `useSyncExternalStore` requires.
- */
-/**
  * Spends the entry's re-read for its last failed fetch. `true` once per
  * failure, and only while that failure is still the entry's state.
  */
@@ -301,6 +297,10 @@ export function takeHostAliveRetry(agentRef: string, chatId: string | null): boo
   return true
 }
 
+/**
+ * Cached immutable view for React subscriptions: stable between store changes,
+ * which is what `useSyncExternalStore` requires.
+ */
 export function getHostModelSelectionSnapshot(
   agentRef: string,
   chatId: string | null
