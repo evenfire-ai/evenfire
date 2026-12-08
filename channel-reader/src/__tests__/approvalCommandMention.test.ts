@@ -5,6 +5,7 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -98,6 +99,7 @@ function slackReader(rpc = rpcClient()) {
     notificationDeliveryClient: null,
     adapters: new Map([['slack', adapter]]),
   })
+  awaitQueuedHandoffs(reader)
   return { reader, rpc, sent }
 }
 
@@ -290,6 +292,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    awaitQueuedHandoffs(reader)
 
     await reader.handleSlackHandoff(slackHandoff('unresolved', '/approve', false))
 
@@ -620,6 +623,7 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
         notificationDeliveryClient: null,
         adapters: new Map([[channelType, adapter]]),
       })
+      awaitQueuedHandoffs(reader)
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
       await deliver(reader, 101, 'run the tool')
 
@@ -645,6 +649,7 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
         notificationDeliveryClient: null,
         adapters: new Map([['teams', adapter]]),
       })
+      awaitQueuedHandoffs(reader)
       // Distinct activity ids: the dedupe key embeds the provider event id.
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
       await reader.handleTeamsHandoff(teamsPersonalChatHandoff('activity-201', 'run the tool'))

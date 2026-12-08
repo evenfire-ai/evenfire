@@ -5,6 +5,7 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type ApprovalDecisionResult, type MessageResponse, RPCClient } from '../rpcClient'
+import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import type {
   ChannelAdapter,
   Message,
@@ -454,6 +455,7 @@ function harness() {
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>(Object.entries(adapters)),
   })
+  awaitQueuedHandoffs(reader)
   const internals = reader as unknown as ReaderInternals
   const replies: Reply[] = []
   const sendReply = internals.sendReply.bind(reader)
@@ -652,16 +654,20 @@ function slackThreadHandoff(
   }
 }
 
-/** A Teams channel message in the thread of root post `root-post-1`. */
-function teamsChannelThreadHandoff(activityId: string, content: string): TeamsMessageHandoff {
+/** A Teams channel message in the thread of root post `root` (default `root-post-1`). */
+function teamsChannelThreadHandoff(
+  activityId: string,
+  content: string,
+  root = 'root-post-1'
+): TeamsMessageHandoff {
   return {
     kind: 'teams.message',
     content,
     providerUserId: 'teams-user-1',
     providerWorkspaceId: 'tenant-1',
     providerChannelId: '19:channel-1@thread.tacv2',
-    providerConversationId: '19:channel-1@thread.tacv2;messageid=root-post-1',
-    providerReplyToMessageId: 'root-post-1',
+    providerConversationId: `19:channel-1@thread.tacv2;messageid=${root}`,
+    providerReplyToMessageId: root,
     providerChannelType: 'channel',
     providerEventId: `teams:tenant-1:19:channel-1@thread.tacv2:${activityId}`,
     providerMessageId: activityId,
@@ -758,6 +764,21 @@ const SESSION_CASES: SessionCase[] = [
       ),
     typeCommand: h => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('command', '/approve')),
     press: (h, value) => h.reader.handleTeamsHandoff(teamsChannelThreadHandoff('press', value)),
+  },
+  {
+    // A Teams personal chat is one mcp-host session: channel-reader sets no
+    // thread id for personal and group chats (teamsMessageFromHandoff).
+    name: 'Teams personal chat',
+    trigger: (h, n) =>
+      triggerWaiting(
+        h,
+        () => h.reader.handleTeamsHandoff(teamsPersonalHandoff(`trigger-${n}`, `run tool ${n}`)),
+        `task-${n}`,
+        `approval-${n}`,
+        'teams-user-1'
+      ),
+    typeCommand: h => h.reader.handleTeamsHandoff(teamsPersonalHandoff('command', '/approve')),
+    press: (h, value) => h.reader.handleTeamsHandoff(teamsPersonalHandoff('press', value)),
   },
 ]
 
@@ -879,60 +900,8 @@ describe('S12: two prompts of two sessions in one slot', () => {
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('Teams personal chat: each button decides its own request', async () => {
-    const h = harness()
-    const prompt1 = await triggerWaiting(
-      h,
-      () => h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-1', 'run the first tool')),
-      'task-1',
-      'approval-1',
-      'teams-user-1'
-    )
-    const prompt2 = await triggerWaiting(
-      h,
-      () => h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-2', 'run the second tool')),
-      'task-2',
-      'approval-2',
-      'teams-user-1'
-    )
-
-    await h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-3', approveButton(prompt1)))
-    expect(decisions(h)).toEqual([['approve', 'approval-1']])
-    await h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-4', approveButton(prompt2)))
-    expect(decisions(h)).toEqual([
-      ['approve', 'approval-1'],
-      ['approve', 'approval-2'],
-    ])
-  })
-
-  it('Teams personal chat: with both stored, a typed command decides nothing and points to the buttons', async () => {
-    const h = harness()
-    await triggerWaiting(
-      h,
-      () => h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-1', 'run the first tool')),
-      'task-1',
-      'approval-1',
-      'teams-user-1'
-    )
-    const prompt2 = await triggerWaiting(
-      h,
-      () => h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-2', 'run the second tool')),
-      'task-2',
-      'approval-2',
-      'teams-user-1'
-    )
-
-    const typed = await deliverAndCollect(h, () =>
-      h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-3', '/approve'))
-    )
-    expect(typed.map(reply => reply.content)).toEqual([AMBIGUOUS_REPLY])
-    expect(decisions(h)).toEqual([])
-    expect(storedEntries(h)).toBe(2)
-
-    // Liveness witness: the button of prompt 2 still decides its request.
-    await h.reader.handleTeamsHandoff(teamsPersonalHandoff('activity-4', approveButton(prompt2)))
-    expect(decisions(h)).toEqual([['approve', 'approval-2']])
-  })
+  // No Teams row: a Teams personal or group chat is one mcp-host session per
+  // sender, so its slot never holds two sessions (S11 has its row).
 })
 
 // ── S14: email keeps one entry per slot ──────────────────────────────────────
@@ -1534,12 +1503,15 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
     },
     {
       name: 'Teams',
-      // Two activities of a personal chat: two sessions.
+      // Two threads of one channel: two sessions.
       primeTwoEntries: async h => {
         for (const n of [1, 2]) {
           await triggerWaiting(
             h,
-            () => h.reader.handleTeamsHandoff(teamsPersonalHandoff(`activity-${n}`, `run ${n}`)),
+            () =>
+              h.reader.handleTeamsHandoff(
+                teamsChannelThreadHandoff(`activity-${n}`, `run ${n}`, `root-post-${n}`)
+              ),
             `task-${n}`,
             `approval-${n}`,
             'teams-user-1'
@@ -1547,7 +1519,7 @@ describe('S18: with two entries stored, other messages reach mcp-host unchanged'
         }
       },
       send: (h, suffix, content) =>
-        h.reader.handleTeamsHandoff(teamsPersonalHandoff(suffix, content)),
+        h.reader.handleTeamsHandoff(teamsChannelThreadHandoff(suffix, content)),
     },
   ]
 

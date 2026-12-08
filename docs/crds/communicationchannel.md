@@ -81,7 +81,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | `spec.slackSettings.workspaceId`            | string  | no       | Slack workspace/team ID (pattern `^T[A-Z0-9]+$`) used while conversations are confirmed.                          |
 | `spec.slackSettings.botHandle`              | string  | no       | Slack App name shown to users during setup.                                                                       |
 | `spec.slackSettings.replyOnlyWhenMentioned` | boolean | no       | If `true`, a message in a channel or group DM is processed only when it mentions the app; a message in a 1:1 DM needs no mention. Typed approval commands (`/approve`, `/deny`) need a mention of this bot in channels and group DMs, whatever this flag says. In a 1:1 DM they need no mention; type them there with a backslash (`\approve`, `\deny`), because Slack takes a message that starts with `/` for a slash command. `@bot /approve` works everywhere. |
-| `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. |
+| `spec.slackSettings.replyInThreads`         | boolean | no       | If `true`, app responses are posted in a thread for the triggering message and follow-ups in that thread continue there. If `false` or unset, responses are posted at the top level, except that the agent's replies to a message sent inside a thread (in any conversation other than a one-to-one direct message) are posted in that thread. |
 
 ### Microsoft Teams
 

@@ -74,13 +74,20 @@ describe('slackAppManifest', () => {
       'im:read',
       'mpim:read',
       'chat:write',
+      'files:read',
       'files:write',
       'users:read',
       'assistant:write',
     ]) {
       expect(scopes).toContain(scope)
     }
-    expect(scopes).toHaveLength(13)
+    expect(scopes).toHaveLength(14)
+  })
+
+  it('includes_files_read_scope', () => {
+    const scopes = listItemsUnder(yaml, 'bot:')
+    expect(scopes).toContain('files:read')
+    expect(scopes).toContain('files:write')
   })
 
   it('creates the app as an agent app', () => {

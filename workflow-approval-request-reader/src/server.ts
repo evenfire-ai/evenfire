@@ -48,6 +48,8 @@ import { isToolApprovalActionValue } from './toolApprovalAction.js'
 
 const MAX_WEBHOOK_BODY_BYTES = 1024 * 1024
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000
+const ATTACHMENTS_UPGRADING_NOTICE =
+  'File attachments are temporarily unavailable while the assistant service is upgrading. Please resend your message in a moment.'
 const log = readerLogger.child({ module: 'server' })
 type RequestStage =
   | 'route'
@@ -922,13 +924,37 @@ export function createServer(cfg = config): http.Server {
         ): void => {
           stage = 'background_message'
           void handoffSlackMessageToChannelReader(cfg, slackTarget, message, mentionedTargetBot)
-            .then(result => {
+            .then(async result => {
               if (!result.ok) {
                 log.warn('slack message handoff failed', {
                   status: result.status,
                   error: result.error,
                   providerEventId: message.providerEventId,
                 })
+                if (result.status === 400 && result.error === 'unsupported_handoff_kind') {
+                  try {
+                    const noticeResult = await sendSlackTargetMessage(cfg, {
+                      targetId: slackTarget.targetId,
+                      channelId: message.providerChannelId,
+                      text: `<@${message.providerUserId}> ${ATTACHMENTS_UPGRADING_NOTICE}`,
+                      threadTs: slackTarget.replyInThreads
+                        ? message.threadTs || message.providerMessageTs
+                        : undefined,
+                    })
+                    if (!noticeResult.ok) {
+                      log.warn('slack attachment upgrade notice failed', {
+                        providerEventId: message.providerEventId,
+                        status: noticeResult.status,
+                        error: noticeResult.error,
+                      })
+                    }
+                  } catch (err) {
+                    log.warn('slack attachment upgrade notice threw', {
+                      providerEventId: message.providerEventId,
+                      error: err instanceof Error ? err.name : 'unknown_error',
+                    })
+                  }
+                }
               }
             })
             .catch(err => {
@@ -1085,14 +1111,44 @@ export function createServer(cfg = config): http.Server {
               return
             }
             stage = 'background_message'
-            void handoffTeamsMessageToChannelReader(cfg, auth.teamsTarget, message)
-              .then(result => {
+            const teamsTarget = auth.teamsTarget
+            void handoffTeamsMessageToChannelReader(cfg, teamsTarget, message)
+              .then(async result => {
                 if (!result.ok) {
                   log.warn('teams message handoff failed', {
                     status: result.status,
                     error: result.error,
                     providerEventId: message.providerEventId,
                   })
+                  if (
+                    result.status === 400 &&
+                    result.error === 'unsupported_handoff_kind' &&
+                    message.serviceUrl
+                  ) {
+                    try {
+                      const noticeResult = await sendTeamsTargetMessage(cfg, {
+                        targetId: teamsTarget.targetId,
+                        conversationId: message.providerChannelId,
+                        threadConversationId:
+                          message.providerConversationId ?? message.providerChannelId,
+                        replyToId: message.providerReplyToMessageId ?? message.providerMessageTs,
+                        serviceUrl: message.serviceUrl,
+                        text: ATTACHMENTS_UPGRADING_NOTICE,
+                      })
+                      if (!noticeResult.ok) {
+                        log.warn('teams attachment upgrade notice failed', {
+                          providerEventId: message.providerEventId,
+                          status: noticeResult.status,
+                          error: noticeResult.error,
+                        })
+                      }
+                    } catch (err) {
+                      log.warn('teams attachment upgrade notice threw', {
+                        providerEventId: message.providerEventId,
+                        error: err instanceof Error ? err.name : 'unknown_error',
+                      })
+                    }
+                  }
                 }
               })
               .catch(err => {

@@ -47,11 +47,40 @@ on:
         type: string
         default: ''
 
+# One run at a time per branch. dev's merge queue can land pull requests minutes
+# apart, and two overlapping runs can finish out of order: the older one would
+# then move :latest back to its build for an image both changed. A run that
+# starts waiting here replaces the one already waiting (GitHub keeps one waiting
+# run per group, in no guaranteed order), whether it comes from a push or a
+# manual run. A replaced push's images ship with the next push's run, which
+# diffs against the last push whose run succeeded. A replaced manual run must be
+# started again. Do not re-run a replaced or older run: once a newer push run
+# has succeeded, that run already published its commit, so the re-run is
+# superseded. It moves neither :latest nor the dev pins (see Resolve build mode;
+# merge and notify-infra check again for a partial re-run), but a partial
+# re-run still rebuilds its failed legs and pushes sha-<7> tags. While it waits
+# it can replace a newer waiting run. Push again or run build_all on dev
+# instead.
+#
+# Because runs wait for each other here, every job sets timeout-minutes: one
+# hung job would otherwise hold every later dev build for GitHub's 6-hour
+# default. Each limit is at least 3x the longest job of its kind in 95
+# successful dev push runs from 2026-11-06 to 2026-12-05 (detect 0.4 min,
+# build-push 15.0, merge 3.3, notify-infra 0.25). notify-failure calls a
+# reusable workflow, where GitHub does not allow timeout-minutes; the job it
+# calls sets its own (5 minutes).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 # Least-privilege default: only build-push and merge need to write packages
 # (build-push pushes per-arch digests, merge pushes the combined manifest
 # list). detect (runs the third-party paths-filter action) and notify-infra
 # get read-only, so a compromised action in those jobs cannot push images to
-# ghcr.
+# ghcr. detect, merge and notify-infra also get actions: read (repo-wide Actions
+# read access). They use it only to list this workflow's runs: the superseded-run
+# check, and detect's base lookup. notify-failure gets only actions: read, to
+# list the jobs of its own run; it checks out nothing.
 permissions:
   contents: read
 
@@ -63,6 +92,7 @@ jobs:
   detect:
     name: Detect changed images
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Publishing targets ghcr.io/evenfire-ai/*, which forks cannot write to.
     # Guarding the entry job cascades: build-push needs detect, merge needs
     # build-push, notify-infra needs merge, so a fork skips the whole
@@ -75,6 +105,7 @@ jobs:
       actions: read
     outputs:
       force_all: ${{ steps.base.outputs.force_all }}
+      superseded: ${{ steps.base.outputs.superseded }}
       channel-reader: ${{ steps.filter.outputs.channel-reader }}
       workflow-approval-request-reader: ${{ steps.filter.outputs.workflow-approval-request-reader }}
       control-api: ${{ steps.filter.outputs.control-api }}
@@ -180,6 +211,36 @@ jobs:
           BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
+          # A run must not publish a commit that a newer push run on dev has
+          # already published: :latest and the dev pins would move back. That
+          # happens when an older or replaced run is re-run, or when waiting
+          # runs start out of order. The script checks refs/heads/dev only, so
+          # main's hotfix and build_all runs go on as before. It runs before
+          # the manual-run exit below, so a re-run of an old build_all on dev
+          # stops too. A run this step finds superseded builds nothing and ends
+          # green; the script prints why. If the check cannot decide (an API
+          # error, an unexpected answer, a crash), it warns and the step goes on
+          # as it did before the check existed, so the check alone never stops a
+          # run that would have published without it. It does not keep a push
+          # run going through a GitHub API outage: the base lookup below calls
+          # the API too, and a failed lookup fails this step, so the run builds
+          # nothing and the next push's run builds its images. A manual run
+          # makes no base lookup and builds everything.
+          # A partial re-run does not run this step again (unless detect itself
+          # failed or is the job re-run), so merge and
+          # notify-infra run the same check before they publish. A superseded
+          # partial re-run still rebuilds its failed legs and pushes their
+          # sha-<7> tags; it withholds only :latest and the infra dispatch.
+          verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"
+          case "$verdict" in
+            superseded)
+              echo "force_all=false" >> "$GITHUB_OUTPUT"
+              echo "superseded=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            publish) ;;
+            *) echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded." ;;
+          esac
           if [ "$EVENT" != "push" ]; then
             # build_all=true, or a manual run with no push to diff against —
             # build everything (only build_all dispatches the infra deploy)
@@ -191,8 +252,9 @@ jobs:
           # dispatches, so diffing against the previous push strands every
           # image that run should have shipped until someone runs build_all.
           # Only push runs count: a manual run without build_all publishes but
-          # never dispatches. GITHUB_SHA is skipped so a rerun of a green run still
-          # rebuilds against the publish before it. Assigned before the loop so
+          # never dispatches. GITHUB_SHA is skipped so a rerun of the newest green
+          # run still rebuilds against the publish before it (a rerun of an older
+          # one stopped above as superseded). Assigned before the loop so
           # a failed lookup fails this step instead of reading as "no runs".
           SHAS="$(gh run list --repo "$REPO" --workflow build-publish.yml \
             --branch "$BRANCH" --event push --status success --limit 20 \
@@ -215,9 +277,15 @@ jobs:
           echo "force_all=false" >> "$GITHUB_OUTPUT"
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
 
+      # Skipped when Resolve build mode finds the run superseded too: with no
+      # changed image and force_all false, every "Select this image" picks
+      # build=false, so merge tags nothing. notify-infra is skipped on detect's
+      # superseded output, not on finding no built-image marker:
+      # download-artifact lists the artifacts of every attempt of the run, so a
+      # re-run of all jobs still finds the markers an earlier attempt uploaded.
       - name: Detect changed paths
         id: filter
-        if: steps.base.outputs.force_all != 'true'
+        if: steps.base.outputs.force_all != 'true' && steps.base.outputs.superseded != 'true'
         # SHA-pinned (v4): third-party, individual-maintainer action — pin so a
         # hijacked tag can't run arbitrary code in a job that has repo write.
         uses: dorny/paths-filter@7b450fff21473bca461d4b92ce414b9d0420d706 # v4
@@ -325,6 +393,7 @@ jobs:
   build-push:
     name: Build & push (${{ matrix.image }}-${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
     needs: detect
     permissions:
       contents: read
@@ -631,22 +700,24 @@ jobs:
 
   # Combines the two per-arch digests from build-push into one multi-platform
   # manifest list per image, and pushes the sha-<7> tag plus latest (a hotfix
-  # build pushes sha-<7> only). This is
+  # build, or a superseded partial re-run, pushes sha-<7> only). This is
   # also where the built-image marker now lives (moved from build-push): the
   # marker means "this image is real", which is only true once the manifest
   # list exists — a lone amd64 or arm64 digest is not a publishable image.
   merge:
     name: Merge manifest (${{ matrix.image }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     needs: [detect, build-push]
     permissions:
       contents: read
       packages: write
+      actions: read
     # Gate at step level, same as build-push and for the same reason (the
     # `matrix` context is unavailable in a job-level `if`). This is a
     # deliberate choice, not an oversight: it preserves today's exact
     # behavior on an all-unchanged push. Every leg's steps skip, but the job
-    # itself still runs and succeeds, so notify-infra (needs: merge) still
+    # itself still runs and succeeds, so notify-infra (it needs merge) still
     # runs too and takes its own "no images built" no-op branch — exactly
     # what happens today when build-push is all-unchanged. Gating `merge` at
     # the job level instead would make an all-unchanged push SKIP the job
@@ -745,6 +816,41 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "$IMAGE: build=$build"
 
+      # The superseded-run check again (see Resolve build mode). "Re-run failed
+      # jobs" and a single-job re-run do not run detect again unless detect
+      # itself failed or is the job re-run: they reuse its first outputs. This job and notify-infra run in every re-run, so they
+      # check before they publish. The script reads only the GitHub API, so
+      # one checked-out file is enough.
+      - name: Check out the superseded-run check
+        if: ${{ steps.select.outputs.build == 'true' }}
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: scripts/ci/check-superseded-publish.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Same body in notify-infra. A check that cannot decide (an API error,
+      # an unexpected answer, a crash) warns and writes superseded=false, so
+      # this leg pushes :latest as it did before the check existed, even for
+      # a superseded run. A failed checkout above still fails the leg.
+      - name: Check for a newer published run
+        id: newer
+        if: ${{ steps.select.outputs.build == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"
+          case "$verdict" in
+            superseded) echo "superseded=true" >> "$GITHUB_OUTPUT" ;;
+            publish) echo "superseded=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded."
+              echo "superseded=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
       - name: Set up Docker Buildx
         if: ${{ steps.select.outputs.build == 'true' }}
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4
@@ -786,6 +892,7 @@ jobs:
           IMG_REF: ${{ env.REGISTRY }}/${{ env.NAMESPACE }}/${{ matrix.image }}
           SHORT_SHA: ${{ steps.shortsha.outputs.sha }}
           HOTFIX_IMAGES: ${{ inputs.hotfix_images }}
+          SUPERSEDED: ${{ steps.newer.outputs.superseded }}
         run: |
           set -euo pipefail
           IMG="$IMG_REF"
@@ -796,8 +903,10 @@ jobs:
           ARM64_DIGEST="$(cat "/tmp/digests/${IMAGE}-arm64")"
           # A hotfix build pushes sha-<7> only. :latest keeps pointing at the
           # last dev build, which is what release image resolution promotes.
+          # A run this job's check finds superseded (a partial re-run) pushes
+          # sha-<7> only too: :latest stays on the newer run's build.
           tags=(-t "$IMG:sha-$SHORT_SHA")
-          if [ -z "$HOTFIX_IMAGES" ]; then
+          if [ -z "$HOTFIX_IMAGES" ] && [ "$SUPERSEDED" != "true" ]; then
             tags+=(-t "$IMG:latest")
           fi
           # The per-leg label on each platform manifest's config is not
@@ -835,18 +944,60 @@ jobs:
   notify-infra:
     name: Dispatch images-published
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Must be `merge`, not `build-push`: the built-image markers live in the
     # merge job now (a manifest list, not a lone per-arch digest, is what
     # makes an image real). If this pointed at build-push, it would become a
     # sibling of merge instead of a dependent, download zero markers, and
     # take the "no images built" no-op branch below on every push that
     # actually built something — failing GREEN with no ghcr mirror and no
-    # clerum-dev apply.
-    needs: merge
+    # clerum-dev apply. It also needs detect for the superseded output.
+    needs: [detect, merge]
     # Never for a hotfix build: those images are main-only and reach prod
-    # through the infra repo's hotfix lane, not the dev deploy.
-    if: ${{ !inputs.hotfix_images && (github.event_name != 'workflow_dispatch' || inputs.build_all) }}
+    # through the infra repo's hotfix lane, not the dev deploy. Never for a
+    # run detect found superseded: the built-image markers of an earlier
+    # attempt are still in the run (kept for a day, and every attempt sees
+    # them), so it would dispatch this run's older commit.
+    if: ${{ !inputs.hotfix_images && (github.event_name != 'workflow_dispatch' || inputs.build_all) && needs.detect.outputs.superseded != 'true' }}
+    # actions: read lets the superseded-run check list this workflow's runs.
+    permissions:
+      contents: read
+      actions: read
     steps:
+      # The superseded-run check again, as in merge: a partial re-run reuses
+      # detect's first outputs, so the job-level if above cannot see it.
+      - name: Check out the superseded-run check
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          sparse-checkout: scripts/ci/check-superseded-publish.mjs
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # Same body as merge's. A check that cannot decide warns and writes
+      # superseded=false, so the dispatch below is sent as it was before the
+      # check existed. The dispatch calls the GitHub API too: while the API
+      # fails, the dispatch fails and so does this job (the nightly reconcile
+      # in the infra repo is the safety net). A failed marker download below
+      # does not fail the job (continue-on-error): the dispatch step sends the
+      # markers that did land, and with none it ends green without a
+      # dispatch. A failed checkout above still fails the job.
+      - name: Check for a newer published run
+        id: newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          verdict="$(node scripts/ci/check-superseded-publish.mjs --repo "$REPO" --ref "$GITHUB_REF" --sha "$GITHUB_SHA")" || verdict="error"
+          case "$verdict" in
+            superseded) echo "superseded=true" >> "$GITHUB_OUTPUT" ;;
+            publish) echo "superseded=false" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "::warning::The superseded-run check did not answer; going on as if this run were not superseded."
+              echo "superseded=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
       - name: Collect built-image markers
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
@@ -859,7 +1010,8 @@ jobs:
           DISPATCH_REPO: ${{ vars.INFRA_DISPATCH_REPO }}
           DISPATCH_TOKEN: ${{ secrets.INFRA_DISPATCH_TOKEN }}
           SHA: ${{ github.sha }}
-        if: ${{ env.DISPATCH_REPO != '' && env.DISPATCH_TOKEN != '' }}
+        # Skipped for a superseded run; the check step above names the newer run.
+        if: ${{ steps.newer.outputs.superseded != 'true' && env.DISPATCH_REPO != '' && env.DISPATCH_TOKEN != '' }}
         run: |
           set -euo pipefail
           # download-artifact creates nothing when zero markers match, so
@@ -884,3 +1036,21 @@ jobs:
             "https://api.github.com/repos/$DISPATCH_REPO/dispatches" \
             -d "$payload"
           echo "dispatched images-published for: $IMAGES"
+
+  # One Telegram message to the deploy channel when a push run on dev or main
+  # has a failed or cancelled job. Once dev's merge queue is on, push runs on
+  # dev belong to github-merge-queue[bot], so GitHub's own failure email
+  # reaches nobody. GitHub reports a job that reached its timeout-minutes as
+  # cancelled, so failure() alone would miss it. It never runs on
+  # workflow_dispatch (a hotfix or build_all run). It needs every other job,
+  # so it runs last and sees them all. See notify-push-failure.yml.
+  notify-failure:
+    name: Notify push failure
+    needs: [detect, build-push, merge, notify-infra]
+    if: ${{ always() && github.event_name == 'push' && (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    permissions:
+      actions: read
+    uses: ./.github/workflows/notify-push-failure.yml
+    secrets:
+      TELEGRAM_DEPLOY_BOT_TOKEN: ${{ secrets.TELEGRAM_DEPLOY_BOT_TOKEN }}
+      TELEGRAM_DEPLOY_CHAT_ID: ${{ secrets.TELEGRAM_DEPLOY_CHAT_ID }}

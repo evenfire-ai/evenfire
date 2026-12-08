@@ -69,7 +69,11 @@ class Real {
   readonly inFlight: Array<Promise<unknown>> = []
   readonly handlerSeqs: number[] = []
   readonly forwardedSeqs: number[] = []
-  nextAuthorized = true
+  /**
+   * The answer for each (target, event id). The queue worker asks for the
+   * authorization after the hand-off returned, so it is set per delivery.
+   */
+  readonly authorizedFor = new Map<string, boolean>()
   readonly reader: ChannelReader
 
   constructor(readonly scheduler: fc.Scheduler) {
@@ -99,8 +103,19 @@ class Real {
       // await between the dedupe check and the dedupe mark.
       authorizeProviderMessage: vi.fn((identity: ProviderIdentity) => {
         this.authorizeCalls.push(identity)
+        const authorized =
+          this.authorizedFor.get(
+            deliveryKey(
+              identity.providerTarget?.communicationChannelName ?? '',
+              identity.providerEventId.split(':').at(-1) ?? ''
+            )
+          ) ?? false
+        // A refused sender is refused with reason 'unresolved', as
+        // RPCClient.authorizeProviderMessage reports it (src/rpcClient.ts).
         const answer = scheduler.schedule(
-          Promise.resolve({ authorized: this.nextAuthorized }),
+          Promise.resolve(
+            authorized ? { authorized } : { authorized, reason: 'unresolved' as const }
+          ),
           `authorize ${identity.providerTarget?.communicationChannelName} ${identity.providerEventId}`
         )
         this.maxPendingAuthorizations = Math.max(this.maxPendingAuthorizations, scheduler.count())
@@ -178,7 +193,10 @@ class DeliverCommand implements fc.AsyncCommand<Model, Real> {
     const handoff: SlackMessageHandoff = {
       kind: 'slack.message',
       content: CONTENTS[this.label].text,
-      providerUserId: 'U0FIXTUREUSER',
+      // One sender per event id. The per-conversation FIFO (conversationQueueKey
+      // in src/main.ts) runs one sender's messages one at a time, so two
+      // senders are needed for two authorizations to wait at once.
+      providerUserId: this.eventId === 'e2' ? 'U0FIXTUREUSER2' : 'U0FIXTUREUSER',
       providerWorkspaceId: 'T0FIXTURE',
       providerChannelId: 'C0FIXTURE',
       providerEventId: `slack:T0FIXTURE:C0FIXTURE:${this.eventId}`,
@@ -191,7 +209,8 @@ class DeliverCommand implements fc.AsyncCommand<Model, Real> {
       },
       mentionedTargetBot: this.mentioned,
     }
-    real.nextAuthorized = this.authorized
+    // A repeat is never authorized, so only the first delivery's answer is read.
+    if (model.deliveries[seq]!.processed) real.authorizedFor.set(key, this.authorized)
     real.inFlight.push(real.reader.handleSlackHandoff(handoff))
   }
 
@@ -214,9 +233,24 @@ class ResolveOneCommand implements fc.AsyncCommand<Model, Real> {
   }
 }
 
+/**
+ * A hand-off returns once its message is queued on the per-conversation FIFO
+ * (`enqueueConversationMessage` in src/main.ts); the queue worker asks for the
+ * authorization later, one message at a time. Release every authorization the
+ * workers ask for until the queues are drained.
+ */
 async function settle(model: Model, real: Real): Promise<void> {
-  while (real.scheduler.count() > 0) await real.scheduler.waitAll()
-  await Promise.all(real.inFlight)
+  let drained = false
+  const drain = Promise.all(real.inFlight)
+    .then(() => real.reader.flushConversationQueues())
+    .then(() => {
+      drained = true
+    })
+  while (!drained) {
+    if (real.scheduler.count() > 0) await real.scheduler.waitAll()
+    else await new Promise(resolve => setTimeout(resolve, 0))
+  }
+  await drain
   model.inFlight.clear()
 }
 
