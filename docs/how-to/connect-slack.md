@@ -471,7 +471,8 @@ points to **Social channels > Slack** in the Evenfire profile. `verify` works
 for a sender who is not linked yet.
 
 Slack conversations are bound to a user rather than configured by hand. Each
-person does this once per conversation:
+person does this once per Slack workspace: the link it writes covers every
+conversation of that workspace that the app serves.
 
 1. In the Profile UI, open the Slack verification panel
    (`/channels/slack`; legacy `/settings/social/slack` redirects here) and start verification. It issues a six-digit
