@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import Image from 'next/image'
 import { SelectionDropdown } from '@components/SelectionDropdown'
+import { SlackReplyToAllWarning } from '@components/SlackReplyToAllWarning'
 import { TeamsSetupPrerequisites } from '@components/TeamsSetupPrerequisites'
 import { useToast } from '@components/Toast'
 import { IconCopy } from '@components/icons'
@@ -51,6 +52,7 @@ export function CommunicationChannelProviderSetup({
   slackRequestUrlOverride,
   teamsRequestUrlOverride,
   showRequestUrls = false,
+  slackReplyWarning,
 }: ChannelProviderSetupProps) {
   const { showToast } = useToast()
   const [canUseBrowserWebhookOrigin, setCanUseBrowserWebhookOrigin] = useState(false)
@@ -223,6 +225,7 @@ export function CommunicationChannelProviderSetup({
           provider="telegram"
           checked={draft.telegramReplyOnlyWhenMentioned}
           disabled={saving}
+          slackReplyWarning={false}
           onCheckedChange={checked =>
             setDraft(current => ({
               ...current,
@@ -270,6 +273,7 @@ export function CommunicationChannelProviderSetup({
           description="Install your Slack app in the workspace, then paste the Signing Secret and Bot User OAuth token. The workspace is detected when a user verifies a Slack conversation."
           checked={draft.slackReplyOnlyWhenMentioned}
           disabled={saving}
+          slackReplyWarning={slackReplyWarning}
           onCheckedChange={checked =>
             setDraft(current => ({
               ...current,
@@ -351,6 +355,11 @@ export function CommunicationChannelProviderSetup({
               </span>
               <span className="cu-field__hint">
                 The Request URLs point at <code>{normalizedChannelName}</code>.
+              </span>
+              <span className="cu-field__hint">
+                Apps installed before file attachments lack <code>files:read</code>. After adding
+                it, reinstall the app to the workspace (Settings → Install App) so the bot token
+                gets the new scope.
               </span>
             </div>
           ) : draft.slackBotHandle.trim() &&
@@ -604,6 +613,7 @@ function ProviderPanel({
   provider,
   replyInThreads,
   description,
+  slackReplyWarning,
 }: ProviderPanelProps) {
   return (
     <section className="cu-channel-provider-panel">
@@ -641,6 +651,7 @@ function ProviderPanel({
               follow-up that does not mention the app is ignored.
             </p>
           ) : null}
+          {slackReplyWarning ? <SlackReplyToAllWarning /> : null}
           <Field
             htmlFor="slack-reply-location"
             label={
