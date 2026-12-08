@@ -209,6 +209,7 @@ incremental_classify_path() {
       incremental_add_target external-rest-api profiles external-rest-api
       incremental_add_target mcp-host mcp-host chatllm
       incremental_add_target profile-ui profiles profile-ui
+      incremental_add_target workflow control-plane workflow-recipes
       ;;
     packages/gfs-interaction-policy/*)
       # Control UI imports the GFS naming policy and mcp-host imports the
