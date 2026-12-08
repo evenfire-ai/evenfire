@@ -8,6 +8,7 @@ import request from 'supertest'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { enqueueApprovalRequestedNotification } from '../src/services/notificationEmitter.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
@@ -149,13 +150,16 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
        VALUES ($1, 'slack', $2, $3, 'email')`,
       [userId, providerBinding.providerWorkspaceId, providerUserId]
     )
-    const metadata = { workflowTrigger: { providerBinding } }
-    const approval = await pool.query<{ id: string }>(
+    const payload = {
+      message: 'Approve the recipe run',
+      metadata: { workflowTrigger: { providerBinding } },
+    }
+    const approval = await pool.query<{ id: string; expires_at: string }>(
       `INSERT INTO workflow_approval_requests
          (recipe_namespace, recipe_name, expires_at, status, target_user_id, payload, idempotency_key)
        VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4)
-       RETURNING id`,
-      [SANDBOX_NS, userId, JSON.stringify({ metadata }), `idem-${randomBytes(4).toString('hex')}`]
+       RETURNING id, expires_at`,
+      [SANDBOX_NS, userId, JSON.stringify(payload), `idem-${randomBytes(4).toString('hex')}`]
     )
     const approvalRequestId = approval.rows[0].id
     await pool.query(
@@ -164,17 +168,20 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
        VALUES ($1, $2, 'recipe', $3)`,
       [approvalRequestId, SANDBOX_NS, pollingHostRef]
     )
-    // Same payload shape notificationEmitter.ts writes for approval.requested.
+    // The delivery is written by the producer the approval service calls.
+    await enqueueApprovalRequestedNotification(pool, {
+      approvalRequestId,
+      recipeNamespace: SANDBOX_NS,
+      recipeName: 'recipe',
+      targetUserId: userId,
+      payload,
+      expiresAt: approval.rows[0].expires_at,
+    })
     const delivery = await pool.query<{ id: string }>(
-      `INSERT INTO notification_deliveries (event_type, dedupe_key, audience, payload, status)
-       VALUES ('approval.requested', $1, $2, $3, 'queued')
-       RETURNING id`,
-      [
-        `dedupe-${randomBytes(4).toString('hex')}`,
-        JSON.stringify({ userId }),
-        JSON.stringify({ approvalRequestId, metadata }),
-      ]
+      `SELECT id FROM notification_deliveries WHERE dedupe_key = $1`,
+      [`${approvalRequestId}:approval.requested`]
     )
+    expect(delivery.rows).toHaveLength(1)
     return delivery.rows[0].id
   }
 

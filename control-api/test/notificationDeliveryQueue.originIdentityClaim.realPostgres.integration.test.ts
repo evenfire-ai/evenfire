@@ -8,6 +8,10 @@ import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
+import {
+  enqueueApprovalRequestedNotification,
+  enqueueApprovalUpdatedNotification,
+} from '../src/services/notificationEmitter.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
 import {
@@ -166,9 +170,7 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     status?: string
     expired?: boolean
   }): Promise<string> {
-    const payload = {
-      metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
-    }
+    const payload = approvalPayload(input.binding)
     const result = await pool.query<{ id: string }>(
       `INSERT INTO workflow_approval_requests
          (recipe_namespace, recipe_name, expires_at, status, target_user_id, target_team_id,
@@ -196,6 +198,19 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     return approvalRequestId
   }
 
+  function audienceTarget(audience: Audience) {
+    return 'userId' in audience
+      ? { targetUserId: audience.userId }
+      : { targetTeamId: audience.teamId }
+  }
+
+  function approvalPayload(binding: Binding | null) {
+    return {
+      message: 'Approve the recipe run',
+      metadata: binding ? { workflowTrigger: { providerBinding: binding } } : {},
+    }
+  }
+
   async function enqueue(input: {
     eventType: string
     audience: Audience
@@ -215,34 +230,70 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     return result.rows[0].id
   }
 
+  /** The one delivery a producer wrote under `dedupeKey`. */
+  async function producedDelivery(dedupeKey: string): Promise<string> {
+    const { rows } = await pool.query<{ id: string }>(
+      `SELECT id FROM notification_deliveries WHERE dedupe_key = $1`,
+      [dedupeKey]
+    )
+    expect(rows).toHaveLength(1)
+    return rows[0].id
+  }
+
+  // The approval service's producer writes the delivery, with the approval's
+  // expiry and metadata.
   async function requestedDelivery(input: {
     hostRef: string
     audience: Audience
     binding: Binding | null
-    expired?: boolean
   }): Promise<string> {
     const approvalRequestId = await createApproval(input)
-    // Same payload shape notificationEmitter.ts writes: the approval metadata,
-    // including the provider binding, is copied into the delivery payload.
+    const approval = await pool.query<{ expires_at: string }>(
+      `SELECT expires_at FROM workflow_approval_requests WHERE id = $1`,
+      [approvalRequestId]
+    )
+    await enqueueApprovalRequestedNotification(pool as unknown as DbClient, {
+      approvalRequestId,
+      recipeNamespace: SANDBOX_NS,
+      recipeName: 'recipe',
+      ...audienceTarget(input.audience),
+      payload: approvalPayload(input.binding),
+      expiresAt: approval.rows[0].expires_at,
+    })
+    return producedDelivery(`${approvalRequestId}:approval.requested`)
+  }
+
+  // An approval.requested delivery of an approval that has already expired,
+  // written by hand: the producer would give the delivery the approval's past
+  // expiry, and the claim would then skip it for its own expiry instead of the
+  // approval's.
+  async function expiredApprovalRequestedDelivery(input: {
+    hostRef: string
+    audience: Audience
+    binding: Binding
+  }): Promise<string> {
+    const approvalRequestId = await createApproval({ ...input, expired: true })
     return enqueue({
       eventType: 'approval.requested',
       audience: input.audience,
-      payload: {
-        approvalRequestId,
-        metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
-      },
+      payload: { approvalRequestId, metadata: approvalPayload(input.binding).metadata },
     })
   }
 
   async function updatedDelivery(input: { hostRef: string; audience: Audience; binding: Binding }) {
     const approvalRequestId = await createApproval({ ...input, status: 'approved' })
-    return enqueue({
-      eventType: 'approval.updated',
-      audience: input.audience,
-      payload: { approvalRequestId, status: 'approved' },
+    await enqueueApprovalUpdatedNotification(pool as unknown as DbClient, {
+      approvalRequestId,
+      recipeNamespace: SANDBOX_NS,
+      recipeName: 'recipe',
+      ...audienceTarget(input.audience),
+      status: 'approved',
     })
+    return producedDelivery(`${approvalRequestId}:approval.updated:approved`)
   }
 
+  // The workflow_runs trigger writes the delivery when the run reaches a
+  // final phase.
   async function runCompletedDelivery(input: {
     hostRef: string
     audience: Audience
@@ -253,22 +304,14 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
     const run = await pool.query<{ run_id: string }>(
       `INSERT INTO workflow_runs
          (recipe_namespace, recipe_name, phase, actor_type, trigger_source, approval_request_id)
-       VALUES ($1, 'recipe', 'Succeeded', 'user', 'onDemand', $2)
+       VALUES ($1, 'recipe', 'Running', 'user', 'onDemand', $2)
        RETURNING run_id`,
       [SANDBOX_NS, approvalRequestId]
     )
-    return enqueue({
-      eventType: 'workflow.run.completed',
-      audience: input.audience,
-      payload: {
-        approvalRequestId,
-        workflowRunId: run.rows[0].run_id,
-        phase: 'Succeeded',
-        providerMedium: 'slack',
-        providerChannelId: input.binding.providerChannelId,
-        providerWorkspaceId: input.binding.providerWorkspaceId,
-      },
-    })
+    await pool.query(`UPDATE workflow_runs SET phase = 'Succeeded' WHERE run_id = $1`, [
+      run.rows[0].run_id,
+    ])
+    return producedDelivery(`workflow.run.completed:${run.rows[0].run_id}:Succeeded`)
   }
 
   function claimSlack(input: {
@@ -529,11 +572,10 @@ describeRealPostgres('Slack approval delivery matched through identities (X23)',
       audience: { userId: withoutRow },
       binding: legacyBinding,
     })
-    await requestedDelivery({
+    await expiredApprovalRequestedDelivery({
       hostRef: s.hostRef,
       audience: { userId: withRow },
       binding: legacyBinding,
-      expired: true,
     })
 
     const claimed = await claimSlack({ ref: s.ref, workspaceId: s.workspaceId, hostRef: s.hostRef })

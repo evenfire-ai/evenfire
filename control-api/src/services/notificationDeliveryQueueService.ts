@@ -676,11 +676,10 @@ export async function claimNotificationDeliveries(params: {
             AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NOT NULL
             AND war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' = $6::text
         UNION ALL
-         -- Slack compatibility (X23, E279 (2), R105): a binding written before
-         -- the binding carried its CommunicationChannel ref keeps the base
-         -- condition, an active account row of the audience in the binding
-         -- conversation, verified through the polled CommunicationChannel,
-         -- with the base expiry checks.
+         -- Slack compatibility: a binding written before the binding carried
+         -- its CommunicationChannel ref matches an active account row of the
+         -- audience in the binding conversation, verified through the polled
+         -- CommunicationChannel, with the base expiry checks.
          SELECT nd.id,
                 wama.medium,
                 wama.provider_user_id,
