@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import React from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { buildLoadedChatSemanticModels } from '../../../lib/chatMessageSemantics'
 import { createHostAuthorityStore } from '../../../lib/hostAuthorityStore'
@@ -145,11 +145,9 @@ it('retains the failed open artifact through a sibling message update', async ()
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: vi.fn().mockResolvedValue(new TextEncoder().encode('broken artifact')),
       },
     },
@@ -181,11 +179,9 @@ it('retains a failed open artifact and starts no extra read when same-role histo
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -232,11 +228,9 @@ it('reopens a hidden artifact from the existing cached bytes without another dow
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -268,11 +262,9 @@ it('does not carry an old failed artifact into another conversation with the sam
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -313,11 +305,9 @@ it('does not publish an old pending artifact result into a replacement conversat
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -352,11 +342,9 @@ it('retires protected artifact presentation on a new authenticated lifetime with
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -397,11 +385,9 @@ it('does not revive a removed message artifact when the same message id is later
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -440,11 +426,9 @@ it('ignores an old rejected read after a remount and a newer preview request', a
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -506,11 +490,9 @@ it('retires an artifact removed from a live message before its name returns', as
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -543,11 +525,9 @@ it('retains a failed artifact through StrictMode effect replay and a sibling rem
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -585,11 +565,9 @@ it('does not reuse a retained artifact after chat scope changes with the same ch
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -623,11 +601,9 @@ it('fences a retained artifact across an existing host hold and release', async 
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
@@ -668,11 +644,9 @@ it('rejects an old artifact completion if the host is held before React renders 
     configurable: true,
     value: {
       rpc: {
-        listArtifacts: vi
-          .fn()
-          .mockResolvedValue({
-            artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
-          }),
+        listArtifacts: vi.fn().mockResolvedValue({
+          artifacts: [{ name: 'report.md', format: 'markdown', sizeBytes: 15 }],
+        }),
         downloadArtifact: download,
       },
     },
