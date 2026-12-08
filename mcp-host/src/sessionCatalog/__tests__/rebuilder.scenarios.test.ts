@@ -268,6 +268,46 @@ describe('SessionCatalogRebuilder', () => {
     expect(catalogChats(r, USER_B)).toHaveLength(200)
   })
 
+  it('S-H7/H8: a live change made after a page was read and published before control-api processes that page wins too', async () => {
+    const r = rig()
+    // 200 sessions of USER_B fill the first page; USER_A sorts after them.
+    for (let i = 0; i < 200; i += 1) await openRpcSession(r.h, USER_B, `chat-b-${i}`)
+    const later = await openRpcSession(r.h, USER_A, 'chat-a-late')
+    r.model.register(NONCE_1)
+    const publisher = new SessionCatalogPublisher({
+      hostRef: HOST,
+      gatewayBaseUrl: 'https://gateway.example',
+      runOp: op => r.h.handle.persistQueue.enqueueSync(op),
+      getAccessToken: () => 'runtime-access',
+      redactTitle: title => title,
+      fetchImpl: r.net.publish,
+    })
+    let changed = false
+    r.net.beforeAnswer = async (method, body) => {
+      if (changed || method !== 'POST' || !body?.includes('"phase":"rows"')) return
+      if ((JSON.parse(body) as { pageSeq: number }).pageSeq !== 1) return
+      changed = true
+      // Page 2 is already read with the old title; its rename reaches
+      // control-api as a live event before the page itself does.
+      r.h.manager.setTitle(later.conv, 'renamed after the read')
+      await r.h.handle.persistQueue.drain()
+      for (let i = 0; i < 3; i += 1) await publisher.flushNow({ timeoutMs: 10_000 })
+    }
+
+    await r.rebuilder.pollNow()
+    await publisher.stop()
+
+    expect(changed).toBe(true)
+    expect(r.model.get(NONCE_1)).toMatchObject({ status: 'completed' })
+    const second = rowsPhases(r)[1]!
+    expect(second.rows[0]!.fields.title).toBeUndefined()
+    expect(modelRow(r, USER_A, 'chat-a-late')).toMatchObject({
+      deleted: false,
+      event: { title: 'renamed after the read' },
+    })
+    expect(catalogChats(r, USER_B)).toHaveLength(200)
+  })
+
   it('S-H21b: a whole page of rows that cannot leave the host does not cut the walk', async () => {
     const r = rig()
     // Bound to another host: never sent. USER_B sorts first, so page 1 is all of them.

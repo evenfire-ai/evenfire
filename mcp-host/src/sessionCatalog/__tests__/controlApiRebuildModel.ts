@@ -427,6 +427,8 @@ export interface FakeRebuildNet {
   requests: Array<{ method: 'GET' | 'POST'; body?: string; status: number | 'network' }>
   /** One-shot overrides consumed in order; `undefined` lets the model answer. */
   responders: RebuildResponder[]
+  /** Runs before the model sees the request (what reached control-api first). */
+  beforeAnswer?: (method: 'GET' | 'POST', body: string | undefined) => Promise<void> | void
   /** Runs after the model answered and before the response returns. */
   beforeRespond?: (method: 'GET' | 'POST', body: string | undefined) => Promise<void> | void
   maxConcurrent: number
@@ -449,6 +451,7 @@ export function fakeRebuildNet(model: ControlApiRebuildModel): FakeRebuildNet {
           net.requests.push({ method: init.method, body: init.body, status: 'network' })
           throw new TypeError('fetch failed')
         }
+        if (answer === undefined) await net.beforeAnswer?.(init.method, init.body)
         const response =
           answer ?? (init.method === 'GET' ? model.poll() : model.phase(init.body ?? ''))
         net.requests.push({ method: init.method, body: init.body, status: response.status })
