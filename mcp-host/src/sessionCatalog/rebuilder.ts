@@ -107,6 +107,19 @@ export interface SessionCatalogRebuilderOptions {
   sleep?: (ms: number, signal: AbortSignal) => Promise<void>
 }
 
+/**
+ * What the publisher's regression check reads of the snapshot pages this
+ * process read (the bound of C4 step 4).
+ */
+export interface SnapshotPageWatermarks {
+  /**
+   * The highest page watermark read for `hostEpoch`, or undefined. Drops the
+   * entries of lower epochs first: the epochs of the batches never go down,
+   * and an entry is dropped only once no batch can still ask for it.
+   */
+  maxPageWatermarkFor(hostEpoch: string): number | undefined
+}
+
 /** The pair of the current attempt; set by the epoch rotation, cleared when the run ends. */
 interface ActiveRebuild {
   nonce: string
@@ -155,7 +168,7 @@ function countRun(outcome: RebuildRunOutcome): void {
   sessionCatalogRebuildTotal.inc({ phase: 'run', result: outcome })
 }
 
-export class SessionCatalogRebuilder {
+export class SessionCatalogRebuilder implements SnapshotPageWatermarks {
   private readonly hostRef: string
   private readonly url: string
   private readonly runOp: <T>(op: WorkerOp) => Promise<T>
@@ -177,6 +190,15 @@ export class SessionCatalogRebuilder {
   private readonly firstStartAtByNonce = new Map<string, number>()
   private readonly abortedNonces = new Set<string>()
   private lastOutcome: { nonce: string; outcome: RebuildRunOutcome } | null = null
+  /**
+   * The highest watermark of a snapshot page read per epoch, raised when the
+   * page is read and before it is posted. control-api counts a page's
+   * watermark in the lastAppliedVersion it reports, and the page may be read
+   * after a batch the publisher has in flight: without this bound that batch's
+   * 200 looks like a database that lost commits. Kept apart from `active` so
+   * a page posted by a run that ended or aborted still counts.
+   */
+  private readonly maxPageWatermarkRead = new Map<string, number>()
   private warnedAbsent = false
 
   private started = false
@@ -235,6 +257,19 @@ export class SessionCatalogRebuilder {
     if (!this.active) return false
     const anchor = this.firstStartAtByNonce.get(this.active.nonce)
     return anchor !== undefined && now - anchor < this.holdMs
+  }
+
+  maxPageWatermarkFor(hostEpoch: string): number | undefined {
+    const asked = parseHostEpoch(hostEpoch)
+    if (asked.ok) {
+      for (const key of this.maxPageWatermarkRead.keys()) {
+        const held = parseHostEpoch(key)
+        if (held.ok && held.epochSeqNumber < asked.epochSeqNumber) {
+          this.maxPageWatermarkRead.delete(key)
+        }
+      }
+    }
+    return this.maxPageWatermarkRead.get(hostEpoch)
   }
 
   /** The last run that ended, for tests and diagnostics. */
@@ -414,7 +449,7 @@ export class SessionCatalogRebuilder {
       const attempt = startResponse.attempt
       this.active.attempt = attempt
 
-      const pageCount = await this.sendSnapshot(nonce, attempt, deadline, signal)
+      const pageCount = await this.sendSnapshot(nonce, begun.hostEpoch, attempt, deadline, signal)
 
       const ended = await this.postPhase(
         serializeRebuildPhase({ phase: 'end', nonce, attempt, pageCount }),
@@ -461,6 +496,7 @@ export class SessionCatalogRebuilder {
   /** Sends every snapshot page and returns how many pageSeq were sent. */
   private async sendSnapshot(
     nonce: string,
+    hostEpoch: string,
     attempt: number,
     deadline: number,
     signal: AbortSignal
@@ -477,6 +513,10 @@ export class SessionCatalogRebuilder {
       // A read with no rows sends no page: zero rpc sessions end with
       // pageCount 0. A page whose rows were all left out is still sent, empty.
       if (page.rawCount === 0) return pageSeq
+      this.maxPageWatermarkRead.set(
+        hostEpoch,
+        Math.max(this.maxPageWatermarkRead.get(hostEpoch) ?? 0, page.watermark)
+      )
       const rows = this.prepareRows(page)
       // Split once: a retry resends these exact bodies.
       for (const chunk of this.splitPage(nonce, attempt, pageSeq, rows)) {

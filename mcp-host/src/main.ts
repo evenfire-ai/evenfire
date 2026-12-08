@@ -3650,6 +3650,8 @@ function startSessionCatalogPublisher(): void {
     refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
     redactTitle: createSessionTitleRedactor(operatorSecretEntries),
     drainHoldMs: config.sessionCatalogDrainHoldMs,
+    // Read on each answer: the rebuilder is created below.
+    getSnapshotPageWatermarks: () => sessionCatalogRebuilder,
   })
   sessionCatalogPublisher.start()
   logger.info({ hostRef: config.hostName }, '[Main] Session catalog publisher started')

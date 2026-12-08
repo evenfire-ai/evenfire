@@ -19,6 +19,7 @@ import { logger } from '../../logger'
 import {
   sessionCatalogDrainHoldSeconds,
   sessionCatalogPendingConnectDroppedTotal,
+  sessionCatalogRegressionTotal,
 } from '../metrics'
 import { SessionCatalogPublisher, type SessionCatalogPublisherOptions } from '../publisher'
 import {
@@ -487,6 +488,37 @@ describe('SessionCatalogPublisher', () => {
     expect(bodyEpoch(r.net.bodies[1]!)).toMatch(/\.2$/)
     expect(modelRow(r, USER_A, 'chat-reused')).toBeDefined()
     expect(outboxCount(r.h.db)).toBe(0)
+  })
+
+  it('S-H13i: after a crash that lost sent commits, live writes during the POST do not hide the regression', async () => {
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-after-crash')
+    // control-api applied up to v5 of this epoch before the node crash lost them.
+    r.model.adopt(await r.dbId(), 1)
+    r.model.lastApplied = 5
+    r.model.maxKnown = 5
+    const regressionsBefore =
+      (await sessionCatalogRegressionTotal.get()).values.find(v => v.labels.signal === 'applied')
+        ?.value ?? 0
+    let live = 0
+    r.net.beforeRespond = async () => {
+      if (live > 0) return
+      // Live traffic after the restart takes the lost versions again, past v5,
+      // while the first batch (read at v1) is in flight.
+      for (live = 1; live <= 6; live += 1) await openRpcSession(r.h, USER_B, `chat-live-${live}`)
+    }
+    await r.cycle()
+
+    const meta = await r.meta()
+    expect(meta.watermark).toBeGreaterThan(5)
+    expect(await r.seq()).toBe(2)
+    expect(
+      (await sessionCatalogRegressionTotal.get()).values.find(v => v.labels.signal === 'applied')
+        ?.value ?? 0
+    ).toBe(regressionsBefore + 1)
+    expect(
+      outboxRow(r.h.db, (await openRpcSession(r.h, USER_A, 'chat-after-crash')).conv.id)
+    ).toBeDefined()
   })
 
   it('S-H18: a 404 marks the endpoint absent and releases the gate; a later 2xx clears it', async () => {

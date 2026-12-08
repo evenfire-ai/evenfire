@@ -48,6 +48,7 @@ import {
   sessionCatalogStaleEpochTotal,
 } from './metrics'
 import { type UnvalidatedCatalogEvent, catalogEventFromOutboxRow } from './outboxEvent'
+import type { SnapshotPageWatermarks } from './rebuilder'
 import { type WireShape, prepareCatalogWire } from './wire'
 
 export const SESSION_CATALOG_EVENTS_PATH = '/api/v1/mcp-host/session-catalog/events'
@@ -85,6 +86,11 @@ export interface SessionCatalogPublisherOptions {
   requestTimeoutMs?: number
   fetchImpl?: SessionCatalogFetch
   now?: () => number
+  /**
+   * The rebuilder's record of the snapshot pages it read, read on every 200.
+   * A getter, not the value: the rebuilder is built after the publisher.
+   */
+  getSnapshotPageWatermarks?: () => SnapshotPageWatermarks | null | undefined
 }
 
 export interface SessionCatalogPublisherState {
@@ -126,6 +132,7 @@ export class SessionCatalogPublisher {
   private readonly requestTimeoutMs: number
   private readonly fetchImpl: SessionCatalogFetch
   private readonly now: () => number
+  private readonly getSnapshotPageWatermarks: () => SnapshotPageWatermarks | null | undefined
 
   private pendingCount = 0
   private pendingSince: number | null = null
@@ -158,6 +165,7 @@ export class SessionCatalogPublisher {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.fetchImpl = options.fetchImpl ?? (fetch as unknown as SessionCatalogFetch)
     this.now = options.now ?? Date.now
+    this.getSnapshotPageWatermarks = options.getSnapshotPageWatermarks ?? (() => undefined)
   }
 
   start(): void {
@@ -461,10 +469,17 @@ export class SessionCatalogPublisher {
   ): Promise<Delivery> {
     const parsed = parseIngestResponse(body)
     if (!parsed.ok) return this.backoff('unexpected_status', 'catalog_invalid_ingest_response')
-    // control-api only knows versions this state.db sent in this epoch, all at
-    // most the watermark read with the batch. More means this database lost
-    // commits it had already sent (restore, or a node crash).
-    if (parsed.lastAppliedVersion > batch.watermark) {
+    // What control-api knows of this epoch is what this state.db sent live,
+    // at most the watermark read with some batch, and the snapshot pages this
+    // process read, at most their recorded watermark (a page read after this
+    // batch was read counts too). A page sent by an earlier process on the
+    // same database is at most its durable watermark, so at most this batch's.
+    // More than both means this database lost commits it had already sent
+    // (restore, or a node crash). The bound is never the current watermark:
+    // live writes after a crash would raise it past the lost commits.
+    const pageWatermark =
+      this.getSnapshotPageWatermarks()?.maxPageWatermarkFor(batch.hostEpoch) ?? 0
+    if (parsed.lastAppliedVersion > Math.max(batch.watermark, pageWatermark)) {
       return this.raiseEpoch(epochSeqOf(batch.hostEpoch) + 1, 'applied')
     }
     // Today control-api processes a whole batch and answers with its last
