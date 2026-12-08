@@ -346,12 +346,11 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
 
   async function unmatched() {
     const { rows } = await pool.query(
-      `SELECT communication_channel_ref, provider_email, attempt_count
+      `SELECT communication_channel_ref, attempt_count
          FROM external_channel_unmatched_senders ORDER BY communication_channel_ref`
     )
     return rows as Array<{
       communication_channel_ref: string
-      provider_email: string | null
       attempt_count: number
     }>
   }
@@ -495,12 +494,10 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
       {
         communication_channel_ref: 'channels/slack-b',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])
@@ -523,7 +520,6 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 2,
       },
     ])
@@ -612,7 +608,6 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])
@@ -628,7 +623,6 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])

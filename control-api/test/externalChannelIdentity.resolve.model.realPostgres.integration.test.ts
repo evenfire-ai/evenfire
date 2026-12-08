@@ -199,7 +199,6 @@ type ModelAccount = { key: Key; bot: Bot; userId: string; active: boolean; proje
 type ModelUnmatched = {
   key: Key
   bot: Bot
-  email: string | null
   attempts: number
   fresh: boolean
 }
@@ -290,10 +289,9 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
     const row = m.unmatched.find(candidate => candidate.key === key && candidate.bot === bot)
     if (row) {
       row.attempts += 1
-      row.email = email
       row.fresh = true
     } else {
-      m.unmatched.push({ key, bot, email, attempts: 1, fresh: true })
+      m.unmatched.push({ key, bot, attempts: 1, fresh: true })
     }
     return NOT_FOUND
   }
@@ -896,10 +894,9 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     const unmatched = await pool.query<{
       communication_channel_ref: string
       provider_account_id: string
-      provider_email: string | null
       attempt_count: number
     }>(
-      `SELECT communication_channel_ref, provider_account_id, provider_email, attempt_count
+      `SELECT communication_channel_ref, provider_account_id, attempt_count
          FROM external_channel_unmatched_senders
         ORDER BY communication_channel_ref, provider_account_id`
     )
@@ -921,7 +918,6 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       unmatched: unmatched.rows.map(row => ({
         key: KEY_OF_PROVIDER_USER[row.provider_account_id],
         bot: BOT_OF_NAME[row.communication_channel_ref.slice(NS.length + 1)],
-        email: row.provider_email,
         attempts: row.attempt_count,
       })),
     }
@@ -941,7 +937,6 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         m.unmatched.map(row => ({
           key: row.key,
           bot: row.bot,
-          email: row.email,
           attempts: row.attempts,
         }))
       ),

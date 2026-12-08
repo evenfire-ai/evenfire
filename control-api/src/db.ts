@@ -3511,7 +3511,8 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
  *   `workflow_approval_medium_accounts.user_id` has none: a hard-deleted user's
  *   disabled identity stays as history.
  * - `external_channel_unmatched_senders` records senders the email lookup did
- *   not match, per External channel ref and provider key.
+ *   not match, per External channel ref and provider key. It stores no email
+ *   address.
  * - `workflow_approval_medium_accounts.projected` marks account rows the email
  *   link projects; code-confirmed rows keep the default `false`.
  * - The active-account unique index excludes Slack; Slack gets its own unique
@@ -3568,7 +3569,6 @@ async function applyExternalChannelIdentitiesSchema(db: DbClient): Promise<void>
       medium TEXT NOT NULL CHECK (medium IN ('slack', 'teams')),
       provider_scope_id TEXT NOT NULL,
       provider_account_id TEXT NOT NULL,
-      provider_email TEXT NULL,
       attempt_count INTEGER NOT NULL CHECK (attempt_count > 0),
       first_seen_at TIMESTAMPTZ NOT NULL,
       last_seen_at TIMESTAMPTZ NOT NULL,

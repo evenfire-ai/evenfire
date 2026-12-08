@@ -305,12 +305,11 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
   async function unmatched() {
     const { rows } = await pool.query(
-      `SELECT communication_channel_ref, provider_email, attempt_count
+      `SELECT communication_channel_ref, attempt_count
          FROM external_channel_unmatched_senders ORDER BY communication_channel_ref`
     )
     return rows as Array<{
       communication_channel_ref: string
-      provider_email: string | null
       attempt_count: number
     }>
   }
@@ -377,7 +376,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('T02: a sender whose email matches no user is recorded as unmatched with its email', async () => {
+  it('T02: a sender whose email matches no user is recorded as unmatched', async () => {
     addChannel('slack-a', [])
     slack.email = 'nobody@example.test'
 
@@ -390,11 +389,37 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])
     expect(await identities()).toEqual([])
+    expect(slack.usersInfoCalls).toBe(1)
+  })
+
+  it("an unmatched sender's row holds no email", async () => {
+    addChannel('slack-a', [])
+    slack.email = 'unmatched-address@fixture.example.test'
+
+    await expect(resolve('slack-a')).resolves.toEqual({
+      ok: false,
+      status: 404,
+      error: 'medium_account_not_found',
+    })
+
+    // The whole row, every column, as Postgres stores it.
+    const { rows } = await pool.query<{ row: Record<string, unknown> }>(
+      `SELECT to_jsonb(u) AS row FROM external_channel_unmatched_senders u`
+    )
+    expect(rows).toHaveLength(1)
+    const row = rows[0]!.row
+    expect(row).toMatchObject({
+      communication_channel_ref: 'channels/slack-a',
+      provider_scope_id: WORKSPACE,
+      provider_account_id: SENDER,
+      attempt_count: 1,
+    })
+    expect(JSON.stringify(row)).not.toContain('unmatched-address')
+    expect(JSON.stringify(row).toLowerCase()).not.toContain('@fixture.example.test')
     expect(slack.usersInfoCalls).toBe(1)
   })
 
@@ -416,19 +441,18 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'gone@example.test',
         attempt_count: 1,
       },
     ])
   })
 
-  it('T04: no profile email is unmatched with a NULL email; a foreign team writes nothing (R125)', async () => {
+  it('T04: no profile email is unmatched; a foreign team writes nothing (R125)', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = null
     await expect(resolve('slack-a')).resolves.toMatchObject({ ok: false, status: 404 })
     expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-a', provider_email: null, attempt_count: 1 },
+      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
     ])
 
     await pool.query('TRUNCATE external_channel_unmatched_senders')
@@ -648,7 +672,6 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 3,
       },
     ])
@@ -684,12 +707,10 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(await unmatched()).toEqual([
       {
         communication_channel_ref: 'channels/slack-a',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
       {
         communication_channel_ref: 'channels/slack-b',
-        provider_email: 'nobody@example.test',
         attempt_count: 1,
       },
     ])
@@ -875,10 +896,10 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     )
     await pool.query(
       `INSERT INTO external_channel_unmatched_senders
-         (communication_channel_ref, medium, provider_scope_id, provider_account_id, provider_email,
+         (communication_channel_ref, medium, provider_scope_id, provider_account_id,
           attempt_count, first_seen_at, last_seen_at, looked_up_at)
-       VALUES ('channels/slack-a', 'slack', $1, 'U0OTHER1', NULL, 1, now(), now(), now()),
-              ('channels/slack-b', 'slack', $1, 'U0OTHER1', NULL, 1, now(), now(), now())`,
+       VALUES ('channels/slack-a', 'slack', $1, 'U0OTHER1', 1, now(), now(), now()),
+              ('channels/slack-b', 'slack', $1, 'U0OTHER1', 1, now(), now(), now())`,
       [WORKSPACE]
     )
 

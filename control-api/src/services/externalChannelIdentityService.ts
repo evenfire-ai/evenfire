@@ -162,7 +162,7 @@ export async function resolveExternalChannelSender(
   if (!lookup.ok) return lookup.result
   const matchedUserId = lookup.email ? await matchActiveUserByEmail(pool, lookup.email) : null
   if (!matchedUserId) {
-    await upsertUnmatchedSender(channel.ref, key, lookup.email)
+    await upsertUnmatchedSender(channel.ref, key)
     return NOT_FOUND
   }
   const linkedUserId = await linkIdentityByEmail(key, matchedUserId)
@@ -244,22 +244,18 @@ async function countRecentUnmatchedSender(ref: string, key: SlackIdentityKey): P
   return (result.rowCount ?? 0) > 0
 }
 
-async function upsertUnmatchedSender(
-  ref: string,
-  key: SlackIdentityKey,
-  providerEmail: string | null
-): Promise<void> {
+/** Records a looked-up sender with no match; the email itself is not stored. */
+async function upsertUnmatchedSender(ref: string, key: SlackIdentityKey): Promise<void> {
   await pool.query(
     `INSERT INTO external_channel_unmatched_senders
-       (communication_channel_ref, medium, provider_scope_id, provider_account_id, provider_email,
+       (communication_channel_ref, medium, provider_scope_id, provider_account_id,
         attempt_count, first_seen_at, last_seen_at, looked_up_at)
-     VALUES ($1, 'slack', $2, $3, $4, 1, now(), now(), now())
+     VALUES ($1, 'slack', $2, $3, 1, now(), now(), now())
      ON CONFLICT (communication_channel_ref, medium, provider_scope_id, provider_account_id)
      DO UPDATE SET attempt_count = external_channel_unmatched_senders.attempt_count + 1,
                    last_seen_at = now(),
-                   provider_email = EXCLUDED.provider_email,
                    looked_up_at = now()`,
-    [ref, key.providerScopeId, key.providerAccountId, providerEmail]
+    [ref, key.providerScopeId, key.providerAccountId]
   )
 }
 

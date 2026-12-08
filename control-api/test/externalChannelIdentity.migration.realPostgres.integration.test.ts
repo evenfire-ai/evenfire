@@ -254,6 +254,42 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(await identities(pool)).toEqual([])
   }, 120_000)
 
+  it('the unmatched sender table has no email column', async () => {
+    const pool = await createDatabase('mig0161_unmatched_columns')
+    await runInitDb(pool)
+
+    const primaryKey = await pool.query<{ column_name: string }>(
+      `SELECT a.attname AS column_name
+         FROM pg_index i
+         JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey)
+        WHERE i.indrelid = 'public.external_channel_unmatched_senders'::regclass
+          AND i.indisprimary
+        ORDER BY a.attnum`
+    )
+    expect(primaryKey.rows.map(row => row.column_name)).toEqual([
+      'communication_channel_ref',
+      'medium',
+      'provider_scope_id',
+      'provider_account_id',
+    ])
+
+    const columns = await pool.query<{ column_name: string }>(
+      `SELECT column_name FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'external_channel_unmatched_senders'
+        ORDER BY ordinal_position`
+    )
+    expect(columns.rows.map(row => row.column_name)).toEqual([
+      'communication_channel_ref',
+      'medium',
+      'provider_scope_id',
+      'provider_account_id',
+      'attempt_count',
+      'first_seen_at',
+      'last_seen_at',
+      'looked_up_at',
+    ])
+  }, 120_000)
+
   it('T18 (R45, R47, R48, R49, R50): backfills Slack identities from a seeded 0160 database', async () => {
     const pool = await databaseAt0160('mig0161_seeded')
     const team = 'T0161'
@@ -847,8 +883,8 @@ verify_runtime_access_contract`,
         await client.query(
           `INSERT INTO external_channel_unmatched_senders(
              communication_channel_ref, medium, provider_scope_id, provider_account_id,
-             provider_email, attempt_count, first_seen_at, last_seen_at, looked_up_at
-           ) VALUES ('ns/cc', 'slack', 'T-T19', 'U-T19', NULL, 1, now(), now(), now())`
+             attempt_count, first_seen_at, last_seen_at, looked_up_at
+           ) VALUES ('ns/cc', 'slack', 'T-T19', 'U-T19', 1, now(), now(), now())`
         )
         await client.query(
           `UPDATE external_channel_unmatched_senders
