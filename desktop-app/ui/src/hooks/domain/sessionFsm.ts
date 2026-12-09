@@ -31,13 +31,17 @@ type PendingApprovalLite = RpcPendingApprovalLite & { inputPreview?: ApprovalInp
  *    local `SEND_STARTED` (stale `snapshotEpoch`) is dropped; and an idle/parity
  *    snapshot never downgrades a live in-flight phase (mirrors
  *    `mergeSeededSessionStates`). `epoch` still exists for THIS rule (bumped on
- *    every `SEND_STARTED`, compared against `snapshotEpoch`).
+ *    every `SEND_STARTED`, compared against `snapshotEpoch`). A denial is
+ *    terminal: once that decision is recorded, an idle snapshot settles the
+ *    phase, and a later live snapshot of the same request cannot restore the
+ *    gate.
  *  - R3 approval decisions: only `server`/`stream` sources set
  *    `awaiting_approval`; a local `APPROVAL_DECIDED` optimistically moves to
  *    `processing`; a following `APPROVAL_DECISION_FAILED` reverts UNLESS a
  *    later stream/server event already arrived for the task or the requestId no
  *    longer matches (suppression — a decision that reached the server must not
- *    resurrect the gate).
+ *    resurrect the gate). The decided request id is remembered until the next
+ *    send so a stale suspend or session poll cannot reopen it.
  *  - R4 stream-loss is not terminal: recovery routes through `reconcileChat`,
  *    which flips `syncing` via `RECONCILE_STARTED` and schedules the re-derive.
  *  - R5 teardown: `CHAT_DELETED` removes the entry and emits a
@@ -64,7 +68,20 @@ export interface SessionFsmState {
   /** R3 bookkeeping — an optimistic local decision awaiting server/stream
    *  confirmation. `superseded` is set once any stream/server event for the task
    *  arrives after the decision. NOT projected to the UI. */
-  decision?: { requestId: string; approval?: PendingApprovalLite; superseded: boolean }
+  decision?: {
+    requestId: string
+    outcome?: 'approve' | 'deny'
+    approval?: PendingApprovalLite
+    superseded: boolean
+  }
+  /**
+   * The request a local approve/deny already closed. Survives the optimistic
+   * `processing` phase, the terminal, and a later idle snapshot so a stale
+   * session poll or a replayed `suspended` cannot reopen that same gate.
+   * Cleared on the next send and on a failed decision that must show the gate
+   * again. The id is projected for the approval card; the outcome is not.
+   */
+  settledApproval?: { requestId: string; outcome: 'approve' | 'deny' }
   /** GAP-N3 dedupe — the last approval for which a notification was emitted.
    *  NOT projected. */
   notified?: { taskId: string; requestId: string }
@@ -190,6 +207,7 @@ export function sessionFsmReducer(
           syncing: false,
           offlineUnderlying: undefined,
           decision: undefined,
+          settledApproval: undefined,
           notified: undefined,
         },
         effects: [],
@@ -209,6 +227,11 @@ export function sessionFsmReducer(
 
     case 'STREAM_SUSPENDED': {
       if (isStale(state, event.taskId)) return { state, effects: [] }
+      // A replay of the request that was just approved or denied must not reopen
+      // the gate in this view or any other that shares the session projection.
+      if (state.settledApproval?.requestId === event.approval.requestId) {
+        return { state, effects: [] }
+      }
       const effects: SessionFsmEffect[] = []
       const alreadyNotified =
         state.notified?.taskId === event.taskId &&
@@ -287,9 +310,27 @@ export function sessionFsmReducer(
         state.phase === 'processing' ||
         state.phase === 'sending' ||
         state.phase === 'awaiting_approval'
+      const denySettled = state.settledApproval?.outcome === 'deny'
+      // The decided request is closed. A poll that still reports it pending was
+      // read before the decision landed; applying it would put the gate and the
+      // running badge back in every open view.
+      if (
+        event.state === 'awaiting_approval' &&
+        state.settledApproval &&
+        event.pendingApproval?.requestId === state.settledApproval.requestId
+      ) {
+        return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
+      }
+      // A denial is terminal on the server (the session is idle). A snapshot that
+      // still says the same task is running or waiting was captured too early.
+      if (denySettled && snapLive) {
+        return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
+      }
       // Parity with mergeSeededSessionStates: an idle/parity snapshot never
       // downgrades a live in-flight phase (the snapshot may predate the send).
-      if (liveInFlight && !snapLive) {
+      // A denial is the exception: the idle read is the terminal state, and
+      // dropping it leaves the running badge up after the stream is released.
+      if (liveInFlight && !snapLive && !denySettled) {
         return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
       }
       const next: SessionFsmState = {
@@ -320,8 +361,10 @@ export function sessionFsmReducer(
           phase: 'processing',
           activeTaskId: event.taskId,
           pendingApproval: undefined,
+          settledApproval: { requestId: event.requestId, outcome: event.decision },
           decision: {
             requestId: event.requestId,
+            outcome: event.decision,
             approval: state.pendingApproval,
             superseded: false,
           },
@@ -353,6 +396,7 @@ export function sessionFsmReducer(
           phase: 'awaiting_approval',
           pendingApproval: d.approval,
           decision: undefined,
+          settledApproval: undefined,
         },
         effects: [reconcile],
       }
@@ -429,6 +473,8 @@ export interface SessionStateProjection {
   state: SessionLifecycleState
   activeTaskId?: string
   pendingApproval?: PendingApprovalLite
+  /** Set after a local approve/deny of this request. Cards must not offer it again. */
+  settledApprovalRequestId?: string
   syncing: boolean
   offlineMode?: boolean
   tokens?: SessionTokensLite
@@ -441,6 +487,7 @@ export function projectSessionState(fsm: SessionFsmState): SessionStateProjectio
     state: underlying,
     activeTaskId: fsm.activeTaskId,
     pendingApproval: fsm.phase === 'awaiting_approval' ? fsm.pendingApproval : undefined,
+    ...(fsm.settledApproval ? { settledApprovalRequestId: fsm.settledApproval.requestId } : {}),
     syncing: fsm.syncing,
     ...(fsm.phase === 'offline' ? { offlineMode: true } : {}),
     ...(fsm.tokens ? { tokens: fsm.tokens } : {}),

@@ -115,6 +115,7 @@ import {
 } from './sessionFsm'
 import {
   mapTrackerStatusToProgress,
+  presentApprovalProgress,
   readApprovalInputPreview,
   readShellCard,
 } from './trackerToProgress'
@@ -2501,17 +2502,27 @@ export function useAgentChatController({
         snapshotEpoch,
       })
       const { agentRef, chatId } = parseTaskKey(chatKey)
-      // Zombie-ack (epoch-anchored — correction > healing): the server reports
-      // idle, so any residual tracker entry is a zombie (a stream-loss reconcile
-      // that rejoined a still-`processing` task but whose rejoined SSE never
-      // reached a clean terminal) UNLESS a fresher local `SEND_STARTED` bumped the
-      // epoch DURING this reconcile's await — in which case the residual is that
-      // brand-new live task and must never be torn down (P2 over-heal regression).
-      // R2's epoch replaces the old taskId-matching + `recoveringTaskIdByKeyRef`
-      // bookkeeping: a re-rejoin during the await does NOT bump the epoch, so its
-      // residual is still acked (P2-B); only a real send does.
+      // Zombie-ack (epoch-anchored): the server reports idle, so any residual
+      // tracker entry is a stream that will not deliver a terminal (a dropped
+      // connection, or a denial whose terminal lost the race with this
+      // reconcile). A fresher local `SEND_STARTED` bumps the epoch during this
+      // fetch and must not be torn down. Clear the message stepper before the
+      // ack: ack does not notify subscribers, so a suspended card would stay
+      // on every view of the conversation.
       const epochUnchanged = (fsm.getState(chatKey)?.epoch ?? 0) === snapshotEpoch
-      if (epochUnchanged && tracker.get(chatKey as TaskKey)) tracker.ack(chatKey as TaskKey)
+      const residual = tracker.get(chatKey as TaskKey)
+      if (epochUnchanged && residual) {
+        if (residual.userMessageId && residual.userMessageId !== '<unknown>') {
+          updateMessageProgress(agentRef, residual.userMessageId, () => ({
+            taskId: residual.taskId,
+            status: 'completed',
+            steps: residual.steps,
+            currentIteration: residual.currentIteration,
+            llmElapsedMs: residual.llmElapsedMs,
+          }))
+        }
+        tracker.ack(chatKey as TaskKey)
+      }
 
       // Active chat → reflect any newly-persisted server turns into the visible
       // view (replace-never-append parity with switchToChat Phase 2, A.4.4).
@@ -2584,7 +2595,7 @@ export function useAgentChatController({
       }
       return 'fell_through_to_resend'
     },
-    [fsm, tracker, hydrateActiveChatFromServer, appendAssistantMessage]
+    [fsm, tracker, hydrateActiveChatFromServer, appendAssistantMessage, updateMessageProgress]
   )
 
   const hideHostAccess = useCallback(
@@ -3347,12 +3358,34 @@ export function useAgentChatController({
   // wins when present.
   const activeSuspendKey =
     selectedAgent && activeChatId ? makeTaskKey(selectedAgent, activeChatId) : null
-  const activeFsmApproval = activeSuspendKey
-    ? sessionStateByChatKey[activeSuspendKey]?.pendingApproval
-    : undefined
+  const activeSession = activeSuspendKey ? sessionStateByChatKey[activeSuspendKey] : undefined
+  const activeFsmApproval = activeSession?.pendingApproval
+  const settledApprovalRequestId = activeSession?.settledApprovalRequestId
+  const activeSessionState = activeSession?.state
+  // The message whose stepper last mirrored this chat's tracker. Acking the
+  // tracker does not notify subscribers, so an idle session clears that stepper
+  // from here — otherwise a side chat opened afterwards still shows the gate.
+  const mirroredApprovalMessageRef = useRef<{ key: string; messageId: string } | null>(null)
   useEffect(() => {
     if (!selectedAgent || !activeChatId) return
     const key = makeTaskKey(selectedAgent, activeChatId)
+    const mirrored = mirroredApprovalMessageRef.current
+    if (
+      (activeSessionState === 'idle' || activeSessionState === undefined) &&
+      !tracker.get(key) &&
+      mirrored?.key === key
+    ) {
+      mirroredApprovalMessageRef.current = null
+      updateMessageProgress(selectedAgent, mirrored.messageId, previous =>
+        previous.status === 'suspended' || previous.suspendedInfo
+          ? {
+              ...previous,
+              status: 'completed',
+              suspendedInfo: undefined,
+            }
+          : previous
+      )
+    }
     return tracker.subscribe(key, state => {
       // A stream-loss terminal is owned by `onTrackerTerminal` (reconcile →
       // rejoin / render the durable reply, or paint the error itself only if
@@ -3365,48 +3398,41 @@ export function useAgentChatController({
       ) {
         return
       }
-      const suspendedInfo = state.pendingApproval
+      const approvalSource = state.pendingApproval ?? activeFsmApproval
+      const suspendedInfo = approvalSource
         ? {
-            requestId: state.pendingApproval.requestId,
-            displayName: state.pendingApproval.displayName || 'Unknown Tool',
+            requestId: approvalSource.requestId,
+            displayName: approvalSource.displayName || 'Unknown Tool',
             // U5: carry the connect_required discriminator (+ server) so the
             // live message ProgressStepper renders "Connect <server>" instead of a
             // generic Approve/Deny prompt. Absent on ordinary approval suspensions.
-            reason: state.pendingApproval.reason,
-            mcpServerName: state.pendingApproval.mcpServerName,
-            alwaysApproveAllowed: state.pendingApproval.alwaysApproveAllowed,
-            inputPreview: readApprovalInputPreview(state.pendingApproval.inputPreview),
+            // The FSM fallback (rejoin, SERVER_SNAPSHOT before the sticky
+            // `suspended` SSE replays) uses the same shape.
+            reason: approvalSource.reason,
+            mcpServerName: approvalSource.mcpServerName,
+            alwaysApproveAllowed: approvalSource.alwaysApproveAllowed,
+            inputPreview: readApprovalInputPreview(approvalSource.inputPreview),
             ...(() => {
-              const shellCard = readShellCard(state.pendingApproval.shellCard)
+              const shellCard = readShellCard(approvalSource.shellCard)
               return shellCard ? { shellCard } : {}
             })(),
           }
-        : activeFsmApproval
-          ? {
-              requestId: activeFsmApproval.requestId,
-              displayName: activeFsmApproval.displayName || 'Unknown Tool',
-              // U5 — the optimistic-paint fallback (rejoin, SERVER_SNAPSHOT before the
-              // sticky `suspended` SSE replays) must ALSO carry the connect_required
-              // discriminator so the live-message stepper renders "Connect <server>",
-              // not a generic Approve/Deny, during that window. Mirrors the tracker
-              // branch above and InFlightAssistantPlaceholder's fallback.
-              reason: activeFsmApproval.reason,
-              mcpServerName: activeFsmApproval.mcpServerName,
-              alwaysApproveAllowed: activeFsmApproval.alwaysApproveAllowed,
-              inputPreview: readApprovalInputPreview(activeFsmApproval.inputPreview),
-              ...(() => {
-                const shellCard = readShellCard(activeFsmApproval.shellCard)
-                return shellCard ? { shellCard } : {}
-              })(),
-            }
-          : undefined
+        : undefined
+      const presented = presentApprovalProgress({
+        trackerStatus: mapTrackerStatusToProgress(state.status),
+        trackerRequestId: state.pendingApproval?.requestId,
+        fallbackRequestId: activeFsmApproval?.requestId,
+        sessionState: activeSessionState,
+        settledApprovalRequestId,
+      })
+      mirroredApprovalMessageRef.current = { key, messageId: state.userMessageId }
       updateMessageProgress(selectedAgent, state.userMessageId, () => ({
         taskId: state.taskId,
-        status: mapTrackerStatusToProgress(state.status),
+        status: presented.status,
         steps: state.steps,
         currentIteration: state.currentIteration,
         llmElapsedMs: state.llmElapsedMs,
-        suspendedInfo,
+        suspendedInfo: presented.hideApproval ? undefined : suspendedInfo,
         cancelReason:
           state.terminalResult?.kind === 'cancelled' ? state.terminalResult.reason : undefined,
       }))
@@ -3435,6 +3461,8 @@ export function useAgentChatController({
     updateMessageProgress,
     updateMessageActivity,
     activeFsmApproval,
+    activeSessionState,
+    settledApprovalRequestId,
   ])
 
   // Puts an undelivered payload back in the composer: the text in the draft of

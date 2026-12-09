@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { TaskState } from '@contexts/AgentTaskTrackerContext'
 import {
   mapTrackerStatusToProgress,
+  presentApprovalProgress,
   readApprovalInputPreview,
   trackerStateToTaskProgress,
 } from '../trackerToProgress'
@@ -65,6 +66,59 @@ describe('trackerStateToTaskProgress', () => {
       requestId: 'req-1',
       displayName: 'Unknown Tool',
     })
+  })
+
+  it('keeps an open suspension actionable', () => {
+    expect(
+      presentApprovalProgress({
+        trackerStatus: 'suspended',
+        trackerRequestId: 'req-1',
+        sessionState: 'awaiting_approval',
+      })
+    ).toEqual({ status: 'suspended', hideApproval: false })
+  })
+
+  it('keeps a rejoin fallback approval while the tracker has not replayed suspended yet', () => {
+    expect(
+      presentApprovalProgress({
+        trackerStatus: 'connecting',
+        fallbackRequestId: 'req-1',
+        sessionState: 'awaiting_approval',
+      })
+    ).toEqual({ status: 'connecting', hideApproval: false })
+  })
+
+  it('stops offering a request that this session already denied, even if the tracker is still suspended', () => {
+    expect(
+      presentApprovalProgress({
+        trackerStatus: 'suspended',
+        trackerRequestId: 'req-1',
+        sessionState: 'processing',
+        settledApprovalRequestId: 'req-1',
+      })
+    ).toEqual({ status: 'active', hideApproval: true })
+  })
+
+  it('clears a suspended stepper once the session is idle', () => {
+    expect(
+      presentApprovalProgress({
+        trackerStatus: 'suspended',
+        trackerRequestId: 'req-1',
+        sessionState: 'idle',
+        settledApprovalRequestId: 'req-1',
+      })
+    ).toEqual({ status: 'completed', hideApproval: true })
+  })
+
+  it('still offers a later request after an earlier one was approved', () => {
+    expect(
+      presentApprovalProgress({
+        trackerStatus: 'suspended',
+        trackerRequestId: 'req-2',
+        sessionState: 'awaiting_approval',
+        settledApprovalRequestId: 'req-1',
+      })
+    ).toEqual({ status: 'suspended', hideApproval: false })
   })
 
   it('surfaces a cancel reason from a cancelled terminal', () => {

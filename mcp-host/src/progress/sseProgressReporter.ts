@@ -79,6 +79,9 @@ export class SseProgressReporter implements ProgressReporter {
 
   private emitTerminal(data: TerminalEvent): void {
     if (this.completed) return
+    // A finished task must not replay the approval gate to a subscriber that
+    // connects as the terminal is published (the side chat, a reconnect).
+    this.lastSuspended = undefined
     const safe = this.redactTerminal(data)
     const event: ProgressEvent = { type: 'terminal', data: safe }
     this.terminalBuffer.push(event)

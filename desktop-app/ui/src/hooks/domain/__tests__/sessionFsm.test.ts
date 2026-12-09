@@ -32,13 +32,15 @@ describe('sessionFsmReducer — send / task lifecycle', () => {
       phase: 'awaiting_approval',
       activeTaskId: 't0',
       pendingApproval: approval,
-      decision: { requestId: 'req-1', superseded: false },
+      decision: { requestId: 'req-1', outcome: 'deny', superseded: false },
+      settledApproval: { requestId: 'req-1', outcome: 'deny' },
       notified: { taskId: 't0', requestId: 'req-1' },
     })
     const { state } = sessionFsmReducer(prev, { type: 'SEND_STARTED', taskId: 't1' })
     expect(state).toMatchObject({ phase: 'sending', activeTaskId: 't1', epoch: 1 })
     expect(state?.pendingApproval).toBeUndefined()
     expect(state?.decision).toBeUndefined()
+    expect(state?.settledApproval).toBeUndefined()
     expect(state?.notified).toBeUndefined()
   })
 })
@@ -238,7 +240,13 @@ describe('sessionFsmReducer — R3 decision optimism / revert / suppression', ()
     })
     expect(state).toMatchObject({ phase: 'processing', activeTaskId: 't1' })
     expect(state?.pendingApproval).toBeUndefined()
-    expect(state?.decision).toEqual({ requestId: 'req-1', approval, superseded: false })
+    expect(state?.settledApproval).toEqual({ requestId: 'req-1', outcome: 'approve' })
+    expect(state?.decision).toEqual({
+      requestId: 'req-1',
+      outcome: 'approve',
+      approval,
+      superseded: false,
+    })
     expect(effects).toEqual([{ type: 'schedule_reconcile', reason: 'approval_decided' }])
   })
 
@@ -254,6 +262,7 @@ describe('sessionFsmReducer — R3 decision optimism / revert / suppression', ()
     })
     expect(state).toMatchObject({ phase: 'awaiting_approval', pendingApproval: approval })
     expect(state?.decision).toBeUndefined()
+    expect(state?.settledApproval).toBeUndefined()
     // 5(b): reconcile ALWAYS on failure.
     expect(effects).toEqual([{ type: 'schedule_reconcile', reason: 'approval_decision_failed' }])
   })
@@ -368,6 +377,103 @@ describe('sessionFsmReducer — unread mirror (GAP-N2) & teardown (R5)', () => {
     })
     expect(state).toBeNull()
     expect(effects).toEqual([{ type: 'coordinator_release' }])
+  })
+})
+
+describe('sessionFsmReducer — settled approval is shared by every view', () => {
+  function decide(decision: 'approve' | 'deny') {
+    return sessionFsmReducer(
+      stateWith({
+        phase: 'awaiting_approval',
+        activeTaskId: 't1',
+        pendingApproval: approval,
+        epoch: 2,
+      }),
+      { type: 'APPROVAL_DECIDED', taskId: 't1', requestId: 'req-1', decision }
+    ).state!
+  }
+
+  it('a post-deny idle snapshot settles the running phase instead of being dropped', () => {
+    const { state } = sessionFsmReducer(decide('deny'), {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: 2,
+    })
+    expect(state).toMatchObject({ phase: 'idle', syncing: false })
+    expect(state?.pendingApproval).toBeUndefined()
+    expect(state?.activeTaskId).toBeUndefined()
+    expect(projectSessionState(state!).state).toBe('idle')
+    expect(projectSessionState(state!).settledApprovalRequestId).toBe('req-1')
+  })
+
+  it('an unanchored idle snapshot still does not downgrade a live send that has no decision', () => {
+    const prev = stateWith({ phase: 'processing', activeTaskId: 't1', epoch: 1 })
+    const { state } = sessionFsmReducer(prev, { type: 'SERVER_SNAPSHOT', state: 'idle' })
+    expect(state?.phase).toBe('processing')
+  })
+
+  it('a stale awaiting snapshot cannot restore a denied or approved request', () => {
+    for (const decision of ['deny', 'approve'] as const) {
+      const idle = sessionFsmReducer(decide(decision), {
+        type: 'SERVER_SNAPSHOT',
+        state: decision === 'deny' ? 'idle' : 'processing',
+        activeTaskId: 't1',
+        snapshotEpoch: 2,
+      }).state!
+      const { state } = sessionFsmReducer(idle, {
+        type: 'SERVER_SNAPSHOT',
+        state: 'awaiting_approval',
+        activeTaskId: 't1',
+        pendingApproval: approval,
+      })
+      expect(state?.phase).not.toBe('awaiting_approval')
+      expect(state?.pendingApproval).toBeUndefined()
+    }
+  })
+
+  it('a stale processing snapshot cannot put a settled denial back into the running badge', () => {
+    const idle = sessionFsmReducer(decide('deny'), {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: 2,
+    }).state!
+    const { state } = sessionFsmReducer(idle, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'processing',
+      activeTaskId: 't1',
+    })
+    expect(state?.phase).toBe('idle')
+    expect(projectSessionState(state!).state).toBe('idle')
+    expect(projectSessionState(state!).pendingApproval).toBeUndefined()
+  })
+
+  it('a replayed suspend of the decided request does not reopen the gate', () => {
+    const { state, effects } = sessionFsmReducer(decide('deny'), {
+      type: 'STREAM_SUSPENDED',
+      taskId: 't1',
+      approval,
+    })
+    expect(state?.phase).toBe('processing')
+    expect(state?.pendingApproval).toBeUndefined()
+    expect(effects).toEqual([])
+  })
+
+  it('a later, different approval request still opens the gate', () => {
+    const nextApproval = { requestId: 'req-2', displayName: 'Fetch' }
+    const { state, effects } = sessionFsmReducer(decide('approve'), {
+      type: 'STREAM_SUSPENDED',
+      taskId: 't1',
+      approval: nextApproval,
+    })
+    expect(state).toMatchObject({ phase: 'awaiting_approval', pendingApproval: nextApproval })
+    expect(effects).toEqual([
+      {
+        type: 'emit_approval_notification',
+        taskId: 't1',
+        requestId: 'req-2',
+        displayName: 'Fetch',
+      },
+    ])
   })
 })
 
