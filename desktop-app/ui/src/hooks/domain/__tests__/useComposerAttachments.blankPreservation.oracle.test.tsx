@@ -3,7 +3,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import fc from 'fast-check'
 import type { Command } from 'fast-check'
-import { COMPOSER_MAX_ATTACHMENTS } from '@constants/attachments'
 import type { ComposerImageAttachment, ComposerReferenceAttachment } from '../../../uiTypes'
 import { useComposerAttachments } from '../useComposerAttachments'
 
