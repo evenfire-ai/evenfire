@@ -601,62 +601,6 @@ export async function clearPreferredAccounts(db: DbClient, accountIds: string[])
   )
 }
 
-export type ExternalChannelIdentitySummary = {
-  id: string
-  medium: 'slack'
-  providerScopeId: string
-  providerAccountId: string
-  origin: 'email' | 'code'
-  createdAt: string
-}
-
-/** The user's active Slack identities, for the Profile list. */
-export async function listActiveSlackIdentities(
-  userId: string
-): Promise<ExternalChannelIdentitySummary[]> {
-  const result = await pool.query(
-    `SELECT id,
-            medium,
-            provider_scope_id AS "providerScopeId",
-            provider_account_id AS "providerAccountId",
-            origin,
-            created_at AS "createdAt"
-       FROM external_channel_identities
-      WHERE user_id = $1 AND medium = 'slack' AND disabled_at IS NULL
-      ORDER BY created_at ASC`,
-    [userId]
-  )
-  return result.rows as ExternalChannelIdentitySummary[]
-}
-
-/**
- * The caller unlinks one of its own active identities, which disables the
- * key (`user_unlink`). False when the identity is not the caller's or is not
- * active. Returns the key and its disabled account rows for the association
- * cleanup.
- */
-export async function unlinkOwnSlackIdentity(params: {
-  userId: string
-  identityId: string
-}): Promise<{
-  key: SlackIdentityKey
-  rows: Array<{ id: string; userId: string; providerChannelId: string | null }>
-} | null> {
-  return withTransaction(async db => {
-    const result = await db.query(
-      `SELECT provider_scope_id AS "providerScopeId",
-              provider_account_id AS "providerAccountId"
-         FROM external_channel_identities
-        WHERE id = $1 AND user_id = $2 AND medium = 'slack' AND disabled_at IS NULL
-        FOR UPDATE`,
-      [params.identityId, params.userId]
-    )
-    const key = result.rows[0] as SlackIdentityKey | undefined
-    if (!key) return null
-    return { key, rows: await disableSlackIdentityKey(db, key, 'user_unlink') }
-  })
-}
-
 /**
  * After a CommunicationChannel is deleted, its active account rows are
  * disabled, preferences pointing at them cleared and its unmatched rows

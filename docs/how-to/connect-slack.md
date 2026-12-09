@@ -406,12 +406,13 @@ provisioning, or the SAML identity provider that manages its accounts, can
 link a Slack account to the Evenfire user with the same email.
 
 A link persists until it is removed. Evenfire does not check the email again,
-so a link stays when the Slack email changes later. A signed-in user lists
-their active Slack links with `GET /api/v1/external/workflow-approval-mediums`
-(the `identities` field) and removes one with
-`DELETE /api/v1/external/workflow-approval-mediums/identities/<id>`. Email
-linking does not link a removed Slack account again; the person can link it
-again with a code.
+so a link stays when the Slack email changes later. The person removes their
+own Slack link in **Profile UI > Settings > Social channels** with **Delete
+connection**. An administrator removes it in Control UI, on the user's page in
+**Profile admin**, tab **Approval DMs**, with **Revoke**. Either removal ends
+the link for every conversation of that Slack workspace. Retiring the user
+ends their links as well. Email linking does not link a removed Slack account
+again; the person can link it again with a code.
 
 For each Slack app:
 

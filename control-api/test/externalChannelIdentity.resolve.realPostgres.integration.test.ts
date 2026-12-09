@@ -10,7 +10,6 @@ import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
   resolveExternalChannelSender,
-  unlinkOwnSlackIdentity,
 } from '../src/services/externalChannelIdentityService.js'
 import {
   disableVerifiedMediumAccount,
@@ -974,18 +973,27 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       [null, true],
     ])
 
-    // The identity unlink disables the key again.
-    const identityId = await pool.query<{ id: string }>(
-      `SELECT id FROM external_channel_identities WHERE disabled_at IS NULL`
+    // A user unlink of the re-activated row disables the key again; another
+    // user's unlink of that row disables nothing.
+    const reactivated = await pool.query<{ id: string }>(
+      `SELECT id FROM workflow_approval_medium_accounts WHERE disabled_at IS NULL`
     )
+    expect(reactivated.rows).toHaveLength(1)
     await expect(
-      unlinkOwnSlackIdentity({ userId: randomUUID(), identityId: identityId.rows[0]!.id })
-    ).resolves.toBeNull()
-    const unlinked = await unlinkOwnSlackIdentity({
-      userId: ana,
-      identityId: identityId.rows[0]!.id,
-    })
-    expect(unlinked?.rows).toHaveLength(1)
+      disableVerifiedMediumAccountWithTelegramAssociations({
+        gateway,
+        userId: randomUUID(),
+        accountId: reactivated.rows[0]!.id,
+      })
+    ).resolves.toBe(false)
+    expect((await identities())[1]?.active).toBe(true)
+    await expect(
+      disableVerifiedMediumAccountWithTelegramAssociations({
+        gateway,
+        userId: ana,
+        accountId: reactivated.rows[0]!.id,
+      })
+    ).resolves.toBe(true)
     expect((await identities())[1]?.disabled_reason).toBe('user_unlink')
     expect((await accounts()).every(row => !row.active)).toBe(true)
   })

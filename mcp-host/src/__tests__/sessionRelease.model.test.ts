@@ -180,8 +180,8 @@ const RESOLVE_ANSWERS = (
 ).cases
 /** The route's refusal for a matched user without access to the receiving channel. */
 const CHANNEL_DENIED_ANSWER = 'matched user without access to the receiving channel'
-/** The route's refusal for a key an identity unlink disabled. */
-const UNLINKED_ANSWER = 'key disabled by an identity unlink'
+/** The route's refusal for a key the user unlinked. */
+const UNLINKED_ANSWER = 'key disabled by a user unlink of an account row'
 
 /**
  * The rejection the resolve client raises for a recorded refusal, built from the

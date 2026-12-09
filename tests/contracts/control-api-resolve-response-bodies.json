@@ -44,13 +44,6 @@
       }
     },
     {
-      "case": "key disabled by an identity unlink",
-      "status": 404,
-      "body": {
-        "error": "medium_account_not_found"
-      }
-    },
-    {
       "case": "matched user without access to the receiving channel",
       "status": 403,
       "body": {

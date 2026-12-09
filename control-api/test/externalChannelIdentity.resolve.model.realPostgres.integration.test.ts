@@ -10,7 +10,6 @@ import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
   resolveExternalChannelSender,
-  unlinkOwnSlackIdentity,
 } from '../src/services/externalChannelIdentityService.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
@@ -19,6 +18,7 @@ import {
   createMediumLinkSession,
 } from '../src/services/workflowApprovalMediumLinkSessionService.js'
 import { matchSlackButtonDecisionIdentity } from '../src/services/workflowApprovalMediumOperationalIdentityService.js'
+import { disableVerifiedMediumAccountWithTelegramAssociations } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
@@ -419,7 +419,7 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
       return { applies: true, expected: null }
     }
     case 'userUnlink': {
-      if (!activeIdentity(m, cmd.key)) return { applies: false }
+      if (!m.accounts.some(row => row.key === cmd.key && row.active)) return { applies: false }
       disableKey(m, cmd.key, 'user_unlink')
       return { applies: true, expected: null }
     }
@@ -835,14 +835,16 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       }
       case 'userUnlink': {
         const { rows } = await pool.query<{ id: string; user_id: string }>(
-          `SELECT id, user_id FROM external_channel_identities
-            WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
-              AND disabled_at IS NULL`,
+          `SELECT id, user_id FROM workflow_approval_medium_accounts
+            WHERE medium = 'slack' AND provider_workspace_id = $1 AND provider_user_id = $2
+              AND disabled_at IS NULL
+            ORDER BY created_at LIMIT 1`,
           [WORKSPACE, PROVIDER_USER[cmd.key]]
         )
-        const unlinked = await unlinkOwnSlackIdentity({
+        const unlinked = await disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
           userId: rows[0]!.user_id,
-          identityId: rows[0]!.id,
+          accountId: rows[0]!.id,
         })
         if (!unlinked) throw new Error('model_user_unlink_disabled_nothing')
         return null
@@ -1477,7 +1479,11 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       return disableVerifiedMediumAccount({ userId, accountId: ids.accountId })
     }
     if (disabler === 'user unlink') {
-      return unlinkOwnSlackIdentity({ userId, identityId: ids.identityId })
+      return disableVerifiedMediumAccountWithTelegramAssociations({
+        gateway,
+        userId,
+        accountId: ids.accountId,
+      })
     }
     return retire(userId)
   }

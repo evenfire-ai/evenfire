@@ -12,7 +12,6 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
-import { unlinkOwnSlackIdentity } from '../src/services/externalChannelIdentityService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
@@ -564,30 +563,6 @@ describeRealPostgres(
       record('key disabled by an admin removal', answer)
     })
 
-    it('answers 404 without a lookup for a key whose identity the user unlinked', async () => {
-      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
-      await linkMemberUByEmail()
-      const identityRow = await pool.query<{ id: string }>(
-        `SELECT id FROM external_channel_identities WHERE disabled_at IS NULL`
-      )
-      const unlinked = await unlinkOwnSlackIdentity({
-        userId: MEMBER_U,
-        identityId: identityRow.rows[0]!.id,
-      })
-      expect(unlinked?.rows).toHaveLength(1)
-
-      const answer = await resolveThroughRoute([HOST], {
-        providerIdentity: slackIdentity('slack-a'),
-      })
-
-      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
-      expect(slack.usersInfoCalls).toBe(1)
-      expect((await identities()).map(identity => identity.disabled_reason)).toEqual([
-        'user_unlink',
-      ])
-      record('key disabled by an identity unlink', answer)
-    })
-
     it('answers with the new user after another user code-links a key its owner unlinked', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       await insertUser(MEMBER_V, MEMBER_V_EMAIL)
@@ -744,7 +719,7 @@ describeRealPostgres(
       const cases = [...recorded.entries()]
         .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
         .map(([name, answer]) => ({ case: name, status: answer.status, body: answer.body }))
-      expect(cases).toHaveLength(15)
+      expect(cases).toHaveLength(14)
       await expect(
         `${JSON.stringify({ description: FIXTURE_DESCRIPTION, cases }, null, 2)}\n`
       ).toMatchFileSnapshot(FIXTURE_FILE)
