@@ -275,7 +275,6 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
   // It gates SENDING images, never selecting them (#678): the picker, paste and
   // drop always attach, and the notice below explains a blocked send, so the
   // user can still switch to a capable model with the images kept.
-  const hostModelAgentRef = selectedAgent ?? ''
   const hostModelSelection = useHostModels(selectedAgent ?? '', activeChatId ?? '')
   const imageAttachmentBlockMessage = hostModelSelection.imageBlockMessage
   // Size ceilings follow the host provider: Codex keeps #650 (16 MiB / 2048 /
