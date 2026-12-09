@@ -40,8 +40,10 @@ export function prepareHideBatch(items: readonly unknown[]): PreparedHideBatch {
 export function mapHideBatchResponse(raw: unknown, prepared: PreparedHideBatch): CatalogHideResult {
   const parsed = parseHideBatchResponse(raw)
   if (!parsed.ok) throw new Error(`Invalid session catalog hide response (${parsed.reason})`)
-  if (parsed.hidden + parsed.rejected.length > prepared.sent.length) {
-    throw new Error('Invalid session catalog hide response (count_exceeds_batch)')
+  // Too few is refused as well as too many: an item the answer does not
+  // account for would be acknowledged as hidden for good.
+  if (parsed.hidden + parsed.rejected.length !== prepared.sent.length) {
+    throw new Error('Invalid session catalog hide response (count_mismatch)')
   }
   const rejected = [...prepared.rejected]
   const rejectedPositions = new Set<number>()
