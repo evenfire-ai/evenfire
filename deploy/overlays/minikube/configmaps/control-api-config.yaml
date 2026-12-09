@@ -32,6 +32,9 @@ data:
   CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL: 'http://127.0.0.1:8094'
   # CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL comes from the generated
   # patches/profile-ui-origin.yaml: it follows the profile's own Profile UI port.
+  # That origin is loopback-only (127.0.0.1:3001, or the branch profile's own
+  # port); dev clusters still want share links (never set in base/production).
+  CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI: 'true'
   CONTROL_API_DESKTOP_APP_NAME: 'Evenfire'
   # minikube-only: base URL control-api uses to build the OAuth `redirect_uri`
   # for the mcp-server per-user flow (control-api/src/routes/external/oauthCallback.ts).

@@ -146,6 +146,16 @@ those flags in your overlay; set the profile-ui URL instead. Because base ships 
 rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
 recreates the eager Plugin Workload SDK mcp-host pods once.
 
+In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
+host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`.
+host-context-controller loads that ConfigMap into every Host pod it creates, including those it sends no
+origin to, so a value there bypasses the controllers (workflow-recipes pods do not load it). With a usable
+origin, mcp-host adds a `webLink` next to each `gfsUri` in EvenDrive tool results (listings excepted). In
+agent turns it also tells the model to cite those links and only those.
+Workflow steps receive the same links in their tool results but not that instruction. An invalid value, or
+a local-only one without the flag, is ignored with a warning at startup, and the Host behaves as if none
+was set.
+
 Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
 restarts them when `control-api-config` changes. After changing that key later (for example, a new
 domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
@@ -157,6 +167,14 @@ to the same public origin, with no path or trailing slash. If you use OAuth
 connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
+
+Do not set `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI` in production. Only the
+minikube overlays set it (`"true"`), because their Profile UI lives at
+`127.0.0.1`. Without it, a `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` that only
+the opening machine can reach (for example `127.0.0.0/8`, `localhost`,
+`*.localhost` or `0.0.0.0`) makes `GET /api/v1/gfs/links` answer
+`503 profile_ui_base_unconfigured`, so no share link is produced for it.
+Setting a public `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` is the fix.
 
 `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
 `external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
