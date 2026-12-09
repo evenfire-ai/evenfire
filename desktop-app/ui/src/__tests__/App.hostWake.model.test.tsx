@@ -86,8 +86,13 @@ const RUNS = Number(process.env.WAKE_MODEL_RUNS ?? 60)
 
 /** The real `setTimeout`, taken before the runs fake timers: it plays a slow disk. */
 const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
 /** Latency of a slow CI disk, enough for an unawaited store call to outlast a settle. */
 const SLOW_DISK_MS = 15
+/** Rounds of chat store calls a rest waits through; more means the app keeps calling it. */
+const STORE_SETTLE_ROUNDS = 60
+/** Real time one round may wait; a chat store call that outlasts it is stuck. */
+const STORE_ROUND_BOUND_MS = 5_000
 
 const recorder = vi.hoisted((): AppRecorder => ({ timeline: [], step: 'boot' }))
 
@@ -169,8 +174,8 @@ type Real = {
   lastWakeAnswerAt: { value: number }
   clock: { value: number }
   atRest: boolean
-  /** Chat store calls (real files) still running; no rest while one is. */
-  storeIo: Set<Promise<unknown>>
+  /** Chat store calls (real files) still running, by method; no rest while one is. */
+  storeIo: Map<Promise<unknown>, string>
   /** Real delay added before every chat store call. */
   storeLatencyMs: number
 }
@@ -254,7 +259,7 @@ function trackChatStore(real: Real) {
         () => undefined,
         () => undefined
       )
-      real.storeIo.add(tracked)
+      real.storeIo.set(tracked, method)
       void tracked.then(() => real.storeIo.delete(tracked))
       return call
     })
@@ -333,15 +338,39 @@ const intentWakes = (real: Real) =>
 
 // ─── Settling ────────────────────────────────────────────────────────────────
 
+function chatStoreNotSettled(real: Real, why: string): Error {
+  return new Error(
+    `the chat store did not settle: ${why}\npending: ${[...real.storeIo.values()].join(', ')}`
+  )
+}
+
+/** Waits for every chat store call in flight, and for the ones those calls lead to. */
+async function settleChatStore(real: Real) {
+  for (let round = 0; round < STORE_SETTLE_ROUNDS; round += 1) {
+    if (real.storeIo.size === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const stuck = new Promise<true>(resolve => {
+      timer = realSetTimeout(() => resolve(true), STORE_ROUND_BOUND_MS)
+    })
+    let timedOut = false
+    await act(async () => {
+      timedOut =
+        (await Promise.race([Promise.all([...real.storeIo.keys()]).then(() => false), stuck])) ===
+        true
+    })
+    realClearTimeout(timer)
+    if (timedOut) throw chatStoreNotSettled(real, `a call ran past ${STORE_ROUND_BOUND_MS}ms`)
+    await settle(2)
+  }
+  if (real.storeIo.size > 0) {
+    throw chatStoreNotSettled(real, `still called after ${STORE_SETTLE_ROUNDS} rounds`)
+  }
+}
+
 async function releaseAll(real: Real) {
   for (let round = 0; round < 60; round += 1) {
     await settle(2)
-    while (real.storeIo.size > 0) {
-      await act(async () => {
-        await Promise.all([...real.storeIo])
-      })
-      await settle(2)
-    }
+    await settleChatStore(real)
     if (real.scheduler.count() === 0) {
       await settle(4)
       if (real.scheduler.count() === 0 && real.storeIo.size === 0) return
@@ -655,7 +684,7 @@ async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>, store
     lastWakeAnswerAt: { value: 0 },
     clock: { value: 0 },
     atRest: true,
-    storeIo: new Set(),
+    storeIo: new Map(),
     storeLatencyMs,
   }
   trackChatStore(real)
@@ -747,4 +776,42 @@ describe('host wake — reference model', () => {
     expect(stats.reemission).toBeGreaterThan(0)
     expect(stats.hostUp).toBeGreaterThan(0)
   })
+})
+
+// The wait for the chat store must end with a diagnosis, not hang until the
+// test timeout, when the app keeps calling the store or a call never returns.
+describe('host wake oracle — chat store wait', () => {
+  const stalledStore = (loadMessages: (...args: unknown[]) => Promise<unknown>) => {
+    const real = {
+      bridge: { chat: { loadMessages: vi.fn(loadMessages) } },
+      storeIo: new Map(),
+      storeLatencyMs: 0,
+      scheduler: { count: () => 0, waitAll: async () => undefined, report: () => [] },
+    } as unknown as Real
+    trackChatStore(real)
+    return real
+  }
+
+  it('gives up when the app keeps calling the chat store', async () => {
+    // Each answer, one real macrotask later, issues the next call, the way an
+    // effect that re-reads on every answer would.
+    const real: Real = stalledStore(
+      () =>
+        new Promise(resolve => realSetTimeout(resolve, 1)).then(() => {
+          void real.bridge.chat.loadMessages(A, X)
+        }) as Promise<unknown>
+    )
+    void real.bridge.chat.loadMessages(A, X)
+    await expect(releaseAll(real)).rejects.toThrow(
+      /the chat store did not settle: still called after \d+ rounds\npending: loadMessages/
+    )
+  }, 20_000)
+
+  it('gives up when a chat store call never returns', async () => {
+    const real = stalledStore(() => new Promise(() => undefined))
+    void real.bridge.chat.loadMessages(A, X)
+    await expect(releaseAll(real)).rejects.toThrow(
+      /the chat store did not settle: a call ran past \d+ms\npending: loadMessages/
+    )
+  }, 20_000)
 })
