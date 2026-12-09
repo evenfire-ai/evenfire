@@ -1648,7 +1648,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }
   })
 
-  it('approval-mode command first: the session row the admission writer creates for CC A carries the per-CC channel id, so a cold boot loads its approval', async () => {
+  it('approval-mode command first: the fixed reply writes no row, the first task through CC A writes the per-CC row, and a cold boot loads its approval', async () => {
     const responder = async (messages: ChatMessage[]) => {
       const last = messages[messages.length - 1]
       if (last?.role === 'user' && last.content.includes('GATE')) {
@@ -1698,28 +1698,29 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     })
     let requestId: string
     try {
-      // The command is the conversation's first message through CC A: the
-      // admission writer (incomingAdmission's approval-mode path) creates the row.
+      // The command is the conversation's first message through CC A. In Slack
+      // the approval mode is fixed: admission answers with the fixed reply,
+      // dispatches nothing and writes no session row.
       const command = await admit(viaA('approval-mode manual', 'm-46c-0'))
       expect(command.success).toBe(true)
+      expect(command.response).toMatch(/^Approval mode is fixed at allow_all on this channel/)
       expect(dispatchSpy).toHaveBeenCalledTimes(0)
-      const created = pod1.storeHandle.worker.db
-        .prepare('SELECT session_key, channel_id, approval_mode FROM sessions WHERE user_id = ?')
-        .all('S46C') as Array<{ session_key: string; channel_id: string; approval_mode: string }>
-      expect(created).toEqual([
-        { session_key: keyA, channel_id: 'C46C|cc=channels/slack-bot', approval_mode: 'manual' },
-      ])
-
-      const suspended = await admit(viaA('GATE after the command', 'm-46c-1'))
-      expect(dispatchSpy).toHaveBeenCalledTimes(1)
-      expect(suspended.status).toBe('waiting_approval')
-      requestId = suspended.approval!.requestId
-      // The task reused the command's row: still one row for the sender.
       expect(
         pod1.storeHandle.worker.db
           .prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?')
           .get('S46C')
-      ).toEqual({ n: 1 })
+      ).toEqual({ n: 0 })
+
+      // The first task through CC A creates the row, with the per-CC channel id.
+      const suspended = await admit(viaA('GATE after the command', 'm-46c-1'))
+      expect(dispatchSpy).toHaveBeenCalledTimes(1)
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+      expect(
+        pod1.storeHandle.worker.db
+          .prepare('SELECT session_key, channel_id FROM sessions WHERE user_id = ?')
+          .all('S46C')
+      ).toEqual([{ session_key: keyA, channel_id: 'C46C|cc=channels/slack-bot' }])
     } finally {
       await pod1.coldCrash()
     }
