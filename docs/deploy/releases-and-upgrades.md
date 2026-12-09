@@ -453,7 +453,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                                                                  |
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower. |
-| [Slack email linking rollout order](#slack-email-linking-rollout-order)            | You upgrade to the release that links Slack senders by email (migration `0161_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Slack email linking rollout order](#slack-email-linking-rollout-order)            | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
 
 #### Snippet runner Node permissions
 
@@ -932,7 +932,7 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 ### Slack email linking rollout order
 
 This release links a Slack sender to the Evenfire user with the same email,
-adds migration `0161_external_channel_identities`, and gives each communication
+adds migration `0163_external_channel_identities`, and gives each communication
 channel in a conversation its own agent session. Follow this order.
 
 Before you upgrade:
@@ -951,7 +951,7 @@ Before you upgrade:
    `auth.test`. Reinstall every Slack app with the scope.
 2. Find Slack accounts linked to two Evenfire users and remove the extra links:
    [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
-   Migration `0161_external_channel_identities` stops on such an account, and control-api does not start
+   Migration `0163_external_channel_identities` stops on such an account, and control-api does not start
    until you roll it back, remove the links, and deploy again.
 3. Apply every Role, RoleBinding and NetworkPolicy of this release before the
    images move. host-context-controller moves each per-Host channel-reader and
@@ -976,7 +976,7 @@ Before you upgrade:
 
 Roll the images in this order:
 
-1. control-api. It applies migration `0161_external_channel_identities` before it serves. It runs one replica
+1. control-api. It applies migration `0163_external_channel_identities` before it serves. It runs one replica
    with the `Recreate` strategy, so no old control-api pod serves the migrated
    schema.
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on

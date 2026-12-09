@@ -1807,11 +1807,65 @@ Delivery is dual-path:
    emits `sdk.notification` events. The Desktop App displays in-app + native OS
    notifications and ACKs via `POST /external/notifications/:id/ack`, marking the
    outbox row `sent` with `delivered_medium = desktop`.
-2. **Channel reader (fallback)** — after the desktop grace window
+2. **Channel reader (fallback)** — opt-in per user and off by default
+   (`user_notification_preferences.channel_fallback_enabled`; a user without a
+   preferences row has not opted in). Users turn it on in the Desktop App Settings or
+   in Profile UI (**Settings → Approval channels**; Profile UI shows that tab only to a
+   user with at least one approval channel available, so other users turn it on in the
+   Desktop App). After the desktop grace window
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
-   rows and delivers to the user's preferred verified medium (`telegram` or `slack`)
-   from `user_notification_preferences`, or the most recently verified account when no
-   preference is set. Fallback can be disabled per user (`channel_fallback_enabled`).
+   rows only for users who opted in, and delivers to the user's preferred account when
+   one is stored; otherwise to an account of the preferred medium when the user has an
+   active account of that medium, or else of the medium of the most recently verified
+   active account. A stored preferred medium with no active account of the user (left
+   behind when its last account is disconnected) is skipped this way. Its consequences:
+   the stored medium is not rewritten and the preferences GET keeps returning it; the
+   approval claim does not apply the skip, so for such a user without a preferred account
+   it keeps matching no account, as before; and approval and plugin notification deliveries share one claim
+   limit per poll, so a plugin notification the skip admits can move an approval
+   delivery to the next poll.
+
+Approval pushes follow a different rule and do not depend on the opt-in. For an
+approval without a provider channel binding, the claim that channel-reader polls
+(`claimNotificationDeliveries`) selects Telegram accounts only, and only when the
+user's stored preference points to Telegram: the stored preferred account is that
+Telegram account; or, when no account is stored, the stored preferred medium is
+`telegram`; or, when neither is stored, the user's most recently verified active
+account is a Telegram account. For a user who stores `slack` or `teams` as the
+preferred medium, who stores another account as the preferred account, or whose most
+recently verified active account is a Slack or Teams account,
+channel-reader sends no Telegram push for such an approval. control-api's own approval
+delivery worker (`claimUserBoundNotificationDeliveries`) does not read the stored
+preference: for an approval from a `sandbox-recipes` host that has no provider binding
+medium, it can still push to the user's most recently updated active account when that
+account is a Telegram or Slack account. The approval stays pending and the user can
+decide it in the Desktop App. This routing is unchanged by migration
+`0162_notification_preferred_medium_allows_teams`; the migration only makes `teams` one
+of the stored media that have this effect.
+
+Turning the fallback on needs the opt-in marker. A
+`PUT /external/me/notification-preferences` with `channelFallbackEnabled: true` must
+also carry `channelFallbackOptIn: true`, unless the stored value is already `true`;
+otherwise control-api writes nothing and answers `409 channel_fallback_opt_in_required`.
+`preferredMedium`, `preferredAccountId` and `channelFallbackEnabled` are optional: a field
+that is absent keeps its stored value, and a body that names none of the three is answered
+with `400 invalid_preferred_medium`.
+The Desktop App and Profile UI send only the field the user changed, and send `true`
+only together with the marker, so a page or app that holds an old value cannot
+overwrite a newer one by saving another setting. A Desktop build older than the marker
+cannot turn the fallback on. Migration `0161_notification_channel_fallback_default_off`
+set the column default to `false` and turned the fallback off for every existing user.
+The migration runs as a Job before the control-api rollout. Until the rollout has
+replaced every pod of the previous version, such a pod still accepts a PUT with
+`channelFallbackEnabled: true` and no marker, so a client that saves its settings
+during that window can store `true` again for its user after the migration turned it
+off. Those pods also keep the previous rule for a user without a preferences row: they
+still claim that user's plugin notifications for the fallback
+(`COALESCE(channel_fallback_enabled, true)`), and their preferences GET reports `true`
+for that user. A control-api rollback brings this rule back for every pod, while the
+rows the migration turned off stay `false`.
+Migration `0162_notification_preferred_medium_allows_teams` lets the stored preferred
+medium be `teams` as well as `telegram` and `slack`, the three media the PUT accepts.
 
 Feature flag: `NOTIFICATIONS_DESKTOP_FIRST_ENABLED` (default `true`). When disabled,
 enqueue skips the grace hold so channel-reader can claim immediately.

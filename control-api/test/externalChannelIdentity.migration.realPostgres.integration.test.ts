@@ -11,7 +11,7 @@ import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrati
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
-// Migration 0161 on real PostgreSQL, through initDb's own runner, against a
+// Migration 0163 on real PostgreSQL, through initDb's own runner, against a
 // fresh database and against databases at 0160 seeded with approval-medium rows.
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
@@ -47,11 +47,11 @@ const migration0161 = () => {
   const migration = CONTROL_API_MIGRATIONS.find(
     candidate => candidate.version === EXTERNAL_CHANNEL_IDENTITIES_MIGRATION
   )
-  if (!migration) throw new Error('0161 is not registered')
+  if (!migration) throw new Error('0163 is not registered')
   return migration
 }
 
-describeRealPostgres('migration 0161 external channel identities (real PostgreSQL)', () => {
+describeRealPostgres('migration 0163 external channel identities (real PostgreSQL)', () => {
   let adminPool: Pool
   const pools: Pool[] = []
   const databases: string[] = []
@@ -70,8 +70,8 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
   }
 
   // A database whose schema is exactly the one 0160 leaves: initDb runs every
-  // registered migration, with 0161's body replaced by nothing, and 0161's
-  // receipt is then removed so the next initDb applies the real 0161.
+  // registered migration, with 0163's body replaced by nothing, and 0163's
+  // receipt is then removed so the next initDb applies the real 0163.
   async function databaseAt0160(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
     const migration = migration0161()
@@ -131,7 +131,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
   }
 
   async function insertUser(pool: Pool, id: string): Promise<void> {
-    await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'migration 0161')`, [
+    await pool.query(`INSERT INTO users(id, email, name) VALUES ($1, $2, 'migration 0163')`, [
       id,
       `${id}@example.test`,
     ])
@@ -152,7 +152,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       `INSERT INTO users(
          id, email, name, lifecycle_state, retired_at, retirement_reason, retired_by_type,
          retired_by_desktop_user_id, retirement_operation_id
-       ) VALUES ($1, $2, 'migration 0161 retired', 'retired', now(), 'fixture retirement',
+       ) VALUES ($1, $2, 'migration 0163 retired', 'retired', now(), 'fixture retirement',
                  'platform_user', $3, $4)`,
       [id, `${id}@example.test`, retiredBy, operation.rows[0]!.id]
     )
@@ -238,7 +238,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     }
   })
 
-  it('G-mig: initDb applies 0161 on a fresh database', async () => {
+  it('G-mig: initDb applies 0163 on a fresh database', async () => {
     const pool = await createDatabase('mig0161_fresh')
     await runInitDb(pool)
 
@@ -319,7 +319,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       ref: 'ns/cc-b',
       createdAt: '2026-02-01T00:00:00Z',
     })
-    // The "only a row 0161 disabled" variant: an active NULL-ref row,
+    // The "only a row 0163 disabled" variant: an active NULL-ref row,
     // B's preferred account.
     const nullRef = await insertAccount(pool, {
       userId: userB,
@@ -553,7 +553,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(backfilled.find(row => row.provider_account_id === 'U-K1')!.created_at).toEqual(
       new Date('2026-01-01T00:00:00Z')
     )
-    // No Teams identity, and no identity for the keys 0161 disabled or the
+    // No Teams identity, and no identity for the keys 0163 disabled or the
     // workspace-less row.
     expect(backfilled.filter(row => row.medium === 'teams')).toEqual([])
     expect(backfilled.map(row => row.provider_account_id)).not.toContain('U-K2')
@@ -586,7 +586,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(after.get(k1Second)!.disabled_at).toBeNull()
     expect(after.get(k9Active)!.disabled_at).toBeNull()
 
-    // A rerun of 0161 keeps every identity, adds none, and gives the
+    // A rerun of 0163 keeps every identity, adds none, and gives the
     // key whose only row the first run disabled no identity.
     await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
       EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
@@ -597,7 +597,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(await accounts(pool)).toEqual(after)
   }, 180_000)
 
-  it('the indexes 0161 creates', async () => {
+  it('the indexes 0163 creates', async () => {
     const pool = await createDatabase('mig0161_indexes')
     await runInitDb(pool)
     const user = randomUUID()
@@ -722,7 +722,7 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     ).toEqual({ count: 3 })
   }, 120_000)
 
-  it('a Slack key held by two users aborts 0161 with the count only, and the rerun after an admin unlink completes', async () => {
+  it('a Slack key held by two users aborts 0163 with the count only, and the rerun after an admin unlink completes', async () => {
     const pool = await databaseAt0160('mig0161_conflict')
     const userA = randomUUID()
     const userB = randomUUID()
@@ -746,8 +746,8 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
       channel: 'D-shared-key-b',
       ref: 'ns/cc-shared-key-b',
     })
-    // A NULL-ref row 0161 disables before it counts the conflict: the
-    // witness that the abort rolled back 0161's own writes.
+    // A NULL-ref row 0163 disables before it counts the conflict: the
+    // witness that the abort rolled back 0163's own writes.
     const nullRef = await insertAccount(pool, {
       userId: userA,
       medium: 'slack',
@@ -793,10 +793,10 @@ describeRealPostgres('migration 0161 external channel identities (real PostgreSQ
     expect(legacy.rows).toEqual([{ disabled_at: null }])
 
     // The admin unlink, on one of the two rows; then the rerun completes.
-    // control-api at 0161 does not start after the abort, so the admin unlink runs
+    // control-api at 0163 does not start after the abort, so the admin unlink runs
     // on the rolled-back release. This is that release's admin unlink statement
     // (`disableVerifiedMediumAccount` before this change); the new admin unlink also writes
-    // `external_channel_identities`, which does not exist until 0161 completes.
+    // `external_channel_identities`, which does not exist until 0163 completes.
     const unlinked = await pool.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()

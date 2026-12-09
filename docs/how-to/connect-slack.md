@@ -431,7 +431,7 @@ For each Slack app:
 ### Before upgrading: Slack accounts linked to two users
 
 The release that adds email linking runs migration
-`0161_external_channel_identities`, which gives each Slack account one Evenfire
+`0163_external_channel_identities`, which gives each Slack account one Evenfire
 user. It stops when one Slack account is linked to two users, and control-api
 does not start. Find such accounts first, in the control-api database
 (`profiles` on `control-postgres`):

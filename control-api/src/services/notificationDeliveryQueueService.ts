@@ -939,8 +939,10 @@ export async function claimNotificationDeliveries(params: {
             )
         UNION ALL
          -- Plugin Workload SDK notifications: channel fallback after the
-         -- desktop grace window. Honors the per-user preferred delivery
-         -- instance, and can be disabled entirely via user_notification_preferences.
+         -- desktop grace window. The fallback is opt-in per user: only a
+         -- preferences row with channel_fallback_enabled = true escalates, so a
+         -- user without a row gets none. Honors the per-user preferred delivery
+         -- instance.
          SELECT nd.id,
                 wama.medium,
                 wama.provider_user_id,
@@ -962,7 +964,7 @@ export async function claimNotificationDeliveries(params: {
             AND nd.status IN ('queued', 'retrying')
             AND nd.next_attempt_at <= NOW()
             AND (nd.expires_at IS NULL OR nd.expires_at > NOW())
-            AND COALESCE(unp.channel_fallback_enabled, true) = true
+            AND unp.channel_fallback_enabled IS TRUE
             AND wama.provider_channel_id IS NOT NULL
             -- Slack: code-confirmed conversations of the polled
             -- CommunicationChannel only; a projected row (written by resolve
@@ -977,13 +979,22 @@ export async function claimNotificationDeliveries(params: {
             -- Preference precedence: a preferred instance (account id) wins and
             -- is STRICT — only that account matches; if it is disabled the
             -- disabled_at filter above drops every row (no fallback). Otherwise
-            -- fall back to preferred medium, then the most-recently-verified.
+            -- the preferred medium, when the user has an active account of that
+            -- medium (a stored medium with no active account is skipped), then
+            -- the medium of the most-recently-verified active account.
             AND (
               CASE
                 WHEN unp.preferred_account_id IS NOT NULL
                   THEN wama.id = unp.preferred_account_id
                 ELSE wama.medium = COALESCE(
-                  unp.preferred_medium,
+                  (
+                    SELECT wama3.medium
+                      FROM workflow_approval_medium_accounts wama3
+                     WHERE wama3.user_id = wama.user_id
+                       AND wama3.medium = unp.preferred_medium
+                       AND wama3.disabled_at IS NULL
+                     LIMIT 1
+                  ),
                   (
                     SELECT wama2.medium
                       FROM workflow_approval_medium_accounts wama2

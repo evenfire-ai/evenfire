@@ -38,7 +38,7 @@ test.describe('Desktop channel fallback settings', () => {
 
       await test.step('Toggle fallback preference and verify the business signal in Postgres', async () => {
         const fallbackCheckbox = page.getByRole('checkbox', {
-          name: 'Allow Telegram/Slack fallback when desktop delivery is unavailable',
+          name: 'Allow Telegram, Slack or Teams fallback when desktop delivery is unavailable',
         })
         await expect(fallbackCheckbox).toBeVisible()
         const initialChecked = await fallbackCheckbox.isChecked()

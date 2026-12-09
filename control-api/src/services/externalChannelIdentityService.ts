@@ -8,7 +8,7 @@ import { findVerifiedOperationalMediumAccount } from './workflowApprovalMediumOp
 import { userCanAccessSlackCommunicationChannel } from './workflowApprovalMediumSlackVerificationService.js'
 
 /**
- * External channel identities (migration 0161_external_channel_identities): one
+ * External channel identities (migration 0163_external_channel_identities): one
  * active identity maps a Slack key (workspace, provider user) to one Evenfire
  * user. This module holds the Slack sender resolve
  * (`resolveExternalChannelSender`, extracted from the mcp-host resolve route),
@@ -84,7 +84,7 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * Resolves a Slack sender to an Evenfire user for the mcp-host resolve route.
  *
  * When `providerTarget.hostRef` is not one of the caller's `hostRefs`, the
- * route answers as before 0161_external_channel_identities: the
+ * route answers as before 0163_external_channel_identities: the
  * identity-only account lookup, the account's channel ref equal to the
  * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
