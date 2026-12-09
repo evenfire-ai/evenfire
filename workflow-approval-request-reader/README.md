@@ -106,7 +106,8 @@ Measurement: two `info` records time the Slack path. `slack_verify_duration`
 is written once per signature verification, unless control-api is not
 configured (`outcome` `ok`, `refused`, `refused_target`, `deadline`, `timeout`
 or `error`); `slack_handoff_duration` once per Slack hand-off
-(`kind` `message` or `enrollment`, a click counting as a message; `outcome`
+(`kind` `message` or `enrollment`: an enrollment click counts as an enrollment,
+any other click as a message; `outcome`
 `ok`, `retryable`, `definitive` or `crashed`). Each carries `durationMs` and the
 `waitMs` it was given: a duration is cut off at its `waitMs`, and
 `SLACK_ACK_BUDGET_MS - SLACK_HANDOFF_RESERVE_MS - waitMs` (verification) or
