@@ -4,6 +4,7 @@ import {
   buildHideBatchResponse,
   buildSessionCatalogPage,
   decodeSessionCatalogCursor,
+  isValidHiddenItem,
   parseSessionCatalogPage,
 } from '@clerum/session-catalog-contract'
 import { CATALOG_USER_ID, serverOrder } from '@lib/__tests__/__fixtures__/catalogFeedPages'
@@ -134,22 +135,33 @@ export function createFakeCatalogServer() {
     })
 
   /**
-   * The POST's answer as control-api builds it: one rejection per item past
-   * the user's cap, the rest hidden (idempotent for a key already hidden).
+   * The POST's answer as control-api builds it, so `hidden + rejected.length`
+   * always equals the items sent: main refuses any other answer. The route
+   * (`sessionCatalog.routes.ts`, hide POST) rejects an invalid item as
+   * `invalid_item` and hands the rest to `hideSessionCatalogItems`
+   * (`readService.ts`). There a key already hidden or repeated in the batch
+   * takes no room and counts as hidden; a new key fits while the user is under
+   * the cap, and every item whose key did not fit is `hidden_limit`.
    */
   const answerHide = (items: CatalogHideItem[]): unknown => {
-    let count = 0
     const rejected: Array<{ index: number; code: HideRejectionCode }> = []
+    const valid: Array<{ index: number; key: string }> = []
     items.forEach((item, index) => {
-      const key = `${item.agent}:${item.chatId}`
-      if (hidden.has(key)) return
-      if (hidden.size >= hiddenLimit) {
-        rejected.push({ index, code: 'hidden_limit' })
-        return
-      }
-      hidden.add(key)
-      count += 1
+      if (isValidHiddenItem(item)) valid.push({ index, key: `${item.agent}:${item.chatId}` })
+      else rejected.push({ index, code: 'invalid_item' })
     })
+    let room = hiddenLimit - hidden.size
+    for (const { key } of valid) {
+      if (hidden.has(key) || room <= 0) continue
+      hidden.add(key)
+      room -= 1
+    }
+    let count = 0
+    for (const { index, key } of valid) {
+      if (hidden.has(key)) count += 1
+      else rejected.push({ index, code: 'hidden_limit' })
+    }
+    rejected.sort((left, right) => left.index - right.index)
     rows = rows.filter(row => !hidden.has(`${row.hostRef}:${row.chatId}`))
     return buildHideBatchResponse({ hidden: count, rejected })
   }
