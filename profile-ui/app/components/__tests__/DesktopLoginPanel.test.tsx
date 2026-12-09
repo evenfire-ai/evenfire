@@ -108,9 +108,10 @@ describe('Desktop sign-in page', () => {
     const brand = screen.getAllByRole('heading', { level: 1 })
     expect(brand).toHaveLength(1)
     expect(brand[0]).toHaveTextContent('Evenfire')
-    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent(
-      'Sign in to Evenfire Desktop'
-    )
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'Sign in to Evenfire' })
+    ).toBeInTheDocument()
+    expect(screen.queryByText('Profile Portal')).not.toBeInTheDocument()
     expect(
       screen.getByText('This signs in the Evenfire Desktop app on this computer.')
     ).toBeInTheDocument()
