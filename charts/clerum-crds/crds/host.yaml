@@ -256,17 +256,23 @@ spec:
                               on write.
                 approval:
                   # Approval mode ceiling and the per-channel mode switch.
-                  # ADDITIVE: a Host with neither field keeps today's manual gate.
+                  # On a Host read by mcp-host with no modeCeiling, Telegram,
+                  # Slack and Teams sessions read the ceiling as allow_all and
+                  # every other session (Desktop, email) reads manual.
+                  # Telegram, Slack and Teams sessions run at allow_all unless
+                  # the ceiling or their channel cap is lower.
                   #
                   # ROLLOUT ORDER — CRD FIRST. apiextensions/v1 silently PRUNES
                   # unknown fields: if a client writes spec.approval.modeCeiling,
                   # or allowModeChange on telegram, email, slack or teams, while the OLD
                   # CRD is applied, the apiserver drops those fields on admission
-                  # with no error. modeCeiling is pruned with them, and an absent
-                  # ceiling reads manual, so every session stays manual. A pruned
-                  # allowModeChange alone does NOT fail safe: on telegram, slack
-                  # and teams an absent field means on. An allowModeChange: false
-                  # written before this CRD is lost, so re-apply it after.
+                  # with no error. Neither prune fails safe: telegram, slack and
+                  # teams sessions read an absent ceiling as allow_all, so a
+                  # manual or auto ceiling written before this CRD is lost for
+                  # them, and on telegram, slack and teams an absent
+                  # allowModeChange means on. A modeCeiling or an
+                  # allowModeChange: false written before this CRD is lost, so
+                  # re-apply it after.
                   # mcp-host's Role is get, watch and list; it does not write
                   # this object. Apply this CRD before any component reads or
                   # writes these fields. In auto, tools.http_request: true still
@@ -275,7 +281,10 @@ spec:
                   description: >-
                     Tool approval configuration. Controls who can approve tool
                     executions, the highest approval mode this Host may run, and
-                    whether Telegram, email, Slack and Teams sessions may change it.
+                    the mode cap of Telegram, email, Slack and Teams sessions.
+                    Telegram, Slack and Teams sessions run at allow_all, lowered
+                    only by the ceiling and their cap; only email sessions may
+                    change their mode by message.
                   properties:
                     defaultPolicy:
                       type: string
@@ -288,13 +297,17 @@ spec:
                         cli_only: Only HTTP /approve /deny endpoints.
                         channel_users: Any authorized channel user.
                         designated_approvers: Only users in approvers list.
-                        An explicit cli_only or designated_approvers also
-                        governs approval modes on Telegram, email, Slack and
-                        Teams: cli_only refuses every raise and runs every
-                        such session as manual, and designated_approvers lets
-                        only a listed approver raise or keep a raised mode.
-                        Every other such session runs as manual. A change
-                        applies at each session's next tool call.
+                        An explicit cli_only or designated_approvers also caps
+                        approval modes on Telegram, email, Slack and Teams:
+                        cli_only runs every such session as manual and refuses
+                        every email raise, and under designated_approvers only
+                        a listed approver's sessions run above manual. Every
+                        other such session runs as manual. A change applies at
+                        each session's next tool call. control-api refuses a
+                        change to a more restricting value (unset or
+                        channel_users, then designated_approvers, then
+                        cli_only) while a Telegram, Slack or Teams channel of
+                        this Host is active.
                     modeCeiling:
                       type: string
                       enum:
@@ -305,12 +318,21 @@ spec:
                         Highest interactive approval mode sessions on this Host
                         may run. manual asks on every gated tool. auto judges
                         shell on supported models and runs http_request with no
-                        card. allow_all runs gated tools, except cron_manage,
-                        which asks exactly when manual would, and a guardrail
-                        ask, which still shows its card. Absent means
-                        manual. mcp-host reads this from the Host CR only (dev
-                        mode reads CLERUM_APPROVAL_CONFIG). An older CRD prunes
-                        an unknown value, which fails safe to manual.
+                        card. allow_all runs gated tools. Outside Telegram,
+                        Slack and Teams, cron_manage asks as in manual and a
+                        guardrail ask shows its card. Telegram, Slack and Teams
+                        have no approval step: there a guardrail ask and a
+                        cron_manage create or enable on a stateless Host are
+                        refused, and every other cron_manage call runs. Absent,
+                        once mcp-host has read the Host, means allow_all for
+                        Telegram, Slack and Teams sessions and manual for every
+                        other session; a Host not read yet reads manual.
+                        mcp-host reads this from the Host CR only (dev mode
+                        reads CLERUM_APPROVAL_CONFIG). An older CRD prunes the
+                        field, which is the same as absent.
+                        control-api refuses a lower value while a Telegram,
+                        Slack or Teams channel of this Host is active; a direct
+                        write to the CR is not checked.
                     shellClassifierModel:
                       type: string
                       description: >-
@@ -335,16 +357,18 @@ spec:
                               description: >-
                                 List of Telegram user IDs allowed to approve. Under
                                 designated_approvers, only these users' Telegram
-                                sessions may raise or keep a mode above manual.
+                                sessions run above manual.
                               items:
                                 type: string
                             allowModeChange:
                               type: boolean
                               default: true
                               description: >-
-                                When true or absent, a Telegram session may store
-                                auto or allow_all, up to modeCeiling. Only false
-                                caps that channel at manual.
+                                When true or absent, Telegram sessions run at
+                                allow_all, up to modeCeiling. Only false caps that
+                                channel at manual. control-api refuses a change to
+                                false while a Telegram, Slack or Teams channel of
+                                this Host is active.
                         email:
                           type: object
                           properties:
@@ -379,16 +403,18 @@ spec:
                               description: >-
                                 List of Slack user IDs allowed to approve. Under
                                 designated_approvers, only these users' Slack
-                                sessions may raise or keep a mode above manual.
+                                sessions run above manual.
                               items:
                                 type: string
                             allowModeChange:
                               type: boolean
                               default: true
                               description: >-
-                                When true or absent, a Slack session may store
-                                auto or allow_all, up to modeCeiling. Only false
-                                caps that channel at manual.
+                                When true or absent, Slack sessions run at
+                                allow_all, up to modeCeiling. Only false caps that
+                                channel at manual. control-api refuses a change to
+                                false while a Telegram, Slack or Teams channel of
+                                this Host is active.
                         teams:
                           type: object
                           properties:
@@ -400,25 +426,31 @@ spec:
                               description: >-
                                 List of Teams user IDs allowed to approve. Under
                                 designated_approvers, only these users' Teams
-                                sessions may raise or keep a mode above manual.
+                                sessions run above manual.
                               items:
                                 type: string
                             allowModeChange:
                               type: boolean
                               default: true
                               description: >-
-                                When true or absent, a Microsoft Teams session
-                                may store auto or allow_all, up to modeCeiling.
-                                Only false caps that channel at manual.
+                                When true or absent, Microsoft Teams sessions run
+                                at allow_all, up to modeCeiling. Only false caps
+                                that channel at manual. control-api refuses a
+                                change to false while a Telegram, Slack or Teams
+                                channel of this Host is active.
                     tools:
                       type: object
                       description: >-
                         Per-tool approval overrides for native mcp-host tools.
                         Map of native tool name (e.g. http_request, shell_exec)
-                        to boolean: true forces approval, false skips approval.
-                        Absent entries fall through to each tool's built-in default.
-                        file_read: true also forces approval of json_transform calls
-                        that read a file; file_read: false never loosens json_transform.
+                        to boolean: true requires approval in manual and auto
+                        sessions; it does not add an approval step to a Telegram,
+                        Slack or Teams session running at allow_all. false skips
+                        approval. Absent entries fall through to each tool's
+                        built-in default. file_read: true also requires approval
+                        of json_transform calls that read a file, with the same
+                        limit for Telegram, Slack and Teams sessions at allow_all;
+                        file_read: false never loosens json_transform.
                         Out of scope: MCP tools (gated separately).
                       additionalProperties:
                         type: boolean

@@ -4,19 +4,14 @@ import * as fs from 'node:fs/promises'
 import * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
-import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
 import { gfsStoreCallerIdentity } from '../agent/gfsExecutionCapability'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { CHANNEL_RETAINED_PRIOR_IMAGE_PIXELS } from '../agent/taskExecutor'
 import { config } from '../config'
-import {
-  type StoreHandle,
-  makeSqliteStore,
-} from '../core/conversation/persistence/__tests__/testHelpers'
+import { makeSqliteStore } from '../core/conversation/persistence/__tests__/testHelpers'
 import { SqliteColdStartLoader } from '../core/conversation/persistence/sqliteColdStartLoader'
 import { CHANNEL_IMAGE_SAVE_OFFER_INSTRUCTION } from '../core/orchestration/turnContext'
 import { type ChatMessage, FinishReason } from '../core/types'
-import type { RetainedChannelAttachmentRow } from '../db/worker/protocol'
 import {
   createRetainedAttachmentByteLoader,
   hydrateActiveChannelAttachments,
@@ -24,9 +19,7 @@ import {
 } from '../internalTools/channelAttachmentHydration'
 import {
   ChannelAttachmentStore,
-  normalizeChannelFilename,
   prepareChannelAttachmentStoreAtBoot,
-  validateStrictChannelImageContainer,
 } from '../internalTools/channelAttachmentStore'
 import { type GfscWriteClient, buildGfsAttachmentSaveTools } from '../internalTools/gfs'
 import { GfscHttpError } from '../internalTools/gfsClient'
@@ -36,8 +29,8 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
-import { channelAttachmentStoreDir, putTestBuffer } from './channelAttachmentTestHelpers'
+import { SessionProcessor } from '../session'
+import { channelAttachmentStoreDir, seedAttachment } from './channelAttachmentTestHelpers'
 
 const HEALTHY_STATFS = async () => ({
   bsize: 4096n,
@@ -126,75 +119,6 @@ async function startMockGfscServer(opts?: {
     saves,
     close: () => new Promise<void>(resolve => server.close(() => resolve())),
   }
-}
-
-async function seedAttachment(params: {
-  store: ChannelAttachmentStore
-  storeHandle: StoreHandle
-  bytes: Buffer
-  filename: string
-  declaredMediaType: string
-  sender?: string
-  channelId?: string
-  linkedUserId?: string
-  expiresAtEpoch?: number
-}): Promise<{ attachmentId: string; storageRelPath: string; sessionKey: string }> {
-  const sender = params.sender ?? 'tg-user-1'
-  const channelId = params.channelId ?? 'chat-gfs'
-  const linkedUserId = params.linkedUserId ?? 'linked-user-a'
-  const sessionKey = resolveCanonicalSessionKey({
-    sender,
-    channelType: 'telegram',
-    channelId,
-  })
-  const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
-  const classification = classifyBytes({
-    bytes: params.bytes,
-    totalByteLength: params.bytes.length,
-    declaredMediaType: params.declaredMediaType,
-    filename: params.filename,
-  })
-  const name = normalizeChannelFilename(
-    params.filename,
-    classification.class,
-    put.attachmentId.slice(0, 8)
-  )
-  const ref = buildAttachmentFileReference({
-    attachmentId: put.attachmentId,
-    messageId: `msg-${randomUUID().slice(0, 8)}`,
-    name,
-    declaredMediaType: params.declaredMediaType,
-    byteLength: put.byteLength,
-    digestHex: put.sha256,
-    classification,
-  })
-  if (!ref.ok) throw new Error(ref.message)
-
-  const isImg = classification.class === 'png' || classification.class === 'jpeg'
-  const framing = isImg
-    ? validateStrictChannelImageContainer(params.bytes, classification.class)
-    : { width: null, height: null, visualValid: false }
-
-  const now = Math.floor(Date.now() / 1000)
-  const row: RetainedChannelAttachmentRow = {
-    attachment_id: put.attachmentId,
-    session_key: sessionKey,
-    linked_user_id: linkedUserId,
-    provider_event_id: `evt-${randomUUID().slice(0, 8)}`,
-    provider_attachment_id: `patt-${randomUUID().slice(0, 8)}`,
-    storage_rel_path: put.storageRelPath,
-    sha256: put.sha256,
-    byte_length: put.byteLength,
-    file_reference_json: JSON.stringify(ref.value),
-    width: framing.width,
-    height: framing.height,
-    visual_valid: framing.visualValid ? 1 : 0,
-    created_at: now,
-    expires_at: params.expiresAtEpoch ?? now + 86_400,
-    status: 'ready',
-  }
-  await params.storeHandle.store.insertChannelAttachment!(row)
-  return { attachmentId: put.attachmentId, storageRelPath: put.storageRelPath, sessionKey }
 }
 
 describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for retained channel files & images', () => {
@@ -480,10 +404,14 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
 
       // 4) Suspend on approval for saving retained PNG, then cold-restart pod!
       config.enableApproval = true
-      pod1.agent.setApprovalConfig({
-        defaultPolicy: 'allow_all',
-        tools: { clerum__gfs_save_attachment: true },
-      } as never)
+      pod1.agent.setApprovalConfig(
+        {
+          defaultPolicy: 'allow_all',
+          tools: { clerum__gfs_save_attachment: true },
+        } as never,
+        undefined,
+        false
+      )
       const turn4 = await pod1.send('Save receipt.png to folder-3')
       expect(turn4.success).toBe(true)
       expect(turn4.status).toBe('waiting_approval')
@@ -499,10 +427,14 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       tmpDir,
       llmResponder: async () => ({ content: 'Saved receipt.png after cold restart' }),
     })
-    pod2.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { clerum__gfs_save_attachment: true },
-    } as never)
+    pod2.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { clerum__gfs_save_attachment: true },
+      } as never,
+      undefined,
+      false
+    )
     try {
       await pod2.agent.bootstrap()
       const decision = await pod2.agent.handleApproval(
@@ -716,10 +648,14 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       },
     })
     runtime.agent.setGfsDownloadStore(mockGfsStore as never)
-    runtime.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    runtime.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const suspended = await runtime.send('Run gated task with GFS pin')
