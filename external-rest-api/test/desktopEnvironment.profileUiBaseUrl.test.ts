@@ -43,8 +43,8 @@ describe('GET /desktop/environment always carries profileUiBaseUrl, an origin or
   })
 
   it.each([
-    ['prod', 'https://api.prod.evenfire.ai', 'https://profile.prod.evenfire.ai'],
-    ['dev', 'https://api.dev.evenfire.ai/', 'https://profile.dev.evenfire.ai'],
+    ['prod-shaped host', 'https://api.prod.example.test', 'https://profile.prod.example.test'],
+    ['dev-shaped host', 'https://api.dev.example.test/', 'https://profile.dev.example.test'],
     [
       'custom api host and port',
       'https://api.customer.example:8443/rest',
@@ -177,7 +177,7 @@ describe('config.desktopProfileUiBaseUrl at startup: invalid input publishes nul
 
   it('does not replace an invalid explicit value with the derived origin', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://api.prod.evenfire.ai')
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://api.prod.example.test')
     vi.stubEnv(ENV_NAME, 'https://profile.example.com/app')
 
     const config = await loadConfig()
@@ -187,7 +187,7 @@ describe('config.desktopProfileUiBaseUrl at startup: invalid input publishes nul
   })
 
   it('keeps an explicit origin ahead of the public-REST derivation', async () => {
-    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://api.prod.evenfire.ai')
+    vi.stubEnv('EXTERNAL_REST_API_PUBLIC_BASE_URL', 'https://api.prod.example.test')
     vi.stubEnv(ENV_NAME, 'https://profile.custom.example')
 
     const config = await loadConfig()

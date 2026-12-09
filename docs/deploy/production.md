@@ -171,9 +171,9 @@ to the branch's forwarded ports). external-rest-api publishes it as
 that origin for EvenDrive share links and for Account and social-channel links.
 Base leaves the variable unset. Unset or blank, an `https` public REST host
 that starts with `api.` is published as `profile.` plus the remainder of that
-host, with the same port and no path (`https://api.prod.evenfire.ai` publishes
-`https://profile.prod.evenfire.ai`, and `https://api.dev.evenfire.ai` publishes
-`https://profile.dev.evenfire.ai`). A loopback public REST, a plain `http`
+host, with the same port and no path (`https://api.example.com` publishes
+`https://profile.example.com`). Hosted dev and prod follow that convention.
+A loopback public REST, a plain `http`
 public REST, and any host that does not start with `api.` still publish
 `profileUiBaseUrl: null`. Any other explicit value that is not an `http(s)`
 origin without credentials, path, query or fragment also publishes `null` and
