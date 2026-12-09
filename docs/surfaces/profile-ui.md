@@ -84,7 +84,10 @@ for what breaks without it.
 - `/settings` → `/settings/profile`; `/settings/approval-channels` — preferred
   approval-channel settings, and the plugin notification fallback control
   (**Also send plugin notifications to my external channel**), which is off by
-  default.
+  default. The **Approval channels** tab is shown only when the user has at least
+  one approval channel target; without one, the page redirects to
+  `/settings/profile` and the Desktop App setting is the only way to turn the
+  fallback on.
 - `/members`, `/members/[userId]`, and `/members/invite` — team membership
   management.
 - `/connected-accounts` — linked-account preferences.

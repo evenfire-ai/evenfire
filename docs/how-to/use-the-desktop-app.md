@@ -280,8 +280,10 @@ Open Settings with **Settings → Settings** or Mod+,. It has these tabs:
     It is off by default. To turn it on, check **Allow Telegram, Slack or Teams
     fallback when desktop delivery is unavailable** and select
     **Save changes**, or turn it on in Profile UI under
-    **Settings → Approval channels**. An older Desktop build cannot turn it on;
-    update the app or use Profile UI.
+    **Settings → Approval channels**. Profile UI shows that tab only when your
+    account has at least one approval channel available; otherwise use this
+    setting. An older Desktop build cannot turn it on; update the app or use
+    Profile UI.
   - **Notification sound** sets the alert volume.
 - **Plugin permissions**: see [Apps and Plugins](#apps-and-plugins).
 - **Social channels**: appears only if your account has social channels

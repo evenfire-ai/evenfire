@@ -1810,7 +1810,9 @@ Delivery is dual-path:
 2. **Channel reader (fallback)** — opt-in per user and off by default
    (`user_notification_preferences.channel_fallback_enabled`; a user without a
    preferences row has not opted in). Users turn it on in the Desktop App Settings or
-   in Profile UI (**Settings → Approval channels**). After the desktop grace window
+   in Profile UI (**Settings → Approval channels**; Profile UI shows that tab only to a
+   user with at least one approval channel available, so other users turn it on in the
+   Desktop App). After the desktop grace window
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
    rows only for users who opted in, and delivers to the user's preferred account when
    one is stored; otherwise to an account of the preferred medium when the user has an
@@ -1857,7 +1859,11 @@ The migration runs as a Job before the control-api rollout. Until the rollout ha
 replaced every pod of the previous version, such a pod still accepts a PUT with
 `channelFallbackEnabled: true` and no marker, so a client that saves its settings
 during that window can store `true` again for its user after the migration turned it
-off.
+off. Those pods also keep the previous rule for a user without a preferences row: they
+still claim that user's plugin notifications for the fallback
+(`COALESCE(channel_fallback_enabled, true)`), and their preferences GET reports `true`
+for that user. A control-api rollback brings this rule back for every pod, while the
+rows the migration turned off stay `false`.
 Migration `0162_notification_preferred_medium_allows_teams` lets the stored preferred
 medium be `teams` as well as `telegram` and `slack`, the three media the PUT accepts.
 
