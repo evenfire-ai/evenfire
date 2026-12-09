@@ -1,16 +1,26 @@
 # How to: configure human-in-the-loop approvals
 
 The approval system is **on by default** (`CLERUM_ENABLE_APPROVAL` defaults to
-`true`). **An MCP tool call suspends** until an explicit approve or deny unless
-an earlier approval already covers it: approving once for the rest of the
-turn, an "always" grant for the tool, or a grant for its whole MCP server lets
-later matching calls run without a new prompt. The per-tool overrides below do
+`true`). **In a `manual` session, an MCP tool call suspends** until an
+explicit approve or deny unless an earlier approval already covers it:
+approving once for the rest of the turn, an "always" grant for the tool, or a
+grant for its whole MCP server lets later matching calls run without a new
+prompt. In an `auto` session every MCP tool call shows a card. At `allow_all`
+an MCP tool call runs with no card unless a guardrail `ask` applies; Telegram, Slack and
+Teams sessions run at `allow_all` unless the Host ceiling or the channel cap is
+lower (see [Approval modes](#approval-modes)). The per-tool overrides below do
 not apply to MCP tools.
 Among **native** tools, five require approval by default — `shell_exec`,
 `http_request`, `cron_manage`, `browser_open`, and `browser_navigate`.
 `workflow_trigger` also requires approval, except when the task came from
 Telegram, Slack or Teams. Every other native tool runs without prompting. Each
 native tool can be flipped with a per-tool override on `Host.spec.approval`.
+
+Telegram, Slack and Microsoft Teams sessions run at `allow_all` (see
+[Approval modes](#approval-modes)): their tool calls run with no card, except
+that a guardrail `ask` and a `cron_manage` schedule on a stateless Host are
+refused, unless the Host's ceiling or that channel's cap keeps the session
+below `allow_all`.
 
 `json_transform` can read a workspace JSON file (its `file` input). That read
 follows `file_read`: `tools.file_read: true` also makes a `json_transform`
@@ -29,9 +39,15 @@ minikube overlay sets `CLERUM_SESSION_STORE=sqlite`.
 
 1. Agent decides to call a tool.
 2. If policy requires approval, the task waits.
-3. A human approves or denies via desktop app, Slack, or Telegram (when
+3. A human approves or denies via desktop app, Slack, Telegram, or Teams (when
    configured).
 4. Runtime continues or aborts.
+
+Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling
+or that sender's channel cap is lower. At `allow_all` they have no approval
+step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a
+stateless Host are refused, and every other tool call runs with no approval
+message.
 
 ## Dev mode (no cluster)
 
@@ -58,7 +74,7 @@ Example policy JSON:
 }
 ```
 
-In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has ceiling `manual`, so every session runs as manual, until a ceiling is set on the Host CR. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions can then rise unless `allowModeChange: false` is on the CR. See [Host CRD](../crds/host.md#approval-mode-ceiling).
+In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it lowers the ceiling, brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
 
 `defaultPolicy` values (Host CRD / runtime):
 
@@ -115,9 +131,10 @@ Each interactive session stores `manual`, `auto`, or `allow_all`. A new session
 is `manual`, except a Desktop chat whose first message carries a mode picked
 before the chat existed: that chat stores the carried mode. Rank is
 `manual` < `auto` < `allow_all`. Desktop labels the higher two "Auto-approve"
-and "Allow all". A messaging command uses `allow-all`. The effective mode is
-the minimum of the stored choice, the ceiling, and the channel cap. On a
-messaging channel the cap also carries the approver policy (see
+and "Allow all". The email command uses `allow-all`. A session requests its
+stored mode, except a Telegram, Slack or Microsoft Teams session, which
+requests `allow_all` whatever it stored. The effective mode is the minimum of
+the requested mode, the ceiling, and the channel cap. On a messaging channel the cap also carries the approver policy (see
 [Approver policy](#approver-policy)). A lower ceiling or cap keeps the stored
 choice, so raising it again restores that choice.
 
@@ -125,12 +142,23 @@ choice, so raising it again restores that choice.
 | --- | --- |
 | `manual` | Today's card. The classifier is not called. |
 | `auto` | Judges `shell_exec` on the models below. Read-only commands inside the workspace run; anything else shows the shell card. `http_request` runs with no card. Every other tool still shows a card. |
-| `allow_all` | Runs every call that would have shown a card, except two. `cron_manage` asks exactly when manual would (see below). A guardrail `ask` (an explicit `ask` rule, or the `unmatched_ask` default of a Host with guardrail rules) still shows its card. |
+| `allow_all` | Runs every call that would have shown a card, with two exceptions that depend on the channel (see below): `cron_manage`, and a guardrail `ask` (an explicit `ask` rule, or the `unmatched_ask` default of a Host with guardrail rules). |
 
-`cron_manage` asks exactly when manual would, in every mode. A task grant
-already stored for it still covers a later create, including while the chat is
-allow-all, except on a stateless Host: there every create and enable asks,
-whatever grant is stored. The mode does not change that forced gate.
+Outside Telegram, Slack and Teams, `cron_manage` asks exactly when manual
+would, in every mode. A task grant already stored for it still covers a later
+create, including while the chat is allow-all, except on a stateless Host:
+there every create and enable asks, whatever grant is stored. The mode does
+not change that forced gate.
+
+Telegram, Slack and Teams have no approval step at `allow_all`. There a
+guardrail `ask` is refused: the tool does not run, and the model gets
+`Blocked by guardrail policy (<reason>): "<tool>" needs an approval and this channel has no approval step.`
+A `cron_manage` `create` or `enable` on a stateless Host is refused and
+creates nothing: `Blocked: "cron_manage" cannot create or enable a scheduled task on a stateless agent from this channel.`,
+or the tool's own stateless refusal. Every other `cron_manage` call runs with
+no card. A Telegram, Slack or Teams session that the ceiling or its cap keeps
+below `allow_all` shows the cards of its effective mode, and `/approve` and
+`/deny` answer them.
 
 Any change of a session's effective mode, up or down, clears its mode-scoped
 grants: every task grant (a plain approval that covers the rest of the task)
@@ -139,23 +167,40 @@ except `cron_manage`'s, so the `http_request` one goes too, not only the
 (Allow this command and Always allow shell). Always grants for other tools
 stay.
 
-A guardrail `ask` shows its card in every interactive mode, scoped to that one
-call, with no Always option. Allow-all still runs these with no card: a tool an
+Except in a Telegram, Slack or Teams session at `allow_all`, a guardrail `ask`
+shows its card in every interactive mode, scoped to that one call, with no Always option. Allow-all still runs these with no card: a tool an
 admin forces to ask with `spec.approval.tools.<tool>: true`, a tool the user
 denied earlier in the chat, and a GFS download (`clerum__gfs_download`), which
 otherwise asks on every call. A guardrail `deny` still blocks in every mode.
 
 ### Ceiling
 
-`Host.spec.approval.modeCeiling` is `manual`, `auto`, or `allow_all`. Absent,
-or any other value, means `manual`. mcp-host reads it from the Host CR only.
+`Host.spec.approval.modeCeiling` is `manual`, `auto`, or `allow_all`. On a
+Host that mcp-host has read, absent (or no `spec.approval`) means
+`allow_all` for Telegram, Slack and Microsoft Teams sessions and `manual` for
+Desktop, email and every other session. Any other value means `manual`, and so
+does a Host that mcp-host has not read yet. mcp-host reads it from the Host CR only.
 The same field in `CLERUM_APPROVAL_CONFIG` is not a live control, except in
 dev mode.
 
+The upgrade raises Telegram, Slack and Teams sessions on a Host with no
+ceiling to `allow_all`, up to their channel cap, including one that stored a
+mode with the old `approval-mode` command. Desktop and email sessions keep
+reading an absent ceiling as `manual`. Apply the Host CRD first. To keep cards
+in those three channels, set `modeCeiling` before upgrading control-api and
+mcp-host (the earlier control-api accepts the field), or write the Host CR
+directly (`kubectl`). Once the new control-api runs, it refuses adding
+`modeCeiling: manual` or `auto` to a Host with an active Telegram, Slack or
+Teams channel.
+
 A control-api admin, or a Kubernetes principal who can write
 `hosts.clerum.io`, sets it. The mcp-host service account cannot write the Host.
-Setting `auto` or `allow_all` accepts unattended shell on this Host. Treat
-either as suitable only for a single-user Host. v1 does not enforce that.
+While a Telegram, Slack or Teams channel of the Host is active, control-api
+refuses a lower value (see [Kill switch](#kill-switch)). Setting `auto` or
+`allow_all` accepts unattended shell on this Host, and so does leaving the
+ceiling unset on a Host with a Telegram, Slack or Teams channel, whose
+sessions then run at `allow_all`. Treat each as suitable only for a
+single-user Host. v1 does not enforce that.
 
 On Hosts that run the `mcp-host-slim`, `mcp-host-full` or `mcp-host-desktop`
 image, which ship developer tools, treat `auto` with the same caution as
@@ -167,7 +212,7 @@ An `allow_all` ceiling accepts, among other things: shell that can read the
 process environment, the runtime-token Secret, and the Host GFS token; HTTP to
 any public host on ports 80 and 443 when the allowlist is empty; MCP servers
 running under the user's own OAuth identity; and edits to shared identity files.
-`cron_manage` still asks exactly when manual would, and a guardrail `ask` still shows its card. In `auto`, `http_request` runs with no card unless
+Outside Telegram, Slack and Teams, `cron_manage` still asks exactly when manual would, and a guardrail `ask` still shows its card; in those three channels a guardrail `ask` is refused instead (see [Approval modes](#approval-modes)). In `auto`, `http_request` runs with no card unless
 `tools.http_request` is `true`, which keeps the card.
 
 ### Channel cap
@@ -198,32 +243,41 @@ an owner it does not allow, the column is the same as a switch that is off.
 | `auto` | manual, auto | manual, auto | manual |
 | `allow_all` | all three | all three | manual |
 
-A messaging command may always store `manual`. It may store `auto` or
-`allow_all` only while that channel's switch is on. When the switch is off,
-the command stores `manual` and says the channel is limited to manual.
-Turning the switch off again lowers every session on that channel at the
-next tool call.
+Telegram, Slack and Teams sessions do not choose: each runs at the highest
+mode its column allows.
+
+The `approval-mode manual`, `approval-mode auto` and `approval-mode allow-all`
+command changes the mode on email only. In Telegram, Slack and Teams the
+approval mode is fixed. A message that is exactly one of these commands is not
+sent to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap. On email the command may always store
+`manual`. It may store `auto` or `allow_all` only while the email switch is
+on. When the switch is off, the command stores `manual` and says the channel
+is limited to manual. Turning a switch off lowers every session on that
+channel at the next tool call.
 
 ### Approver policy
 
-An explicit `defaultPolicy` also limits who can raise the mode from a
-messaging channel, and who keeps a raised mode. The owner of a messaging
-session is the sender it belongs to. Under `cli_only`, no owner can raise the
-mode or keep a raised one. Under `designated_approvers`, only an owner listed
-in that channel's `approvers` can, unless that channel block sets
-`enabled: false`. Every other messaging session runs as `manual`, whatever it
-stored and whenever it stored it. Desktop sessions are never affected. An
+An explicit `defaultPolicy` also limits whose messaging sessions run above
+`manual`, and who can raise the mode from email. The owner of a messaging
+session is the sender it belongs to. Under `cli_only`, every messaging session
+runs as `manual` and no email raise is accepted. Under `designated_approvers`,
+only an owner listed in that channel's `approvers` runs above `manual`, unless
+that channel block sets `enabled: false`. Every other messaging session runs
+as `manual`, whatever it stored and whenever it stored it. Desktop sessions are never affected. An
 entry must equal the ID the channel reports:
 
 - Telegram: the Telegram user ID.
 - Slack: the Slack user ID.
 - Microsoft Teams: the `from.id` of the Bot Framework activity. Under
-  `designated_approvers`, a Host with no `teams.approvers` list refuses every
-  Teams raise and runs every Teams session as `manual`.
+  `designated_approvers`, a Host with no `teams.approvers` list runs every
+  Teams session as `manual`.
 - Email: the From address, compared case-sensitively, so
   `Ana@example.com` and `ana@example.com` are different entries.
 
-A refused raise leaves the stored mode unchanged, and the reply says why;
+On email, a refused raise leaves the stored mode unchanged, and the reply says why;
 lowering the mode is always allowed. The reply's effective mode includes the
 policy, so an owner it does not allow sees `manual`. An unset policy or
 `channel_users` adds no check. Any other value runs every messaging session as
@@ -233,7 +287,7 @@ policy, so an owner it does not allow sees `manual`. An unset policy or
 The policy on the Host CR is read live, like the ceiling. Changing
 `defaultPolicy`, or removing an owner from `approvers`, lowers that owner's
 sessions at their next tool call, with no restart. The stored choice is kept, so allowing the owner
-again restores it.
+again restores it (`allow_all` for a Telegram, Slack or Teams session).
 
 ### Kill switch
 
@@ -247,6 +301,57 @@ arrives, even for a session that makes no tool call before the change is
 undone. A card answered after the change resolves under the lower
 mode.
 
+How to make the edit depends on whether the Host has an active Telegram, Slack
+or Teams channel (defined below):
+
+- No active channel: make any of these edits through control-api or by
+  writing the Host CR directly.
+- An active channel: control-api answers 422 to lowering `modeCeiling`, to a
+  more restricting `defaultPolicy` and to `allowModeChange: false` for
+  Telegram, Slack or Teams. For those edits, write the Host CR directly
+  (`kubectl edit` or `kubectl apply`); the change applies at each session's
+  next tool call. Removing an owner from a channel's `approvers` is not
+  refused and works through control-api too.
+
+While a Telegram, Slack or Teams channel of the Host is active (a
+CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
+`slack` or `teams` list is not empty), control-api answers 422 to a Host
+create or update that lowers `modeCeiling`, moves `defaultPolicy` to a more
+restricting value (from unset or `channel_users` to `designated_approvers` or
+`cli_only`, or from `designated_approvers` to `cli_only`), or sets
+`allowModeChange: false` for Telegram, Slack or Teams. Each refused field
+gets its own message, for example
+`spec.approval.modeCeiling cannot be lowered while a Telegram, Slack or Teams channel is active for this Host`.
+The check compares the incoming Host CR with the stored one, not the
+effective policy: an absent stored ceiling ranks `allow_all`, so adding
+`manual` or `auto` is refused, and so is copying a `cli_only` or
+`designated_approvers` policy from the ConfigMap into the CR. A Host that
+already stores such a value saves unchanged. The check does not cover:
+
+- a direct `kubectl edit` or `kubectl apply` of the Host CR, which the API
+  server accepts;
+- a value set while no such channel was active, kept after one becomes active;
+- a channel that becomes active between the check and the Host write;
+- two writes at once: an API write without `metadata.resourceVersion` that
+  keeps a stored low value can revert a raise saved in between;
+- a change under a stored `designated_approvers` that removes an owner from a
+  channel's `approvers`, sets that channel's `enabled: false`, or removes
+  `channels` or that channel's block: the check compares `defaultPolicy`
+  values, does not read a channel's `approvers` or `enabled`, and does not
+  treat a missing `channels` or channel block as a change;
+- removing `spec.approval` while mcp-host's `CLERUM_APPROVAL_CONFIG` sets
+  `cli_only`, `designated_approvers` or a value mcp-host does not know:
+  mcp-host then applies that policy, and the check reads the Host CR only;
+- a channel in a namespace other than the one control-api lists
+  CommunicationChannels in. channel-reader watches its own namespace
+  (`channels`, or `channels-<slug>` under MCC). The check misses a channel
+  only when that namespace differs from control-api's configured
+  CommunicationChannel namespace.
+
+In each of these cases the Telegram, Slack and Teams sessions run at the
+lower mode and show its cards. A channel entry that channel-reader does not
+serve still counts as active, so the check refuses for it too.
+
 Check the spelling of `allowModeChange` and the channel names. The CRD drops
 an unknown key under `spec.approval.channels` instead of storing it. `kubectl
 apply` refuses such a key by default (strict field validation), but a client
@@ -257,8 +362,8 @@ back (`kubectl get host <name> -o yaml`) and confirm the field is there.
 A slower older Host event does not restore the ceiling, the channel cap or the
 approver policy. The config that stays is the latest observed Host event.
 
-`cron_manage` asks exactly when manual would. Its task grant stays across the
-change. The switch does not stop a `shell_exec` the tool still tracks until
+`cron_manage` asks exactly when manual would, except in a Telegram, Slack or
+Teams session at `allow_all`. Its task grant stays across the change. The switch does not stop a `shell_exec` the tool still tracks until
 that command's own timeout. A child started with `setsid` or a detached spawn
 is not signalled and runs until the pod restarts. It does not stop a cron job
 already created, a workflow step already waiting, or an HTTP or MCP side
@@ -296,7 +401,8 @@ from the environment, any `OPENAI_API_KEY` enables the classifier model.
 
 An explicit `tools.shell_exec: true` keeps a card on every shell call in auto,
 with no classifier and no shell memory. Remove the line if auto should judge
-shell. It does not keep a card in allow-all; a guardrail `ask` rule does. See
+shell. It does not keep a card in allow-all; a guardrail `ask` rule does,
+outside Telegram, Slack and Teams, where it refuses the call instead. See
 [Host CRD](../crds/host.md#approval-mode-ceiling).
 
 ## Option C — the Control UI
@@ -306,8 +412,9 @@ The host detail page in Control UI has a per-tool approval editor
 Required / Skip** — plus a risk hint when an override loosens a tool whose
 built-in default is Required (for example `shell_exec` or `http_request` set
 to Skip). Saving writes the same `spec.approval.tools` field on the `Host`
-CRD shown above; it is a front end for it, not a second mechanism. MCP tools
-stay approval-required by default regardless of what is set here. See
+CRD shown above; it is a front end for it, not a second mechanism. Nothing set
+here changes MCP tools: they ask in `manual` and `auto` sessions and run with
+no card at `allow_all`. See
 [Control UI](../surfaces/control-ui.md).
 
 ## Where humans approve
@@ -315,16 +422,21 @@ stay approval-required by default regardless of what is set here. See
 | Surface | Typical use |
 | --- | --- |
 | Desktop app | Operators watching live tasks |
-| Telegram / Slack | Mobile / chat-native approve-deny |
+| Telegram / Slack / Teams | Mobile / chat-native approve-deny, for workflow approvals and for sessions the ceiling or channel cap keeps below `allow_all` |
 | Control plane APIs | Automation and integration tests |
 
-Tool approvals from chat do not arrive as signed callbacks. channel-reader
-polls Telegram (long polling) and Slack with the bot's own token, and drops
-messages from senders the channel does not allow. Workflow approvals are
+Tool approvals typed in Telegram do not arrive as signed callbacks:
+channel-reader polls Telegram (long polling) with the bot's own token.
+channel-reader does not poll Slack: a Slack message, a typed approval command
+included, arrives at the workflow approval reader's webhook, which has
+control-api check Slack's HMAC signature and then hands the message to
+channel-reader. In both cases channel-reader drops messages from senders the
+channel does not allow. Workflow approvals are
 different: the workflow approval reader takes inbound callbacks and checks
 Telegram's webhook secret token, Slack's HMAC signature, or Teams'
 authorization. Wiring a chat surface up:
-[Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md).
+[Connect Telegram](connect-telegram.md), [Connect Slack](connect-slack.md),
+[Connect Teams](connect-teams.md).
 
 ## Verify
 

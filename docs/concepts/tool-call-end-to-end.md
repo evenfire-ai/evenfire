@@ -15,7 +15,7 @@ sequenceDiagram
     activate H
     H->>L: Prompt plus tool definitions
     L-->>H: Wants to call shell_exec
-    Note over H,A: shell_exec is approval-gated
+    Note over H,A: shell_exec is approval-gated in this session (desktop, email, or a Telegram, Slack or Teams session whose ceiling or cap is below allow_all)
     H->>A: Approval request in the channel
     Note over H: Task suspended, survives pod restarts
     deactivate H
@@ -25,6 +25,12 @@ sequenceDiagram
     H-->>U: Final reply plus attachment
     deactivate H
 ```
+
+Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling
+or that sender's channel cap is lower. At `allow_all` they have no approval
+step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a
+stateless Host are refused, and every other tool call runs with no approval
+message.
 
 A tool call that needs approval suspends the task and tells the caller exactly
 what is waiting:
@@ -43,9 +49,11 @@ what is waiting:
   "response": "…final answer…", "attachments": [ /* generated files */ ] }
 ```
 
-The prompt surfaces wherever the user already is — inline Approve/Deny buttons on
-Telegram (or `/approve <target>`), a Slack Approve button, or the desktop app's
-in-chat gate; pending approvals survive pod restarts.
+The prompt surfaces wherever the user already is — the desktop app's in-chat
+gate or, when a Telegram or Slack session runs below `allow_all`, inline
+Approve/Deny buttons on Telegram (or `/approve <target>`; in a group it must
+address the bot, e.g. `/approve@<bot> <target>`) or a Slack Approve button;
+pending approvals survive pod restarts.
 
 ## Related
 

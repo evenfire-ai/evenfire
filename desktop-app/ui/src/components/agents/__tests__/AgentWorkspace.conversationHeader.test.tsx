@@ -528,7 +528,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       const dialog = await requestDelete()
       const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
       const confirm = within(dialog).getByRole('button', { name: 'Delete' })
-      expect(document.activeElement).toBe(cancel)
+      // The dialog focuses Cancel and installs its Tab trap in one effect,
+      // which can run after the wait for the dialog returns. Waiting for focus
+      // also waits for the trap.
+      await waitFor(() => expect(document.activeElement).toBe(cancel))
       fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })
       expect(document.activeElement).toBe(confirm)
       fireEvent.keyDown(confirm, { key: 'Tab' })

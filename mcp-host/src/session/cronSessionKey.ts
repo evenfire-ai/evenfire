@@ -1,5 +1,5 @@
 import type { Task } from '../queue/types'
-import type { SessionKey } from './types'
+import { type SessionKey, normalizeSessionChannelId } from './types'
 
 /**
  * Deterministic session identity for cron-fired tasks.
@@ -11,7 +11,10 @@ export function resolveCronTaskSessionKey(task: Task): SessionKey {
     return {
       userId: msg.sender,
       channelType: msg.channelType,
-      channelId: msg.channelId,
+      // The canonical chat key strips a Teams `messageid=` suffix, so the cron
+      // key does too: enqueue, run, cancel and release all use one key, and
+      // the job shares its origin's chat session.
+      channelId: normalizeSessionChannelId(msg.channelType, msg.channelId),
       threadId: msg.threadId,
     }
   }

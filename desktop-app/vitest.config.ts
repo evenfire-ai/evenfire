@@ -33,6 +33,9 @@ export default defineConfig({
     // which serves an out-of-root setup file under `/@fs/` and cannot resolve
     // it from a path relative to this package.
     setupFiles: [
+      // First: with DESKTOP_TEST_SCHEDULER_STALL_MS set, it must wrap
+      // setImmediate before anything imports React DOM. Unset, it does nothing.
+      path.resolve(__dirname, 'testSupport/schedulerStall.ts'),
       path.resolve(__dirname, '../scripts/testing/bind-loopback-in-tests.mjs'),
       // Keeps every AppService that a test builds from opening a real GFS watch.
       path.resolve(__dirname, 'testSupport/gfsWatch/inertWatchTransport.ts'),
@@ -59,6 +62,7 @@ export default defineConfig({
       'node_modules/**',
       'test/e2e/**',
       'test/e2e-playwright/**',
+      'ui/src/hooks/domain/__tests__/bug341*Cases.tsx',
       '**/__fixtures__/**',
     ],
   },

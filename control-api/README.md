@@ -248,14 +248,15 @@ local key data.
 - `CONTROL_API_ADMIN_JWT_PRIVATE_KEY`: RSA private key used to sign `control-ui` admin JWTs (RS256).
 - `CONTROL_API_ADMIN_JWT_ISSUER`: expected `iss` for admin JWT signing and verification.
 - `CONTROL_API_ADMIN_JWT_AUDIENCE`: expected `aud` for admin JWTs (`control-ui`).
-- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds.
+- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds (default 604800, seven days).
 - `CONTROL_API_ADMIN_AUTH_MAX_FAILURES`: failed login attempts before temporary account lock.
 - `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`: account lock duration after too many failed attempts.
 - `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME`: bootstrap admin username inserted/updated at startup.
 - `CONTROL_API_ADMIN_BOOTSTRAP_PASSWORD_HASH`: bcrypt password hash for bootstrap admin user.
 - `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`: desktop runtime external-rest-api URL registered with invitation flows.
 - `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL`: desktop runtime rpc-proxy URL registered with invitation flows.
-- `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links and desktop setup.
+- `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links, desktop setup and EvenDrive share links (`GET /api/v1/gfs/links`).
+- `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI`: local dev clusters only. When `true` (surrounding whitespace ignored; any other value, including `TRUE` or `1`, leaves it off), share links may use a Profile UI base that only the opening machine reaches (loopback, `localhost`); otherwise such a base makes `GET /api/v1/gfs/links` answer 503.
 - `CONTROL_API_DESKTOP_APP_NAME`: desktop app name associated with invitation flow configs.
 
 Issuance and image controls:
@@ -351,7 +352,9 @@ Settings:
   Azure AD B2C included, is generic, and the tenant and guest settings are
   refused for it.
 - Google's `accounts.google.com` issuer needs the required claim name `hd`,
-  with your Workspace domain as the value.
+  with your Workspace domain as the value, and
+  `CONTROL_API_OIDC_CLIENT_AUTH_METHOD=client_secret_post` (see
+  **Google Workspace** in the provider checklist below).
 
 A configuration that breaks these rules does not stop control-api. Every OIDC
 route answers 503 `oidc_configuration_unavailable`, and each request logs
@@ -374,6 +377,35 @@ creation settings replace. While `CONTROL_API_OIDC_MEMBER_SIGN_IN` is set, a
 configuration that fails to load still counts as member sign-in on when a
 member is removed: the member is kept as a retired row rather than deleted.
 
+When a provider check or an attempt check refuses a sign-in request,
+control-api logs one line under the `oidc_profile_flow` component, with the
+`event` and fields below and never a URL, `state`, code, token, secret or
+provider response:
+
+- `oidc_provider_incompatible`, level `error`: the provider does not meet the
+  supported profile, or its client credential is unavailable. Fields:
+  `registrationId`, `requestId` (the `x-request-id` header, omitted when the
+  request has none), `errorClass` (`OidcProviderIncompatibleError`, or
+  `OidcCredentialConfigurationError` for the credential), `reason`
+  (`unsupported-provider-profile` or `untrusted-endpoint`) and `detail`, a
+  fixed sentence naming the check that failed.
+- `oidc_attempt_rejected`, level `warn`: one sign-in attempt was refused and
+  the route answered 400 `oidc_attempt_rejected`. Fields: `registrationId`,
+  `requestId`, `attemptReason` (`malformed-callback`, `issuer-binding`,
+  `expired-or-replayed`, `provider-response` or `verified-token`) and, on the
+  complete route, `attemptFingerprint`: the first 16 hex
+  characters of the SHA-256 of the attempt's `state`, so a tester can match
+  the line to the `state` in their own callback URL. The cancel route writes
+  no such line: its own 400 `oidc_attempt_rejected` is not logged.
+
+The routes need no authentication, so each cause logs at most one line a
+minute. A cause is the event with its `reason`, `detail`, `errorClass` and
+`attemptReason`. The next line for a cause carries `suppressed`, the number of
+lines skipped since the last one, when that number is above zero. A count
+still pending two minutes after the cause's last line can be dropped. An unavailable
+provider, a cancelled operation, a storage failure and an unexpected error
+(`oidc_unavailable`) log no line here.
+
 Provider checklist:
 
 - **Assignment.** In Entra ID, set the enterprise application's
@@ -390,7 +422,18 @@ Provider checklist:
   user flow with no social identity providers selected.
 - **Google Workspace.** Use an Internal app, which limits authorization to
   members of your Google Cloud organization, and require `hd`. Google says to
-  check `hd`, not the email domain, to restrict access to a domain.
+  check `hd`, not the email domain, to restrict access to a domain. Set
+  `CONTROL_API_OIDC_CLIENT_AUTH_METHOD=client_secret_post`: Google does not
+  decode the form-encoded credentials that HTTP Basic client authentication
+  sends, so `client_secret_basic` is refused when the configuration loads.
+  Google's token endpoint and key set sit on `googleapis.com`, outside the
+  issuer's site, so control-api pins them for the `https://accounts.google.com`
+  issuer: the discovery document must name exactly
+  `https://oauth2.googleapis.com/token` and
+  `https://www.googleapis.com/oauth2/v3/certs`. If Google ever changes either
+  URL, sign-in answers 503 `oidc_provider_incompatible` and logs an
+  `oidc_provider_incompatible` line with the detail
+  `OIDC endpoint does not match the pinned provider endpoint`.
 - **`email_verified`.** Know what your issuer's `email_verified` proves. A
   first sign-in with a verified email links to the existing account with that
   address, or creates one where account creation is on or where an invitation

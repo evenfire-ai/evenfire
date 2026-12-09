@@ -100,7 +100,7 @@ export function createSessionRouteHandlers(deps: SessionRouteHandlerDeps) {
         : undefined
     const selections = live ? live.modelSelections : session.modelSelections
     const snapshot = approvalSnapshot()
-    const ceiling = readModeCeiling(snapshot)
+    const ceiling = readModeCeiling(snapshot, channelType)
     const cap = readChannelCap(snapshot, channelType, live ? live.user_id : owner)
     const approvalMode = normalizeApprovalMode(stored)
     const model = sessionModel(selections)

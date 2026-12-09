@@ -1,8 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
+import { closeSync, constants as fsConstants, openSync, unlinkSync, writeSync } from 'node:fs'
 import { type IncomingHttpHeaders, createServer } from 'node:http'
+import path from 'node:path'
 import { format } from 'node:util'
 import {
   type BrowserSignInHarness,
@@ -69,6 +72,24 @@ function fetchCount(harness: BrowserSignInHarness, method: string, path: string)
   return harness.fetches.filter(
     record => record.value.method === method && new URL(record.value.url).pathname === path
   ).length
+}
+
+/**
+ * Splits the `/desktop/environment` reads by owner. The Profile UI origin discovery reads the same
+ * route on its own, with `redirect: 'error'`, and shares no state with the RPC discovery commit,
+ * so a bare path count would add both.
+ */
+function desktopEnvironmentReads(harness: BrowserSignInHarness): {
+  rpcDiscovery: number
+  profileOrigin: number
+} {
+  const reads = harness.fetches.filter(
+    record =>
+      record.value.method === 'GET' &&
+      new URL(record.value.url).pathname === '/api/v1/desktop/environment'
+  )
+  const profileOrigin = reads.filter(record => record.value.redirect === 'error').length
+  return { rpcDiscovery: reads.length - profileOrigin, profileOrigin }
 }
 
 /**
@@ -627,7 +648,7 @@ describe('tier 0 baseline', () => {
     await service.getDependenciesHealth()
 
     // The signed-out discovery commit ran: it saved the discovered RPC URL on profile C.
-    expect(fetchCount(harness, 'GET', '/api/v1/desktop/environment')).toBe(1)
+    expect(desktopEnvironmentReads(harness)).toEqual({ rpcDiscovery: 1, profileOrigin: 1 })
     expect(service.getRuntimeConfigState().currentConfig).toMatchObject({
       externalRestApiBaseUrl: envs.C.restBaseUrl,
       rpcProxyBaseUrl: 'https://rpc-discovered.example.test',
@@ -650,7 +671,7 @@ describe('tier 0 baseline', () => {
 
     await legacy.service.getDependenciesHealth()
 
-    expect(fetchCount(legacy, 'GET', '/api/v1/desktop/environment')).toBe(1)
+    expect(desktopEnvironmentReads(legacy)).toEqual({ rpcDiscovery: 1, profileOrigin: 0 })
     expect(legacyConfig.getActiveRuntimeConfigOptionId()).toBe(slash?.id)
     expect(legacy.service.getSessionGeneration()).toBe(legacyGeneration)
   })
@@ -893,7 +914,115 @@ describe('the harness', () => {
       else process.env[hubVariable] = savedHub
     }
   })
+
+  // `mkfifo` is POSIX only.
+  it.skipIf(process.platform === 'win32')(
+    'drains through an owner op that waits on real file I/O for more turns than it counts',
+    async () => {
+      const harness = await createBrowserSignInHarness({ linksAvailable: true })
+      const { service, envs } = harness
+      const { attemptId, state } = await startAttempt(harness)
+      const stateRead = await holdGfsUploadStateRead()
+      try {
+        expect(service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))).toBe(true)
+        // Settles to 'drained' or to the drain's error, so a rejection is never left unhandled.
+        const drained = harness.drain().then(
+          () => 'drained',
+          (error: unknown) => error
+        )
+        await turns(DRAIN_TURNS_PAST_LIMIT)
+
+        // The install op waits on its read inside the owner; the drain waits with it.
+        expect(redeemFetches(harness)).toHaveLength(1)
+        expect(process.getActiveResourcesInfo()).toContain('FSReqPromise')
+        expect(endStatesOf(harness, attemptId)).toEqual([])
+        expect(await Promise.race([drained, 'pending'])).toBe('pending')
+
+        stateRead.release()
+        expect(await drained).toBe('drained')
+      } finally {
+        stateRead.release()
+      }
+      expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
+      expect(service.getSessionPresence()).toEqual({ hasToken: true, hasMe: true })
+    }
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'keeps a drain without the owner from going quiet while file I/O is in flight',
+    async () => {
+      const harness = await createBrowserSignInHarness({ linksAvailable: true })
+      const { service, envs } = harness
+      const { attemptId, state } = await startAttempt(harness)
+      const stateRead = await holdGfsUploadStateRead()
+      try {
+        expect(service.acceptDesktopLoginLink(codeLink(state, envs.A.restBaseUrl))).toBe(true)
+        const drained = harness.drain({ owner: false }).then(
+          () => 'drained',
+          (error: unknown) => error
+        )
+        await turns(50)
+
+        // Three quiet turns have long passed, but a read is in flight, so the drain goes on.
+        expect(process.getActiveResourcesInfo()).toContain('FSReqPromise')
+        expect(endStatesOf(harness, attemptId)).toEqual([])
+        expect(await Promise.race([drained, 'pending'])).toBe('pending')
+
+        stateRead.release()
+        expect(await drained).toBe('drained')
+      } finally {
+        stateRead.release()
+      }
+      // The drain covered the read and the install that went on after it.
+      expect(endStatesOf(harness, attemptId)).toEqual(['signed_in'])
+    }
+  )
 })
+
+/** More `setImmediate` turns than a harness drain counts before it gives up (1000). */
+const DRAIN_TURNS_PAST_LIMIT = 2_000
+
+async function turns(count: number): Promise<void> {
+  for (let turn = 0; turn < count; turn += 1) {
+    await new Promise<void>(resolve => setImmediate(resolve))
+  }
+}
+
+/**
+ * Puts a FIFO where a login's install op reads the GFS upload state inside the auth owner
+ * (`loadDesktopGfsUploadState`, `DESKTOP_GFS_UPLOAD_STATE_FILE` in `appService.ts`). The read
+ * then waits in `open` on a libuv pool thread, as a slow disk or a starved pool thread holds it on
+ * a loaded runner, until `release` writes `null`, which reads as no state and writes nothing back.
+ * `release` never blocks and runs once, so a `finally` can always call it.
+ */
+async function holdGfsUploadStateRead(): Promise<{ release(): void }> {
+  const { app } = await import('electron')
+  const fifo = path.join(app.getPath('userData'), 'gfs-upload-sessions.json')
+  execFileSync('mkfifo', [fifo])
+  let released = false
+  return {
+    release() {
+      if (released) return
+      released = true
+      let fd: number
+      try {
+        fd = openSync(fifo, fsConstants.O_WRONLY | fsConstants.O_NONBLOCK)
+      } catch (error) {
+        // ENXIO: no reader has opened the FIFO, so no read is held; removing it undoes the hold.
+        if ((error as NodeJS.ErrnoException).code !== 'ENXIO') throw error
+        unlinkSync(fifo)
+        return
+      }
+      try {
+        // A later read finds no file, as in any other harness.
+        unlinkSync(fifo)
+        writeSync(fd, 'null')
+      } finally {
+        closeSync(fd)
+      }
+    },
+  }
+}
 
 const METHODS_ROUTE = 'GET /api/v1/auth/methods'
 const METHODS_PATH = '/api/v1/auth/methods'

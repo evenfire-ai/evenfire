@@ -103,6 +103,11 @@ export type DesktopEnvironmentDiscovery = {
   appName: string
   externalRestApiBaseUrl: string
   rpcProxyBaseUrl: string
+  /**
+   * Profile UI origin the server publishes. `null` means a server that knows the field but has no
+   * value; an absent key means a server that predates the field.
+   */
+  profileUiBaseUrl?: string | null
 }
 
 export type DesktopReleasePolicy = {
@@ -171,10 +176,26 @@ export type SdkNotificationSummary = {
   deliveryPolicyRef: string | null
 }
 
+/** A medium the notification preferences can name: the media control-api accepts. */
+export type NotificationPreferenceMedium = 'telegram' | 'slack' | 'teams'
+
 export type UserNotificationPreferences = {
-  preferredMedium: 'telegram' | 'slack' | null
+  preferredMedium: NotificationPreferenceMedium | null
   channelFallbackEnabled: boolean
-  verifiedMedia: Array<'telegram' | 'slack'>
+  verifiedMedia: NotificationPreferenceMedium[]
+}
+
+/**
+ * Body of `PUT /api/v1/me/notification-preferences`. A field that is absent
+ * keeps its stored value, so a Save names only the fields the user changed.
+ * `channelFallbackOptIn: true` is present only when the user turned the channel
+ * fallback on; the server refuses `channelFallbackEnabled: true` without it
+ * unless the stored value is already `true`.
+ */
+export type UpdateNotificationPreferencesInput = {
+  preferredMedium?: NotificationPreferenceMedium | null
+  channelFallbackEnabled?: boolean
+  channelFallbackOptIn?: true
 }
 
 export type ExternalChannelTarget = {
