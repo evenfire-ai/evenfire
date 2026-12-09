@@ -241,6 +241,25 @@ code {
   text-align: left;
 }
 
+.cu-login-brand--centered {
+  align-items: center;
+  justify-content: center;
+}
+
+.cu-oidc-provider-logo {
+  flex: none;
+  object-fit: contain;
+  background: var(--cu-text-inverse);
+  border-radius: var(--cu-radius-sm);
+}
+
+.cu-auth-password-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--cu-space-3);
+}
+
 .cu-login-error {
   width: min(440px, calc(100vw - 2rem));
   margin-top: 0.75rem;
@@ -248,13 +267,6 @@ code {
 
 .cu-auth-oidc-form {
   margin-top: 0.75rem;
-}
-
-.cu-auth-secondary-link {
-  display: inline-flex;
-  margin-top: 0.65rem;
-  font-size: 0.8em;
-  color: var(--cu-text-muted);
 }
 
 .cu-field {
@@ -395,6 +407,16 @@ code {
   background: linear-gradient(180deg, var(--cu-accent-hover) 0%, var(--cu-accent) 100%);
   color: var(--cu-text-inverse);
   white-space: nowrap;
+}
+
+.cu-oidc-button {
+  color: var(--cu-brand-dark-blue);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.cu-oidc-button .cu-btn__content {
+  min-width: 0;
 }
 
 .cu-btn--primary:hover:not(:disabled) {

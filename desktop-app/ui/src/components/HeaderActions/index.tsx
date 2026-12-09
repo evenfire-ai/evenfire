@@ -429,11 +429,8 @@ export const HeaderActions = React.memo(function HeaderActions({
   const pendingApprovalsCount = pendingApprovals.length
   const inboxNotificationCount = notifications.length
   const totalAttentionCount = pendingApprovalsCount + unreadNotificationCount
-  const showNotificationTrayEmpty =
-    notificationTraySettled &&
-    !pendingApprovalsLoading &&
-    !pendingApprovalsCount &&
-    !notifications.length
+  const notificationTrayHasItems = pendingApprovalsCount > 0 || inboxNotificationCount > 0
+  const notificationTrayLoading = !notificationTraySettled || pendingApprovalsLoading
   const notificationButtonLabel =
     totalAttentionCount === 0
       ? 'Inbox'
@@ -1010,11 +1007,20 @@ export const HeaderActions = React.memo(function HeaderActions({
                   </section>
                 )}
 
-                {showNotificationTrayEmpty && (
-                  <p className="notification-menu-empty">
-                    No notifications or pending approvals right now.
-                  </p>
-                )}
+                {!notificationTrayHasItems &&
+                  (notificationTrayLoading ? (
+                    <div
+                      className="notification-menu-loading"
+                      role="status"
+                      aria-label="Loading notifications and approvals"
+                    >
+                      <span className="notification-inline-spinner" aria-hidden="true" />
+                    </div>
+                  ) : (
+                    <p className="notification-menu-empty">
+                      No notifications or pending approvals right now.
+                    </p>
+                  ))}
               </div>
             </div>
           )}

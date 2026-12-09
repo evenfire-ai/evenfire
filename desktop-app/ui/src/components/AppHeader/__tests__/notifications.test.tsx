@@ -6,6 +6,7 @@ import { AuthContext } from '@contexts/AuthContext'
 import type { AuthContextValue } from '@contexts/AuthContext.types'
 import {
   type RenderOptions,
+  act,
   cleanup,
   fireEvent,
   screen,
@@ -221,7 +222,7 @@ describe('AppHeader notification tray presentation', () => {
     await waitFor(() => expect(notificationMocks.refresh).toHaveBeenCalledOnce())
   })
 
-  it('does not show the empty notification state before the open refresh settles', async () => {
+  it('shows a loading indicator until an empty notification tray is confirmed', async () => {
     let resolveRefresh: (() => void) | undefined
     notificationMocks.refresh.mockReturnValueOnce(
       new Promise<void>(resolve => {
@@ -233,6 +234,7 @@ describe('AppHeader notification tray presentation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
 
     expect(screen.getByRole('dialog', { name: 'Notifications and approvals' })).toBeTruthy()
+    expect(screen.getByRole('status', { name: 'Loading notifications and approvals' })).toBeTruthy()
     expect(screen.queryByText('No notifications or pending approvals right now.')).toBeNull()
 
     resolveRefresh?.()
@@ -240,6 +242,39 @@ describe('AppHeader notification tray presentation', () => {
     await waitFor(() => {
       expect(screen.getByText('No notifications or pending approvals right now.')).toBeTruthy()
     })
+  })
+
+  it('shows available inbox items during refresh and the empty state when cleared', async () => {
+    const notification = {
+      id: 'notification-1',
+      kind: 'assistant_reply' as const,
+      agentName: 'Research agent',
+      text: 'Your answer is ready.',
+      timestamp: Date.now(),
+      read: true,
+    }
+    notificationMocks.notifications.push(notification)
+    let resolveRefresh = () => {}
+    notificationMocks.refresh.mockReturnValueOnce(
+      new Promise<void>(resolve => {
+        resolveRefresh = resolve
+      })
+    )
+
+    const { rerender } = render(<AppHeader />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
+    expect(screen.getByText('Your answer is ready.')).toBeTruthy()
+    expect(screen.queryByRole('status', { name: 'Loading notifications and approvals' })).toBeNull()
+    await act(async () => resolveRefresh())
+
+    notificationMocks.clear.mockImplementationOnce(() => {
+      notificationMocks.notifications.length = 0
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Clear' }))
+    rerender(<AppHeader />)
+
+    expect(screen.getByText('No notifications or pending approvals right now.')).toBeTruthy()
+    expect(screen.queryByText('Your answer is ready.')).toBeNull()
   })
 
   it('opens a clickable notification card with the keyboard', () => {

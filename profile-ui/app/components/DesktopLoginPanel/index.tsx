@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from 'react'
 import Image from 'next/image'
 import { buildDesktopLoginErrorLink, parseDesktopLoginFragment } from '@clerum/desktop-app-links'
 import { Button } from '@components/Button'
+import { OidcButtonContent } from '@components/OidcButtonContent'
 import { DESKTOP_SIGN_IN_COPY } from '@constants/oidc'
 import { PROFILE_ROUTES } from '@constants/routes'
 import { getOidcSignInMethod } from '@lib/api'
@@ -121,7 +122,7 @@ export function DesktopLoginPanel(_props: DesktopLoginPanelProps) {
     <main className="cu-app cu-app--auth">
       <div className="cu-card cu-card--auth">
         <div className="cu-card__body">
-          <div className="cu-login-brand">
+          <div className="cu-login-brand cu-login-brand--centered">
             <Image
               className="cu-sidebar__brand-mark"
               src="/brand/logo.svg"
@@ -132,7 +133,6 @@ export function DesktopLoginPanel(_props: DesktopLoginPanelProps) {
             />
             <div className="cu-sidebar__brand-copy">
               <h1 className="cu-sidebar__title">Evenfire</h1>
-              <p className="cu-sidebar__subtitle">Profile Portal</p>
             </div>
           </div>
           <h2 className="page-title">{DESKTOP_SIGN_IN_COPY.pageTitle}</h2>
@@ -149,8 +149,8 @@ export function DesktopLoginPanel(_props: DesktopLoginPanelProps) {
               <form method="post" action={PROFILE_ROUTES.oidcDesktopStart} onSubmit={handleSubmit}>
                 <input type="hidden" name="desktopChallenge" value={view.challenge} />
                 <input type="hidden" name="desktopState" value={view.state} />
-                <Button type="submit" className="cu-btn--block" disabled={submitted}>
-                  {`${DESKTOP_SIGN_IN_COPY.continueWith} ${view.label}`}
+                <Button type="submit" className="cu-btn--block cu-oidc-button" disabled={submitted}>
+                  <OidcButtonContent label={view.label} />
                 </Button>
               </form>
             </>

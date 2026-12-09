@@ -1044,6 +1044,29 @@ h3 {
   background: var(--surface-hover);
 }
 
+.notification-menu-body:has(> .notification-menu-loading) {
+  align-content: center;
+}
+
+.notification-menu-loading {
+  display: grid;
+  place-items: center;
+  padding: var(--space-2);
+}
+
+.notification-menu-loading .notification-inline-spinner {
+  width: var(--space-4);
+  height: var(--space-4);
+  border-width: 2px;
+  border-top-color: var(--accent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .notification-inline-spinner {
+    animation: none;
+  }
+}
+
 .notification-menu-empty {
   margin: 0;
   color: var(--text-muted);
@@ -11431,6 +11454,13 @@ button.page-breadcrumb-link:hover:enabled {
 
 .onboarding-compare__mark--con {
   color: var(--warning);
+}
+
+.auth-provider-logo {
+  flex: none;
+  object-fit: contain;
+  background: var(--accent-contrast);
+  border-radius: var(--radius-xs);
 }
 
 .auth-button-loading {

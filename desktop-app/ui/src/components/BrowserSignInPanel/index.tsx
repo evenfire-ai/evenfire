@@ -1,7 +1,29 @@
 import { useState } from 'react'
 import { Button } from '@components/Common'
 import { BROWSER_SIGN_IN_COPY } from '@constants/browserSignIn'
+import googleLogo from './brand/google.png'
+import microsoftLogo from './brand/microsoft.svg'
+import oktaLogo from './brand/okta.svg'
+import teamsLogo from './brand/teams.svg'
 import type { BrowserSignInPanelProps } from './types'
+
+function providerLogo(label: string): string | undefined {
+  // Main's sign-in model exposes the display label as its only provider metadata.
+  switch (label.trim().toLowerCase()) {
+    case 'google':
+    case 'google workspace':
+      return googleLogo
+    case 'microsoft':
+    case 'microsoft entra':
+    case 'microsoft entra id':
+      return microsoftLogo
+    case 'microsoft teams':
+    case 'teams':
+      return teamsLogo
+    case 'okta':
+      return oktaLogo
+  }
+}
 
 /**
  * "Continue with <label>" and the browser sign-in's progress (design §10.1, D14).
@@ -16,6 +38,7 @@ import type { BrowserSignInPanelProps } from './types'
  */
 export function BrowserSignInPanel({
   label,
+  showStart,
   view,
   startDisabled,
   onStart,
@@ -28,11 +51,18 @@ export function BrowserSignInPanel({
     // The controller's cancel never rejects: it logs and shows a failure itself.
     void onCancel().finally(() => setCancelling(false))
   }
+  if (!showStart && view.phase === 'idle') return null
+  const logo = providerLogo(label)
   return (
     <div className="auth-form-stack">
-      <Button block disabled={startDisabled || redeeming} onClick={onStart}>
-        {BROWSER_SIGN_IN_COPY.continueWith(label)}
-      </Button>
+      {showStart ? (
+        <Button block disabled={startDisabled || redeeming} onClick={onStart}>
+          {logo ? (
+            <img className="auth-provider-logo" src={logo} alt="" width={18} height={18} />
+          ) : null}
+          {BROWSER_SIGN_IN_COPY.continueWith(label)}
+        </Button>
+      ) : null}
       {view.phase === 'waiting' ? (
         <>
           <p className="auth-flow-card__copy" role="status">
