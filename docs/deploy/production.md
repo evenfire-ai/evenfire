@@ -168,6 +168,14 @@ connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
 
+Do not set `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI` in production. Only the
+minikube overlays set it (`"true"`), because their Profile UI lives at
+`127.0.0.1`. Without it, a `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` that only
+the opening machine can reach (for example `127.0.0.0/8`, `localhost`,
+`*.localhost` or `0.0.0.0`) makes `GET /api/v1/gfs/links` answer
+`503 profile_ui_base_unconfigured`, so no share link is produced for it.
+Setting a public `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` is the fix.
+
 `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
 `external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
 key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap

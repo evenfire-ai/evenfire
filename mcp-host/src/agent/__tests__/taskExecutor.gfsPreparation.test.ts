@@ -345,6 +345,7 @@ async function scenario(
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,
+      hostLoaded: true,
     }),
     config: {
       maxTaskDuration: 300_000,

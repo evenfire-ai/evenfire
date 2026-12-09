@@ -27,9 +27,13 @@ runtime and multi-channel surfaces.
 ## What evenfire optimizes for
 
 1. **Human-in-the-loop by default** — with the approval system on (the default),
-   MCP tool calls always pause for explicit approve/deny, as do the risky native
-   tools (`shell_exec`, `http_request`, `cron_manage`, `browser_open`,
-   `browser_navigate`); pending approvals survive restarts.
+   a session in `manual` mode, the stored default, pauses MCP tool calls for
+   explicit approve/deny, as it does the risky native tools (`shell_exec`,
+   `http_request`, `cron_manage`, `browser_open`, `browser_navigate`); pending
+   approvals survive restarts. Telegram, Slack and Teams sessions run in
+   `allow_all` unless the Host's ceiling or the channel cap is lower: there tool
+   calls run with no card, and a guardrail `ask` or a `cron_manage` schedule on
+   a stateless Host is refused.
 2. **Least privilege at the network layer** — a `Context` allowlists MCP
    servers; unlisted servers are unreachable via default-deny NetworkPolicies.
 3. **Declarative fleet** — Hosts, channels, connectors, and workflows are
