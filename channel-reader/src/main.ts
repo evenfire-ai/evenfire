@@ -981,6 +981,20 @@ export class ChannelReader {
     console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
     console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
 
+    // The hand-off server serves only Slack and Teams hand-offs and does not start without
+    // its token (startHandoffServer). The token is optional for a pod without those
+    // channels, so a missing one is reported here, on every run, rather than at start.
+    if ((ccsWithSlack.length > 0 || ccsWithTeams.length > 0) && !config.channelReaderHandoffToken) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'handoff_token_missing',
+          slackChannels: ccsWithSlack.length,
+          teamsChannels: ccsWithTeams.length,
+        })
+      )
+    }
+
     if (
       ccsWithTelegram.length === 0 &&
       ccsWithEmail.length === 0 &&
