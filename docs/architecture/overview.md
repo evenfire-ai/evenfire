@@ -1641,7 +1641,7 @@ spec:
 
 ### Approval Flow Sequence (Channel-Based)
 
-The approval flow happens entirely within the user's communication channel (Telegram, Email, or Slack). No manual API calls required.
+The approval flow happens entirely within the user's communication channel. No manual API calls required. It applies to email, and to Telegram, Slack and Teams sessions that run below `allow_all`. Telegram, Slack and Teams sessions run at `allow_all` unless the Host ceiling or that sender's channel cap is lower. At `allow_all` they have no approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host are refused, and every other tool call runs with no approval message. The Telegram sequence below is the one for a session the ceiling or the Telegram cap keeps below `allow_all`.
 
 ```
 User (Telegram)          channel-reader              mcp-host
@@ -1680,7 +1680,7 @@ All three calls carry the `x-clerum-edge-*` caller headers (`x-clerum-edge-calle
 
 ### Per-tool approval
 
-The approval mode changes which of the cards below appear. `cron_manage` follows the `manual` rules below in every mode. For every other tool, the grant rules (what a plain approval and **Always approve** store, and the `turn_tools` scope of an ordinary card) apply only in `manual`: outside manual, approving a card stores no task or **Always approve** grant. The denial rules (a denied tool asks again, and while a denial is active so do tools that start other tools) apply in `manual` and `auto`. In `auto`, a denial re-ask, a tool an admin forces with `spec.approval.tools.<tool>: true`, and a guardrail `ask` each show a card for that one call. Otherwise the shell classifier judges `shell_exec` and a command it does not approve shows the shell card, `http_request` runs with no card, and every other gated tool shows its card. In `allow_all`, a call the approval gate would hold runs with no approval card, including a tool the user denied and a tool an admin forces; a guardrail `ask` still shows its card. A denial stays recorded and applies again when the mode drops. An OAuth connect card shows in every mode: it comes from the tool's result after the call runs, not from the approval gate. See [Configure approvals](../how-to/configure-approvals.md#approval-modes).
+The approval mode changes which of the cards below appear. Outside Telegram, Slack and Teams sessions at `allow_all`, `cron_manage` follows the `manual` rules below in every mode. For every other tool, the grant rules (what a plain approval and **Always approve** store, and the `turn_tools` scope of an ordinary card) apply only in `manual`: outside manual, approving a card stores no task or **Always approve** grant. The denial rules (a denied tool asks again, and while a denial is active so do tools that start other tools) apply in `manual` and `auto`. In `auto`, a denial re-ask, a tool an admin forces with `spec.approval.tools.<tool>: true`, and a guardrail `ask` each show a card for that one call. Otherwise the shell classifier judges `shell_exec` and a command it does not approve shows the shell card, `http_request` runs with no card, and every other gated tool shows its card. In `allow_all`, a call the approval gate would hold runs with no approval card, including a tool the user denied and a tool an admin forces; a guardrail `ask` still shows its card. Telegram, Slack and Teams sessions run at `allow_all` unless the Host's ceiling or the channel cap is lower, and at `allow_all` they have no approval step: a guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host are refused with an error result, and every other `cron_manage` call runs. A denial stays recorded and applies again when the mode drops. An OAuth connect card shows in every mode: it comes from the tool's result after the call runs, not from the approval gate. See [Configure approvals](../how-to/configure-approvals.md#approval-modes).
 
 Approving a tool runs that call only. It does not allowlist the rest of the turn or every tool on the same MCP server. A later call, including the same tool with different arguments, asks again.
 
@@ -1710,9 +1710,9 @@ Every pending approval carries a durable `authorization_scope`. An ordinary card
 | `/approve`             | Run the approved call only                                                                                                             |
 | `/approve always`      | On an ordinary card, run the call and allowlist that exact tool name. On an exact-invocation card, run the call once and store nothing |
 | `/deny`                | Cancel the call, block that tool name until approved, and revoke its Always approve                                                    |
-| `approval-mode <mode>` | Set this conversation's approval mode to `manual`, `auto` or `allow-all`                                                               |
+| `approval-mode <mode>` | Email only: set this conversation's mode to `manual`, `auto` or `allow-all`. Telegram, Slack and Teams get the fixed-mode reply        |
 
-`approval-mode <mode>` works on Telegram, Slack, Teams and email. The whole message must be the command, in any letter case; for email, the subject and body together. Lowering the mode always works. With the channel's `allowModeChange` off, the command stores `manual`. Under an explicit `defaultPolicy` of `cli_only` or `designated_approvers`, a raise from a sender the policy does not allow leaves the stored mode unchanged, and a session whose owner the policy does not allow runs as `manual` whatever it stored, including after a later change to `defaultPolicy` or `approvers`. The reply gives the stored and the effective mode.
+`approval-mode <mode>` changes the mode on email only. In Telegram, Slack and Teams the approval mode is fixed. A message that is exactly `approval-mode manual`, `approval-mode auto` or `approval-mode allow-all` is not sent to the agent and changes nothing; the Host answers `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`, where the mode is the lowest of `allow_all`, the Host ceiling and the sender's channel cap. The whole message must be the command, in any letter case; for email, the subject and body together. Lowering the mode always works. With email's `allowModeChange` off, the command stores `manual`. Under an explicit `defaultPolicy` of `cli_only` or `designated_approvers`, a raise from a sender the policy does not allow leaves the stored mode unchanged, and a session whose owner the policy does not allow runs as `manual` whatever it stored, including after a later change to `defaultPolicy` or `approvers`. The reply gives the stored and the effective mode.
 
 ### Architecture Components
 
@@ -1728,11 +1728,12 @@ Every pending approval carries a durable `authorization_scope`. An ordinary card
 
 **Option 1: Channel-based approval (recommended)**
 
-Start both services and use Telegram to approve tools inline:
+Start both services and use Telegram to approve tools inline. A Telegram session runs at `allow_all` up to the ceiling, and dev mode with no ceiling reads `allow_all`, so mcp-host below sets `modeCeiling` to `manual` in `CLERUM_APPROVAL_CONFIG`; without it the tool runs with no card. Option 2 uses the same mcp-host.
 
 ```bash
 # Terminal 1: Start mcp-host
 cd mcp-host
+CLERUM_APPROVAL_CONFIG='{"defaultPolicy":"channel_users","channels":{},"modeCeiling":"manual"}' \
 CLERUM_DEV_MODE=true CLERUM_ENABLE_APPROVAL=true OPENAI_API_KEY=sk-... npm run dev
 
 # Terminal 2: Start channel-reader with Telegram
