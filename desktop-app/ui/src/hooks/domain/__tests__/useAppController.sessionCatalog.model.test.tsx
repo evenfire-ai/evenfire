@@ -61,8 +61,22 @@
  *   selected agent, table) labelled, a chat of `all` titled as `all` has it;
  * - K6 at rest: the allocator ran at most once per distinct input.
  *
- * Seed: LIST_MODEL_SEED (fixed default), LIST_MODEL_PATH to replay one run,
- * LIST_MODEL_RUNS (default below) for the run count.
+ * Races, a second property over the same model: commands that lay out a hole
+ * the commands above reach only by chance, leaving every read in flight for
+ * the scheduler to order — heads of two feeds across a catalog change (S4,
+ * S3), a hold and release with a head in flight (S1), a delete across a hold
+ * or a team switch (with sessions both teams' catalogs list, as the user's
+ * catalog does), and local writes on a chat opened from the
+ * catalog: a send, with or without its terminal, or the terminal of a task
+ * the server was running (L1 over hydrated entries), whose activity the
+ * catalog takes up when its outbox catches up. Per run, catalog pages
+ * and tombstone listings read their source either when they leave or when
+ * they answer: only the first lets a page or a listing carry a state older
+ * than a change that lands while it is in flight.
+ *
+ * Seed: LIST_MODEL_SEED / LIST_MODEL_RACES_SEED (fixed defaults),
+ * LIST_MODEL_PATH / LIST_MODEL_RACES_PATH to replay one run, LIST_MODEL_RUNS
+ * (default below) for the run count of each.
  */
 import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -85,6 +99,7 @@ import type {
   SessionMessagesResult,
 } from '../../../../../src/types'
 import type { useAppController } from '../../useAppController'
+import { currentCatalogSequence } from '../../useChatStore'
 import type { CatalogFeeds } from '../catalogFeeds'
 import type { CatalogPublication } from '../catalogFeeds.types'
 import type { SessionFsmEvent, SessionFsmState, SessionFsmStore } from '../sessionFsm'
@@ -114,6 +129,7 @@ import { type MockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 const RUNS = Number(process.env.LIST_MODEL_RUNS ?? 100)
 const SEED = Number(process.env.LIST_MODEL_SEED ?? 38_420)
+const RACES_SEED = Number(process.env.LIST_MODEL_RACES_SEED ?? 38_421)
 const A = 'agent-a'
 const B = 'agent-b'
 const C = 'agent-c'
@@ -293,10 +309,10 @@ vi.mock('../sessionFsm', async importOriginal => {
 })
 
 const DEBUG = process.env.LIST_MODEL_DEBUG === '1'
-/** Opt-in tally of what the runs reached, to see the oracle is not vacuous. */
+/** What the runs of one property reached, to see the oracle is not vacuous. */
 const tally = new Map<string, number>()
 function count(what: string, n = 1) {
-  if (DEBUG) tally.set(what, (tally.get(what) ?? 0) + n)
+  tally.set(what, (tally.get(what) ?? 0) + n)
 }
 /**
  * The run's trace travels with its failure: a replayed path need not
@@ -419,6 +435,7 @@ type Real = {
   headCalls: Array<{
     order: number
     feed: string
+    issuedTeam: Team
     rows: SessionCatalogDbRow[]
     items?: Array<{ agent: string; chatId: string; lastActivityAt?: string }>
   }>
@@ -484,6 +501,28 @@ type Real = {
   hideFaulted: boolean
   /** End of the Retry-After of a hide answered with 429: no hide POST before it. */
   hideRetryUntil: number
+  /** `chat:getIndex` answers without the scheduler (a held gesture's own reads). */
+  indexUnscheduled: boolean
+  /**
+   * Local writes the session catalog has not caught up with yet: control-api's
+   * outbox raises the session's activity to the write's instant, some time
+   * after the write. Key → that instant.
+   */
+  outboxPending: Map<string, number>
+  /** The team main was bound to when each catalog request left, by `issueSeq`. */
+  issuedTeamBySeq: Map<number, Team>
+  /**
+   * While L1 is judged: the local stamp the view shows for a chat the engine
+   * and the index stamped differently.
+   */
+  stampChoice: Map<string, number>
+  /**
+   * Catalog pages and tombstone listings read their source when they leave and
+   * only their answer waits for the scheduler, as a server or main answering a
+   * request that the network or the IPC then holds. Otherwise they read it when
+   * the scheduler lets them answer.
+   */
+  readAtIssue: boolean
 }
 
 function view(real: Real) {
@@ -504,6 +543,15 @@ function teamPrefix(team: Team) {
   return `${team === 'team-1' ? 't1' : 't2'}r${runId}-`
 }
 
+/**
+ * Sessions both teams' catalogs list. The catalog is the user's: a team only
+ * decides which hosts it may show, so a session of a host both teams grant is
+ * in both (control-api `readService` LIST_SQL).
+ */
+function sharedPrefix() {
+  return `shr${runId}-`
+}
+
 function currentServerTeam(real: Real): Team {
   return view(real).getCurrentTeamId() === 'team-2' ? 'team-2' : 'team-1'
 }
@@ -518,6 +566,24 @@ function serverRow(real: Real, agent: string, chatId: string) {
 
 function now() {
   return Date.now()
+}
+
+/**
+ * A session changes on the server: the catalog is the user's, so every team
+ * whose catalog lists it (a shared session) answers with the new row.
+ */
+function replaceRow(
+  real: Real,
+  target: { hostRef: string; chatId: string },
+  next: SessionCatalogDbRow
+) {
+  for (const server of Object.values(real.servers)) {
+    const rows = server.rows()
+    if (!rows.some(r => r.hostRef === target.hostRef && r.chatId === target.chatId)) continue
+    server.setRows(
+      rows.map(r => (r.hostRef === target.hostRef && r.chatId === target.chatId ? next : r))
+    )
+  }
 }
 
 async function settle(rounds = 1) {
@@ -655,8 +721,14 @@ function onDispatch(real: Real, d: Dispatch) {
     }
     entry.lastAppliedSeq = event.issueSeq
     // S3: a page of another team's scope changes no entry of the current one.
+    // The team that asked for the page decides; a shared session's key cannot.
     const team = currentServerTeam(real)
-    if (d.after !== d.before && !d.key.includes(`::${teamPrefix(team)}`)) {
+    const issuedTeam = real.issuedTeamBySeq.get(event.issueSeq)
+    const otherScope =
+      issuedTeam !== undefined
+        ? issuedTeam !== team
+        : !d.key.includes(`::${teamPrefix(team)}`) && !d.key.includes(`::${sharedPrefix()}`)
+    if (d.after !== d.before && otherScope) {
       violation(real, 'S3', `${d.key}: a page of another scope changed it (now ${team})`)
     }
     if (!event.pendingApproval && (d.before?.pendingApproval || d.before?.catalogConnect)) {
@@ -713,6 +785,8 @@ function byActivity(a: Row, b: Row) {
  * activity into the index, which is no activity of this device (E20).
  */
 function localActivity(real: Real, key: string): number {
+  const chosen = real.stampChoice.get(key)
+  if (chosen !== undefined) return chosen
   // The engine's own stamp wins while it lives: the index stamps when the disk
   // write lands, which can be a command later than the message.
   const bump = real.bumps.get(key)
@@ -720,6 +794,51 @@ function localActivity(real: Real, key: string): number {
   const entry = real.local.get(key)
   const indexed = entry && (entry.origin === 'local' || locallyWritten(real).has(key))
   return indexed ? entry.at : -Infinity
+}
+
+/**
+ * Local activity stamped twice: the engine's stamp (E10) and a later one the
+ * index wrote when the disk write landed after the clock moved. An index read
+ * since (a facade, a restart) folds the later one in; until then the engine's
+ * holds. Either is this device's activity: L1 takes the one the view shows and
+ * judges the row's activity and place with it. The later stamp, or undefined.
+ */
+function laterIndexStamp(real: Real, key: string): number | undefined {
+  const bump = real.bumps.get(key)
+  const entry = real.local.get(key)
+  return bump !== undefined &&
+    entry !== undefined &&
+    entry.at > bump &&
+    (entry.origin === 'local' || locallyWritten(real).has(key))
+    ? entry.at
+    : undefined
+}
+
+/**
+ * For each chat stamped twice, the stamp the view shows: the index's when the
+ * row's activity is the index's, else the engine's (also when no feed shows
+ * the row: the later stamp would only keep it longer as a candidate).
+ */
+function chooseStamps(real: Real) {
+  const v = view(real)
+  const shown = new Map<string, string>()
+  for (const s of v.chatList) {
+    if (v.selectedAgent) shown.set(`${v.selectedAgent}:${s.id}`, s.updatedAt)
+  }
+  for (const s of v.latestChatSessions) shown.set(`${s.agentRef}:${s.id}`, s.updatedAt)
+  real.stampChoice.clear()
+  for (const [key, bump] of real.bumps) {
+    const later = laterIndexStamp(real, key)
+    if (later === undefined) continue
+    const [agent, chatId] = key.split(':') as [string, string]
+    const head = [...real.headRows.values()]
+      .flat()
+      .filter(r => r.hostRef === agent && r.chatId === chatId)
+      .map(r => Number(r.lastActivityAt))
+    const server = Math.max(-Infinity, ...head)
+    const showsLater = shown.get(key) === new Date(Math.max(server, later)).toISOString()
+    real.stampChoice.set(key, showsLater ? later : bump)
+  }
 }
 
 /** Chats with a transcript write of this device (a send, a reply): E10 in the index. */
@@ -798,19 +917,33 @@ function checkL1(
   feeds: { all: boolean; agent: boolean } = { all: true, agent: true },
   activeAtHead: string | null = null
 ) {
+  chooseStamps(real)
+  try {
+    judgeL1(real, feeds, activeAtHead)
+  } finally {
+    real.stampChoice.clear()
+  }
+}
+
+function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHead: string | null) {
   const v = view(real)
   const key = (r: { agent: string; chatId: string }) => `${r.agent}:${r.chatId}`
-  // Either way is accepted for two kinds of local row:
+  // Either way is accepted for these local rows:
   // - local activity on a chat no feed held: it is dropped, and the chat shows
   //   from the next index read or head on (accepted out of scope);
   // - an unsent chat whose create lost its race is not announced, and shows
   //   from the next read of its index on (preexisting);
   // - a chat whose local writes were all issued before a hydration created its
   //   entry: the entry keeps the server mark until a later write, so a re-read
-  //   index does not count those writes as local activity (accepted out of scope).
+  //   index does not count those writes as local activity (accepted out of scope);
+  // - a local write past the grace that the outbox has not brought to the
+  //   catalog yet: it shows again from the head after the catch-up.
   const beforeCreate = writtenOnlyBeforeCreate(real)
   const undetermined = new Set([
     ...real.unloadedActivity,
+    ...[...real.outboxPending.keys()].filter(
+      k => now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
+    ),
     ...[...real.local.values()]
       .filter(
         l =>
@@ -926,7 +1059,8 @@ function checkAtRest(real: Real) {
     }
     if (
       !createdKeys.has(`${row.agent}:${row.chatId}`) &&
-      !row.chatId.startsWith(teamPrefix(team))
+      !row.chatId.startsWith(teamPrefix(team)) &&
+      !row.chatId.startsWith(sharedPrefix())
     ) {
       violation(real, 'S1', `${row.agent}:${row.chatId} is from another team (now ${team})`)
     }
@@ -1193,6 +1327,46 @@ async function gesture(real: Real, start: () => Promise<unknown>): Promise<boole
   return done
 }
 
+/**
+ * Starts a user gesture without releasing any scheduled work, so what the
+ * reads before it asked stays in flight for the next step to race. Every
+ * `chat:getIndex` issued while it runs answers at once, whoever asks for it,
+ * not only the gesture's own: the race is over catalog pages, tombstone
+ * listings and storage, not over index reads.
+ */
+async function heldGesture(real: Real, start: () => Promise<unknown>): Promise<boolean> {
+  let done = false
+  real.indexUnscheduled = true
+  try {
+    act(() => {
+      void start()
+        .catch(() => undefined)
+        .finally(() => {
+          done = true
+        })
+    })
+    for (let round = 0; round < 10 && !done; round += 1) {
+      await settle()
+      await storeIdle()
+    }
+  } finally {
+    real.indexUnscheduled = false
+  }
+  return done
+}
+
+/**
+ * Heads of the mounted feeds leave past their cooldown (E11) and stay in
+ * flight: they carry the catalog as it is now.
+ */
+async function headsInFlight(real: Real) {
+  real.clock.offset += PAST_COOLDOWN_MS
+  act(() => {
+    window.dispatchEvent(new Event('focus'))
+  })
+  await settle()
+}
+
 function visibleChats(real: Real, agent: string): string[] {
   const v = view(real)
   return v.latestChatSessions.filter(s => s.agentRef === agent).map(s => s.id)
@@ -1285,17 +1459,21 @@ class TeamSwitch extends Step {
     return 'teamSwitch'
   }
   async apply(real: Real) {
-    const target: Team = currentServerTeam(real) === 'team-1' ? 'team-2' : 'team-1'
-    // A new scope rebuilds the feeds from the index: live activity is not carried over.
-    real.bumps.clear()
-    real.bumpOrder.clear()
-    real.known.clear()
-    real.unloadedActivity.clear()
-    // A new scope drops every hold: that release (E9) forces its own heads.
-    if ([A, B, C].some(agent => view(real).isHostAccessBlocked(agent))) grantForcedHead(real)
-    const done = await gesture(real, () => view(real).handleEnsureTeamContext({ teamId: target }))
-    if (!done) throw new Error('the team switch did not finish')
+    await switchTeam(real)
   }
+}
+
+async function switchTeam(real: Real) {
+  const target: Team = currentServerTeam(real) === 'team-1' ? 'team-2' : 'team-1'
+  // A new scope rebuilds the feeds from the index: live activity is not carried over.
+  real.bumps.clear()
+  real.bumpOrder.clear()
+  real.known.clear()
+  real.unloadedActivity.clear()
+  // A new scope drops every hold: that release (E9) forces its own heads.
+  if ([A, B, C].some(agent => view(real).isHostAccessBlocked(agent))) grantForcedHead(real)
+  const done = await gesture(real, () => view(real).handleEnsureTeamContext({ teamId: target }))
+  if (!done) throw new Error('the team switch did not finish')
 }
 
 /** E8: a rename answered with a revoked host holds it. */
@@ -1311,16 +1489,27 @@ class Hold extends Step {
     return `hold(${this.agent})`
   }
   async apply(real: Real) {
-    real.clerum.rpc.renameSession.mockRejectedValueOnce(real.failures.revoked)
-    // A millisecond on each side, so a page's issue time says on which side of the hold it left.
-    real.clock.offset += 1
-    const wasHeld = view(real).isHostAccessBlocked(this.agent)
-    await gesture(real, () =>
-      view(real).handleRenameChatForAgent(this.agent, `${this.agent}-x`, 'held')
-    )
-    if (!wasHeld && view(real).isHostAccessBlocked(this.agent)) real.holdAt.set(this.agent, now())
-    real.clock.offset += 1
+    await holdHost(real, this.agent, gesture)
   }
+}
+
+/**
+ * E8 through a rename the host answers as revoked. `run` drives the gesture:
+ * `gesture` releases scheduled work until it settles, `heldGesture` leaves
+ * every scheduled read in flight.
+ */
+async function holdHost(
+  real: Real,
+  agent: Agent,
+  run: (real: Real, start: () => Promise<unknown>) => Promise<boolean>
+) {
+  real.clerum.rpc.renameSession.mockRejectedValueOnce(real.failures.revoked)
+  // A millisecond on each side, so a page's issue time says on which side of the hold it left.
+  real.clock.offset += 1
+  const wasHeld = view(real).isHostAccessBlocked(agent)
+  await run(real, () => view(real).handleRenameChatForAgent(agent, `${agent}-x`, 'held'))
+  if (!wasHeld && view(real).isHostAccessBlocked(agent)) real.holdAt.set(agent, now())
+  real.clock.offset += 1
 }
 
 /** E12: a rename the host accepts. */
@@ -1418,7 +1607,7 @@ class RemoteActivity extends Step {
     if (rows.length === 0) return
     real.clock.offset += 1_000
     const target = rows[this.pick % rows.length]!
-    server.setRows(rows.map(r => (r === target ? { ...r, lastActivityAt: now() } : r)))
+    replaceRow(real, target, { ...target, lastActivityAt: now() })
   }
 }
 
@@ -1477,7 +1666,7 @@ class RemoteApproval extends Step {
                   },
                 }),
           })
-    server.setRows(rows.map(r => (r === target ? next : r)))
+    replaceRow(real, target, next)
   }
 }
 
@@ -1517,10 +1706,10 @@ class ResolveOpenRemotely extends Step {
     const rows = server.rows()
     const target = rows.find(r => r.hostRef === v.selectedAgent && r.chatId === v.activeChatId)
     if (!target?.pendingApproval) return
-    server.setRows(
-      rows.map(r =>
-        r === target ? dbRow(r.hostRef, r.chatId, Number(r.lastActivityAt), { title: r.title }) : r
-      )
+    replaceRow(
+      real,
+      target,
+      dbRow(target.hostRef, target.chatId, Number(target.lastActivityAt), { title: target.title })
     )
   }
 }
@@ -1658,6 +1847,425 @@ class DeleteChat extends Step {
     act(() => {
       void start().catch(() => undefined)
     })
+  }
+}
+
+// ─── Compound races ───────────────────────────────────────────────────────────
+// Each one lays out the events of a hole in a fixed order and leaves every
+// scheduled read in flight: the scheduler still picks which answers first.
+
+/**
+ * Heads of two feeds overlap across a catalog change: the mounted feeds' heads
+ * leave with the catalog as it is, a session of another
+ * agent changes its approval, and selecting that agent sends its feed's head
+ * with the change. Either may answer first; the older page must not undo the
+ * newer one (S4 per dispatch, S3 per publication).
+ */
+class OverlappingHeads extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `overlappingHeads(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const selected = view(real).selectedAgent
+    const firstPage = real.servers[currentServerTeam(real)]
+      .rows()
+      .sort(serverOrder)
+      .slice(0, CATALOG_PAGE_LIMIT)
+      .filter(r => r.hostRef !== selected && visibleToModel(real, r.hostRef))
+    if (firstPage.length === 0) return
+    const target = firstPage[this.pick % firstPage.length]!
+    await headsInFlight(real)
+    real.nextId += 1
+    real.clock.offset += 1_000
+    const at = Number(target.lastActivityAt)
+    replaceRow(
+      real,
+      target,
+      target.pendingApproval
+        ? dbRow(target.hostRef, target.chatId, at, { title: target.title })
+        : suspendedHostRow(target.hostRef, target.chatId, at, {
+            activeTaskId: `task-${real.nextId}`,
+            pendingConnect: { mcpServerName: X, requestId: `req-${real.nextId}` },
+          })
+    )
+    act(() => {
+      view(real).handleSelectChatAgent(target.hostRef)
+    })
+    await settle()
+    count('overlapping heads')
+  }
+}
+
+/**
+ * A hold and its release inside a head's flight: a head leaves, its host is
+ * held and released before it answers. The page left under the host's previous epoch,
+ * so none of its rows of that host may publish (S1).
+ */
+class HoldAcrossHead extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `holdAcrossHead(${this.agent})`
+  }
+  async apply(real: Real) {
+    if (!visibleToModel(real, this.agent)) return
+    await headsInFlight(real)
+    await holdHost(real, this.agent, heldGesture)
+    if (!view(real).isHostAccessBlocked(this.agent)) return
+    act(() => {
+      view(real).handleSelectChatAgent(this.agent)
+    })
+    await settle()
+    count('hold across head')
+  }
+}
+
+/**
+ * Starts the delete of a chat `all` shows and leaves it at H7: the call has
+ * reached `chat:delete`, which the scheduler holds. Picks among the chats
+ * `prefer` accepts when there is one. Returns the chat.
+ */
+async function deleteInFlight(
+  real: Real,
+  pick: number,
+  prefer: (chatId: string) => boolean = () => true
+) {
+  const deletable = view(real).latestChatSessions.filter(
+    row => !view(real).isHostAccessBlocked(row.agentRef)
+  )
+  const preferred = deletable.filter(row => prefer(row.id))
+  const rows = preferred.length > 0 ? preferred : deletable
+  if (rows.length === 0) return null
+  const row = rows[pick % rows.length]!
+  const deletes = real.clerum.chat.delete.mock.calls.length
+  act(() => {
+    void (async () => {
+      const deletion = await view(real).captureChatDeleteFence(row.agentRef)
+      return view(real).handleDeleteChatForAgent(row.agentRef, row.id, deletion)
+    })().catch(() => undefined)
+  })
+  for (let round = 0; round < 10; round += 1) {
+    if (real.clerum.chat.delete.mock.calls.length > deletes) return row
+    await settle()
+  }
+  return null
+}
+
+/**
+ * A delete at H7, its host held and released (E8, E9) before storage
+ * answers; the release's forced head may publish the chat before or after.
+ */
+class DeleteAcrossHold extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `deleteAcrossHold(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const row = await deleteInFlight(real, this.pick)
+    if (!row) return
+    const agent = row.agentRef as Agent
+    await holdHost(real, agent, heldGesture)
+    if (!view(real).isHostAccessBlocked(agent)) return
+    act(() => {
+      view(real).handleSelectChatAgent(agent)
+    })
+    await settle()
+    count('delete across hold')
+  }
+}
+
+/**
+ * A delete at H7 and a team switch of the same user; the new team's
+ * tombstone listing and head race the save. A shared session is in the new
+ * team's catalog too, so its head can bring it back.
+ */
+class DeleteAcrossTeamSwitch extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `deleteAcrossTeamSwitch(#${this.pick})`
+  }
+  async apply(real: Real) {
+    // Only a session the new team's catalog lists too can come back through its head.
+    const row = await deleteInFlight(real, this.pick, chatId => chatId.startsWith(sharedPrefix()))
+    if (!row) return
+    if (row.id.startsWith(sharedPrefix())) count('delete of a shared session across a switch')
+    await switchTeam(real)
+    count('delete across team switch')
+  }
+}
+
+/**
+ * E3 then E10: opens a session of the catalog (it hydrates into the index with
+ * the server's activity) and sends on it, a write of the transcript
+ * (`upsertMessages`); with its terminal, the reply too (`appendMessages`). This
+ * is local activity over a hydrated entry.
+ */
+class SendOnCatalogChat extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    readonly terminal: boolean,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `sendOnCatalogChat(${this.agent}#${this.pick}${this.terminal ? ',terminal' : ''})`
+  }
+  async apply(real: Real) {
+    await sendOnCatalogChat(real, this.agent, this.pick, this.terminal)
+  }
+}
+
+/**
+ * E3 on a catalog session of `agent`: opening hydrates it into the index with
+ * the server's activity. Returns the chat, or null when it did not open.
+ */
+async function openCatalogChat(real: Real, agent: Agent, pick: number) {
+  const rows = real.servers[currentServerTeam(real)]
+    .rows()
+    .filter(r => r.hostRef === agent && !r.pendingApproval)
+  if (rows.length === 0 || !visibleToModel(real, agent)) return null
+  const chatId = rows[pick % rows.length]!.chatId
+  act(() => {
+    view(real).handleSelectChatAgent(agent, { chatId })
+  })
+  await drain(real)
+  const v = view(real)
+  return v.selectedAgent === agent && v.activeChatId === chatId ? chatId : null
+}
+
+/**
+ * Opens a catalog session, sends on it and, with `terminal`, lands the reply.
+ * False when nothing was sent (no such session, or the send was refused).
+ */
+async function sendOnCatalogChat(real: Real, agent: Agent, pick: number, terminal: boolean) {
+  const chatId = await openCatalogChat(real, agent, pick)
+  if (!chatId) return false
+  real.nextId += 1
+  const taskId = `send-r${runId}-${real.nextId}`
+  real.clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId })
+  real.clock.offset += 1_000
+  const invoked = real.clerum.rpc.invokeHostMessage.mock.calls.length
+  await gesture(real, () => view(real).handleSendAgentMessage(`message ${real.nextId}`))
+  if (real.clerum.rpc.invokeHostMessage.mock.calls.length === invoked) return false
+  count('send on a catalog chat')
+  if (!terminal || !real.clerum.hasProgressHandler(taskId)) {
+    await awaitOutbox(real, agent, chatId)
+    return true
+  }
+  real.clerum.rpc.getTaskResult.mockResolvedValueOnce({ response: `reply ${real.nextId}` })
+  real.clock.offset += 1_000
+  // An own terminal forces heads (K3).
+  grantForcedHead(real)
+  act(() => {
+    real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
+    real.clerum.emitTaskProgress(taskId, {
+      type: 'terminal',
+      data: { taskId, status: 'completed' },
+    })
+  })
+  await settle()
+  count('terminal of a send')
+  await awaitOutbox(real, agent, chatId)
+  return true
+}
+
+/**
+ * The session's last local write, as the index stamped it once on disk, waits
+ * for the outbox: a later `OutboxCatchUp` (or the final head) brings it to the
+ * catalog.
+ */
+async function awaitOutbox(real: Real, agent: string, chatId: string) {
+  await storeIdle()
+  const entry = (await real.clerum.readIndex(agent)).chats.find(c => c.id === chatId)
+  if (entry) real.outboxPending.set(`${agent}:${chatId}`, Date.parse(entry.updatedAt))
+}
+
+/**
+ * control-api's outbox catches up: each pending session's activity rises to
+ * its local write, in every team's catalog that lists it. A session the
+ * catalog no longer lists (hidden, deleted) has nothing to raise.
+ */
+function catchUpOutbox(real: Real) {
+  for (const [key, at] of real.outboxPending) {
+    const [agent, chatId] = key.split(':') as [string, string]
+    const row = serverRow(real, agent, chatId)
+    if (row && Number(row.lastActivityAt) < at) {
+      replaceRow(real, row, { ...row, lastActivityAt: at })
+    }
+  }
+  if (real.outboxPending.size > 0) count('outbox catch-ups', real.outboxPending.size)
+  real.outboxPending.clear()
+}
+
+class OutboxCatchUp extends Step {
+  label() {
+    return 'outboxCatchUp'
+  }
+  async apply(real: Real) {
+    catchUpOutbox(real)
+  }
+}
+
+/**
+ * A task running on the server for a catalog session reaches this device:
+ * opening the session rejoins its stream, and its terminal lands the reply
+ * (`appendMessages`) with no send of this device before it. Local activity
+ * over a hydrated entry, written only by the reply.
+ */
+class RejoinOnCatalogChat extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `rejoinOnCatalogChat(${this.agent}#${this.pick})`
+  }
+  async apply(real: Real) {
+    await rejoinOnCatalogChat(real, this.agent, this.pick)
+  }
+}
+
+/**
+ * Marks a catalog session as running a task, opens it and lands the task's
+ * terminal. False when nothing was written (no such session, or no stream).
+ */
+async function rejoinOnCatalogChat(real: Real, agent: Agent, pick: number) {
+  const rows = real.servers[currentServerTeam(real)]
+    .rows()
+    .filter(r => r.hostRef === agent && !r.pendingApproval)
+  if (rows.length === 0 || !visibleToModel(real, agent)) return false
+  const target = rows[pick % rows.length]!
+  real.nextId += 1
+  const taskId = `live-r${runId}-${real.nextId}`
+  const at = Number(target.lastActivityAt)
+  replaceRow(
+    real,
+    target,
+    dbRow(target.hostRef, target.chatId, at, {
+      title: target.title,
+      state: 'processing',
+      activeTaskId: taskId,
+    })
+  )
+  act(() => {
+    view(real).handleSelectChatAgent(agent, { chatId: target.chatId })
+  })
+  await drain(real)
+  const v = view(real)
+  if (v.selectedAgent !== agent || v.activeChatId !== target.chatId) return false
+  if (!real.clerum.hasProgressHandler(taskId)) return false
+  real.clerum.rpc.getTaskResult.mockResolvedValueOnce({ response: `reply ${real.nextId}` })
+  real.clock.offset += 1_000
+  // An own terminal forces heads (K3).
+  grantForcedHead(real)
+  const appends = real.clerum.chat.appendMessages.mock.calls.length
+  act(() => {
+    real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
+    real.clerum.emitTaskProgress(taskId, {
+      type: 'terminal',
+      data: { taskId, status: 'completed' },
+    })
+  })
+  await settle()
+  await storeIdle()
+  if (real.clerum.chat.appendMessages.mock.calls.length === appends) return false
+  // The task's end reaches the catalog in one update: idle, with the activity
+  // of the reply. Left running, a later page would hand the ended task back.
+  const reply = (await real.clerum.readIndex(agent)).chats.find(c => c.id === target.chatId)
+  const running = serverRow(real, agent, target.chatId)
+  if (running) {
+    const endedAt = Math.max(at, reply ? Date.parse(reply.updatedAt) : at)
+    replaceRow(real, running, dbRow(agent, target.chatId, endedAt, { title: running.title }))
+  }
+  count('terminal of a rejoined task')
+  return true
+}
+
+/**
+ * A chat opened from the catalog (hydrated), the index read again (a
+ * restart, or a team switch where the session is not the new team's), and a
+ * head inside the grace. Opened only, its entry holds the server's activity
+ * and the head decides; with a send (with or without its terminal) or the
+ * terminal of a rejoined task, the write is local activity and the chat stays
+ * a candidate (the write clears the entry's server mark).
+ */
+class HydratedAcrossReread extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    readonly write: 'none' | 'send' | 'sendWithTerminal' | 'rejoin',
+    readonly reread: 'restart' | 'teamSwitch'
+  ) {
+    super('rest')
+  }
+  label() {
+    return `hydratedAcrossReread(${this.agent}#${this.pick},${this.write},${this.reread})`
+  }
+  async apply(real: Real) {
+    const ready =
+      this.write === 'none'
+        ? await openCatalogChat(real, this.agent, this.pick)
+        : this.write === 'rejoin'
+          ? await rejoinOnCatalogChat(real, this.agent, this.pick)
+          : await sendOnCatalogChat(real, this.agent, this.pick, this.write === 'sendWithTerminal')
+    if (!ready) return
+    await drain(real)
+    // The restart's or the new scope's heads are forced triggers of their own (K3).
+    grantForcedHead(real)
+    // Each sub-step counts as a command of its own: both judge only the heads
+    // their own command issued and published.
+    real.command += 1
+    if (this.reread === 'restart') await new Restart('rest').apply(real)
+    else await switchTeam(real)
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+    count(`hydrated across reread (${this.write})`)
   }
 }
 
@@ -1810,6 +2418,8 @@ class FinalHead extends Step {
 
 async function finalHead(real: Real) {
   clearFaults(real)
+  // The outbox catches up in the end: no local write stays unjudged.
+  catchUpOutbox(real)
   await drain(real)
   real.clock.offset += PAST_EVERY_WINDOW_MS
   const activeAtHead = activeKey(real)
@@ -1972,6 +2582,51 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   fc.constant(new SettledHead('rest')),
 ]
 
+/**
+ * The races the commands above reach only by chance: overlapping
+ * heads across a change, a hold and release with a head in flight, a delete
+ * across a hold or a team switch, and local activity on hydrated chats. Kept
+ * apart so the fixed seeds below replay the sequences they were kept for.
+ */
+const raceCommandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
+  ...commandArbs,
+  ...[1, 2].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new OverlappingHeads(pick, after))
+  ),
+  fc.tuple(agentArb, settleArb).map(([agent, after]) => new HoldAcrossHead(agent, after)),
+  fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteAcrossHold(pick, after)),
+  // Weighted: only a shared session can come back, and only when the listing
+  // read before the save, so the hole needs many tries.
+  ...[1, 2].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteAcrossTeamSwitch(pick, after))
+  ),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(agentArb, pickArb, fc.boolean(), settleArb)
+      .map(([agent, pick, terminal, after]) => new SendOnCatalogChat(agent, pick, terminal, after))
+  ),
+  fc
+    .tuple(agentArb, pickArb, settleArb)
+    .map(([agent, pick, after]) => new RejoinOnCatalogChat(agent, pick, after)),
+  fc.constant(new OutboxCatchUp('rest')),
+  // Weighted: it needs an opened catalog chat, which many runs do not have.
+  ...[1, 2, 3].map(() =>
+    fc
+      .tuple(
+        agentArb,
+        pickArb,
+        fc.constantFrom<'none' | 'send' | 'sendWithTerminal' | 'rejoin'>(
+          'none',
+          'send',
+          'sendWithTerminal',
+          'rejoin'
+        ),
+        fc.constantFrom<'restart' | 'teamSwitch'>('restart', 'teamSwitch')
+      )
+      .map(([agent, pick, write, reread]) => new HydratedAcrossReread(agent, pick, write, reread))
+  ),
+]
+
 // ─── Setup ────────────────────────────────────────────────────────────────────
 
 /**
@@ -2022,6 +2677,14 @@ function catalogRowsFor(team: Team, count: number, base: number): SessionCatalog
   })
 }
 
+/** Sessions of hosts both teams grant: listed by both catalogs. */
+function sharedRowsFor(count: number, base: number): SessionCatalogDbRow[] {
+  const agents: Agent[] = [A, B, C]
+  return Array.from({ length: count }, (_, i) =>
+    dbRow(agents[i % 3]!, `${sharedPrefix()}s${i}`, base - (2 * i + 1) * (MINUTE / 2) - 7)
+  )
+}
+
 function serialized() {
   let chain: Promise<unknown> = Promise.resolve()
   return <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -2049,6 +2712,15 @@ async function transcriptFor(
       completed_at: new Date(at).toISOString(),
     },
   ]
+  if (row.state === 'processing' && row.activeTaskId && !row.pendingApproval) {
+    // The task is still running: its turn has no answer yet.
+    return serverSessionMessages(agent, chatId, {
+      totalTurns: 1,
+      turns: [{ number: 1, user_input: `question in ${chatId}`, started_at: turns[0]!.started_at }],
+      state: 'processing',
+      activeTaskId: row.activeTaskId,
+    })
+  }
   if (!row.pendingApproval || !row.activeTaskId) {
     return serverSessionMessages(agent, chatId, { state: 'idle', totalTurns: 1, turns })
   }
@@ -2071,7 +2743,7 @@ async function transcriptFor(
 
 async function setup(
   scheduler: Scheduler,
-  counts: { team1: number; team2: number },
+  counts: { team1: number; team2: number; shared?: number; readAtIssue?: boolean },
   failures: Real['failures']
 ): Promise<Real> {
   runId += 1
@@ -2099,6 +2771,9 @@ async function setup(
   }
   servers['team-1'].setRows(catalogRowsFor('team-1', counts.team1, Date.now()))
   servers['team-2'].setRows(catalogRowsFor('team-2', counts.team2, Date.now()))
+  for (const server of Object.values(servers)) {
+    server.addRows(sharedRowsFor(counts.shared ?? 0, Date.now()))
+  }
   clerum.chat.getIndex.mockImplementation((agentRef: string) => clerum.readIndex(agentRef))
   trackStoreIo(clerum)
   const bridge = clerum as unknown as {
@@ -2153,6 +2828,11 @@ async function setup(
     hideBackoff: false,
     hideFaulted: false,
     hideRetryUntil: 0,
+    indexUnscheduled: false,
+    outboxPending: new Map(),
+    issuedTeamBySeq: new Map(),
+    stampChoice: new Map(),
+    readAtIssue: counts.readAtIssue ?? false,
   } as unknown as Real
 
   const original = handle.refreshCatalog.getMockImplementation() as () => Promise<unknown>
@@ -2162,6 +2842,16 @@ async function setup(
   })
 
   probe.onPublish = publication => {
+    // S3: a page is published only into the scope of the team it was asked for.
+    // Shared sessions are in both teams' catalogs, so only the team tells.
+    const issuedTeam = real.issuedTeamBySeq.get(publication.issueSeq)
+    if (issuedTeam !== undefined && issuedTeam !== currentServerTeam(real)) {
+      violation(
+        real,
+        'S3',
+        `${publication.key}: page ${publication.issueSeq} of ${issuedTeam} published under ${currentServerTeam(real)}`
+      )
+    }
     // S1: a page that left before a hold brings no row of that host, even once released.
     for (const item of publication.items) {
       // S2: no page published after a delete resolved carries the chat.
@@ -2234,7 +2924,7 @@ async function setup(
     debug(`  appendNewEntry ${agent}:${chatId} at=${now()}`)
   }
 
-  const answer = (query: CatalogSessionsQuery) => {
+  const answer = (query: CatalogSessionsQuery, issuedTeam: Team) => {
     const at = now()
     const feed = feedOf(query)
     const cursor = query.cursor
@@ -2280,7 +2970,7 @@ async function setup(
     }
     const server = real.servers[real.serverTeam]
     const headCall: Real['headCalls'][number] | null =
-      cursor === undefined ? { order: ++real.order, feed, rows: server.rows() } : null
+      cursor === undefined ? { order: ++real.order, feed, issuedTeam, rows: server.rows() } : null
     if (headCall) real.headCalls.push(headCall)
     const stale = cursor !== undefined && real.staleNextTail
     if (stale) {
@@ -2302,10 +2992,18 @@ async function setup(
     return page.then(p => (p.nextCursor ? { ...p, nextCursor: 'c'.repeat(2049) } : p))
   }
   const scheduledList = scheduler.scheduleFunction(function listSessions(
-    query: CatalogSessionsQuery = {}
+    query: CatalogSessionsQuery,
+    issuedTeam: Team
   ) {
-    return answer(query)
+    return answer(query, issuedTeam)
   })
+  // The renderer takes the request's sequence right before the IPC call, so
+  // the current one is this request's `issueSeq`.
+  const issue = () => {
+    const issuedTeam = real.serverTeam
+    real.issuedTeamBySeq.set(currentCatalogSequence(), issuedTeam)
+    return issuedTeam
+  }
   const once = serialized()
   const scheduledLoad = scheduler.scheduleFunction(function loadSessionMessages(
     _hostRef: string,
@@ -2322,6 +3020,19 @@ async function setup(
   const scheduledTombstones = scheduler.scheduleFunction(function listTombstones() {
     return storeTombstones()
   })
+  // Main's store serializes index writes, but `listTombstones` reads the index
+  // view without that lock, so on disk a listing can land before or after a
+  // delete it races. This queue forces the harmful order, the listing that
+  // left before the delete reached storage reads without its tombstone; the
+  // benign one (the listing sees it) is what `readAtIssue = false` runs.
+  const storeOrder = serialized()
+  const tombstonesAsSent = () => {
+    const read = storeOrder(() => storeTombstones() as Promise<unknown>)
+    const tracked = read.finally(() => storeIo.delete(tracked))
+    tracked.catch(() => undefined)
+    storeIo.add(tracked)
+    return scheduler.schedule(read, 'listTombstones (as sent)')
+  }
 
   // H7: the delete reaches storage when the scheduler says so, so reads that
   // race it (a release's head, a team switch's listing) can land before the
@@ -2330,7 +3041,11 @@ async function setup(
   const scheduledDelete = (agentRef: string, chatId: string, fence: ChatDeleteFence) =>
     scheduler
       .schedule(Promise.resolve(), `deleteChat ${agentRef}:${chatId}`)
-      .then(() => storeDelete(agentRef, chatId, fence) as Promise<unknown>)
+      .then(() =>
+        real.readAtIssue
+          ? storeOrder(() => storeDelete(agentRef, chatId, fence) as Promise<unknown>)
+          : (storeDelete(agentRef, chatId, fence) as Promise<unknown>)
+      )
   // H8, H9 and the unacknowledged listing. The catalog hides per user, so a
   // hide reaches the catalog of every team.
   const storeUnacked = clerum.chat.listUnackedTombstones.getMockImplementation()!
@@ -2417,19 +3132,18 @@ async function setup(
     // The decide converges through a reconcile: an own terminal forces heads (K3).
     grantForcedHead(real)
     for (const server of Object.values(real.servers)) {
-      const rows = server.rows()
-      const row = rows.find(
-        r =>
-          r.hostRef === agent &&
-          r.activeTaskId === taskId &&
-          r.pendingApproval &&
-          pendingRequestOf(r) === requestId
-      )
+      const row = server
+        .rows()
+        .find(
+          r =>
+            r.hostRef === agent &&
+            r.activeTaskId === taskId &&
+            r.pendingApproval &&
+            pendingRequestOf(r) === requestId
+        )
       if (!row) continue
       // The resumed task runs to its end: the catalog row turns idle with new activity.
-      server.setRows(
-        rows.map(r => (r === row ? dbRow(r.hostRef, r.chatId, now(), { title: r.title }) : r))
-      )
+      replaceRow(real, row, dbRow(row.hostRef, row.chatId, now(), { title: row.title }))
       debug(`  approve ${agent} ${taskId} ${requestId} ok at=${now()}`)
       return undefined
     }
@@ -2442,7 +3156,7 @@ async function setup(
   debug(`setup ${JSON.stringify(counts)}`)
   // Boot unscheduled, then the scheduler owns every read.
   clerum.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) =>
-    answer(query)
+    answer(query, issue())
   )
   resetTableProbe()
   real.app = renderAppController(useModelTable)
@@ -2455,9 +3169,11 @@ async function setup(
   })
   await settle(6)
   clerum.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) => {
-    const issuedTeam = real.serverTeam
+    const issuedTeam = issue()
     const tail = trackTail(real, query)
-    const scheduled = scheduledList(query)
+    const scheduled = real.readAtIssue
+      ? scheduler.schedule(answer(query, issuedTeam), 'listSessions (as sent)')
+      : scheduledList(query, issuedTeam)
     if (tail) {
       scheduled.then(
         () => {
@@ -2477,8 +3193,12 @@ async function setup(
     return scheduled
   })
   clerum.rpc.loadSessionMessages.mockImplementation(scheduledLoad)
-  clerum.chat.getIndex.mockImplementation(scheduledIndex)
-  clerum.chat.listTombstones.mockImplementation(scheduledTombstones)
+  clerum.chat.getIndex.mockImplementation((agentRef: string) =>
+    real.indexUnscheduled ? clerum.readIndex(agentRef) : scheduledIndex(agentRef)
+  )
+  clerum.chat.listTombstones.mockImplementation(() =>
+    real.readAtIssue ? tombstonesAsSent() : scheduledTombstones()
+  )
   clerum.chat.delete.mockImplementation(
     (agentRef: string, chatId: string, fence: ChatDeleteFence) => {
       const answered = scheduledDelete(agentRef, chatId, fence)
@@ -2540,13 +3260,28 @@ function pendingRequestOf(row: SessionCatalogDbRow): string | undefined {
   return connect ? connect.requestId : `plain-${row.activeTaskId}`
 }
 
-async function runModel(options: { seed: number; numRuns: number; path?: string }) {
+async function runModel(options: {
+  seed: number
+  numRuns: number
+  path?: string
+  races?: boolean
+}) {
+  const { races = false, ...params } = options
+  tally.clear()
   const failures = await producedFailures()
+  const counts = races
+    ? fc.record({
+        team1: fc.integer({ min: 0, max: 110 }),
+        team2: fc.integer({ min: 0, max: 8 }),
+        shared: fc.integer({ min: 0, max: 6 }),
+        readAtIssue: fc.boolean(),
+      })
+    : fc.record({ team1: fc.integer({ min: 0, max: 110 }), team2: fc.integer({ min: 0, max: 8 }) })
   await fc.assert(
     fc.asyncProperty(
       fc.scheduler(),
-      fc.record({ team1: fc.integer({ min: 0, max: 110 }), team2: fc.integer({ min: 0, max: 8 }) }),
-      fc.commands(commandArbs, { maxCommands: 18, size: 'max' }),
+      counts,
+      fc.commands(races ? raceCommandArbs : commandArbs, { maxCommands: 18, size: 'max' }),
       async (scheduler, counts, commands) => {
         const real = await setup(scheduler, counts, failures)
         try {
@@ -2570,7 +3305,7 @@ async function runModel(options: { seed: number; numRuns: number; path?: string 
         }
       }
     ),
-    { ...options, endOnFailure: true }
+    { ...params, endOnFailure: true }
   )
 }
 
@@ -2585,6 +3320,34 @@ describe('session lists — reference model (F4d2)', () => {
   it('agree with the catalog model for scheduled sequences', async () => {
     await runModel({ seed: SEED, numRuns: RUNS, path: process.env.LIST_MODEL_PATH })
     debug(JSON.stringify(Object.fromEntries(tally)))
+  }, 600_000)
+
+  // Same model and invariants; the commands add the race holes and shared
+  // sessions. Kept apart so the sequences above keep exploring what they did.
+  it('agree with the catalog model across the race holes', async () => {
+    await runModel({
+      seed: RACES_SEED,
+      numRuns: RUNS,
+      path: process.env.LIST_MODEL_RACES_PATH,
+      races: true,
+    })
+    debug(JSON.stringify(Object.fromEntries(tally)))
+    // With the fixed seed and run count, every hole is reached: a generator
+    // change that stops reaching one fails here instead of passing vacuously.
+    if (!process.env.LIST_MODEL_RACES_PATH && !process.env.LIST_MODEL_RACES_SEED && RUNS >= 100) {
+      for (const hole of [
+        'overlapping heads',
+        'hold across head',
+        'delete across hold',
+        'delete of a shared session across a switch',
+        'terminal of a rejoined task',
+        'hydrated across reread (none)',
+        'hydrated across reread (rejoin)',
+        'outbox catch-ups',
+      ]) {
+        expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
+      }
+    }
   }, 600_000)
 
   // Sequences that once read wrong to the model, kept so it stays right about
