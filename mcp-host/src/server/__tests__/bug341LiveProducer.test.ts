@@ -42,7 +42,7 @@ it('generates a catalog from actual session producer', async () => {
     getConversationManager: () => manager,
     redactToolError: (_name, value) => value,
     redactTitle: value => value,
-    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
     sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
   })
   const payload = await handleSessionsList('user-1', {})

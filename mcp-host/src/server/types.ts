@@ -673,7 +673,13 @@ export interface SessionStateWire {
   tokens?: SessionTokensWire
   /** Stored mode. A choice above the ceiling is still this value. */
   approvalMode: ApprovalMode
-  /** Live Host-spec ceiling. An env-only policy is manual outside dev mode. */
+  /**
+   * Live Host-spec ceiling for this session's channel. Outside dev mode an
+   * env-only policy does not set it: a loaded Host with no `modeCeiling` reads
+   * allow_all for a Telegram, Slack or Teams session and manual for every
+   * other channel (an rpc session reads manual), and a Host not read yet
+   * reads manual.
+   */
   modeCeiling: ApprovalMode
   /**
    * Live cap from the stored channel type, not from the session key, and,

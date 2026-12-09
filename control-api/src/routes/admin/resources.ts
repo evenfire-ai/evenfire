@@ -44,7 +44,12 @@ import {
 } from './communicationChannelSpecHelpers.js'
 import { enumerateHostModelReferences } from './hostModelReferences.js'
 import { validateHostSecretRef } from './hostSecrets.js'
-import { createHostValidationDeps, validateHostSpec } from './hostSpecValidation.js'
+import {
+  createHostValidationDeps,
+  hasActiveFixedModeChannel,
+  hostApprovalLockIssue,
+  validateHostSpec,
+} from './hostSpecValidation.js'
 import {
   type HostSpecIncoherenceToleratedEvent,
   emitHostSpecIncoherenceTolerated,
@@ -790,6 +795,17 @@ export function createAdminResourcesRouter(
             // (spec issue → secretRef issue) is byte-identical to before.
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
+            // Telegram, Slack and Teams sessions run at allow_all: refuse a spec
+            // that would cap them while one of those channels is active. Create
+            // compares with the unset spec. A failed channel list propagates.
+            const approvalLockIssue = await hostApprovalLockIssue({
+              incoming: hostSpec,
+              stored: undefined,
+              hostName: body.metadata.name,
+              hasActiveFixedModeChannel: hostName =>
+                hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
+            })
+            if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
             // happens only after the CR is durable.
             return gateway.createResource(plural, body, ns)
@@ -1014,6 +1030,16 @@ export function createAdminResourcesRouter(
             if (issue) throw new HostSpecInvalidError(issue)
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
+            // Same approval lock as create, against the stored spec: only a change
+            // for the worse is refused, so a Host already capped re-saves unchanged.
+            const approvalLockIssue = await hostApprovalLockIssue({
+              incoming: hostSpec,
+              stored: storedHostSpec,
+              hostName: req.params.name,
+              hasActiveFixedModeChannel: hostName =>
+                hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
+            })
+            if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
             return gateway.updateResource(plural, req.params.name, body, ns)
           })
         } catch (err) {
