@@ -209,7 +209,11 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     },
     modelName: 'test-model',
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,
     taskLifecycle: new TaskLifecycle(),
@@ -3763,7 +3767,8 @@ describe('TaskExecutor subscription context window (#731 R3-4)', () => {
     try {
       await loopContextManager(depsFor('grok-subscription', 500_000))
       resolved = info.mock.calls.find(call => call[0]?.event === 'context_window_resolved') as
-        [Record<string, unknown>, string] | undefined
+        | [Record<string, unknown>, string]
+        | undefined
     } finally {
       info.mockRestore()
     }
@@ -4093,6 +4098,7 @@ describe('approval mode cancel during classify', () => {
           modeCeiling: 'allow_all' as const,
           channels: {},
         },
+        hostLoaded: true,
       }),
       config: {
         maxTaskDuration,

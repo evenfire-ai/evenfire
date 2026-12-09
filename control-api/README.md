@@ -248,14 +248,15 @@ local key data.
 - `CONTROL_API_ADMIN_JWT_PRIVATE_KEY`: RSA private key used to sign `control-ui` admin JWTs (RS256).
 - `CONTROL_API_ADMIN_JWT_ISSUER`: expected `iss` for admin JWT signing and verification.
 - `CONTROL_API_ADMIN_JWT_AUDIENCE`: expected `aud` for admin JWTs (`control-ui`).
-- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds.
+- `CONTROL_API_ADMIN_JWT_TTL_SECONDS`: lifetime of admin JWTs in seconds (default 604800, seven days).
 - `CONTROL_API_ADMIN_AUTH_MAX_FAILURES`: failed login attempts before temporary account lock.
 - `CONTROL_API_ADMIN_AUTH_LOCK_MINUTES`: account lock duration after too many failed attempts.
 - `CONTROL_API_ADMIN_BOOTSTRAP_USERNAME`: bootstrap admin username inserted/updated at startup.
 - `CONTROL_API_ADMIN_BOOTSTRAP_PASSWORD_HASH`: bcrypt password hash for bootstrap admin user.
 - `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`: desktop runtime external-rest-api URL registered with invitation flows.
 - `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL`: desktop runtime rpc-proxy URL registered with invitation flows.
-- `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links and desktop setup.
+- `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`: profile-ui URL used for invitation links, desktop setup and EvenDrive share links (`GET /api/v1/gfs/links`).
+- `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI`: local dev clusters only. When `true` (surrounding whitespace ignored; any other value, including `TRUE` or `1`, leaves it off), share links may use a Profile UI base that only the opening machine reaches (loopback, `localhost`); otherwise such a base makes `GET /api/v1/gfs/links` answer 503.
 - `CONTROL_API_DESKTOP_APP_NAME`: desktop app name associated with invitation flow configs.
 
 Issuance and image controls:

@@ -21,6 +21,7 @@
       "source_paths": [
         "control-api/**",
         "packages/action-context-contracts/**",
+        "packages/desktop-app-links/**",
         "packages/workflow-runtime-core/**",
         "packages/workflow-recipe-capability-policy/**",
         "packages/image-policy/**",
@@ -83,7 +84,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -100,7 +102,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -117,7 +120,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": true
@@ -134,7 +138,8 @@
         "packages/codex-catalog-projection/**",
         "packages/llm-providers/**",
         "packages/grok-provider-attempt-contract/**",
-        "packages/gfs-interaction-policy/**"
+        "packages/gfs-interaction-policy/**",
+        "packages/desktop-app-links/**"
       ],
       "published": true,
       "deployed_to_minikube": false
