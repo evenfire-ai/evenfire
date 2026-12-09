@@ -1,3 +1,4 @@
+import { parseGfsResourceLink } from '@clerum/desktop-app-links'
 import { textContentFromParts } from '../core/types'
 import type { ChatMessage, MessageContentPart } from '../core/types'
 import type { GfsImageSource } from './policy'
@@ -83,7 +84,19 @@ export function projectGfsReceipt(
       },
     })
   }
-  return JSON.stringify({ delivery: 'reference_only', reason, resource: gfsReference(source) })
+  // The Host put the webLink there; keeping it lets the model still cite the
+  // file after its pixels are dropped. A link that does not open this source
+  // is not carried over.
+  const webLink =
+    typeof resource.webLink === 'string' &&
+    parseGfsResourceLink(resource.webLink)?.uri === source.gfsUri
+      ? resource.webLink
+      : undefined
+  return JSON.stringify({
+    delivery: 'reference_only',
+    reason,
+    resource: { ...gfsReference(source), ...(webLink === undefined ? {} : { webLink }) },
+  })
 }
 
 /** Project only selected GFS frames; all other images and canonical inputs stay intact. */
