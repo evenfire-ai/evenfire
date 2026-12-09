@@ -494,6 +494,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
         approvalConfigProvider: () => ({
           effective: deps.approvalConfig,
           hostSpec: deps.approvalConfig,
+          hostLoaded: true,
         }),
         config: {
           maxTaskDuration: 300_000,

@@ -306,6 +306,7 @@ describe('resolve client callers over the recorded resolve answers', () => {
       approvalConfigProvider: () => ({
         effective: deps.approvalConfig,
         hostSpec: deps.approvalConfig,
+        hostLoaded: true,
       }),
       config: {
         maxTaskDuration: 300_000,

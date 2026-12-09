@@ -270,10 +270,14 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     agent.setChannelAttachmentStore(attachmentStore)
     agent.setPromptCache(promptCache)
     agent.setPendingTaskResults(pendingTaskResults)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: opts.approvalTools ?? { shell_exec: true, srv__gated_action: true },
-    } as never)
+    agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: opts.approvalTools ?? { shell_exec: true, srv__gated_action: true },
+      } as never,
+      undefined,
+      false
+    )
 
     const capturedPrompts: ChatMessage[][] = []
     let callIdx = 0
@@ -2676,10 +2680,14 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
     const agent = mainRpcTestSeams.createAgent(queue, lifecycle)
     agent.setConversationStore(storeHandle.store)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { srv__gated_action: true },
-    } as never)
+    agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { srv__gated_action: true },
+      } as never,
+      undefined,
+      false
+    )
     agent.setLLMProvider(
       {
         completeSingleTurn: vi.fn(),

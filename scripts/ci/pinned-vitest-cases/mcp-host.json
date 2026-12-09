@@ -2277,7 +2277,7 @@
   },
   {
     "suite": "incomingAdmission.test.ts",
-    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: a telegram raise by a sender not in approvers is refused and stores nothing"
+    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from telegram gets the fixed reply and stores nothing"
   },
   {
     "suite": "incomingAdmission.test.ts",
@@ -2409,11 +2409,15 @@
   },
   {
     "suite": "incomingAdmission.test.ts",
-    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: a telegram non-approver who resends a pre-staged allow-all keeps it stored and runs manual"
+    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: a email non-approver who resends a pre-staged allow-all keeps it stored and runs manual"
   },
   {
     "suite": "incomingAdmission.test.ts",
-    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: a teams non-approver who resends a pre-staged allow-all keeps it stored and runs manual"
+    "fullName": "approver policy on a messaging-channel mode raise designated_approvers: approval-mode from teams gets the fixed reply and stores nothing"
+  },
+  {
+    "suite": "incomingAdmission.test.ts",
+    "fullName": "fixed reply to the approval-mode text in Telegram, Slack and Teams telegram: approval-mode allow-all gets the fixed reply with effective manual (designated_approvers without the sender)"
   },
   {
     "suite": "approvalMode.test.ts",

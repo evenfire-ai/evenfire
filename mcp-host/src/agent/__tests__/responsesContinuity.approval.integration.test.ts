@@ -153,7 +153,7 @@ async function suspended() {
     workspaceService: undefined,
     modelName: RESPONSES_MODEL,
     approvalConfig: APPROVAL,
-    approvalConfigProvider: () => ({ effective: APPROVAL, hostSpec: APPROVAL }),
+    approvalConfigProvider: () => ({ effective: APPROVAL, hostSpec: APPROVAL, hostLoaded: true }),
     config: {
       maxTaskDuration: 30_000,
       maxToolCallsPerTask: 10,
@@ -238,7 +238,7 @@ describe('T-P3 (R-36) a credential reload during the suspension', () => {
     const mcp = weatherServer()
     agent.setLLMProvider(original.driver, RESPONSES_MODEL)
     agent.setMcpManager(mcp.manager as never)
-    agent.setApprovalConfig(APPROVAL)
+    agent.setApprovalConfig(APPROVAL, undefined, false)
     agent.start()
     const t = task()
 

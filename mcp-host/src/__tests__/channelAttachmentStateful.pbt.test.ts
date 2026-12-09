@@ -205,10 +205,14 @@ async function createRealSystem(scheduler: fc.Scheduler): Promise<RealSystem> {
     agent.setChannelAttachmentStore(attachmentStore)
     agent.setPromptCache(promptCache)
     agent.setPendingTaskResults(pendingTaskResults)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { srv__pbt_gate: true },
-    } as never)
+    agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { srv__pbt_gate: true },
+      } as never,
+      undefined,
+      false
+    )
 
     const llmMock = vi.fn(async (messages: ChatMessage[]) => {
       capturedPrompts.push({

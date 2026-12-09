@@ -462,7 +462,11 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
   })
   agent.setConversationStore(storeHandle.store)
   agent.setPendingTaskResults(pendingTaskResults)
-  agent.setApprovalConfig({ defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never)
+  agent.setApprovalConfig(
+    { defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never,
+    undefined,
+    false
+  )
 
   // Retained channel attachments: the ingest stores under its key, the executor
   // reads under its own; every read is recorded with the executor's key.
