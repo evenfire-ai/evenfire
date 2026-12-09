@@ -2,7 +2,17 @@
 // ended, and that answer settles the delivery's dedupe entry. These tests run the real
 // reader, the real control-api and channel-reader clients, and fake control-api and
 // channel-reader servers on loopback ports chosen at run time.
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  type MockInstance,
+  vi,
+} from 'vitest'
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
@@ -29,6 +39,7 @@ import {
   type FakeResponse,
   type FakeSlackTarget,
   type RecordedHandoff,
+  slackVerifySuccessBody,
   startFakeChannelReader,
   startFakeControlApi,
   waitForHandoffs,
@@ -171,6 +182,18 @@ async function postSlack(
   } finally {
     await closeReader(server)
   }
+}
+
+/** The JSON records with `msg === message` a console spy received. */
+function loggedRecords(
+  spy: { mock: { calls: unknown[][] } },
+  message: string
+): Record<string, unknown>[] {
+  return spy.mock.calls
+    .map(call => String(call[0]))
+    .filter(line => line.startsWith('{'))
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(entry => entry.msg === message)
 }
 
 /** Tracks a pending answer, so a test can tell whether it was written yet. */
@@ -963,6 +986,333 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
         expect.objectContaining({ error: 'slack_ack_deadline', ownedEntry: true }),
       ])
       expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerEventId'])
+    })
+  })
+
+  // S13 (pr01-jozer-r2-fix X4; C3 R25-R30, R37, R38): every verify call that passes the
+  // configured check emits one `slack_verify_duration` record, whatever its end.
+  describe('each verify outcome emits one duration record', () => {
+    const VERIFY_KEYS = ['botIdentity', 'durationMs', 'outcome', 'targetId', 'waitMs']
+    let consoleLog: MockInstance<typeof console.log>
+
+    beforeEach(() => {
+      consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    })
+
+    afterEach(() => {
+      consoleLog.mockRestore()
+      controlApi.setSlackVerifyResponse(TARGET_OPEN.targetId, null)
+    })
+
+    /** Exactly one verify record, with `expected` fields and exactly `keys`. */
+    function oneVerifyRecord(
+      expected: Record<string, unknown>,
+      keys: string[]
+    ): Record<string, unknown> {
+      const records = loggedRecords(consoleLog, 'slack_verify_duration')
+      expect(records).toHaveLength(1)
+      const record = records[0]!
+      expect(record).toMatchObject({ level: 'info', targetId: TARGET_OPEN.targetId, ...expected })
+      expect(recordKeys(record)).toEqual([...keys].sort())
+      const durationMs = record.durationMs as number
+      const waitMs = record.waitMs as number
+      expect(durationMs).toBeGreaterThanOrEqual(0)
+      if (waitMs > 0) expect(durationMs).toBeLessThanOrEqual(waitMs)
+      return record
+    }
+
+    it('ok, for a request that reads the bot identity', async () => {
+      expect(await deliver(TARGET_OPEN, humanMessage())).toEqual(ACCEPTED)
+      oneVerifyRecord({ outcome: 'ok', botIdentity: 'required' }, VERIFY_KEYS)
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('ok, for a request that does not read it', async () => {
+      expect(await click(TARGET_OPEN, 'trigger-verify-ok', 'tool:a:verifyRecordOk01')).toEqual(
+        ACCEPTED
+      )
+      oneVerifyRecord({ outcome: 'ok', botIdentity: 'not_required' }, VERIFY_KEYS)
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('refused', async () => {
+      controlApi.setSlackVerifyResponse(TARGET_OPEN.targetId, {
+        status: 401,
+        body: { error: 'invalid_provider_signature' },
+      })
+      expect(await deliver(TARGET_OPEN, humanMessage())).toEqual({
+        status: 401,
+        body: { error: 'invalid_provider_signature' },
+      })
+      oneVerifyRecord({ outcome: 'refused', status: 401 }, [...VERIFY_KEYS, 'status'])
+      expect(channelReader.handoffs).toHaveLength(0)
+    })
+
+    it('refused_target, when the target has no host ref', async () => {
+      controlApi.setSlackVerifyResponse(TARGET_OPEN.targetId, {
+        status: 200,
+        body: { ...slackVerifySuccessBody(TARGET_OPEN, 'required'), hostRef: '' },
+      })
+      expect(await deliver(TARGET_OPEN, humanMessage())).toEqual({
+        status: 502,
+        body: { error: 'control_api_target_incomplete' },
+      })
+      oneVerifyRecord(
+        { outcome: 'refused_target', status: 502, error: 'control_api_target_incomplete' },
+        [...VERIFY_KEYS, 'error', 'status']
+      )
+      expect(channelReader.handoffs).toHaveLength(0)
+    })
+
+    it('refused_target, when the bot identity is required and missing', async () => {
+      controlApi.setSlackVerifyResponse(TARGET_OPEN.targetId, {
+        status: 200,
+        body: slackVerifySuccessBody(TARGET_OPEN, 'not_required'),
+      })
+      expect(await deliver(TARGET_OPEN, humanMessage())).toEqual({
+        status: 502,
+        body: { error: 'slack_bot_user_id_missing' },
+      })
+      oneVerifyRecord(
+        { outcome: 'refused_target', status: 502, error: 'slack_bot_user_id_missing' },
+        [...VERIFY_KEYS, 'error', 'status']
+      )
+      expect(channelReader.handoffs).toHaveLength(0)
+    })
+
+    it('deadline, with no time spent', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      const { server, port } = await listenReader(cfg)
+      let arrived = 0
+      server.on('request', () => {
+        arrived += 1
+      })
+      try {
+        const body = Buffer.from(JSON.stringify(humanMessage()))
+        let req!: http.ClientRequest
+        const answer = new Promise<WebhookAnswer>((resolve, reject) => {
+          req = http.request(
+            loopbackUrl(port, `/webhooks/slack/${encodeURIComponent(TARGET_OPEN.targetId)}`),
+            {
+              method: 'POST',
+              headers: {
+                'content-type': 'application/json',
+                'content-length': String(body.length),
+                ...slackHeaders(),
+              },
+            },
+            res => {
+              const chunks: Buffer[] = []
+              res.on('data', chunk => chunks.push(chunk as Buffer))
+              res.on('end', () =>
+                resolve({
+                  status: res.statusCode ?? 0,
+                  body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+                })
+              )
+            }
+          )
+          req.on('error', reject)
+          req.write(body.subarray(0, 10))
+        })
+        for (let spin = 0; arrived < 1; spin += 1) {
+          if (spin > 20_000) throw new Error('the request never reached the reader')
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        // The rest of the body arrives once the whole budget is spent.
+        await vi.advanceTimersByTimeAsync(SLACK_ACK_BUDGET_MS)
+        req.end(body.subarray(10))
+        expect(await answer).toEqual({ status: 504, body: { error: 'slack_target_verify_error' } })
+      } finally {
+        vi.useRealTimers()
+        await closeReader(server)
+      }
+      oneVerifyRecord({ outcome: 'deadline', durationMs: 0 }, VERIFY_KEYS)
+      // Liveness witness: verify refused its spent wait before any request.
+      expect(
+        errorEntries('control-api slack target signature verify error').map(entry => entry.error)
+      ).toEqual(['slack_ack_deadline'])
+      expect(controlApi.slackVerifyCalls).toHaveLength(0)
+    })
+
+    it('timeout, when control-api answers after the verify wait', async () => {
+      const verifyWaitMs = SLACK_ACK_BUDGET_MS - SLACK_HANDOFF_RESERVE_MS
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      let gateEntered = false
+      controlApi.setSlackVerifyGate(() => {
+        gateEntered = true
+        return new Promise(resolve => setTimeout(resolve, SLACK_ACK_BUDGET_MS))
+      })
+      const answer = track(deliver(TARGET_OPEN, humanMessage()))
+      try {
+        for (let spin = 0; !gateEntered; spin += 1) {
+          if (spin > 20_000) throw new Error('the verify request never reached the fake control-api')
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        await vi.advanceTimersByTimeAsync(verifyWaitMs)
+        for (let spin = 0; !answer.settled(); spin += 1) {
+          if (spin > 20_000) throw new Error('the reader did not answer when the verify wait ended')
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        expect(await answer.done).toEqual({
+          status: 504,
+          body: { error: 'slack_target_verify_error' },
+        })
+        await vi.advanceTimersByTimeAsync(SLACK_ACK_BUDGET_MS - verifyWaitMs)
+      } finally {
+        controlApi.setSlackVerifyGate(null)
+        vi.useRealTimers()
+      }
+      oneVerifyRecord(
+        { outcome: 'timeout', durationMs: verifyWaitMs, waitMs: verifyWaitMs },
+        VERIFY_KEYS
+      )
+      expect(
+        errorEntries('control-api slack target signature verify error').map(entry => entry.error)
+      ).toEqual(['AbortError'])
+    })
+
+    it('error, when control-api refuses the connection', async () => {
+      // A port that was listening and is closed again, built at runtime.
+      const probe = http.createServer()
+      await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve))
+      const closedPort = (probe.address() as AddressInfo).port
+      await new Promise<void>(resolve => probe.close(() => resolve()))
+      const readerCfg = { ...cfg, controlApiBaseUrl: loopbackUrl(closedPort, '/') }
+      expect(await deliver(TARGET_OPEN, humanMessage(), undefined, readerCfg)).toEqual({
+        status: 504,
+        body: { error: 'slack_target_verify_error' },
+      })
+      oneVerifyRecord({ outcome: 'error' }, VERIFY_KEYS)
+      expect(
+        errorEntries('control-api slack target signature verify error').map(entry => entry.error)
+      ).toEqual(['TypeError'])
+    })
+
+    it('error, when the control-api URL cannot be built', async () => {
+      const readerCfg = { ...cfg, controlApiBaseUrl: 'not a url' }
+      expect(await deliver(TARGET_OPEN, humanMessage(), undefined, readerCfg)).toEqual({
+        status: 500,
+        body: { error: 'internal_error' },
+      })
+      oneVerifyRecord({ outcome: 'error' }, VERIFY_KEYS)
+      // Liveness witness: the throw left verify and reached the server's catch.
+      expect(errorEntries('unhandled error').map(entry => entry.error)).toEqual(['TypeError'])
+      expect(controlApi.slackVerifyCalls).toHaveLength(0)
+    })
+
+    it('no record when control-api is not configured', async () => {
+      const readerCfg = { ...cfg, controlApiToken: '' }
+      // Liveness witness: the configured check ran and refused.
+      expect(await deliver(TARGET_OPEN, humanMessage(), undefined, readerCfg)).toEqual({
+        status: 503,
+        body: { error: 'control_api_not_configured' },
+      })
+      expect(loggedRecords(consoleLog, 'slack_verify_duration')).toEqual([])
+      expect(controlApi.slackVerifyCalls).toHaveLength(0)
+    })
+  })
+
+  // S14 (pr01-jozer-r2-fix X4; C3 R31): every Slack hand-off call emits one
+  // `slack_handoff_duration` record, including a result that sends no request.
+  describe('each Slack hand-off emits one duration record', () => {
+    const HANDOFF_KEYS = ['durationMs', 'hostRef', 'kind', 'outcome', 'targetId', 'waitMs']
+    let consoleLog: MockInstance<typeof console.log>
+
+    beforeEach(() => {
+      consoleLog = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    })
+
+    afterEach(() => {
+      consoleLog.mockRestore()
+    })
+
+    /** Exactly one hand-off record, with `expected` fields and exactly `keys`. */
+    function oneHandoffRecord(
+      expected: Record<string, unknown>,
+      keys: string[]
+    ): Record<string, unknown> {
+      const records = loggedRecords(consoleLog, 'slack_handoff_duration')
+      expect(records).toHaveLength(1)
+      const record = records[0]!
+      expect(record).toMatchObject({
+        level: 'info',
+        targetId: TARGET_OPEN.targetId,
+        hostRef: TARGET_OPEN.hostRef,
+        ...expected,
+      })
+      expect(recordKeys(record)).toEqual([...keys].sort())
+      const durationMs = record.durationMs as number
+      const waitMs = record.waitMs as number
+      expect(durationMs).toBeGreaterThanOrEqual(0)
+      if (waitMs > 0) expect(durationMs).toBeLessThanOrEqual(waitMs)
+      return record
+    }
+
+    it('ok, for a message', async () => {
+      expect(await deliver(TARGET_OPEN, humanMessage())).toEqual(ACCEPTED)
+      oneHandoffRecord({ kind: 'message', outcome: 'ok' }, HANDOFF_KEYS)
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('ok, for an enrollment', async () => {
+      expect(await deliver(TARGET_OPEN, enrollmentEvent('246803'))).toEqual(ACCEPTED)
+      oneHandoffRecord({ kind: 'enrollment', outcome: 'ok' }, HANDOFF_KEYS)
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('ok, for a click', async () => {
+      expect(await click(TARGET_OPEN, 'trigger-handoff-ok', 'tool:a:handoffRecord001')).toEqual(
+        ACCEPTED
+      )
+      oneHandoffRecord({ kind: 'message', outcome: 'ok' }, HANDOFF_KEYS)
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('retryable, with the status and error of the answer', async () => {
+      channelReader.setResponder(() => MESSAGE_ADAPTER_UNAVAILABLE)
+      expect(await deliver(TARGET_OPEN, humanMessage())).toEqual(RETRY_ANSWER)
+      oneHandoffRecord(
+        {
+          kind: 'message',
+          outcome: 'retryable',
+          status: MESSAGE_ADAPTER_UNAVAILABLE.status,
+          error: (MESSAGE_ADAPTER_UNAVAILABLE.body as { error: string }).error,
+        },
+        [...HANDOFF_KEYS, 'error', 'status']
+      )
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('definitive, with the status and error of the answer', async () => {
+      channelReader.setResponder(() => ({ status: 400, body: { error: 'invalid_handoff_payload' } }))
+      expect(await deliver(TARGET_OPEN, enrollmentEvent('246804'))).toEqual(ACCEPTED)
+      oneHandoffRecord(
+        { kind: 'enrollment', outcome: 'definitive', status: 400, error: 'invalid_handoff_payload' },
+        [...HANDOFF_KEYS, 'error', 'status']
+      )
+      expect(await handoffCount(1)).toHaveLength(1)
+    })
+
+    it('retryable without a status, when the budget is spent before the hand-off', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      controlApi.setSlackVerifyGate(async () => {
+        vi.setSystemTime(Date.now() + SLACK_ACK_BUDGET_MS)
+      })
+      try {
+        expect(await deliver(TARGET_OPEN, humanMessage())).toEqual(RETRY_ANSWER)
+      } finally {
+        controlApi.setSlackVerifyGate(null)
+        vi.useRealTimers()
+      }
+      const record = oneHandoffRecord(
+        { kind: 'message', outcome: 'retryable', error: 'slack_ack_deadline' },
+        [...HANDOFF_KEYS, 'error']
+      )
+      expect(record.waitMs as number).toBeLessThanOrEqual(0)
+      // Liveness witness: the request was verified; no hand-off request was sent.
+      expect(controlApi.slackVerifyCalls).toEqual([TARGET_OPEN.targetId])
+      expect(channelReader.handoffs).toHaveLength(0)
     })
   })
 })

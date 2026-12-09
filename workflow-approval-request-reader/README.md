@@ -102,6 +102,17 @@ message hand-off (not an enrollment's or a click's) as `slackRetryNum` (0 when
 absent); on any Slack request, a header that is not a non-negative integer is
 refused with `400 invalid_slack_retry_num`.
 
+Measurement: two `info` records time the Slack path. `slack_verify_duration`
+is written once per signature verification, unless control-api is not
+configured (`outcome` `ok`, `refused`, `refused_target`, `deadline`, `timeout`
+or `error`); `slack_handoff_duration` once per Slack hand-off
+(`kind` `message` or `enrollment`, a click counting as a message; `outcome`
+`ok`, `retryable`, `definitive` or `crashed`). Each carries `durationMs` and the
+`waitMs` it was given: a duration is cut off at its `waitMs`, and
+`SLACK_ACK_BUDGET_MS - SLACK_HANDOFF_RESERVE_MS - waitMs` (verification) or
+`SLACK_ACK_BUDGET_MS - waitMs` (hand-off) is the time already spent before it.
+Neither record carries a token, a signature, a body or a Slack user or channel id.
+
 ## Configuration
 
 | Variable                                                     | Explanation                                                                                                                                                               | Default                             |

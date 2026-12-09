@@ -1067,6 +1067,41 @@ export function createServer(cfg = config): http.Server {
           log.warn(failureMessage, { status: result.status, error: result.error, ...context })
           writeJson(res, 200, { ok: true })
         }
+        // P-504: one duration record per Slack hand-off call. `waitMs` is read once and is
+        // the wait the hand-off gets; `crashed` stays when `send` throws into the caller's
+        // catch. Not in `postHandoff`, which Teams shares.
+        const timedSlackHandoff = async (
+          kind: 'message' | 'enrollment',
+          send: (waitMs: number) => Promise<ChannelReaderHandoffResult>
+        ): Promise<ChannelReaderHandoffResult> => {
+          const startedAt = Date.now()
+          const waitMs = slackDeadline - startedAt
+          let outcome: 'ok' | 'retryable' | 'definitive' | 'crashed' = 'crashed'
+          let failure: { status?: number; error: string } | null = null
+          try {
+            const result = await send(waitMs)
+            if (result.ok) {
+              outcome = 'ok'
+            } else {
+              outcome = result.retryable ? 'retryable' : 'definitive'
+              failure =
+                result.status === undefined
+                  ? { error: result.error }
+                  : { status: result.status, error: result.error }
+            }
+            return result
+          } finally {
+            log.info('slack_handoff_duration', {
+              kind,
+              targetId: slackTarget.targetId,
+              hostRef: slackTarget.hostRef,
+              outcome,
+              durationMs: Date.now() - startedAt,
+              waitMs,
+              ...failure,
+            })
+          }
+        }
         const handoffSlackEnrollment = async (
           enrollment: ReaderEnrollmentCommand,
           ownedKey: string | null,
@@ -1075,13 +1110,15 @@ export function createServer(cfg = config): http.Server {
           stage = 'background_message'
           let result: ChannelReaderHandoffResult
           try {
-            result = await handoffSlackEnrollmentToChannelReader(
-              cfg,
-              slackTarget,
-              enrollment,
-              slackEventMessageTs(payload),
-              slackEventThreadTs(payload),
-              slackDeadline - Date.now()
+            result = await timedSlackHandoff('enrollment', waitMs =>
+              handoffSlackEnrollmentToChannelReader(
+                cfg,
+                slackTarget,
+                enrollment,
+                slackEventMessageTs(payload),
+                slackEventThreadTs(payload),
+                waitMs
+              )
             )
           } catch (err) {
             log.error('slack enrollment handoff crashed', {
@@ -1132,13 +1169,15 @@ export function createServer(cfg = config): http.Server {
           stage = 'background_message'
           let result: ChannelReaderHandoffResult
           try {
-            result = await handoffSlackMessageToChannelReader(
-              cfg,
-              slackTarget,
-              message,
-              mentionedTargetBot,
-              retryNum,
-              slackDeadline - Date.now()
+            result = await timedSlackHandoff('message', waitMs =>
+              handoffSlackMessageToChannelReader(
+                cfg,
+                slackTarget,
+                message,
+                mentionedTargetBot,
+                retryNum,
+                waitMs
+              )
             )
           } catch (err) {
             log.error('slack message handoff crashed', {
