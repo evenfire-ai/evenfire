@@ -23,7 +23,9 @@ export function OidcButtonContent({ label }: { label: string }) {
   if (!logo) return <>Continue with {label}</>
   return (
     <span className="cu-btn__content">
-      <Image className="cu-oidc-provider-logo" src={logo} alt="" width={18} height={18} />
+      <span className="cu-oidc-provider-logo-frame">
+        <Image className="cu-oidc-provider-logo" src={logo} alt="" width={18} height={18} />
+      </span>
       <span>Continue with {label}</span>
     </span>
   )

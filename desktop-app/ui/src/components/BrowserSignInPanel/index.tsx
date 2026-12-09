@@ -58,7 +58,9 @@ export function BrowserSignInPanel({
       {showStart ? (
         <Button block disabled={startDisabled || redeeming} onClick={onStart}>
           {logo ? (
-            <img className="auth-provider-logo" src={logo} alt="" width={18} height={18} />
+            <span className="auth-provider-logo-frame">
+              <img className="auth-provider-logo" src={logo} alt="" width={18} height={18} />
+            </span>
           ) : null}
           {BROWSER_SIGN_IN_COPY.continueWith(label)}
         </Button>
