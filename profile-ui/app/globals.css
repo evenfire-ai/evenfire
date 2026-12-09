@@ -246,11 +246,24 @@ code {
   justify-content: center;
 }
 
-.cu-oidc-provider-logo {
+.cu-desktop-login__title {
+  text-align: center;
+}
+
+.cu-oidc-provider-logo-frame {
+  display: grid;
   flex: none;
-  object-fit: contain;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  /* Use 6px of the button's existing padding on each side to preserve its height. */
+  margin-block: -6px;
   background: var(--cu-text-inverse);
-  border-radius: var(--cu-radius-sm);
+  border-radius: 50%;
+}
+
+.cu-oidc-provider-logo {
+  object-fit: contain;
 }
 
 .cu-auth-password-actions {

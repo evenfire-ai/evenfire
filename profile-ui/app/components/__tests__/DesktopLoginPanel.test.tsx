@@ -113,8 +113,8 @@ describe('Desktop sign-in page', () => {
     ).toBeInTheDocument()
     expect(screen.queryByText('Profile Portal')).not.toBeInTheDocument()
     expect(
-      screen.getByText('This signs in the Evenfire Desktop app on this computer.')
-    ).toBeInTheDocument()
+      screen.queryByText('This signs in the Evenfire Desktop app on this computer.')
+    ).not.toBeInTheDocument()
 
     // The panel asks only for the provider label: no session read, no other call.
     expect(fetchMock).toHaveBeenCalled()
