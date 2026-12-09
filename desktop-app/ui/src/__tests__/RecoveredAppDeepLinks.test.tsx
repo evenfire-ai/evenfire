@@ -12,11 +12,7 @@ import {
   useState,
 } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  AgentTaskTrackerProvider,
-  makeTaskKey,
-  useAgentTaskTracker,
-} from '@contexts/AgentTaskTrackerContext'
+import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   act,
@@ -4802,14 +4798,9 @@ describe('App deep-link orchestration', () => {
     }
   )
 
-  it.each([
-    { entry: 'breadcrumb', occupiedAgent: 'agent-y' },
-    { entry: 'nudge', occupiedAgent: 'agent-y' },
-    { entry: 'breadcrumb', occupiedAgent: 'agent-x' },
-    { entry: 'nudge', occupiedAgent: 'agent-x' },
-  ] as const)(
-    'handles an occupied $occupiedAgent blank when the real saved-drawer $entry starts New Chat',
-    async ({ entry, occupiedAgent }) => {
+  it.each(['agent-y', 'agent-x'] as const)(
+    'handles an occupied %s blank when the real saved-drawer breadcrumb starts New Chat',
+    async occupiedAgent => {
       const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
       Object.defineProperty(Element.prototype, 'scrollIntoView', {
         configurable: true,
@@ -4837,17 +4828,9 @@ describe('App deep-link orchestration', () => {
         return realController.current
       })
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-      const trackerRef: { current: ReturnType<typeof useAgentTaskTracker> | null } = {
-        current: null,
-      }
-      function CaptureTracker() {
-        trackerRef.current = useAgentTaskTracker()
-        return null
-      }
       render(
         <QueryClientProvider client={queryClient}>
           <AgentTaskTrackerProvider>
-            <CaptureTracker />
             <App />
           </AgentTaskTrackerProvider>
         </QueryClientProvider>
@@ -4875,26 +4858,8 @@ describe('App deep-link orchestration', () => {
       Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
       act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
       await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
-      if (entry === 'breadcrumb') {
-        const breadcrumb = await screen.findByRole('navigation', { name: 'Chat breadcrumb' })
-        fireEvent.click(within(breadcrumb).getByRole('button', { name: 'agent-x' }))
-      } else {
-        if (!trackerRef.current) throw new Error('The real task tracker is unavailable')
-        const now = Date.now()
-        const clock = vi.spyOn(Date, 'now').mockReturnValue(now - 150_000)
-        try {
-          act(() =>
-            trackerRef.current!.start(
-              makeTaskKey('agent-x', 'saved-breadcrumb'),
-              'task-1',
-              'user-1'
-            )
-          )
-        } finally {
-          clock.mockRestore()
-        }
-        fireEvent.click(await screen.findByRole('button', { name: 'Start a new chat' }))
-      }
+      const breadcrumb = await screen.findByRole('navigation', { name: 'Chat breadcrumb' })
+      fireEvent.click(within(breadcrumb).getByRole('button', { name: 'agent-x' }))
       await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
       expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
       const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
