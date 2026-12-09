@@ -25,10 +25,10 @@
  * Checked at rest against a trivial reference (the C2 projection computed here
  * straight from `sessions` and `pending_approvals`):
  * - without a restore since the last completed rebuild, once the outbox is
- *   drained: V1/V2/S1 (control-api holds exactly the live rpc sessions, a
+ *   drained: V1/S1 (control-api holds exactly the live rpc sessions, a
  *   quarantined session excepted) and no more quarantines than rejections;
  * - always, after a fresh rebuild: V3 (completed, pageCount = pages sent,
- *   rowCount = rpc sessions) and V1/V2/S1 with no exception. A restore
+ *   rowCount = rpc sessions) and V1/S1 with no exception. A restore
  *   (E17) is only guaranteed to converge through a rebuild (H44 residual).
  * - S2 as content, on every step while no restore happened and always after
  *   the final rebuild: every row control-api holds at version `v` is what the
@@ -36,6 +36,13 @@
  *   snapshot row read at watermark `v`). Applying an older state under a newer
  *   version, or labelling a snapshot row with a version below its read, breaks
  *   it. K1.
+ *
+ * V2 (a swept rpc session ends as a delete) is not checked: nothing reachable
+ * removes an rpc session. Cancelling an approval leaves no end stamp (migration
+ * 021 cleared the old ones), the end op refuses rpc sessions, and a legacy
+ * ended row writes no delete. Every sweep checks the converse instead: it
+ * keeps every rpc session, a cancelled one included, which V1 then requires in
+ * control-api.
  *
  * Budget: `SESSION_CATALOG_ORACLE_RUNS` runs (1000 by default) of up to 40
  * commands, about 20 on average; 9–13 s on a laptop. Fewer runs do not reach
@@ -106,7 +113,7 @@ type Action =
         | 'deny'
         | 'cancel'
         | 'approvalMode'
-        | 'endAndSweep'
+        | 'cancelAndSweep'
       i: number
     }
   | { t: 'rename'; i: number; title: string }
@@ -148,7 +155,7 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
         'deny' as const,
         'cancel' as const,
         'approvalMode' as const,
-        'endAndSweep' as const
+        'cancelAndSweep' as const
       ),
       i: fc.nat({ max: 7 }),
     }),
@@ -541,7 +548,7 @@ class CatalogSystem {
       case 'deny':
       case 'cancel':
       case 'approvalMode':
-      case 'endAndSweep':
+      case 'cancelAndSweep':
       case 'rename': {
         const target = await this.target(action.i)
         if (!target) break
@@ -688,8 +695,8 @@ class CatalogSystem {
           'route'
         )
         break
-      case 'endAndSweep':
-        // The only way a desktop session ends: cancelled while awaiting.
+      case 'cancelAndSweep':
+        // A cancel returns the session to idle, live: the sweep must keep it.
         if (conv.state === ConversationState.Idle) {
           await manager.startTurn(conv, 'go', `task-${(this.task += 1)}`)
           await manager.suspendForApproval(conv, approvalFor(`req-${(this.task += 1)}`))
@@ -703,12 +710,22 @@ class CatalogSystem {
     }
   }
 
+  private rpcIds(): string[] {
+    return (
+      this.h.db
+        .prepare("SELECT id FROM sessions WHERE channel_type = 'rpc' ORDER BY id")
+        .all() as Array<{ id: string }>
+    ).map(r => r.id)
+  }
+
   private async sweep(): Promise<void> {
+    const before = this.rpcIds()
     await this.h.handle.persistQueue.enqueueSync({
       kind: 'sweep_expired',
       nowEpoch: Date.now() / 1000 + 30 * 24 * 3600,
       ttlSeconds: 1,
     })
+    expect(this.rpcIds(), 'a sweep removed an rpc session').toEqual(before)
   }
 
   /** Kills the process at rest (memory gone, file kept), optionally restoring the backup. */
@@ -845,7 +862,7 @@ class CatalogSystem {
   }
 
   /**
-   * V1/V2/S1/S12: the live rows of control-api are exactly the rpc sessions'
+   * V1/S1/S12: the live rows of control-api are exactly the rpc sessions'
    * projection. Returns how many of them carry a pendingConnect.
    */
   async expectCatalogMatchesSessions(except: Set<string>): Promise<number> {
@@ -888,7 +905,6 @@ class CatalogSystem {
     const held: Record<string, unknown> = {}
     for (const [key, row] of this.model.ingest.rows) {
       if (row.deleted || excepted.has(key)) continue
-      // A swept session that was quarantined is excepted too (its delete may sit there).
       const e = row.event
       held[key] = {
         hostRef: e.hostRef,
@@ -908,10 +924,6 @@ class CatalogSystem {
     }
     for (const key of Object.keys(held)) {
       expect(key.split(':')[1]?.startsWith('chan-'), 'S1: no channel session').toBe(false)
-    }
-    if (except.size > 0) {
-      // A quarantined delete leaves its session live in control-api until it goes out.
-      for (const key of Object.keys(held)) if (!(key in expected)) delete held[key]
     }
     expect(held).toEqual(expected)
     return Object.values(held).filter(row => (row as { pendingConnect: unknown }).pendingConnect)

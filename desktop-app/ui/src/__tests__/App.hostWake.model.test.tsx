@@ -43,9 +43,12 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * scheduler releases it, so a host that comes up between a request and its
  * answer is seen. The renderer's timers (retries while a host wakes, the
  * re-emission, the deadline and its probe) run on fake timers that only the
- * commands move, so a seed replays the same command list and answer order.
- * One source of nondeterminism remains: the wake store orders instants with
- * the real `performance.now()`.
+ * commands move. Two sources of nondeterminism remain, so a seed does not
+ * always replay the same run: the wake store orders instants with the real
+ * `performance.now()`, and the bridge's chat store reads and writes real files
+ * outside the scheduler (the opening reads its local page from it before the
+ * host). A rest therefore also waits for every chat store call in flight; on
+ * a slow disk the app is otherwise still mid-opening when the invariants run.
  *
  * Gestures: open a session from the sidebar (also the one already open), pick
  * an agent explicitly, press Retry when one is visible. Server events: a host
@@ -80,6 +83,16 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  */
 
 const RUNS = Number(process.env.WAKE_MODEL_RUNS ?? 60)
+
+/** The real `setTimeout`, taken before the runs fake timers: it plays a slow disk. */
+const realSetTimeout = globalThis.setTimeout
+const realClearTimeout = globalThis.clearTimeout
+/** Latency of a slow CI disk, enough for an unawaited store call to outlast a settle. */
+const SLOW_DISK_MS = 15
+/** Rounds of chat store calls a rest waits through; more means the app keeps calling it. */
+const STORE_SETTLE_ROUNDS = 60
+/** Real time one round may wait; a chat store call that outlasts it is stuck. */
+const STORE_ROUND_BOUND_MS = 5_000
 
 const recorder = vi.hoisted((): AppRecorder => ({ timeline: [], step: 'boot' }))
 
@@ -161,6 +174,10 @@ type Real = {
   lastWakeAnswerAt: { value: number }
   clock: { value: number }
   atRest: boolean
+  /** Chat store calls (real files) still running, by method; no rest while one is. */
+  storeIo: Map<Promise<unknown>, string>
+  /** Real delay added before every chat store call. */
+  storeLatencyMs: number
 }
 
 type Model = {
@@ -218,6 +235,35 @@ function transcriptFor(
     if (turn.response === TEXT_SLOT) turn.response = hostText(agentRef, chatId, issued)
   }
   return template
+}
+
+/**
+ * Tracks every chat store call so a rest waits for it. With `storeLatencyMs`,
+ * each call first waits that long on the real clock, as on a slow disk.
+ */
+function trackChatStore(real: Real) {
+  const { bridge } = real
+  for (const method of Object.keys(bridge.chat)) {
+    const served = bridge.chat[method]?.getMockImplementation?.() as
+      | ((...args: unknown[]) => unknown)
+      | undefined
+    if (!served) continue
+    bridge.chat[method].mockImplementation((...args: unknown[]) => {
+      const call =
+        real.storeLatencyMs > 0
+          ? new Promise(resolve => realSetTimeout(resolve, real.storeLatencyMs)).then(() =>
+              served(...args)
+            )
+          : Promise.resolve(served(...args))
+      const tracked: Promise<unknown> = call.then(
+        () => undefined,
+        () => undefined
+      )
+      real.storeIo.set(tracked, method)
+      void tracked.then(() => real.storeIo.delete(tracked))
+      return call
+    })
+  }
 }
 
 function installFakeHosts(real: Real) {
@@ -292,12 +338,42 @@ const intentWakes = (real: Real) =>
 
 // ─── Settling ────────────────────────────────────────────────────────────────
 
+function chatStoreNotSettled(real: Real, why: string): Error {
+  return new Error(
+    `the chat store did not settle: ${why}\npending: ${[...real.storeIo.values()].join(', ')}`
+  )
+}
+
+/** Waits for every chat store call in flight, and for the ones those calls lead to. */
+async function settleChatStore(real: Real) {
+  for (let round = 0; round < STORE_SETTLE_ROUNDS; round += 1) {
+    if (real.storeIo.size === 0) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const stuck = new Promise<true>(resolve => {
+      timer = realSetTimeout(() => resolve(true), STORE_ROUND_BOUND_MS)
+    })
+    let timedOut = false
+    await act(async () => {
+      timedOut =
+        (await Promise.race([Promise.all([...real.storeIo.keys()]).then(() => false), stuck])) ===
+        true
+    })
+    realClearTimeout(timer)
+    if (timedOut) throw chatStoreNotSettled(real, `a call ran past ${STORE_ROUND_BOUND_MS}ms`)
+    await settle(2)
+  }
+  if (real.storeIo.size > 0) {
+    throw chatStoreNotSettled(real, `still called after ${STORE_SETTLE_ROUNDS} rounds`)
+  }
+}
+
 async function releaseAll(real: Real) {
   for (let round = 0; round < 60; round += 1) {
     await settle(2)
+    await settleChatStore(real)
     if (real.scheduler.count() === 0) {
       await settle(4)
-      if (real.scheduler.count() === 0) return
+      if (real.scheduler.count() === 0 && real.storeIo.size === 0) return
     }
     await act(async () => {
       await real.scheduler.waitAll()
@@ -574,7 +650,7 @@ const commandArbs = [
 
 // ─── Runs ────────────────────────────────────────────────────────────────────
 
-async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>) {
+async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>, storeLatencyMs: number) {
   setUpShellEnvironment(recorder)
   const bridge = installShellBridge()
   await seedTranscripts(CHATS.map(chat => ({ agentRef: chat.agentRef, id: chat.chatId })))
@@ -608,7 +684,10 @@ async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>) {
     lastWakeAnswerAt: { value: 0 },
     clock: { value: 0 },
     atRest: true,
+    storeIo: new Map(),
+    storeLatencyMs,
   }
+  trackChatStore(real)
   installFakeHosts(real)
   const model: Model = {
     active: null,
@@ -621,9 +700,10 @@ async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>) {
 async function runCommands(
   scheduler: Scheduler,
   asleep: Record<Agent, boolean>,
-  commands: Iterable<Cmd>
+  commands: Iterable<Cmd>,
+  storeLatencyMs = 0
 ) {
-  const { model, real } = await setup(scheduler, asleep)
+  const { model, real } = await setup(scheduler, asleep, storeLatencyMs)
   try {
     await fc.asyncModelRun(() => ({ model, real }), commands)
     await drainToRest(real)
@@ -647,7 +727,7 @@ describe('host wake — reference model', () => {
         fc.scheduler(),
         fc.record({ [A]: fc.boolean(), [B]: fc.boolean() }) as fc.Arbitrary<Record<Agent, boolean>>,
         fc.commands(commandArbs, { maxCommands: 16, size: 'max' }),
-        runCommands
+        (scheduler, asleep, commands) => runCommands(scheduler, asleep, commands)
       ),
       {
         numRuns: RUNS,
@@ -663,19 +743,21 @@ describe('host wake — reference model', () => {
   // longer serve: on reopening it, the cached text is on screen, so only the
   // offline indicator (or the wake banner) and its Retry show a way out.
   it.each([
-    ['its host sleeps', [hostSleeps(A)]],
-    ['its reads fail with the host up', [toggleUnreachable(0)]],
+    ['its host sleeps', [hostSleeps(A)], 0],
+    ['its reads fail with the host up', [toggleUnreachable(0)], 0],
+    ['its host sleeps, on a slow disk', [hostSleeps(A)], SLOW_DISK_MS],
+    ['its reads fail with the host up, on a slow disk', [toggleUnreachable(0)], SLOW_DISK_MS],
   ])(
     'a cached host transcript does not stand in for Retry when %s',
-    async (_label, events) => {
+    async (_label, events, latencyMs) => {
       await fc.assert(
         fc.asyncProperty(fc.scheduler(), async scheduler => {
-          await runCommands(scheduler, { [A]: false, [B]: false } as Record<Agent, boolean>, [
-            openChat(0, 'rest'),
-            ...events,
-            openChat(1, 'rest'),
-            openChat(0, 'rest'),
-          ])
+          await runCommands(
+            scheduler,
+            { [A]: false, [B]: false } as Record<Agent, boolean>,
+            [openChat(0, 'rest'), ...events, openChat(1, 'rest'), openChat(0, 'rest')],
+            latencyMs
+          )
         }),
         { numRuns: 3 }
       )
@@ -694,4 +776,56 @@ describe('host wake — reference model', () => {
     expect(stats.reemission).toBeGreaterThan(0)
     expect(stats.hostUp).toBeGreaterThan(0)
   })
+})
+
+// The wait for the chat store must end with a diagnosis, not hang until the
+// test timeout, when the app keeps calling the store or a call never returns.
+describe('host wake oracle — chat store wait', () => {
+  const stalledStore = (loadMessages: (...args: unknown[]) => Promise<unknown>) => {
+    const real = {
+      bridge: { chat: { loadMessages: vi.fn(loadMessages) } },
+      storeIo: new Map(),
+      storeLatencyMs: 0,
+      scheduler: { count: () => 0, waitAll: async () => undefined, report: () => [] },
+    } as unknown as Real
+    trackChatStore(real)
+    return real
+  }
+
+  /** Calls issued in 20 ms of real time once the test is done; any is a chain left running. */
+  const callsAfterTheTest = async (real: Real) => {
+    const before = real.bridge.chat.loadMessages.mock.calls.length
+    await new Promise(resolve => realSetTimeout(resolve, 20))
+    return real.bridge.chat.loadMessages.mock.calls.length - before
+  }
+
+  it('gives up when the app keeps calling the chat store', async () => {
+    // Each answer, one real macrotask later, issues the next call, the way an
+    // effect that re-reads on every answer would; the chain stops with the test.
+    let stop = false
+    const real: Real = stalledStore(
+      () =>
+        new Promise(resolve => realSetTimeout(resolve, 1)).then(() => {
+          if (!stop) void real.bridge.chat.loadMessages(A, X)
+        }) as Promise<unknown>
+    )
+    void real.bridge.chat.loadMessages(A, X)
+    try {
+      await expect(releaseAll(real)).rejects.toThrow(
+        /the chat store did not settle: still called after \d+ rounds\npending: loadMessages/
+      )
+    } finally {
+      stop = true
+    }
+    expect(await callsAfterTheTest(real)).toBe(0)
+  }, 20_000)
+
+  it('gives up when a chat store call never returns', async () => {
+    const real = stalledStore(() => new Promise(() => undefined))
+    void real.bridge.chat.loadMessages(A, X)
+    await expect(releaseAll(real)).rejects.toThrow(
+      /the chat store did not settle: a call ran past \d+ms\npending: loadMessages/
+    )
+    expect(await callsAfterTheTest(real)).toBe(0)
+  }, 20_000)
 })
