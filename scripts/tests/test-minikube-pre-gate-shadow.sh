@@ -173,6 +173,14 @@ STUB
   # deletes this file again.
   cp "$d/repo/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template" \
     "$d/repo/deploy/overlays/minikube/patches/k8s-api-ip.yaml"
+  # patches/profile-ui-origin.yaml is generated the same way, by the real
+  # generator, for a shared profile and against an empty profile cache so the
+  # developer's own profiles never leak in.
+  rm -f "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  CLERUM_PROFILE_CACHE_ROOT="$d/profile-cache" \
+    env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+    bash "$d/repo/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context clerum-test --overlay-dir "$d/repo/deploy/overlays/minikube" >/dev/null
   cat > "$d/repo/scripts/minikube/build-images.sh" <<'STUB'
 #!/usr/bin/env bash
 printf 'build-images %s\n' "$*" >>"${TEST_LOG_FILE:?}"
@@ -1387,10 +1395,11 @@ assert_a_render_copy_carries_the_generated_api_ip_patch() {
   rc=$?
   if [ "$rc" -eq 0 ] \
      && [ -d "$out" ] \
-     && [ -f "${out}/../minikube/patches/k8s-api-ip.yaml" ]; then
-    pass "the tag-override render copy carries the generated k8s-api-ip.yaml"
+     && [ -f "${out}/../minikube/patches/k8s-api-ip.yaml" ] \
+     && [ -f "${out}/../minikube/patches/profile-ui-origin.yaml" ]; then
+    pass "the tag-override render copy carries the generated k8s-api-ip.yaml and profile-ui-origin.yaml"
   else
-    fail "expected the copy to carry patches/k8s-api-ip.yaml; rc=$rc out=$out"
+    fail "expected the copy to carry both generated patches; rc=$rc out=$out"
   fi
   cleanup_fixture "$d"
 }
@@ -1419,6 +1428,66 @@ assert_a_render_copy_without_the_generated_api_ip_patch_fails_with_a_remedy() {
     fail "expected a named, actionable failure; rc=$rc out=$out"
   fi
   cleanup_fixture "$d"
+}
+
+# Same for the generated Profile UI origin patch: a copy without it would fail
+# inside kustomize on a temp path. Name the file and the command that writes it.
+assert_a_render_copy_without_the_profile_ui_origin_patch_fails_with_a_remedy() {
+  local d out rc
+  d="$(mktemp -d)"
+  prepare_repo "$d"
+  write_manifest "$d" '{"generated":"g1","imageSource":"ghcr","imageTag":"latest","images":{}}'
+  rm -f "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  out="$(bash "$d/repo/scripts/minikube/image-mode.sh" --render-dir 2>&1)"
+  rc=$?
+  if [ "$rc" -ne 0 ] \
+     && grep -Fq "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml" <<< "$out" \
+     && grep -Fq 'render-profile-ui-origin-patch.sh ensure' <<< "$out"; then
+    pass "a copy missing the profile-ui-origin patch fails naming the file and how to regenerate it"
+  else
+    fail "expected a named, actionable failure for profile-ui-origin.yaml; rc=$rc out=$out"
+  fi
+  cleanup_fixture "$d"
+}
+
+# pre-gate-sync writes the Profile UI origin patch for its profile after the T2
+# identity checks and before anything resolves the render dir (the copy is
+# taken from the working tree). With PRE_GATE_SYNC_CONFIG_ONLY -- how tests
+# source it over a real checkout -- it must not touch the patch at all.
+assert_pre_gate_sync_writes_the_origin_patch_only_outside_config_only() {
+  local f="$REPO_ROOT/scripts/minikube/pre-gate-sync.sh" problems="" identity ensure render guard_open guard_close
+  local d out rc before after
+  identity="$(grep -n '^  t2_profile_context_identity_check$' "$f" | head -1 | cut -d: -f1)"
+  ensure="$(grep -n 'render-profile-ui-origin-patch.sh" ensure' "$f" | head -1 | cut -d: -f1)"
+  render="$(grep -n 'PRE_GATE_RENDER_DIR="$(image_mode_render_dir' "$f" | head -1 | cut -d: -f1)"
+  guard_open="$(grep -n '^if \[ "\$PRE_GATE_SYNC_CONFIG_ONLY" != true \]; then$' "$f" | head -1 | cut -d: -f1)"
+  guard_close="$(awk -v start="$guard_open" 'NR > start && /^fi$/ { print NR; exit }' "$f")"
+  [[ -n "$identity" && -n "$ensure" && -n "$render" && -n "$guard_open" && -n "$guard_close" ]] \
+    || problems+="could not locate identity/ensure/render/guard lines; "
+  if [ -z "$problems" ]; then
+    [ "$ensure" -gt "$identity" ] || problems+="ensure runs before the T2 identity checks; "
+    [ "$ensure" -lt "$render" ] || problems+="ensure runs after the render dir is resolved; "
+    [[ "$ensure" -gt "$guard_open" && "$ensure" -lt "$guard_close" ]] \
+      || problems+="ensure is outside the PRE_GATE_SYNC_CONFIG_ONLY guard; "
+    grep -Fq -- '--overlay-dir "${PROJECT_DIR}/deploy/overlays/minikube"' <<<"$(sed -n "${ensure},$((ensure + 1))p" "$f")" \
+      || problems+="ensure does not name the working-tree overlay; "
+  fi
+  d="$(mktemp -d)"
+  prepare_repo "$d"
+  write_manifest "$d" '{"generated":"g1","imageSource":"local","images":{}}'
+  printf '# developer patch, must survive\n' >"$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  before="$(shasum -a 256 "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml" | awk '{print $1}')"
+  out="$(run_pre_gate_config "$d")"
+  rc=$?
+  after="$(shasum -a 256 "$d/repo/deploy/overlays/minikube/patches/profile-ui-origin.yaml" | awk '{print $1}')"
+  [ "$rc" -eq 0 ] && grep -Fq 'renderDir=' <<< "$out" || problems+="config-only run did not reach its seam (rc=$rc); "
+  [ "$before" = "$after" ] || problems+="a config-only run rewrote the origin patch; "
+  cleanup_fixture "$d"
+  if [ -z "$problems" ]; then
+    pass "pre-gate-sync writes the origin patch after identity, before the render dir, never in config-only runs"
+  else
+    fail "$problems out=$out"
+  fi
 }
 
 # The pinned path renders the committed overlay in place, so it must NOT be
@@ -1705,6 +1774,8 @@ assert_the_render_dir_resolver_follows_the_recorded_mode
 assert_an_overridden_tag_renders_from_a_copy_carrying_that_tag
 assert_a_render_copy_carries_the_generated_api_ip_patch
 assert_a_render_copy_without_the_generated_api_ip_patch_fails_with_a_remedy
+assert_a_render_copy_without_the_profile_ui_origin_patch_fails_with_a_remedy
+assert_pre_gate_sync_writes_the_origin_patch_only_outside_config_only
 assert_the_pinned_render_dir_is_not_gated_on_the_generated_patch
 assert_an_unknown_image_source_is_rejected
 assert_a_targeted_build_carries_the_recorded_coordinate_forward
