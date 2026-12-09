@@ -202,13 +202,18 @@ incremental_classify_path() {
       incremental_add_target rpc-proxy rpc-proxy rpc-proxy
       ;;
     packages/desktop-app-links/*)
-      # The control-api, external-rest-api and profile-ui Dockerfiles COPY this
-      # package (share links, desktop discovery and the desktop hand-off links),
-      # so a package-only change rebuilds each of them. desktop-app also depends
-      # on it but ships no cluster image.
+      # The control-api, external-rest-api, mcp-host, profile-ui and
+      # workflow-recipes Dockerfiles COPY this package (share links, desktop
+      # discovery, EvenDrive web links in agent results, the desktop hand-off
+      # links, and EvenDrive links on recipe outputs), so a package-only change
+      # rebuilds exactly those images. The `workflow` selector also rebuilds
+      # workflow-coordinator, whose Dockerfile COPYs the package too.
+      # desktop-app also depends on it but ships no cluster image.
       incremental_add_target control-api control-plane control-api
       incremental_add_target external-rest-api profiles external-rest-api
+      incremental_add_target mcp-host mcp-host chatllm
       incremental_add_target profile-ui profiles profile-ui
+      incremental_add_target workflow control-plane workflow-recipes
       ;;
     packages/gfs-interaction-policy/*)
       # Control UI imports the GFS naming policy and mcp-host imports the

@@ -3,7 +3,7 @@
  * TaskExecutor as `referenced_file` lines in the turn-context block, with the
  * prompt cache on or off. Only the model is a double.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { buildGfsFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
 import { config as appConfig } from '../../config'
 import { ConversationManager } from '../../core/conversation/conversation'
@@ -127,10 +127,20 @@ describe('referenced_file lines through a complete task (#666)', () => {
     enableApproval: appConfig.enableApproval,
     dynamicToolsEnabled: appConfig.dynamicToolsEnabled,
     promptCacheEnabled: appConfig.promptCacheEnabled,
+    profileUiBaseUrl: appConfig.profileUiBaseUrl,
   }
+  const savedNativeToolBase = appConfig.nativeTool.profileUiBaseUrl
+
+  // The exact lines below are the ones without EvenDrive links: a base from
+  // the environment would add a webLink and the link instruction.
+  beforeEach(() => {
+    Object.assign(appConfig, { profileUiBaseUrl: null })
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: null })
+  })
 
   afterEach(() => {
     Object.assign(appConfig, saved)
+    Object.assign(appConfig.nativeTool, { profileUiBaseUrl: savedNativeToolBase })
   })
 
   it.each([true, false])(
