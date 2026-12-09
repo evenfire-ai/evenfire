@@ -6,10 +6,15 @@
  * acks. At rest (batches drained) the model must equal a projection computed
  * here, independently of the SQL one, straight from `sessions`.
  *
- * Invariants: V1 (model = projection of every live rpc session), V2 (a swept
- * session is gone from the model), S1 (nothing from a non-rpc session), S2
- * (the model never applies an older version over a newer one), S3 (an ack never
- * removes a version it did not send) and K1 (one outbox row per session at most).
+ * Invariants: V1 (model = projection of every live rpc session), S1 (nothing
+ * from a non-rpc session), S2 (the model never applies an older version over a
+ * newer one), S3 (an ack never removes a version it did not send) and K1 (one
+ * outbox row per session at most).
+ *
+ * V2 (a swept session is gone from the model) is not checked: nothing
+ * reachable removes an rpc session (a cancel leaves no end stamp and the end
+ * op refuses rpc sessions). Every sweep checks instead that it keeps every
+ * session, a cancelled one included: no session here ever ends.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
@@ -44,6 +49,7 @@ type Action =
         | 'approve'
         | 'deny'
         | 'cancel'
+        | 'cancelAndSweep'
       i: number
     }
   | { t: 'rename'; i: number; title: string }
@@ -68,7 +74,8 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
       'suspendConnect' as const,
       'approve' as const,
       'deny' as const,
-      'cancel' as const
+      'cancel' as const,
+      'cancelAndSweep' as const
     ),
     i: fc.nat({ max: 7 }),
   }),
@@ -141,7 +148,7 @@ describe('session catalog outbox property', () => {
         const harness = catalogHarness({ cacheSize: 64 })
         h = harness
         const db = harness.db
-        const sessions: Array<{ conv: Conversation; key: string; rpc: boolean; gone: boolean }> = []
+        const sessions: Array<{ conv: Conversation; key: string; rpc: boolean }> = []
         const opened = new Map<string, number>()
         const model = new Map<string, ModelEntry>()
         let inFlight: CatalogOutboxBatch | undefined
@@ -190,8 +197,7 @@ describe('session catalog outbox property', () => {
         for (const action of actions) {
           const target =
             'i' in action ? sessions[action.i % Math.max(sessions.length, 1)] : undefined
-          const live = target && !target.gone ? target : undefined
-          const conv = live?.conv
+          const conv = target?.conv
           switch (action.t) {
             case 'open': {
               const user = action.user === 0 ? USER_A : USER_B
@@ -201,7 +207,7 @@ describe('session catalog outbox property', () => {
               const s = action.rpc
                 ? await openRpcSession(harness, user, `chat-${action.chat}`)
                 : await openChannelSession(harness, user, 'slack', 'T01', `C${action.chat}`)
-              sessions.push({ ...s, rpc: action.rpc, gone: false })
+              sessions.push({ ...s, rpc: action.rpc })
               break
             }
             case 'start':
@@ -244,7 +250,7 @@ describe('session catalog outbox property', () => {
               break
             case 'cancel':
               if (conv?.state === ConversationState.AwaitingApproval)
-                await harness.manager.clearPendingApproval(live!.key)
+                await harness.manager.clearPendingApproval(target!.key)
               break
             case 'rename':
               if (conv) harness.manager.setTitle(conv, action.title)
@@ -263,6 +269,14 @@ describe('session catalog outbox property', () => {
                 inFlight = undefined
               }
               break
+            case 'cancelAndSweep':
+              // A cancelled session is live: the sweep below must keep it.
+              if (conv?.state === ConversationState.Idle) {
+                await harness.manager.startTurn(conv, 'go', `task-${(task += 1)}`)
+                await harness.manager.suspendForApproval(conv, approvalFor(`req-${(task += 1)}`))
+                await harness.manager.clearPendingApproval(target!.key)
+              }
+            // falls through
             case 'sweep': {
               await harness.handle.persistQueue.enqueueSync({
                 kind: 'sweep_expired',
@@ -274,7 +288,9 @@ describe('session catalog outbox property', () => {
                   r => r.id
                 )
               )
-              for (const s of sessions) if (!ids.has(s.conv.id)) s.gone = true
+              for (const s of sessions) {
+                expect(ids.has(s.conv.id), 'a sweep removed a session').toBe(true)
+              }
               break
             }
           }
@@ -321,10 +337,6 @@ describe('session catalog outbox property', () => {
           expect(entry?.fields).toEqual(
             expectedFields(row, pending.has(row.id), presented.get(row.session_key) ?? null)
           )
-        }
-        // V2: a swept rpc session ends as a delete.
-        for (const s of sessions) {
-          if (s.rpc && s.gone) expect(model.get(s.conv.id)?.deleted).toBe(true)
         }
         // K1: at most one outbox row per session, and the outbox is empty at rest.
         expect(
