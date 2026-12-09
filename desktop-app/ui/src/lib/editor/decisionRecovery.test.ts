@@ -21,6 +21,7 @@ it('Reload replaces the draft only for the exact current visible observation', a
     .fn()
     .mockResolvedValueOnce(content('base', 1))
     .mockResolvedValueOnce(content('remote', 2))
+    .mockResolvedValueOnce(content('newer remote', 3))
   const reader = new EditorEntryReadOwner({
     read,
     isCurrent: () => true,
@@ -40,12 +41,39 @@ it('Reload replaces the draft only for the exact current visible observation', a
     input.accept(0, 'local draft')
     reader.start()
     await flush()
-    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'local draft', revision: 1 })
-    expect(reader.conflictObservation()).toEqual({ text: 'remote', version: 2 })
-    expect(reader.reloadObservedVersion(3, 1, () => true)).toBe(false)
-    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'local draft', revision: 1 })
-    expect(reader.reloadObservedVersion(2, 1, () => true)).toBe(true)
-    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'remote', revision: 2 })
+    expect(reader.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      revision: 1,
+    })
+    expect(reader.conflictObservation()).toEqual({
+      text: 'remote',
+      version: 2,
+    })
+    reader.setConflictDecisionOpen(true)
+    const staleReceipt = reader.captureConflictDecision(() => 0)
+    expect(staleReceipt).not.toBeNull()
+    reader.start()
+    await flush()
+    expect(reader.conflictObservation()).toEqual({
+      text: 'newer remote',
+      version: 3,
+    })
+    expect(reader.reloadObservedDecision(staleReceipt!, () => true)).toBe(false)
+    expect(reader.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      revision: 1,
+    })
+    const currentReceipt = reader.captureConflictDecision(() => 0)
+    expect(currentReceipt).not.toBeNull()
+    expect(reader.reloadObservedDecision(currentReceipt!, () => true)).toBe(true)
+    reader.setConflictDecisionOpen(false)
+    expect(reader.view()).toMatchObject({
+      kind: 'visible',
+      text: 'newer remote',
+      revision: 2,
+    })
     expect(reader.hasUnresolvedText()).toBe(false)
     input.dispose()
   } finally {
@@ -72,7 +100,11 @@ it('Discard restores the saved base and advances the accepted revision', async (
     if (!input) throw new Error('expected input owner')
     input.accept(0, 'local draft')
     expect(reader.discardVisibleDraft()).toBe(true)
-    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'base', revision: 2 })
+    expect(reader.view()).toMatchObject({
+      kind: 'visible',
+      text: 'base',
+      revision: 2,
+    })
     expect(reader.hasUnresolvedText()).toBe(false)
     input.dispose()
   } finally {

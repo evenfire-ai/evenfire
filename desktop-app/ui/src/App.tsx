@@ -213,7 +213,10 @@ const SANDBOX_UI_DEEP_LINK_CLOSE_RETRY_MESSAGE =
 const ACTIVE_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab' }
 // Closing a tab launches the app tab its commit activated, never one that was
 // already active (a failed one must wait for an explicit gesture).
-const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab', onlyIfActivated: true }
+const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = {
+  kind: 'activeTab',
+  onlyIfActivated: true,
+}
 
 function hasBlockingDesktopDialog(): boolean {
   return Boolean(
@@ -348,7 +351,10 @@ export function App() {
   const editorSignalsRevisionRef = React.useRef(0)
   const editorAuthorityRevisionRef = React.useRef({ key: '', revision: 0 })
   const editorAttributionRevisionRef = React.useRef({ key: '', revision: 0 })
-  const editorLiveStateRef = React.useRef({ vm, workspaceTabs: vm.workspaceTabs })
+  const editorLiveStateRef = React.useRef({
+    vm,
+    workspaceTabs: vm.workspaceTabs,
+  })
   editorLiveStateRef.current = { vm, workspaceTabs: vm.workspaceTabs }
   // Electron never fires `visibilitychange` on OS-window switching; bridge
   // DOM focus/blur so focus-aware query revalidation actually runs.
@@ -481,7 +487,9 @@ export function App() {
           if (editorClosePromptRef.current?.promptId === promptId)
             editorClosePromptRef.current = null
           globalThis.reportError(
-            new Error('The editor close prompt could not be presented', { cause: error })
+            new Error('The editor close prompt could not be presented', {
+              cause: error,
+            })
           )
         }
       )
@@ -500,7 +508,9 @@ export function App() {
       editorClosePromptRef.current = null
       void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
         globalThis.reportError(
-          new Error('The editor close prompt could not be canceled', { cause: error })
+          new Error('The editor close prompt could not be canceled', {
+            cause: error,
+          })
         )
       })
     })
@@ -515,7 +525,9 @@ export function App() {
       if (pending)
         void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
           globalThis.reportError(
-            new Error('The editor close prompt could not be canceled', { cause: error })
+            new Error('The editor close prompt could not be canceled', {
+              cause: error,
+            })
           )
         })
     },
@@ -743,7 +755,10 @@ export function App() {
         waiter?.resolve('failed')
       },
       onOwnerRefreshError: event =>
-        setEmbedRefreshError({ launchId: event.launchId, message: event.message }),
+        setEmbedRefreshError({
+          launchId: event.launchId,
+          message: event.message,
+        }),
       // The machine already drops recoveries of a launch that lost the embed;
       // matching the launch here keeps one from ever clearing another's error.
       onOwnerRefreshRecovered: event =>
@@ -802,7 +817,12 @@ export function App() {
   if (embedLifetimeRef.current === null) {
     let resolveUnmounted: () => void = () => {}
     const unmounted = new Promise<void>(resolve => (resolveUnmounted = resolve))
-    embedLifetimeRef.current = { mounts: 0, disposed: false, unmounted, resolveUnmounted }
+    embedLifetimeRef.current = {
+      mounts: 0,
+      disposed: false,
+      unmounted,
+      resolveUnmounted,
+    }
   }
   React.useEffect(() => {
     const lifetime = embedLifetimeRef.current!
@@ -957,7 +977,10 @@ export function App() {
   // session) where the old one stood. It never comes from a re-click, which
   // leaves a live view alone.
   const relaunchActiveApp = React.useCallback(() => {
-    activateAndLaunch(state => state, undefined, { kind: 'activeTab', replace: true })
+    activateAndLaunch(state => state, undefined, {
+      kind: 'activeTab',
+      replace: true,
+    })
   }, [activateAndLaunch])
 
   // Refresh reloads a mounted view in place, so the app keeps its session
@@ -1020,7 +1043,11 @@ export function App() {
                   keepNavItem: true,
                   ...navigationIntentOption,
                 }
-              : { selectLatest: false, keepNavItem: true, ...navigationIntentOption }
+              : {
+                  selectLatest: false,
+                  keepNavItem: true,
+                  ...navigationIntentOption,
+                }
           )
         }
         return
@@ -1037,7 +1064,12 @@ export function App() {
         vm.handleSelectChatAgent(
           agentRef,
           chatId
-            ? { chatId, title: tab.title, selectLatest: false, ...navigationIntentOption }
+            ? {
+                chatId,
+                title: tab.title,
+                selectLatest: false,
+                ...navigationIntentOption,
+              }
             : { selectLatest: false, ...navigationIntentOption }
         )
       } else {
@@ -1535,7 +1567,12 @@ export function App() {
   const handleSelectChatAgentWithTabs = React.useCallback(
     (
       agentName: string,
-      options: { selectLatest?: boolean; chatId?: string; isRemote?: boolean; title?: string } = {}
+      options: {
+        selectLatest?: boolean
+        chatId?: string
+        isRemote?: boolean
+        title?: string
+      } = {}
     ) => {
       // The controller's handleSelectChatAgent owns the tab store now (it
       // activates the matching chat tab so `navItem` derives to `chat` in the
@@ -1764,7 +1801,10 @@ export function App() {
     path: null,
   })
   if (filesSeedRef.current.id !== activeFilesTabId) {
-    filesSeedRef.current = { id: activeFilesTabId, path: activeFilesTab?.files?.path ?? null }
+    filesSeedRef.current = {
+      id: activeFilesTabId,
+      path: activeFilesTab?.files?.path ?? null,
+    }
   }
   const filesSeedPath = filesSeedRef.current.path
   // Keep browser updates tied to the files tab and navigation intent that own
@@ -2086,7 +2126,10 @@ export function App() {
         { kind: 'file', uri: activeWatchedPreviewUri },
         { kind: 'file', uri: pluginGfsPreview?.gfsUri },
         { kind: activeFilesLocationKind, uri: activeFilesLocationUri },
-        ...sidebarWatchedFolderUris.map(uri => ({ kind: 'dir' as const, uri })),
+        ...sidebarWatchedFolderUris.map(uri => ({
+          kind: 'dir' as const,
+          uri,
+        })),
       ]),
     [
       activeFilesLocationKind,
@@ -2161,7 +2204,10 @@ export function App() {
     [vm.addSuggestedFileReference, vm.addSuggestedLocationReference, vm.pushToast]
   )
   const tabReferenceSuggestionValue = React.useMemo<TabReferenceSuggestionValue>(
-    () => ({ candidate: tabReferenceSuggestion.candidate, accept: acceptTabReference }),
+    () => ({
+      candidate: tabReferenceSuggestion.candidate,
+      accept: acceptTabReference,
+    }),
     [acceptTabReference, tabReferenceSuggestion.candidate]
   )
 
@@ -2328,9 +2374,8 @@ export function App() {
     const current = () => isEditorTabCurrent(entry, binding)
     const save = (intent?: 'ordinary' | 'recovery') =>
       startEditorSave(entry, binding, intent ?? 'ordinary')
-    const resolveConflict = () => {
-      const receipt = entry.value.reader.captureConflictDecision(editorAuthorityRevision)
-      if (!receipt || !entry.value.reader.continueObserved(receipt, current)) return
+    const resolveConflict = (receipt: object) => {
+      if (!entry.value.reader.continueObserved(receipt, current)) return
     }
     const presented = editorPresentationMount.present(
       editorPresentationHostRef.current,
@@ -2916,7 +2961,12 @@ export function App() {
     ): LaunchId | null => {
       const tabId = nextChatTabId()
       return activateAndLaunch(
-        state => openAppTab(state, { id: tabId, appRef: app.appRef, title: app.label }),
+        state =>
+          openAppTab(state, {
+            id: tabId,
+            appRef: app.appRef,
+            title: app.label,
+          }),
         () => seedLaunchConversation(conversationOrigin),
         { kind: 'newTab', tabId, app }
       )
@@ -4898,7 +4948,7 @@ export function App() {
         <>
           <p>
             You are signed in to the REST API host{' '}
-            <strong>{pendingSwitchCurrentHost || 'unknown'}</strong>. The Profile UI link requests{' '}
+            <strong>{pendingSwitchCurrentHost || 'unknown'}</strong>. The Profile UI link requests
             the REST API host <strong>{pendingSwitchTargetHost || 'unknown'}</strong>. Switching
             will sign you out and interrupt activity in the current environment.
           </p>

@@ -43,6 +43,14 @@ const flush = async () => {
   await Promise.resolve()
 }
 
+function captureOpenConflictDecision(
+  owner: EditorEntryReadOwner,
+  interactionRevision: () => number
+) {
+  owner.setConflictDecisionOpen(true)
+  return owner.captureConflictDecision(interactionRevision)
+}
+
 describe('entry read ownership', () => {
   it('keeps a delivery received during a held read and starts a strictly later follow-on', async () => {
     const first = deferred<EditorReadResult>()
@@ -65,7 +73,11 @@ describe('entry read ownership', () => {
     expect(read).toHaveBeenCalledTimes(2)
     second.resolve(content('two', 2))
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'one', verifiedFloor: 2 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'one',
+      verifiedFloor: 2,
+    })
   })
 
   it('a repeated expiry fences an in-flight recovery proof and a later fresh proof can reveal', async () => {
@@ -97,7 +109,11 @@ describe('entry read ownership', () => {
     owner.start()
     fresh.resolve(content('private', 3))
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'private', verifiedFloor: 3 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'private',
+      verifiedFloor: 3,
+    })
   })
 
   it('a stale old owner cannot clear or publish into a newer read', async () => {
@@ -796,7 +812,10 @@ it('keeps a detached draft private through purge and requires fresh proof on rea
   entry = admitReader(documentOwner, 'entry', entry).value.reader
   entry.start()
   await flush()
-  expect(entry.view()).toMatchObject({ kind: 'visible', text: 'private draft' })
+  expect(entry.view()).toMatchObject({
+    kind: 'visible',
+    text: 'private draft',
+  })
   entry.detach()
   expect(documentOwner.purgeReadEntries(workspaceId)).toBe(true)
   expect(entry.view()).toEqual({ kind: 'concealed' })
@@ -805,7 +824,11 @@ it('keeps a detached draft private through purge and requires fresh proof on rea
   expect(entry.view()).toEqual({ kind: 'concealed' })
   entry.start()
   await flush()
-  expect(entry.view()).toMatchObject({ kind: 'visible', text: 'private draft', verifiedFloor: 2 })
+  expect(entry.view()).toMatchObject({
+    kind: 'visible',
+    text: 'private draft',
+    verifiedFloor: 2,
+  })
   expect(read).toHaveBeenCalledTimes(2)
   documentOwner.destroy()
 })
@@ -832,7 +855,10 @@ it('retains accepted dirty input privately across expiry and requires a fresh re
   )
   expect(input).not.toBeNull()
   expect(input!.accept(0, 'accepted work')).toBe(true)
-  expect(owner.view()).toMatchObject({ kind: 'visible', text: 'accepted work' })
+  expect(owner.view()).toMatchObject({
+    kind: 'visible',
+    text: 'accepted work',
+  })
   owner.conceal()
   expect(owner.view()).toEqual({ kind: 'concealed' })
   expect(input!.accept(1, 'obsolete input')).toBe(false)
@@ -840,7 +866,11 @@ it('retains accepted dirty input privately across expiry and requires a fresh re
   expect(owner.view()).toEqual({ kind: 'concealed' })
   recovery.resolve(content('base', 2))
   await flush()
-  expect(owner.view()).toMatchObject({ kind: 'visible', text: 'accepted work', verifiedFloor: 2 })
+  expect(owner.view()).toMatchObject({
+    kind: 'visible',
+    text: 'accepted work',
+    verifiedFloor: 2,
+  })
 })
 
 it('blocks ordinary editing and Save after write denial, then clears only on current attributed recovery success', async () => {
@@ -866,7 +896,10 @@ it('blocks ordinary editing and Save after write denial, then clears only on cur
     )!
     expect(input.accept(0, 'accepted draft')).toBe(true)
     expect(owner.restrictWrite()).toBe(true)
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(input.accept(1, 'rejected replacement')).toBe(false)
     const options = {
       canSave: () => true,
@@ -881,7 +914,10 @@ it('blocks ordinary editing and Save after write denial, then clears only on cur
     expect(owner.startSave({ ...options, intent: 'recovery' })).toBe('started')
     expect(send).toHaveBeenCalledOnce()
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: false, sequence: 1 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: false,
+      sequence: 1,
+    })
     expect(owner.view()).toMatchObject({
       kind: 'visible',
       text: 'accepted draft',
@@ -947,7 +983,10 @@ it('keeps an ordinary Save admitted before a later write restriction as one atte
     expect(delivered).toBe(true)
     expect(send).toHaveBeenCalledOnce()
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(owner.view()).toMatchObject({
       kind: 'visible',
       text: 'accepted draft',
@@ -959,7 +998,11 @@ it('keeps an ordinary Save admitted before a later write restriction as one atte
 })
 
 it('requires the current risk acknowledgement to discard an active Save and fences its late result', async () => {
-  const result = deferred<{ kind: 'saved'; version: number; authorityTupleCurrent: true }>()
+  const result = deferred<{
+    kind: 'saved'
+    version: number
+    authorityTupleCurrent: true
+  }>()
   const owner = new EditorEntryReadOwner({
     read: async () => content('base', 1),
     isCurrent: () => true,
@@ -990,17 +1033,31 @@ it('requires the current risk acknowledgement to discard an active Save and fenc
     const risk = owner.captureSaveRisk()
     expect(risk.requiresWarning).toBe(true)
     expect(
-      owner.discardVisibleDraft({ riskRevision: risk.revision, warningAcknowledged: false })
+      owner.discardVisibleDraft({
+        riskRevision: risk.revision,
+        warningAcknowledged: false,
+      })
     ).toBe(false)
     expect(
-      owner.discardVisibleDraft({ riskRevision: risk.revision, warningAcknowledged: true })
+      owner.discardVisibleDraft({
+        riskRevision: risk.revision,
+        warningAcknowledged: true,
+      })
     ).toBe(true)
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'base', verifiedFloor: 1 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'base',
+      verifiedFloor: 1,
+    })
     expect(owner.hasActiveSave()).toBe(false)
     expect(owner.mayStillChange()).toBe(true)
     result.resolve({ kind: 'saved', version: 2, authorityTupleCurrent: true })
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'base', verifiedFloor: 1 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'base',
+      verifiedFloor: 1,
+    })
     expect(owner.saveResult()).toEqual({ kind: 'unknown' })
   } finally {
     owner.dispose()
@@ -1041,9 +1098,15 @@ it('rejects a close-risk acknowledgement after an uncertain result advances its 
     await flush()
     expect(owner.captureSaveRisk().revision).toBeGreaterThan(stale.revision)
     expect(
-      owner.discardVisibleDraft({ riskRevision: stale.revision, warningAcknowledged: true })
+      owner.discardVisibleDraft({
+        riskRevision: stale.revision,
+        warningAcknowledged: true,
+      })
     ).toBe(false)
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'accepted draft',
+    })
   } finally {
     owner.dispose()
   }
@@ -1079,14 +1142,20 @@ it.each([
       })
     ).toBe('started')
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
   } finally {
     owner.dispose()
   }
 })
 
 it('retains an oversized local draft, blocks its Save, and allows a corrected snapshot', async () => {
-  const send = vi.fn(async (_snapshot: unknown) => ({ kind: 'saved' as const, version: 2 }))
+  const send = vi.fn(async (_snapshot: unknown) => ({
+    kind: 'saved' as const,
+    version: 2,
+  }))
   const owner = new EditorEntryReadOwner({
     read: async () => content('base', 1),
     isCurrent: () => true,
@@ -1104,8 +1173,15 @@ it('retains an oversized local draft, blocks its Save, and allows a corrected sn
     )!
     const oversized = 'x'.repeat(2 * 1024 * 1024 + 1)
     expect(input.accept(0, oversized)).toBe(true)
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: oversized, revision: 1 })
-    expect(owner.draftDiagnosis()).toEqual({ revision: 1, kind: 'content_too_large' })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: oversized,
+      revision: 1,
+    })
+    expect(owner.draftDiagnosis()).toEqual({
+      revision: 1,
+      kind: 'content_too_large',
+    })
     expect(owner.hasUnresolvedText()).toBe(true)
     const options = {
       canSave: () => true,
@@ -1132,7 +1208,10 @@ it('retains an oversized local draft, blocks its Save, and allows a corrected sn
     expect(owner.draftDiagnosis()).toEqual({ revision: 2, kind: 'valid' })
     expect(owner.startSave(options)).toBe('started')
     expect(send).toHaveBeenCalledOnce()
-    expect(send.mock.calls[0]![0]).toMatchObject({ text: 'corrected', ifMatch: 1 })
+    expect(send.mock.calls[0]![0]).toMatchObject({
+      text: 'corrected',
+      ifMatch: 1,
+    })
     await flush()
   } finally {
     owner.dispose()
@@ -1140,13 +1219,21 @@ it('retains an oversized local draft, blocks its Save, and allows a corrected sn
 })
 
 it.each([
-  { text: 'é'.repeat(1024 * 1024 + 1), codec: { bom: false, newline: 'lf' as const } },
-  { text: '\n'.repeat(1024 * 1024), codec: { bom: true, newline: 'crlf' as const } },
+  {
+    text: 'é'.repeat(1024 * 1024 + 1),
+    codec: { bom: false, newline: 'lf' as const },
+  },
+  {
+    text: '\n'.repeat(1024 * 1024),
+    codec: { bom: true, newline: 'crlf' as const },
+  },
   { text: 'incomplete\ud800', codec: { bom: false, newline: 'lf' as const } },
 ])('retains an unencodable local snapshot and never sends it', async ({ text, codec }) => {
   const initial = content('base', 1)
   if (initial.kind !== 'content') throw new Error('expected content fixture')
-  const send = vi.fn(async (_snapshot: unknown) => ({ kind: 'unknown' as const }))
+  const send = vi.fn(async (_snapshot: unknown) => ({
+    kind: 'unknown' as const,
+  }))
   const owner = new EditorEntryReadOwner({
     read: async () => ({ ...initial, codec }),
     isCurrent: () => true,
@@ -1187,7 +1274,9 @@ it.each([
 it('permits an exactly two MiB encoded snapshot including BOM and CRLF expansion', async () => {
   const initial = content('base', 1)
   if (initial.kind !== 'content') throw new Error('expected content fixture')
-  const send = vi.fn(async (_snapshot: unknown) => ({ kind: 'unknown' as const }))
+  const send = vi.fn(async (_snapshot: unknown) => ({
+    kind: 'unknown' as const,
+  }))
   const owner = new EditorEntryReadOwner({
     read: async () => ({ ...initial, codec: { bom: true, newline: 'crlf' } }),
     isCurrent: () => true,
@@ -1251,7 +1340,10 @@ it('uses the codec size-first diagnosis for a too-long draft that also has an un
         )!
         .accept(0, 'x'.repeat(2 * 1024 * 1024) + '\ud800')
     ).toBe(true)
-    expect(owner.draftDiagnosis()).toEqual({ revision: 1, kind: 'content_too_large' })
+    expect(owner.draftDiagnosis()).toEqual({
+      revision: 1,
+      kind: 'content_too_large',
+    })
   } finally {
     owner.dispose()
   }
@@ -3133,7 +3225,11 @@ it('keeps a successful Save outcome private while its entry is concealed', async
   expect(owner.saveResult()).toBeNull()
   owner.start()
   await flush()
-  expect(owner.view()).toMatchObject({ kind: 'visible', text: 'dirty', verifiedFloor: 1 })
+  expect(owner.view()).toMatchObject({
+    kind: 'visible',
+    text: 'dirty',
+    verifiedFloor: 1,
+  })
   expect(owner.saveResult()).toEqual({ kind: 'saved', version: 1 })
   expect(owner.hasUnresolvedText()).toBe(false)
   owner.dispose()
@@ -3905,7 +4001,9 @@ it('releases sent payload ownership after each unresolved timed-out attempt', as
     for (let i = 0; i < 2; i++) {
       expect(owner.startSave(options)).toBe('started')
       const attempt = (
-        owner as unknown as { activeSave: { snapshot: unknown; delivery: { finish: unknown } } }
+        owner as unknown as {
+          activeSave: { snapshot: unknown; delivery: { finish: unknown } }
+        }
       ).activeSave
       expect(attempt.snapshot).not.toBeNull()
       oldAttempts.push(attempt)
@@ -4079,9 +4177,18 @@ it('keeps write restriction through a dirty conflict Reload and sends no conditi
     const view = owner.view()
     if (view.kind !== 'visible') throw new Error('expected visible conflict')
     expect(owner.conflictObservation()).toEqual({ text: 'remote', version: 2 })
-    expect(owner.reloadObservedVersion(2, view.revision, () => true)).toBe(true)
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'remote', verifiedFloor: 2 })
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    const receipt = captureOpenConflictDecision(owner, () => 0)
+    expect(receipt).not.toBeNull()
+    expect(owner.reloadObservedDecision(receipt!, () => true)).toBe(true)
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'remote',
+      verifiedFloor: 2,
+    })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(read).toHaveBeenCalledTimes(2)
     expect(send).not.toHaveBeenCalled()
   } finally {
@@ -4114,13 +4221,29 @@ it('keeps write restriction through clean Reload and equal-byte reconciliation',
     if (view.kind !== 'visible') throw new Error('expected visible observation')
     const observed = owner.conflictObservation()
     expect(observed).toEqual({ text: 'remote', version: 2 })
-    expect(owner.reloadObservedVersion(observed!.version, view.revision, () => true)).toBe(true)
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'remote', verifiedFloor: 2 })
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    const receipt = captureOpenConflictDecision(owner, () => 0)
+    expect(receipt).not.toBeNull()
+    expect(owner.reloadObservedDecision(receipt!, () => true)).toBe(true)
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'remote',
+      verifiedFloor: 2,
+    })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(owner.startReload()).toBe('started')
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'remote', verifiedFloor: 3 })
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'remote',
+      verifiedFloor: 3,
+    })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(send).not.toHaveBeenCalled()
   } finally {
     owner.dispose()
@@ -4155,12 +4278,19 @@ it('keeps write restriction through exact Continue consent', async () => {
     expect(owner.restrictWrite()).toBe(true)
     expect(owner.startReload()).toBe('started')
     await flush()
-    const receipt = owner.captureConflictDecision(() => 7)
+    const receipt = captureOpenConflictDecision(owner, () => 7)
     expect(receipt).not.toBeNull()
     expect(owner.continueObserved(receipt!, () => true)).toBe(true)
     expect(owner.hasConflictChoice()).toBe(true)
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(send).not.toHaveBeenCalled()
   } finally {
     owner.dispose()
@@ -4203,7 +4333,10 @@ it('does not admit a Reload read while a recovery Save is active', async () => {
     expect(owner.hasActiveSave()).toBe(true)
     pendingSave.resolve({ kind: 'refused' })
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     expect(owner.startReload()).toBe('started')
     await flush()
     expect(read).toHaveBeenCalledTimes(2)
@@ -4211,6 +4344,255 @@ it('does not admit a Reload read while a recovery Save is active', async () => {
     owner.dispose()
   }
 })
+
+it.each(['continue', 'reload'] as const)(
+  'rejects a captured %s decision after its displayed dialog closes',
+  async action => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(content('base', 1))
+      .mockResolvedValueOnce(content('server', 2))
+    const owner = new EditorEntryReadOwner({
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    })
+    try {
+      owner.start()
+      await flush()
+      expect(
+        owner
+          .attachInput(
+            () => true,
+            () => 0
+          )!
+          .accept(0, 'local draft')
+      ).toBe(true)
+      owner.startReload()
+      await flush()
+      const staleReceipt = captureOpenConflictDecision(owner, () => 0)!
+      expect(staleReceipt).toBeTruthy()
+      owner.setConflictDecisionOpen(false)
+      const staleAccepted =
+        action === 'continue'
+          ? owner.continueObserved(staleReceipt, () => true)
+          : owner.reloadObservedDecision(staleReceipt, () => true)
+      expect(staleAccepted).toBe(false)
+      expect(owner.hasConflictChoice()).toBe(false)
+      expect(owner.view()).toMatchObject({ text: 'local draft', revision: 1 })
+
+      const currentReceipt = captureOpenConflictDecision(owner, () => 0)!
+      expect(currentReceipt).toBeTruthy()
+      const currentAccepted =
+        action === 'continue'
+          ? owner.continueObserved(currentReceipt, () => true)
+          : owner.reloadObservedDecision(currentReceipt, () => true)
+      expect(currentAccepted).toBe(true)
+      if (action === 'continue') expect(owner.hasConflictChoice()).toBe(true)
+      else expect(owner.view()).toMatchObject({ text: 'server', verifiedFloor: 2 })
+    } finally {
+      owner.dispose()
+    }
+  }
+)
+
+it.each(['continue', 'reload'] as const)(
+  'rejects a captured %s decision while an active Save owns the entry',
+  async action => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(content('base', 1))
+      .mockResolvedValueOnce(content('server', 2))
+    const owner = new EditorEntryReadOwner({
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    })
+    try {
+      owner.start()
+      await flush()
+      const input = owner.attachInput(
+        () => true,
+        () => 0
+      )!
+      expect(input.accept(0, 'local draft')).toBe(true)
+      expect(owner.startReload()).toBe('started')
+      await flush()
+      const receipt = captureOpenConflictDecision(owner, () => 0)!
+      expect(receipt).toBeTruthy()
+      const state = owner as unknown as {
+        activeSaveValue: {
+          token: symbol
+          timer: null
+          snapshot: null
+          delivery: { finish: null }
+          invoked: false
+          acknowledged: false
+        } | null
+      }
+      state.activeSaveValue = {
+        token: Symbol('active Save test owner'),
+        timer: null,
+        snapshot: null,
+        delivery: { finish: null },
+        invoked: false,
+        acknowledged: false,
+      }
+      expect(owner.hasActiveSave()).toBe(true)
+      const accepted =
+        action === 'continue'
+          ? owner.continueObserved(receipt, () => true)
+          : owner.reloadObservedDecision(receipt, () => true)
+      expect(accepted).toBe(false)
+      expect(owner.view()).toMatchObject({ text: 'local draft', revision: 1 })
+      expect(owner.hasConflictChoice()).toBe(false)
+      state.activeSaveValue = null
+    } finally {
+      owner.dispose()
+    }
+  }
+)
+
+it.each(['verified floor', 'detached entry', 'current decision callback'] as const)(
+  'rejects a captured Reload when only the %s guard changes',
+  async changedGuard => {
+    let entryCurrent = true
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(content('base', 1))
+      .mockResolvedValueOnce(content('server', 2))
+    const owner = new EditorEntryReadOwner({
+      read,
+      isCurrent: () => entryCurrent,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    })
+    try {
+      owner.start()
+      await flush()
+      expect(
+        owner
+          .attachInput(
+            () => true,
+            () => 0
+          )!
+          .accept(0, 'local draft')
+      ).toBe(true)
+      owner.startReload()
+      await flush()
+      const receipt = captureOpenConflictDecision(owner, () => 0)!
+      expect(receipt).toBeTruthy()
+
+      let currentDecision = true
+      if (changedGuard === 'verified floor') {
+        const state = owner as unknown as { draft: { verifiedFloor: number } }
+        state.draft.verifiedFloor = 3
+      } else if (changedGuard === 'detached entry') {
+        const state = owner as unknown as { attached: boolean }
+        state.attached = false
+      } else {
+        currentDecision = false
+      }
+      expect(owner.reloadObservedDecision(receipt, () => currentDecision)).toBe(false)
+      expect(owner.hasConflictChoice()).toBe(false)
+      expect(owner.view()).toMatchObject({ text: 'local draft', revision: 1 })
+    } finally {
+      owner.dispose()
+    }
+  }
+)
+
+it('rejects Reload when only the displayed observation bytes change at the same version', async () => {
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(content('base', 1))
+    .mockResolvedValueOnce(content('server', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  try {
+    owner.start()
+    await flush()
+    expect(
+      owner
+        .attachInput(
+          () => true,
+          () => 0
+        )!
+        .accept(0, 'local draft')
+    ).toBe(true)
+    owner.startReload()
+    await flush()
+    const receipt = captureOpenConflictDecision(owner, () => 0)!
+    expect(receipt).toBeTruthy()
+    const state = owner as unknown as { draft: { observation: { text: string; version: number } } }
+    state.draft.observation.text = 'replacement bytes at version 2'
+    expect(state.draft.observation.version).toBe(2)
+    expect(owner.reloadObservedDecision(receipt, () => true)).toBe(false)
+    expect(owner.view()).toMatchObject({ text: 'local draft', revision: 1 })
+  } finally {
+    owner.dispose()
+  }
+})
+
+it.each(['continue', 'reload'] as const)(
+  'rejects a captured %s decision when only the draft revision advances',
+  async action => {
+    const read = vi
+      .fn()
+      .mockResolvedValueOnce(content('base', 1))
+      .mockResolvedValueOnce(content('server', 2))
+    const owner = new EditorEntryReadOwner({
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    })
+    try {
+      owner.start()
+      await flush()
+      expect(
+        owner
+          .attachInput(
+            () => true,
+            () => 0
+          )!
+          .accept(0, 'local draft')
+      ).toBe(true)
+      owner.startReload()
+      await flush()
+      const receipt = captureOpenConflictDecision(owner, () => 0)!
+      expect(receipt).toBeTruthy()
+      const state = owner as unknown as { draft: { revision: number; text: string } }
+      state.draft.revision += 1
+      expect(state.draft.text).toBe('local draft')
+      const accepted =
+        action === 'continue'
+          ? owner.continueObserved(receipt, () => true)
+          : owner.reloadObservedDecision(receipt, () => true)
+      expect(accepted).toBe(false)
+      expect(owner.hasConflictChoice()).toBe(false)
+      expect(owner.view()).toMatchObject({ text: 'local draft', revision: 2 })
+    } finally {
+      owner.dispose()
+    }
+  }
+)
 
 it('retires an earlier Reload publication when a recovery Save is admitted', async () => {
   const pendingRead = deferred<EditorReadResult>()
@@ -4257,11 +4639,22 @@ it('retires an earlier Reload publication when a recovery Save is admitted', asy
       })
     ).toBe('started')
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: false, sequence: 1 })
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: false,
+      sequence: 1,
+    })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
     pendingRead.resolve(content('later Reload', 3))
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
     expect(send).toHaveBeenCalledOnce()
     expect(sentSnapshot).toMatchObject({ text: 'local draft', ifMatch: 1 })
   } finally {
@@ -4305,15 +4698,30 @@ it('retires a Reload that joined an existing observation when a recovery Save is
         canAttribute: () => true,
         attributionRevision: () => 0,
         budgetMs: 300_000,
-        send: async () => ({ kind: 'saved' as const, version: 2, authorityTupleCurrent: true }),
+        send: async () => ({
+          kind: 'saved' as const,
+          version: 2,
+          authorityTupleCurrent: true,
+        }),
       })
     ).toBe('started')
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: false, sequence: 1 })
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: false,
+      sequence: 1,
+    })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
     pendingRead.resolve(content('later observation', 3))
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
   } finally {
     owner.dispose()
   }
@@ -4361,7 +4769,10 @@ it('still applies read denial from a superseded Reload instead of keeping protec
     pendingRead.resolve({ kind: 'failure', reason: 'denied' })
     await flush()
     expect(owner.view()).toEqual({ kind: 'concealed' })
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
     pendingSave.resolve({ kind: 'refused' })
     await flush()
   } finally {
@@ -4404,15 +4815,30 @@ it('ignores a superseded Reload format failure after a recovery Save', async () 
         canAttribute: () => true,
         attributionRevision: () => 0,
         budgetMs: 300_000,
-        send: async () => ({ kind: 'saved' as const, version: 2, authorityTupleCurrent: true }),
+        send: async () => ({
+          kind: 'saved' as const,
+          version: 2,
+          authorityTupleCurrent: true,
+        }),
       })
     ).toBe('started')
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: false, sequence: 1 })
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: false,
+      sequence: 1,
+    })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
     pendingRead.resolve({ kind: 'failure', reason: 'unsupported_type' })
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
     expect(
       owner.attachInput(
         () => true,
@@ -4466,8 +4892,15 @@ it('does not apply a superseded Reload after a denied recovery Save', async () =
     expect(owner.saveResult()).toEqual({ kind: 'refused' })
     pendingRead.resolve(content('later Reload', 3))
     await flush()
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 1 })
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 1 })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 1,
+    })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 1,
+    })
   } finally {
     owner.dispose()
   }
@@ -4507,10 +4940,21 @@ it('keeps a newer write denial active when an earlier recovery Save succeeds', a
       })
     ).toBe('started')
     expect(owner.restrictWrite()).toBe(true)
-    pendingSave.resolve({ kind: 'saved', version: 2, authorityTupleCurrent: true })
+    pendingSave.resolve({
+      kind: 'saved',
+      version: 2,
+      authorityTupleCurrent: true,
+    })
     await flush()
-    expect(owner.writeRestrictionState()).toEqual({ active: true, sequence: 2 })
-    expect(owner.view()).toMatchObject({ kind: 'visible', text: 'local draft', verifiedFloor: 2 })
+    expect(owner.writeRestrictionState()).toEqual({
+      active: true,
+      sequence: 2,
+    })
+    expect(owner.view()).toMatchObject({
+      kind: 'visible',
+      text: 'local draft',
+      verifiedFloor: 2,
+    })
   } finally {
     owner.dispose()
   }

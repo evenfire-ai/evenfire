@@ -3,6 +3,7 @@ import { MAX_EDITOR_BYTES } from '../../../../src/gfs/editorPolicy'
 import { EditorTextError, encodeEditorText } from '../../../../src/gfs/editorTextCodec'
 import { EditorChoiceOwner } from './choice'
 import {
+  type CoherentDraftContent,
   type Draft,
   createDraft,
   editDraft,
@@ -37,7 +38,10 @@ export type EditorEntryReadDependencies = {
   canExpose: () => boolean
   /** Optional additional producer-backed change fence; it supplies no access grant.
    * Cleanup returns false if it observes an invalidating change of its own source. */
-  captureDisplayFence?: () => { current: () => boolean; release: () => boolean | void }
+  captureDisplayFence?: () => {
+    current: () => boolean
+    release: () => boolean | void
+  }
   /** Check exact entry/resource and applicable content before accepting any bytes. */
   accepts: (result: ContentResult) => boolean
   onSessionExpired: () => void
@@ -113,6 +117,9 @@ export class EditorEntryReadOwner {
   private conflictReceipts = new WeakMap<
     object,
     {
+      base: CoherentDraftContent
+      observation: CoherentDraftContent
+      draftText: string
       observationVersion: number
       observationRevision: number
       revision: number
@@ -134,7 +141,10 @@ export class EditorEntryReadOwner {
   private proof = 0
   private inputToken: symbol | null = null
   private inputSequence = 0
-  private composition: { readonly token: symbol; readonly input: symbol } | null = null
+  private composition: {
+    readonly token: symbol
+    readonly input: symbol
+  } | null = null
   private compositionSelection: {
     readonly token: symbol
     readonly selection: EditorCompositionSelection
@@ -173,8 +183,10 @@ export class EditorEntryReadOwner {
   private retryCount = 0
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null
-  private previewBinding: { canActivate: () => boolean; interactionRevision: () => number } | null =
-    null
+  private previewBinding: {
+    canActivate: () => boolean
+    interactionRevision: () => number
+  } | null = null
   private readonly preview = new EditorPreviewActivation(
     () => this.view(),
     () =>
@@ -350,39 +362,18 @@ export class EditorEntryReadOwner {
     this.changed()
   }
 
-  /** Replace local text only after a deliberate, exact choice of the displayed observation. */
-  reloadObservedVersion(version: number, revision: number, current: () => boolean): boolean {
-    const draft = this.draft
-    const observation = draft?.observation
-    const valid = () =>
-      Boolean(
-        draft &&
-        observation &&
-        this.draft === draft &&
-        draft.observation === observation &&
-        this.observationCurrent &&
-        observation.version === version &&
-        draft.revision === revision &&
-        observation.version === draft.verifiedFloor &&
-        observation.version >= draft.base.version &&
-        !this.composition &&
-        !this.activeSave &&
-        !this.sourceRestriction &&
-        !this.disposed &&
-        this.attached &&
-        this.view().kind === 'visible' &&
-        current()
-      )
-    if (!valid() || !valid()) return false
-    const choice = this.choices.peek(draft!)
-    if (choice && !this.choices.revoke(choice)) return false
-    if (!Number.isSafeInteger(revision + 1) || !valid()) return false
+  /** Replace local text only for the exact still-current displayed conflict decision. */
+  reloadObservedDecision(receipt: object, decisionCurrent: () => boolean): boolean {
+    const accepted = this.consumeConflictDecision(receipt, decisionCurrent)
+    if (!accepted) return false
+    const { draft, observation } = accepted
+    if (!Number.isSafeInteger(draft.revision + 1)) return false
     this.setDraft({
-      text: observation!.text,
-      revision: revision + 1,
-      base: { ...observation!, codec: { ...observation!.codec } },
+      text: observation.text,
+      revision: draft.revision + 1,
+      base: { ...observation, codec: { ...observation.codec } },
       observation: null,
-      verifiedFloor: observation!.version,
+      verifiedFloor: observation.version,
     })
     this.rejectedSaveBasis = null
     this.lastSaveResult = null
@@ -437,7 +428,11 @@ export class EditorEntryReadOwner {
     const choice = this.choices.peek(draft)
     if (choice && !this.choices.revoke(choice)) return false
     if (!Number.isSafeInteger(draft.revision + 1)) return false
-    this.setDraft({ ...draft, text: draft.base.text, revision: draft.revision + 1 })
+    this.setDraft({
+      ...draft,
+      text: draft.base.text,
+      revision: draft.revision + 1,
+    })
     this.changed()
     return true
   }
@@ -445,7 +440,13 @@ export class EditorEntryReadOwner {
   /** Protected projection: the label belongs to the same current coherent read. */
   presentation():
     | { kind: 'concealed' }
-    | { kind: 'visible'; name: string; text: string; revision: number; verifiedFloor: number } {
+    | {
+        kind: 'visible'
+        name: string
+        text: string
+        revision: number
+        verifiedFloor: number
+      } {
     const name = this.coherentName
     const draft = this.draft
     const proof = this.proof
@@ -496,7 +497,10 @@ export class EditorEntryReadOwner {
   }
 
   writeRestrictionState(): Readonly<{ active: boolean; sequence: number }> {
-    return { active: this.writeRestrictionActive, sequence: this.writeRestrictionSequence }
+    return {
+      active: this.writeRestrictionActive,
+      sequence: this.writeRestrictionSequence,
+    }
   }
 
   /** Consume one current applicable denial before any React notification can run. */
@@ -764,11 +768,13 @@ export class EditorEntryReadOwner {
       this.sourceRestriction ||
       !this.attached ||
       this.disposed ||
+      !this.conflictDecisionOpen ||
       sameEditorBytes(draft.base, draft.observation) ||
       this.view().kind !== 'visible' ||
       this.draft !== draft ||
       this.proof !== proof ||
       this.inputSequence !== input ||
+      !this.deps.isCurrent() ||
       this.composition ||
       !this.observationCurrent ||
       this.activeSave ||
@@ -781,6 +787,12 @@ export class EditorEntryReadOwner {
       return null
     const receipt = Object.freeze({})
     this.conflictReceipts.set(receipt, {
+      base: { ...draft.base, codec: { ...draft.base.codec } },
+      observation: {
+        ...draft.observation,
+        codec: { ...draft.observation.codec },
+      },
+      draftText: draft.text,
       observationVersion: draft.observation.version,
       observationRevision: this.observationRevision,
       revision: draft.revision,
@@ -794,16 +806,33 @@ export class EditorEntryReadOwner {
 
   /** Record consent only for the exact still-current observation and deliberate interaction. */
   continueObserved(receipt: object, decisionCurrent: () => boolean): boolean {
+    const accepted = this.consumeConflictDecision(receipt, decisionCurrent)
+    if (!accepted) return false
+    const { draft, observation } = accepted
+    if (!this.choices.choose(draft, observation)) return false
+    this.changed()
+    return true
+  }
+
+  private consumeConflictDecision(
+    receipt: object,
+    decisionCurrent: () => boolean
+  ): { draft: Draft; observation: NonNullable<Draft['observation']> } | null {
     const captured = this.conflictReceipts.get(receipt)
     this.conflictReceipts.delete(receipt)
-    if (!captured) return false
+    if (!captured) return null
     const valid = () => {
       const draft = this.draft
       const observation = draft?.observation
       return Boolean(
         draft &&
         observation &&
+        draft.text === captured.draftText &&
+        sameEditorBytes(draft.base, captured.base) &&
+        draft.base.version === captured.base.version &&
+        sameEditorBytes(observation, captured.observation) &&
         this.observationCurrent &&
+        this.deps.isCurrent() &&
         !this.disposed &&
         this.attached &&
         !this.composition &&
@@ -815,6 +844,7 @@ export class EditorEntryReadOwner {
         !this.choices.peek(draft) &&
         observation.version === captured.observationVersion &&
         this.observationRevision === captured.observationRevision &&
+        this.conflictDecisionOpen &&
         draft.verifiedFloor === observation.version &&
         observation.version >= draft.base.version &&
         !sameEditorBytes(draft.base, observation) &&
@@ -830,11 +860,8 @@ export class EditorEntryReadOwner {
       this.view().kind !== 'visible' ||
       !valid()
     )
-      return false
-    const draft = this.draft!
-    if (!this.choices.choose(draft, draft.observation!)) return false
-    this.changed()
-    return true
+      return null
+    return { draft: this.draft!, observation: this.draft!.observation! }
   }
 
   /** Text-free prospective-risk flag; an uncertain earlier PUT may still commit. */
@@ -1449,12 +1476,19 @@ export class EditorEntryReadOwner {
     try {
       request = this.deps.read({ remainingMs, wallCutoffMs })
     } catch {
-      this.finish(owner, proof, deadline, { kind: 'failure', reason: 'inconclusive' })
+      this.finish(owner, proof, deadline, {
+        kind: 'failure',
+        reason: 'inconclusive',
+      })
       return
     }
     void request.then(
       result => this.finish(owner, proof, deadline, result),
-      () => this.finish(owner, proof, deadline, { kind: 'failure', reason: 'inconclusive' })
+      () =>
+        this.finish(owner, proof, deadline, {
+          kind: 'failure',
+          reason: 'inconclusive',
+        })
     )
   }
 
@@ -1561,7 +1595,11 @@ export class EditorEntryReadOwner {
         this.settle(owner)
         return
       }
-      const observation = { text: result.text, codec: result.codec, version: result.version }
+      const observation = {
+        text: result.text,
+        codec: result.codec,
+        version: result.version,
+      }
       const previousDraft = this.draft
       let next: Draft
       try {
@@ -1579,7 +1617,10 @@ export class EditorEntryReadOwner {
             observation.version > previousDraft.base.version &&
             sameEditorBytes(previousDraft.base, observation)
           ) {
-            next = { ...next, base: { ...observation, codec: { ...previousDraft.base.codec } } }
+            next = {
+              ...next,
+              base: { ...observation, codec: { ...previousDraft.base.codec } },
+            }
           }
         }
       } catch {

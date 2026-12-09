@@ -2,6 +2,11 @@ import { expect, it, vi } from 'vitest'
 import { EditorDocumentOwner } from './documentOwner'
 import { EditorEntryReadOwner } from './entry'
 
+function captureOpenDecision(owner: EditorEntryReadOwner, revision: () => number) {
+  owner.setConflictDecisionOpen(true)
+  return owner.captureConflictDecision(revision)
+}
+
 it.each([false, true])(
   'uses the exact chosen remote version for one explicit Save (local edit: %s)',
   async editAfterChoice => {
@@ -46,10 +51,10 @@ it.each([false, true])(
       await Promise.resolve()
       expect(owner.view()).toMatchObject({ text: 'base', revision: 0, verifiedFloor: 2 })
       expect(choice.continueObserved({}, () => true)).toBe(false)
-      const canceled = choice.captureConflictDecision(() => 0)!
+      const canceled = captureOpenDecision(owner, () => 0)!
       expect(choice.continueObserved(canceled, () => false)).toBe(false)
       expect(choice.continueObserved(canceled, () => true)).toBe(false)
-      const receipt = choice.captureConflictDecision(() => 0)
+      const receipt = captureOpenDecision(owner, () => 0)
       expect(receipt).not.toBeNull()
       expect(choice.continueObserved(receipt!, () => true)).toBe(true)
       expect(owner.hasUnresolvedText()).toBe(true)
@@ -114,11 +119,12 @@ it('rejects stale decisions and does not transfer a choice to a newer equal-text
     await Promise.resolve()
     await Promise.resolve()
     let interaction = 0
-    const stale = owner.captureConflictDecision(() => interaction)!
+    const stale = captureOpenDecision(owner, () => interaction)!
     interaction += 1
     expect(owner.continueObserved(stale, () => true)).toBe(false)
-    const receipt = owner.captureConflictDecision(() => interaction)!
+    const receipt = captureOpenDecision(owner, () => interaction)!
     expect(owner.continueObserved(receipt, () => true)).toBe(true)
+    owner.setConflictDecisionOpen(false)
     expect(owner.hasUnresolvedText()).toBe(true)
     owner.start()
     await Promise.resolve()
@@ -174,8 +180,9 @@ it('preserves a choice across an identical observation and blocks reuse after a 
     await Promise.resolve()
     await Promise.resolve()
     await Promise.resolve()
-    const receipt = owner.captureConflictDecision(() => 0)!
+    const receipt = captureOpenDecision(owner, () => 0)!
     expect(owner.continueObserved(receipt, () => true)).toBe(true)
+    owner.setConflictDecisionOpen(false)
     expect(owner.captureConflictDecision(() => 0)).toBeNull()
     owner.start()
     await Promise.resolve()
@@ -235,7 +242,7 @@ it('does not offer an older observation after attributable Save advances the bas
     await Promise.resolve()
     await Promise.resolve()
     await Promise.resolve()
-    const receipt = owner.captureConflictDecision(() => 0)!
+    const receipt = captureOpenDecision(owner, () => 0)!
     expect(owner.continueObserved(receipt, () => true)).toBe(true)
     expect(
       owner.startSave({
@@ -258,7 +265,7 @@ it('does not offer an older observation after attributable Save advances the bas
     await Promise.resolve()
     await Promise.resolve()
     expect(owner.view()).toMatchObject({ text: 'base', verifiedFloor: 4 })
-    expect(owner.captureConflictDecision(() => 0)).not.toBeNull()
+    expect(captureOpenDecision(owner, () => 0)).not.toBeNull()
   } finally {
     owner.dispose()
   }
@@ -296,7 +303,7 @@ it('does not dispatch a chosen Save when authority is concealed during admission
     await Promise.resolve()
     await Promise.resolve()
     await Promise.resolve()
-    expect(owner.continueObserved(owner.captureConflictDecision(() => 0)!, () => true)).toBe(true)
+    expect(owner.continueObserved(captureOpenDecision(owner, () => 0)!, () => true)).toBe(true)
     expect(
       owner.startSave({
         canSave: () => {
@@ -514,7 +521,8 @@ it('counts a clean draft with a current overwrite choice as document-owned unres
     await Promise.resolve()
     await Promise.resolve()
     expect(documentOwner.hasReadOwnerObligations()).toBe(false)
-    expect(reader.continueObserved(reader.captureConflictDecision(() => 0)!, () => true)).toBe(true)
+    expect(reader.continueObserved(captureOpenDecision(reader, () => 0)!, () => true)).toBe(true)
+    reader.setConflictDecisionOpen(false)
     expect(reader.view()).toMatchObject({ text: 'base', revision: 0 })
     expect(documentOwner.hasReadOwnerObligations()).toBe(true)
     expect(documentOwner.retireReadEntry(workspaceId, admitted.entry)).toBe(false)
@@ -560,7 +568,7 @@ it('keeps a pending decision across an identical observation but clears it on di
     await Promise.resolve()
     await Promise.resolve()
     await Promise.resolve()
-    const receipt = owner.captureConflictDecision(() => 0)!
+    const receipt = captureOpenDecision(owner, () => 0)!
     owner.start()
     await Promise.resolve()
     await Promise.resolve()
@@ -590,7 +598,7 @@ it('keeps a pending decision across an identical observation but clears it on di
   await Promise.resolve()
   await Promise.resolve()
   await Promise.resolve()
-  const stale = next.captureConflictDecision(() => 0)!
+  const stale = captureOpenDecision(next, () => 0)!
   next.dispose()
   const decide = vi.fn(() => true)
   expect(next.continueObserved(stale, decide)).toBe(false)

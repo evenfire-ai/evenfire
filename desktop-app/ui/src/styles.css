@@ -3148,6 +3148,13 @@ body.sidebar-resizing {
   margin-block-start: var(--space-3);
 }
 
+.editor-conflict-decision.confirm-dialog {
+  width: min(560px, 100%);
+  max-height: min(80vh, 42rem);
+  margin-block-start: 0;
+  overflow-y: auto;
+}
+
 .editor-conflict-decision pre {
   max-height: 18rem;
   overflow: auto;
@@ -17465,7 +17472,9 @@ pre {
 
   .da-gfs-drive__grid .da-grid__head,
   .da-gfs-drive__grid .da-grid__row {
-    grid-template-columns: calc(var(--space-5) + var(--space-1)) minmax(0, 1fr) 9.5rem;
+    grid-template-columns:
+      calc(var(--space-5) + var(--space-1)) minmax(0, 1fr)
+      9.5rem;
   }
 
   .da-gfs-drive__size-column,
@@ -17486,7 +17495,9 @@ pre {
 @container (max-width: 720px) {
   .da-gfs-drive__grid .da-grid__head,
   .da-gfs-drive__grid .da-grid__row {
-    grid-template-columns: calc(var(--space-5) + var(--space-1)) minmax(0, 1fr) 9.5rem;
+    grid-template-columns:
+      calc(var(--space-5) + var(--space-1)) minmax(0, 1fr)
+      9.5rem;
   }
 
   .da-gfs-drive__size-column,
