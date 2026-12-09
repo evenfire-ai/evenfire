@@ -3,11 +3,14 @@
 # profileUiBaseUrl in GET /api/v1/desktop/environment, and the desktop stores
 # it. deploy/base must not set it: a loopback default there would be published
 # by every overlay that forgets to override it. Each minikube overlay must set
-# it once, as a literal, to the same origin control-api uses for invitations
-# (control-api-config CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL), so local
-# development publishes the profile-ui it actually serves. This holds for the
-# rendered overlays only: on a branch profile the sync script rewrites the
-# external-rest-api value to the branch port and leaves control-api's on 3001.
+# it once, as a literal, to the same origin every in-cluster link producer
+# uses: control-api-config CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL (control-api,
+# HCC and workflow-recipes), clerum-channel-reader-config CLERUM_PROFILE_UI_URL,
+# and the evenfire.ai/profile-ui-origin pod-template annotation that rolls
+# control-api, HCC and workflow-recipes when the origin changes. Those four come
+# from the generated patches/profile-ui-origin.yaml; on a branch profile the
+# generator writes the branch's origin into it and the sync script rewrites
+# external-rest-api to the same value, so all of them move together.
 #
 # The published origin must also be one of the same container's
 # EXTERNAL_REST_API_CORS_ORIGIN entries: Profile UI forwards the browser Origin
@@ -17,15 +20,20 @@
 #
 # usage: test-external-rest-api-profile-ui-base-render.sh <name>=<rendered-yaml> ...
 # The deploy-manifest-check job renders deploy/base and the four minikube
-# overlays with `kubectl kustomize` and passes them here; the name "base" marks
-# the deploy/base render.
+# overlays with `kubectl kustomize` (after generating the origin patch for a
+# non-branch profile) and passes them here; the name "base" marks the
+# deploy/base render.
 #
-# Three negative controls (variable removed from an overlay render, published
-# origin removed from that render's CORS origins, variable added to the base
-# render) must be rejected, so the check cannot pass vacuously.
+# Negative controls (variable removed from an overlay render, published origin
+# removed from that render's CORS origins, variable added to the base render,
+# and control-api-config, the channel-reader config or one annotation moved off
+# the published origin) must each be rejected for its own reason, so the check
+# cannot pass vacuously.
 set -u
 
 EXPECTED="base minikube minikube-ghcr minikube-no-uis minikube-no-uis-ghcr"
+# The value the generated patch carries for a non-branch profile, which is what
+# CI renders; a branch profile's own value is covered by the generator's test.
 EXPECTED_VALUE="http://127.0.0.1:3001"
 FAIL=0
 CHECKED=0
@@ -35,7 +43,8 @@ fail() { echo "FAIL: $1"; FAIL=1; }
 
 command -v ruby >/dev/null 2>&1 || { echo "FAIL: ruby is required to parse the renders"; exit 1; }
 
-# check_render <rendered-yaml> <base|overlay> <expected-value> [drop-var|drop-cors-origin|add-var]
+# check_render <rendered-yaml> <base|overlay> <expected-value>
+#              [drop-var|drop-cors-origin|add-var|diverge-cm|diverge-channel-reader|drop-annotation]
 # Prints OK or the first violation and exits 1.
 check_render() {
   RUBYOPT=--disable=gems ruby -ryaml -e '
@@ -62,6 +71,18 @@ check_render() {
       end
     elsif mutation == "add-var"
       env << { "name" => env_name, "value" => expected }
+    end
+    find_doc = lambda do |kind, ns, name|
+      docs.find { |d| d["kind"] == kind && d.dig("metadata", "namespace") == ns && d.dig("metadata", "name") == name }
+    end
+    diverged = "http://diverged.invalid:1"
+    if mutation == "diverge-cm"
+      (find_doc.call("ConfigMap", "control-plane", "control-api-config")["data"] ||= {})["CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL"] = diverged
+    elsif mutation == "diverge-channel-reader"
+      (find_doc.call("ConfigMap", "channels", "clerum-channel-reader-config")["data"] ||= {})["CLERUM_PROFILE_UI_URL"] = diverged
+    elsif mutation == "drop-annotation"
+      ann = find_doc.call("Deployment", "control-plane", "workflow-recipes").dig("spec", "template", "metadata", "annotations")
+      ann.delete("evenfire.ai/profile-ui-origin") if ann
     end
 
     entries = env.select { |e| e["name"] == env_name }
@@ -91,6 +112,20 @@ check_render() {
       invitations = cm.dig("data", "CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL")
       unless invitations == entry["value"]
         abort("#{env_name} #{entry["value"].inspect} differs from control-api-config CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL #{invitations.inspect}")
+      end
+      reader_cm = find_doc.call("ConfigMap", "channels", "clerum-channel-reader-config")
+      abort("missing channels/ConfigMap/clerum-channel-reader-config") unless reader_cm
+      reader = reader_cm.dig("data", "CLERUM_PROFILE_UI_URL")
+      unless reader == invitations
+        abort("clerum-channel-reader-config CLERUM_PROFILE_UI_URL #{reader.inspect} differs from control-api-config #{invitations.inspect}")
+      end
+      %w[control-api host-context-controller workflow-recipes].each do |name|
+        d = find_doc.call("Deployment", "control-plane", name)
+        abort("missing control-plane/Deployment/#{name}") unless d
+        ann = d.dig("spec", "template", "metadata", "annotations", "evenfire.ai/profile-ui-origin")
+        unless ann == invitations
+          abort("control-plane/#{name} annotation evenfire.ai/profile-ui-origin #{ann.inspect} differs from control-api-config #{invitations.inspect}")
+        end
       end
     end
     puts "OK"
@@ -164,6 +199,26 @@ elif [[ "$out" != *"deploy/base sets"* ]]; then
 else
   pass "negative control: a base render setting the variable is rejected ($out)"
 fi
+
+# negative_control <mutation> <expected reason> <description>
+negative_control() {
+  local mutation="$1" reason="$2" what="$3" out
+  if [ -z "$overlay_render" ]; then
+    fail "negative control has no overlay render to mutate"
+  elif out="$(check_render "$overlay_render" overlay "$EXPECTED_VALUE" "$mutation" 2>&1)"; then
+    fail "negative control: an overlay render whose $what was accepted"
+  elif [[ "$out" != *"$reason"* ]]; then
+    fail "negative control: an overlay render whose $what was rejected for another reason ($out)"
+  else
+    pass "negative control: an overlay render whose $what is rejected ($out)"
+  fi
+}
+negative_control diverge-cm "differs from control-api-config CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL" \
+  "control-api-config is on another origin"
+negative_control diverge-channel-reader "clerum-channel-reader-config CLERUM_PROFILE_UI_URL" \
+  "channel-reader config is on another origin"
+negative_control drop-annotation "workflow-recipes annotation evenfire.ai/profile-ui-origin nil" \
+  "workflow-recipes lacks the origin annotation"
 
 echo "RENDERS_CHECKED=$CHECKED"
 exit "$FAIL"

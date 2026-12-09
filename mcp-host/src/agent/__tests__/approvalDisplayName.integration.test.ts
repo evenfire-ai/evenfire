@@ -82,8 +82,13 @@ afterEach(async () => {
   vi.unstubAllEnvs()
 })
 
-function approvalPolicy(toolName: string): ApprovalConfig {
-  return { defaultPolicy: 'channel_users', tools: { [toolName]: true }, channels: {} }
+function approvalPolicy(toolName: string, modeCeiling?: 'manual'): ApprovalConfig {
+  return {
+    defaultPolicy: 'channel_users',
+    tools: { [toolName]: true },
+    channels: {},
+    ...(modeCeiling ? { modeCeiling } : {}),
+  }
 }
 
 async function externalCatalog(): Promise<McpManager> {
@@ -101,6 +106,8 @@ async function externalCatalog(): Promise<McpManager> {
 
 async function runApproval(options: {
   channelType?: 'rpc' | 'slack'
+  /** A Slack session runs at allow_all under an open ceiling; manual keeps its card. */
+  modeCeiling?: 'manual'
   native?: boolean
   manager?: ConversationManager
   mcp?: McpManager
@@ -181,10 +188,10 @@ async function runApproval(options: {
     mcpManager: options.mcp ?? null,
     workspaceService: undefined,
     modelName: 'approval-display-test',
-    approvalConfig: approvalPolicy(TOOL_NAME),
+    approvalConfig: approvalPolicy(TOOL_NAME, options.modeCeiling),
     approvalConfigProvider: () => {
-      const policy = approvalPolicy(TOOL_NAME)
-      return { effective: policy, hostSpec: policy }
+      const policy = approvalPolicy(TOOL_NAME, options.modeCeiling)
+      return { effective: policy, hostSpec: policy, hostLoaded: true }
     },
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: scheduler,
@@ -221,7 +228,7 @@ function sessionRoutes(manager: ConversationManager) {
     getConversationManager: () => manager,
     redactTitle: text => text,
     redactToolError: (_tool, text) => text,
-    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
     sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
   })
 }
@@ -301,7 +308,7 @@ describe('approval display name regression', () => {
     expect(external.executor.pendingApproval?.tool_kind).toBe('mcp_server_tool')
     expect(externalSuspended).toMatchObject({ data: { displayName: 'Clerum' } })
 
-    const providerOrigin = await runApproval({ channelType: 'slack' })
+    const providerOrigin = await runApproval({ channelType: 'slack', modeCeiling: 'manual' })
     const providerEvents: ProgressEvent[] = []
     progressReporterRegistry
       .get(providerOrigin.taskId)!
