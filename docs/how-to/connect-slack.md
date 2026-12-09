@@ -407,9 +407,9 @@ link a Slack account to the Evenfire user with the same email.
 
 A link persists until it is removed. Evenfire does not check the email again,
 so a link stays when the Slack email changes later. The person removes their
-own Slack link in **Profile UI > Settings > Social channels** with **Delete
-connection**. An administrator removes it in Control UI, on the user's page in
-**Profile admin**, tab **Approval DMs**, with **Revoke**. Either removal ends
+own Slack link in the Profile UI, page **Social channels**, with **Delete
+connection**. An administrator removes it in the Control UI, under **Users &
+Teams**, on the user's page, tab **Approval DMs**, with **Revoke**. Either removal ends
 the link for every conversation of that Slack workspace. Retiring the user
 ends their links as well. Email linking does not link a removed Slack account
 again; the person can link it again with a code.
