@@ -13,7 +13,7 @@ import { readFileSync } from 'node:fs'
 import type http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
-import { SLACK_ACK_BUDGET_MS, type ReaderConfig } from '../src/config.js'
+import { SLACK_ACK_BUDGET_MS, SLACK_LAST_RETRY_NUM, type ReaderConfig } from '../src/config.js'
 import {
   BOT_A_USER_ID,
   BOT_B_USER_ID,
@@ -793,8 +793,11 @@ describe('provider event dedupe across channels, under any verification order', 
  * - `drop`: the connection closes with no answer.
  */
 type AckAnswer = 'ok' | 'definitive' | 'saturated' | 'unavailable' | 'drop'
-/** The retry header a delivery carries: none, a number Slack sends, or a malformed value. */
-type AckRetryHeader = 'absent' | '0' | '1' | '2' | '3' | 'malformed'
+/**
+ * The retry header a delivery carries: none, a number Slack sends, a number above Slack's
+ * last retry, or a malformed value.
+ */
+type AckRetryHeader = 'absent' | '0' | '1' | '2' | '3' | '7' | 'malformed'
 type AckKind = 'message' | 'twin' | 'click' | 'enrollment'
 
 const ACK_ANSWERS: readonly AckAnswer[] = ['ok', 'definitive', 'saturated', 'unavailable', 'drop']
@@ -854,6 +857,14 @@ type AckReal = { pending: Pending[] }
 function modelRetryNum(retry: AckRetryHeader): number | null {
   if (retry === 'malformed') return null
   return retry === 'absent' ? 0 : Number(retry)
+}
+
+/**
+ * A capped delivery (pr01-jozer-r2-fix C0): an Events API delivery (a message, its twin or
+ * an enrollment event, never a `block_actions` click) at or above Slack's last retry.
+ */
+function modelCapped(event: AckEvent, retryNum: number): boolean {
+  return event.kind !== 'click' && retryNum >= SLACK_LAST_RETRY_NUM
 }
 
 /**
@@ -951,7 +962,7 @@ const ackCommandsArb = fc.commands(
       .tuple(
         fc.nat(),
         fc.boolean(),
-        fc.constantFrom<AckRetryHeader>('absent', '0', '1', '2', '3', 'malformed')
+        fc.constantFrom<AckRetryHeader>('absent', '0', '1', '2', '3', '7', 'malformed')
       )
       .map(([index, twin, retry]) => new DeliverAck(index, twin, retry)),
   ],
@@ -1099,6 +1110,9 @@ describe('slack ack and marks', () => {
     let probesIgnored = 0
     let probesHandedOff = 0
     let malformedRefused = 0
+    let cappedAnswers = 0
+    let probesHandedOffAfterCapped = 0
+    let cappedClickRefusals = 0
     await fc.assert(
       fc.asyncProperty(
         fc.record({
@@ -1175,6 +1189,24 @@ describe('slack ack and marks', () => {
             }
           }
 
+          /**
+           * A delivery that answered 200 after its own retryable hand-off, which only a
+           * capped delivery does (S-b).
+           */
+          const cappedRetryableEnd = (
+            delivery: AckDelivery,
+            response: { status: number; body: unknown }
+          ): boolean => {
+            const retryNum = modelRetryNum(delivery.retry)
+            return (
+              retryNum !== null &&
+              response.status === 200 &&
+              (response.body as { ignored?: boolean }).ignored !== true &&
+              modelCapped(delivery.event, retryNum) &&
+              ACK_RETRYABLE.has(modelAnswerFor(policy, modelPolicyKey(delivery.event, retryNum)))
+            )
+          }
+
           for (const [index, delivery] of model.deliveries.entries()) {
             const response = responses[index]!
             // K-1: within the budget of its arrival.
@@ -1186,13 +1218,28 @@ describe('slack ack and marks', () => {
               malformedRefused += 1
               continue
             }
-            if (response.status === 200) continue
-            // S-1, S-2: a non-2xx comes only from the delivery's own retryable hand-off.
+            const ownRetryable = ACK_RETRYABLE.has(
+              modelAnswerFor(policy, modelPolicyKey(delivery.event, retryNum))
+            )
+            const capped = modelCapped(delivery.event, retryNum)
+            if (response.status === 200) {
+              // S-b: a non-ignored 200 after the delivery's own retryable hand-off is a
+              // capped delivery.
+              if ((response.body as { ignored?: boolean }).ignored !== true && ownRetryable) {
+                expect(capped).toBe(true)
+                cappedAnswers += 1
+              }
+              continue
+            }
+            // S-a: a non-2xx comes only from the delivery's own retryable hand-off, and
+            // never from a capped delivery.
             expect(response).toEqual({ status: 503, body: { error: 'channel_reader_retry' } })
-            expect(
-              ACK_RETRYABLE.has(modelAnswerFor(policy, modelPolicyKey(delivery.event, retryNum)))
-            ).toBe(true)
+            expect(ownRetryable).toBe(true)
+            expect(capped).toBe(false)
             retryAnswers += 1
+            if (delivery.event.kind === 'click' && retryNum >= SLACK_LAST_RETRY_NUM) {
+              cappedClickRefusals += 1
+            }
           }
           // S-9: hand-offs per policy key never outnumber the well-formed deliveries.
           for (const key of new Set(handoffs.map(handoff => handoffPolicyKey(handoff.body)))) {
@@ -1219,13 +1266,24 @@ describe('slack ack and marks', () => {
             const ignored = await probeIsIgnored(event)
             if (ignored) probesIgnored += 1
             else probesHandedOff += 1
-            // S-7, L-1: an entry exists only if a delivery of the event answered 200
-            // after its hand-off.
-            if (ignored) expect(acknowledged.length).toBeGreaterThan(0)
-            // S-8: a delivery that cannot be a forwarded retry (retry number 0, or any
-            // click or enrollment) and answered 200 after its hand-off owned the key and
-            // kept its entry; no retry, twin or later failure removed it.
-            const owners = acknowledged.filter(
+            // A capped retryable end deleted the entry it owned, as a 503 does.
+            const kept = acknowledged.filter(
+              ({ delivery, response }) => !cappedRetryableEnd(delivery, response)
+            )
+            // S-d (S-7, L-1): an entry exists only if a delivery of the event answered 200
+            // after its hand-off, and that end was not a capped retryable one.
+            if (ignored) expect(kept.length).toBeGreaterThan(0)
+            // L3: when every acknowledged delivery of the event was a capped retryable
+            // end, no entry is left and the probe is handed off.
+            if (acknowledged.length > 0 && kept.length === 0) {
+              expect(ignored).toBe(false)
+              probesHandedOffAfterCapped += 1
+            }
+            // S-8 (owner-kept): a delivery that cannot be a forwarded retry (retry number 0,
+            // or any click or enrollment) and answered 200 after its hand-off, other than a
+            // capped retryable end, owned the key and kept its entry; no retry, twin or
+            // later failure removed it.
+            const owners = kept.filter(
               ({ delivery }) => event.kind !== 'message' || modelRetryNum(delivery.retry) === 0
             )
             if (owners.length > 0) {
@@ -1255,6 +1313,11 @@ describe('slack ack and marks', () => {
     expect(ownerKeptChecks).toBeGreaterThan(0)
     expect(probesIgnored).toBeGreaterThan(0)
     expect(probesHandedOff).toBeGreaterThan(0)
+    // Retry-cap witnesses: capped deliveries answered 200, events left with only capped
+    // ends were handed off again, and clicks with a forged header 3 or 7 still got 503.
+    expect(cappedAnswers).toBeGreaterThan(0)
+    expect(probesHandedOffAfterCapped).toBeGreaterThan(0)
+    expect(cappedClickRefusals).toBeGreaterThan(0)
     // K-3 witnesses: every run checked its bucket, some with a retry handed off.
     expect(bucketChecks).toBe(runs)
     expect(bucketChecksWithRetry).toBeGreaterThan(0)

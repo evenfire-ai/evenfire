@@ -92,7 +92,11 @@ A retryable failure (channel-reader unreachable or not answering in time, a
 `503` from channel-reader, such as `slack_adapter_unavailable` when it has no
 Slack adapter that can deliver, or the budget spent) answers
 `503 channel_reader_retry` and clears the event's dedupe entry, so Slack
-delivers the event again; any other end answers `200`, including channel-reader's
+delivers the event again. At Slack's last retry of an Events API delivery
+(`X-Slack-Retry-Num` of `SLACK_LAST_RETRY_NUM`, 3, or more) Slack sends the event
+no more, so the same failure clears the entry, answers `200` and logs the error
+`slack_handoff_dropped`; a click is never capped, since Slack never retries one.
+Any other end answers `200`, including channel-reader's
 `429 conversation_queue_saturated` for a full conversation queue. The reader sends Slack's `X-Slack-Retry-Num` header in each
 message hand-off (not an enrollment's or a click's) as `slackRetryNum` (0 when
 absent); on any Slack request, a header that is not a non-negative integer is
@@ -183,7 +187,8 @@ image. A channel-reader from before the Slack hand-off answers confirms an
 enrollment before it answers the hand-off and delivers a workflow result
 inline, while this reader waits for that answer within the 2.5 s Slack budget:
 nearly every enrollment and result download click would end in
-`503 channel_reader_retry`. Slack retries the enrollment event; it never retries
-a click, so that click fails. The other order is safe: a reader
+`503 channel_reader_retry`. Slack retries the enrollment event up to three times,
+and the reader drops it at the last retry (`slack_handoff_dropped`); Slack never
+retries a click, so that click fails. The other order is safe: a reader
 from before that change does not wait for channel-reader's answer, so the new
 answers are only logged.

@@ -12,6 +12,12 @@ export type McpHostTarget = {
 export const SLACK_ACK_BUDGET_MS = 2500
 /** The share of `SLACK_ACK_BUDGET_MS` kept for the channel-reader handoff after verification. */
 export const SLACK_HANDOFF_RESERVE_MS = 1000
+/**
+ * The highest `x-slack-retry-num` Slack sends for an Events API delivery (it retries a
+ * delivery up to three times). After that retry Slack sends the event no more, so the
+ * reader acknowledges a retryable hand-off failure instead of asking for another retry.
+ */
+export const SLACK_LAST_RETRY_NUM = 3
 
 export type ReaderConfig = {
   port: number

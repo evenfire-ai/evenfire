@@ -216,11 +216,15 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     })
   }
 
-  /** A signed `block_actions` click, form-encoded as Slack sends it. */
+  /**
+   * A signed `block_actions` click, form-encoded as Slack sends it. Slack never sends
+   * `x-slack-retry-num` with one; `retryNum` forges it.
+   */
   function click(
     target: FakeSlackTarget,
     triggerId: string,
-    value: string
+    value: string,
+    retryNum?: string
   ): Promise<WebhookAnswer> {
     const payload = {
       type: 'block_actions',
@@ -234,8 +238,30 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     const form = new URLSearchParams({ payload: JSON.stringify(payload) }).toString()
     return postSlack(cfg, target, form, {
       'content-type': 'application/x-www-form-urlencoded',
-      ...slackHeaders(),
+      ...slackHeaders(retryNum),
     })
+  }
+
+  function enrollmentEvent(code: string): Record<string, unknown> {
+    return slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} verify ${code}`,
+      ts: nextTs(),
+    })
+  }
+
+  function errorEntries(message: string): Record<string, unknown>[] {
+    return consoleError.mock.calls
+      .map(call => JSON.parse(String(call[0])) as Record<string, unknown>)
+      .filter(entry => entry.msg === message)
+  }
+
+  /** A record's own keys: the logger's envelope (`logger.ts` `emit`) is left out. */
+  function recordKeys(entry: Record<string, unknown>): string[] {
+    const envelope = new Set(['ts', 'level', 'svc', 'module', 'msg'])
+    return Object.keys(entry)
+      .filter(key => !envelope.has(key))
+      .sort()
   }
 
   function humanMessage(text = 'please summarise the thread'): Record<string, unknown> {
@@ -690,6 +716,186 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       kind: 'slack.message',
       content: `revisa esto\n\nForwarded message from Fixture Person (${SHARE_CAPTURE_HUMAN_USER_ID}):\nBUG-344 original`,
       mentionedTargetBot: true,
+    })
+  })
+
+  // Retry cap (pr01-jozer-r2-fix X1). Slack sends an Events API delivery at most three
+  // more times (`x-slack-retry-num` 1 to 3); after retry 3 it sends nothing, so a
+  // retryable hand-off failure there is acknowledged 200 and logged as dropped.
+  describe('the last Slack retry', () => {
+    // S1 (C3 R4, R11, R16).
+    it('the last Slack retry of a message is acknowledged and dropped', async () => {
+      channelReader.setResponder((_handoff, index) => (index === 0 ? MESSAGE_ADAPTER_UNAVAILABLE : OK))
+      const event = humanMessage()
+      expect(await deliver(TARGET_OPEN, event, '3')).toEqual(ACCEPTED)
+      const handoffs = await handoffCount(1)
+      expect(handoffs[0]!.body.slackRetryNum).toBe(3)
+      const dropped = errorEntries('slack_handoff_dropped')
+      expect(dropped).toEqual([
+        expect.objectContaining({
+          level: 'error',
+          status: 503,
+          error: 'slack_adapter_unavailable',
+          ownedEntry: true,
+          providerEventId: handoffs[0]!.body.providerEventId,
+        }),
+      ])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerEventId', 'status'])
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+      // The owned entry was deleted: the event delivered again is handed off.
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+      expect(await handoffCount(2)).toHaveLength(2)
+    })
+
+    // S2 (C3 R3): the boundary below the cap.
+    it('retry 2 still answers 503', async () => {
+      channelReader.setResponder(() => MESSAGE_ADAPTER_UNAVAILABLE)
+      expect(await deliver(TARGET_OPEN, humanMessage(), '2')).toEqual(RETRY_ANSWER)
+      expect(await handoffCount(1)).toHaveLength(1)
+      expect(warnEntries('slack_handoff_transient')).toEqual([
+        expect.objectContaining({ status: 503, error: 'slack_adapter_unavailable' }),
+      ])
+      expect(errorEntries('slack_handoff_dropped')).toHaveLength(0)
+    })
+
+    // S3 (C3 R5).
+    it('the last retry of an enrollment event is dropped', async () => {
+      channelReader.setResponder((_handoff, index) =>
+        index === 0 ? ENROLLMENT_ADAPTER_UNAVAILABLE : OK
+      )
+      const event = enrollmentEvent('246801')
+      expect(await deliver(TARGET_OPEN, event, '3')).toEqual(ACCEPTED)
+      const handoffs = await handoffCount(1)
+      expect(handoffs[0]!.body.kind).toBe('slack.enrollment')
+      const dropped = errorEntries('slack_handoff_dropped')
+      expect(dropped).toEqual([
+        expect.objectContaining({
+          status: 503,
+          error: 'slack_adapter_unavailable',
+          ownedEntry: true,
+          providerChannelId: SLACK_CHANNEL_ID,
+        }),
+      ])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerChannelId', 'status'])
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+      const both = await handoffCount(2)
+      expect(both.map(handoff => handoff.body.kind)).toEqual(['slack.enrollment', 'slack.enrollment'])
+    })
+
+    // S4 (C3 R7): Slack never retries `block_actions`, so a forged retry header on a
+    // click or an action enrollment changes nothing.
+    it('a click and an action enrollment are never capped', async () => {
+      channelReader.setResponder(handoff =>
+        handoff.body.kind === 'slack.enrollment'
+          ? ENROLLMENT_ADAPTER_UNAVAILABLE
+          : MESSAGE_ADAPTER_UNAVAILABLE
+      )
+      expect(await click(TARGET_OPEN, 'trigger-cap-1', 'tool:a:ackClickCapped01', '3')).toEqual(
+        RETRY_ANSWER
+      )
+      expect(await handoffCount(1)).toHaveLength(1)
+      expect(
+        await click(TARGET_OPEN, 'trigger-cap-2', 'workflow_approval_link:864202', '3')
+      ).toEqual(RETRY_ANSWER)
+      const handoffs = await handoffCount(2)
+      expect(handoffs.map(handoff => handoff.body.kind)).toEqual(['slack.message', 'slack.enrollment'])
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(2)
+      expect(errorEntries('slack_handoff_dropped')).toHaveLength(0)
+    })
+
+    // S5 (C3 R4): channel-reader unreachable at the last retry.
+    it('an unreachable channel-reader at the last retry is dropped', async () => {
+      channelReader.setResponder(() => 'destroy')
+      expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
+      expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 'destroyed' })
+      expect(errorEntries('slack_handoff_dropped')).toEqual([
+        expect.objectContaining({ error: 'channel_reader_unavailable', ownedEntry: true }),
+      ])
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+    })
+
+    // S6 (C3 R6, R14): the last retry of an event whose first delivery is still in flight
+    // is forwarded; its drop leaves the owner's entry alone.
+    it("a forwarded last retry is dropped without touching the owner's entry", async () => {
+      const release = deferred<FakeResponse>()
+      channelReader.setResponder((_handoff, index) =>
+        index === 0 ? release.promise : MESSAGE_ADAPTER_UNAVAILABLE
+      )
+      const event = humanMessage()
+      const owner = track(deliver(TARGET_OPEN, event))
+      await handoffCount(1)
+      expect(await deliver(TARGET_OPEN, event, '3')).toEqual(ACCEPTED)
+      expect(await handoffCount(2)).toHaveLength(2)
+      expect(errorEntries('slack_handoff_dropped')).toEqual([
+        expect.objectContaining({ status: 503, ownedEntry: false }),
+      ])
+      release.resolve(OK)
+      expect(await owner.done).toEqual(ACCEPTED)
+      // The owner's entry survived: a probe of the event is ignored.
+      expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
+      expect(channelReader.handoffs).toHaveLength(2)
+    })
+
+    // S7 (C3 R2): a definitive failure keeps its answer and its log at the last retry.
+    it('a definitive failure at the last retry keeps its answer', async () => {
+      channelReader.setResponder(() => ({
+        status: 400,
+        body: { ok: false, error: 'definitive_refusal' },
+      }))
+      expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
+      expect(await handoffCount(1)).toHaveLength(1)
+      expect(warnEntries('slack message handoff failed')).toEqual([
+        expect.objectContaining({ status: 400, error: 'definitive_refusal' }),
+      ])
+      expect(errorEntries('slack_handoff_dropped')).toHaveLength(0)
+    })
+
+    // S8 (C3 R4): a retry number above Slack's last is capped like 3.
+    it('a retry number above 3 is capped', async () => {
+      channelReader.setResponder((_handoff, index) => (index === 0 ? MESSAGE_ADAPTER_UNAVAILABLE : OK))
+      const event = humanMessage()
+      expect(await deliver(TARGET_OPEN, event, '7')).toEqual(ACCEPTED)
+      expect(await handoffCount(1)).toHaveLength(1)
+      expect(errorEntries('slack_handoff_dropped')).toEqual([
+        expect.objectContaining({ status: 503, ownedEntry: true }),
+      ])
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+      expect(await handoffCount(2)).toHaveLength(2)
+    })
+
+    // S9 (C3 R1).
+    it('an accepted last retry logs nothing', async () => {
+      expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
+      expect(await handoffCount(1)).toHaveLength(1)
+      expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 200 })
+      expect(errorEntries('slack_handoff_dropped')).toHaveLength(0)
+      expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
+      expect(warnEntries('slack message handoff failed')).toHaveLength(0)
+    })
+
+    // S10 (C3 R8): verification spends the budget, so the hand-off is refused before any
+    // request; at the last retry that end is dropped too, and its result has no status.
+    it('a spent budget at the last retry is dropped without a hand-off', async () => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      controlApi.setSlackVerifyGate(async () => {
+        vi.setSystemTime(Date.now() + SLACK_ACK_BUDGET_MS)
+      })
+      try {
+        expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
+      } finally {
+        controlApi.setSlackVerifyGate(null)
+        vi.useRealTimers()
+      }
+      // Liveness witness: the request was verified, once.
+      expect(controlApi.slackVerifyCalls).toEqual([TARGET_OPEN.targetId])
+      expect(channelReader.handoffs).toHaveLength(0)
+      const dropped = errorEntries('slack_handoff_dropped')
+      expect(dropped).toEqual([
+        expect.objectContaining({ error: 'slack_ack_deadline', ownedEntry: true }),
+      ])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerEventId'])
     })
   })
 })

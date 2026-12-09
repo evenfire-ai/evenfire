@@ -10,7 +10,12 @@ import {
   handoffTeamsFileConsentToChannelReader,
   handoffTeamsMessageToChannelReader,
 } from './channelReaderClient.js'
-import { config, SLACK_ACK_BUDGET_MS, SLACK_HANDOFF_RESERVE_MS } from './config.js'
+import {
+  config,
+  SLACK_ACK_BUDGET_MS,
+  SLACK_HANDOFF_RESERVE_MS,
+  SLACK_LAST_RETRY_NUM,
+} from './config.js'
 import {
   type SlackBotIdentityRequest,
   type SlackTargetMessageResult,
@@ -1020,12 +1025,17 @@ export function createServer(cfg = config): http.Server {
         const slackTarget = auth.slackTarget
         // The reader answers Slack once the handoff has ended, in the same synchronous
         // step as the settle of the dedupe entry the delivery owns (`ownedKey`, null when
-        // it wrote none): a retryable failure answers 503 so that Slack delivers the event
-        // again, and deletes that entry so that the retry is handed off; any other end
-        // answers 200 and keeps the entry. A definitive refusal is never retried.
+        // it wrote none). A retryable failure deletes that entry, so that a later delivery
+        // of the event is handed off, and answers 503 so that Slack delivers it again;
+        // at Slack's last retry (`retryNum` >= SLACK_LAST_RETRY_NUM) no delivery follows,
+        // so it answers 200 and logs `slack_handoff_dropped` instead. `retryNum` is null
+        // for a `block_actions` delivery, which Slack never retries, so a click is never
+        // capped. Any other end answers 200 and keeps the entry. A definitive refusal is
+        // never retried.
         const answerSlackHandoff = (
           result: ChannelReaderHandoffResult,
           ownedKey: string | null,
+          retryNum: number | null,
           failureMessage: string,
           context: Record<string, unknown>
         ): void => {
@@ -1035,6 +1045,17 @@ export function createServer(cfg = config): http.Server {
           }
           if (result.retryable) {
             if (ownedKey !== null) processedProviderEvents.delete(ownedKey)
+            if (retryNum !== null && retryNum >= SLACK_LAST_RETRY_NUM) {
+              // The field is `ownedEntry`: the logger redacts any key matching /key/i.
+              log.error('slack_handoff_dropped', {
+                status: result.status,
+                error: result.error,
+                ownedEntry: ownedKey !== null,
+                ...context,
+              })
+              writeJson(res, 200, { ok: true })
+              return
+            }
             log.warn('slack_handoff_transient', {
               status: result.status,
               error: result.error,
@@ -1048,7 +1069,8 @@ export function createServer(cfg = config): http.Server {
         }
         const handoffSlackEnrollment = async (
           enrollment: ReaderEnrollmentCommand,
-          ownedKey: string | null
+          ownedKey: string | null,
+          retryNum: number | null
         ): Promise<void> => {
           stage = 'background_message'
           let result: ChannelReaderHandoffResult
@@ -1068,7 +1090,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true })
             return
           }
-          answerSlackHandoff(result, ownedKey, 'slack enrollment handoff failed', {
+          answerSlackHandoff(result, ownedKey, retryNum, 'slack enrollment handoff failed', {
             providerChannelId: enrollment.providerChannelId,
           })
         }
@@ -1125,7 +1147,7 @@ export function createServer(cfg = config): http.Server {
             writeJson(res, 200, { ok: true })
             return
           }
-          answerSlackHandoff(result, ownedKey, 'slack message handoff failed', {
+          answerSlackHandoff(result, ownedKey, retryNum, 'slack message handoff failed', {
             providerEventId: message.providerEventId,
           })
           if (!result.ok && result.status === 400 && result.error === 'unsupported_handoff_kind') {
@@ -1170,7 +1192,7 @@ export function createServer(cfg = config): http.Server {
             } else if (slackRateLimited()) {
               return
             }
-            await handoffSlackEnrollment(enrollment, ownedKey)
+            await handoffSlackEnrollment(enrollment, ownedKey, slackRetryNum)
             return
           }
           const message = normalizeSlackEventMessage(payload, { botUserId })
@@ -1230,7 +1252,8 @@ export function createServer(cfg = config): http.Server {
         const actionEnrollment = normalizeSlackActionEnrollment(payload)
         if (actionEnrollment) {
           if (slackRateLimited()) return
-          await handoffSlackEnrollment(actionEnrollment, null)
+          // A `block_actions` delivery: Slack never retries it, so it is never capped.
+          await handoffSlackEnrollment(actionEnrollment, null, null)
           return
         }
         const actionMessage = normalizeSlackActionMessage(payload)
