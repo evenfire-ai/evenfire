@@ -441,7 +441,7 @@ describeRealPostgres('per-server remote callback (real Postgres)', () => {
     expect(res.body.authorizeUrl).toEqual(expect.any(String))
   })
 
-  it('per-user gate: a retired user is refused although their Context rows remain', async () => {
+  it('per-user gate: a retired user is refused even with a Context row granted after removal', async () => {
     await installAtlassian('atlassian')
     const retirer = await seedControlAdmin(db)
     await retireDesktopUser(
@@ -455,7 +455,14 @@ describeRealPostgres('per-server remote callback (real Postgres)', () => {
     const rows = await dbPool.query('SELECT context_id FROM user_contexts WHERE user_id = $1', [
       memberId,
     ])
-    expect(rows.rows).toEqual([{ context_id: CONTEXT }])
+    // Removal deletes the member's Context rows.
+    expect(rows.rows).toEqual([])
+    // Fixture: the Context setters do not check lifecycle, so an admin can
+    // still grant a removed member a Context; the gate must refuse it anyway.
+    await dbPool.query('INSERT INTO user_contexts (user_id, context_id) VALUES ($1, $2)', [
+      memberId,
+      CONTEXT,
+    ])
 
     const res = await mintRequest('atlassian', memberId)
     expect(res.status).toBe(403)

@@ -89,6 +89,24 @@ describe('external members routes', () => {
     )
   })
 
+  it('answers 409 member_email_retired when a team admin invites a removed address', async () => {
+    directoryMock.createManagedInvitationForUser.mockResolvedValueOnce({
+      error: 'member_email_retired',
+    })
+
+    await request(makeApp())
+      .post('/external/members/invitations')
+      .send({ email: 'removed@example.com', teams: [{ teamId: 'team-1', role: 'member' }] })
+      .expect(409, { error: 'member_email_retired' })
+
+    expect(directoryMock.createManagedInvitationForUser).toHaveBeenCalledWith(
+      'manager-1',
+      'removed@example.com',
+      [{ teamId: 'team-1', role: 'member' }],
+      ''
+    )
+  })
+
   it('rejects raw invitation emails longer than 320 characters before directory work', async () => {
     const overlongEmail = `${'a'.repeat(315)}@a.com`
 

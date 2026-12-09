@@ -3,13 +3,16 @@ import { config } from '../../config.js'
 import { type DbClient, pool, withTransaction } from '../../db.js'
 import { rootLogger } from '../../observability/logger.js'
 import { loadOidcProviderConfiguration } from '../../oidc/configuration.js'
+import { revokeAllUserSessions } from '../auth/userSessionService.js'
 import {
   type GfsDesktopOperatorLifecycleActor,
   GfsDesktopOperatorLinkError,
   gfsDesktopOperatorLinkService,
 } from '../gfsDesktopOperatorLinkService.js'
+import { revokeMemberAccessInTransaction } from './memberAccessReset.js'
 import type { AdminDeleteUserResult } from './types.js'
 import { normalizeChannels } from './types.js'
+import { acceptedSinceLatestRestoreSql } from './userRestoration.js'
 
 export type DesktopUserRetirementActor = GfsDesktopOperatorLifecycleActor
 export type DesktopUserRetirementOutcome = 'retired' | 'deleted'
@@ -160,6 +163,7 @@ type AdminUserRow = {
   teams?: unknown
   password_pending_from_accepted_invitation?: unknown
   lifecycle_state: string
+  retired_at?: Date | string | null
 }
 
 export type UserLifecycleState = 'active' | 'retired'
@@ -190,6 +194,7 @@ function mapAdminUserRow(row: AdminUserRow) {
     }),
     passwordPendingFromAcceptedInvitation: Boolean(row.password_pending_from_accepted_invitation),
     lifecycleState: userLifecycleState(row.lifecycle_state),
+    removedAt: row.retired_at ? new Date(row.retired_at).toISOString() : null,
   }
 }
 
@@ -199,6 +204,7 @@ const ADMIN_USER_SELECT = `SELECT u.id,
             u.picture,
             p.display_name,
             u.lifecycle_state,
+            u.retired_at,
             ca.id AS control_admin_id,
             COUNT(DISTINCT CASE WHEN tm.status = 'active' THEN tm.team_id END) AS active_team_count,
             COALESCE(
@@ -218,6 +224,8 @@ const ADMIN_USER_SELECT = `SELECT u.id,
                  AND u.password_hash IS NULL
                  -- Password setup resend refuses an OIDC-linked account, so it is never offered.
                  AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
+                 -- Nor does it copy an invitation accepted before the latest restore.
+                 AND ${acceptedSinceLatestRestoreSql('i', 'u.id')}
             ) AS password_pending_from_accepted_invitation
        FROM users u
   LEFT JOIN profiles p ON p.user_id = u.id
@@ -225,7 +233,7 @@ const ADMIN_USER_SELECT = `SELECT u.id,
   LEFT JOIN team_members tm ON tm.user_id = u.id
   LEFT JOIN teams t ON t.id = tm.team_id`
 
-const ADMIN_USER_GROUP_ORDER = `GROUP BY u.id, u.email, u.name, u.picture, p.display_name, u.lifecycle_state, ca.id
+const ADMIN_USER_GROUP_ORDER = `GROUP BY u.id, u.email, u.name, u.picture, p.display_name, u.lifecycle_state, u.retired_at, ca.id
   ORDER BY (u.lifecycle_state = 'active') DESC, u.email ASC`
 
 export async function createAdminUser(email: string, name: string) {
@@ -260,13 +268,18 @@ export async function createAdminUser(email: string, name: string) {
 /**
  * The Control UI user list. By default it lists active users only: that is
  * for the Users page roster (the host detail bundle uses the default too),
- * because a retired user keeps its team_members rows, so listing it would
- * show a removed member with their teams. `includeRetired` is for `GET /admin/users`, whose
+ * which must not show a removed member. Removal marks every membership
+ * `deleted`, but a member removed before removal reset their access still
+ * holds `active` team_members rows, so listing it would show them with their
+ * teams.
+ * `includeRetired` is for `GET /admin/users`, whose
  * callers resolve stored user ids to names, and for the invitation guard: a
- * retired row still holds its address, and an invitation to it could never be
- * accepted. Each item carries its `lifecycleState`, so the guard can tell a
- * removed member's address from an active member's. Retired rows sort after
- * active ones, so the row cap never drops an active user for a retired one.
+ * retired row still holds its address, so an invitation to it is refused
+ * unless the Control admin confirms it as a restore. Each item carries its
+ * `lifecycleState` and `removedAt`, so the guard can tell a removed member's
+ * address from an active member's and say when the member was removed.
+ * Retired rows sort after active ones, so the row cap never drops an active
+ * user for a retired one.
  */
 export async function listUsers(
   searchQuery = '',
@@ -434,6 +447,14 @@ async function disableWorkflowApprovalMedium(db: DbClient, userId: string): Prom
  * its durable operation row makes retries safe even after the user row is
  * gone. Every non-terminal failure throws so the transaction rolls back the
  * pending operation, governed events, link state, and user mutation together.
+ *
+ * Both paths run the member access reset (revokeMemberAccessInTransaction)
+ * after `authorize`, so a caller's authorization still reads the target's
+ * active memberships. On the delete path the reset clears the rows that have
+ * no foreign key to `users` (connector grants, GFS grants and shares,
+ * approval requests, invitations) before the cascade removes the rest. On the
+ * retained path it runs before the `users` transition, and the member's v2
+ * sessions are revoked after it, asserting the new lifecycle version.
  */
 export async function retireDesktopUser(
   actorInput: DesktopUserRetirementActor,
@@ -544,14 +565,14 @@ export async function retireDesktopUser(
     }
 
     const userResult = await db.query(
-      `SELECT id::text AS id, lifecycle_state, lifecycle_version
+      `SELECT id::text AS id, email, lifecycle_state, lifecycle_version
          FROM users
         WHERE id = $1::uuid
         FOR UPDATE`,
       [targetUserId]
     )
     const user = userResult.rows[0] as
-      | { id?: unknown; lifecycle_state?: unknown; lifecycle_version?: unknown }
+      | { id?: unknown; email?: unknown; lifecycle_state?: unknown; lifecycle_version?: unknown }
       | undefined
     if (!user || user.id !== targetUserId) {
       throw new DesktopUserRetirementError('not_found', 'Desktop user does not exist')
@@ -564,6 +585,15 @@ export async function retireDesktopUser(
     }
     const lifecycleVersion = requireLifecycleVersion(user.lifecycle_version)
     await options.authorize?.(db)
+    // Fail closed: the reset matches the member's pending invitations by this
+    // address, so a blank one would revoke none of them and skip that part.
+    if (typeof user.email !== 'string' || !user.email.trim()) {
+      throw new DesktopUserRetirementError(
+        'retirement_conflict',
+        'Desktop user has no email address'
+      )
+    }
+    const resetInput = { userId: targetUserId, email: user.email, actor, requestId }
 
     const history = await db.query(
       `SELECT EXISTS(
@@ -588,6 +618,10 @@ export async function retireDesktopUser(
 
     if (!hasLinkHistory && options.retainWithoutLinkHistory !== true && !memberSignInConfigured()) {
       await disableWorkflowApprovalMedium(db, targetUserId)
+      // The delete cascades memberships, Host and Context access, workflow
+      // grants, codes and sessions. The reset clears what has no foreign key
+      // to users and would otherwise outlive the row.
+      await revokeMemberAccessInTransaction(db, resetInput)
       const deleted = await db.query(
         `DELETE FROM users
           WHERE id = $1::uuid
@@ -653,6 +687,7 @@ export async function retireDesktopUser(
     }
 
     await disableWorkflowApprovalMedium(db, targetUserId)
+    await revokeMemberAccessInTransaction(db, resetInput)
 
     const transitioned = await db.query(
       `UPDATE users
@@ -690,6 +725,10 @@ export async function retireDesktopUser(
     const nextLifecycleVersion = requireLifecycleVersion(
       (transitioned.rows[0] as { lifecycle_version?: unknown } | undefined)?.lifecycle_version
     )
+    // An admin or team admin removes someone else, so no actor context: any
+    // value would make the revocation a self-service one, which returns 0.
+    // Passing the new version makes it assert, not bump, the generation.
+    await revokeAllUserSessions(targetUserId, 'member_removed', db, undefined, nextLifecycleVersion)
     const completed = await db.query(
       `UPDATE desktop_user_retirement_operations
           SET status = 'completed',

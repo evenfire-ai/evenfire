@@ -1,18 +1,46 @@
 import type { ApiRequestError } from './api.types'
 
-const MEMBER_EMAIL_RETIRED_MESSAGE =
-  "This email belongs to a removed member and can't be invited again."
+export type RetiredMemberInvitation = {
+  /** When the member was removed; null when the answer does not carry it. */
+  removedAt: string | null
+  userId: string | null
+}
+
+function bodyString(body: Record<string, unknown> | undefined, key: string): string | null {
+  const value = body?.[key]
+  return typeof value === 'string' && value.trim() ? value : null
+}
 
 /**
- * Message for a failed invitation request. The invitation guard answers 409
- * `member_email_retired` for a removed member's address; `formatApiError`
- * prefixes every status error with "409 Conflict - ", which reads as noise for
- * this refusal. Keyed on the machine-readable code, not the message text.
- * Returns undefined for any other error, so each screen keeps its own handling.
+ * Reads a failed invitation request. The invitation guard answers 409
+ * `member_email_retired` for a removed member's address, with the removal time
+ * and user id in the body; the screen then asks the admin to confirm a restore
+ * and resends the request with `restoreRemovedMember`. Keyed on the
+ * machine-readable code, not the message text. Returns undefined for any other
+ * error, so each screen keeps its own handling.
  */
-export function describeRetiredMemberInvitationError(error: unknown): string | undefined {
-  if (error instanceof Error && (error as ApiRequestError).code === 'member_email_retired') {
-    return MEMBER_EMAIL_RETIRED_MESSAGE
+export function describeRetiredMemberInvitationError(
+  error: unknown
+): RetiredMemberInvitation | undefined {
+  if (!(error instanceof Error)) return undefined
+  const apiError = error as ApiRequestError
+  if (apiError.code !== 'member_email_retired') return undefined
+  return {
+    removedAt: bodyString(apiError.body, 'removedAt'),
+    userId: bodyString(apiError.body, 'userId'),
   }
-  return undefined
+}
+
+/**
+ * Message for a failed confirmed re-invite. `formatApiError` prefixes every
+ * status error with "409 Conflict - "; for `member_not_removed` (the address
+ * is no longer a removed member's) the route's own message reads cleaner.
+ */
+export function describeRestoreInvitationError(error: unknown): string {
+  if (!(error instanceof Error)) return 'Failed to create invitation'
+  const apiError = error as ApiRequestError
+  if (apiError.code === 'member_not_removed') {
+    return bodyString(apiError.body, 'message') ?? error.message
+  }
+  return error.message
 }

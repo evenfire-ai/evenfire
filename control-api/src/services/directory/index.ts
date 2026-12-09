@@ -20,6 +20,24 @@ export type {
 } from './users.js'
 
 export {
+  findNewestQualifyingRestore,
+  findQualifyingRestore,
+  hasPendingQualifyingRestore,
+  insertPendingInvitationRestore,
+  listRemovedMembers,
+  restoreRemovedMember,
+  restoreRemovedMemberFromControlUi,
+  UserRestorationError,
+} from './userRestoration.js'
+export type {
+  RemovedMember,
+  RestoreRemovedMemberInput,
+  RestoreRemovedMemberResult,
+  RestoreTeam,
+  UserRestorationErrorCode,
+} from './userRestoration.js'
+
+export {
   adminDeleteTeam,
   createTeam,
   createTeamForUser,
@@ -68,6 +86,7 @@ export {
   updateMemberRole,
   updateProfile,
 } from './membership.js'
+export type { InvitationRestoreConfirmation } from './membership.js'
 export {
   setInvitationPasswordForUser,
   setInvitationPasswordForEmail,

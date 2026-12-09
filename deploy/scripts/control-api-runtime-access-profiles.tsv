@@ -93,6 +93,7 @@ usage_hourly	legacy_dml
 user_agents	legacy_dml
 user_contexts	legacy_dml
 user_notification_preferences	legacy_dml
+user_restoration_operations	link_lifecycle
 user_workflow_triggers	legacy_dml
 users	legacy_dml
 workflow_approval_medium_accounts	legacy_dml

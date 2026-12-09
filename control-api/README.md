@@ -145,7 +145,9 @@ Admin sessions are signed as RS256 JWTs with audience `control-ui`. UI-facing ro
 - `GET /api/v1/admin/auth/me`
 - `POST /api/v1/admin/auth/logout`
 - `GET /api/v1/admin/users`
-- `DELETE /api/v1/admin/users/:userId` — hard-deletes the user row (profiles, personal context/agent links, and their `team_members` rows CASCADE). Teams are retained even if this leaves them with zero members. User-linked audit/history rows keep their event data but set the deleted user reference to `NULL`. **Destructive and irreversible** for that user id.
+- `DELETE /api/v1/admin/users/:userId` — removes a member and revokes their access at once (teams, sessions, connectors, Host and workflow access, GFS grants, pending invitations). With OIDC member sign-in configured, or when the account has operator-link or OIDC link history, the row is kept as `retired` and can be restored; otherwise it is hard-deleted (profiles, personal context/agent links, and their `team_members` rows CASCADE; user-linked audit/history rows keep their event data but set the deleted user reference to `NULL`), which is irreversible for that user id. Teams are retained even if this leaves them with zero members.
+- `GET /api/v1/admin/users/removed` — lists removed (retired) members.
+- `POST /api/v1/admin/users/:userId/restore` — restores a removed member with the chosen teams and roles; needs a reason, `lifecycleVersion` and an idempotency key.
 - `GET /api/v1/admin/teams`
 - `POST /api/v1/admin/teams` — creates a team shell without assigning initial members
 - `DELETE /api/v1/admin/teams/:teamId` — hard-deletes an empty team (invitations, inactive memberships, team context/agent links CASCADE). Active members block deletion (`409 team_not_empty`); a team referenced by workflow audit history is kept (`409 team_has_audit_history`). **Destructive and irreversible** for that team id.
@@ -316,10 +318,12 @@ Settings:
   `name`, `nickname`, `preferred_username`, or `given_name`.
 - `CONTROL_API_OIDC_ACCOUNT_CREATION`: what a first sign-in that finds no
   account does. Unset, a non-Entra issuer signs in only existing accounts,
-  with one exception: a sign-in started from a pending member invitation link
-  creates the account that invitation was sent to, when the verified email
-  matches the invited address. The required claim still applies, and that
-  account joins only the teams of the person's pending invitations. The
+  with one exception: a pending member invitation creates the account it was
+  sent to. That happens from a sign-in started from its link when the
+  verified email matches the invited address, or from a plain sign-in when
+  the issuer sends `email_verified: true` for that address. The required
+  claim still applies, and that account joins only the teams of the person's
+  pending invitations. The
   setting is refused for Entra ID, which always creates accounts for the
   pinned tenant. Two values turn creation on for other issuers. With either,
   an account is created only when the ID token has an `email` claim and
@@ -340,8 +344,8 @@ Settings:
     `accounts.google.com` needs the `hd` required claim, so only `enabled`
     can turn creation on there.
 - `CONTROL_API_OIDC_NEW_MEMBER_TEAM_ID`: a team UUID that each account the
-  sign-in creates joins as a `member`. It is not applied to an account an
-  invitation link creates while account creation is off.
+  sign-in creates joins as a `member`. It is not applied to an account a
+  pending invitation creates while account creation is off.
 - Entra ID is an issuer on `login.microsoftonline.com`,
   `login.microsoftonline.us` or `login.partner.microsoftonline.cn`. It needs
   `CONTROL_API_OIDC_TENANT_ID` (a tenant GUID), and the issuer must be
@@ -436,12 +440,14 @@ Provider checklist:
   `OIDC endpoint does not match the pinned provider endpoint`.
 - **`email_verified`.** Know what your issuer's `email_verified` proves. A
   first sign-in with a verified email links to the existing account with that
-  address, or creates one where account creation is on or where an invitation
-  link to that address started the sign-in. OpenID Connect leaves how an
-  address is verified to the issuer.
+  address, or creates one where account creation is on. While it is off, an
+  account is created only for an address with a pending member invitation:
+  from that invitation's link, or from a plain sign-in when the issuer sends
+  `email_verified: true`. OpenID Connect leaves how an address is verified to
+  the issuer.
 - **New-member team.** Don't set one for an issuer that isn't bound to your
-  company: every account the sign-in creates joins that team, except one an
-  invitation link creates while account creation is off.
+  company: every account the sign-in creates joins that team, except one a
+  pending invitation creates while account creation is off.
 - **Okta groups.** Okta's org authorization server puts the groups claim in
   the ID token only when the `groups` scope is requested, and sign-in doesn't
   request it. Add the groups claim on a custom authorization server instead,

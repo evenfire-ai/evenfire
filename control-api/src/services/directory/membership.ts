@@ -1,4 +1,5 @@
 import { type DbClient, pool, withTransaction } from '../../db.js'
+import { rootLogger } from '../../observability/logger.js'
 import { registerAndSendInvitation } from '../invitationFlowRegistrationService.js'
 import { appendControlApiPermissionEventsInTransaction } from '../tracing/controlApiPermissionEvents.js'
 import {
@@ -30,6 +31,13 @@ import {
   roleCanDeleteMembers,
   roleCanInviteMembers,
 } from './types.js'
+import {
+  UserRestorationError,
+  acceptedSinceLatestRestoreSql,
+  findQualifyingRestore,
+  insertPendingInvitationRestore,
+  restoreRemovedMember,
+} from './userRestoration.js'
 import { DesktopUserRetirementError, retireDesktopUser } from './users.js'
 
 export {
@@ -525,19 +533,50 @@ async function deliverAndActivateInvitation(
   )
 }
 
+/**
+ * A Control admin's confirmation that an invitation to a removed member's
+ * address restores that member when accepted (spec §5.5).
+ */
+export type InvitationRestoreConfirmation = {
+  controlAdminId: string
+  userId: string
+  reason: string
+}
+
 async function createInvitationForTeamsRecord(
   input: InvitationForTeamsInput,
-  options: { sendEmail: boolean }
+  options: { sendEmail: boolean; restore?: InvitationRestoreConfirmation }
 ) {
-  cleanupStaleDraftInvitations().catch(() => undefined)
   const purpose = normalizeInvitationPurpose(input.purpose)
-  const inserted = await withTransaction(async db =>
-    insertInvitationForTeams(db, {
+  const restore = options.restore
+  // Only a member invitation restores (spec §5.6): no acceptance path restores
+  // through any other purpose, so a record on one could never complete. No
+  // caller passes one; a caller that did has a bug, refused before any write.
+  if (restore && purpose !== 'member_invitation') {
+    throw new Error(`A restore confirmation needs a member_invitation, not ${purpose}`)
+  }
+  // Best-effort removal of other, stale drafts: its failure must not fail this
+  // invitation, and the hourly cleanup timer retries it.
+  cleanupStaleDraftInvitations().catch(() => undefined)
+  const inserted = await withTransaction(async db => {
+    const invitation = await insertInvitationForTeams(db, {
       ...input,
       purpose,
       status: options.sendEmail ? 'draft' : 'pending',
     })
-  )
+    if (restore) {
+      // The pending restore record commits with the invitation or not at all.
+      // It locks the user row after the invitation insert; that new row is
+      // invisible to every other transaction until commit, so this cannot
+      // invert the user-then-invitation lock order of the acceptance paths.
+      await insertPendingInvitationRestore(db, {
+        ...restore,
+        invitationId: invitation.invitation.id,
+        teams: invitation.teams.map(team => ({ teamId: team.team_id, role: team.role })),
+      })
+    }
+    return invitation
+  })
 
   if (!options.sendEmail) {
     return invitationForTeamsResponse(inserted.invitation, inserted.teams)
@@ -550,7 +589,8 @@ export async function createInvitation(
   teamId: string | null | undefined,
   inviteeName: string,
   email: string,
-  role: InviteRole
+  role: InviteRole,
+  restore?: InvitationRestoreConfirmation
 ) {
   const normalizedRole = normalizeTeamRoleInput(role) || 'member'
   const normalizedTeamId = String(teamId || '').trim()
@@ -560,17 +600,25 @@ export async function createInvitation(
     purpose: 'member_invitation',
     teamAssignments: normalizedTeamId ? [{ teamId: normalizedTeamId, role: normalizedRole }] : [],
     fallbackRole: normalizedRole,
+    ...(restore ? { restore } : {}),
   })
 }
 
+/**
+ * With `restore`, a pending restore record for the removed member is inserted
+ * in the invitation's insert transaction (spec §5.5). Only a `member_invitation`
+ * takes one: with any other purpose this throws before any write.
+ */
 export async function createInvitationForTeams(input: {
   inviteeName: string
   email: string
   teamAssignments?: readonly InvitationTeamAssignment[]
   purpose?: InvitationPurpose
   fallbackRole?: InviteRole
+  restore?: InvitationRestoreConfirmation
 }) {
-  return createInvitationForTeamsRecord(input, { sendEmail: true })
+  const { restore, ...invitation } = input
+  return createInvitationForTeamsRecord(invitation, { sendEmail: true, restore })
 }
 
 export async function createSilentInvitationForTeams(input: {
@@ -636,6 +684,8 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
     return { error: 'oidc_linked' as const }
   }
 
+  // A restored member gets only the teams granted at the restore (spec §7,
+  // #1219), so an invitation accepted before the latest restore is not copied.
   const invitationResult = await pool.query(
     `SELECT i.id, i.team_id, i.invitee_name, i.email, i.role, i.token, i.status, i.purpose, i.created_at, i.expires_at, i.accepted_at,
             i.accepted_user_id,
@@ -647,6 +697,7 @@ export async function createPasswordSetupInvitationForUser(userId: string) {
           i.accepted_user_id = $1
           OR LOWER(i.email) = LOWER($2)
         )
+        AND ${acceptedSinceLatestRestoreSql('i', '$1::uuid')}
       ORDER BY i.accepted_at DESC NULLS LAST, i.created_at DESC
       LIMIT 1`,
     [normalizedUserId, user.email]
@@ -890,6 +941,63 @@ function invitationAcceptanceRefusal(
 /** Taken before an acceptance can insert the invitee; see acceptInvitationInTransaction. */
 const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
 
+async function lockAcceptanceUser(
+  db: Pick<DbClient, 'query'>,
+  userId: string
+): Promise<InvitationUserRow | undefined> {
+  const locked = await db.query(
+    `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE`,
+    [userId]
+  )
+  return locked.rows[0] as InvitationUserRow | undefined
+}
+
+/**
+ * Restores a removed member whose acceptance names a confirmed restore
+ * invitation (spec §5.6). The caller holds the user row lock; the invitation
+ * and the restore record are locked next, the acceptance's lock order. The
+ * restore writes no team: the acceptance's upsert writes the invitation's.
+ * Returns the restore's operation id, or null when the member is not restored.
+ */
+async function restoreForAcceptance(
+  db: Pick<DbClient, 'query'>,
+  user: InvitationUserRow,
+  invitationId: string
+): Promise<{ operationId: string } | null> {
+  const qualifying = await findQualifyingRestore(db, {
+    userId: user.id,
+    lifecycleVersion: user.lifecycle_version,
+    email: user.email,
+    invitationId,
+  })
+  if (!qualifying) return null
+  try {
+    const restored = await restoreRemovedMember(db, {
+      via: 'invitation',
+      userId: user.id,
+      restoreOperationId: qualifying.id,
+      invitationId: qualifying.invitationId,
+    })
+    return { operationId: restored.operationId }
+  } catch (error) {
+    // A conflict means the row no longer restores (spec §5.6 "Concurrency"):
+    // the password path then answers user_retired, and the caller's savepoint
+    // rollback undoes whatever the restore wrote. Any other error propagates.
+    if (!(error instanceof UserRestorationError) || error.code !== 'restore_conflict') throw error
+    rootLogger.warn(
+      {
+        component: 'invitation_acceptance',
+        event: 'invitation_restore_conflict',
+        userId: user.id,
+        invitationId,
+        errorCode: error.code,
+      },
+      'the restore invitation no longer restores the removed member'
+    )
+    return null
+  }
+}
+
 /**
  * Accepts an invitation for `email` inside the caller's transaction.
  *
@@ -903,9 +1011,16 @@ const ACCEPTANCE_USER_SAVEPOINT = 'invitation_acceptance_user'
  * decided again on the locked invitation row, and the lifecycle decision, the
  * response and session issuance use the locked user row.
  *
+ * A removed (retired) user is refused `user_retired`, unless the invitation is
+ * a confirmed restore invitation for that user (spec §5.6). Then the user is
+ * restored first, in this transaction, and the acceptance goes on with the
+ * restored row, re-read because its lifecycle_version changed. The result's
+ * `restored` names the restore's operation id; it is for the caller's log
+ * line after commit and is never part of `data`, the response body.
+ *
  * Every refusal decided after ensureInvitationUser rolls back to a savepoint
- * taken before it, so the user and profile rows inserted for a refused call
- * are not committed with the refusal (#1541). Both callers run inside a
+ * taken before it, so the user and profile rows inserted for a refused call,
+ * and a restore, are not committed with the refusal (#1541). Both callers run inside a
  * transaction. An error propagates with the savepoint still open; the caller's
  * transaction is then rolled back whole.
  */
@@ -930,18 +1045,27 @@ async function acceptInvitationInTransaction(
   // profiles, the order Google login uses). This by-id read re-locks the row
   // this transaction already holds and stays the authoritative lifecycle read.
   const ensured = await ensureInvitationUser(db, candidate.email, candidate.invitee_name)
-  const locked = await db.query(
-    `SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE`,
-    [ensured.id]
-  )
-  const user = locked.rows[0] as InvitationUserRow | undefined
+  let user = await lockAcceptanceUser(db, ensured.id)
   if (!user) return refused('not_found' as const)
-  // A retirement that committed while this transaction waited on the lock wins
-  // before any invitation or membership write.
+  // A removed member is restored only by a confirmed restore invitation (spec
+  // §5.6): the restore runs before any invitation or membership write, and a
+  // later refusal rolls it back with the savepoint. Otherwise a retirement,
+  // also one that committed while this transaction waited on the lock, wins.
+  let restored: { operationId: string } | null = null
+  if (user.lifecycle_state === 'retired') {
+    restored = await restoreForAcceptance(db, user, candidate.id)
+    if (!restored) return refused('user_retired' as const)
+    // The restore advanced lifecycle_version and cleared the password: the
+    // response and the session must carry the restored row.
+    user = await lockAcceptanceUser(db, user.id)
+    if (!user) return refused('not_found' as const)
+  }
   if (user.lifecycle_state !== 'active') return refused('user_retired' as const)
 
   const invitation = await readInvitationForAcceptance(db, lookup, true)
   if (!invitation) return refused('not_found' as const)
+  // The restore qualified this invitation only; it must be the one accepted.
+  if (restored && invitation.id !== candidate.id) return refused('user_retired' as const)
   const refusal = invitationAcceptanceRefusal(invitation, email)
   if (refusal) return refused(refusal)
 
@@ -967,6 +1091,7 @@ async function acceptInvitationInTransaction(
       lifecycleState: user.lifecycle_state,
       lifecycleVersion: user.lifecycle_version,
     },
+    ...(restored ? { restored } : {}),
   }
 }
 
@@ -1082,6 +1207,8 @@ export async function listManagedMembersForUser(userId: string, targetUserId?: s
                      AND u.password_hash IS NULL
                      -- Password setup resend refuses an OIDC-linked account.
                      AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
+                     -- Nor does it copy an invitation accepted before the latest restore.
+                     AND ${acceptedSinceLatestRestoreSql('i', 'u.id')}
                 ) AS password_pending_from_accepted_invitation,
                 jsonb_agg(
                   jsonb_build_object(
@@ -1140,6 +1267,8 @@ export async function listManagedMembersForUser(userId: string, targetUserId?: s
                      AND u.password_hash IS NULL
                      -- Password setup resend refuses an OIDC-linked account.
                      AND NOT EXISTS (SELECT 1 FROM user_oidc_links l WHERE l.user_id = u.id)
+                     -- Nor does it copy an invitation accepted before the latest restore.
+                     AND ${acceptedSinceLatestRestoreSql('i', 'u.id')}
                 ) AS password_pending_from_accepted_invitation,
                 jsonb_agg(
                   jsonb_build_object(
@@ -1339,6 +1468,26 @@ export async function createManagedInvitationForUser(
       }
     }
 
+    // Team admins never restore a removed member (spec §5.5), so a removed
+    // address is refused, after authority so a caller without it learns
+    // nothing about the address. FOR KEY SHARE waits for a removal or restore
+    // holding the row and keeps one from starting until this commits.
+    const invitees = await db.query(
+      `SELECT lifecycle_state
+         FROM users
+        WHERE lower(email) = $1
+        ORDER BY id
+        FOR KEY SHARE`,
+      [normalizedEmail]
+    )
+    if (
+      (invitees.rows as Array<{ lifecycle_state: string }>).some(
+        row => row.lifecycle_state === 'retired'
+      )
+    ) {
+      return { error: 'member_email_retired' as const }
+    }
+
     return insertInvitationForTeams(db, {
       inviteeName: normalizedInviteeName || fallbackName,
       email: normalizedEmail,
@@ -1371,7 +1520,8 @@ export async function updateManagedMemberRoleForUser(
   const targetId = targetUserId.trim().toLowerCase()
   const normalizedTeamId = teamId.trim().toLowerCase()
   return withTransaction(async db => {
-    // A retired user keeps team_members.status = 'active'; as in dev's
+    // Removal marks memberships 'deleted', but a member removed before removal
+    // reset their access still has team_members.status = 'active'; as in dev's
     // findMemberRole, only users whose lifecycle is active hold a role here.
     // Global lock order for team_members rows: (team_id, user_id), shared
     // with deleteManagedMemberForUser and the deleteManagedUserForUser

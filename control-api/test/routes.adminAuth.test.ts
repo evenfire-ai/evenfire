@@ -578,6 +578,84 @@ describe('routes/adminAuth', () => {
     errorLog.mockRestore()
   })
 
+  it('logs member_restored when the bundled desktop acceptance restores a removed member', async () => {
+    const invitationId = '11111111-1111-4111-8111-111111111111'
+    const userId = '33333333-3333-4333-8333-333333333333'
+    controlAdminInvitationRegistrationSvc.validateControlAdminInvitationToken.mockResolvedValue({
+      email: 'invitee@example.test',
+      invitationUuid: invitationId,
+    })
+    adminSvc.completeControlAdminInvitation.mockResolvedValue({
+      id: '22222222-2222-4222-8222-222222222222',
+      username: 'new-admin',
+      email: 'invitee@example.test',
+      passwordHash: 'hash',
+      sessionVersion: 1,
+      role: 'admin',
+      status: 'active',
+      failedAttempts: 0,
+      lockedUntil: null,
+    })
+    directorySvc.getPendingMemberInvitationForEmail.mockResolvedValue({ id: 'desk-invite' })
+    directorySvc.acceptInvitationById.mockResolvedValue({
+      data: { accepted: true, userId },
+      lockedUser: { lifecycleState: 'active', lifecycleVersion: 4 },
+      restored: { operationId: 'restore-op-1' },
+    })
+    directorySvc.setInvitationPasswordForUser.mockResolvedValue({
+      data: { passwordUpdated: true },
+    })
+    const info = vi.spyOn(rootLogger, 'info').mockImplementation(() => undefined as never)
+
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminAuthRouter())
+
+    try {
+      const res = await request(app).post('/admin/auth/control-admin-invitations/complete').send({
+        token: 'example.jwt.value',
+        email: 'invitee@example.test',
+        username: 'new-admin',
+        password: 'example-password',
+      })
+
+      expect(res.status).toBe(200)
+      expect(res.body).toMatchObject({ completed: true, desktopAccessCompleted: true })
+      const restoreLogs = info.mock.calls.filter(
+        ([payload]) => (payload as { event?: unknown }).event === 'member_restored'
+      )
+      expect(restoreLogs).toEqual([
+        [
+          { event: 'member_restored', userId, via: 'invitation', operationId: 'restore-op-1' },
+          expect.any(String),
+        ],
+      ])
+      expect(JSON.stringify(restoreLogs)).not.toContain('invitee@example.test')
+
+      // An acceptance that restored no one logs nothing.
+      directorySvc.acceptInvitationById.mockResolvedValue({
+        data: { accepted: true, userId },
+        lockedUser: { lifecycleState: 'active', lifecycleVersion: 4 },
+      })
+      info.mockClear()
+      const plain = await request(app).post('/admin/auth/control-admin-invitations/complete').send({
+        token: 'example.jwt.value',
+        email: 'invitee@example.test',
+        username: 'new-admin',
+        password: 'example-password',
+      })
+      expect(plain.status).toBe(200)
+      expect(directorySvc.acceptInvitationById).toHaveBeenCalledTimes(2)
+      expect(
+        info.mock.calls.filter(
+          ([payload]) => (payload as { event?: unknown }).event === 'member_restored'
+        )
+      ).toEqual([])
+    } finally {
+      info.mockRestore()
+    }
+  })
+
   it('denies bundled desktop completion before consuming the admin invitation when password work is busy', async () => {
     controlAdminInvitationRegistrationSvc.validateControlAdminInvitationToken.mockResolvedValue({
       email: 'invitee@example.test',

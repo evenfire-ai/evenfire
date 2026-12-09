@@ -263,6 +263,15 @@ export async function apiSend(
         'Invitations are unavailable — member registration is misconfigured. Check the server logs for details.'
       )
     }
+    // control-api refuses an invitation to a removed member's address with a bare 409
+    // { error: 'member_email_retired' }, which external-rest-api passes through.
+    if (res.status === 409 && publicError.code === 'member_email_retired') {
+      throw new ProfileApiError(
+        res.status,
+        publicError.code,
+        'This email belongs to a removed member. Ask your Evenfire administrator to restore them.'
+      )
+    }
     throw new ProfileApiError(
       res.status,
       publicError.code ?? null,

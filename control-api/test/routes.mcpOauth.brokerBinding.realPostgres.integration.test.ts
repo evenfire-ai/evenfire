@@ -240,10 +240,29 @@ describeRealPostgres('broker user rule: entry to the calling Host (real Postgres
     await expectNoGrant(user)
   })
 
-  it('R7b: a retired user gets no_grant although the grant remains', async () => {
+  it('R7b: a retired user gets no_grant, also with a grant and Host access an older removal left', async () => {
     const user = await seedActiveMember(db, { agents: [HOST] })
     await connect(user)
     await retire(user)
+    const access = async () =>
+      (
+        await dbPool.query(
+          `SELECT (SELECT count(*)::int FROM oauth_grants WHERE user_id = $1) AS grants,
+                  (SELECT count(*)::int FROM user_agents WHERE user_id = $1::uuid) AS agents`,
+          [user]
+        )
+      ).rows
+    // Removal deletes the member's connector grant and direct Host access.
+    expect(await access()).toEqual([{ grants: 0, agents: 0 }])
+    // Fixture: a member removed before removal reset their access still
+    // holds both; the lifecycle gate must refuse them.
+    await dbPool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1::uuid, $2)`, [
+      user,
+      HOST,
+    ])
+    await connect(user)
+    // Both are back, so the refusal below comes from the lifecycle gate.
+    expect(await access()).toEqual([{ grants: 1, agents: 1 }])
     await expectNoGrant(user)
   })
 

@@ -2096,6 +2096,28 @@ describeRealPostgres('action access paths on live producers and real PostgreSQL'
         `c5-final-authority-${randomUUID()}`,
         `c5-final-authority-request-${randomUUID()}`
       )
+      // Removal also revokes the member's sessions, which would deny the
+      // action by itself. Put the admitted session back as it was, so only
+      // the final authority's lifecycle gate can deny it.
+      const session = () =>
+        databasePool.query<{ revoked: boolean; session_version: number }>(
+          `SELECT revoked_at IS NOT NULL AS revoked, session_version
+             FROM external_user_sessions WHERE sid = $1`,
+          [principalSession.sid]
+        )
+      expect((await session()).rows).toEqual([
+        { revoked: true, session_version: principalSession.sessionVersion + 1 },
+      ])
+      const reseeded = await databasePool.query(
+        `UPDATE external_user_sessions
+            SET revoked_at = NULL, revocation_reason = NULL, session_version = $2
+          WHERE sid = $1`,
+        [principalSession.sid, principalSession.sessionVersion]
+      )
+      expect(reseeded.rowCount).toBe(1)
+      expect((await session()).rows).toEqual([
+        { revoked: false, session_version: principalSession.sessionVersion },
+      ])
     } finally {
       release.resolve()
     }

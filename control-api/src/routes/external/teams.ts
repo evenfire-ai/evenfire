@@ -239,6 +239,9 @@ export function createExternalTeamsRouter(gateway: K8sGateway): Router {
           name || fallbackName
         )
         if ('error' in result) {
+          if (result.error === 'member_email_retired') {
+            return res.status(409).json({ error: 'member_email_retired' })
+          }
           return res.status(result.error === 'forbidden' ? 403 : 400).json({ error: result.error })
         }
         return res

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import {
   deleteAdminTeam,
   deleteAdminUser,
@@ -7,8 +7,11 @@ import {
   getAdminTeams,
   getAdminUserTeams,
   getProfileAdminOverview,
+  listRemovedUsers,
+  restoreRemovedUser,
   revokeAdminTeamInvitation,
 } from '../../lib/api'
+import type { RemovedUser } from '../../lib/api'
 import { ProfileAdminHome } from '../ProfileAdminHome'
 import { ToastProvider } from '../Toast'
 
@@ -29,6 +32,8 @@ vi.mock('../../lib/api', async () => {
     getAdminUserTeams: vi.fn(),
     deleteAdminTeam: vi.fn(),
     deleteAdminUser: vi.fn(),
+    listRemovedUsers: vi.fn(),
+    restoreRemovedUser: vi.fn(),
     resendAdminTeamInvitation: vi.fn(),
     resendAdminUserPasswordSetupInvitation: vi.fn(),
     revokeAdminTeamInvitation: vi.fn(),
@@ -40,6 +45,18 @@ vi.mock('../ControlAdminsPanel', () => ({
     <div>Control admins panel {searchInput}</div>
   ),
 }))
+
+// Shape of one GET /admin/users/removed item (control-api RemovedMember).
+const removedMember: RemovedUser = {
+  id: 'removed-user',
+  email: 'ana@example.com',
+  name: 'Ana Ruiz',
+  displayName: 'Ana Ruiz',
+  removedAt: '2026-12-03T12:00:00.000Z',
+  removedByType: 'control_admin',
+  lifecycleVersion: 3,
+  previousTeams: [{ teamId: 'team-1', teamName: 'Marketing', role: 'member' }],
+}
 
 function renderProfileAdminHome(activeTab: 'users' | 'teams' | 'admins' = 'users') {
   return render(
@@ -104,6 +121,12 @@ describe('ProfileAdminHome — members invitations', () => {
       id: 'accepted-password-pending-user',
     })
     vi.mocked(deleteAdminTeam).mockResolvedValue({ deleted: true, id: 'team-1' })
+    vi.mocked(listRemovedUsers).mockResolvedValue({ items: [removedMember] })
+    vi.mocked(restoreRemovedUser).mockResolvedValue({
+      restored: true,
+      id: 'removed-user',
+      lifecycleVersion: 4,
+    })
   })
 
   afterEach(() => {
@@ -341,14 +364,14 @@ describe('ProfileAdminHome — members invitations', () => {
     await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
 
     fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete member' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove member' }))
 
     await waitFor(() => {
       expect(screen.getByRole('checkbox', { name: /Delete empty teams too/ })).toBeInTheDocument()
     })
 
     fireEvent.click(screen.getByRole('checkbox', { name: /Delete empty teams too/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove member' }))
 
     await waitFor(() => {
       expect(deleteAdminUser).toHaveBeenCalledWith(
@@ -374,21 +397,132 @@ describe('ProfileAdminHome — members invitations', () => {
 
     await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
     fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete member' }))
-    await waitFor(() =>
-      expect(screen.getByRole('button', { name: 'Delete account' })).toBeEnabled()
-    )
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove member' }))
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Remove member' })).toBeEnabled())
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove member' }))
     await waitFor(() => expect(deleteAdminUser).toHaveBeenCalledTimes(1))
     await waitFor(() => expect(screen.getByText('temporary upstream failure')).toBeInTheDocument())
 
-    fireEvent.click(screen.getByRole('button', { name: 'Delete account' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Remove member' }))
     await waitFor(() => expect(deleteAdminUser).toHaveBeenCalledTimes(2))
 
     expect(vi.mocked(deleteAdminUser).mock.calls[1]?.[1]).toEqual(
       vi.mocked(deleteAdminUser).mock.calls[0]?.[1]
     )
+  })
+
+  it('shows the new delete copy', async () => {
+    renderProfileAdminHome()
+
+    await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for member Accepted Invitee' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Remove member' }))
+
+    const dialog = screen.getByRole('alertdialog', { name: 'Remove member?' })
+    expect(dialog).toHaveTextContent(
+      'Remove Accepted Invitee (accepted@example.com)? They lose access at once: their teams, sessions, connectors and Host access are removed. If the account is kept as removed, you can restore it later from Removed members; it comes back with only the access you choose.'
+    )
+    expect(dialog).not.toHaveTextContent(/permanently/i)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Remove member' })).toBeEnabled())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Remove member' }))
+
+    await waitFor(() => expect(screen.getByText('Member removed.')).toBeInTheDocument())
+    expect(deleteAdminUser).toHaveBeenCalledTimes(1)
+  })
+
+  async function showRemovedMembers() {
+    renderProfileAdminHome()
+    await waitFor(() => expect(screen.getByText('Accepted Invitee')).toBeInTheDocument())
+    fireEvent.click(screen.getByRole('button', { name: 'Member status' }))
+    fireEvent.click(screen.getByRole('option', { name: 'Removed' }))
+    await waitFor(() => expect(screen.getByText('ana@example.com')).toBeInTheDocument())
+  }
+
+  it('lists removed members under the Removed filter', async () => {
+    await showRemovedMembers()
+
+    expect(listRemovedUsers).toHaveBeenCalledWith('')
+    expect(screen.getByText('Ana Ruiz')).toBeInTheDocument()
+    expect(screen.getByText('Removed on 3 Dec 2026')).toBeInTheDocument()
+    // The active list and the pending invitations are not part of this view.
+    expect(screen.queryByText('Accepted Invitee')).not.toBeInTheDocument()
+    expect(screen.queryByText('Pending invitations')).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for removed member Ana Ruiz' }))
+    expect(screen.getAllByRole('menuitem').map(item => item.textContent)).toEqual(['Restore'])
+  })
+
+  it('labels a removed member by display name in the row and the dialog', async () => {
+    vi.mocked(listRemovedUsers).mockResolvedValueOnce({
+      items: [{ ...removedMember, name: 'a.ruiz', displayName: 'Ana Ruiz' }],
+    })
+    await showRemovedMembers()
+
+    expect(screen.getByText('Ana Ruiz')).toBeInTheDocument()
+    expect(screen.queryByText('a.ruiz')).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for removed member Ana Ruiz' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' }))
+    const dialog = screen.getByRole('dialog', { name: 'Restore member?' })
+    expect(dialog).toHaveTextContent('Ana Ruiz (ana@example.com) was removed on')
+  })
+
+  it('searches removed members on the server', async () => {
+    await showRemovedMembers()
+
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search members' }), {
+      target: { value: 'ana' },
+    })
+
+    await waitFor(() => expect(listRemovedUsers).toHaveBeenLastCalledWith('ana'))
+  })
+
+  it('keeps the newest removed-members search when an older one answers last', async () => {
+    await showRemovedMembers()
+    let answerOld: (value: { items: RemovedUser[] }) => void = () => undefined
+    let answerNew: (value: { items: RemovedUser[] }) => void = () => undefined
+    vi.mocked(listRemovedUsers)
+      .mockImplementationOnce(() => new Promise(resolve => (answerOld = resolve)))
+      .mockImplementationOnce(() => new Promise(resolve => (answerNew = resolve)))
+    const search = screen.getByRole('searchbox', { name: 'Search members' })
+
+    fireEvent.change(search, { target: { value: 'ana' } })
+    await waitFor(() => expect(listRemovedUsers).toHaveBeenLastCalledWith('ana'))
+    fireEvent.change(search, { target: { value: 'bob' } })
+    await waitFor(() => expect(listRemovedUsers).toHaveBeenLastCalledWith('bob'))
+
+    const bob = { ...removedMember, id: 'removed-bob', email: 'bob@example.com', name: 'Bob' }
+    await act(async () => answerNew({ items: [bob] }))
+    await act(async () => answerOld({ items: [removedMember] }))
+
+    expect(screen.getByText('bob@example.com')).toBeInTheDocument()
+    expect(screen.queryByText('ana@example.com')).not.toBeInTheDocument()
+  })
+
+  it('restores a removed member and refreshes both lists', async () => {
+    await showRemovedMembers()
+    expect(getProfileAdminOverview).toHaveBeenCalledTimes(1)
+    expect(listRemovedUsers).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Actions for removed member Ana Ruiz' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Restore' }))
+    const dialog = screen.getByRole('dialog', { name: 'Restore member?' })
+    fireEvent.change(screen.getByLabelText('Reason (required)'), {
+      target: { value: 'Rehired' },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Restore account' }))
+
+    await waitFor(() => expect(screen.getByText('Member restored.')).toBeInTheDocument())
+    expect(restoreRemovedUser).toHaveBeenCalledWith(
+      'removed-user',
+      { reason: 'Rehired', lifecycleVersion: 3, teams: [] },
+      expect.objectContaining({ idempotencyKey: expect.any(String) })
+    )
+    expect(dialog).not.toBeInTheDocument()
+    await waitFor(() => expect(getProfileAdminOverview).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(listRemovedUsers).toHaveBeenCalledTimes(2))
+    expect(screen.getAllByText('Member restored.')).toHaveLength(1)
   })
 
   async function openDeleteTeamDialog() {

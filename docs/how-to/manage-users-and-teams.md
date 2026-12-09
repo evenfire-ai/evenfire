@@ -173,11 +173,18 @@ There is no "deactivate" for members. The options are:
 
 - **Remove from a team** (team detail → member row → **Remove member**). This
   ends that one membership. The account stays.
-- **Delete member** (Members tab or member detail). Team memberships are
-  removed first. If the member was the only person on some teams, you can tick
-  **Delete empty teams too**. The account is hard-deleted, or kept as a
-  retired record if it was ever linked to a control admin. Its approval DM
+- **Remove member** (Members tab or member detail). The member's access ends
+  at once: team memberships, sessions, connectors, Host and workflow access,
+  EvenDrive (GFS) grants and pending invitations are all revoked. If the member was the only person on some teams, you
+  can tick **Delete empty teams too**. With OIDC member sign-in configured, or
+  if the account was ever linked to a control admin or an OIDC identity, the
+  account is kept as removed. Otherwise it is hard-deleted. Its approval DM
   accounts are disabled either way.
+- **Restore a removed member** (Users → **Removed** → **Restore**). Choose the
+  teams and roles and give a reason. The member comes back with only the
+  access you choose, not what they had before, and the old password is
+  cleared: they set a new one or sign in with the provider. You can also invite the removed address again; Control asks
+  you to confirm first, and accepting the invitation restores the account.
 - **Delete a team** (Teams tab → **Delete**). The API only deletes a team with
   no active members, and returns `team_not_empty` otherwise. Remove or delete
   its members first. A team referenced by workflow audit history is kept, and
@@ -186,9 +193,11 @@ There is no "deactivate" for members. The options are:
 - **Delete admin** (Admins tab). This removes the admin's Control UI access
   immediately: their sessions end and their EvenDrive operator link is
   revoked. It also revokes their pending or opened Control Admin invitations
-  and any pending paired Desktop invitations. The record is kept as `disabled`
-  for audit and is hidden from the list. You cannot delete your own admin
-  account. Deleting an admin does not delete a member account they also hold.
+  and any pending paired Desktop invitations. A re-invite of a removed member
+  that they confirmed no longer restores that account. The record is kept as
+  `disabled` for audit and is hidden from the list. You cannot delete your own
+  admin account. Deleting an admin does not delete a member account they also
+  hold.
 
 ## Related
 

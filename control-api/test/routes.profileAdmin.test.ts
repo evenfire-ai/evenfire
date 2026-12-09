@@ -50,12 +50,18 @@ const serviceErrors = vi.hoisted(() => ({
       super(code)
     }
   },
+  UserRestorationError: class UserRestorationError extends Error {
+    constructor(readonly code: string) {
+      super(code)
+    }
+  },
 }))
 
 vi.mock('../src/services/directory/index.js', () => ({
   ...svc,
   AgentGrantPreconditionError: serviceErrors.AgentGrantPreconditionError,
   DesktopUserRetirementError: serviceErrors.DesktopUserRetirementError,
+  UserRestorationError: serviceErrors.UserRestorationError,
 }))
 
 const TEST_ADMIN_SUB = '11111111-1111-4111-8111-111111111111'
@@ -210,31 +216,229 @@ describe('routes/profileAdmin', () => {
     { route: '/admin/teams/t1/invitations', create: 'createInvitation' },
   ] as const
 
+  const REMOVED_AT = '2026-12-03T10:15:00.000Z'
+  const REMOVED_MEMBER = {
+    id: 'user-9',
+    email: 'removed@example.com',
+    lifecycleState: 'retired',
+    removedAt: REMOVED_AT,
+  }
+
+  function invitationApp() {
+    const app = express()
+    app.use(express.json())
+    app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
+    return app
+  }
+
   it.each(INVITATION_ROUTES)(
-    'refuses $route for a removed member with member_email_retired and no member to open',
+    'answers member_email_retired with removedAt and userId on $route',
     async ({ route, create }) => {
-      svc.listUsers.mockResolvedValue([
-        { id: 'user-9', email: 'removed@example.com', lifecycleState: 'retired' },
-      ])
+      svc.listUsers.mockResolvedValue([REMOVED_MEMBER])
 
-      const app = express()
-      app.use(express.json())
-      app.use(createAdminRouter(gatewayStub as unknown as K8sGateway))
-
-      const res = await request(app)
+      const res = await request(invitationApp())
         .post(route)
         .send({ name: 'Removed Member', email: 'Removed@Example.com', role: 'member' })
         .expect(409)
 
+      // Still no memberId: the Users page does not list a removed member.
       expect(res.body).toEqual({
         error: 'member_email_retired',
-        message: "This email belongs to a removed member and can't be invited again.",
+        message:
+          'This email belongs to a removed member. Confirm to invite them again; accepting the invitation restores their account.',
+        email: 'removed@example.com',
+        removedAt: REMOVED_AT,
+        userId: 'user-9',
+      })
+      expect(svc.listUsers).toHaveBeenCalledWith('removed@example.com', { includeRetired: true })
+      expect(svc[create]).not.toHaveBeenCalled()
+    }
+  )
+
+  const RESTORE = {
+    controlAdminId: TEST_ADMIN_SUB,
+    userId: 'user-9',
+    reason: 'Back from leave',
+  }
+
+  it.each([
+    {
+      route: '/admin/invitations',
+      create: 'createInvitationForTeams',
+      expected: [
+        {
+          inviteeName: 'Removed Member',
+          email: 'removed@example.com',
+          purpose: 'member_invitation',
+          teamAssignments: [],
+          fallbackRole: 'member',
+          restore: RESTORE,
+        },
+      ],
+    },
+    {
+      route: '/admin/teams/t1/invitations',
+      create: 'createInvitation',
+      expected: ['t1', 'Removed Member', 'removed@example.com', 'member', RESTORE],
+    },
+  ] as const)(
+    'creates a restore invitation when the admin confirms on $route',
+    async ({ route, create, expected }) => {
+      svc.listUsers.mockResolvedValue([REMOVED_MEMBER])
+      svc[create].mockResolvedValue({ id: 'inv-restore' })
+
+      const res = await request(invitationApp())
+        .post(route)
+        .send({
+          name: 'Removed Member',
+          email: 'Removed@Example.com',
+          role: 'member',
+          restoreRemovedMember: { reason: '  Back from leave  ' },
+        })
+        .expect(200)
+
+      expect(res.body).toEqual({ id: 'inv-restore' })
+      expect(svc[create]).toHaveBeenCalledTimes(1)
+      expect(svc[create].mock.calls[0]).toEqual(expected)
+    }
+  )
+
+  it.each(
+    INVITATION_ROUTES.flatMap(({ route, create }) => [
+      { route, create, label: 'no user', users: [] },
+      {
+        route,
+        create,
+        label: 'an active member',
+        users: [{ id: 'user-1', email: 'removed@example.com', lifecycleState: 'active' }],
+      },
+    ])
+  )(
+    'answers member_not_removed when confirmation names an address that is not removed ($label, $route)',
+    async ({ route, create, users }) => {
+      svc.listUsers.mockResolvedValue(users)
+
+      const res = await request(invitationApp())
+        .post(route)
+        .send({
+          name: 'Removed Member',
+          email: 'removed@example.com',
+          role: 'member',
+          restoreRemovedMember: { reason: 'Back from leave' },
+        })
+        .expect(409)
+
+      expect(res.body).toEqual({
+        error: 'member_not_removed',
+        message: 'This email does not belong to a removed member.',
         email: 'removed@example.com',
       })
       expect(svc.listUsers).toHaveBeenCalledWith('removed@example.com', { includeRetired: true })
       expect(svc[create]).not.toHaveBeenCalled()
     }
   )
+
+  it.each(
+    INVITATION_ROUTES.flatMap(({ route, create }) => [
+      { route, create, label: 'an empty reason', restoreRemovedMember: { reason: '   ' } },
+      {
+        route,
+        create,
+        label: 'a reason over 512 characters',
+        restoreRemovedMember: { reason: 'r'.repeat(513) },
+      },
+      { route, create, label: 'a non-string reason', restoreRemovedMember: { reason: 7 } },
+      { route, create, label: 'a non-object confirmation', restoreRemovedMember: 'yes' },
+      { route, create, label: 'a null confirmation', restoreRemovedMember: null },
+    ])
+  )(
+    'refuses a confirmation with $label on $route as an invalid payload',
+    async ({ route, create, restoreRemovedMember }) => {
+      svc.listUsers.mockResolvedValue([REMOVED_MEMBER])
+
+      const res = await request(invitationApp())
+        .post(route)
+        .send({
+          name: 'Removed Member',
+          email: 'removed@example.com',
+          role: 'member',
+          restoreRemovedMember,
+        })
+        .expect(400)
+
+      expect(res.body).toEqual({ error: 'invalid invitation payload' })
+      expect(svc[create]).not.toHaveBeenCalled()
+    }
+  )
+
+  it('accepts a 512-character confirmation reason', async () => {
+    svc.listUsers.mockResolvedValue([REMOVED_MEMBER])
+    svc.createInvitation.mockResolvedValue({ id: 'inv-restore' })
+    const reason = 'r'.repeat(512)
+
+    await request(invitationApp())
+      .post('/admin/teams/t1/invitations')
+      .send({
+        name: 'Removed Member',
+        email: 'removed@example.com',
+        role: 'member',
+        restoreRemovedMember: { reason },
+      })
+      .expect(200)
+
+    expect(svc.createInvitation).toHaveBeenCalledWith(
+      't1',
+      'Removed Member',
+      'removed@example.com',
+      'member',
+      { ...RESTORE, reason }
+    )
+  })
+
+  it.each(INVITATION_ROUTES)(
+    'answers 401 to a confirmation on $route without a Control admin',
+    async ({ route, create }) => {
+      svc.listUsers.mockResolvedValue([REMOVED_MEMBER])
+      const unauthenticated = express()
+      unauthenticated.use(express.json())
+      unauthenticated.use(createAuthenticatedAdminRouter(gatewayStub as unknown as K8sGateway))
+
+      await request(unauthenticated)
+        .post(route)
+        .send({
+          name: 'Removed Member',
+          email: 'removed@example.com',
+          role: 'member',
+          restoreRemovedMember: { reason: 'Back from leave' },
+        })
+        .expect(401, { error: 'Unauthorized' })
+
+      expect(svc[create]).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    { code: 'not_removed', status: 409, body: { error: 'member_not_removed' } },
+    { code: 'not_found', status: 409, body: { error: 'member_not_removed' } },
+    { code: 'restore_conflict', status: 409, body: { error: 'restore_conflict' } },
+    { code: 'invalid_input', status: 400, body: { error: 'invalid invitation payload' } },
+  ])('maps a $code restore refusal from the invitation service', async ({ code, status, body }) => {
+    svc.listUsers.mockResolvedValue([REMOVED_MEMBER])
+    svc.createInvitationForTeams.mockRejectedValue(new serviceErrors.UserRestorationError(code))
+
+    const res = await request(invitationApp())
+      .post('/admin/invitations')
+      .send({
+        name: 'Removed Member',
+        email: 'removed@example.com',
+        role: 'member',
+        restoreRemovedMember: { reason: 'Back from leave' },
+      })
+      .expect(status)
+
+    expect(res.body).toMatchObject(body)
+    expect(svc.createInvitationForTeams).toHaveBeenCalledTimes(1)
+  })
 
   it('rejects a team invitation when an active member already uses the email', async () => {
     svc.listUsers.mockResolvedValue([

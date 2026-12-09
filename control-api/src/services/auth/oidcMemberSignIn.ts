@@ -19,6 +19,7 @@ import {
   OidcInvitationWithdrawnError,
   type OidcRefusal,
   type OidcResolvedAccount,
+  OidcRestoreWithdrawnError,
   resolveOidcAccount,
 } from './oidcAccountResolution.js'
 import { mintDesktopSignInCode } from './oidcDesktopSignInCode.js'
@@ -73,6 +74,12 @@ const TEAMLESS_MEMBER: SessionTeam = Object.freeze({ team_id: null, role: 'membe
 const UNIQUE_VIOLATION = '23505'
 
 const WITHDRAWN_INVITATION: OidcRefusal = Object.freeze({ status: 'refused', reason: 'no_account' })
+
+/** A removed member whose restore was withdrawn is still removed. */
+const WITHDRAWN_RESTORE: OidcRefusal = Object.freeze({
+  status: 'refused',
+  reason: 'account_disabled',
+})
 
 function isUniqueViolation(error: unknown): boolean {
   return (
@@ -148,6 +155,14 @@ async function acceptIntoNewTeamsOnly(
  * so its invitations are applied as an acceptance applies them, and one to
  * the new-member team sets its role.
  *
+ * The one invitation that writes over removed memberships is the restore
+ * invitation of a member this sign-in restored (spec §5.6): a Control admin
+ * confirmed it for this removal, so it is applied as an acceptance applies
+ * it, upserting its teams over the `deleted` rows the removal left. The
+ * restore revoked every other pending invitation to the address; any other
+ * keeps the existing member's rule. If the restore invitation is not accepted,
+ * the restore is withdrawn: OidcRestoreWithdrawnError rolls the sign-in back.
+ *
  * Either way, of two invitations to one team the latest created sets the
  * role: an existing member's are applied newest created first, so the newest
  * adds the membership and an older one finds it and stays pending; a new
@@ -174,14 +189,19 @@ async function applyPendingInvitations(
     [account.email]
   )
   const membershipWrite = account.created.account ? 'upsert' : 'insert_only'
+  const restoreInvitationId = account.created.restored?.invitationId
   const oldestFirst = [...(pending.rows as PendingInvitation[])].sort(byCreation)
   const order = membershipWrite === 'insert_only' ? [...oldestFirst].reverse() : oldestFirst
   const applied: InvitationRow[] = []
   for (const invitation of order) {
     const outcome =
-      membershipWrite === 'insert_only'
-        ? await acceptIntoNewTeamsOnly(db, invitation, account.userId)
-        : await acceptPendingMembershipInvitation(db, invitation, account.userId)
+      invitation.id === restoreInvitationId
+        ? await acceptPendingMembershipInvitation(db, invitation, account.userId, {
+            membershipWrite: 'upsert',
+          })
+        : membershipWrite === 'insert_only'
+          ? await acceptIntoNewTeamsOnly(db, invitation, account.userId)
+          : await acceptPendingMembershipInvitation(db, invitation, account.userId)
     if (outcome === 'accepted') {
       applied.push(invitation)
       continue
@@ -198,6 +218,24 @@ async function applyPendingInvitations(
       },
       'OIDC member sign-in left an invitation pending'
     )
+  }
+  // The restore and its invitation's teams commit together, or not at all.
+  // Account resolution locked the restore invitation pending, so this is not
+  // expected: it is logged before the sign-in rolls back as a refusal.
+  if (
+    restoreInvitationId !== undefined &&
+    !applied.some(invitation => invitation.id === restoreInvitationId)
+  ) {
+    rootLogger.warn(
+      {
+        component: 'oidc_member_sign_in',
+        event: 'oidc_member_restore_invitation_not_applied',
+        userId: account.userId,
+        invitationId: restoreInvitationId,
+      },
+      'OIDC member sign-in could not apply the restore invitation; the restore is rolled back'
+    )
+    throw new OidcRestoreWithdrawnError()
   }
   return membershipWrite === 'insert_only' ? applied.reverse() : applied
 }
@@ -226,12 +264,12 @@ export async function currentMembershipIn(
  * member now has there. Every team of an applied invitation has an active
  * membership that this transaction wrote: an existing member's invitation is
  * applied only if it inserted a new row in each of its teams, and a new
- * account's invitations upsert each team as active. Concurrent transactions
- * cannot see those rows to remove them, and the locks this transaction holds
- * keep the invitation's teams from changing until it commits. So the first
- * invitation with a team decides. The result is undefined only when no
- * applied invitation names a team; the caller then falls back to the first
- * active team.
+ * account's invitations, like a restore invitation, upsert each team as
+ * active. Concurrent transactions cannot see those rows to remove them, and
+ * the locks this transaction holds keep the invitation's teams from changing
+ * until it commits. So the first invitation with a team decides. The result is
+ * undefined only when no applied invitation names a team; the caller then
+ * falls back to the first active team.
  */
 async function latestInvitedTeam(
   db: DbTransactionClient,
@@ -270,20 +308,22 @@ async function signInResolvedMember(
   // the same as password login): the member keeps that team, with its role
   // read again afterwards. Invitations never change an existing membership
   // here, but a concurrent removal may have ended it meanwhile; it then counts
-  // as no team. A teamless member, and an account created by this sign-in
-  // (whose only team so far is the new-member team, or none for an account an
-  // invitation created), land in the team of the most recently created
-  // applied invitation; otherwise in their first active team, which for a new
-  // account is the new-member team; otherwise they are teamless. A later
-  // sign-in finds the member with a team, so the shared default-team rule
-  // picks it, as password login would. That rule ranks the team with the most
-  // recently accepted invitation first, so it can differ from the team this
-  // sign-in chose.
+  // as no team. A teamless member, an account created by this sign-in (whose
+  // only team so far is the new-member team, or none for an account an
+  // invitation created), and a member this sign-in restored (whose removal
+  // left no active team) land in the team of the most recently created
+  // applied invitation, for a restore its restore invitation's primary team;
+  // otherwise in their first active team, which for a new account is the
+  // new-member team; otherwise they are teamless. A later sign-in finds the
+  // member with a team, so the shared default-team rule picks it, as password
+  // login would. That rule ranks the team with the most recently accepted
+  // invitation first, so it can differ from the team this sign-in chose.
   // currentMemberMembership's email-keyed healing is deliberately not used:
   // OIDC sign-in never restores teams from accepted invitations by email.
-  const before = account.created.account
-    ? undefined
-    : ((await findFirstActiveMembership(db, account.userId)).rows[0] as SessionTeam | undefined)
+  const before =
+    account.created.account || account.created.restored
+      ? undefined
+      : ((await findFirstActiveMembership(db, account.userId)).rows[0] as SessionTeam | undefined)
   const applied = await applyPendingInvitations(db, account)
   const kept = before?.team_id
     ? await currentMembershipIn(db, account.userId, before.team_id)
@@ -350,10 +390,12 @@ async function signInResolvedMember(
  * resolution (resolveOidcAccount), pending invitations for the account's
  * stored email, the team, then the completion: a session, or a one-use Desktop
  * code. A refusal issues no session, mints no code and writes nothing except
- * the connection record. The one exception is an invitation withdrawn while
- * the sign-in waited on it (OidcInvitationWithdrawnError): its transaction
- * rolls back whole, so the connection record is undone too, and the answer is
- * `no_account`. It is never retried.
+ * the connection record. The two exceptions are an invitation (creating an
+ * account) or a restore (of a removed member) withdrawn while the sign-in
+ * waited on it: OidcInvitationWithdrawnError or OidcRestoreWithdrawnError.
+ * The transaction rolls back whole, so the connection record and any restore
+ * write are undone too, and the answer is `no_account` or `account_disabled`.
+ * Neither is retried.
  *
  * A unique-key conflict means a parallel sign-in committed the same link or
  * account first. PostgreSQL has aborted that transaction, so the whole sign-in
@@ -373,8 +415,13 @@ export async function signInOidcMember(
     } catch (error) {
       // The invitation that was creating the account no longer qualifies, and
       // the transaction has rolled back. That is the refusal the unlocked read
-      // would have given, not a failure; a rerun would refuse the same way.
+      // would have given, not a failure. From the link, a rerun would refuse
+      // the same way. A plain sign-in's rerun might find an older qualifying
+      // invitation, but the refusal is accepted (spec §5.7): the person signs
+      // in again.
       if (error instanceof OidcInvitationWithdrawnError) return WITHDRAWN_INVITATION
+      // Likewise for a restore: the member stays removed.
+      if (error instanceof OidcRestoreWithdrawnError) return WITHDRAWN_RESTORE
       throw error
     }
   }

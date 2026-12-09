@@ -637,15 +637,31 @@ export function createExternalOidcProfileFlowRouter(
     }
     const member = { ...audit, userId: result.userId }
     if (result.created.account) {
-      // An account the invitation created while account creation is off says
-      // so. Never the invited address or the invitation token.
+      // An account an invitation created while account creation is off says
+      // so, and whether a plain sign-in (no invitation link) took the
+      // person's pending invitation. Never the invited address or the
+      // invitation token.
       logger.info(
         {
           event: 'oidc_member_account_created',
           ...member,
           ...(result.created.byInvitation ? { byInvitation: true } : {}),
+          ...(result.created.plainSignIn ? { plainSignIn: true } : {}),
         },
         'OIDC member account created'
+      )
+    }
+    if (result.created.restored) {
+      // A removed member's own row, restored by a confirmed restore: from the
+      // restore invitation's link, or from a plain sign-in with a mailbox
+      // proof. Never the email, the invitation or the restore's reason.
+      logger.info(
+        {
+          event: 'oidc_member_account_restored',
+          ...member,
+          via: proof.signInContext?.kind === 'invitation' ? 'invitation_link' : 'plain_sign_in',
+        },
+        'OIDC member account restored'
       )
     }
     if (result.created.link) {

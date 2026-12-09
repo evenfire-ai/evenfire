@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
+import { auditMutation } from '../src/gfs/grantAudit.js'
 import {
   type GfsCaller,
   type GfsPermission,
   type GrantsDb,
   assertMayGrant,
   assertMayGrantBatch,
-  auditMutation,
   normalizeMutationSubjects,
   subjectKey,
 } from '../src/routes/gfs/grants.js'

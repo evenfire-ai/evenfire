@@ -573,7 +573,7 @@ export default function UserDetailsPage() {
     } catch (e) {
       if (deleteUserTeamCheckIdRef.current === checkId) {
         setDeleteUserTeamCheckError(
-          e instanceof Error ? e.message : 'Failed to check teams before deleting member'
+          e instanceof Error ? e.message : 'Failed to check teams before removing member'
         )
       }
     } finally {
@@ -606,20 +606,20 @@ export default function UserDetailsPage() {
       deleteUserRequestRef.current = null
       if (failedTeams.length > 0) {
         showToast(
-          `Member deleted, but ${failedTeams.length === 1 ? 'team' : 'teams'} could not be deleted: ${formatTeamNames(failedTeams)}.`,
+          `Member removed, but ${failedTeams.length === 1 ? 'team' : 'teams'} could not be deleted: ${formatTeamNames(failedTeams)}.`,
           { tone: 'error' }
         )
       } else {
         showToast(
           teamsToDelete.length > 0
-            ? `Member and ${teamsToDelete.length === 1 ? 'empty team' : 'empty teams'} deleted.`
-            : 'Member deleted.',
+            ? `Member removed and ${teamsToDelete.length === 1 ? 'empty team' : 'empty teams'} deleted.`
+            : 'Member removed.',
           { tone: 'success' }
         )
       }
       router.push(CONTROL_ROUTES.usersAndTeams.users)
     } catch (e) {
-      setDeleteUserDialogError(e instanceof Error ? e.message : 'Failed to delete member')
+      setDeleteUserDialogError(e instanceof Error ? e.message : 'Failed to remove member')
     } finally {
       setDeletingUserAccount(false)
     }
@@ -819,8 +819,9 @@ export default function UserDetailsPage() {
                 Danger zone
               </p>
               <p className="cu-muted" style={{ fontSize: '0.8125rem', marginBottom: '0.75rem' }}>
-                Permanently delete this account and personal access mappings. Team memberships are
-                removed before the account is deleted.
+                Removing this member ends their access at once: their teams, sessions, connectors
+                and Host access are removed. If the account is kept as removed, you can restore it
+                later from Removed members; it comes back with only the access you choose.
               </p>
               <button
                 type="button"
@@ -829,7 +830,7 @@ export default function UserDetailsPage() {
                 onClick={() => void openDeleteUserConfirm()}
                 disabled={busy}
               >
-                Delete account…
+                Remove member…
               </button>
             </div>
           )}
@@ -1339,7 +1340,7 @@ export default function UserDetailsPage() {
           >
             <div className="cu-modal-panel__head">
               <strong id="confirm-delete-user" style={{ fontSize: '1rem', lineHeight: 1.35 }}>
-                Delete member account permanently?
+                Remove member?
               </strong>
               <button
                 type="button"
@@ -1352,7 +1353,11 @@ export default function UserDetailsPage() {
               </button>
             </div>
             <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
-              This removes <strong>{userName || emailDraft || userId}</strong> and cannot be undone.
+              Remove <strong>{userName || emailDraft || userId}</strong>
+              {emailDraft ? ` (${emailDraft})` : ''}? They lose access at once: their teams,
+              sessions, connectors and Host access are removed. If the account is kept as removed,
+              you can restore it later from Removed members; it comes back with only the access you
+              choose.
             </p>
             {deleteUserTeamCheckLoading ? (
               <p className="cu-muted" style={{ fontSize: '0.875rem', margin: '0 0 1rem' }}>
@@ -1396,7 +1401,7 @@ export default function UserDetailsPage() {
                 onClick={() => void deleteUserPermanently()}
                 disabled={deletingUserAccount || deleteUserTeamCheckLoading}
               >
-                {deletingUserAccount ? 'Deleting…' : 'Delete account'}
+                {deletingUserAccount ? 'Removing…' : 'Remove member'}
               </button>
             </div>
           </div>

@@ -7544,6 +7544,22 @@ td.cu-registry-description {
   gap: var(--cu-space-2);
 }
 
+/* Restore dialog: one row per previous team, a checkbox and its role. */
+.cu-restore-member__teams {
+  display: grid;
+  gap: var(--cu-space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cu-restore-member__team {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cu-space-3);
+}
+
 .cu-team-member-picker__list {
   display: grid;
   gap: var(--cu-space-1);

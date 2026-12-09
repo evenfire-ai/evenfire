@@ -48,6 +48,8 @@ const TEAM_SECRET = '00000000-0000-4000-8000-000000000099'
 const ACCEPTANCE_USER_LOCK =
   'SELECT id, email, name, picture, password_hash, lifecycle_state, lifecycle_version FROM users WHERE id = $1 FOR NO KEY UPDATE'
 const MANAGER_USER_LOCK = 'SELECT id FROM users WHERE id = $1 FOR NO KEY UPDATE'
+// The managed invitation's read of the invitee's users row by address.
+const MANAGED_INVITEE_LOOKUP = 'WHERE lower(email) = $1'
 
 type AcceptanceInvitationFixture = {
   id: string
@@ -153,6 +155,19 @@ function acceptanceQueries(options: {
       state.membershipWrites += 1
       return { rows: [], rowCount: 1 }
     }
+    // The qualifying-restore reads for a retired user (spec §5.6). No fixture
+    // has a pending restore record, so a retired user is never restored here.
+    if (sql.includes('FROM users') && sql.includes("lifecycle_state = 'retired'")) {
+      return options.lockedUser.lifecycle_state === 'retired'
+        ? { rows: [{ '?column?': 1 }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('FROM invitations') && sql.includes("purpose = 'member_invitation'")) {
+      return state.status === 'pending'
+        ? { rows: [{ id: options.invitation.id }], rowCount: 1 }
+        : { rows: [], rowCount: 0 }
+    }
+    if (sql.includes('FROM user_restoration_operations')) return { rows: [], rowCount: 0 }
     throw new Error(`unexpected query: ${sql.slice(0, 40)}`)
   }
   return { state, query }
@@ -436,6 +451,33 @@ describe('directory privacy and atomic authorization', () => {
     expect(mocks.registerInvitation).not.toHaveBeenCalled()
   })
 
+  it('refuses a removed address under a key-share read of its users row, after authority', async () => {
+    mocks.query
+      .mockResolvedValueOnce({ rows: [{ id: MANAGER }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ team_id: TEAM_A, role: 'admin' }], rowCount: 1 })
+      .mockResolvedValueOnce({ rows: [{ lifecycle_state: 'retired' }], rowCount: 1 })
+
+    await expect(
+      createManagedInvitationForUser(
+        MANAGER,
+        'Removed@Example.com',
+        [{ teamId: TEAM_A, role: 'member' }],
+        'Removed'
+      )
+    ).resolves.toEqual({ error: 'member_email_retired' })
+
+    expect(String(mocks.query.mock.calls[1]?.[0])).toContain('FOR UPDATE OF tm')
+    const lookup = String(mocks.query.mock.calls[2]?.[0])
+    expect(lookup).toContain('FROM users')
+    expect(lookup).toContain(MANAGED_INVITEE_LOOKUP)
+    expect(lookup).toContain('FOR KEY SHARE')
+    // The state is read from the locked row, never filtered before the lock.
+    expect(lookup).not.toContain("lifecycle_state = 'retired'")
+    expect(mocks.query.mock.calls[2]?.[1]).toEqual(['removed@example.com'])
+    expect(mocks.query).toHaveBeenCalledTimes(3)
+    expect(mocks.registerInvitation).not.toHaveBeenCalled()
+  })
+
   it('omits the invitation capability from managed creation results', async () => {
     let transactionDepth = 0
     mocks.withTransaction.mockImplementation(async work => {
@@ -471,6 +513,7 @@ describe('directory privacy and atomic authorization', () => {
       if (sql.includes('FROM team_members') && sql.includes('FOR UPDATE')) {
         return { rows: [{ team_id: TEAM_A, role: 'admin' }], rowCount: 1 }
       }
+      if (sql.includes(MANAGED_INVITEE_LOOKUP)) return { rows: [], rowCount: 0 }
       if (sql.includes('UPDATE users') && sql.includes('SET name')) {
         return { rows: [{ id: TARGET }], rowCount: 1 }
       }
@@ -825,6 +868,10 @@ describe('directory privacy and atomic authorization', () => {
       const userLock = statements.findIndex(statement => statement.includes(ACCEPTANCE_USER_LOCK))
       expect(userLock).toBeGreaterThan(0)
       expect(mocks.query.mock.calls[userLock]?.[1]).toEqual([TARGET])
+      // The refusal came after the restore lookup found no restore record.
+      expect(
+        statements.some(statement => statement.includes('FROM user_restoration_operations'))
+      ).toBe(true)
       expect(statements.some(statement => statement.includes('INSERT INTO team_members'))).toBe(
         false
       )
@@ -1516,7 +1563,14 @@ describe('directory privacy and atomic authorization', () => {
       }
       if (sql.includes('FROM users') && sql.includes('WHERE id = $1::uuid')) {
         return {
-          rows: [{ id: target, lifecycle_state: 'active', lifecycle_version: 1 }],
+          rows: [
+            {
+              id: target,
+              email: 'synthetic-target@example.test',
+              lifecycle_state: 'active',
+              lifecycle_version: 1,
+            },
+          ],
           rowCount: 1,
         }
       }

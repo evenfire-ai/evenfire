@@ -14,6 +14,7 @@ import {
 import { requireAuthenticatedExternalUserRateLimitContext } from '../../middleware/externalUserRateLimitPolicy.js'
 import { sendPasswordAdmissionError } from '../../middleware/passwordLoginAdmission.js'
 import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
+import { rootLogger } from '../../observability/logger.js'
 import { resolveEffectiveUserAccessPolicy } from '../../services/access/userAccessRuntimePolicy.js'
 import {
   issueExternalUserSession,
@@ -373,7 +374,7 @@ export function createExternalInvitationsRouter(): Router {
             },
             { db, policy, lockedUser: result.lockedUser }
           )
-          return { data: result.data, issued }
+          return { data: result.data, issued, restored: result.restored }
         })
         if ('error' in accepted && accepted.error) {
           if (accepted.error === 'not_found') {
@@ -392,6 +393,19 @@ export function createExternalInvitationsRouter(): Router {
         }
         if ('replay' in accepted) {
           return res.status(200).json(accepted.data)
+        }
+        if (accepted.restored) {
+          // The acceptance restored a removed member, and its transaction has
+          // committed. Never the email or the restore's reason.
+          rootLogger.info(
+            {
+              event: 'member_restored',
+              userId: accepted.data.userId,
+              via: 'invitation',
+              operationId: accepted.restored.operationId,
+            },
+            'removed member restored'
+          )
         }
 
         return res.status(200).json({

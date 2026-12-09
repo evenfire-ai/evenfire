@@ -11,6 +11,7 @@ import {
 } from '@clerum/frontend-components'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { DetailPageShell } from '@components/DetailPageShell'
+import { RestoreInvitationConfirmDialog } from '@components/RestoreInvitationConfirmDialog'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { TabBar } from '@components/TabBar'
 import { TeamRolePermissionEditor } from '@components/TeamRolePermissionEditor'
@@ -22,11 +23,15 @@ import {
   effectiveAgentNamesForAccess,
 } from '@lib/agentAccessCompatibility'
 import { getAgentDisplayName } from '@lib/agentName'
-import { describeRetiredMemberInvitationError } from '@lib/invitationError'
+import {
+  describeRestoreInvitationError,
+  describeRetiredMemberInvitationError,
+} from '@lib/invitationError'
 import { InviteMemberDialog } from '../../../../components/InviteMemberDialog'
 import { IconUsers } from '../../../../components/Sidebar/icons'
 import { IconMoreHorizontal, IconX } from '../../../../components/icons'
 import {
+  AdminInvitationPayload,
   AdminTeamPendingInvitation,
   HostResource,
   TeamMember,
@@ -43,6 +48,7 @@ import {
   getContexts,
   getHosts,
   inviteAdminTeamMember,
+  isSilentApiError,
   renameAdminTeam,
   resendAdminTeamInvitation,
   revokeAdminTeamInvitation,
@@ -185,6 +191,15 @@ export default function TeamDetailsPage() {
   const [inviteRole, setInviteRole] = useState<'admin' | 'inviter' | 'member'>('member')
   const [addingMember, setAddingMember] = useState(false)
   const [addMemberError, setAddMemberError] = useState('')
+  // The invitation the route refused for a removed member's address, kept so
+  // a confirmation resends exactly the same request with the restore reason.
+  const [restoreInvitation, setRestoreInvitation] = useState<{
+    payload: AdminInvitationPayload
+    removedAt: string | null
+  } | null>(null)
+  const [restoreInvitationSending, setRestoreInvitationSending] = useState(false)
+  const [restoreInvitationError, setRestoreInvitationError] = useState('')
+  const restoreInvitationSendingRef = useRef(false)
 
   const [showAddAgent, setShowAddAgent] = useState(false)
   const [agentAccessDialogError, setAgentAccessDialogError] = useState('')
@@ -382,33 +397,65 @@ export default function TeamDetailsPage() {
     }
   }
 
+  async function finishInvitation(payload: AdminInvitationPayload) {
+    setInviteName('')
+    setInviteEmail('')
+    setInviteRole('member')
+    setShowAddMember(false)
+    await loadTeamData(teamId)
+    showToast(`Invitation sent to ${payload.email} as ${formatTeamRole(payload.role)}.`, {
+      tone: 'success',
+    })
+  }
+
   async function inviteMember() {
     if (isNew || !inviteName.trim() || !inviteEmail.trim()) return
     setAddingMember(true)
     setAddMemberError('')
+    const payload: AdminInvitationPayload = {
+      name: inviteName.trim(),
+      email: inviteEmail.trim().toLowerCase(),
+      role: inviteRole,
+    }
     try {
-      await inviteAdminTeamMember(teamId, {
-        name: inviteName.trim(),
-        email: inviteEmail.trim().toLowerCase(),
-        role: inviteRole,
-      })
-      const email = inviteEmail.trim().toLowerCase()
-      setInviteName('')
-      setInviteEmail('')
-      setInviteRole('member')
-      setShowAddMember(false)
-      await loadTeamData(teamId)
-      showToast(`Invitation sent to ${email} as ${formatTeamRole(inviteRole)}.`, {
-        tone: 'success',
-      })
+      await inviteAdminTeamMember(teamId, payload)
+      await finishInvitation(payload)
     } catch (e) {
-      const message =
-        describeRetiredMemberInvitationError(e) ??
-        (e instanceof Error ? e.message : 'Failed to create invitation')
+      const retired = describeRetiredMemberInvitationError(e)
+      if (retired) {
+        setRestoreInvitationError('')
+        setRestoreInvitation({ payload, removedAt: retired.removedAt })
+        return
+      }
+      const message = e instanceof Error ? e.message : 'Failed to create invitation'
       setAddMemberError(message)
       showToast(message, { tone: 'error' })
     } finally {
       setAddingMember(false)
+    }
+  }
+
+  async function confirmRestoreInvitation(reason: string) {
+    if (isNew || !restoreInvitation || restoreInvitationSendingRef.current) return
+    restoreInvitationSendingRef.current = true
+    setRestoreInvitationSending(true)
+    setRestoreInvitationError('')
+    const { payload } = restoreInvitation
+    try {
+      await inviteAdminTeamMember(teamId, { ...payload, restoreRemovedMember: { reason } })
+      setRestoreInvitation(null)
+      await finishInvitation(payload)
+    } catch (e) {
+      // A 401 already went through the session-expiry handler.
+      if (isSilentApiError(e)) return
+      // Like the plain invite: the dialog keeps the error, and the toast still
+      // shows it when the invitation was sent but the team reload failed.
+      const message = describeRestoreInvitationError(e)
+      setRestoreInvitationError(message)
+      showToast(message, { tone: 'error' })
+    } finally {
+      restoreInvitationSendingRef.current = false
+      setRestoreInvitationSending(false)
     }
   }
 
@@ -1227,6 +1274,17 @@ export default function TeamDetailsPage() {
           />
         )}
       </DialogShell>
+
+      {restoreInvitation ? (
+        <RestoreInvitationConfirmDialog
+          busy={restoreInvitationSending}
+          error={restoreInvitationError}
+          onCancel={() => setRestoreInvitation(null)}
+          onConfirm={reason => void confirmRestoreInvitation(reason)}
+          removedAt={restoreInvitation.removedAt}
+          teams={[{ name: teamName || teamId, role: restoreInvitation.payload.role }]}
+        />
+      ) : null}
 
       <DialogShell
         busy={busy}

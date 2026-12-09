@@ -8,14 +8,23 @@ import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
 import { CreateStepFlow } from '@components/CreateStepFlow'
 import { DashboardLayout } from '@components/DashboardLayout'
+import { RestoreInvitationConfirmDialog } from '@components/RestoreInvitationConfirmDialog'
 import { SelectionDropdown } from '@components/SelectionDropdown'
 import { IconUsers } from '@components/Sidebar/icons'
 import { useToast } from '@components/Toast'
 import { Button, CheckboxField, Field, TextInput } from '@components/ui'
 import { CONTROL_ROUTES } from '@constants/routes'
-import { createMemberFromControlAdmin, getAdminTeams, inviteAdminTeamMember } from '@lib/api'
-import type { TeamRole } from '@lib/api'
-import { describeRetiredMemberInvitationError } from '@lib/invitationError'
+import {
+  createMemberFromControlAdmin,
+  getAdminTeams,
+  inviteAdminTeamMember,
+  isSilentApiError,
+} from '@lib/api'
+import type { AdminInvitationPayload, TeamRole } from '@lib/api'
+import {
+  describeRestoreInvitationError,
+  describeRetiredMemberInvitationError,
+} from '@lib/invitationError'
 import { permissionsForTeamRole, setDeletePermission, setInvitePermission } from '@lib/teamRoles'
 
 const STEPS = ['Member', 'Team'] as const
@@ -34,8 +43,6 @@ const STEP_DETAILS = [
 ] as const
 
 function formatCreateMemberError(error: unknown): string {
-  const retiredMessage = describeRetiredMemberInvitationError(error)
-  if (retiredMessage) return retiredMessage
   const message = error instanceof Error ? error.message : 'Failed to create member'
   if (message.includes('A member with this email')) {
     return 'A member with this email already exists. Open the existing member and add them to more teams instead.'
@@ -69,6 +76,16 @@ export default function CreateMemberPage() {
   const [loadingTeams, setLoadingTeams] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  // The invitation the route refused for a removed member's address, kept so
+  // a confirmation resends exactly the same request with the restore reason.
+  const [restoreInvitation, setRestoreInvitation] = useState<{
+    payload: AdminInvitationPayload
+    removedAt: string | null
+    teams: Array<{ name: string; role: TeamRole }>
+  } | null>(null)
+  const [restoreInvitationSending, setRestoreInvitationSending] = useState(false)
+  const [restoreInvitationError, setRestoreInvitationError] = useState('')
+  const restoreInvitationSendingRef = useRef(false)
   const hasTeams = teams.length > 0
   const teamOptions = useMemo(
     () =>
@@ -141,17 +158,18 @@ export default function CreateMemberPage() {
     if (!canSubmit) return
     setSaving(true)
     setError('')
+    const payload = {
+      name: name.trim(),
+      email: email.trim().toLowerCase(),
+      role: 'member' as const,
+      teams: selectedTeamIds.map(teamId => ({
+        teamId,
+        role: teamRoleDrafts[teamId] || ('member' as const),
+      })),
+    }
+    const reusesAdminPassword = Boolean(sourceAdminId && reuseAdminPassword)
     try {
-      const payload = {
-        name: name.trim(),
-        email: email.trim().toLowerCase(),
-        role: 'member' as const,
-        teams: selectedTeamIds.map(teamId => ({
-          teamId,
-          role: teamRoleDrafts[teamId] || ('member' as const),
-        })),
-      }
-      if (sourceAdminId && reuseAdminPassword) {
+      if (reusesAdminPassword) {
         await createMemberFromControlAdmin(sourceAdminId, {
           reusePassword: true,
           teams: payload.teams,
@@ -164,9 +182,48 @@ export default function CreateMemberPage() {
       }
       router.push(CONTROL_ROUTES.usersAndTeams.users)
     } catch (createError) {
+      const retired = reusesAdminPassword
+        ? undefined
+        : describeRetiredMemberInvitationError(createError)
+      if (retired) {
+        setRestoreInvitationError('')
+        setRestoreInvitation({
+          payload,
+          removedAt: retired.removedAt,
+          teams: payload.teams.map(team => ({
+            name: teams.find(item => item.id === team.teamId)?.name || team.teamId,
+            role: team.role,
+          })),
+        })
+        return
+      }
       setError(formatCreateMemberError(createError))
     } finally {
       setSaving(false)
+    }
+  }
+
+  async function confirmRestoreInvitation(reason: string) {
+    if (!restoreInvitation || restoreInvitationSendingRef.current) return
+    restoreInvitationSendingRef.current = true
+    setRestoreInvitationSending(true)
+    setRestoreInvitationError('')
+    const { payload } = restoreInvitation
+    try {
+      await inviteAdminTeamMember(null, { ...payload, restoreRemovedMember: { reason } })
+      setRestoreInvitation(null)
+      showToast(`Invitation sent to ${payload.email}.`, { tone: 'success' })
+      router.push(CONTROL_ROUTES.usersAndTeams.users)
+    } catch (confirmError) {
+      // A 401 already went through the session-expiry handler.
+      if (isSilentApiError(confirmError)) return
+      // As on the team page: the dialog keeps the error and a toast shows it.
+      const message = describeRestoreInvitationError(confirmError)
+      setRestoreInvitationError(message)
+      showToast(message, { tone: 'error' })
+    } finally {
+      restoreInvitationSendingRef.current = false
+      setRestoreInvitationSending(false)
     }
   }
 
@@ -413,6 +470,16 @@ export default function CreateMemberPage() {
             </div>
           </CreateStepFlow>
         </CreateFlowPanel>
+        {restoreInvitation ? (
+          <RestoreInvitationConfirmDialog
+            busy={restoreInvitationSending}
+            error={restoreInvitationError}
+            onCancel={() => setRestoreInvitation(null)}
+            onConfirm={reason => void confirmRestoreInvitation(reason)}
+            removedAt={restoreInvitation.removedAt}
+            teams={restoreInvitation.teams}
+          />
+        ) : null}
       </DashboardLayout>
     </AuthGate>
   )
