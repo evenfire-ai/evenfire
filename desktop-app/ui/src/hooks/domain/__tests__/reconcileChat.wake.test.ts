@@ -33,7 +33,9 @@ const idle = (): SessionMessagesResult => ({ agent: AGENT, chatId: CHAT, state: 
 const wakeAnswer = (result: WakeHostResult) => async () => result
 
 async function statusBadGateway(): Promise<Error> {
-  return ipcHttpError('rpc:getHostStatus', 502, 'Bad Gateway', { error: 'upstream unavailable' })
+  return ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+    error: 'Internal Server Error',
+  })
 }
 
 function setup(options: {
@@ -419,7 +421,29 @@ describe('reconcileChat — wake-aware branches (C4)', () => {
     t.store.dispose()
   })
 
-  it('a held host makes the idle branch a noop without a wake request', async () => {
+  it('a host held during the read ends the opening without a wake request or offline (relevance as the controller passes it)', async () => {
+    let held = false
+    const t = setup({
+      load: async () => {
+        held = true
+        throw ipcHostWaking('rpc:loadSessionMessages', AGENT)
+      },
+      blocked: () => held,
+    })
+    const result = await t.reconcile.detailed(KEY, {
+      reason: 'switch_to_chat',
+      wakeAware: true,
+      opening: opening(),
+      // useAgentChatController's isOpeningActive starts with !isHostAccessBlocked.
+      isRelevant: () => !held,
+    })
+    expect(result.outcome).toBe('noop')
+    expect(t.wakeHost).not.toHaveBeenCalled()
+    expect(t.fsm.getState(KEY)?.phase).not.toBe('offline')
+    t.store.dispose()
+  })
+
+  it('defensive: a caller whose relevance ignores the hold gets a noop, still without a wake request', async () => {
     let held = false
     const t = setup({
       load: async () => {
@@ -496,6 +520,34 @@ describe('reconcileChat — per-caller projection of one run (C4)', () => {
     })
     expect(await joinedSame).toMatchObject({ outcome: 'waking', joined: true, sameOpening: true })
     expect(t.load).toHaveBeenCalledTimes(1)
+    t.store.dispose()
+  })
+
+  it('a wake-aware caller without an opening, joined to a wake-aware run, sees offline as its own run would', async () => {
+    let fail!: () => void
+    const t = setup({
+      load: () =>
+        new Promise<SessionMessagesResult>((_resolve, reject) => {
+          fail = () => reject(ipcHostWaking('rpc:loadSessionMessages', AGENT))
+        }),
+    })
+    await t.store.requestWake(AGENT, { reason: 'intent' })
+    const first = t.reconcile.detailed(KEY, {
+      reason: 'switch_to_chat',
+      wakeAware: true,
+      opening: opening(),
+    })
+    const joinedWithoutOpening = t.reconcile.detailed(KEY, {
+      reason: 'wake_retry',
+      wakeAware: true,
+    })
+    fail()
+    expect(await first).toMatchObject({ outcome: 'waking', joined: false })
+    expect(await joinedWithoutOpening).toMatchObject({
+      outcome: 'offline',
+      joined: true,
+      sameOpening: false,
+    })
     t.store.dispose()
   })
 

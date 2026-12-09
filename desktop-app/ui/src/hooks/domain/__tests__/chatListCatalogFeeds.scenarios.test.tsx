@@ -1085,7 +1085,14 @@ describe('opened rows after a failed head (C2 · fila 5)', () => {
     )
     const y1 = ofX[0]!.chatId
     const y2 = ofX[119]!.chatId
+    // The facade reads the index while the entry heads are still out, so its
+    // head waits behind them and fails too.
+    clerum.catalogServer.holdCalls(true)
     const view = renderController({ selectedAgent: A, agentNames: [A] })
+    await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
+    await settle()
+    clerum.catalogServer.holdCalls(false)
+    for (const call of clerum.catalogServer.pending()) call.release()
     await waitFor(() => expect(clerum.catalogServer.calls.length).toBeGreaterThanOrEqual(3))
     await settle()
     expect(listIds(view)).toEqual([])

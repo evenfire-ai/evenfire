@@ -13,6 +13,7 @@ import type {
   WakeHostResult,
 } from '../../../../../../src/types'
 import { type FakeCatalogServer, createFakeCatalogServer } from './fakeCatalogServer'
+import { WAKE_ANSWER_NOT_STATELESS } from './ipcErrors'
 import type {} from './mockClerumStoreRoot'
 
 /**
@@ -177,16 +178,15 @@ export function installMockClerum(): MockClerum {
       store.removeMessages(agentRef, chatId, messageIds)
     ),
     replaceMessages: vi.fn(async () => undefined),
-    markUnreadTerminal: vi.fn(async () => undefined),
-    clearUnreadTerminal: vi.fn(async () => undefined),
+    markUnreadTerminal: vi.fn((agentRef: string, chatId: string) =>
+      store.markUnreadTerminal(agentRef, chatId)
+    ),
+    clearUnreadTerminal: vi.fn((agentRef: string, chatId: string) =>
+      store.clearUnreadTerminal(agentRef, chatId)
+    ),
     getLastActive: vi.fn(async () => null),
     setLastActive: vi.fn(async () => undefined),
-    getIndex: vi.fn(async () => ({
-      version: 1,
-      lastActiveChatId: null,
-      onboardingDismissed: false,
-      chats: [],
-    })),
+    getIndex: vi.fn((agentRef: string) => store.getIndex(agentRef)),
     // Main lists the tombstones of the identity the store is bound to. This
     // store is bound by the first delete (the fence carries the scope); before
     // that it has no deletions to list, which is what main answers for an
@@ -237,7 +237,7 @@ export function installMockClerum(): MockClerum {
     // An always-on host by default: opening a chat asks for a wake, and this
     // answer arms nothing, so suites that do not exercise the wake keep their
     // pre-wake behaviour. Wake suites override it.
-    wakeHost: vi.fn(async (): Promise<WakeHostResult> => ({ status: 'not-stateless', ageMs: 0 })),
+    wakeHost: vi.fn(async (): Promise<WakeHostResult> => WAKE_ANSWER_NOT_STATELESS),
     invalidateWake: vi.fn(async () => undefined),
     // A reachable host: the wake-free status probe answers 200.
     getHostStatus: vi.fn(async () => ({ hostRef: '', state: 'ready' })),

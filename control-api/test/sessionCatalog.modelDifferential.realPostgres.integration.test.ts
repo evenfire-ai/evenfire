@@ -26,9 +26,11 @@ import {
 import { ControlApiModel } from '../../mcp-host/src/sessionCatalog/__tests__/controlApiModel.ts'
 import { ControlApiRebuildModel } from '../../mcp-host/src/sessionCatalog/__tests__/controlApiRebuildModel.ts'
 import { initDb } from '../src/db.js'
+import { decryptTitle } from '../src/services/sessionCatalog/titleCrypto.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import {
   SessionCatalogDatabase,
+  TEST_TITLE_KEY,
   databaseUrl,
   dbId,
   quoteIdent,
@@ -60,6 +62,8 @@ type SessionPick = {
   state: string | null
   title: string | null
   pendingApproval: boolean
+  /** 0: no connect card; 1 or 2: one of two cards, sent only with pendingApproval. */
+  connect: 0 | 1 | 2
 }
 type EventPick = SessionPick & { kind: 'upsert' | 'delete'; step: number }
 
@@ -95,8 +99,9 @@ const sessionArb: fc.Arbitrary<SessionPick> = fc.record({
   chat: fc.integer({ min: 0, max: 3 }),
   turnCount: fc.integer({ min: 0, max: 5 }),
   state: fc.constantFrom(null, 'idle', 'processing'),
-  title: fc.constantFrom(null, 'Plan'),
+  title: fc.constantFrom(null, 'Plan', 'Notes'),
   pendingApproval: fc.boolean(),
+  connect: fc.constantFrom(0 as const, 0 as const, 1 as const, 2 as const),
 })
 const nonceArb = fc.integer({ min: 0, max: NONCES - 1 })
 
@@ -119,8 +124,9 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
           chat: fc.integer({ min: 0, max: 3 }),
           turnCount: fc.integer({ min: 0, max: 5 }),
           state: fc.constantFrom(null, 'idle', 'processing'),
-          title: fc.constantFrom(null, 'Plan'),
+          title: fc.constantFrom(null, 'Plan', 'Notes'),
           pendingApproval: fc.boolean(),
+          connect: fc.constantFrom(0 as const, 0 as const, 1 as const, 2 as const),
           kind: fc.constantFrom('upsert' as const, 'upsert' as const, 'delete' as const),
           step: fc.integer({ min: 1, max: 2 }),
         }),
@@ -162,8 +168,9 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
           chat: fc.integer({ min: 0, max: 3 }),
           turnCount: fc.integer({ min: 0, max: 5 }),
           state: fc.constantFrom(null, 'idle', 'processing'),
-          title: fc.constantFrom(null, 'Plan'),
+          title: fc.constantFrom(null, 'Plan', 'Notes'),
           pendingApproval: fc.boolean(),
+          connect: fc.constantFrom(0 as const, 0 as const, 1 as const, 2 as const),
           // Mostly at or above the snapshot: a row below it fails the rebuild,
           // and a run must also get far enough to fill pages and end.
           versionDelta: fc.constantFrom(-2, -1, 0, 0, 0, 1, 2),
@@ -257,6 +264,13 @@ describeRealPostgres('session catalog control-api models vs the real services (T
         state: pick.state,
         activeTaskId: pick.state === 'processing' ? `task-${pick.turnCount}` : null,
         pendingApproval: pick.pendingApproval,
+        pendingConnect:
+          pick.pendingApproval && pick.connect !== 0
+            ? {
+                mcpServerName: pick.connect === 1 ? 'github' : 'jira',
+                requestId: `req-${pick.connect}`,
+              }
+            : null,
       }
     }
 
@@ -423,7 +437,18 @@ describeRealPostgres('session catalog control-api models vs the real services (T
                     state: row.state,
                     activeTaskId: row.activeTaskId,
                     pendingApproval: row.pendingApproval,
-                    titled: row.titleCt !== null,
+                    pendingConnect: row.pendingConnect,
+                    // Compared as text, not presence: a title stored under the
+                    // wrong row or swapped by a rule R decision shows here.
+                    title: decryptTitle(
+                      TEST_TITLE_KEY,
+                      { hostRef: this.hostRef, userId: row.userId, chatId: row.chatId },
+                      {
+                        ciphertext: row.titleCt,
+                        nonce: row.titleNonce,
+                        keyVersion: row.titleKeyVersion,
+                      }
+                    ),
                   }),
             },
           ]
@@ -447,7 +472,8 @@ describeRealPostgres('session catalog control-api models vs the real services (T
                   state: row.event.state,
                   activeTaskId: row.event.activeTaskId,
                   pendingApproval: row.event.pendingApproval,
-                  titled: row.event.title !== null,
+                  pendingConnect: row.event.pendingConnect,
+                  title: row.event.title,
                 }),
           },
         ])
@@ -602,7 +628,15 @@ describeRealPostgres('session catalog control-api models vs the real services (T
 })
 
 function pick(user: 0 | 1 | 2, chat: number): SessionPick {
-  return { user, chat, turnCount: 1, state: 'idle', title: 'Plan', pendingApproval: false }
+  return {
+    user,
+    chat,
+    turnCount: 1,
+    state: 'idle',
+    title: 'Plan',
+    pendingApproval: false,
+    connect: 0,
+  }
 }
 
 function outcomeLabel(action: Action, model: Answer): string {

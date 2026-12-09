@@ -5,7 +5,7 @@
  * contract. Each test names the window/event it covers; assertions are on
  * what control-api ends up holding and on the phases it received.
  */
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { existsSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -19,9 +19,10 @@ import {
   parseHostEpoch,
 } from '@clerum/session-catalog-contract'
 import { createSessionTitleRedactor } from '../../core/safety/sessionTitleRedaction'
-import type { CatalogMetaSnapshot } from '../../db/worker/protocol'
+import type { CatalogMetaSnapshot, CatalogOutboxBatch } from '../../db/worker/protocol'
 import type { HostLifecycleState } from '../../lifecycle/statelessHeartbeat'
-import { sessionCatalogRebuildTotal } from '../metrics'
+import { logger } from '../../logger'
+import { sessionCatalogRebuildTotal, sessionCatalogRegressionTotal } from '../metrics'
 import { SessionCatalogPublisher } from '../publisher'
 import { SessionCatalogRebuilder, type SessionCatalogRebuilderOptions } from '../rebuilder'
 import {
@@ -33,6 +34,7 @@ import {
   connectApprovalFor,
   openChannelSession,
   openRpcSession,
+  outboxRow,
 } from './catalogTestHelpers'
 import { ControlApiModel } from './controlApiModel'
 import {
@@ -41,6 +43,7 @@ import {
   fakeRebuildNet,
   sentPhases,
 } from './controlApiRebuildModel'
+import { gatewayCatchAll403 } from './gatewayCatchAll'
 
 const SECRET = { name: 'TITLE_FIXTURE_SECRET', value: 'fake-secret-value-for-titles' }
 const NONCE_1 = '261202010101-aaaa0001'
@@ -150,6 +153,15 @@ function modelRow(r: Rig, userId: string, chatId: string) {
   return r.model.ingest.rows.get(`${userId}:${chatId}`)
 }
 
+/** Yields to the event loop until `cond` holds (bounded). */
+async function until(cond: () => boolean): Promise<void> {
+  for (let i = 0; i < 5_000; i += 1) {
+    if (cond()) return
+    await new Promise(resolve => setImmediate(resolve))
+  }
+  throw new Error('condition not reached')
+}
+
 function rowsPhases(r: Rig) {
   return sentPhases(r.net).filter(p => p.phase === 'rows') as Array<{
     pageSeq: number
@@ -201,10 +213,10 @@ describe('SessionCatalogRebuilder', () => {
     await openRpcSession(before, USER_A, 'chat-legacy-1')
     await openRpcSession(before, USER_A, 'chat-legacy-2')
     await before.shutdown()
-    // Roll the file back to before migration 020; reopening runs the real migration.
+    // Roll the file back to before migration 022; reopening runs the real migration.
     const raw = new Database(dbPath)
     raw.exec(`DROP TABLE session_catalog_outbox; DROP TABLE catalog_meta;`)
-    raw.prepare(`DELETE FROM migrations_meta WHERE name = '020-session-catalog-outbox'`).run()
+    raw.prepare(`DELETE FROM migrations_meta WHERE name = '022-session-catalog-outbox'`).run()
     raw.close()
     expect(existsSync(dbPath)).toBe(true)
 
@@ -266,6 +278,183 @@ describe('SessionCatalogRebuilder', () => {
     await publisher.stop()
     expect(modelRow(r, USER_A, 'chat-a-late')?.event.title).toBe('renamed between pages')
     expect(catalogChats(r, USER_B)).toHaveLength(200)
+  })
+
+  it('S-H7/H8: a live change made after a page was read and published before control-api processes that page wins too', async () => {
+    const r = rig()
+    // 200 sessions of USER_B fill the first page; USER_A sorts after them.
+    for (let i = 0; i < 200; i += 1) await openRpcSession(r.h, USER_B, `chat-b-${i}`)
+    const later = await openRpcSession(r.h, USER_A, 'chat-a-late')
+    r.model.register(NONCE_1)
+    const publisher = new SessionCatalogPublisher({
+      hostRef: HOST,
+      gatewayBaseUrl: 'https://gateway.example',
+      runOp: op => r.h.handle.persistQueue.enqueueSync(op),
+      getAccessToken: () => 'runtime-access',
+      redactTitle: title => title,
+      fetchImpl: r.net.publish,
+    })
+    let changed = false
+    r.net.beforeAnswer = async (method, body) => {
+      if (changed || method !== 'POST' || !body?.includes('"phase":"rows"')) return
+      if ((JSON.parse(body) as { pageSeq: number }).pageSeq !== 1) return
+      changed = true
+      // Page 2 is already read with the old title; its rename reaches
+      // control-api as a live event before the page itself does.
+      r.h.manager.setTitle(later.conv, 'renamed after the read')
+      await r.h.handle.persistQueue.drain()
+      for (let i = 0; i < 3; i += 1) await publisher.flushNow({ timeoutMs: 10_000 })
+    }
+
+    await r.rebuilder.pollNow()
+    await publisher.stop()
+
+    expect(changed).toBe(true)
+    expect(r.model.get(NONCE_1)).toMatchObject({ status: 'completed' })
+    const second = rowsPhases(r)[1]!
+    expect(second.rows[0]!.fields.title).toBeUndefined()
+    expect(modelRow(r, USER_A, 'chat-a-late')).toMatchObject({
+      deleted: false,
+      event: { title: 'renamed after the read' },
+    })
+    expect(catalogChats(r, USER_B)).toHaveLength(200)
+  })
+
+  /**
+   * H45 rig: a publisher over the same store and catalog whose batch is read
+   * while page 0 is answered, and whose POST reaches control-api only after
+   * page 1 (read after a live write, one version above the batch) was
+   * applied. `answer` holds the publisher's response back until released.
+   */
+  async function pageReadAfterBatch(r: Rig) {
+    for (let i = 0; i < 200; i += 1) await openRpcSession(r.h, USER_B, `chat-b-${i}`)
+    const later = await openRpcSession(r.h, USER_A, 'chat-a-late')
+    let batch: CatalogOutboxBatch | null = null
+    let reachControlApi!: () => void
+    const reached = new Promise<void>(resolve => (reachControlApi = resolve))
+    let answer!: () => void
+    const answered = new Promise<void>(resolve => (answer = resolve))
+    let processed = false
+    let posted = false
+    const publisher = new SessionCatalogPublisher({
+      hostRef: HOST,
+      gatewayBaseUrl: 'https://gateway.example',
+      runOp: async <T>(op: Parameters<typeof r.h.handle.persistQueue.enqueueSync>[0]) => {
+        const result = await r.h.handle.persistQueue.enqueueSync<T>(op)
+        if (op.kind === 'catalog_outbox_batch' && batch === null) {
+          batch = result as unknown as CatalogOutboxBatch
+        }
+        return result
+      },
+      getAccessToken: () => 'runtime-access',
+      redactTitle: title => title,
+      fetchImpl: async (url, init) => {
+        posted = true
+        await reached
+        const response = await r.net.publish(url, init)
+        processed = true
+        await answered
+        return response
+      },
+      getSnapshotPageWatermarks: () => r.rebuilder,
+    })
+    let rowsSeen = 0
+    let flush: Promise<void> | null = null
+    r.net.beforeRespond = async (method, body) => {
+      if (method !== 'POST' || !body?.includes('"phase":"rows"')) return
+      rowsSeen += 1
+      if (rowsSeen === 1) {
+        flush = publisher.flushNow({ timeoutMs: 60_000 })
+        await until(() => posted)
+        r.h.manager.setTitle(later.conv, 'live between batch and page')
+        await r.h.handle.persistQueue.drain()
+      } else if (rowsSeen === 2) {
+        reachControlApi()
+        await until(() => processed)
+      }
+    }
+    return {
+      publisher,
+      batchWatermark: () => batch!.watermark,
+      /** Rows of the batch still in the outbox under the version it sent. */
+      unacked: () =>
+        batch!.rows.filter(row => {
+          const stored = outboxRow(r.h.db, row.sessionId)
+          return stored !== undefined && stored.version === row.version
+        }).length,
+      answer: async () => {
+        answer()
+        await flush
+      },
+    }
+  }
+
+  async function regressionsApplied(): Promise<number> {
+    const values = (await sessionCatalogRegressionTotal.get()).values
+    return values.find(v => v.labels.signal === 'applied')?.value ?? 0
+  }
+
+  it('S-H13h: a rebuild page read after a batch raises what control-api reports; the batch is acked, no epoch jump', async () => {
+    const r = rig()
+    const rigPub = await pageReadAfterBatch(r)
+    r.model.register(NONCE_1)
+    const regressionsBefore = await regressionsApplied()
+
+    await r.rebuilder.pollNow()
+    const seqAfterRebuild = await r.seq()
+    await rigPub.answer()
+    await rigPub.publisher.stop()
+
+    expect(r.model.get(NONCE_1)).toMatchObject({ status: 'completed' })
+    // The page control-api applied is above the batch the publisher read.
+    const pageVersion = rowsPhases(r)[1]!.rows[0]!.version
+    expect(pageVersion).toBeGreaterThan(rigPub.batchWatermark())
+    expect(await regressionsApplied()).toBe(regressionsBefore)
+    expect(await r.seq()).toBe(seqAfterRebuild)
+    expect(r.model.ingest.needsRebuild).toBe(false)
+    expect(rigPub.unacked()).toBe(0)
+  })
+
+  it('S-H13h (H47): the epoch rotates locally between the page and the 200; the old epoch still bounds the batch', async () => {
+    const r = rig()
+    const rigPub = await pageReadAfterBatch(r)
+    r.model.register(NONCE_1)
+    const regressionsBefore = await regressionsApplied()
+
+    await r.rebuilder.pollNow()
+    const seqOfBatch = await r.seq()
+    // A newer nonce supersedes it: the next run rotates the local epoch while
+    // the batch's 200 is still on its way back.
+    r.net.beforeRespond = undefined
+    r.model.register(NONCE_2)
+    await r.rebuilder.pollNow()
+    expect(r.model.get(NONCE_2)).toMatchObject({ status: 'completed' })
+    expect(await r.seq()).toBe(seqOfBatch + 1)
+    await rigPub.answer()
+    await rigPub.publisher.stop()
+
+    expect(await regressionsApplied()).toBe(regressionsBefore)
+    expect(await r.seq()).toBe(seqOfBatch + 1)
+    expect(rigPub.unacked()).toBe(0)
+  })
+
+  it("a poll answered by the gateway's catch-all 403 (no rebuild route yet) is an absent endpoint: one warning, no run", async () => {
+    const r = rig()
+    await openRpcSession(r.h, USER_A, 'chat-old-gateway')
+    r.model.register(NONCE_1)
+    const warns = vi.spyOn(logger, 'warn')
+    try {
+      r.net.responders.push(gatewayCatchAll403, gatewayCatchAll403)
+      await r.rebuilder.pollNow()
+      await r.rebuilder.pollNow()
+      const codes = warns.mock.calls.map(([fields]) => (fields as { code?: string }).code)
+      expect(codes.filter(code => code === 'catalog_rebuild_endpoint_absent')).toHaveLength(1)
+      expect(codes).not.toContain('catalog_rebuild_poll_status')
+    } finally {
+      warns.mockRestore()
+    }
+    expect(sentPhases(r.net)).toEqual([])
+    expect(r.rebuilder.wantsHold(r.clock.now)).toBe(false)
   })
 
   it('S-H21b: a whole page of rows that cannot leave the host does not cut the walk', async () => {

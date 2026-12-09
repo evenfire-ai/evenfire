@@ -1,6 +1,8 @@
 import { type ReactNode, useLayoutEffect } from 'react'
 import { expect, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
+import type { TaskTracker } from '@contexts/AgentTaskTrackerContext'
+import { useAgentTaskTracker } from '@contexts/AgentTaskTrackerContext'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import type { HostAuthorityHoldKind } from '../../../../lib/hostAuthorityStore'
 import type { Tone } from '../../../../uiTypes'
@@ -16,6 +18,7 @@ export interface RenderControllerResult {
   >['result']
   rerender: (props?: Partial<ControllerParams>) => void
   unmount: () => void
+  tracker: TaskTracker
   params: Partial<ControllerParams>
   /**
    * The mount's Host authority, from the production store factory. Only
@@ -94,6 +97,7 @@ export function renderController(
   }
 
   let authority: HarnessHostAuthority | null = null
+  let taskTracker: TaskTracker | undefined
   const currentAuthority = (): HarnessHostAuthority => {
     if (!authority) throw new Error('controller is not mounted')
     return authority
@@ -115,6 +119,7 @@ export function renderController(
         hostAuthorityRevision: hostAuthority.revision,
         ...p,
       } as ControllerParams)
+      taskTracker = useAgentTaskTracker()
       options.onRender?.(controller)
       useLayoutEffect(() => {
         options.onLayoutCommit?.(controller)
@@ -140,6 +145,7 @@ export function renderController(
     rerender: (props?: Partial<ControllerParams>) =>
       utils.rerender({ ...params, ...(props ?? {}) }),
     unmount: utils.unmount,
+    tracker: taskTracker!,
     params,
     hostAuthority: {
       hold: (agentRef, kind) =>

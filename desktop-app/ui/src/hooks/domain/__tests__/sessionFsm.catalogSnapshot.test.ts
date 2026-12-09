@@ -185,6 +185,22 @@ describe('CATALOG_SNAPSHOT seeding', () => {
     expect(badge(h.fsm)).toMatchObject({ state: 'processing', pendingApproval: undefined })
   })
 
+  // A page applied by the general rule sets `catalog` even when it does not
+  // change the phase: resume must not wake a Host for every chat once followed.
+  it('marks a chat followed here as catalog when a later page reports the same task', () => {
+    const h = harness()
+    h.fsm.dispatch(KEY, { type: 'TASK_CREATED', taskId: 't1' })
+
+    h.at(T0 + 6 * MIN)
+    seed(h.fsm, h.page({ state: 'processing', activeTaskId: 't1' }))
+
+    expect(h.fsm.getState(KEY)).toMatchObject({
+      phase: 'processing',
+      activeTaskId: 't1',
+      source: 'catalog',
+    })
+  })
+
   it.each([
     ['a stream resume', { type: 'STREAM_RESUMED' as const, taskId: 't1' }],
     [

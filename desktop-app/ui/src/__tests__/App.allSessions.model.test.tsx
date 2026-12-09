@@ -76,7 +76,10 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * `agentDisplayLabels.test.ts`; here it only fixes what each surface must show.
  *
  * Runs: ALL_SESSIONS_MODEL_RUNS (default 20) × up to 16 gestures over every
- * gesture, plus half as many over the drawer-intent gestures; ~2 s per run.
+ * gesture, plus half as many over the drawer-intent gestures. Each run mounts
+ * the full App and costs ~2.3–3.5 s, so the default 30 runs take ~70–105 s in
+ * isolation and several times that inside the full suite, where this is the
+ * slowest file. Set ALL_SESSIONS_MODEL_RUNS lower to shorten a CI or local run.
  */
 
 const RUNS = Number(process.env.ALL_SESSIONS_MODEL_RUNS ?? 20)

@@ -45,7 +45,12 @@ export interface CatalogFeedPage {
 export interface CatalogFeedMergeOptions {
   /** Catalog request sequence the page was issued with. */
   issueSeq: number
-  /** Agents the page could not speak for (held, or outside the access list). */
+  /**
+   * Agents the page could not speak for (held, or outside the access list). On a
+   * head only their out-of-chain rows are kept (row 3); their rows of the
+   * replaced chain follow row 5 and are dropped, so a held agent's confirmed chats
+   * leave the feed until a head forced on its release brings them back.
+   */
   filteredAgents: ReadonlySet<string>
   /** `${agent}:${chatId}` of the active chat, only for its own agent's feed. */
   activeKey: string | null

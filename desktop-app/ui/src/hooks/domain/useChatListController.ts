@@ -31,6 +31,7 @@ import type {
   CatalogFeedKey,
   CatalogLocalEntry,
   CatalogLocalIndex,
+  CatalogLocalReadToken,
   CatalogPublication,
 } from './catalogFeeds.types'
 import { type HiddenSessionsSync, createHiddenSessionsSync } from './hiddenSessionsSync'
@@ -747,11 +748,15 @@ export function useChatListController({
       const authorityScopeAtRequest = currentAuthorityScopeRef.current
       const hostAuthorityEpoch = getHostAuthorityEpoch(agentRef)
       let index: ChatIndex
+      let readToken: CatalogLocalReadToken
       // One retry with a short backoff: during boot a concurrent team-switch /
       // access-catalog refresh can momentarily rebind the main-process chat
       // store, rejecting `getIndex` with "Not authenticated".
       for (let attempt = 0; ; attempt++) {
         try {
+          // Taken per attempt: the unread flags set while this read is out
+          // decide what the sample may say about them.
+          readToken = feeds.beginLocalRead()
           index = await chatStore.getIndex(agentRef)
           break
         } catch (err) {
@@ -793,7 +798,9 @@ export function useChatListController({
       const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
       for (const chatId of localIndex.deletedChatIds) deleted.add(chatId)
       deletedChatIdsByAgentRef.current.set(agentRef, deleted)
-      const merged = feeds.facadeMerged(agentRef, localIndex).map(row => sidebarEntryFromRow(row))
+      const merged = feeds
+        .facadeMerged(agentRef, localIndex, readToken)
+        .map(row => sidebarEntryFromRow(row))
       const intent: CatalogFacadeIntent = { rev: selectionIntentRevisionAtRequest }
       const facadeView = {
         intent,
@@ -902,13 +909,15 @@ export function useChatListController({
     suppressionRevByAgentRef.current.clear()
   }, [])
 
-  /** Sidebar badge mirror of the `unreadTerminal` flag. */
+  /** Sidebar badge mirror of the `unreadTerminal` flag; `write` is its disk write. */
   const markUnreadInList = useCallback(
-    (agentRef: string, chatId: string) => feeds.markUnread(agentRef, chatId),
+    (agentRef: string, chatId: string, write: Promise<unknown>) =>
+      feeds.markUnread(agentRef, chatId, write),
     [feeds]
   )
   const clearUnreadInList = useCallback(
-    (agentRef: string, chatId: string) => feeds.clearUnread(agentRef, chatId),
+    (agentRef: string, chatId: string, write: Promise<unknown>) =>
+      feeds.clearUnread(agentRef, chatId, write),
     [feeds]
   )
 
@@ -1150,9 +1159,9 @@ export function useChatListController({
             return
           }
           // Wake-free probe with the send's tolerance: only an authorization
-          // answer says anything about access. A sleeping host answers 502 to
-          // the forward after access already resolved, which is no data, not a
-          // reason to hold the host.
+          // answer says anything about access. A sleeping host answers 500 (504
+          // on a timeout) to the forward after access already resolved, which
+          // is no data, not a reason to hold the host.
           let readDenied = false
           try {
             await window.clerum.rpc.getHostStatus(entry.agentRef, undefined, {

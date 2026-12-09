@@ -13,6 +13,7 @@ import { checkEventBinding, validateCatalogEvent } from '@clerum/session-catalog
 import { ConversationState } from '../../core/types'
 import type { CatalogOutboxRow, MessageRow } from '../../db/worker/protocol'
 import { catalogEventFromOutboxRow } from '../outboxEvent'
+import { SessionCatalogPublisher } from '../publisher'
 import {
   type CatalogHarness,
   HOST,
@@ -20,13 +21,16 @@ import {
   USER_B,
   approvalFor,
   catalogHarness,
+  legacyEndedRpcSession,
   nextVersion,
   openChannelSession,
   openRpcSession,
   outboxCount,
   outboxPayload,
   outboxRow,
+  reopenAfterRestart,
 } from './catalogTestHelpers'
+import { ControlApiModel, fakeCatalogFetch } from './controlApiModel'
 
 /** Every outbox row must pass the contract validator and its binding check. */
 function expectValidEvent(row: CatalogOutboxRow | undefined) {
@@ -36,6 +40,32 @@ function expectValidEvent(row: CatalogOutboxRow | undefined) {
   expect(checkEventBinding(result.event, HOST)).toEqual({ ok: true })
   return result.event
 }
+
+/** Asks the worker to end a session, as the identity reconcile does; rpc ones are refused. */
+async function attemptEnd(
+  h: CatalogHarness,
+  target: { sessionId: string } | { sessionKey: string }
+): Promise<unknown> {
+  return h.handle.persistQueue.enqueueSync({
+    kind: 'end_obsolete_approval_session',
+    ...target,
+    endedAt: Date.now() / 1000 - 30 * 24 * 3600,
+    endReason: 'identity_revoked',
+  })
+}
+
+/** The session row and its pending approvals, as stored on disk. */
+function storedSession(h: CatalogHarness, sessionId: string) {
+  const row = h.db.prepare('SELECT state, ended_at FROM sessions WHERE id = ?').get(sessionId) as
+    | { state: string; ended_at: number | null }
+    | undefined
+  const { n } = h.db
+    .prepare('SELECT COUNT(*) AS n FROM pending_approvals WHERE session_id = ?')
+    .get(sessionId) as { n: number }
+  return { row, pendingApprovals: n }
+}
+
+const REFUSED = { ended: false, sessionId: null, refused: 'rpc_session' }
 
 describe('session catalog emission (C2)', () => {
   let h: CatalogHarness
@@ -193,6 +223,36 @@ describe('session catalog emission (C2)', () => {
       requestId: 'req-missing',
     })
     expect(nextVersion(h.db)).toBe(versionBefore)
+  })
+
+  it('U-C2-end_obsolete_approval_session: an rpc session is never ended, so no sweep tombstones its chat', async () => {
+    const { conv, key } = await openRpcSession(h, USER_A, 'chat-obsolete')
+    await h.manager.startTurn(conv, 'do it', 'task-1')
+    await h.manager.suspendForApproval(conv, approvalFor('req-obsolete'))
+    const before = outboxRow(h.db, conv.id)!
+    expect(expectValidEvent(before).pendingApproval).toBe(true)
+
+    // Both addressing forms the op accepts.
+    expect(await attemptEnd(h, { sessionId: conv.id })).toEqual(REFUSED)
+    expect(await attemptEnd(h, { sessionKey: key })).toEqual(REFUSED)
+    expect(outboxRow(h.db, conv.id)).toEqual(before)
+    // The live session keeps its row and its pending approval on disk.
+    expect(storedSession(h, conv.id)).toEqual({
+      row: { state: 'awaiting_approval', ended_at: null },
+      pendingApprovals: 1,
+    })
+
+    // A sweep far past any retention window expires the approval but keeps the session.
+    const swept = await h.handle.persistQueue.enqueueSync<{ sessions_removed: number }>({
+      kind: 'sweep_expired',
+      nowEpoch: Date.now() / 1000 + 365 * 24 * 3600,
+      ttlSeconds: 1,
+    })
+    expect(swept.sessions_removed).toBe(0)
+    const after = outboxRow(h.db, conv.id)!
+    expect(after.kind).toBe('upsert')
+    expect(expectValidEvent(after)).toMatchObject({ sessionKey: key, state: 'awaiting_approval' })
+    expect(storedSession(h, conv.id).row).toEqual({ state: 'awaiting_approval', ended_at: null })
   })
 
   it('U-C2-reap_processing_sessions: the boot reaper emits idle for each reaped session', async () => {
@@ -360,52 +420,84 @@ describe('session catalog emission (C2)', () => {
     expect(nextVersion(h.db)).toBe(versionBefore)
   })
 
-  it('U-C2-sweep_expired: a swept session becomes a delete with both timestamps; an expired pending re-emits', async () => {
-    const ended = await openRpcSession(h, USER_A, 'chat-ended')
-    await h.manager.startTurn(ended.conv, 'x', 'task-1')
-    await h.manager.suspendForApproval(ended.conv, approvalFor('req-ended'))
-    // Cancel-while-awaiting stamps ended_at, which makes the session sweepable.
-    await h.manager.clearPendingApproval(ended.key)
-    const startedAtMs = Math.round(ended.conv.created_at.getTime())
-
+  // An rpc session refuses the end (U-C2-end_obsolete_approval_session), so it
+  // never carries an end stamp and neither sweep removes it: no tombstone.
+  it('U-C2-sweep_expired: an expired pending re-emits; the rpc session is kept', async () => {
     const waiting = await openRpcSession(h, USER_B, 'chat-waiting')
     await h.manager.startTurn(waiting.conv, 'x', 'task-2')
     await h.manager.suspendForApproval(waiting.conv, approvalFor('req-waiting'))
+    expect(await attemptEnd(h, { sessionId: waiting.conv.id })).toEqual(REFUSED)
+    const before = outboxRow(h.db, waiting.conv.id)!
 
     const nowEpoch = Date.now() / 1000 + 10 * 24 * 3600
     const result = await h.handle.persistQueue.enqueueSync<{
       approvals_removed: number
       sessions_removed: number
     }>({ kind: 'sweep_expired', nowEpoch, ttlSeconds: 1 })
-    expect(result).toEqual({ approvals_removed: 1, sessions_removed: 1 })
+    expect(result).toEqual({ approvals_removed: 1, sessions_removed: 0 })
 
-    const deleted = outboxRow(h.db, ended.conv.id)!
-    expect(deleted.kind).toBe('delete')
-    const event = expectValidEvent(deleted)
-    expect(event.kind).toBe('delete')
-    expect(event.startedAtMs).toBe(startedAtMs)
-    expect(event.lastActivityAtMs).toBeGreaterThanOrEqual(startedAtMs)
-    expect(JSON.parse(deleted.payload)).toEqual({
-      hostRef: HOST,
-      userId: USER_A,
-      chatId: 'chat-ended',
-      sessionKey: ended.key,
-      startedAt: event.startedAtMs,
-      lastActivityAt: event.lastActivityAtMs,
-    })
-
-    expect(expectValidEvent(outboxRow(h.db, waiting.conv.id))).toMatchObject({
+    const after = outboxRow(h.db, waiting.conv.id)!
+    expect(after.version).toBeGreaterThan(before.version)
+    expect(expectValidEvent(after)).toMatchObject({
       state: 'awaiting_approval',
       pendingApproval: false,
     })
   })
 
-  it('U-C2-sweep_closed_sessions: only the session pass emits a delete', async () => {
-    const { conv, key } = await openRpcSession(h, USER_A, 'chat-closed')
+  it('U-C2-sweep_closed_sessions: neither pass removes an rpc session or emits for it', async () => {
+    const { conv } = await openRpcSession(h, USER_A, 'chat-closed')
     await h.manager.startTurn(conv, 'x', 'task-1')
     await h.manager.suspendForApproval(conv, approvalFor('req-closed'))
-    await h.manager.clearPendingApproval(key)
+    expect(await attemptEnd(h, { sessionId: conv.id })).toEqual(REFUSED)
     const beforeSweep = outboxRow(h.db, conv.id)!
+    const cutoffEpoch = Date.now() / 1000 + 365 * 24 * 3600
+
+    for (let pass = 0; pass < 2; pass += 1) {
+      const result = await h.handle.persistQueue.enqueueSync<{
+        deleted_messages: number
+        deleted_sessions: number
+      }>({ kind: 'sweep_closed_sessions', cutoffEpoch, limit: 100 })
+      expect(result).toEqual({ deleted_messages: 0, deleted_sessions: 0 })
+    }
+    expect(outboxRow(h.db, conv.id)).toEqual(beforeSweep)
+  })
+
+  it('U-C2-sweep_expired: a legacy ended rpc session goes without a tombstone; the live chat it shared stays', async () => {
+    const ended = await legacyEndedRpcSession(h, USER_A, 'chat-pair')
+    const live = await reopenAfterRestart(h, USER_A, 'chat-pair')
+    const model = new ControlApiModel(HOST)
+    const publisher = new SessionCatalogPublisher({
+      hostRef: HOST,
+      gatewayBaseUrl: 'https://gateway.example',
+      runOp: op => h.handle.persistQueue.enqueueSync(op),
+      getAccessToken: () => 'runtime-access',
+      redactTitle: title => title,
+      fetchImpl: fakeCatalogFetch(model).fetch,
+    })
+    await publisher.flushNow({ timeoutMs: 10_000 })
+    const key = ControlApiModel.key({ userId: USER_A, chatId: 'chat-pair' })
+    expect(model.rows.get(key)).toMatchObject({ deleted: false })
+    const versionBefore = nextVersion(h.db)
+
+    const result = await h.handle.persistQueue.enqueueSync<{
+      approvals_removed: number
+      sessions_removed: number
+    }>({ kind: 'sweep_expired', nowEpoch: Date.now() / 1000 + 10 * 24 * 3600, ttlSeconds: 1 })
+    expect(result).toEqual({ approvals_removed: 0, sessions_removed: 1 })
+    expect(outboxRow(h.db, ended.conv.id)).toBeUndefined()
+    expect(nextVersion(h.db)).toBe(versionBefore)
+
+    await publisher.flushNow({ timeoutMs: 10_000 })
+    await publisher.stop()
+    expect(model.rows.get(key)).toMatchObject({
+      deleted: false,
+      event: { sessionKey: live.key, state: 'idle' },
+    })
+  })
+
+  it('U-C2-sweep_closed_sessions: a legacy ended rpc session is deleted by the session pass with no tombstone', async () => {
+    const ended = await legacyEndedRpcSession(h, USER_A, 'chat-legacy-closed')
+    const versionBefore = nextVersion(h.db)
     const cutoffEpoch = Date.now() / 1000 + 3600
 
     const first = await h.handle.persistQueue.enqueueSync<{
@@ -414,17 +506,14 @@ describe('session catalog emission (C2)', () => {
     }>({ kind: 'sweep_closed_sessions', cutoffEpoch, limit: 100 })
     expect(first.deleted_messages).toBeGreaterThan(0)
     expect(first.deleted_sessions).toBe(0)
-    expect(outboxRow(h.db, conv.id)).toEqual(beforeSweep)
 
     const second = await h.handle.persistQueue.enqueueSync<{
       deleted_messages: number
       deleted_sessions: number
     }>({ kind: 'sweep_closed_sessions', cutoffEpoch, limit: 100 })
     expect(second).toEqual({ deleted_messages: 0, deleted_sessions: 1 })
-    const deleted = outboxRow(h.db, conv.id)!
-    expect(deleted.kind).toBe('delete')
-    expect(deleted.version).toBeGreaterThan(beforeSweep.version)
-    expectValidEvent(deleted)
+    expect(outboxRow(h.db, ended.conv.id)).toBeUndefined()
+    expect(nextVersion(h.db)).toBe(versionBefore)
   })
 
   it('U-C2-schema: timestamps are integer ms and pendingApproval a JSON boolean', async () => {

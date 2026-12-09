@@ -4,15 +4,19 @@
  * writes land at every point of the in-flight window. The far side answers
  * from the control-api model, or fails (5xx, 404, 401, a per-event 400 or a
  * 413 that bisect, a lost answer after applying), or is ahead of this database
- * (a restore). Ended sessions are swept, so deletes travel too. At rest, with
- * control-api healthy again and the outbox drained, the model must hold
- * exactly the projection of every rpc session.
+ * (a restore). At rest, with control-api healthy again and the outbox drained,
+ * the model must hold exactly the projection of every rpc session.
  *
- * Checked at rest: V1 (model = projection of every live session), V2 (a swept
- * session is a delete), S2 (per key and epoch, applied versions only grow), K2
- * (one POST in flight) and ascending versions inside every POST body. A
- * rejected single event is quarantined by design; V1/V2 skip exactly those
- * sessions, and there are never more of them than rejections injected.
+ * Checked at rest: V1 (model = projection of every live session), S2 (per key
+ * and epoch, applied versions only grow), K2 (one POST in flight) and
+ * ascending versions inside every POST body. A rejected single event is
+ * quarantined by design; V1 skips exactly those sessions, and there are never
+ * more of them than rejections injected.
+ *
+ * V2 (a swept session is a delete) is not checked: nothing reachable removes
+ * an rpc session (a cancel leaves no end stamp and the end op refuses rpc
+ * sessions). Every sweep checks instead that it keeps every rpc session, a
+ * cancelled one included.
  */
 import { afterEach, describe, expect, it } from 'vitest'
 import fc from 'fast-check'
@@ -40,7 +44,7 @@ type Action =
   | { t: 'fail'; mode: '503' | '404' | '401' | '400idx' | '413' | 'lost' }
   | { t: 'restore' }
   | { t: 'sweep' }
-  | { t: 'endAndSweep'; i: number }
+  | { t: 'cancelAndSweep'; i: number }
 
 const actionArb: fc.Arbitrary<Action> = fc.oneof(
   {
@@ -90,7 +94,7 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
   { arbitrary: fc.constant({ t: 'restore' } as const), weight: 1 },
   { arbitrary: fc.constant({ t: 'sweep' } as const), weight: 1 },
   {
-    arbitrary: fc.record({ t: fc.constant('endAndSweep' as const), i: fc.nat({ max: 7 }) }),
+    arbitrary: fc.record({ t: fc.constant('cancelAndSweep' as const), i: fc.nat({ max: 7 }) }),
     weight: 2,
   }
 )
@@ -142,7 +146,7 @@ describe('session catalog publisher property', () => {
             fetchImpl: net.fetch,
           })
           publisher = p
-          const sessions: Array<{ conv: Conversation; key: string; gone: boolean }> = []
+          const sessions: Array<{ conv: Conversation; key: string }> = []
           let rejections = 0
           const opened = new Set<string>()
           const cycles: Array<Promise<void>> = []
@@ -160,17 +164,14 @@ describe('session catalog publisher property', () => {
           for (const action of actions) {
             const target =
               'i' in action ? sessions[action.i % Math.max(sessions.length, 1)] : undefined
-            const conv = target && !target.gone ? target.conv : undefined
+            const conv = target?.conv
             switch (action.t) {
               case 'open': {
                 const user = action.user === 0 ? USER_A : USER_B
                 const id = `${user}:${action.chat}`
                 if (opened.has(id)) break
                 opened.add(id)
-                sessions.push({
-                  ...(await openRpcSession(harness, user, `chat-${action.chat}`)),
-                  gone: false,
-                })
+                sessions.push(await openRpcSession(harness, user, `chat-${action.chat}`))
                 break
               }
               case 'start':
@@ -190,12 +191,12 @@ describe('session catalog publisher property', () => {
                   await harness.manager.approve(conv, false, conv.user_id)
                 break
               case 'cancel':
-                // Cancel while awaiting stamps ended_at: the session becomes sweepable.
+                // A cancel returns the session to idle: it stays live.
                 if (conv?.state === ConversationState.AwaitingApproval)
                   await harness.manager.clearPendingApproval(target!.key)
                 break
-              case 'endAndSweep':
-                // The only way a desktop session ends: cancelled while awaiting.
+              case 'cancelAndSweep':
+                // A cancelled session is live: the sweep below must keep it.
                 if (conv?.state === ConversationState.Idle) {
                   await harness.manager.startTurn(conv, 'go', `task-${(task += 1)}`)
                   await harness.manager.suspendForApproval(conv, approvalFor(`req-${(task += 1)}`))
@@ -213,7 +214,9 @@ describe('session catalog publisher property', () => {
                     harness.db.prepare('SELECT id FROM sessions').all() as Array<{ id: string }>
                   ).map(r => r.id)
                 )
-                for (const entry of sessions) if (!ids.has(entry.conv.id)) entry.gone = true
+                for (const entry of sessions) {
+                  expect(ids.has(entry.conv.id), 'a sweep removed an rpc session').toBe(true)
+                }
                 break
               }
               case 'rename':
@@ -327,12 +330,6 @@ describe('session catalog publisher property', () => {
               }>
             ).map(r => r.session_id)
           )
-          for (const entry of sessions) {
-            if (!entry.gone || quarantined.has(entry.conv.id)) continue
-            const user = entry.key.split(':')[0]
-            const chat = entry.key.split(':').slice(3).join(':')
-            expect(model.rows.get(`${user}:${chat}`)?.deleted).toBe(true)
-          }
           for (const row of rows) {
             if (quarantined.has(row.id)) continue
             const held = model.rows.get(`${row.user_id}:${row.thread_id}`)

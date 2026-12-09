@@ -1,0 +1,396 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import fc from 'fast-check'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import type { CatalogFeedKey } from '../catalogFeeds.types'
+import { deletedChatIdsForScope } from '../useChatListController'
+import {
+  type FeedsHarness,
+  SCOPE,
+  type UnreadWriteOutcome,
+  createFeedsHarness,
+} from './__fixtures__/catalogFeedsHarness'
+
+/**
+ * Model-based oracle of the unread badge over the real feeds engine and a real
+ * `ChatStore` on disk. Commands are the events that touch the flag (opening a
+ * chat, a hidden terminal, local index reads through the engine and through a
+ * facade, heads and tails, a host hold and its release, an agent feed mounted
+ * late, a sign-out and sign-in to the same scope); a
+ * scheduler orders every local index read and every disk write, so a read can
+ * sample the disk before or after any write it races with.
+ *
+ * The reference is trivial on purpose: at rest every chat a feed lists shows
+ * the flag the disk holds. The disk itself is modelled independently of the
+ * store (a write that main rejected before writing leaves it as it was), and
+ * the store is checked against the model too.
+ */
+
+const T0 = Date.parse('2026-12-01T12:00:00Z')
+const X = 'agent-x'
+const Y = 'agent-y'
+const SHARED = 'chat-a'
+const OTHER = 'chat-u'
+/** Same chat id under two agents, plus an unrelated chat. */
+const CHATS = [
+  { agent: X, chatId: SHARED },
+  { agent: Y, chatId: SHARED },
+  { agent: X, chatId: OTHER },
+] as const
+type ChatRef = (typeof CHATS)[number]
+const keyOf = (chat: { agent: string; chatId: string }) => `${chat.agent}:${chat.chatId}`
+
+/** Newer sessions of X that fill the first page, so the tracked chats come in by tail. */
+const FILLERS = Array.from({ length: 50 }, (_, i) =>
+  dbRow(X, `filler-${String(i).padStart(3, '0')}`, T0 - i * 1000)
+)
+
+interface World {
+  h: FeedsHarness
+  scheduler: fc.Scheduler
+  /** The model of the disk. */
+  disk: Map<string, boolean>
+  blocked: Set<string>
+  mounted: Set<CatalogFeedKey>
+  generation: number
+  /** Index reads the engine must issue for scope entries and list changes. */
+  triggeredReads: number
+  /** Writes main rejected; each can end at most one batch that reads the disk again. */
+  rejectedWrites: number
+  /** Writes of a chat not answered yet. */
+  inFlight: Map<string, number>
+  /**
+   * Chats with a write in flight across a scope change, and no write since
+   * that main queues behind it: the new scope's first read may sample the
+   * disk before that write lands, and nothing reads it again. Accepted.
+   */
+  excused: Set<string>
+}
+
+type Model = { blocked: Set<string>; mounted: Set<CatalogFeedKey> }
+
+const writeOutcome = fc.constantFrom<UnreadWriteOutcome>('ok', 'ok', 'before-write', 'after-write')
+
+/** The disk after a write main received: only a rejection before writing leaves it. */
+function applyWrite(world: World, chat: ChatRef, value: boolean, outcome: UnreadWriteOutcome) {
+  if (outcome !== 'before-write') world.disk.set(keyOf(chat), value)
+}
+
+function scheduledWrite(
+  world: World,
+  kind: 'mark' | 'clear',
+  chat: ChatRef,
+  outcome: UnreadWriteOutcome
+) {
+  const key = keyOf(chat)
+  // The model applies writes in emission order, which is main's order per agent.
+  applyWrite(world, chat, kind === 'mark', outcome)
+  if (outcome !== 'ok') world.rejectedWrites += 1
+  // A write rejected before writing does not wait in main's queue.
+  if (outcome !== 'before-write') world.excused.delete(key)
+  world.inFlight.set(key, (world.inFlight.get(key) ?? 0) + 1)
+  // Main receives the write now (its queue order is the emission order); the
+  // scheduler decides when main gets to it.
+  const write = world.h.unreadWrite(
+    kind,
+    chat.agent,
+    chat.chatId,
+    outcome,
+    world.scheduler.schedule(Promise.resolve(), `${kind} ${key} ${outcome}`)
+  )
+  const settled = () => world.inFlight.set(key, world.inFlight.get(key)! - 1)
+  write.then(settled, settled)
+  return write
+}
+
+class Open implements fc.AsyncCommand<Model, World> {
+  constructor(
+    readonly chat: ChatRef,
+    readonly first: UnreadWriteOutcome,
+    readonly second: UnreadWriteOutcome | null
+  ) {}
+  check = () => true
+  async run(_model: Model, world: World) {
+    // With the state machine's flag set an opening clears twice, else once.
+    for (const outcome of this.second === null ? [this.first] : [this.first, this.second]) {
+      world.h.feeds.clearUnread(
+        this.chat.agent,
+        this.chat.chatId,
+        scheduledWrite(world, 'clear', this.chat, outcome)
+      )
+    }
+  }
+  toString = () => `open(${keyOf(this.chat)}, ${this.first}, ${this.second})`
+}
+
+class Terminal implements fc.AsyncCommand<Model, World> {
+  constructor(
+    readonly chat: ChatRef,
+    readonly outcome: UnreadWriteOutcome
+  ) {}
+  check = () => true
+  async run(_model: Model, world: World) {
+    world.h.feeds.markUnread(
+      this.chat.agent,
+      this.chat.chatId,
+      scheduledWrite(world, 'mark', this.chat, this.outcome)
+    )
+  }
+  toString = () => `terminal(${keyOf(this.chat)}, ${this.outcome})`
+}
+
+/** An agent selected in the sidebar: the facade reads its index and folds it in. */
+class FacadeRead implements fc.AsyncCommand<Model, World> {
+  constructor(readonly agent: string) {}
+  check = () => true
+  async run(_model: Model, world: World) {
+    const { h, scheduler } = world
+    const token = h.feeds.beginLocalRead()
+    void scheduler
+      .schedule(Promise.resolve(), `facade ${this.agent}`)
+      .then(() => h.store.getIndex(this.agent))
+      .then(index =>
+        h.feeds.facadeMerged(
+          this.agent,
+          { entries: index.chats, deletedChatIds: deletedChatIdsForScope(index, SCOPE) },
+          token
+        )
+      )
+  }
+  toString = () => `facade(${this.agent})`
+}
+
+/** The agent leaves the access list and comes back: the engine re-reads its index. */
+class Rejoin implements fc.AsyncCommand<Model, World> {
+  constructor(readonly agent: string) {}
+  check = () => true
+  async run(_model: Model, world: World) {
+    const { h } = world
+    h.authority.agentNames = h.authority.agentNames.filter(name => name !== this.agent)
+    h.feeds.agentNamesChanged()
+    h.authority.agentNames = [...h.authority.agentNames, this.agent].sort()
+    h.feeds.agentNamesChanged()
+    world.triggeredReads += 1
+  }
+  toString = () => `rejoin(${this.agent})`
+}
+
+class Head implements fc.AsyncCommand<Model, World> {
+  constructor(readonly key: CatalogFeedKey) {}
+  check = (model: Readonly<Model>) => this.key === 'all' || model.mounted.has(this.key)
+  async run(_model: Model, world: World) {
+    world.h.feeds.requestHead(this.key, { forced: true })
+  }
+  toString = () => `head(${this.key})`
+}
+
+class Hold implements fc.AsyncCommand<Model, World> {
+  constructor(readonly agent: string) {}
+  check = (model: Readonly<Model>) => !model.blocked.has(this.agent)
+  async run(model: Model, world: World) {
+    model.blocked.add(this.agent)
+    world.h.authority.blocked.add(this.agent)
+  }
+  toString = () => `hold(${this.agent})`
+}
+
+class Release implements fc.AsyncCommand<Model, World> {
+  constructor(readonly agent: string) {}
+  check = (model: Readonly<Model>) => model.blocked.has(this.agent)
+  async run(model: Model, world: World) {
+    model.blocked.delete(this.agent)
+    world.h.authority.blocked.delete(this.agent)
+    world.h.feeds.releaseHosts([this.agent])
+  }
+  toString = () => `release(${this.agent})`
+}
+
+class MountAgentFeed implements fc.AsyncCommand<Model, World> {
+  constructor(readonly agent: string) {}
+  check = (model: Readonly<Model>) => !model.mounted.has(`agent:${this.agent}`)
+  async run(model: Model, world: World) {
+    model.mounted.add(`agent:${this.agent}`)
+    world.mounted.add(`agent:${this.agent}`)
+    world.h.feeds.mountFeed(`agent:${this.agent}`)
+  }
+  toString = () => `mount(agent:${this.agent})`
+}
+
+/** A feed asks for its next page; the rows it brings take what this device knows. */
+class Tail implements fc.AsyncCommand<Model, World> {
+  constructor(readonly key: CatalogFeedKey) {}
+  check = (model: Readonly<Model>) => this.key === 'all' || model.mounted.has(this.key)
+  async run(_model: Model, world: World) {
+    world.h.feeds.loadMore(this.key)
+  }
+  toString = () => `tail(${this.key})`
+}
+
+/**
+ * Sign-out and sign-in to the same scope: reads, facade reads and writes in
+ * flight belong to the previous mask and must change nothing in the new one.
+ */
+class Scope implements fc.AsyncCommand<Model, World> {
+  check = () => true
+  async run(_model: Model, world: World) {
+    const { h } = world
+    for (const [key, count] of world.inFlight) if (count > 0) world.excused.add(key)
+    h.feeds.leaveScope()
+    world.generation += 1
+    h.feeds.enterScope({ generation: world.generation, scope: 'scope-a', sameUser: true })
+    world.triggeredReads += h.authority.agentNames.length
+  }
+  toString = () => 'scope'
+}
+
+/** Lets the scheduler settle some of the reads and writes in flight, in its order. */
+class Step implements fc.AsyncCommand<Model, World> {
+  constructor(readonly count: number) {}
+  check = () => true
+  async run(_model: Model, world: World) {
+    for (let i = 0; i < this.count && world.scheduler.count() > 0; i += 1) {
+      await world.scheduler.waitOne()
+      await world.h.settle()
+    }
+  }
+  toString = () => `step(${this.count})`
+}
+
+const chatArb = fc.constantFrom(...CHATS)
+const agentArb = fc.constantFrom(X, Y)
+const commandsArb = fc.commands(
+  [
+    fc
+      .tuple(chatArb, writeOutcome, fc.option(writeOutcome, { nil: null }))
+      .map(([chat, first, second]) => new Open(chat, first, second)),
+    fc.tuple(chatArb, writeOutcome).map(([chat, outcome]) => new Terminal(chat, outcome)),
+    agentArb.map(agent => new FacadeRead(agent)),
+    agentArb.map(agent => new Rejoin(agent)),
+    fc.constantFrom<CatalogFeedKey>('all', `agent:${X}`).map(key => new Head(key)),
+    agentArb.map(agent => new Hold(agent)),
+    agentArb.map(agent => new Release(agent)),
+    fc.constant(new MountAgentFeed(X)),
+    fc.constantFrom<CatalogFeedKey>('all', `agent:${X}`).map(key => new Tail(key)),
+    fc.constant(new Scope()),
+    fc.integer({ min: 1, max: 4 }).map(count => new Step(count)),
+  ],
+  { maxCommands: 14 }
+)
+
+/** No read or write in flight, every host released, every head answered. */
+async function toRest(world: World) {
+  const { h, scheduler } = world
+  for (const agent of [...world.blocked]) {
+    world.blocked.delete(agent)
+    h.authority.blocked.delete(agent)
+    h.feeds.releaseHosts([agent])
+  }
+  for (let round = 0; round < 50; round += 1) {
+    await h.settle()
+    if (scheduler.count() === 0) break
+    await scheduler.waitAll()
+  }
+  await h.settle()
+  expect(scheduler.count()).toBe(0)
+  // A head after the last write, then every page: every chat is listed again.
+  for (const key of ['all', ...world.mounted] as CatalogFeedKey[]) {
+    h.feeds.requestHead(key, { forced: true })
+  }
+  await h.settle()
+  for (let page = 0; page < 5; page += 1) {
+    for (const key of ['all', ...world.mounted] as CatalogFeedKey[]) {
+      if (h.feeds.catalogFeed(key).canPaginate) h.feeds.loadMore(key)
+    }
+    await h.settle()
+  }
+}
+
+async function checkAtRest(world: World) {
+  const { h } = world
+  for (const chat of CHATS) {
+    const disk = world.disk.get(keyOf(chat))
+    // The model of the disk is the store's disk.
+    expect(await h.diskUnread(chat.agent, chat.chatId), `disk ${keyOf(chat)}`).toBe(disk)
+    for (const key of ['all', ...world.mounted] as CatalogFeedKey[]) {
+      if (key !== 'all' && key !== `agent:${chat.agent}`) continue
+      const shown = h.shownUnread(key, chat.agent, chat.chatId)
+      expect(shown, `${key} lists ${keyOf(chat)}`).toBeDefined()
+      if (world.excused.has(keyOf(chat))) continue
+      expect(shown, `${key} shows ${keyOf(chat)}`).toBe(disk)
+    }
+  }
+  // Cost: the disk is read again only for a batch with a rejected write.
+  const rereads = h.indexReads.length - world.triggeredReads
+  expect(rereads, 'reads beyond scope entries and list changes').toBeGreaterThanOrEqual(0)
+  expect(rereads, 're-reads without a rejected write').toBeLessThanOrEqual(world.rejectedWrites)
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  vi.setSystemTime(T0 + 60_000)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+const seeds = (process.env.CATALOG_UNREAD_ORACLE_SEEDS ?? '3411,3412,3413').split(',').map(Number)
+const numRuns = Number(process.env.CATALOG_UNREAD_ORACLE_RUNS ?? 40)
+
+for (const seed of seeds) {
+  it(`at rest every listed chat shows the disk's unread flag (seed ${seed})`, async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.array(fc.boolean(), { minLength: CHATS.length, maxLength: CHATS.length }),
+        commandsArb,
+        async (scheduler, initial, commands) => {
+          const disk = new Map(CHATS.map((chat, i) => [keyOf(chat), initial[i]!]))
+          const h = await createFeedsHarness({
+            agents: [X, Y],
+            local: async store => {
+              for (const chat of CHATS) {
+                await store.createChat(chat.agent, chat.chatId, {
+                  updatedAt: new Date(T0 - 3_600_000).toISOString(),
+                })
+                if (disk.get(keyOf(chat))) await store.markUnreadTerminal(chat.agent, chat.chatId)
+              }
+            },
+            readGate: agent => scheduler.schedule(Promise.resolve(), `read ${agent}`),
+          })
+          h.server.setRows([
+            ...FILLERS,
+            ...CHATS.map(chat => dbRow(chat.agent, chat.chatId, T0 - 3_600_000)),
+          ])
+          const world: World = {
+            h,
+            scheduler,
+            disk,
+            blocked: new Set(),
+            mounted: new Set(),
+            generation: 1,
+            triggeredReads: 2,
+            rejectedWrites: 0,
+            inFlight: new Map(),
+            excused: new Set(),
+          }
+          try {
+            await h.start(['all'])
+            const model: Model = { blocked: world.blocked, mounted: world.mounted }
+            for (const command of commands) {
+              if (!command.check(model)) continue
+              await command.run(model, world)
+              await h.settle()
+            }
+            await toRest(world)
+            await checkAtRest(world)
+          } finally {
+            h.feeds.dispose()
+            vi.unstubAllGlobals()
+          }
+        }
+      ),
+      { seed, numRuns, endOnFailure: true }
+    )
+  }, 120_000)
+}

@@ -34,6 +34,7 @@ export type RpcChannel =
   | 'rpc:getTaskResult'
   | 'rpc:wakeHost'
   | 'rpc:getHostStatus'
+  | 'rpc:getHostModels'
 
 /** The rejection `ipcRenderer.invoke` produces for a main-process throw. */
 export function wrapLikeElectronIpc(channel: string, error: Error): Error {
@@ -99,6 +100,8 @@ function callFor(channel: RpcChannel): (client: RpcProxyClient) => Promise<unkno
       return client => client.wakeHost(RPC_TOKEN, 'agent-x')
     case 'rpc:getHostStatus':
       return client => client.getHostStatus(RPC_TOKEN, 'agent-x')
+    case 'rpc:getHostModels':
+      return client => client.getHostModels(RPC_TOKEN, 'agent-x', '')
   }
 }
 
@@ -222,3 +225,9 @@ export async function ipcWakeAnswer(
     globalThis.fetch = originalFetch
   }
 }
+
+/**
+ * Built once at load, for synchronous factories (the mock bridge's default):
+ * calling ipcWakeAnswer per request would swap the global fetch concurrently.
+ */
+export const WAKE_ANSWER_NOT_STATELESS: WakeHostResult = await ipcWakeAnswer('not-stateless')

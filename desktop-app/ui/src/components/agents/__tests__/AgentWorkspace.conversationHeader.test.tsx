@@ -539,7 +539,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       const dialog = await requestDelete()
       const cancel = within(dialog).getByRole('button', { name: 'Cancel' })
       const confirm = within(dialog).getByRole('button', { name: 'Delete' })
-      expect(document.activeElement).toBe(cancel)
+      // The dialog focuses Cancel and installs its Tab trap in one effect,
+      // which can run after the wait for the dialog returns. Waiting for focus
+      // also waits for the trap.
+      await waitFor(() => expect(document.activeElement).toBe(cancel))
       fireEvent.keyDown(cancel, { key: 'Tab', shiftKey: true })
       expect(document.activeElement).toBe(confirm)
       fireEvent.keyDown(confirm, { key: 'Tab' })
@@ -624,7 +627,10 @@ describe('AgentWorkspace chat — conversation header', () => {
       expect(overlayReported(true)).toBe(0)
 
       const dialog = await requestDelete()
-      expect(overlayReported(true)).toBe(1)
+      // The report runs in an effect after the dialog renders. The dialog
+      // being on screen does not mean that effect has run yet: on a busy
+      // runner the wait for the dialog can return first.
+      await waitFor(() => expect(overlayReported(true)).toBe(1))
       expect(overlayReported(false)).toBe(0)
 
       fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }))

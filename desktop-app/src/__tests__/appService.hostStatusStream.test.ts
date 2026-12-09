@@ -62,7 +62,7 @@ vi.mock('../tokenStore.js', () => ({
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-session-token'
   ;(svc as unknown as { me: unknown }).me = { id: 1, teamId: 'team-1' }
   return svc
 }
@@ -72,7 +72,7 @@ function makeService(): AppService {
 describe('AppService host status stream — ANTI-FLAP invariant', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    mockGetOrIssue.mockResolvedValue({ token: 'rpc-token' })
+    mockGetOrIssue.mockResolvedValue({ token: 'synthetic-rpc-token' })
     mockRpcTokenManagerGetMetadata.mockReturnValue({
       expiresAtMs: null,
       scopes: [],

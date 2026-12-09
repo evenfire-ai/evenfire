@@ -57,9 +57,12 @@ const ENTRA_MULTI_TENANT_AUTHORITIES: ReadonlySet<string> = new Set([
 
 /**
  * Google's shared issuer signs in every Google account, so it needs the `hd`
- * (hosted domain) claim to narrow sign-in to one Workspace domain.
+ * (hosted domain) claim to narrow sign-in to one Workspace domain. The member
+ * rules and the client-authentication guard match its host; the transport pins
+ * Google's token and key URLs for this exact issuer.
  */
-const GOOGLE_SHARED_ISSUER_HOST = 'accounts.google.com'
+export const GOOGLE_SHARED_ISSUER = 'https://accounts.google.com'
+const GOOGLE_SHARED_ISSUER_HOST = new URL(GOOGLE_SHARED_ISSUER).hostname
 
 const GUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const DEFAULT_REQUIRED_CLAIM_NAME = 'roles'
@@ -71,7 +74,8 @@ const MAX_REQUIRED_CLAIM_VALUE_LENGTH = 256
  * issuer creates an account for each person eligibility admits, which is the
  * holders of the required claim (`ACCOUNT_CREATION=enabled`) or, when the
  * operator set `ACCOUNT_CREATION=any_issuer_account`, everyone the issuer
- * signs in. `disabled`: only existing accounts sign in.
+ * signs in. `disabled`: only existing accounts sign in, except that a pending
+ * member invitation creates the one account it was sent to.
  */
 export type OidcAccountCreation = 'entra' | 'enabled' | 'disabled'
 
@@ -235,7 +239,8 @@ function computeConfigurationGeneration(
 
 function parseMemberEligibility(
   environment: NodeJS.ProcessEnv,
-  issuerUrl: URL
+  issuerUrl: URL,
+  clientAuthenticationMethod: OidcClientAuthenticationMethod
 ): OidcMemberSignInPolicy {
   const bad = new Set<string>()
   const tenantRaw = environment[OPTIONAL_ENV.tenantId]
@@ -301,6 +306,12 @@ function parseMemberEligibility(
   // Without `hd`, any Google account could sign in.
   if (googleSharedIssuer && (claimValueRaw === undefined || claimName !== 'hd')) {
     bad.add(OPTIONAL_ENV.requiredClaimName)
+  }
+
+  // Google does not decode the form-encoded HTTP Basic credentials, so the
+  // token request authenticates in the body.
+  if (googleSharedIssuer && clientAuthenticationMethod === 'client_secret_basic') {
+    bad.add(ENV.clientAuthMethod)
   }
 
   let allowGuests = false
@@ -441,7 +452,11 @@ export function loadOidcProviderConfiguration(
   ) {
     throw new Error(`Invalid OIDC provider configuration field(s): ${OPTIONAL_ENV.unreleased}`)
   }
-  const memberEligibility = parseMemberEligibility(environment, issuerUrl)
+  const memberEligibility = parseMemberEligibility(
+    environment,
+    issuerUrl,
+    input[ENV.clientAuthMethod]
+  )
 
   const generationKeyBytes = deriveOAuthEncryptionKey(generationKey)
 

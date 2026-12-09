@@ -31,7 +31,12 @@ export interface FeedsHarnessOptions {
   agents: string[]
   /** Writes the local store through its real API before the feeds start. */
   local?: (store: ChatStore) => Promise<void>
+  /** Every engine read of a local index waits for this before it samples the disk. */
+  readGate?: (agent: string) => Promise<void>
 }
+
+/** How a write of the unread flag settles, as main answers it. */
+export type UnreadWriteOutcome = 'ok' | 'before-write' | 'after-write'
 
 /**
  * The feeds engine over its real seams: catalog pages through
@@ -74,7 +79,14 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
   const tombstoneCalls: TombstoneCall[] = []
   let holdTombstones = false
   let holdIndexes = false
+  let holdIndexesAfterRead = false
   const heldIndexReads: Array<() => void> = []
+  /** Agents whose local index the engine asked for, in order. */
+  const indexReads: string[] = []
+  let holdUnreadWrites = false
+  const heldUnreadWrites: Array<() => void> = []
+  // Main runs the index writes of an agent one after another, in arrival order.
+  const writeQueues = new Map<string, Promise<void>>()
   let failTombstones = 0
   const publications: CatalogPublication[] = []
   /** How many times the engine told its consumer to re-read. */
@@ -108,6 +120,17 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
         if (!holdTombstones) call.release()
       }),
     readLocalIndex: agent => {
+      indexReads.push(agent)
+      const gate = options.readGate
+      if (gate) return gate(agent).then(() => track(readIndex(agent)))
+      if (holdIndexesAfterRead) {
+        const sampled = track(readIndex(agent))
+        return new Promise((resolve, reject) =>
+          heldIndexReads.push(() => {
+            sampled.then(resolve, reject)
+          })
+        )
+      }
       if (!holdIndexes) return track(readIndex(agent))
       return new Promise((resolve, reject) =>
         heldIndexReads.push(() => track(readIndex(agent)).then(resolve, reject))
@@ -158,6 +181,52 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
       .filter(call => (call.query.agent ?? undefined) === agent)
       .map(call => (call.query.cursor ? 'tail' : 'head'))
 
+  /**
+   * The IPC write of the unread flag: the real store writes the index, queued
+   * per agent as main does. `before-write` is a store main could not reach (no
+   * binding); `after-write` is a reply lost after the index was saved.
+   */
+  const unreadWrite = (
+    kind: 'mark' | 'clear',
+    agent: string,
+    chatId: string,
+    outcome: UnreadWriteOutcome = 'ok',
+    /** When main gets to the write; it still waits for the agent's earlier writes. */
+    scheduled: Promise<unknown> = Promise.resolve()
+  ): Promise<void> => {
+    const gate = new Promise<void>(resolve => {
+      if (holdUnreadWrites) heldUnreadWrites.push(resolve)
+      else resolve()
+    }).then(() => scheduled)
+    if (outcome === 'before-write') {
+      return gate.then(() => {
+        throw new Error('Not authenticated')
+      })
+    }
+    const previous = writeQueues.get(agent) ?? Promise.resolve()
+    const run = Promise.all([previous, gate]).then(async () => {
+      await track(
+        kind === 'mark'
+          ? store.markUnreadTerminal(agent, chatId)
+          : store.clearUnreadTerminal(agent, chatId)
+      )
+      if (outcome === 'after-write') throw new Error('IPC reply lost')
+    })
+    writeQueues.set(
+      agent,
+      run.catch(() => undefined)
+    )
+    return run
+  }
+
+  /** The unread flag of a chat on disk. */
+  const diskUnread = async (agent: string, chatId: string) =>
+    (await store.getIndex(agent)).chats.find(chat => chat.id === chatId)?.unreadTerminal === true
+
+  /** The unread flag a feed shows for a chat, or `undefined` when it does not list it. */
+  const shownUnread = (key: CatalogFeedKey, agent: string, chatId: string) =>
+    feeds.visibleRows(key).find(row => row.agent === agent && row.chatId === chatId)?.unreadTerminal
+
   return {
     feeds,
     server,
@@ -175,9 +244,24 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     holdIndexes: (value: boolean) => {
       holdIndexes = value
     },
+    /** Reads sample the disk at once but answer only on `releaseIndexes`. */
+    holdIndexesAfterRead: (value: boolean) => {
+      holdIndexesAfterRead = value
+    },
     releaseIndexes: () => {
       for (const release of heldIndexReads.splice(0)) release()
     },
+    indexReads,
+    unreadWrite,
+    /** Writes wait until `releaseUnreadWrites`; main still applies them in arrival order. */
+    holdUnreadWrites: (value: boolean) => {
+      holdUnreadWrites = value
+    },
+    releaseUnreadWrites: () => {
+      for (const release of heldUnreadWrites.splice(0)) release()
+    },
+    diskUnread,
+    shownUnread,
     /** The agent's folder in the real store, to damage its index on disk. */
     agentDir: (agent: string) => join(storeDir, agent),
     failTombstones: (times: number) => {

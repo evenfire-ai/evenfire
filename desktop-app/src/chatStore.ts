@@ -316,9 +316,12 @@ function mergeTombstones(
       merged.push(candidate)
       continue
     }
-    // A catalog ack that reached only one copy (a crash between the sidecar and
-    // the index writes) belongs to the merged view: every later save persists
-    // that view, and dropping the ack there would resend an acknowledged hide.
+    // Merging only runs for a lossy, missing or unreadable index. A catalog ack
+    // that only one copy holds then belongs to the merged view: every later save
+    // persists that view, and dropping the ack there would resend an
+    // acknowledged hide. After a crash between the sidecar and the index writes
+    // the readable index is authoritative and no merge happens: the sidecar's ack
+    // is ignored and the hide is sent again, which the catalog takes idempotently.
     const existing = merged[at]!
     if (
       typeof existing.serverHiddenAt !== 'string' &&

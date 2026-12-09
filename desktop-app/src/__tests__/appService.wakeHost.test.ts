@@ -118,7 +118,7 @@ function deferred<T>() {
 
 function makeService(): AppService {
   const svc = new AppService()
-  ;(svc as unknown as { sessionToken: string }).sessionToken = 'session-token'
+  ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-session-token'
   ;(svc as unknown as { me: unknown }).me = { id: 1, teamId: 'team-1' }
   return svc
 }
@@ -131,7 +131,7 @@ describe('AppService.wakeHost', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.useFakeTimers()
-    mockGetOrIssue.mockResolvedValue({ token: 'rpc-token' })
+    mockGetOrIssue.mockResolvedValue({ token: 'synthetic-rpc-token' })
     vi.spyOn(console, 'warn').mockImplementation(() => {})
   })
 
@@ -150,10 +150,13 @@ describe('AppService.wakeHost', () => {
       ageMs: 0,
     })
     expect(calls).toEqual([
-      { url: 'http://proxy/api/v1/rpc/hosts/chatllm/wake', authorization: 'Bearer rpc-token' },
+      {
+        url: 'http://proxy/api/v1/rpc/hosts/chatllm/wake',
+        authorization: 'Bearer synthetic-rpc-token',
+      },
     ])
     expect(mockGetOrIssue).toHaveBeenCalledWith(
-      'session-token',
+      'synthetic-session-token',
       ['host:message:invoke', 'host:task:read', 'host:wake:write'],
       ['chatllm']
     )
@@ -432,8 +435,8 @@ describe('AppService.wakeHost', () => {
   it('S-19c: a 403 missing scope refreshes the token and retries once (A3-77)', async () => {
     const { calls } = stubWakeRoute(MISSING_SCOPE, WAKE_REQUESTED)
     mockGetOrIssue
-      .mockResolvedValueOnce({ token: 'stale-token' })
-      .mockResolvedValueOnce({ token: 'fresh-token' })
+      .mockResolvedValueOnce({ token: 'synthetic-stale-token' })
+      .mockResolvedValueOnce({ token: 'synthetic-fresh-token' })
     const svc = makeService()
 
     await expect(svc.wakeHost('chatllm', { fresh: true })).resolves.toMatchObject({
@@ -441,8 +444,8 @@ describe('AppService.wakeHost', () => {
     })
     expect(mockRpcTokenManagerClear).toHaveBeenCalledTimes(1)
     expect(calls.map(call => call.authorization)).toEqual([
-      'Bearer stale-token',
-      'Bearer fresh-token',
+      'Bearer synthetic-stale-token',
+      'Bearer synthetic-fresh-token',
     ])
   })
 
@@ -591,11 +594,11 @@ describe('AppService.wakeHost', () => {
       const old = svc.wakeHost('chatllm')
       await vi.advanceTimersByTimeAsync(0)
       await svc.logout()
-      ;(svc as unknown as { sessionToken: string }).sessionToken = 'next-session'
+      ;(svc as unknown as { sessionToken: string }).sessionToken = 'synthetic-next-session'
       ;(svc as unknown as { me: unknown }).me = { id: 2, teamId: 'team-2' }
 
       await expect(svc.wakeHost('chatllm')).resolves.toMatchObject({ status: 'active' })
-      grant.resolve({ token: 'old-token' })
+      grant.resolve({ token: 'synthetic-old-token' })
       await expect(old).resolves.toMatchObject({
         status: 'unavailable',
         reason: 'auth-transition',
@@ -609,7 +612,7 @@ describe('AppService.wakeHost', () => {
       const { fetchMock } = stubWakeRoute(MISSING_SCOPE, ACTIVE)
       const refreshed = deferred<{ token: string }>()
       mockGetOrIssue
-        .mockResolvedValueOnce({ token: 'stale-token' })
+        .mockResolvedValueOnce({ token: 'synthetic-stale-token' })
         .mockReturnValueOnce(refreshed.promise)
       let rejectSwitch!: (error: Error) => void
       const svc = makeService()
@@ -625,7 +628,7 @@ describe('AppService.wakeHost', () => {
       const wake = svc.wakeHost('chatllm')
       await vi.waitFor(() => expect(mockGetOrIssue).toHaveBeenCalledTimes(2))
       const switching = svc.switchTeam('team-2')
-      refreshed.resolve({ token: 'fresh-token' })
+      refreshed.resolve({ token: 'synthetic-fresh-token' })
 
       await expect(wake).resolves.toMatchObject({
         status: 'unavailable',
@@ -705,7 +708,7 @@ describe('AppService.getHostStatus with timeoutMs', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     vi.useFakeTimers()
-    mockGetOrIssue.mockResolvedValue({ token: 'rpc-token' })
+    mockGetOrIssue.mockResolvedValue({ token: 'synthetic-rpc-token' })
   })
 
   afterEach(() => {

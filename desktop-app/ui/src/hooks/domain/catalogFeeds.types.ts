@@ -74,6 +74,35 @@ export interface CatalogLocalMask {
   localEntries: Map<string, CatalogLocalEntry>
   /** Agents whose index could not be read; their rows are held back like a held Host's. */
   failedAgents: Set<string>
+  /** The unread flag this device set on a chat, by key; kept as long as the mask. */
+  unreadWrites: Map<string, CatalogUnreadWrite>
+}
+
+/**
+ * The last unread flag this device set on a chat and the disk writes behind
+ * it. A local index read older than the flag, or issued while the flag was
+ * still being written, cannot say anything about it: the index may predate the
+ * write.
+ */
+export interface CatalogUnreadWrite {
+  /** Engine order of the last mutation. */
+  seq: number
+  /** Disk writes of the flag not answered yet. */
+  pending: number
+  /** What the list shows: the last mutation, or a local read accepted after it. */
+  value: boolean
+  /** A write of the current batch was rejected; the disk is read again once the batch settles. */
+  rejected: boolean
+}
+
+/** Captured when a local index read leaves, and judged when it lands. */
+export interface CatalogLocalReadToken {
+  /** The mask the read was issued for; a read for another mask changes nothing. */
+  mask: CatalogLocalMask
+  /** Unread mutations issued before the read. */
+  seq: number
+  /** Chats with an unread write in flight when the read left. */
+  pending: ReadonlySet<string>
 }
 
 export interface CatalogLocalEntry {

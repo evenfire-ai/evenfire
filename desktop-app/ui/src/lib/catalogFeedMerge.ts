@@ -29,8 +29,13 @@ import type { CatalogSessionItem } from '../../../src/types'
  *  | 1 | yes     | yes                                       | any  | server fields, in chain, max activity, local fields kept |
  *  | 2 | yes     | no                                        | any  | new server row, in chain                    |
  *  | 3 | no      | out of chain, agent in `filteredAgents`   | head | kept as it was                              |
+ *  | 4 | -       | -                                         | -    | retired (in-chain rows past the page's range; a head now opens a new chain); the other rows keep their numbers, which tests and `keptByRow5` cite |
  *  | 5 | no      | any other                                 | head | dropped unless kept by an exception; kept rows leave the chain |
  *  | 6 | no      | yes                                       | tail | kept as it was                              |
+ *
+ * Row 3 only covers out-of-chain rows: a filtered agent's rows of the replaced
+ * chain fall to row 5 and are dropped like any other, and come back with the
+ * head the caller forces when the agent is released.
  *
  * Row 5 keeps a local candidate (an unsent draft born here, or local activity
  * younger than the outbox grace), a row with local activity issued after the
@@ -128,6 +133,12 @@ function serverRow(
   }
 }
 
+/**
+ * Folds `page` into `prev` by the table above. A tail is applied to `chain`
+ * as given and carries no chain id of its own, so the merge cannot tell a tail
+ * of a chain a later head replaced: the caller must drop a tail whose request
+ * was made for a chain id other than the feed's current one.
+ */
 export function mergeCatalogFeedPage(
   prev: readonly CatalogFeedRow[],
   chain: CatalogFeedChain,

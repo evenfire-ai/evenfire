@@ -1,4 +1,12 @@
-import type { ModelSelectionWriteOutcome, ReapedSession } from '../../db/worker/protocol'
+import type {
+  ChannelAttachmentInventoryRow,
+  EndObsoleteApprovalSessionResult,
+  InsertChannelAttachmentResult,
+  ModelSelectionWriteOutcome,
+  ReapedSession,
+  RetainedChannelAttachmentRow,
+  SweptChannelAttachmentRef,
+} from '../../db/worker/protocol'
 import type { ApprovalMode } from '../approval/approvalMode'
 import {
   type Conversation,
@@ -49,6 +57,11 @@ export interface GetOrCreateOptions {
    * session is loaded from the store or already cached.
    */
   approvalMode?: ApprovalMode
+  /**
+   * Migration 020 — live verified linked user ID for external channel sessions.
+   * Persisted onto `sessions.linked_user_id` when creating a session.
+   */
+  linkedUserId?: string | null
 }
 
 export interface PersistedSessionListing {
@@ -309,7 +322,7 @@ export interface ConversationStore {
    *  commit the user message + state flip as ONE transaction and return a
    *  promise the caller MUST await (the durability barrier for retry
    *  semantics); the in-memory store stays a sync no-op. */
-  persistTurnStart(conv: Conversation, userInput: string): Promise<void> | void
+  persistTurnStart(conv: Conversation, userInput: string, autoTitle?: string): Promise<void> | void
   /** Called when a turn completes (assistant final response appended). D3:
    *  durable stores commit the assistant message + state flip +
    *  `active_task_id` clear as ONE transaction and return a promise the
@@ -392,8 +405,44 @@ export interface ConversationStore {
     decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void>
 
+  /** Migration 020 — durable channel attachment ops and the atomic end of an obsolete session. */
+  insertChannelAttachment?(
+    row: RetainedChannelAttachmentRow
+  ): Promise<InsertChannelAttachmentResult>
+  /** X402: the newest `limit` active rows, newest first. */
+  listActiveChannelAttachments?(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch?: number
+  ): Promise<RetainedChannelAttachmentRow[]>
+  getChannelAttachmentForOwner?(
+    attachmentId: string,
+    sessionKey: string,
+    linkedUserId: string,
+    nowEpoch?: number
+  ): Promise<RetainedChannelAttachmentRow | null>
+  sweepExpiredChannelAttachments?(
+    nowEpoch?: number,
+    limit?: number
+  ): Promise<SweptChannelAttachmentRef[]>
+  /** X703: every stored channel attachment row (path, owner, size), unfiltered. */
+  listChannelAttachmentInventory?(): Promise<ChannelAttachmentInventoryRow[]>
+  /** Required (X115): every store ends an obsolete approval session atomically;
+   *  callers never substitute a pending-approval clear for it. */
+  endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }): Promise<EndObsoleteApprovalSessionResult>
+
   /** Optional shutdown drain. Implementations without a worker may no-op. */
   shutdown?(): Promise<void>
+}
+
+function refusedRpcEnd(): EndObsoleteApprovalSessionResult {
+  return { ended: false, sessionId: null, refused: 'rpc_session' }
 }
 
 export class InMemoryConversationStore implements ConversationStore {
@@ -519,6 +568,9 @@ export class InMemoryConversationStore implements ConversationStore {
           sessionKey,
           approval: conv.pending_approval,
           taskId: conv.activeTaskId,
+          ...(conv.pending_approval.sourceMessage
+            ? { sourceMessage: conv.pending_approval.sourceMessage }
+            : {}),
         })
       }
     }
@@ -528,7 +580,7 @@ export class InMemoryConversationStore implements ConversationStore {
   persistSessionCreate(_conv: Conversation, _opts: GetOrCreateOptions): void {
     /* no-op */
   }
-  persistTurnStart(_conv: Conversation, _userInput: string): void {
+  persistTurnStart(_conv: Conversation, _userInput: string, _autoTitle?: string): void {
     /* no-op */
   }
   persistTurnComplete(_conv: Conversation, _response: string): void {
@@ -605,5 +657,37 @@ export class InMemoryConversationStore implements ConversationStore {
     _decision: 'approve' | 'deny' | 'cancel'
   ): Promise<void> {
     /* no-op */
+  }
+
+  async endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }): Promise<EndObsoleteApprovalSessionResult> {
+    // X112: a session id names the target, as the SQLite store resolves it
+    // (`selectSessionById` first, dispatcher `end_obsolete_approval_session`).
+    // An end addressed to an older id never removes the newer session now under
+    // the same key; only a key-only call ends whatever is under the key.
+    // A desktop (rpc) session never ends, on every store: the SQLite worker
+    // refuses it, and the dual store must not drop here what SQLite keeps.
+    if (params.sessionId) {
+      for (const [key, conv] of this.map) {
+        if (conv.id === params.sessionId) {
+          if (conv.channel_type === 'rpc') return refusedRpcEnd()
+          this.map.delete(key)
+          return { ended: true, sessionId: conv.id }
+        }
+      }
+      return { ended: false, sessionId: null }
+    }
+    if (params.sessionKey) {
+      const existing = this.map.get(params.sessionKey)
+      if (!existing) return { ended: false, sessionId: null }
+      if (existing.channel_type === 'rpc') return refusedRpcEnd()
+      this.map.delete(params.sessionKey)
+      return { ended: true, sessionId: existing.id }
+    }
+    return { ended: false, sessionId: null }
   }
 }

@@ -30,10 +30,12 @@ export type SessionCatalogListOutcome =
   | { kind: 'page'; page: SessionCatalogPageV1 }
   | { kind: 'invalid_cursor' }
 
-// `allowed` is the set of Hosts the desktop lists for the user today: the
-// user's own grants while the account is active, plus the grants of the
-// session's team while the membership is active. It is recomputed for every
-// page, so a revoked grant drops its rows from the next page on.
+// `allowed` is the set of Hosts the desktop lists for the user today: while
+// the account is active, the user's own grants plus the grants of the
+// session's team while the membership is active. A retired account keeps no
+// grant through either branch, as in the broker's Host access check. It is
+// recomputed for every page, so a revoked grant drops its rows from the next
+// page on.
 // Milliseconds are read with floor from the exact numeric epoch: the stored
 // value is already truncated to ms, and the cursor carries that integer.
 const LIST_SQL = `
@@ -43,6 +45,7 @@ const LIST_SQL = `
     UNION
     SELECT ta.agent_name FROM team_agents ta
       JOIN team_members tm ON tm.team_id = ta.team_id AND tm.user_id = $1::uuid AND tm.status = 'active'
+      JOIN users u ON u.id = tm.user_id AND u.lifecycle_state = 'active'
      WHERE $2::uuid IS NOT NULL AND ta.team_id = $2::uuid)
   SELECT s.host_ref, s.chat_id, s.title_ct, s.title_nonce, s.title_key_version,
          floor(EXTRACT(EPOCH FROM s.last_activity_at) * 1000)::bigint::text AS last_activity_ms,

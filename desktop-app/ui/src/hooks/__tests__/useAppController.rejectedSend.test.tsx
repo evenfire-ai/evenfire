@@ -262,7 +262,9 @@ describe('useAppController: a send the server rejects', () => {
         label: 'generic 403 with a read that fails 503',
         sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
         readError: () =>
-          ipcHttpError('rpc:getHostStatus', 503, 'Service Unavailable', { error: 'unavailable' }),
+          ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+            error: 'Internal Server Error',
+          }),
         chat: 'existing',
         document: false,
       },
@@ -270,7 +272,9 @@ describe('useAppController: a send the server rejects', () => {
         label: 'generic 403 with a read that fails 503',
         sendError: () => ipcGenericForbidden('rpc:invokeHostMessage'),
         readError: () =>
-          ipcHttpError('rpc:getHostStatus', 503, 'Service Unavailable', { error: 'unavailable' }),
+          ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+            error: 'Internal Server Error',
+          }),
         chat: 'created by the send',
         document: false,
       },

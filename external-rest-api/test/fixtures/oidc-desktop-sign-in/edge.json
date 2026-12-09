@@ -211,9 +211,9 @@
     "setCookie": [
       {
         "attributes": [
-          "Max-Age=604800",
+          "Max-Age=2592000",
           "Path=/",
-          "Expires=Wed, 02 Dec 2026 12:00:00 GMT",
+          "Expires=Fri, 25 Dec 2026 12:00:00 GMT",
           "HttpOnly",
           "Secure",
           "SameSite=Lax"
@@ -223,11 +223,30 @@
     ],
     "status": 200
   },
+  "POST /api/v1/oidc/profile-flow/complete rate-limited": {
+    "body": {
+      "error": "oidc_unavailable",
+      "retryAfterSeconds": 60
+    },
+    "retryAfter": "60",
+    "setCookie": [],
+    "status": 429
+  },
   "POST /api/v1/oidc/profile-flow/complete refused": {
     "body": {
       "memberAuthenticationActivated": true,
       "outcome": "refused",
       "reason": "not_eligible"
+    },
+    "retryAfter": null,
+    "setCookie": [],
+    "status": 200
+  },
+  "POST /api/v1/oidc/profile-flow/complete refused-invitation-email-mismatch": {
+    "body": {
+      "memberAuthenticationActivated": true,
+      "outcome": "refused",
+      "reason": "invitation_email_mismatch"
     },
     "retryAfter": null,
     "setCookie": [],

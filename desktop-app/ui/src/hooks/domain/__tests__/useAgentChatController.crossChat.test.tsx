@@ -585,7 +585,9 @@ describe('useAgentChatController (cross-chat, migrated)', () => {
       label: 'exact Host-wide 403',
       sendError: () => ipcHostAccessRevoked('rpc:invokeHostMessage'),
       readError: () =>
-        ipcHttpError('rpc:getHostStatus', 503, 'Service Unavailable', { error: 'unavailable' }),
+        ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+        }),
       revoked: true,
       uncertain: false,
     },
