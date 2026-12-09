@@ -88,6 +88,50 @@ node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-doc
   bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh" >"$tmp/docker-env.out" 2>&1 &
 docker_env_pid=$!
 
+# shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+(
+  minikube_test_fixture_repo_init "$ROOT" "$tmp/mcp-unit-fixture"
+  trap minikube_test_assert_host_unchanged EXIT
+  export T2_PROJECT_DIR="$MINIKUBE_TEST_PROJECT_DIR"
+  unit_bin="$tmp/mcp-unit-bin"
+  mkdir -p "$unit_bin" "$T2_PROJECT_DIR/tests/contracts" \
+    "$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest" "$T2_PROJECT_DIR/rpc-proxy/dist"
+  cp "$ROOT/tests/contracts/certification-inputs.json" "$T2_PROJECT_DIR/tests/contracts/"
+  printf 'node_modules/\ndist/\n' >"$T2_PROJECT_DIR/.gitignore"
+  git -C "$T2_PROJECT_DIR" add .gitignore tests/contracts/certification-inputs.json
+  git -C "$T2_PROJECT_DIR" commit -qm 'declare fixture test inputs'
+  cat >"$unit_bin/npm" <<'EOF'
+#!/bin/sh
+[ "$1" = test ] || exit 2
+exit "${MCP_FIXTURE_TEST_STATUS:-0}"
+EOF
+  chmod +x "$unit_bin/npm"
+  export PATH="$unit_bin:$PATH"
+  unit_check="$MINIKUBE_DIR/mcp-unit-inputs.mjs"
+  unit_receipt="$tmp/mcp-unit.receipt"
+  printf 'artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  if MCP_FIXTURE_TEST_STATUS=23 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"; then
+    echo 'FAIL: MCP Host unit handoff did not propagate a failing npm test' >&2
+    exit 1
+  fi
+  [ ! -s "$unit_receipt" ]
+  T2_RUN_ID=t0 VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  unit_inputs="$(cat "$unit_receipt")"
+  printf 'new duration\n' >"$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest/results.json"
+  T2_RUN_ID=pre-gate IMAGE_SOURCE=local HOST_CRD_SCHEMA_PROBE_REF=fixture VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  if VITEST_MAX_WORKERS=2 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different worker environment' >&2
+    exit 1
+  fi
+  printf 'changed artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different producer artifact' >&2
+    exit 1
+  fi
+)
+echo 'PASS: MCP Host unit handoff requires successful tests and matching inputs'
+
 "$ROOT/scripts/tests/test-minikube-t1-port-forward-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t2-process-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t1-reporter-report.sh"

@@ -26,6 +26,7 @@ T2_HEALTHCHECK_TIMEOUT_SECONDS="${T2_HEALTHCHECK_TIMEOUT_SECONDS:-120}"
 T2_HEALTHCHECK_KILL_GRACE_SECONDS="${T2_HEALTHCHECK_KILL_GRACE_SECONDS:-5}"
 T2_DEADLINE_RUNNER="${T2_DEADLINE_RUNNER:-$SCRIPT_DIR/run-with-deadline.mjs}"
 T2_PLAN_TMP=""
+T2_MCP_UNIT_RECEIPT=""
 T2_T0_STATUS=NOT_RUN
 T2_T1_STATUS=NOT_RUN
 T2_T2_STATUS=NOT_RUN
@@ -51,6 +52,9 @@ cleanup_plan() {
   trap - EXIT
   if [ -n "$T2_PLAN_TMP" ] && [ -f "$T2_PLAN_TMP" ]; then
     rm -f "$T2_PLAN_TMP" || cleanup_status=1
+  fi
+  if [ -n "$T2_MCP_UNIT_RECEIPT" ]; then
+    rm -f -- "$T2_MCP_UNIT_RECEIPT" || cleanup_status=1
   fi
   if [ -f "$T2_FINAL_PREFLIGHT_OUTPUT" ]; then
     rm -f "$T2_FINAL_PREFLIGHT_OUTPUT" || cleanup_status=1
@@ -113,8 +117,9 @@ run_t0() {
     "$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
   # T0 does not hold the lease, so its children must not inherit the pinned
   # origin/dev (see t2_run_outside_lease); T0 receives it as T0_ORIGIN_DEV.
+  T2_MCP_UNIT_RECEIPT="$(mktemp "$T2_TMP_ROOT/evenfire-t0-units.XXXXXX")"
   t2_run_outside_lease T0_PROJECT_DIR="$T2_PROJECT_DIR" T0_ORIGIN_DEV="$T2_ORIGIN_DEV" T0_HEAD="$T2_HEAD" \
-    bash "$T2_PROJECT_DIR/scripts/minikube/t0.sh"
+    T0_RECORD_MCP_UNITS=true bash "$T2_PROJECT_DIR/scripts/minikube/t0.sh" 3>"$T2_MCP_UNIT_RECEIPT"
   if [ -n "$T2_T0_COMMAND" ]; then
     t2_run_outside_lease bash -c "$T2_T0_COMMAND"
   fi
@@ -265,11 +270,15 @@ run_pre_gate() {
     return 0
   fi
   printf '[minikube-t2] pre-gate-sync after bootstrap/reconcile\n'
-  local setup_handoff_expected=false
+  local setup_handoff_expected=false mcp_unit_inputs=""
   case "$T2_PLAN_STATE" in
     full-bootstrap|full-reconcile) setup_handoff_expected=true ;;
   esac
+  if [ "$T2_T0_STATUS" = PASS ] && [ -s "$T2_MCP_UNIT_RECEIPT" ]; then
+    mcp_unit_inputs="$(cat "$T2_MCP_UNIT_RECEIPT")"
+  fi
   T2_SKIP_LOCK=true T2_LOCK_TOKEN="$T2_LOCK_TOKEN" \
+    T2_MCP_UNIT_INPUTS="$mcp_unit_inputs" \
     T2_RUN_ID="$T2_RUN_ID" T2_SETUP_HANDOFF_EXPECTED="$setup_handoff_expected" \
     T2_SETUP_HANDOFF_TRANSITION="$T2_PLAN_STATE" \
     T2_SETUP_HANDOFF_ROOT="$T2_SETUP_HANDOFF_ROOT" \
