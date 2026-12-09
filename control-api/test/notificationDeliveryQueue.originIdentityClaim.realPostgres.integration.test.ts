@@ -934,7 +934,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     const s = scenario()
     const owner = s.hostRef
     const foreign = `${SANDBOX_NS}/foreign-${suffix()}`
-    const [namespace, name] = s.ref.split('/')
+    const [, name] = s.ref.split('/')
     const userId = await createUser()
     await createAccountRow({
       userId,
