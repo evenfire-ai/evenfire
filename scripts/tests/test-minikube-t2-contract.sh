@@ -116,10 +116,10 @@ EOF
     exit 1
   fi
   [ ! -s "$unit_receipt" ]
-  T2_RUN_ID=t0 VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  T2_RUN_ID=t0 MANPATH=/fixture/man-t0 VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
   unit_inputs="$(cat "$unit_receipt")"
   printf 'new duration\n' >"$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest/results.json"
-  T2_RUN_ID=pre-gate IMAGE_SOURCE=local HOST_CRD_SCHEMA_PROBE_REF=fixture VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  T2_RUN_ID=pre-gate IMAGE_SOURCE=local HOST_CRD_SCHEMA_PROBE_REF=fixture MANPATH=/fixture/man-pre-gate VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
   if VITEST_MAX_WORKERS=2 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
     echo 'FAIL: MCP Host unit handoff accepted a different worker environment' >&2
     exit 1

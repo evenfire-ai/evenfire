@@ -8,6 +8,7 @@ const shellState = new Set([
   '_', 'PWD', 'OLDPWD', 'SHLVL', 'GATE', 'ARGS', 'IMAGE_SOURCE',
   'MAKEFLAGS', 'MAKELEVEL', 'MAKEOVERRIDES', 'MFLAGS', 'MAKE_TERMOUT', 'MAKE_TERMERR',
   "HOST_CRD_SCHEMA_PROBE_REF",
+  "MANPATH",
 ])
 
 function unitEnvironment(env) {
