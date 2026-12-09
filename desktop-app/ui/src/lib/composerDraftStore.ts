@@ -28,6 +28,7 @@ const savedBindingByWorkspaceDraftOwner = new Map<string, string>()
 const movedReturnBindingByOwner = new Map<string, string>()
 const activeComposerHandoffs = new Set<string>()
 const sendConsumptionPendingWorkspaceOwners = new Set<string>()
+const occupiedComposerAttachmentOwners = new Set<string>()
 const discardedSavedDrafts = new Set<string>()
 let resourcePrefillRequestSequence = 0
 
@@ -156,6 +157,7 @@ export function syncComposerDraftOwners(
       continue
     savedBindingByWorkspaceDraftOwner.delete(ownerId)
     retiredWorkspaceDraftOwners.add(ownerId)
+    occupiedComposerAttachmentOwners.delete(ownerId)
     agentByLiveWorkspaceDraftOwner.delete(ownerId)
     releaseComposerDraftForWorkspaceTab(ownerId)
   }
@@ -166,6 +168,7 @@ export function syncComposerDraftOwners(
     if (chatId && agentRef && keyFor(chatId, agentRef) === savedBinding) continue
     savedBindingByWorkspaceDraftOwner.delete(ownerId)
     retiredWorkspaceDraftOwners.add(ownerId)
+    occupiedComposerAttachmentOwners.delete(ownerId)
     agentByLiveWorkspaceDraftOwner.delete(ownerId)
   }
   liveWorkspaceDraftOwners.clear()
@@ -179,6 +182,26 @@ export function syncComposerDraftOwners(
 
 export function isComposerDraftOwnerRetired(ownerId: string): boolean {
   return retiredWorkspaceDraftOwners.has(ownerId)
+}
+
+/** Keep an attachment owner live only while its blank editor or send handoff exists. */
+export function isComposerDraftOwnerHandoffActive(ownerId: string): boolean {
+  return activeComposerHandoffs.has(ownerId)
+}
+
+export function beginComposerDraftHandoff(ownerId: string): void {
+  if (!savedBindingByWorkspaceDraftOwner.has(ownerId)) return
+  activeComposerHandoffs.add(ownerId)
+  emit(tabListenerKey(ownerId))
+}
+
+/** Ordinary saved-chat drafts keep their local attachment state; promoted blanks do not. */
+export function isComposerDraftOwnerAttachmentLive(ownerId: string): boolean {
+  return (
+    !savedBindingByWorkspaceDraftOwner.has(ownerId) ||
+    activeComposerHandoffs.has(ownerId) ||
+    sendConsumptionPendingWorkspaceOwners.has(ownerId)
+  )
 }
 
 export function isComposerDraftOwnerActiveForAgent(ownerId: string, agentRef: string): boolean {
@@ -303,6 +326,23 @@ export function hasComposerDraftForWorkspaceOwner(ownerId: string | undefined): 
   )
 }
 
+/** Keep a live blank's retained attachment occupancy visible to tab reuse. */
+export function setComposerAttachmentOwnerOccupied(ownerId: string, occupied: boolean): void {
+  if (!ownerId) return
+  if (occupied && liveWorkspaceDraftOwners.has(ownerId))
+    occupiedComposerAttachmentOwners.add(ownerId)
+  else occupiedComposerAttachmentOwners.delete(ownerId)
+}
+
+/** Check attachment occupancy when deciding whether a blank can be reused. */
+export function hasComposerAttachmentOwnerContent(ownerId: string | undefined): boolean {
+  return Boolean(
+    ownerId &&
+    liveWorkspaceDraftOwners.has(ownerId) &&
+    occupiedComposerAttachmentOwners.has(ownerId)
+  )
+}
+
 /** Observe global draft resets so callbacks from an earlier scope cannot write. */
 export function getComposerDraftScopeGeneration(): number {
   return scopeGeneration
@@ -402,6 +442,7 @@ export function setComposerDraft(
 function finishPendingWorkspaceDraftSend(ownerId: string): void {
   if (!sendConsumptionPendingWorkspaceOwners.delete(ownerId)) return
   retiredWorkspaceDraftOwners.add(ownerId)
+  occupiedComposerAttachmentOwners.delete(ownerId)
 }
 
 function finishPendingWorkspaceDraftSendsForBinding(bindingKey: string): void {
@@ -414,26 +455,35 @@ function finishPendingWorkspaceDraftSendsForBinding(bindingKey: string): void {
 export function finishComposerDraftSend(
   chatId: string | null,
   agentRef: string,
-  originOwnerId?: string | null
+  originOwnerId?: string | null,
+  keepHandoffForRecovery = false
 ): void {
   if (!chatId || !agentRef) return
   const bindingKey = keyFor(chatId, agentRef)
-  if (originOwnerId && savedBindingByWorkspaceDraftOwner.get(originOwnerId) === bindingKey)
+  if (
+    !keepHandoffForRecovery &&
+    originOwnerId &&
+    savedBindingByWorkspaceDraftOwner.get(originOwnerId) === bindingKey
+  )
     finishPendingWorkspaceDraftSend(originOwnerId)
-  finishPendingWorkspaceDraftSendsForBinding(bindingKey)
+  if (!keepHandoffForRecovery) finishPendingWorkspaceDraftSendsForBinding(bindingKey)
   if (originOwnerId && movedReturnBindingByOwner.get(originOwnerId) === bindingKey)
     movedReturnBindingByOwner.delete(originOwnerId)
-  if (originOwnerId) activeComposerHandoffs.delete(originOwnerId)
+  if (originOwnerId && !keepHandoffForRecovery && activeComposerHandoffs.delete(originOwnerId))
+    emit(tabListenerKey(originOwnerId))
 }
 
 /** End only the old blank editor's temporary permission, not saved-text recovery. */
 export function endComposerDraftHandoff(ownerId: string): void {
-  activeComposerHandoffs.delete(ownerId)
+  if (activeComposerHandoffs.delete(ownerId)) emit(tabListenerKey(ownerId))
 }
 
 /** A newer view makes every outstanding old-editor handoff obsolete. */
-export function endAllComposerDraftHandoffs(): void {
-  activeComposerHandoffs.clear()
+export function endAllComposerDraftHandoffs(preserveOwnerIds: readonly string[] = []): void {
+  const preserve = new Set(preserveOwnerIds)
+  const owners = [...activeComposerHandoffs].filter(ownerId => !preserve.has(ownerId))
+  for (const ownerId of owners) activeComposerHandoffs.delete(ownerId)
+  for (const ownerId of owners) emit(tabListenerKey(ownerId))
 }
 
 export function clearComposerDraft(
@@ -481,7 +531,6 @@ export function clearComposerDraftOwner(ownerId: string, expectedRevision: numbe
       getComposerDraftOwnerRevision(ownerId) === expectedRevision
     const cleared = unchanged && setDraftByKey(savedBinding, '')
     if (cleared) emit(tabListenerKey(ownerId))
-    finishPendingWorkspaceDraftSend(ownerId)
     return unchanged && (cleared || !drafts.has(savedBinding))
   }
   if (
@@ -546,6 +595,7 @@ export function completeComposerDraftHandoff(
   activeComposerHandoffs.delete(ownerId)
   if (sendConsumptionPendingWorkspaceOwners.has(ownerId)) return
   retiredWorkspaceDraftOwners.add(ownerId)
+  occupiedComposerAttachmentOwners.delete(ownerId)
   agentByLiveWorkspaceDraftOwner.delete(ownerId)
 }
 
@@ -612,6 +662,7 @@ export function clearAllComposerDrafts(): void {
   movedReturnBindingByOwner.clear()
   activeComposerHandoffs.clear()
   sendConsumptionPendingWorkspaceOwners.clear()
+  occupiedComposerAttachmentOwners.clear()
   for (const key of changedKeys) emit(key)
   for (const tabId of changedTabs) emit(tabListenerKey(tabId))
   for (const listener of scopeListeners) listener()
@@ -664,6 +715,7 @@ export function resetComposerDraftStore(): void {
   movedReturnBindingByOwner.clear()
   activeComposerHandoffs.clear()
   sendConsumptionPendingWorkspaceOwners.clear()
+  occupiedComposerAttachmentOwners.clear()
   discardedSavedDrafts.clear()
   revision = 0
   resourcePrefillRequestSequence = 0

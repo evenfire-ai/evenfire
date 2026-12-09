@@ -39,6 +39,7 @@ const composerState: ChatComposerStateContextValue = {
   composerFileAttachments: [],
   composerFileRefusals: [],
   composerReferenceAttachments: [],
+  composerAttachmentOwnerKey: JSON.stringify(['ordinary-saved-composer']),
   agentSending: false,
   agentError: null,
   failedAgentSend: null,
@@ -48,6 +49,16 @@ const composerState: ChatComposerStateContextValue = {
   composerFocusRequestId: 0,
   requestComposerFocus: vi.fn(),
 }
+const hostModelSelectionCalls: Array<[string, string]> = []
+const navigationSelectionState: { selectedAgent: string | null } = { selectedAgent: 'agent-1' }
+const agentFilesPickerMock = vi.hoisted(() => ({
+  sharedFilesByContext: {} as Record<
+    string,
+    { loaded: boolean; loading: boolean; items: unknown[] }
+  >,
+  agentContextByName: {} as Record<string, string>,
+  onAdd: undefined as ((attachments: ComposerReferenceAttachment[]) => void) | undefined,
+}))
 
 const draftState = {
   value: '',
@@ -57,6 +68,11 @@ const draftState = {
 /** Stable action spies so guard tests can assert what did (not) reach the controller. */
 const actionsMock = {
   clearComposerSendError: vi.fn(),
+  captureComposerImageReadOwner: vi.fn(() => ({
+    ownerKey: composerState.composerAttachmentOwnerKey!,
+    clearGeneration: 0,
+    acceptedAgentRef: 'agent-x',
+  })),
   handleAddComposerImageAttachments: vi.fn(),
   handleUpdateComposerImageAttachment: vi.fn(),
   handleRemoveComposerImageAttachment: vi.fn(),
@@ -84,17 +100,20 @@ vi.mock('@contexts/McpRuntimeContext', () => ({
 }))
 
 vi.mock('@contexts/NavigationContext', () => ({
-  useNavigationContext: () => ({ selectedAgent: 'agent-1' }),
+  useNavigationContext: () => navigationSelectionState,
 }))
 
 vi.mock('@hooks/domain/useContextsDataController', () => ({
-  useContextsDataController: () => ({ sharedFilesByContext: {}, refreshSharedFiles: vi.fn() }),
+  useContextsDataController: () => ({
+    sharedFilesByContext: agentFilesPickerMock.sharedFilesByContext,
+    refreshSharedFiles: vi.fn(),
+  }),
 }))
 
 vi.mock('@hooks/domain/useMcpServersDataController', () => ({
   useMcpServersDataController: () => ({
     selectedAgentMcpServers: [],
-    agentContextByName: {},
+    agentContextByName: agentFilesPickerMock.agentContextByName,
     refresh: vi.fn(),
   }),
 }))
@@ -119,6 +138,7 @@ const composerModelState = {
   loading: false,
   saving: false,
   error: null as string | null,
+  loadError: null as string | null,
   state: 'ready' as 'unloaded' | 'loading' | 'ready' | 'unavailable',
   effectiveModel: 'claude-haiku-4-5',
   intentModel: null as string | null,
@@ -136,16 +156,30 @@ const composerModelState = {
 }
 
 vi.mock('@hooks/useHostModels', () => ({
-  useHostModels: () => composerModelState,
+  useHostModels: (agentRef: string, chatId: string) => {
+    hostModelSelectionCalls.push([agentRef, chatId])
+    return composerModelState
+  },
 }))
-vi.mock('../ComposerAgentFilesModal', () => ({ ComposerAgentFilesModal: () => null }))
+vi.mock('../ComposerAgentFilesModal', () => ({
+  ComposerAgentFilesModal: (props: {
+    onAdd: (attachments: ComposerReferenceAttachment[]) => void
+  }) => {
+    agentFilesPickerMock.onAdd = props.onAdd
+    return null
+  },
+}))
 const globalFilesMock = vi.hoisted(() => ({
   showComposerItem: false,
+  showAgentFiles: false,
   modalProps: undefined as { attachedIds: readonly string[] } | undefined,
 }))
 
 vi.mock('@constants/agentFeatures', async importOriginal => ({
   ...(await importOriginal<typeof import('@constants/agentFeatures')>()),
+  get SHOW_AGENT_FILES_UI() {
+    return globalFilesMock.showAgentFiles
+  },
   get SHOW_GLOBAL_FILE_SYSTEM_COMPOSER_ITEM() {
     return globalFilesMock.showComposerItem
   },
@@ -186,9 +220,15 @@ afterEach(() => {
   cleanup()
   annotationCanvasMock.onSave = undefined
   globalFilesMock.showComposerItem = false
+  globalFilesMock.showAgentFiles = false
+  agentFilesPickerMock.sharedFilesByContext = {}
+  agentFilesPickerMock.agentContextByName = {}
+  agentFilesPickerMock.onAdd = undefined
   globalFilesMock.modalProps = undefined
   draftState.value = ''
   draftState.set.mockReset()
+  navigationSelectionState.selectedAgent = 'agent-1'
+  hostModelSelectionCalls.length = 0
   Object.assign(composerState, {
     composerImageAttachments: [],
     composerFileAttachments: [],
@@ -200,6 +240,9 @@ afterEach(() => {
     activeChatId: null,
     workspaceChatTabId: null,
     composerDraftOwnerId: null,
+    composerAttachmentOwnerKey: JSON.stringify(['ordinary-saved-composer']),
+    composerModelAgentRef: undefined,
+    composerModelChatId: undefined,
     requiresWorkspaceDraftOwner: false,
     activeMessageCount: 0,
     composerFocusRequestId: 0,
@@ -208,6 +251,7 @@ afterEach(() => {
     visualSendBlocked: false,
     canAttachImages: false,
     imageBlockMessage: null,
+    loadError: null,
     imageInput: { state: 'unknown', reason: 'model_unknown' },
     data: {
       provider: 'claude',
@@ -219,6 +263,7 @@ afterEach(() => {
     effectiveModel: 'claude-haiku-4-5',
   })
   for (const spy of Object.values(actionsMock)) spy.mockReset()
+  composerModelState.refresh.mockReset()
   delete (window as Partial<typeof window>).clerum
 })
 
@@ -242,6 +287,60 @@ describe.each([
     fireEvent.click(screen.getByTestId('send-button'))
     expect(actionsMock.handleSendAgentMessage).not.toHaveBeenCalled()
     expect(setDraft).not.toHaveBeenCalled()
+  })
+
+  it('keeps attachment feedback scoped to the composer owner', () => {
+    globalFilesMock.showComposerItem = true
+    const firstOwner = JSON.stringify(['workspace-composer', 'blank-owner-a'])
+    composerState.composerDraftOwnerId = 'blank-owner-a'
+    composerState.composerAttachmentOwnerKey = firstOwner
+    composerState.composerImageAttachments = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS },
+      (_, index) => attachedImage(`existing-${index}`, `existing-${index}.png`, 16)
+    )
+    const { rerender } = render(<ComposerPanel inline />)
+    fireEvent.change(document.querySelector('input[type="file"]')!, {
+      target: { files: [imageFile('overflow.png', 'image/png')] },
+    })
+    expect(screen.getByRole('alert').textContent).toContain(
+      `at most ${COMPOSER_MAX_ATTACHMENTS} attachments`
+    )
+
+    composerState.composerDraftOwnerId = 'blank-owner-b'
+    composerState.composerAttachmentOwnerKey = JSON.stringify([
+      'workspace-composer',
+      'blank-owner-b',
+    ])
+    composerState.composerImageAttachments = []
+    rerender(<ComposerPanel inline />)
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    composerState.composerImageAttachments = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS },
+      (_, index) => attachedImage(`second-${index}`, `second-${index}.png`, 16)
+    )
+    rerender(<ComposerPanel inline />)
+    fireEvent.change(document.querySelector('input[type="file"]')!, {
+      target: { files: [imageFile('second-overflow.png', 'image/png')] },
+    })
+    expect(screen.getByRole('alert').textContent).toContain(
+      `at most ${COMPOSER_MAX_ATTACHMENTS} attachments`
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /EvenDrive/ }))
+    expect(screen.queryByRole('alert')).toBeNull()
+
+    composerState.composerDraftOwnerId = 'blank-owner-a'
+    composerState.composerAttachmentOwnerKey = firstOwner
+    composerState.composerImageAttachments = Array.from(
+      { length: COMPOSER_MAX_ATTACHMENTS },
+      (_, index) => attachedImage(`existing-${index}`, `existing-${index}.png`, 16)
+    )
+    rerender(<ComposerPanel inline />)
+    expect(screen.getByRole('alert').textContent).toContain(
+      `at most ${COMPOSER_MAX_ATTACHMENTS} attachments`
+    )
   })
 
   it('grows, caps scrolling, and shrinks its text viewport without covering it with actions', () => {
@@ -455,6 +554,53 @@ describe('ComposerPanel reference submenu portaling', () => {
       expect.objectContaining({ type: 'plugin', name: 'plug-a', namespace: 'ns' }),
     ])
   })
+})
+
+describe('ComposerPanel Agent Files picker binding', () => {
+  it.each(['A to B', 'A to B to A'] as const)(
+    'rejects an add from a stale modal binding after %s',
+    transition => {
+      globalFilesMock.showAgentFiles = true
+      agentFilesPickerMock.agentContextByName = { 'agent-1': 'context-a', 'agent-2': 'context-b' }
+      agentFilesPickerMock.sharedFilesByContext = {
+        'context-a': { loaded: true, loading: false, items: [{}] },
+        'context-b': { loaded: true, loading: false, items: [{}] },
+      }
+      navigationSelectionState.selectedAgent = 'agent-1'
+      composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-a'])
+
+      const view = render(<ComposerPanel inline={false} />)
+      fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+      fireEvent.click(screen.getByRole('menuitem', { name: 'Agent Files' }))
+      const staleAdd = agentFilesPickerMock.onAdd
+      expect(staleAdd).toBeTypeOf('function')
+      const reference = {
+        id: 'agent-file:context-a:filesystem-a:/note.md:file',
+        type: 'agent_file',
+        contextId: 'context-a',
+        filesystemName: 'filesystem-a',
+        path: '/note.md',
+        kind: 'file',
+        label: 'note.md',
+      } as ComposerReferenceAttachment
+
+      act(() => staleAdd?.([reference]))
+      expect(actionsMock.handleAddComposerReferenceAttachments).toHaveBeenCalledWith([reference])
+      actionsMock.handleAddComposerReferenceAttachments.mockClear()
+
+      navigationSelectionState.selectedAgent = 'agent-2'
+      composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-b'])
+      view.rerender(<ComposerPanel inline={false} />)
+      if (transition === 'A to B to A') {
+        navigationSelectionState.selectedAgent = 'agent-1'
+        composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-a'])
+        view.rerender(<ComposerPanel inline={false} />)
+      }
+
+      act(() => staleAdd?.([reference]))
+      expect(actionsMock.handleAddComposerReferenceAttachments).not.toHaveBeenCalled()
+    }
+  )
 })
 
 // ---------------------------------------------------------------------------

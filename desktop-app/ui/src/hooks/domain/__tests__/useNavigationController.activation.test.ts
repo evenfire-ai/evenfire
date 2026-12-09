@@ -9,6 +9,7 @@ import {
   isComposerDraftOwnerRetired,
   moveComposerDraftOwnerToSaved,
   resetComposerDraftStore,
+  setComposerAttachmentOwnerOccupied,
   setComposerDraft,
 } from '../../../lib/composerDraftStore'
 import { resolveGfsPreview } from '../../../lib/gfsPreview'
@@ -295,6 +296,32 @@ describe('useNavigationController never activates an app tab', () => {
       })
       expect(getComposerDraft(null, 'agent-a', original!.draftOwnerId)).toBe('owned by A')
       expect(getComposerDraft(null, 'agent-b', next!.draftOwnerId)).toBe('')
+    } finally {
+      unmount()
+    }
+  })
+
+  it('does not reuse an unaddressed drawer blank while it owns attachments', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      act(() => result.current.openFilesSection(null))
+      let original: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        original = result.current.prepareDrawerBlankChatTab('agent-a')
+      })
+      setComposerAttachmentOwnerOccupied(original!.draftOwnerId, true)
+      const activeId = result.current.workspaceTabs.activeTabId
+
+      let next: ReturnType<typeof result.current.prepareDrawerBlankChatTab>
+      act(() => {
+        next = result.current.prepareDrawerBlankChatTab('agent-b')
+      })
+
+      expect(next!.draftOwnerId).not.toBe(original!.draftOwnerId)
+      expect(result.current.workspaceTabs.activeTabId).toBe(activeId)
+      expect(
+        result.current.workspaceTabs.tabs.find(tab => tab.id === original!.tabId)
+      ).toMatchObject({ chat: { agentRef: 'agent-a', chatId: null } })
     } finally {
       unmount()
     }

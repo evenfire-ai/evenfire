@@ -3,6 +3,7 @@
 // This is deliberately not evidence for the separately executed Electron E2E.
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
+import { CODEX_COMPOSER_MAX_IMAGE_BYTES } from '@constants/attachments'
 import {
   getComposerDraft,
   resetComposerDraftStore,
@@ -85,6 +86,111 @@ async function waitForPersistedReply(chatId: string) {
 }
 
 describe('#654 visual send and recovery', () => {
+  it('blocks a same-turn feature send until its admitted document is ready, then sends its exact bytes', async () => {
+    const { result, draftOwnerId, rerender } = renderController()
+    await waitFor(() => expect(bridge.chat.getIndex).toHaveBeenCalled())
+    const ownerAgentById = new Map([[draftOwnerId, 'agent-x']])
+    rerender({
+      composerOwnerId: draftOwnerId,
+      getComposerOwnerAgent: ownerId => ownerAgentById.get(ownerId) ?? null,
+      isComposerOwnerLive: ownerId => ownerId === draftOwnerId,
+      liveComposerOwnerIds: [draftOwnerId],
+    })
+    const bytes = new TextEncoder().encode('same-turn exact document bytes')
+    let resolveRead!: (value: ArrayBuffer) => void
+    const file = new File([bytes], 'same-turn.txt', { type: 'text/plain' })
+    vi.spyOn(file, 'arrayBuffer').mockImplementation(
+      () =>
+        new Promise<ArrayBuffer>(resolve => {
+          resolveRead = resolve
+        })
+    )
+
+    let blockedSend!: Promise<void>
+    act(() => {
+      result.current.handleAddComposerFiles([file], '')
+      blockedSend = result.current.handleSendAgentMessage('include this document', draftOwnerId)
+    })
+    await act(async () => blockedSend)
+    expect(bridge.chat.create).not.toHaveBeenCalled()
+    expect(bridge.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    expect(result.current.composerFileAttachments.map(item => item.status)).toEqual(['reading'])
+
+    await act(async () => resolveRead(bytes.buffer))
+    await waitFor(() => expect(result.current.composerFileAttachments[0]?.status).toBe('ready'))
+    await act(async () => {
+      await result.current.handleSendAgentMessage('include this document', draftOwnerId)
+    })
+
+    expect(bridge.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+    expect(bridge.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      content: 'include this document',
+      attachments: [
+        expect.objectContaining({
+          filename: 'same-turn.txt',
+          dataBase64: btoa(String.fromCharCode(...bytes)),
+        }),
+      ],
+    })
+  })
+
+  it('revalidates a carried image against the accepted destination before chat creation', async () => {
+    const { result, draftOwnerId, rerender } = renderController({
+      agentNames: ['agent-x', 'agent-y'],
+    })
+    await waitFor(() => expect(bridge.chat.getIndex).toHaveBeenCalled())
+    await act(async () => {
+      await loadHostModels(modelTransport, 'agent-x', null)
+    })
+    const ownerAgentById = new Map([[draftOwnerId, 'agent-x']])
+    rerender({
+      composerOwnerId: draftOwnerId,
+      getComposerOwnerAgent: ownerId => ownerAgentById.get(ownerId) ?? null,
+      isComposerOwnerLive: ownerId => ownerId === draftOwnerId,
+      liveComposerOwnerIds: [draftOwnerId],
+    })
+    act(() => {
+      result.current.handleAddComposerImageAttachments([
+        {
+          ...image,
+          id: 'carried-image',
+          name: 'carried-image.png',
+          dataBase64: 'Y2FycmllZA==',
+          sizeBytes: CODEX_COMPOSER_MAX_IMAGE_BYTES + 1,
+        },
+      ])
+    })
+    expect(result.current.composerImageAttachments.map(item => item.id)).toEqual(['carried-image'])
+    const destinationCatalog: HostModelsResult = {
+      ...catalog,
+      provider: 'codex-subscription',
+    }
+    const destinationTransport = {
+      getHostModels: vi.fn(async () => destinationCatalog),
+      setHostModel: modelTransport.setHostModel,
+    }
+    await act(async () => {
+      await loadHostModels(destinationTransport, 'agent-y', null)
+    })
+    ownerAgentById.set(draftOwnerId, 'agent-y')
+    rerender({
+      selectedAgent: 'agent-y',
+      agentNames: ['agent-x', 'agent-y'],
+      composerOwnerId: draftOwnerId,
+      getComposerOwnerAgent: ownerId => ownerAgentById.get(ownerId) ?? null,
+      isComposerOwnerLive: ownerId => ownerId === draftOwnerId,
+      liveComposerOwnerIds: [draftOwnerId],
+    })
+    await act(async () => {
+      await result.current.handleSendAgentMessage('inspect carried image', draftOwnerId)
+    })
+
+    expect(bridge.chat.create).not.toHaveBeenCalled()
+    expect(bridge.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    expect(result.current.composerImageAttachments.map(item => item.id)).toEqual(['carried-image'])
+    expect(result.current.agentError).toContain('carried-image.png is too large')
+  })
+
   it('blocks pending images after selecting a text-only model, before creating a chat', async () => {
     const { result, draftOwnerId } = await mountedVisualController()
     await act(async () => {

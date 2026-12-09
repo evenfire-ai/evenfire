@@ -4434,6 +4434,79 @@ describe('App deep-link orchestration', () => {
     expect(screen.queryByRole('button', { name: 'Recover input' })).toBeNull()
   })
 
+  it('preserves text and local attachments across accepted agent switches in the full-page composer', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const hostBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: hostBridge.shortcuts,
+      app: hostBridge.app,
+      gfs: hostBridge.gfs,
+      sandboxUi: hostBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const controller: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      controller.current = actual.useAppController()
+      composerPanelHarness.controller = controller.current as unknown as Record<string, unknown>
+      return controller.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(controller.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(controller.current?.initialExperienceLoading).toBe(false))
+    const select = async (agent: string) => {
+      await act(async () =>
+        controller.current!.handleSelectChatAgent(agent, { selectLatest: false })
+      )
+      await waitFor(() => expect(controller.current?.selectedAgent).toBe(agent))
+    }
+    await select('agent-x')
+    const owner = activeWorkspaceTab(controller.current!.workspaceTabs)?.draftOwnerId
+    expect(owner).toBeTruthy()
+    const composer = () =>
+      screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Agent message composer' })
+    const draft = 'same unsent composer'
+    fireEvent.change(composer(), { target: { value: draft } })
+    const picker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!picker) throw new Error('The real ComposerPanel picker is unavailable')
+    const imageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3])
+    fireEvent.change(picker, {
+      target: {
+        files: [
+          new File(['sample note'], 'spec-note.txt', { type: 'text/plain' }),
+          new File([imageBytes], 'spec-image.png', { type: 'image/png' }),
+        ],
+      },
+    })
+    await waitFor(() =>
+      expect(controller.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    await waitFor(() => expect(controller.current?.composerImageAttachments).toHaveLength(1))
+    const capturedFile = controller.current!.composerFileAttachments[0]
+    const capturedImage = controller.current!.composerImageAttachments[0]
+    expect(capturedFile?.filename).toBe('spec-note.txt')
+    expect(capturedImage?.dataBase64).toBe(btoa(String.fromCharCode(...imageBytes)))
+    const imagePreview = capturedImage?.previewDataUrl
+
+    for (const agent of ['agent-y', 'agent-x']) {
+      await select(agent)
+      expect(activeWorkspaceTab(controller.current!.workspaceTabs)?.draftOwnerId).toBe(owner)
+      expect(composer().value).toBe(draft)
+      expect(controller.current?.composerFileAttachments[0]).toEqual(capturedFile)
+      expect(controller.current?.composerImageAttachments[0]).toEqual(capturedImage)
+    }
+    expect(controller.current?.composerImageAttachments[0]?.previewDataUrl).toBe(imagePreview)
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+  })
+
   it.each(['files', 'preview'] as const)(
     'keeps actual ComposerPanel drafts on their App-created workspace tabs from %s',
     async source => {
@@ -5955,6 +6028,23 @@ describe('App deep-link orchestration', () => {
         screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
       ).toBe(blankB.id)
     )
+    const drawerPicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!drawerPicker) throw new Error('The drawer ComposerPanel picker is unavailable')
+    const drawerImageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3])
+    fireEvent.change(drawerPicker, {
+      target: {
+        files: [
+          new File(['drawer attachment'], 'drawer-note.txt', { type: 'text/plain' }),
+          new File([drawerImageBytes], 'drawer-image.png', { type: 'image/png' }),
+        ],
+      },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    await waitFor(() => expect(realController.current?.composerImageAttachments).toHaveLength(1))
+    const drawerFile = realController.current!.composerFileAttachments[0]
+    const drawerImage = realController.current!.composerImageAttachments[0]
     expect(
       (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
     ).toBe(drawerDraft)
@@ -5974,6 +6064,8 @@ describe('App deep-link orchestration', () => {
           .value
       ).toBe(drawerDraft)
       expect(getComposerDraftRevision(null, agent, blankBOwnerId)).toBe(drawerRevision)
+      expect(realController.current?.composerFileAttachments[0]).toEqual(drawerFile)
+      expect(realController.current?.composerImageAttachments[0]).toEqual(drawerImage)
       expect(
         realController.current?.workspaceTabs.tabs.find(tab => tab.id === blankA.id)
       ).toMatchObject({
@@ -5988,6 +6080,8 @@ describe('App deep-link orchestration', () => {
       (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
     ).toBe(drawerDraft)
     const acceptedText = 'text for blank B\nwith an @mention'
+    act(() => realController.current?.handleRemoveComposerImageAttachment(drawerImage?.id ?? ''))
+    await waitFor(() => expect(realController.current?.composerImageAttachments).toEqual([]))
     clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
     const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
     fireEvent.change(composer, { target: { value: acceptedText } })
@@ -5998,6 +6092,7 @@ describe('App deep-link orchestration', () => {
     expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
       threadId: createdChatId,
       content: acceptedText,
+      attachments: [expect.objectContaining({ filename: 'drawer-note.txt' })],
     })
     expect(getComposerDraft(null, 'agent-x', blankAOwnerId)).toBe('late A edit')
     await waitFor(() => expect(realController.current?.agentSending).toBe(false))
@@ -7507,6 +7602,19 @@ describe('App deep-link orchestration', () => {
       } else {
         clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
       }
+      let firstStagedFile: string | undefined
+      if (_action === 'edit') {
+        act(() =>
+          realController.current?.handleAddComposerFiles(
+            [new File(['first staged bytes'], 'first-staged.txt', { type: 'text/plain' })],
+            ''
+          )
+        )
+        await waitFor(() =>
+          expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+        )
+        firstStagedFile = realController.current?.composerFileAttachments[0]?.filename
+      }
       const acceptedText = 'accepted before workspace handoff'
       const followUpText = 'typed through the originating textarea during handoff'
       const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
@@ -7549,6 +7657,22 @@ describe('App deep-link orchestration', () => {
         await act(async () => releaseLastActive())
         await stageStarted
         await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+        if (_action === 'edit') {
+          act(() =>
+            realController.current?.handleAddComposerFiles(
+              [new File(['later edit bytes'], 'later-edit.txt', { type: 'text/plain' })],
+              acceptedText
+            )
+          )
+          await waitFor(() =>
+            expect(realController.current?.composerFileAttachments).toContainEqual(
+              expect.objectContaining({ filename: 'later-edit.txt', status: 'ready' })
+            )
+          )
+          expect(realController.current?.composerFileAttachments).toContainEqual(
+            expect.objectContaining({ filename: firstStagedFile })
+          )
+        }
         if (savedFollowUpText !== null) {
           const savedComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
           const beforeSavedEdit = getComposerDraftRevision(createdChatId, 'agent-x')
@@ -7567,6 +7691,14 @@ describe('App deep-link orchestration', () => {
           threadId: createdChatId,
           content: acceptedText,
         })
+        if (_action === 'edit') {
+          expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.attachments).toEqual([
+            expect.objectContaining({ filename: firstStagedFile }),
+          ])
+          expect(realController.current?.composerFileAttachments).toEqual([
+            expect.objectContaining({ filename: 'later-edit.txt' }),
+          ])
+        }
         if (rejectSend) {
           await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledOnce())
           if (savedFollowUpText !== null) {

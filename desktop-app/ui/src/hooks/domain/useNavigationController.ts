@@ -2,7 +2,9 @@ import { type SetStateAction, useCallback, useEffect, useMemo, useRef, useState 
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '../../constants/navigation'
 import {
   endAllComposerDraftHandoffs,
+  hasComposerAttachmentOwnerContent,
   hasComposerDraftForWorkspaceOwner,
+  isComposerDraftOwnerAttachmentLive,
   isComposerDraftOwnerRetired,
   syncComposerDraftOwners,
 } from '../../lib/composerDraftStore'
@@ -82,7 +84,24 @@ export function useNavigationController() {
     const proposed = typeof action === 'function' ? action(current) : action
     const next = refreshRetiredBlankDraftOwners(proposed, isComposerDraftOwnerRetired)
     if (next === current) return
-    if (next.activeTabId !== current.activeTabId) endAllComposerDraftHandoffs()
+    if (next.activeTabId !== current.activeTabId) {
+      const previousBlankOwners = new Set(
+        current.tabs.flatMap(tab =>
+          tab.kind === 'chat' && tab.chat?.chatId == null && tab.draftOwnerId
+            ? [tab.draftOwnerId]
+            : []
+        )
+      )
+      const promotedOwners = next.tabs.flatMap(tab =>
+        tab.kind === 'chat' &&
+        tab.chat?.chatId &&
+        tab.draftOwnerId &&
+        previousBlankOwners.has(tab.draftOwnerId)
+          ? [tab.draftOwnerId]
+          : []
+      )
+      endAllComposerDraftHandoffs(promotedOwners)
+    }
     const blankOwners = next.tabs.flatMap(tab =>
       tab.kind === 'chat' && (tab.chat?.chatId ?? null) === null && tab.draftOwnerId
         ? [tab.draftOwnerId]
@@ -244,6 +263,25 @@ export function useNavigationController() {
     }),
     [appsPickerActive, selectedAgent, selectedAgentRoute]
   )
+  const isComposerOwnerLive = useCallback((ownerId: string) => {
+    return workspaceTabsRef.current.tabs.some(
+      tab =>
+        tab.kind === 'chat' &&
+        tab.draftOwnerId === ownerId &&
+        (tab.chat?.chatId == null || isComposerDraftOwnerAttachmentLive(ownerId))
+    )
+  }, [])
+  const liveComposerOwnerIds = useMemo(
+    () =>
+      workspaceTabs.tabs.flatMap(tab =>
+        tab.kind === 'chat' &&
+        tab.draftOwnerId &&
+        (tab.chat?.chatId == null || isComposerDraftOwnerAttachmentLive(tab.draftOwnerId))
+          ? [tab.draftOwnerId]
+          : []
+      ),
+    [workspaceTabs.tabs]
+  )
 
   const restoreWorkspaceNavigation = useCallback(
     (snapshot: WorkspaceNavigationSnapshot, expectedIntentSequence: number): number | null => {
@@ -366,8 +404,15 @@ export function useNavigationController() {
           : newChatTab(current, id, agentRef)
       )
     },
-    [beginUserNavigationIntent, nextWorkspaceTabId]
+    [beginUserNavigationIntent, nextWorkspaceTabId, setWorkspaceTabs]
   )
+
+  const getComposerOwnerAgent = useCallback((ownerId: string): string | null => {
+    const tab = workspaceTabsRef.current.tabs.find(
+      candidate => candidate.kind === 'chat' && candidate.draftOwnerId === ownerId
+    )
+    return tab?.kind === 'chat' ? (tab.chat?.agentRef ?? null) : null
+  }, [])
 
   // Reserve the exact blank-chat tab that the drawer will own without
   // changing the active workspace tab. This keeps chat draft ownership in the
@@ -387,7 +432,8 @@ export function useNavigationController() {
         agentRef,
         true,
         addressedTabId,
-        hasComposerDraftForWorkspaceOwner
+        ownerId =>
+          hasComposerDraftForWorkspaceOwner(ownerId) || hasComposerAttachmentOwnerContent(ownerId)
       )
       setWorkspaceTabs(prepared.state)
       rememberDrawerChatTab(prepared.tabId)
@@ -656,7 +702,10 @@ export function useNavigationController() {
     resetSessionNavigation,
     captureWorkspaceNavigation,
     restoreWorkspaceNavigation,
+    isComposerOwnerLive,
+    liveComposerOwnerIds,
     activateChatTab,
+    getComposerOwnerAgent,
     prepareDrawerBlankChatTab,
     getWorkspaceTabs,
     isCurrentBlankDraftOwner,

@@ -19,6 +19,9 @@ export interface ChatComposerStateContextValue {
   workspaceChatTabId?: string | null
   /** Identity of this blank chat's current lifetime, retained across retargets. */
   composerDraftOwnerId?: string | null
+  /** Opaque exact key used by the attachment controller, including saved lane. */
+  composerAttachmentOwnerKey?: string
+  /** Exact Host model-store key accepted for this composer; null means unresolved. */
   /** A new-chat composer on an App surface must wait for exact tab ownership. */
   requiresWorkspaceDraftOwner?: boolean
   composerImageAttachments: ComposerImageAttachment[]

@@ -10,6 +10,7 @@ import type {
 } from '../../../src/types'
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '../constants/navigation'
 import { pickLatestAgent } from '../lib/agents'
+import { isComposerDraftOwnerHandoffActive } from '../lib/composerDraftStore'
 import { toPrettyJson } from '../lib/format'
 import { gfsSessionScope } from '../lib/gfsSessionAuthority'
 import {
@@ -395,8 +396,56 @@ export function useAppController() {
     },
     [hostAuthority]
   )
+  const resolveComposerAttachmentOwnerId = useCallback(
+    (agentRef: string | null, chatId: string | null) => {
+      const unresolvedOwner = JSON.stringify(['unresolved-workspace-composer', agentRef, chatId])
+      const matchesComposer = (tab: (typeof nav.workspaceTabs.tabs)[number]) =>
+        tab.kind === 'chat' &&
+        (tab.chat?.agentRef ?? null) === agentRef &&
+        (tab.chat?.chatId ?? null) === chatId
+      if (nav.navItem === DESKTOP_ROUTES.chat) {
+        if (!nav.activeTab) return null
+        if (!matchesComposer(nav.activeTab)) {
+          const activeBlankOwner =
+            nav.activeTab.kind === 'chat' &&
+            nav.activeTab.chat?.chatId == null &&
+            nav.activeTab.chat?.agentRef === agentRef
+              ? nav.activeTab.draftOwnerId
+              : null
+          if (chatId && activeBlankOwner && isComposerDraftOwnerHandoffActive(activeBlankOwner))
+            return activeBlankOwner
+          if (chatId && activeBlankOwner) return null
+          return unresolvedOwner
+        }
+        if (nav.activeTab.draftOwnerId) return nav.activeTab.draftOwnerId
+        return chatId ? null : unresolvedOwner
+      }
+      const matchingTabs = nav.workspaceTabs.tabs.filter(matchesComposer)
+      const drawerTab =
+        matchingTabs.find(tab => tab.id === nav.lastActiveChatTabId) ?? matchingTabs[0]
+      if (drawerTab?.draftOwnerId) return drawerTab.draftOwnerId
+      if (!drawerTab && chatId) {
+        const activeBlank = nav.workspaceTabs.tabs.find(
+          tab =>
+            tab.kind === 'chat' &&
+            tab.chat?.chatId == null &&
+            tab.chat?.agentRef === agentRef &&
+            tab.draftOwnerId &&
+            isComposerDraftOwnerHandoffActive(tab.draftOwnerId)
+        )
+        if (activeBlank?.kind === 'chat' && activeBlank.draftOwnerId)
+          return activeBlank.draftOwnerId
+      }
+      return drawerTab ? (chatId ? null : unresolvedOwner) : null
+    },
+    [nav.activeTab, nav.lastActiveChatTabId, nav.navItem, nav.workspaceTabs.tabs]
+  )
   const chat = useAgentChatController({
     selectedAgent: nav.selectedAgent,
+    resolveComposerOwnerId: resolveComposerAttachmentOwnerId,
+    getComposerOwnerAgent: nav.getComposerOwnerAgent,
+    isComposerOwnerLive: nav.isComposerOwnerLive,
+    liveComposerOwnerIds: nav.liveComposerOwnerIds,
     agentNames: agentsData.agentNames,
     currentUserId: auth.me?.id,
     currentTeamId,
@@ -1817,6 +1866,7 @@ export function useAppController() {
     hasOlderMessages: chat.hasOlderMessages,
     olderMessagesLoading: chat.olderMessagesLoading,
     composerImageAttachments: chat.composerImageAttachments,
+    composerAttachmentOwnerKey: chat.composerAttachmentOwnerKey,
     composerFileAttachments: chat.composerFileAttachments,
     composerFileRefusals: chat.composerFileRefusals,
     composerReferenceAttachments: chat.composerReferenceAttachments,
@@ -1844,6 +1894,7 @@ export function useAppController() {
     handleDiscardFailedAgentSend: chat.handleDiscardFailedAgentSend,
     clearComposerSendError: chat.clearComposerSendError,
     handleAddComposerImageAttachments: chat.handleAddComposerImageAttachments,
+    captureComposerImageReadOwner: chat.captureComposerImageReadOwner,
     handleUpdateComposerImageAttachment: chat.handleUpdateComposerImageAttachment,
     handleRemoveComposerImageAttachment: chat.handleRemoveComposerImageAttachment,
     handleAddComposerFiles: chat.handleAddComposerFiles,

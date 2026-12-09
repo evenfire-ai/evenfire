@@ -13,6 +13,7 @@ import {
   getComposerDraftOwnerConflict,
   getComposerDraftOwnerRevision,
   getComposerDraftRevision,
+  hasComposerAttachmentOwnerContent,
   isComposerDraftOwnerRetired,
   isSavedComposerDraftRevisionCurrent,
   moveComposerDraftOwnerToSaved,
@@ -20,6 +21,7 @@ import {
   releaseMovedComposerDraftReturn,
   resetComposerDraftStore,
   restoreMovedComposerDraft,
+  setComposerAttachmentOwnerOccupied,
   setComposerDraft,
   setResourceComposerPrefill,
   subscribeComposerDraft,
@@ -33,6 +35,18 @@ afterEach(() => {
 })
 
 describe('composerDraftStore', () => {
+  it('counts retained attachments as blank occupancy and clears that occupancy when the owner retires', () => {
+    const ownerId = 'attachment-occupied-blank'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+
+    setComposerAttachmentOwnerOccupied(ownerId, true)
+    expect(hasComposerAttachmentOwnerContent(ownerId)).toBe(true)
+    expect(hasComposerAttachmentOwnerContent('other-owner')).toBe(false)
+
+    syncComposerDraftOwners([])
+    expect(hasComposerAttachmentOwnerContent(ownerId)).toBe(false)
+  })
+
   it('checks a moved empty saved cell without accepting an absent or discarded binding', () => {
     const ownerId = 'empty-moved-owner'
     expect(isSavedComposerDraftRevisionCurrent('chat-a', 'agent-a', 0)).toBe(false)
@@ -336,6 +350,8 @@ describe('composerDraftStore', () => {
     expect(getComposerDraftOwnerRevision(promotedOwnerId)).toBe(promotedRevision)
     expect(clearComposerDraftOwner(promotedOwnerId, promotedRevision)).toBe(true)
     expect(getComposerDraft('chat-a', 'agent-a')).toBe('')
+    expect(isComposerDraftOwnerRetired(promotedOwnerId)).toBe(false)
+    finishComposerDraftSend('chat-a', 'agent-a', promotedOwnerId)
     expect(isComposerDraftOwnerRetired(promotedOwnerId)).toBe(true)
 
     const editedOwnerId = 'blank-birth-preserve-newer-edit-after-promotion'
@@ -350,6 +366,7 @@ describe('composerDraftStore', () => {
     expect(setComposerDraft('chat-b', 'newer follow-up', 'agent-a')).toBe(true)
     expect(clearComposerDraftOwner(editedOwnerId, acceptedRevision)).toBe(false)
     expect(getComposerDraft('chat-b', 'agent-a')).toBe('newer follow-up')
+    finishComposerDraftSend('chat-b', 'agent-a', editedOwnerId)
     expect(isComposerDraftOwnerRetired(editedOwnerId)).toBe(true)
   })
 
@@ -365,7 +382,7 @@ describe('composerDraftStore', () => {
     const unsubscribe = subscribeComposerDraft('chat-a', listener, 'agent-a', ownerId)
     finishComposerDraftSend('chat-a', 'agent-a', ownerId)
 
-    expect(listener).not.toHaveBeenCalled()
+    expect(listener).toHaveBeenCalledOnce()
     expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
     expect(getComposerDraft(null, 'agent-a', ownerId)).toBe('')
     expect(setComposerDraft(null, 'late blank edit', 'agent-a', ownerId)).toBe(false)

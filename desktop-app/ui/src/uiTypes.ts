@@ -181,6 +181,7 @@ export type FailedAgentSend = {
    */
   agentRef?: string
   chatId?: string | null
+  workspaceTabId?: string | null
   userMessageId?: string
   /** Model validated by the image guard when this attempt carried images. */
   model?: string
@@ -289,6 +290,13 @@ export type ComposerImageAttachment = {
   dataBase64: string
   sizeBytes: number
   previewDataUrl: string
+}
+
+/** Captures one composer owner and clear lifetime for an asynchronous image read. */
+export type ComposerImageReadOwner = {
+  ownerKey: string
+  clearGeneration: number
+  acceptedAgentRef: string | null
 }
 
 type ComposerFileAttachmentBase = {

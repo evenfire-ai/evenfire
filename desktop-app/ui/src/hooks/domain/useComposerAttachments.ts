@@ -4,7 +4,7 @@ import {
   LOCATION_REFERENCE_MAX_COUNT,
 } from '@clerum/gfs-interaction-policy'
 import { COMPOSER_MAX_ATTACHMENTS } from '@constants/attachments'
-import { clearComposerDraft } from '@lib/composerDraftStore'
+import { clearComposerDraft, setComposerAttachmentOwnerOccupied } from '@lib/composerDraftStore'
 import {
   composerFileAdmissionError,
   composerFileName,
@@ -26,6 +26,7 @@ import type {
   ComposerGlobalFileReference,
   ComposerGlobalFolderReference,
   ComposerImageAttachment,
+  ComposerImageReadOwner,
   ComposerReferenceAttachment,
 } from '../../uiTypes'
 
@@ -161,7 +162,15 @@ export function mergeComposerReferenceAttachments(
 }
 
 interface UseComposerAttachmentsParams {
-  /** Attachments are per-agent; switching agents clears the pending composer. */
+  /** Current accepted feature-composer birth; absent uses the legacy saved lane. */
+  ownerId?: string | null
+  /** Reads Navigation's synchronous live-tab registry for late callback fencing. */
+  isComposerOwnerLive?: (ownerId: string) => boolean
+  /** Rendered owner set; changes whenever Navigation publishes a tab update. */
+  liveComposerOwnerIds?: readonly string[]
+  /** Accepted destination for the exact blank birth, if it has one. */
+  acceptedDestinationAgent?: string | null
+  /** Current destination used by attachment admission and readiness checks. */
   selectedAgent: string | null
   /**
    * Called when the user ADDS or UPDATES an attachment so the parent can clear a
@@ -172,47 +181,187 @@ interface UseComposerAttachmentsParams {
   clearSendError: () => void
 }
 
+interface ComposerAttachmentOwnerState {
+  images: ComposerImageAttachment[]
+  imageOriginAgentById: Record<string, string | null>
+  references: ComposerReferenceAttachment[]
+  files: ComposerFileAttachment[]
+  refusals: ComposerFileRefusal[]
+  revision: number
+  imageClearGeneration: number
+}
+
+const EMPTY_COMPOSER_ATTACHMENT_OWNER_STATE: ComposerAttachmentOwnerState = {
+  images: [],
+  imageOriginAgentById: {},
+  references: [],
+  files: [],
+  refusals: [],
+  revision: 0,
+  imageClearGeneration: 0,
+}
+
+function attachmentOwnerKey(ownerId: string | null | undefined): string {
+  return ownerId
+    ? JSON.stringify(['workspace-composer', ownerId])
+    : JSON.stringify(['ordinary-saved-composer'])
+}
+
 /**
- * Owns the composer's pending image + reference attachments (cap/dedupe/order via
- * `composerAttachmentOrderRef`), blob-preview-URL revocation, per-agent cleanup,
- * and the composer-draft-store integration. Extracted from `useAgentChatController`
- * (Fase 1) with NO observable behavior change — the parent composes this and
- * re-exposes the same public handlers to consumers.
- *
- * The ref mirrors (`composerImagesRef` / `composerReferencesRef`) are written
- * inside every state updater, so they always reflect the committed transitions
- * — never a stale render closure. The cancel-restore path reads and writes
- * through them so its reconciliation and its drop reporting use ONE snapshot
- * (R1-M4).
+ * Owns pending composer attachments in independent maps keyed by blank birth or
+ * by the legacy saved-composer lane. State commits update the live owner record
+ * synchronously so file-read callbacks and send leases observe one snapshot.
  */
 export function useComposerAttachments({
+  ownerId = null,
+  isComposerOwnerLive,
+  liveComposerOwnerIds,
+  acceptedDestinationAgent = null,
   selectedAgent,
   clearSendError,
 }: UseComposerAttachmentsParams) {
-  const [composerImageAttachments, setComposerImageAttachments] = useState<
-    ComposerImageAttachment[]
-  >([])
-  const [composerReferenceAttachments, setComposerReferenceAttachments] = useState<
-    ComposerReferenceAttachment[]
-  >([])
-  const [composerFileAttachments, setComposerFileAttachments] = useState<ComposerFileAttachment[]>(
-    []
-  )
-  const [composerFileRefusals, setComposerFileRefusals] = useState<ComposerFileRefusal[]>([])
-  const composerAttachmentOrderRef = useRef(0)
+  const [, setAttachmentStateVersion] = useState(0)
+  const attachmentStatesRef = useRef(new Map<string, ComposerAttachmentOwnerState>())
+  const attachmentOrderByOwnerRef = useRef(new Map<string, number>())
+  const activeOwnerKey = attachmentOwnerKey(ownerId)
+  const activeOwnerKeyRef = useRef(activeOwnerKey)
+  activeOwnerKeyRef.current = activeOwnerKey
   const composerAttachmentRevisionRef = useRef(0)
+  const imageAdmissionAgent = acceptedDestinationAgent ?? selectedAgent
   const selectedAgentTransitionRef = useRef(0)
   const committedSelectedAgentRef = useRef(selectedAgent)
   const composerAttachmentResetReadyRef = useRef(false)
   const [selectedAgentTransition, setSelectedAgentTransition] = useState(0)
   const [resetReadyTransition, setResetReadyTransition] = useState<number | null>(null)
+  const isOwnerKeyLive = useCallback(
+    (key: string) => {
+      if (!ownerId || !isComposerOwnerLive) return true
+      let identity: unknown
+      try {
+        identity = JSON.parse(key)
+      } catch {
+        // Only canonical internal owner tuples can authorize retained state.
+        return false
+      }
+      if (
+        !Array.isArray(identity) ||
+        identity[0] !== 'workspace-composer' ||
+        typeof identity[1] !== 'string'
+      ) {
+        return false
+      }
+      return isComposerOwnerLive(identity[1])
+    },
+    [isComposerOwnerLive, ownerId]
+  )
   // Mirrors of the state above. Admission of a file and the completion of its
   // asynchronous read decide from the latest attachments, not from the render
   // that started them.
-  const composerFilesRef = useRef<ComposerFileAttachment[]>([])
-  const composerImagesRef = useRef<ComposerImageAttachment[]>([])
-  const composerReferencesRef = useRef<ComposerReferenceAttachment[]>([])
-  composerReferencesRef.current = composerReferenceAttachments
+  const readOwnerState = useCallback((key: string) => {
+    return attachmentStatesRef.current.get(key) ?? EMPTY_COMPOSER_ATTACHMENT_OWNER_STATE
+  }, [])
+
+  const updateOwnerState = useCallback(
+    (
+      key: string,
+      update: (previous: ComposerAttachmentOwnerState) => ComposerAttachmentOwnerState
+    ) => {
+      if (!isOwnerKeyLive(key)) return readOwnerState(key)
+      const previous = readOwnerState(key)
+      const next = update(previous)
+      if (next === previous) return previous
+      attachmentStatesRef.current.set(key, next)
+      let identity: unknown
+      try {
+        identity = JSON.parse(key)
+      } catch {
+        // Non-canonical legacy attachment keys cannot represent blank births.
+        identity = null
+      }
+      if (
+        Array.isArray(identity) &&
+        identity[0] === 'workspace-composer' &&
+        typeof identity[1] === 'string'
+      ) {
+        setComposerAttachmentOwnerOccupied(
+          identity[1],
+          Boolean(
+            next.images.length ||
+            next.files.length ||
+            next.references.length ||
+            next.refusals.length
+          )
+        )
+      }
+      if (key === activeOwnerKeyRef.current) composerAttachmentRevisionRef.current = next.revision
+      setAttachmentStateVersion(version => version + 1)
+      return next
+    },
+    [isOwnerKeyLive, readOwnerState]
+  )
+
+  const bumpOwnerRevision = useCallback(
+    (key: string) => {
+      updateOwnerState(key, previous => ({ ...previous, revision: previous.revision + 1 }))
+    },
+    [updateOwnerState]
+  )
+
+  const nextAttachmentOrder = useCallback((key: string) => {
+    const next = (attachmentOrderByOwnerRef.current.get(key) ?? 0) + 1
+    attachmentOrderByOwnerRef.current.set(key, next)
+    return next
+  }, [])
+
+  const updateOwnerRefusals = useCallback(
+    (key: string, update: (previous: ComposerFileRefusal[]) => ComposerFileRefusal[]) => {
+      updateOwnerState(key, previous => {
+        const refusals = update(previous.refusals)
+        return refusals === previous.refusals ? previous : { ...previous, refusals }
+      })
+    },
+    [updateOwnerState]
+  )
+
+  const activeOwnerState =
+    attachmentStatesRef.current.get(activeOwnerKey) ?? EMPTY_COMPOSER_ATTACHMENT_OWNER_STATE
+  const composerImageAttachments = activeOwnerState.images
+  const composerReferenceAttachments = activeOwnerState.references
+  const composerFileAttachments = activeOwnerState.files
+  const composerFileRefusals = activeOwnerState.refusals
+  composerAttachmentRevisionRef.current = activeOwnerState.revision
+  const composerDestinationAccepted =
+    !ownerId ||
+    (acceptedDestinationAgent !== null &&
+      (selectedAgent === null || selectedAgent === acceptedDestinationAgent))
+  const projectedImages = composerDestinationAccepted ? composerImageAttachments : []
+  const projectedReferences = composerDestinationAccepted ? composerReferenceAttachments : []
+  const projectedFiles = composerDestinationAccepted ? composerFileAttachments : []
+  const projectedRefusals = composerDestinationAccepted ? composerFileRefusals : []
+  const captureComposerImageReadOwner = useCallback(
+    (): ComposerImageReadOwner => ({
+      ownerKey: activeOwnerKey,
+      clearGeneration: readOwnerState(activeOwnerKey).imageClearGeneration,
+      acceptedAgentRef: imageAdmissionAgent,
+    }),
+    [activeOwnerKey, readOwnerState]
+  )
+  const captureComposerAttachmentSnapshot = useCallback(
+    (key: string) => {
+      if (!isOwnerKeyLive(key)) return null
+      const state = readOwnerState(key)
+      return {
+        images: [...state.images],
+        carriedImageIds: state.images
+          .filter(image => state.imageOriginAgentById[image.id] !== imageAdmissionAgent)
+          .map(image => image.id),
+        files: [...state.files],
+        references: [...state.references],
+        revision: state.revision,
+      }
+    },
+    [imageAdmissionAgent, isOwnerKeyLive, readOwnerState]
+  )
 
   // Invalidate the previous reset certificate at the selected-agent commit,
   // before another layout observer can submit using the old attachment view.
@@ -233,30 +382,32 @@ export function useComposerAttachments({
     selectedAgent,
     selectedAgentTransition,
     resetReadyTransition,
-    composerImageAttachments,
-    composerFileAttachments,
-    composerFileRefusals,
-    composerReferenceAttachments,
+    projectedImages,
+    projectedFiles,
+    projectedRefusals,
+    projectedReferences,
   ])
 
   const commitComposerFiles = useCallback(
-    (update: (previous: ComposerFileAttachment[]) => ComposerFileAttachment[]) => {
-      const next = update(composerFilesRef.current)
-      composerFilesRef.current = next
-      setComposerFileAttachments(next)
+    (key: string, update: (previous: ComposerFileAttachment[]) => ComposerFileAttachment[]) => {
+      updateOwnerState(key, previous => {
+        const files = update(previous.files)
+        return files === previous.files ? previous : { ...previous, files }
+      })
     },
-    []
+    [updateOwnerState]
   )
 
   // Images and files share one per-message count, so both mirrors must hold
   // what a gesture has already added before its next attach is decided.
   const commitComposerImages = useCallback(
-    (update: (previous: ComposerImageAttachment[]) => ComposerImageAttachment[]) => {
-      const next = update(composerImagesRef.current)
-      composerImagesRef.current = next
-      setComposerImageAttachments(next)
+    (key: string, update: (previous: ComposerImageAttachment[]) => ComposerImageAttachment[]) => {
+      updateOwnerState(key, previous => {
+        const images = update(previous.images)
+        return images === previous.images ? previous : { ...previous, images }
+      })
     },
-    []
+    [updateOwnerState]
   )
 
   // The same pattern for the references: the mirror is written inside the
@@ -264,16 +415,36 @@ export function useComposerAttachments({
   // render closure. The cancel-restore path reads and writes through it, so
   // its reconciliation and its drop reporting use ONE snapshot (R1-M4).
   const commitComposerReferences = useCallback(
-    (update: (previous: ComposerReferenceAttachment[]) => ComposerReferenceAttachment[]) => {
-      const next = update(composerReferencesRef.current)
-      composerReferencesRef.current = next
-      setComposerReferenceAttachments(next)
+    (
+      key: string,
+      update: (previous: ComposerReferenceAttachment[]) => ComposerReferenceAttachment[]
+    ) => {
+      updateOwnerState(key, previous => {
+        const references = update(previous.references)
+        return references === previous.references ? previous : { ...previous, references }
+      })
     },
-    []
+    [updateOwnerState]
   )
 
+  const referenceAgentByOwnerRef = useRef(new Map<string, string>())
+  useEffect(() => {
+    if (!ownerId || !acceptedDestinationAgent) return
+    const previousAgent = referenceAgentByOwnerRef.current.get(activeOwnerKey)
+    if (previousAgent && previousAgent !== acceptedDestinationAgent) {
+      bumpOwnerRevision(activeOwnerKey)
+      commitComposerReferences(activeOwnerKey, () => [])
+    }
+    referenceAgentByOwnerRef.current.set(activeOwnerKey, acceptedDestinationAgent)
+  }, [
+    activeOwnerKey,
+    acceptedDestinationAgent,
+    bumpOwnerRevision,
+    commitComposerReferences,
+    ownerId,
+  ])
+
   const revokeComposerPreviewUrls = useCallback((attachments: ComposerImageAttachment[]) => {
-    composerAttachmentRevisionRef.current += 1
     const canRevokeObjectUrl =
       typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function'
     if (!canRevokeObjectUrl) return
@@ -287,49 +458,121 @@ export function useComposerAttachments({
     }
   }, [])
 
-  const clearComposerImageAttachments = useCallback(() => {
-    composerAttachmentRevisionRef.current += 1
-    commitComposerImages(previous => {
-      revokeComposerPreviewUrls(previous)
-      return []
-    })
-  }, [commitComposerImages, revokeComposerPreviewUrls])
+  const clearComposerImageAttachments = useCallback(
+    (key: string) => {
+      if (!isOwnerKeyLive(key)) return
+      commitComposerImages(key, previous => {
+        revokeComposerPreviewUrls(previous)
+        return []
+      })
+      updateOwnerState(key, previous => ({
+        ...previous,
+        imageOriginAgentById: {},
+        revision: previous.revision + 1,
+        imageClearGeneration: previous.imageClearGeneration + 1,
+      }))
+    },
+    [commitComposerImages, isOwnerKeyLive, revokeComposerPreviewUrls, updateOwnerState]
+  )
 
-  const clearComposerFileAttachments = useCallback(() => {
-    composerAttachmentRevisionRef.current += 1
-    // A read still in flight finds no entry for its id and is dropped.
-    commitComposerFiles(() => [])
-  }, [commitComposerFiles])
+  const clearComposerFileAttachments = useCallback(
+    (key: string) => {
+      if (!isOwnerKeyLive(key)) return
+      bumpOwnerRevision(key)
+      // A read still in flight finds no entry for its id and is dropped.
+      commitComposerFiles(key, () => [])
+    },
+    [bumpOwnerRevision, commitComposerFiles, isOwnerKeyLive]
+  )
 
   /** Clear every pending attachment kind (revoking image blob URLs). */
-  const resetComposerAttachments = useCallback(() => {
-    clearComposerImageAttachments()
-    clearComposerFileAttachments()
-    setComposerFileRefusals([])
-    commitComposerReferences(() => [])
-  }, [clearComposerFileAttachments, clearComposerImageAttachments, commitComposerReferences])
+  const resetComposerAttachments = useCallback(
+    (key = activeOwnerKey) => {
+      if (!isOwnerKeyLive(key)) return
+      clearComposerImageAttachments(key)
+      clearComposerFileAttachments(key)
+      commitComposerReferences(key, () => [])
+      updateOwnerState(key, previous =>
+        previous.refusals.length ? { ...previous, refusals: [] } : previous
+      )
+    },
+    [
+      activeOwnerKey,
+      clearComposerFileAttachments,
+      clearComposerImageAttachments,
+      isOwnerKeyLive,
+      commitComposerReferences,
+      updateOwnerState,
+    ]
+  )
 
-  // Clear pending attachments when the selected agent changes (attachments are
-  // per-agent). The parent clears its own error/resend banner on the same change.
+  const consumeComposerAttachments = useCallback(
+    (
+      key: string,
+      capturedImages: ComposerImageAttachment[],
+      capturedFiles: ComposerFileAttachment[],
+      capturedReferences: ComposerReferenceAttachment[]
+    ) => {
+      const current = readOwnerState(key)
+      const images = current.images.filter(item => !capturedImages.includes(item))
+      const files = current.files.filter(item => !capturedFiles.includes(item))
+      const references = current.references.filter(item => !capturedReferences.includes(item))
+      if (
+        images.length === current.images.length &&
+        files.length === current.files.length &&
+        references.length === current.references.length
+      ) {
+        return
+      }
+      bumpOwnerRevision(key)
+      const consumedImages = current.images.filter(item => capturedImages.includes(item))
+      if (consumedImages.length) revokeComposerPreviewUrls(consumedImages)
+      if (consumedImages.length) {
+        updateOwnerState(key, previous => {
+          const imageOriginAgentById = { ...previous.imageOriginAgentById }
+          for (const image of consumedImages) delete imageOriginAgentById[image.id]
+          return { ...previous, imageOriginAgentById }
+        })
+      }
+      if (images.length !== current.images.length) commitComposerImages(key, () => images)
+      if (files.length !== current.files.length) commitComposerFiles(key, () => files)
+      if (references.length !== current.references.length)
+        commitComposerReferences(key, () => references)
+    },
+    [
+      bumpOwnerRevision,
+      commitComposerFiles,
+      commitComposerImages,
+      commitComposerReferences,
+      readOwnerState,
+      revokeComposerPreviewUrls,
+      updateOwnerState,
+    ]
+  )
+
+  // Preserve feature-owned attachments across destination changes. The legacy
+  // saved-composer lane keeps its existing per-agent reset behavior.
   useEffect(() => {
-    resetComposerAttachments()
+    if (!ownerId) resetComposerAttachments(activeOwnerKey)
     setResetReadyTransition(selectedAgentTransition)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- match the agent-change
     // reset semantics of the original single effect (fires on selectedAgent only).
-  }, [selectedAgent, selectedAgentTransition])
+  }, [activeOwnerKey, ownerId, resetComposerAttachments, selectedAgent, selectedAgentTransition])
 
-  const handleAddComposerImageAttachments = useCallback(
-    (attachments: ComposerImageAttachment[]) => {
-      composerAttachmentRevisionRef.current += 1
+  const appendComposerImageAttachments = useCallback(
+    (key: string, attachments: ComposerImageAttachment[], originAgentRef = imageAdmissionAgent) => {
+      if (!isOwnerKeyLive(key)) return
+      bumpOwnerRevision(key)
       if (!attachments.length) return
       // The documents of the same gesture were routed first and replaced the
       // notices; an image refused here is added to them, never replaces them.
       const refusals: ComposerFileRefusal[] = []
-      commitComposerImages(previous => {
+      const addedImageIds: string[] = []
+      commitComposerImages(key, previous => {
         const next = [...previous]
         for (const attachment of attachments) {
           // Images and files share one per-message count.
-          if (next.length + composerFilesRef.current.length >= COMPOSER_MAX_ATTACHMENTS) {
+          if (next.length + readOwnerState(key).files.length >= COMPOSER_MAX_ATTACHMENTS) {
             revokeComposerPreviewUrls([attachment])
             refusals.push({
               id: attachment.id,
@@ -347,24 +590,74 @@ export function useComposerAttachments({
             revokeComposerPreviewUrls([attachment])
             continue
           }
-          composerAttachmentOrderRef.current += 1
+          const addedOrder = nextAttachmentOrder(key)
           next.push({
             ...attachment,
-            addedOrder: attachment.addedOrder ?? composerAttachmentOrderRef.current,
+            addedOrder: attachment.addedOrder ?? addedOrder,
           })
+          addedImageIds.push(attachment.id)
         }
         return next
       })
-      if (refusals.length) setComposerFileRefusals(previous => [...previous, ...refusals])
+      if (addedImageIds.length) {
+        updateOwnerState(key, previous => {
+          const imageOriginAgentById = { ...previous.imageOriginAgentById }
+          for (const id of addedImageIds) imageOriginAgentById[id] = originAgentRef
+          return { ...previous, imageOriginAgentById }
+        })
+      }
+      if (refusals.length) updateOwnerRefusals(key, previous => [...previous, ...refusals])
       clearSendError()
     },
-    [clearSendError, commitComposerImages, revokeComposerPreviewUrls]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      clearSendError,
+      commitComposerImages,
+      nextAttachmentOrder,
+      readOwnerState,
+      revokeComposerPreviewUrls,
+      updateOwnerRefusals,
+      imageAdmissionAgent,
+      updateOwnerState,
+    ]
+  )
+
+  const handleAddComposerImageAttachments = useCallback(
+    (attachments: ComposerImageAttachment[], capturedOwner?: ComposerImageReadOwner) => {
+      const owner = capturedOwner ?? {
+        ownerKey: activeOwnerKey,
+        clearGeneration: readOwnerState(activeOwnerKey).imageClearGeneration,
+        acceptedAgentRef: imageAdmissionAgent,
+      }
+      const current = readOwnerState(owner.ownerKey)
+      if (
+        !isOwnerKeyLive(owner.ownerKey) ||
+        current.imageClearGeneration !== owner.clearGeneration
+      ) {
+        revokeComposerPreviewUrls(attachments)
+        return
+      }
+      appendComposerImageAttachments(owner.ownerKey, attachments, owner.acceptedAgentRef)
+    },
+    [
+      activeOwnerKey,
+      appendComposerImageAttachments,
+      isOwnerKeyLive,
+      readOwnerState,
+      revokeComposerPreviewUrls,
+    ]
   )
 
   const handleUpdateComposerImageAttachment = useCallback(
     (attachment: ComposerImageAttachment) => {
-      composerAttachmentRevisionRef.current += 1
-      commitComposerImages(previous => {
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) {
+        revokeComposerPreviewUrls([attachment])
+        return
+      }
+      bumpOwnerRevision(key)
+      commitComposerImages(key, previous => {
         const index = previous.findIndex(item => item.id === attachment.id)
         if (index === -1) {
           revokeComposerPreviewUrls([attachment])
@@ -380,13 +673,22 @@ export function useComposerAttachments({
       })
       clearSendError()
     },
-    [clearSendError, commitComposerImages, revokeComposerPreviewUrls]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      clearSendError,
+      commitComposerImages,
+      composerDestinationAccepted,
+      ownerId,
+      revokeComposerPreviewUrls,
+    ]
   )
 
   const handleRemoveComposerImageAttachment = useCallback(
     (attachmentId: string) => {
-      composerAttachmentRevisionRef.current += 1
-      commitComposerImages(previous => {
+      const key = activeOwnerKey
+      bumpOwnerRevision(key)
+      commitComposerImages(key, previous => {
         const removed = previous.filter(att => att.id === attachmentId)
         if (removed.length) {
           revokeComposerPreviewUrls(removed)
@@ -394,11 +696,24 @@ export function useComposerAttachments({
         const next = previous.filter(att => att.id !== attachmentId)
         return next
       })
+      updateOwnerState(key, previous => {
+        if (!previous.imageOriginAgentById[attachmentId]) return previous
+        const imageOriginAgentById = { ...previous.imageOriginAgentById }
+        delete imageOriginAgentById[attachmentId]
+        return { ...previous, imageOriginAgentById }
+      })
       // Images and files share one per-message count, so removing an image
       // frees a slot and a refusal such as the attachment count is stale.
-      setComposerFileRefusals([])
+      updateOwnerRefusals(key, () => [])
     },
-    [commitComposerImages, revokeComposerPreviewUrls]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      commitComposerImages,
+      revokeComposerPreviewUrls,
+      updateOwnerRefusals,
+      updateOwnerState,
+    ]
   )
 
   /**
@@ -412,18 +727,31 @@ export function useComposerAttachments({
    */
   const handleAddComposerFiles = useCallback(
     (files: File[], draft: string) => {
-      composerAttachmentRevisionRef.current += 1
+      const key = activeOwnerKey
+      if (!isOwnerKeyLive(key)) return
+      bumpOwnerRevision(key)
       const refusals: ComposerFileRefusal[] = []
+      if (ownerId && !composerDestinationAccepted) {
+        updateOwnerRefusals(key, () => [
+          {
+            id: crypto.randomUUID(),
+            text: 'Select an agent for this draft before attaching files.',
+          },
+        ])
+        return
+      }
       if (!files.length) {
-        setComposerFileRefusals(refusals)
+        updateOwnerRefusals(key, () => refusals)
         return
       }
       // Admission measures the request the files would be sent with: the
       // content with its references section, the structured references and the
       // agent it is posted to. Without an agent, or with references the send
       // itself would refuse, no file can be admitted.
-      const images = composerImagesRef.current
-      const references = composerReferencesRef.current
+      const ownerState = readOwnerState(key)
+      const destinationAgent = ownerId ? acceptedDestinationAgent : selectedAgent
+      const images = ownerState.images
+      const references = ownerState.references
       let referencesProblem: string | null = null
       let fileReferences: ReturnType<typeof buildComposerFileReferences> = []
       let locationReferences: ReturnType<typeof buildComposerLocationReferences> = []
@@ -435,9 +763,9 @@ export function useComposerAttachments({
       }
       for (const file of files) {
         const id = crypto.randomUUID()
-        const current = composerFilesRef.current
+        const current = readOwnerState(key).files
         const error =
-          selectedAgent === null
+          destinationAgent === null
             ? 'Select an agent before attaching files.'
             : (referencesProblem ??
               composerFileAdmissionError(file, {
@@ -450,14 +778,14 @@ export function useComposerAttachments({
                   ),
                   fileReferences,
                   locationReferences,
-                  hostRef: selectedAgent,
+                  hostRef: destinationAgent,
                   images,
                 },
               }))
-        composerAttachmentOrderRef.current += 1
+        const addedOrder = nextAttachmentOrder(key)
         const base = {
           id,
-          addedOrder: composerAttachmentOrderRef.current,
+          addedOrder,
           type: 'file' as const,
           filename: composerFileName(file),
           sizeBytes: file.size,
@@ -467,19 +795,19 @@ export function useComposerAttachments({
           refusals.push({ id, text: error })
           continue
         }
-        commitComposerFiles(previous => [...previous, { ...base, status: 'reading' }])
+        commitComposerFiles(key, previous => [...previous, { ...base, status: 'reading' }])
         void readComposerFile(file, id).then(result => {
-          // A file removed while it was read (by the user, a send or an agent
-          // change) leaves neither a chip nor a notice.
-          if (!composerFilesRef.current.some(item => item.id === id)) return
+          if (!isOwnerKeyLive(key)) return
+          // A file removed while it was read leaves neither a chip nor a notice.
+          if (!readOwnerState(key).files.some(item => item.id === id)) return
           if (result.status === 'failed') {
-            commitComposerFiles(previous => previous.filter(item => item.id !== id))
-            setComposerFileRefusals(previous => [...previous, { id, text: result.error }])
+            commitComposerFiles(key, previous => previous.filter(item => item.id !== id))
+            updateOwnerRefusals(key, previous => [...previous, { id, text: result.error }])
             return
           }
           // The same bytes under the same name are one document: the second copy
           // leaves no chip, and the user is told why it did not appear.
-          const duplicate = composerFilesRef.current.some(
+          const duplicate = readOwnerState(key).files.some(
             item =>
               item.id !== id &&
               item.status === 'ready' &&
@@ -487,45 +815,61 @@ export function useComposerAttachments({
               item.digestHex === result.digestHex
           )
           if (duplicate) {
-            commitComposerFiles(previous => previous.filter(item => item.id !== id))
-            setComposerFileRefusals(previous => [
+            commitComposerFiles(key, previous => previous.filter(item => item.id !== id))
+            updateOwnerRefusals(key, previous => [
               ...previous,
               { id, text: `"${result.filename}" is already attached.` },
             ])
             return
           }
-          commitComposerFiles(previous =>
+          commitComposerFiles(key, previous =>
             previous.map(item =>
               item.id === id ? { ...result, addedOrder: item.addedOrder } : item
             )
           )
         })
       }
-      setComposerFileRefusals(refusals)
+      updateOwnerRefusals(key, () => refusals)
       clearSendError()
     },
-    [clearSendError, commitComposerFiles, selectedAgent]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      clearSendError,
+      commitComposerFiles,
+      nextAttachmentOrder,
+      readOwnerState,
+      acceptedDestinationAgent,
+      composerDestinationAccepted,
+      ownerId,
+      selectedAgent,
+      updateOwnerRefusals,
+      isOwnerKeyLive,
+    ]
   )
 
   const handleRemoveComposerFileAttachment = useCallback(
     (attachmentId: string) => {
-      composerAttachmentRevisionRef.current += 1
-      commitComposerFiles(previous => previous.filter(item => item.id !== attachmentId))
+      const key = activeOwnerKey
+      bumpOwnerRevision(key)
+      commitComposerFiles(key, previous => previous.filter(item => item.id !== attachmentId))
       // Removing a file is how the user answers a refusal such as the
       // attachment count or the file quota, so it must not stay on screen.
-      setComposerFileRefusals([])
+      updateOwnerRefusals(key, () => [])
       clearSendError()
     },
-    [clearSendError, commitComposerFiles]
+    [activeOwnerKey, bumpOwnerRevision, clearSendError, commitComposerFiles, updateOwnerRefusals]
   )
 
   /** Puts back files that were attached to a send that failed. */
   const handleRestoreComposerFiles = useCallback(
     (files: ComposerFileAttachment[]) => {
-      composerAttachmentRevisionRef.current += 1
-      commitComposerFiles(() => files)
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) return
+      bumpOwnerRevision(key)
+      commitComposerFiles(key, () => files)
     },
-    [commitComposerFiles]
+    [activeOwnerKey, bumpOwnerRevision, commitComposerFiles, composerDestinationAccepted, ownerId]
   )
 
   /**
@@ -535,40 +879,68 @@ export function useComposerAttachments({
    */
   const restoreComposerImageAttachments = useCallback(
     (incoming: ComposerImageAttachment[]): ComposerImageMergeOutcome => {
-      composerAttachmentRevisionRef.current += 1
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) {
+        for (const attachment of incoming) revokeComposerPreviewUrls([attachment])
+        return { next: [], kept: 0, duplicates: 0, dropped: incoming.length }
+      }
+      bumpOwnerRevision(key)
       const outcome = mergeComposerImageAttachments(
-        composerImagesRef.current,
+        readOwnerState(key).images,
         incoming,
         () => {
-          composerAttachmentOrderRef.current += 1
-          return composerAttachmentOrderRef.current
+          return nextAttachmentOrder(key)
         },
         // Documents share the per-message count with images, so the ones
         // already attached occupy slots this restore must not take.
-        composerFilesRef.current.length
+        readOwnerState(key).files.length
       )
       for (const attachment of incoming) {
         if (!outcome.next.includes(attachment)) revokeComposerPreviewUrls([attachment])
       }
-      commitComposerImages(() => outcome.next)
+      commitComposerImages(key, () => outcome.next)
+      if (imageAdmissionAgent) {
+        updateOwnerState(key, previous => {
+          const imageOriginAgentById = { ...previous.imageOriginAgentById }
+          for (const attachment of incoming) {
+            if (outcome.next.includes(attachment))
+              imageOriginAgentById[attachment.id] = imageAdmissionAgent
+          }
+          return { ...previous, imageOriginAgentById }
+        })
+      }
       clearSendError()
       return outcome
     },
-    [clearSendError, commitComposerImages, revokeComposerPreviewUrls]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      clearSendError,
+      commitComposerImages,
+      composerDestinationAccepted,
+      nextAttachmentOrder,
+      ownerId,
+      readOwnerState,
+      revokeComposerPreviewUrls,
+      imageAdmissionAgent,
+      updateOwnerState,
+    ]
   )
 
   const handleAddComposerReferenceAttachments = useCallback(
     (attachments: ComposerReferenceAttachment[]) => {
-      composerAttachmentRevisionRef.current += 1
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) return
+      bumpOwnerRevision(key)
       if (!attachments.length) return
-      commitComposerReferences(previous => {
+      commitComposerReferences(key, previous => {
         const next = [...previous]
-        for (const attachment of attachments) {
-          if (!next.some(existing => existing.id === attachment.id)) {
-            composerAttachmentOrderRef.current += 1
+        for (const incoming of attachments) {
+          if (!next.some(existing => existing.id === incoming.id)) {
+            const addedOrder = nextAttachmentOrder(key)
             next.push({
-              ...attachment,
-              addedOrder: attachment.addedOrder ?? composerAttachmentOrderRef.current,
+              ...incoming,
+              addedOrder: incoming.addedOrder ?? addedOrder,
             })
           }
         }
@@ -576,18 +948,27 @@ export function useComposerAttachments({
       })
       clearSendError()
     },
-    [clearSendError, commitComposerReferences]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      clearSendError,
+      commitComposerReferences,
+      composerDestinationAccepted,
+      nextAttachmentOrder,
+      ownerId,
+    ]
   )
 
   const handleRemoveComposerReferenceAttachment = useCallback(
     (attachmentId: string) => {
-      composerAttachmentRevisionRef.current += 1
-      commitComposerReferences(previous => previous.filter(att => att.id !== attachmentId))
+      const key = activeOwnerKey
+      bumpOwnerRevision(key)
+      commitComposerReferences(key, previous => previous.filter(att => att.id !== attachmentId))
       // Removing a file is how the user answers the "at most 10 files" refusal,
       // so the refusal must not stay on screen afterwards.
       clearSendError()
     },
-    [clearSendError, commitComposerReferences]
+    [activeOwnerKey, bumpOwnerRevision, clearSendError, commitComposerReferences]
   )
 
   /**
@@ -598,9 +979,12 @@ export function useComposerAttachments({
    */
   const addSuggestedFileReference = useCallback(
     (candidate: ComposerGlobalFileReference): SuggestedFileReferenceOutcome => {
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) return 'full'
+      const admittedCandidate = candidate
       let outcome: SuggestedFileReferenceOutcome = 'added'
-      commitComposerReferences(previous => {
-        if (isGlobalFileReferenced(previous, candidate.gfsUri)) {
+      commitComposerReferences(key, previous => {
+        if (isGlobalFileReferenced(previous, admittedCandidate.gfsUri)) {
           outcome = 'duplicate'
           return previous
         }
@@ -608,13 +992,20 @@ export function useComposerAttachments({
           outcome = 'full'
           return previous
         }
-        composerAttachmentOrderRef.current += 1
-        return [...previous, { ...candidate, addedOrder: composerAttachmentOrderRef.current }]
+        const addedOrder = nextAttachmentOrder(key)
+        return [...previous, { ...admittedCandidate, addedOrder }]
       })
-      if (outcome === 'added') composerAttachmentRevisionRef.current += 1
+      if (outcome === 'added') bumpOwnerRevision(key)
       return outcome
     },
-    [commitComposerReferences]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      commitComposerReferences,
+      composerDestinationAccepted,
+      nextAttachmentOrder,
+      ownerId,
+    ]
   )
 
   /**
@@ -623,9 +1014,12 @@ export function useComposerAttachments({
    */
   const addSuggestedLocationReference = useCallback(
     (candidate: ComposerGlobalFolderReference): SuggestedReferenceOutcome => {
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) return 'full'
+      const admittedCandidate = candidate
       let outcome: SuggestedReferenceOutcome = 'added'
-      commitComposerReferences(previous => {
-        if (isGlobalFolderReferenced(previous, candidate.gfsUri)) {
+      commitComposerReferences(key, previous => {
+        if (isGlobalFolderReferenced(previous, admittedCandidate.gfsUri)) {
           outcome = 'duplicate'
           return previous
         }
@@ -633,13 +1027,20 @@ export function useComposerAttachments({
           outcome = 'full'
           return previous
         }
-        composerAttachmentOrderRef.current += 1
-        return [...previous, { ...candidate, addedOrder: composerAttachmentOrderRef.current }]
+        const addedOrder = nextAttachmentOrder(key)
+        return [...previous, { ...admittedCandidate, addedOrder }]
       })
-      if (outcome === 'added') composerAttachmentRevisionRef.current += 1
+      if (outcome === 'added') bumpOwnerRevision(key)
       return outcome
     },
-    [commitComposerReferences]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      commitComposerReferences,
+      composerDestinationAccepted,
+      nextAttachmentOrder,
+      ownerId,
+    ]
   )
 
   /**
@@ -649,34 +1050,84 @@ export function useComposerAttachments({
    */
   const restoreComposerReferenceAttachments = useCallback(
     (incoming: ComposerReferenceAttachment[]): ComposerReferenceMergeOutcome => {
-      composerAttachmentRevisionRef.current += 1
+      const key = activeOwnerKey
+      if (ownerId && !composerDestinationAccepted) {
+        return {
+          next: [],
+          kept: 0,
+          duplicates: 0,
+          dropped: incoming.length,
+          droppedFolders: countGlobalFolderReferences(incoming),
+        }
+      }
+      bumpOwnerRevision(key)
       const outcome = mergeComposerReferenceAttachments(
-        composerReferencesRef.current,
+        readOwnerState(key).references,
         incoming,
         () => {
-          composerAttachmentOrderRef.current += 1
-          return composerAttachmentOrderRef.current
+          return nextAttachmentOrder(key)
         }
       )
-      commitComposerReferences(() => outcome.next)
+      commitComposerReferences(key, () => outcome.next)
       clearSendError()
       return outcome
     },
-    [clearSendError, commitComposerReferences]
+    [
+      activeOwnerKey,
+      bumpOwnerRevision,
+      clearSendError,
+      commitComposerReferences,
+      composerDestinationAccepted,
+      nextAttachmentOrder,
+      ownerId,
+      readOwnerState,
+    ]
   )
 
+  useLayoutEffect(() => {
+    let retiredAnyOwner = false
+    for (const [key, state] of attachmentStatesRef.current) {
+      if (isOwnerKeyLive(key)) continue
+      revokeComposerPreviewUrls(state.images)
+      let identity: unknown
+      try {
+        identity = JSON.parse(key)
+      } catch {
+        // Non-canonical legacy attachment keys cannot represent blank births.
+        identity = null
+      }
+      if (
+        Array.isArray(identity) &&
+        identity[0] === 'workspace-composer' &&
+        typeof identity[1] === 'string'
+      )
+        setComposerAttachmentOwnerOccupied(identity[1], false)
+      attachmentStatesRef.current.delete(key)
+      attachmentOrderByOwnerRef.current.delete(key)
+      referenceAgentByOwnerRef.current.delete(key)
+      retiredAnyOwner = true
+    }
+    if (retiredAnyOwner) setAttachmentStateVersion(version => version + 1)
+  }, [isOwnerKeyLive, liveComposerOwnerIds, revokeComposerPreviewUrls])
+
   return {
-    composerImageAttachments,
-    composerFileAttachments,
-    composerFileRefusals,
+    composerAttachmentOwnerKey: activeOwnerKey,
+    composerImageAttachments: projectedImages,
+    composerFileAttachments: projectedFiles,
+    composerFileRefusals: projectedRefusals,
     composerAttachmentRevisionRef,
+    getComposerAttachmentRevision: (key: string) => readOwnerState(key).revision,
+    captureComposerAttachmentSnapshot,
     composerAttachmentResetReady:
       committedSelectedAgentRef.current === selectedAgent &&
       selectedAgentTransitionRef.current === selectedAgentTransition &&
       resetReadyTransition === selectedAgentTransition,
     composerAttachmentResetReadyRef,
-    composerReferenceAttachments,
+    composerReferenceAttachments: projectedReferences,
+    composerDestinationAccepted,
     resetComposerAttachments,
+    consumeComposerAttachments,
+    captureComposerImageReadOwner,
     clearComposerDraft,
     handleAddComposerImageAttachments,
     handleUpdateComposerImageAttachment,

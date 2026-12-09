@@ -3871,6 +3871,7 @@ export function App() {
       activeChatId: vm.activeChatId,
       workspaceChatTabId: composerWorkspaceChatTabId,
       composerDraftOwnerId,
+      composerAttachmentOwnerKey: vm.composerAttachmentOwnerKey,
       requiresWorkspaceDraftOwner:
         !vm.activeChatId && (vm.navItem === DESKTOP_ROUTES.chat || chatDrawerVisible),
       composerImageAttachments: vm.composerImageAttachments,
@@ -3888,6 +3889,7 @@ export function App() {
       vm.activeChatId,
       composerWorkspaceChatTabId,
       composerDraftOwnerId,
+      vm.composerAttachmentOwnerKey,
       vm.navItem,
       chatDrawerVisible,
       vm.composerImageAttachments,
