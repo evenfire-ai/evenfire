@@ -254,12 +254,15 @@ five layers constrain what it can do:
 
 - **Approval-gated actions wait for a human.** Tool calls follow the agent's
   approval policy and the session's effective approval mode, bounded by
-  administrator limits. Calls that require review suspend until an authorized
-  person approves or denies them.
+  administrator limits. Calls that require review in that mode suspend until
+  an authorized person approves or denies them. Telegram, Slack and Teams
+  sessions run in Allow all unless an administrator limit is lower.
 - **Configurable guardrails.** Opt-in tool rules can allow, require review or
   deny a call; installed hooks can moderate model calls or redact outputs at
-  supported lifecycle points. A guardrail deny blocks the call, and a guardrail
-  ask still requires review even in Allow all mode. Guardrails complement
+  supported lifecycle points. A guardrail deny blocks the call. A guardrail ask
+  requires review in every mode, Allow all included, except in a Telegram,
+  Slack or Teams session in Allow all, which has no approval step: there the
+  call is refused. Guardrails complement
   workload isolation; they are not a sandbox.
   See [Configure guardrails](docs/how-to/configure-guardrails.md).
 - **Least privilege.** Each agent reaches only the connectors its `Context`

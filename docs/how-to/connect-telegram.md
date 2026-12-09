@@ -64,10 +64,26 @@ pre-filter). See [Control UI](../surfaces/control-ui.md).
 
 ## Approvals over Telegram
 
-When approval policy enables Telegram approvers, approval requests arrive with
-inline **Approve / Deny** buttons (or a typed `/approve` / `/deny`); callbacks are
-signature-checked and authorized before a decision is applied. See
-[Configure approvals](configure-approvals.md).
+A Telegram session runs at `allow_all` unless the Host's ceiling or the
+Telegram cap is lower (see
+[Configure approvals](configure-approvals.md#approval-modes)). At `allow_all`
+it has no approval step: a guardrail `ask` and a `cron_manage` `create` or
+`enable` on a stateless Host are refused, and every other tool call runs with
+no approval message.
+
+In Telegram the approval mode is fixed. A message that is exactly
+`approval-mode manual`, `approval-mode auto` or `approval-mode allow-all`,
+also when it starts with a mention of the bot (`@<bot username>`), is not sent
+to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap.
+
+A tool approval arrives with inline **Approve / Deny** buttons (or a typed
+`/approve` / `/deny`) when the ceiling or the Telegram cap keeps the session
+below `allow_all` and approval policy enables Telegram approvers. A workflow
+approval does not depend on the session's mode. Callbacks are
+signature-checked and authorized before a decision is applied.
 
 In a group or supergroup, a typed `/approve` or `/deny`, the workflow forms
 `/approve <recipe>` and `/deny <recipe>` included, decides when its text names

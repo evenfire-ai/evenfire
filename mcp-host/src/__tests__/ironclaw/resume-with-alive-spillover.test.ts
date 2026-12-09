@@ -92,7 +92,11 @@ function makeDeps(
     },
     modelName: 'test-model',
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,
     taskLifecycle: new TaskLifecycle(),
