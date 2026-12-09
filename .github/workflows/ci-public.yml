@@ -1613,15 +1613,26 @@ jobs:
       - name: Test minikube detect-k8s-api-ip template rendering
         run: bash scripts/tests/test-minikube-detect-k8s-api-ip.sh
 
+      - name: Test the minikube Profile UI origin patch generator (hermetic, kubectl client only)
+        run: bash scripts/tests/test-minikube-render-profile-ui-origin-patch.sh
+
+      - name: Test the branch-profile external-rest-api origin sync and its read-only guard
+        run: bash scripts/tests/test-minikube-sync-external-rest-api-cors-origin.sh
+
       - name: Validate single-writer rollout invariant on rendered overlays
         run: |
           # The k8s-api-ip patch is rendered from a gitignored template at setup
           # time; render it with a dummy IP so `kubectl kustomize` can build the
-          # minikube overlay here. The gcp-* overlays live in evenfire-infra, so
-          # this repo validates only the minikube overlay it actually ships.
+          # minikube overlay here. The profile-ui-origin patch is generated
+          # the same way, by its real generator for a non-branch profile (the
+          # shared port 3001 origin). The gcp-* overlays live in evenfire-infra,
+          # so this repo validates only the minikube overlay it actually ships.
           sed 's#__K8S_API_IP__#10.96.0.1#g' \
             deploy/overlays/minikube/patches/k8s-api-ip.yaml.template \
             > deploy/overlays/minikube/patches/k8s-api-ip.yaml
+          CLERUM_PROFILE_CACHE_ROOT="${RUNNER_TEMP}/profile-cache" \
+            bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+            --context ci-render --overlay-dir deploy/overlays/minikube
           SINGLE_WRITER_OVERLAYS="deploy/overlays/minikube" \
             bash deploy/scripts/validate-postgres-single-writer-strategy.sh
 
@@ -1921,9 +1932,14 @@ jobs:
           # time (deploy/scripts/minikube-detect-k8s-api-ip.sh) and gitignored, so
           # a fresh checkout has only the .template. Render a placeholder CIDR here
           # so `kubectl kustomize` can build the overlay in CI (no cluster needed).
+          # patches/profile-ui-origin.yaml is generated and gitignored too; its
+          # real generator writes the non-branch (port 3001) origin here.
           sed 's#__K8S_API_IP__#10.96.0.1#g' \
             deploy/overlays/minikube/patches/k8s-api-ip.yaml.template \
             > deploy/overlays/minikube/patches/k8s-api-ip.yaml
+          CLERUM_PROFILE_CACHE_ROOT="${RUNNER_TEMP}/profile-cache" \
+            bash scripts/minikube/render-profile-ui-origin-patch.sh ensure \
+            --context ci-render --overlay-dir deploy/overlays/minikube
           kubectl kustomize deploy/overlays/minikube > /tmp/clerum-minikube.yaml
           kubectl kustomize deploy/overlays/minikube-no-uis > /tmp/clerum-minikube-no-uis.yaml
           kubectl kustomize deploy/overlays/minikube-ghcr > /tmp/clerum-minikube-ghcr.yaml
@@ -1933,6 +1949,15 @@ jobs:
       - name: Shipped overlays keep the HCC workspace layout merge on (#825)
         run: |
           bash scripts/tests/test-hcc-layout-merge-flag-render.sh \
+            minikube=/tmp/clerum-minikube.yaml \
+            minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
+            minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \
+            minikube-no-uis-ghcr=/tmp/clerum-minikube-no-uis-ghcr.yaml
+
+      - name: Loopback Profile UI share links stay minikube-only
+        run: |
+          bash scripts/tests/test-control-api-loopback-flag-render.sh \
+            base=/tmp/clerum-base.yaml \
             minikube=/tmp/clerum-minikube.yaml \
             minikube-no-uis=/tmp/clerum-minikube-no-uis.yaml \
             minikube-ghcr=/tmp/clerum-minikube-ghcr.yaml \

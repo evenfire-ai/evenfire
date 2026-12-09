@@ -403,10 +403,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         finish_reason: FinishReason.ToolUse,
       }),
     })
-    pod1.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    pod1.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const res = await pod1.send({
@@ -449,10 +453,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       liveUserRef: liveUser,
       llmResponder: async () => ({ content: 'Teams approval resumed cleanly' }),
     })
-    pod2.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    pod2.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
     try {
       const listings = await pod2.storeHandle.store.loadAllPendingApprovals()
       expect(listings).toHaveLength(1)
@@ -747,10 +755,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         return { content: 'User B m3 clean reply' }
       },
     })
-    stackB.agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    stackB.agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     try {
       const m1Res = await stackB.send({
@@ -820,9 +832,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     }
   })
 
-  it('S111 (T-BR03): external-channel /mode on a session bound to another linked id stores the mode on the same session, and a fresh session is stamped with linked_user_id', async () => {
+  it('S111 (T-BR03): a Telegram approval-mode text on a session bound to another linked id gets the fixed reply and changes nothing', async () => {
     const storeHandle = makeSqliteStore({ dbPath })
     const manager = new ConversationManager(storeHandle.store)
+    const dispatch = vi.fn(async (_message: IncomingMessage) => ({
+      success: true as const,
+      status: 'completed' as const,
+      response: 'dispatched',
+    }))
     const admit = createIncomingAdmission({
       limits: { maxCount: 10, maxBytes: 16 * 1024 * 1024, maxFileBytes: 11 * 1024 * 1024 },
       queueReady: () => true,
@@ -837,7 +854,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         model: 'gpt-4o',
         modelSelectionRevision: 1,
       }),
-      dispatch: async () => ({ success: true, status: 'completed', response: 'dispatched' }),
+      dispatch,
       fileReferenceGfs: () => ({ status: 'unsupported' }),
       getConversationManager: () => manager,
       approvalSnapshot: () => ({
@@ -851,6 +868,7 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
           modeCeiling: 'allow_all',
           channels: { telegram: { enabled: true, allowModeChange: true } },
         },
+        hostLoaded: true,
       }),
       logger: { info: vi.fn(), warn: vi.fn() },
     })
@@ -881,8 +899,9 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         .get(convA.id) as { approval_mode: string }
       expect(before.approval_mode).toBe('auto')
 
-      // Relinked User B sends approval-mode manual: the session is keyed by
-      // sender (owner decision D1), so the mode lands on the same session.
+      // Relinked User B sends approval-mode manual. Telegram runs at allow_all,
+      // so the Host answers with the fixed reply, dispatches nothing and does
+      // not touch the session.
       const resB = await admit({
         content: 'approval-mode manual',
         channelType: 'telegram',
@@ -893,7 +912,13 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(resB.success).toBe(true)
+      expect(resB).toEqual({
+        success: true,
+        status: 'completed',
+        response:
+          'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is allow_all.',
+      })
+      expect(dispatch).not.toHaveBeenCalled()
       await storeHandle.persistQueue.drainSessionKey(keyA)
 
       const rowsA = storeHandle.worker.db
@@ -913,11 +938,12 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
           state: 'idle',
           end_reason: null,
           linked_user_id: 'user-a',
-          approval_mode: 'manual',
+          approval_mode: 'auto',
         },
       ])
 
-      // (b) First message on a brand-new chat is approval-mode manual -> row stamped linked_user_id = 'user-b'.
+      // (b) First message on a brand-new chat is approval-mode manual: the fixed
+      // reply, and admission creates no session row for it.
       const freshKey = resolveCanonicalSessionKey({
         sender: 'tg-br03-new',
         channelType: 'telegram',
@@ -933,11 +959,18 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         hostRef: 'ns/host-iso',
         admittedLinkedUserId: 'user-b',
       })
-      expect(freshRes.success).toBe(true)
+      expect(freshRes).toEqual({
+        success: true,
+        status: 'completed',
+        response:
+          'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is allow_all.',
+      })
+      expect(dispatch).not.toHaveBeenCalled()
+      await storeHandle.persistQueue.drainSessionKey(freshKey)
       const freshRow = storeHandle.worker.db
         .prepare('SELECT state, linked_user_id FROM sessions WHERE session_key = ?')
-        .get(freshKey) as { state: string; linked_user_id: string | null }
-      expect(freshRow).toEqual({ state: 'idle', linked_user_id: 'user-b' })
+        .get(freshKey)
+      expect(freshRow).toBeUndefined()
     } finally {
       await storeHandle.shutdown()
     }
@@ -1013,10 +1046,14 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
         liveUser ? { targetUserId: liveUser, conversationId: msg.channelId } : null,
     })
     agent.setConversationStore(storeHandle.store)
-    agent.setApprovalConfig({
-      defaultPolicy: 'allow_all',
-      tools: { shell_exec: true },
-    } as never)
+    agent.setApprovalConfig(
+      {
+        defaultPolicy: 'allow_all',
+        tools: { shell_exec: true },
+      } as never,
+      undefined,
+      false
+    )
 
     let llmCalls = 0
     agent.setLLMProvider(

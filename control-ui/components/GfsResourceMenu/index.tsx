@@ -18,6 +18,11 @@ import {
 } from '@components/icons'
 import type { GfsResourceMenuProps } from './types'
 
+// The click copies whatever control-api can mint (a web link, or the gfs://
+// ID as a fallback), so the hint describes the action instead of showing an ID
+// that may not be what ends up on the clipboard.
+const COPY_LINK_TITLE = 'Copies a shareable EvenDrive link'
+
 type GfsResourceMenuAction = {
   danger?: boolean
   disabled?: boolean
@@ -54,7 +59,6 @@ export function GfsResourceMenu({
   onRename,
   onReplace,
   resourceName,
-  resourceUri,
 }: GfsResourceMenuProps) {
   const [open, setOpen] = useState(false)
   const [shareOpen, setShareOpen] = useState(false)
@@ -318,7 +322,7 @@ export function GfsResourceMenu({
                         }`}
                         disabled={action.disabled}
                         ref={action.submenu ? shareTriggerRef : undefined}
-                        title={action.key === 'copy-link' ? resourceUri : undefined}
+                        title={action.key === 'copy-link' ? COPY_LINK_TITLE : undefined}
                         onMouseEnter={action.submenu ? () => setShareOpen(true) : undefined}
                         onClick={event => {
                           event.stopPropagation()
@@ -377,7 +381,7 @@ export function GfsResourceMenu({
                       role="menuitem"
                       className="cu-gfs-resource-menu__item cu-kebab__item"
                       data-gfs-action="copy-link"
-                      title={resourceUri}
+                      title={COPY_LINK_TITLE}
                       onClick={event => {
                         event.stopPropagation()
                         run(onCopyLink)

@@ -326,7 +326,11 @@ function buildApprovalPod(
   })
   agent.setConversationStore(storeHandle.store)
   agent.setPendingTaskResults(pendingTaskResults)
-  agent.setApprovalConfig({ defaultPolicy: 'allow_all', tools: { [W_GATED_TOOL]: true } } as never)
+  agent.setApprovalConfig(
+    { defaultPolicy: 'allow_all', tools: { [W_GATED_TOOL]: true } } as never,
+    undefined,
+    false
+  )
   const holds = new Map<string, ReturnType<typeof makeGate>>()
   const llm = vi.fn(async (messages: ChatMessage[]) => {
     const last = messages[messages.length - 1]
