@@ -209,7 +209,11 @@ function createDeps(overrides?: Partial<TaskExecutorDeps>): TaskExecutorDeps {
     },
     modelName: 'test-model',
     approvalConfig: undefined,
-    approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+    approvalConfigProvider: () => ({
+      effective: undefined,
+      hostSpec: undefined,
+      hostLoaded: false,
+    }),
     coreEvents: new SimpleEventEmitter(),
     cronScheduler: null,
     taskLifecycle: new TaskLifecycle(),
@@ -4094,6 +4098,7 @@ describe('approval mode cancel during classify', () => {
           modeCeiling: 'allow_all' as const,
           channels: {},
         },
+        hostLoaded: true,
       }),
       config: {
         maxTaskDuration,

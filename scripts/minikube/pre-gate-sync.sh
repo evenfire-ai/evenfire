@@ -73,6 +73,14 @@ if [ "$PRE_GATE_SYNC_CONFIG_ONLY" != true ]; then
   t2_context_check
   t2_profile_status
   t2_profile_context_identity_check
+  # Every render below (image-mode.sh's tag-override copy, the control-api
+  # migration, deploy-all) must carry THIS profile's Profile UI origin, and the
+  # copy is taken from the working tree, so the generated patch is written here,
+  # after the identity checks refused any profile this checkout does not own.
+  # Skipped with PRE_GATE_SYNC_CONFIG_ONLY: tests source this script over the
+  # real checkout and must not rewrite the developer's patch.
+  bash "${PROJECT_DIR}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+    --context "${PROFILE}" --overlay-dir "${PROJECT_DIR}/deploy/overlays/minikube"
 fi
 
 log() {
