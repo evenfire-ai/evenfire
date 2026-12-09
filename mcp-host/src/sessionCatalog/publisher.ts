@@ -30,6 +30,7 @@ import {
   parseIngestResponse,
   parseInvalidBatchError,
   parseStaleEpochError,
+  parseUnknownNonceError,
 } from '@clerum/session-catalog-contract'
 import type {
   CatalogMetaSnapshot,
@@ -48,6 +49,7 @@ import {
   sessionCatalogStaleEpochTotal,
 } from './metrics'
 import { type UnvalidatedCatalogEvent, catalogEventFromOutboxRow } from './outboxEvent'
+import type { SnapshotPageWatermarks } from './rebuilder'
 import { type WireShape, prepareCatalogWire } from './wire'
 
 export const SESSION_CATALOG_EVENTS_PATH = '/api/v1/mcp-host/session-catalog/events'
@@ -85,6 +87,11 @@ export interface SessionCatalogPublisherOptions {
   requestTimeoutMs?: number
   fetchImpl?: SessionCatalogFetch
   now?: () => number
+  /**
+   * The rebuilder's record of the snapshot pages it read, read on every 200.
+   * A getter, not the value: the rebuilder is built after the publisher.
+   */
+  getSnapshotPageWatermarks?: () => SnapshotPageWatermarks | null | undefined
 }
 
 export interface SessionCatalogPublisherState {
@@ -126,6 +133,7 @@ export class SessionCatalogPublisher {
   private readonly requestTimeoutMs: number
   private readonly fetchImpl: SessionCatalogFetch
   private readonly now: () => number
+  private readonly getSnapshotPageWatermarks: () => SnapshotPageWatermarks | null | undefined
 
   private pendingCount = 0
   private pendingSince: number | null = null
@@ -158,6 +166,7 @@ export class SessionCatalogPublisher {
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
     this.fetchImpl = options.fetchImpl ?? (fetch as unknown as SessionCatalogFetch)
     this.now = options.now ?? Date.now
+    this.getSnapshotPageWatermarks = options.getSnapshotPageWatermarks ?? (() => undefined)
   }
 
   start(): void {
@@ -402,7 +411,7 @@ export class SessionCatalogPublisher {
       this.endpointAbsent = false
       return this.onProcessed(batch, events, await readJson(response))
     }
-    if (status === 404) return this.onEndpointAbsent()
+    if (status === 403 || status === 404) return this.onForbiddenOrNotFound(status, response)
     if (status === 409) {
       const stale = parseStaleEpochError(await readJson(response))
       if (stale.ok) return this.onStaleEpoch(batch, stale.currentEpochSeq)
@@ -414,24 +423,28 @@ export class SessionCatalogPublisher {
     if (status === 413 || (await this.isPerEventRejection(status, response))) {
       return this.bisect(batch, events)
     }
-    if (status === 403) {
-      // Every event was checked against this host before it left, so a binding
-      // 403 means the token is bound to another host: no event is at fault.
-      // Bisecting would quarantine the whole outbox; backing off delivers it
-      // as soon as the token is right. No token refresh: a refreshed token
-      // keeps the same host binding, so it would only add a call per cycle.
-      const binding = parseBindingMismatchError(await readJson(response))
-      return this.backoff(
-        'envelope_rejected',
-        binding.ok ? 'catalog_host_binding_mismatch' : 'catalog_envelope_rejected',
-        status
-      )
-    }
     if (status === 400) {
       // Envelope rejection: no event of the batch is at fault, so none is quarantined.
       return this.backoff('envelope_rejected', 'catalog_envelope_rejected', status)
     }
     return this.backoff('unexpected_status', 'catalog_unexpected_status', status)
+  }
+
+  private async onForbiddenOrNotFound(
+    status: 403 | 404,
+    response: { json(): Promise<unknown> }
+  ): Promise<Delivery> {
+    const body = await readJson(response)
+    if (!isCatalogContractError(body)) return this.onEndpointAbsent()
+    if (status === 403 && parseBindingMismatchError(body).ok) {
+      // Every event was checked against this host before it left, so a binding
+      // 403 means the token is bound to another host: no event is at fault.
+      // Bisecting would quarantine the whole outbox; backing off delivers it
+      // as soon as the token is right. No token refresh: a refreshed token
+      // keeps the same host binding, so it would only add a call per cycle.
+      return this.backoff('envelope_rejected', 'catalog_host_binding_mismatch', status)
+    }
+    return this.backoff('envelope_rejected', 'catalog_envelope_rejected', status)
   }
 
   private async isPerEventRejection(
@@ -461,12 +474,23 @@ export class SessionCatalogPublisher {
   ): Promise<Delivery> {
     const parsed = parseIngestResponse(body)
     if (!parsed.ok) return this.backoff('unexpected_status', 'catalog_invalid_ingest_response')
-    // control-api only knows versions this state.db sent in this epoch, all at
-    // most the watermark read with the batch. More means this database lost
-    // commits it had already sent (restore, or a node crash).
-    if (parsed.lastAppliedVersion > batch.watermark) {
+    // What control-api knows of this epoch is what this state.db sent live,
+    // at most the watermark read with some batch, and the snapshot pages this
+    // process read, at most their recorded watermark (a page read after this
+    // batch was read counts too). A page sent by an earlier process on the
+    // same database is at most its durable watermark, so at most this batch's.
+    // More than both means this database lost commits it had already sent
+    // (restore, or a node crash). The bound is never the current watermark:
+    // live writes after a crash would raise it past the lost commits.
+    const pageWatermark =
+      this.getSnapshotPageWatermarks()?.maxPageWatermarkFor(batch.hostEpoch) ?? 0
+    if (parsed.lastAppliedVersion > Math.max(batch.watermark, pageWatermark)) {
       return this.raiseEpoch(epochSeqOf(batch.hostEpoch) + 1, 'applied')
     }
+    // Today control-api processes a whole batch and answers with its last
+    // version, so this filter keeps every event. It stays because the contract
+    // means "processed through": a control-api that processed only a prefix
+    // must not get the rest acked off the outbox.
     const pairs = events
       .filter(entry => entry.row.version <= parsed.appliedThroughVersion)
       .map(entry => ({ sessionId: entry.row.sessionId, version: entry.row.version }))
@@ -576,6 +600,22 @@ function epochSeqOf(hostEpoch: string): number {
   // The batch epoch comes from catalog_meta, which only ever holds a valid one.
   if (!parsed.ok) throw new Error('catalog batch carries an invalid host epoch')
   return parsed.epochSeqNumber
+}
+
+/**
+ * Whether a 403/404 body is one of the catalog contract's errors. Without one
+ * the endpoint is not there: the gateway answers a route it lacks with its
+ * catch-all 403 (an HTML page), and a control-api that predates the route with
+ * a 404. control-api's own 403 on these routes always carries the binding
+ * error, and its auth failures are 401.
+ */
+export function isCatalogContractError(body: unknown): boolean {
+  return (
+    parseBindingMismatchError(body).ok ||
+    parseInvalidBatchError(body).ok ||
+    parseStaleEpochError(body).ok ||
+    parseUnknownNonceError(body).ok
+  )
 }
 
 async function readJson(response: { json(): Promise<unknown> }): Promise<unknown> {

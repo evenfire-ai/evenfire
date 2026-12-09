@@ -13,6 +13,9 @@ import type {
   CatalogOutboxBatch,
   CatalogRebuildBegin,
   CatalogSnapshotPage,
+  ChannelAttachmentInventoryRow,
+  EndObsoleteApprovalSessionResult,
+  InsertChannelAttachmentResult,
   LoadAllPendingApprovalsRow,
   ModelSelectionWriteOutcome,
   PendingApprovalRow,
@@ -20,7 +23,9 @@ import type {
   PersistedSessionMessagePage,
   PersistedSessionSummary,
   ReapedSession,
+  RetainedChannelAttachmentRow,
   SessionRow,
+  SweptChannelAttachmentRef,
   WorkerOp,
 } from './protocol'
 
@@ -79,6 +84,7 @@ interface DeletedSessionRow {
   session_key: string
   started_at: number
   last_activity_at: number | null
+  state: string
 }
 
 function enqueueCatalogDelete(statements: PreparedStatements, row: DeletedSessionRow): void {
@@ -102,7 +108,8 @@ const CATALOG_SNAPSHOT_MAX_LIMIT = 200
 
 function readCatalogMeta(statements: PreparedStatements): CatalogMetaRow {
   const row = statements.catalogMetaRead.get() as CatalogMetaRow | undefined
-  // Migration 020 always inserts the row; its absence is a corrupt state.db.
+  // Migration 022-session-catalog-outbox always inserts the row; its absence is
+  // a corrupt state.db.
   if (!row) throw new Error('catalog_meta row is missing')
   return row
 }
@@ -223,6 +230,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             active_task_id: row.active_task_id ?? null,
             active_trace_context: row.active_trace_context ?? null,
             approval_mode: row.approval_mode ?? 'manual',
+            linked_user_id: row.linked_user_id ?? null,
           })
           enqueueCatalogUpsert(s, row.id)
         })
@@ -238,8 +246,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
-            ended_at: op.endedAt ?? null,
-            end_reason: op.endReason ?? null,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -334,8 +340,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               s.updateSessionState.run({
                 id: sess.id,
                 state: 'idle',
-                ended_at: null,
-                end_reason: null,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -475,8 +479,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               s.updateSessionState.run({
                 id: sess.id,
                 state: 'idle',
-                ended_at: null,
-                end_reason: null,
                 active_task_id: null,
                 active_trace_context: null,
                 clear_active_trace_context: 1,
@@ -717,8 +719,6 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           s.updateSessionState.run({
             id: op.sessionId,
             state: op.state,
-            ended_at: null,
-            end_reason: null,
             active_task_id: op.activeTaskId ?? null,
             active_trace_context: op.activeTraceContext ?? null,
             clear_active_trace_context: op.activeTraceContext === null ? 1 : 0,
@@ -1027,7 +1027,12 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
 
     case 'fts_search': {
       const rows = op.userId
-        ? s.ftsSearchByUser.all({ query: op.query, limit: op.limit, user_id: op.userId })
+        ? s.ftsSearchByUser.all({
+            query: op.query,
+            limit: op.limit,
+            user_id: op.userId,
+            linked_user_id: op.linkedUserId ?? null,
+          })
         : s.ftsSearch.all({ query: op.query, limit: op.limit })
       return rows
     }
@@ -1047,10 +1052,137 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         user_id: op.userId,
         channel_type: op.channelType ?? null,
         since: sinceEpoch,
+        linked_user_id: op.linkedUserId ?? null,
         limit: op.limit,
       })
       return rows
     }
+
+    case 'insert_channel_attachment':
+      return withBusyRetry(() => {
+        const tx = db.transaction(
+          (row: RetainedChannelAttachmentRow): InsertChannelAttachmentResult => {
+            const existing = s.selectChannelAttachmentByIdempotencyKey.get({
+              session_key: row.session_key,
+              linked_user_id: row.linked_user_id,
+              provider_event_id: row.provider_event_id,
+              provider_attachment_id: row.provider_attachment_id,
+            }) as RetainedChannelAttachmentRow | undefined
+            if (existing && existing.status === 'ready' && existing.expires_at > row.created_at) {
+              return { record: existing, deduplicated: true }
+            }
+            const params = {
+              attachment_id: row.attachment_id,
+              session_key: row.session_key,
+              linked_user_id: row.linked_user_id,
+              provider_event_id: row.provider_event_id,
+              provider_attachment_id: row.provider_attachment_id,
+              storage_rel_path: row.storage_rel_path,
+              sha256: row.sha256,
+              byte_length: row.byte_length,
+              file_reference_json: row.file_reference_json,
+              width: row.width ?? null,
+              height: row.height ?? null,
+              visual_valid: row.visual_valid,
+              created_at: row.created_at,
+              expires_at: row.expires_at,
+              status: row.status,
+            }
+            let replacedStorageRelPath: string | undefined
+            if (existing) {
+              if (existing.storage_rel_path !== row.storage_rel_path) {
+                replacedStorageRelPath = existing.storage_rel_path
+              }
+              s.replaceChannelAttachmentByIdempotencyKey.run(params)
+            } else {
+              s.insertChannelAttachment.run(params)
+            }
+            return {
+              record: row,
+              deduplicated: false,
+              ...(replacedStorageRelPath ? { replacedStorageRelPath } : {}),
+            }
+          }
+        )
+        return tx.immediate(op.payload)
+      })
+
+    case 'list_active_channel_attachments': {
+      return s.listActiveChannelAttachments.all({
+        session_key: op.sessionKey,
+        linked_user_id: op.linkedUserId,
+        limit: op.limit,
+        now_epoch: op.nowEpoch,
+      }) as RetainedChannelAttachmentRow[]
+    }
+
+    case 'get_channel_attachment_for_owner': {
+      const row = s.getChannelAttachmentForOwner.get({
+        attachment_id: op.attachmentId,
+        session_key: op.sessionKey,
+        linked_user_id: op.linkedUserId,
+        now_epoch: op.nowEpoch,
+      }) as RetainedChannelAttachmentRow | undefined
+      return row ?? null
+    }
+
+    case 'sweep_expired_channel_attachments': {
+      const limit = op.limit ?? 500
+      if (!Number.isSafeInteger(limit) || limit <= 0) {
+        throw new Error('sweep_expired_channel_attachments: limit must be a positive integer')
+      }
+      return withBusyRetry(() => {
+        const tx = db.transaction((): SweptChannelAttachmentRef[] => {
+          const rows = s.selectExpiredUnpinnedChannelAttachments.all({
+            now_epoch: op.nowEpoch,
+            limit,
+          }) as SweptChannelAttachmentRef[]
+          for (const row of rows) {
+            s.deleteChannelAttachmentById.run(row.attachment_id)
+          }
+          return rows
+        })
+        return tx.immediate()
+      })
+    }
+
+    case 'list_channel_attachment_inventory':
+      return s.listChannelAttachmentInventory.all() as ChannelAttachmentInventoryRow[]
+
+    case 'end_obsolete_approval_session':
+      return withBusyRetry(() => {
+        const tx = db.transaction((): EndObsoleteApprovalSessionResult => {
+          const target = op.sessionId
+            ? (s.selectSessionById.get(op.sessionId) as SessionRow | undefined)
+            : op.sessionKey
+              ? (s.selectSessionBySessionKey.get(op.sessionKey) as SessionRow | undefined)
+              : undefined
+          if (!target) {
+            return { ended: false, sessionId: null }
+          }
+          // A desktop (rpc) session never ends. The active-key index skips
+          // 'ended' rows, so an ended rpc row could sit next to a live one for
+          // the same chat, and its sweep tombstone (a higher catalog version)
+          // would delete the live chat in control-api. Refusing here, at the
+          // only writer of 'ended', keeps that pair from ever existing.
+          // Its pending approvals stay too: the session is live and they are
+          // its state. No caller strands them on disk after dropping them from
+          // memory: the identity reconcile, the only caller, matches tasks by
+          // external medium (telegram/slack/teams), and a desktop task has none.
+          if (target.channel_type === 'rpc') {
+            return { ended: false, sessionId: null, refused: 'rpc_session' }
+          }
+          s.deletePendingApprovalsBySession.run({ session_id: target.id })
+          s.endSessionAtomic.run({
+            id: target.id,
+            ended_at: op.endedAt,
+            end_reason: op.endReason,
+          })
+          enqueueCatalogUpsert(s, target.id)
+          return { ended: true, sessionId: target.id }
+        })
+        return tx.immediate()
+      })
 
     case 'sweep_closed_sessions':
       // SQLite reads LIMIT 0 as "delete nothing" and a negative LIMIT as "no

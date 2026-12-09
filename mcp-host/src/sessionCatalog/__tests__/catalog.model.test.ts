@@ -25,10 +25,10 @@
  * Checked at rest against a trivial reference (the C2 projection computed here
  * straight from `sessions` and `pending_approvals`):
  * - without a restore since the last completed rebuild, once the outbox is
- *   drained: V1/V2/S1 (control-api holds exactly the live rpc sessions, a
+ *   drained: V1/S1 (control-api holds exactly the live rpc sessions, a
  *   quarantined session excepted) and no more quarantines than rejections;
  * - always, after a fresh rebuild: V3 (completed, pageCount = pages sent,
- *   rowCount = rpc sessions) and V1/V2/S1 with no exception. A restore
+ *   rowCount = rpc sessions) and V1/S1 with no exception. A restore
  *   (E17) is only guaranteed to converge through a rebuild (H44 residual).
  * - S2 as content, on every step while no restore happened and always after
  *   the final rebuild: every row control-api holds at version `v` is what the
@@ -37,12 +37,20 @@
  *   version, or labelling a snapshot row with a version below its read, breaks
  *   it. K1.
  *
+ * V2 (a swept rpc session ends as a delete) is not checked: nothing reachable
+ * removes an rpc session. Cancelling an approval leaves no end stamp (migration
+ * 021 cleared the old ones), the end op refuses rpc sessions, and a legacy
+ * ended row writes no delete. Every sweep checks the converse instead: it
+ * keeps every rpc session, a cancelled one included, which V1 then requires in
+ * control-api.
+ *
  * Budget: `SESSION_CATALOG_ORACLE_RUNS` runs (1000 by default) of up to 40
  * commands, about 20 on average; 9–13 s on a laptop. Fewer runs do not reach
  * both restore paths (H33, H34) reliably, and the run fails when they are not
  * reached. `SESSION_CATALOG_ORACLE_SEED` replays a reported failure.
  */
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import Database from 'better-sqlite3'
 import fc from 'fast-check'
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -55,7 +63,13 @@ import {
   validateCatalogEvent,
 } from '@clerum/session-catalog-contract'
 import { type Conversation, ConversationState } from '../../core/types'
-import type { CatalogOutboxBatch, CatalogOutboxRow, WorkerOp } from '../../db/worker/protocol'
+import type {
+  CatalogOutboxBatch,
+  CatalogOutboxRow,
+  CatalogRebuildBegin,
+  CatalogSnapshotPage,
+  WorkerOp,
+} from '../../db/worker/protocol'
 import type { HostLifecycleState } from '../../lifecycle/statelessHeartbeat'
 import { catalogSyncHold } from '../drainGate'
 import { sessionCatalogRegressionTotal } from '../metrics'
@@ -99,7 +113,7 @@ type Action =
         | 'deny'
         | 'cancel'
         | 'approvalMode'
-        | 'endAndSweep'
+        | 'cancelAndSweep'
       i: number
     }
   | { t: 'rename'; i: number; title: string }
@@ -141,7 +155,7 @@ const actionArb: fc.Arbitrary<Action> = fc.oneof(
         'deny' as const,
         'cancel' as const,
         'approvalMode' as const,
-        'endAndSweep' as const
+        'cancelAndSweep' as const
       ),
       i: fc.nat({ max: 7 }),
     }),
@@ -275,8 +289,16 @@ class CatalogSystem {
   private readonly emitted = new Map<string, Map<number, ParsedCatalogEvent>>()
   /** A restore happened: rows of the lost timeline may stay until a rebuild (H44). */
   restored = false
-  /** The watermark of the batch the publisher is posting (one POST in flight). */
+  /** The batch the publisher is posting (one POST in flight): its epoch and watermark. */
+  private batchEpoch = ''
   private batchWatermark = 0
+  /**
+   * Per epoch, the highest watermark of a snapshot page this process read with
+   * rows (each such page is posted, and control-api reports its watermark), and
+   * the epoch the running rebuild rotated to. Process memory: reset on boot.
+   */
+  private pageWatermarkRead = new Map<string, number>()
+  private rebuildEpoch: string | null = null
   private task = 0
 
   constructor(private readonly s: fc.Scheduler) {
@@ -296,6 +318,8 @@ class CatalogSystem {
     this.lastStartPair = new Map()
     this.lastLifecycleSeen = null
     this.pubHoldSince = null
+    this.pageWatermarkRead = new Map()
+    this.rebuildEpoch = null
     const runOp = this.runOpFor(this.h)
     this.publisher = new SessionCatalogPublisher({
       hostRef: HOST,
@@ -341,8 +365,21 @@ class CatalogSystem {
         this.violate(`S9/S10: ack after a ${this.ackForbidden} answer`)
       }
       const result = await h.handle.persistQueue.enqueueSync<T>(op)
-      if (op.kind === 'catalog_outbox_batch' && h === this.h) {
-        this.batchWatermark = (result as CatalogOutboxBatch).watermark
+      if (h === this.h) {
+        if (op.kind === 'catalog_outbox_batch') {
+          this.batchEpoch = (result as CatalogOutboxBatch).hostEpoch
+          this.batchWatermark = (result as CatalogOutboxBatch).watermark
+        } else if (op.kind === 'catalog_rebuild_begin') {
+          this.rebuildEpoch = (result as CatalogRebuildBegin).hostEpoch
+        } else if (op.kind === 'catalog_snapshot_page' && this.rebuildEpoch !== null) {
+          const page = result as CatalogSnapshotPage
+          if (page.rawCount > 0) {
+            this.pageWatermarkRead.set(
+              this.rebuildEpoch,
+              Math.max(this.pageWatermarkRead.get(this.rebuildEpoch) ?? 0, page.watermark)
+            )
+          }
+        }
       }
       return result
     }
@@ -378,8 +415,11 @@ class CatalogSystem {
         .events) {
         if (event.fields.hostRef !== HOST) this.violate('S7: an event bound to another host')
       }
-      // The watermark the publisher read with this batch (its bisection halves share it).
-      const watermark = this.batchWatermark
+      // What control-api may know of the batch's epoch without this database
+      // having lost commits: the batch's watermark (its bisection halves share
+      // it), or a snapshot page of that epoch this process read, even after
+      // the batch.
+      const bound = Math.max(this.batchWatermark, this.pageWatermarkRead.get(this.batchEpoch) ?? 0)
       const override = this.pubResponders.shift()
       const answer = override ? override(body) : this.model.ingest.handle(body)
       this.ackForbidden = null
@@ -388,7 +428,7 @@ class CatalogSystem {
         const reported = (answer.body as { lastAppliedVersion?: number } | undefined)
           ?.lastAppliedVersion
         if (answer.status === 409) this.ackForbidden = 'stale_epoch'
-        else if (answer.status === 200 && reported !== undefined && reported > watermark) {
+        else if (answer.status === 200 && reported !== undefined && reported > bound) {
           this.ackForbidden = 'regression'
         }
       }
@@ -508,7 +548,7 @@ class CatalogSystem {
       case 'deny':
       case 'cancel':
       case 'approvalMode':
-      case 'endAndSweep':
+      case 'cancelAndSweep':
       case 'rename': {
         const target = await this.target(action.i)
         if (!target) break
@@ -655,8 +695,8 @@ class CatalogSystem {
           'route'
         )
         break
-      case 'endAndSweep':
-        // The only way a desktop session ends: cancelled while awaiting.
+      case 'cancelAndSweep':
+        // A cancel returns the session to idle, live: the sweep must keep it.
         if (conv.state === ConversationState.Idle) {
           await manager.startTurn(conv, 'go', `task-${(this.task += 1)}`)
           await manager.suspendForApproval(conv, approvalFor(`req-${(this.task += 1)}`))
@@ -670,12 +710,22 @@ class CatalogSystem {
     }
   }
 
+  private rpcIds(): string[] {
+    return (
+      this.h.db
+        .prepare("SELECT id FROM sessions WHERE channel_type = 'rpc' ORDER BY id")
+        .all() as Array<{ id: string }>
+    ).map(r => r.id)
+  }
+
   private async sweep(): Promise<void> {
+    const before = this.rpcIds()
     await this.h.handle.persistQueue.enqueueSync({
       kind: 'sweep_expired',
       nowEpoch: Date.now() / 1000 + 30 * 24 * 3600,
       ttlSeconds: 1,
     })
+    expect(this.rpcIds(), 'a sweep removed an rpc session').toEqual(before)
   }
 
   /** Kills the process at rest (memory gone, file kept), optionally restoring the backup. */
@@ -684,23 +734,33 @@ class CatalogSystem {
     await this.publisher.stop({ timeoutMs: 0 })
     await this.rebuilder.stop({ timeoutMs: 0 })
     await this.h.shutdown()
+    let restoredWatermark: number | null = null
     if (restore) {
       copyFileSync(this.backupPath, this.dbPath)
       for (const suffix of ['-wal', '-shm']) rmSync(`${this.dbPath}${suffix}`, { force: true })
+      // Read before boot: its cold-start reapers already emit on the restored
+      // timeline, and a version they take must not count as the backup's.
+      const file = new Database(this.dbPath, { readonly: true })
+      try {
+        restoredWatermark =
+          (
+            file.prepare('SELECT next_version FROM catalog_meta WHERE id = 1').get() as {
+              next_version: number
+            }
+          ).next_version - 1
+      } finally {
+        file.close()
+      }
     }
     await this.boot()
-    if (restore) {
+    if (restoredWatermark !== null) {
       // Versions above the backup's watermark belong to the lost timeline:
       // the restored state.db assigns them again to other states.
       this.restored = true
-      const watermark =
-        (
-          this.h.db.prepare('SELECT next_version FROM catalog_meta WHERE id = 1').get() as {
-            next_version: number
-          }
-        ).next_version - 1
       for (const history of this.emitted.values()) {
-        for (const version of [...history.keys()]) if (version > watermark) history.delete(version)
+        for (const version of [...history.keys()]) {
+          if (version > restoredWatermark) history.delete(version)
+        }
       }
     }
   }
@@ -802,7 +862,7 @@ class CatalogSystem {
   }
 
   /**
-   * V1/V2/S1/S12: the live rows of control-api are exactly the rpc sessions'
+   * V1/S1/S12: the live rows of control-api are exactly the rpc sessions'
    * projection. Returns how many of them carry a pendingConnect.
    */
   async expectCatalogMatchesSessions(except: Set<string>): Promise<number> {
@@ -845,7 +905,6 @@ class CatalogSystem {
     const held: Record<string, unknown> = {}
     for (const [key, row] of this.model.ingest.rows) {
       if (row.deleted || excepted.has(key)) continue
-      // A swept session that was quarantined is excepted too (its delete may sit there).
       const e = row.event
       held[key] = {
         hostRef: e.hostRef,
@@ -866,10 +925,6 @@ class CatalogSystem {
     for (const key of Object.keys(held)) {
       expect(key.split(':')[1]?.startsWith('chan-'), 'S1: no channel session').toBe(false)
     }
-    if (except.size > 0) {
-      // A quarantined delete leaves its session live in control-api until it goes out.
-      for (const key of Object.keys(held)) if (!(key in expected)) delete held[key]
-    }
     expect(held).toEqual(expected)
     return Object.values(held).filter(row => (row as { pendingConnect: unknown }).pendingConnect)
       .length
@@ -882,6 +937,12 @@ class CatalogSystem {
     rmSync(this.dir, { recursive: true, force: true })
   }
 }
+
+const CONNECT_AT_REST: readonly Action[] = [
+  { t: 'open', user: 0, chat: 0, rpc: true },
+  { t: 'start', i: 0 },
+  { t: 'suspendConnect', i: 0 },
+]
 
 class Step implements fc.AsyncCommand<Reference, CatalogSystem> {
   constructor(readonly action: Action) {}
@@ -1007,6 +1068,16 @@ describe('session catalog A6 oracle', () => {
       ),
       {
         numRuns: RUNS,
+        // A pendingConnect left at rest needs a connect suspension that no
+        // later step resolves, which random runs reach only now and then; the
+        // example reaches it in every run so the S12 coverage check below is
+        // deterministic while the random runs keep exploring.
+        examples: [
+          [
+            fc.sample(fc.scheduler(), { seed: 1, numRuns: 1 })[0]!,
+            CONNECT_AT_REST.map(action => new Step(action)),
+          ],
+        ],
         // Replays a reported failure: SESSION_CATALOG_ORACLE_SEED=<seed>.
         ...(process.env.SESSION_CATALOG_ORACLE_SEED
           ? { seed: Number(process.env.SESSION_CATALOG_ORACLE_SEED) }

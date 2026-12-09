@@ -15,6 +15,9 @@
  */
 import { Counter, Gauge, Histogram } from 'prom-client'
 import type {
+  ChannelAttachmentInventoryRow,
+  EndObsoleteApprovalSessionResult,
+  InsertChannelAttachmentResult,
   LoadAllPendingApprovalsRow,
   ModelSelectionWriteOutcome,
   PendingApprovalRow,
@@ -22,7 +25,9 @@ import type {
   PersistedSessionMessagePage,
   PersistedSessionSummary,
   ReapedSession,
+  RetainedChannelAttachmentRow,
   SessionRow,
+  SweptChannelAttachmentRef,
 } from '../../../db/worker/protocol'
 import { logger } from '../../../logger'
 import { parseSessionKey } from '../../../session/types'
@@ -716,6 +721,7 @@ export class SqliteConversationStore implements ConversationStore {
       active_task_id: conv.activeTaskId ?? null,
       active_trace_context: conv.traceContext ? JSON.stringify(conv.traceContext) : null,
       approval_mode: opts.approvalMode ?? 'manual',
+      linked_user_id: opts.linkedUserId ?? conv.linked_user_id ?? null,
     }
     this.persistQueue.enqueueAsync(sessionKey, {
       kind: 'insert_session',
@@ -731,7 +737,7 @@ export class SqliteConversationStore implements ConversationStore {
    * the replay anchor, and a torn start (message without `active_task_id`, or
    * vice versa) is impossible by construction.
    */
-  async persistTurnStart(conv: Conversation, userInput: string): Promise<void> {
+  async persistTurnStart(conv: Conversation, userInput: string, autoTitle?: string): Promise<void> {
     const sessionKey = this.sessionKeyById.get(conv.id)
     if (!sessionKey) return
     this.reconcilePinning(sessionKey, conv)
@@ -762,10 +768,11 @@ export class SqliteConversationStore implements ConversationStore {
         // D.1 — mirror the in-RAM activeTaskId (set by startTurn) to the column.
         activeTaskId: conv.activeTaskId ?? null,
         activeTraceContext: conv.traceContext ? JSON.stringify(conv.traceContext) : null,
-        // Auto-title (spec 15): materialize only on turn 1, gated on the durable
-        // `turnNumber` (not `turns.length`, which is RAM-fragile). The dispatcher
-        // runs a COALESCE write so a retried turn 1 is idempotent.
-        title: turnNumber === 1 ? (conv.title ?? undefined) : undefined,
+        // Auto-title (spec 15 / #1640 R32): materialize on turn 1 OR on the
+        // first subsequent non-empty user text turn when `title` was skipped
+        // (e.g. attachment-only turn 1). The dispatcher runs COALESCE so an
+        // already-persisted title or rename is never overwritten.
+        title: autoTitle ?? (turnNumber === 1 ? (conv.title ?? undefined) : undefined),
       },
       sessionKey
     )
@@ -1147,8 +1154,9 @@ export class SqliteConversationStore implements ConversationStore {
           kind: 'update_session_state',
           sessionId: conv.id,
           state: conv.state,
-          endedAt: decision === 'cancel' ? Date.now() / 1000 : undefined,
-          endReason: decision === 'cancel' ? 'cancelled' : undefined,
+          // No end stamp: no decision ends the session (approve resumes it, deny
+          // and cancel return it to idle), and the retention sweep deletes any
+          // session that carries one (#1700).
           // D.1 — approve resumes the SAME task (→ Processing): preserve.
           // deny/cancel are terminal (→ Idle): clear the in-flight task.
           activeTaskId: decision === 'approve' ? undefined : null,
@@ -1203,6 +1211,123 @@ export class SqliteConversationStore implements ConversationStore {
           'Failed to consume a pending approval after its decision write failed'
         )
       })
+  }
+
+  async insertChannelAttachment(
+    row: RetainedChannelAttachmentRow
+  ): Promise<InsertChannelAttachmentResult> {
+    return this.persistQueue.enqueueSync<InsertChannelAttachmentResult>(
+      {
+        kind: 'insert_channel_attachment',
+        payload: row,
+      },
+      row.session_key
+    )
+  }
+
+  async listActiveChannelAttachments(
+    sessionKey: string,
+    linkedUserId: string,
+    limit: number,
+    nowEpoch: number = Date.now() / 1000
+  ): Promise<RetainedChannelAttachmentRow[]> {
+    return this.persistQueue.enqueueSync<RetainedChannelAttachmentRow[]>(
+      {
+        kind: 'list_active_channel_attachments',
+        sessionKey,
+        linkedUserId,
+        limit,
+        nowEpoch,
+      },
+      sessionKey
+    )
+  }
+
+  async getChannelAttachmentForOwner(
+    attachmentId: string,
+    sessionKey: string,
+    linkedUserId: string,
+    nowEpoch: number = Date.now() / 1000
+  ): Promise<RetainedChannelAttachmentRow | null> {
+    return this.persistQueue.enqueueSync<RetainedChannelAttachmentRow | null>(
+      {
+        kind: 'get_channel_attachment_for_owner',
+        attachmentId,
+        sessionKey,
+        linkedUserId,
+        nowEpoch,
+      },
+      sessionKey
+    )
+  }
+
+  async sweepExpiredChannelAttachments(
+    nowEpoch: number = Date.now() / 1000,
+    limit?: number
+  ): Promise<SweptChannelAttachmentRef[]> {
+    return this.persistQueue.enqueueSync<SweptChannelAttachmentRef[]>({
+      kind: 'sweep_expired_channel_attachments',
+      nowEpoch,
+      ...(limit !== undefined ? { limit } : {}),
+    })
+  }
+
+  async listChannelAttachmentInventory(): Promise<ChannelAttachmentInventoryRow[]> {
+    return this.persistQueue.enqueueSync<ChannelAttachmentInventoryRow[]>({
+      kind: 'list_channel_attachment_inventory',
+    })
+  }
+
+  async endObsoleteApprovalSession(params: {
+    sessionId?: string
+    sessionKey?: string
+    endReason: string
+    endedAt?: number
+  }): Promise<EndObsoleteApprovalSessionResult> {
+    const resolvedKey =
+      params.sessionKey ??
+      (params.sessionId ? this.sessionKeyById.get(params.sessionId) : undefined)
+    const result = await this.persistQueue.enqueueSync<EndObsoleteApprovalSessionResult>(
+      {
+        kind: 'end_obsolete_approval_session',
+        ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+        ...(params.sessionKey !== undefined ? { sessionKey: params.sessionKey } : {}),
+        endReason: params.endReason,
+        endedAt: params.endedAt ?? Date.now() / 1000,
+      },
+      resolvedKey
+    )
+    if (result.refused) {
+      // The session is still live on disk, so the cache keeps serving it.
+      // The session key carries user and channel ids, so only the id is logged.
+      const conversationId =
+        params.sessionId ?? (resolvedKey ? this.cache.get(resolvedKey)?.id : undefined)
+      logger.warn(
+        { conversationId, endReason: params.endReason, refused: result.refused },
+        'Refused to end a session that may not end'
+      )
+      return result
+    }
+    const evictedId = result.sessionId ?? params.sessionId
+    if (resolvedKey) {
+      const cached = this.cache.get(resolvedKey)
+      if (!cached || !evictedId || cached.id === evictedId) {
+        this.cache.delete(resolvedKey)
+      }
+    }
+    if (evictedId) {
+      const mappedKey = this.sessionKeyById.get(evictedId)
+      if (mappedKey) {
+        const cached = this.cache.get(mappedKey)
+        if (!cached || cached.id === evictedId) {
+          this.cache.delete(mappedKey)
+        }
+      }
+      this.ordinals.delete(evictedId)
+      this.sessionKeyById.delete(evictedId)
+    }
+    pinnedCountGauge?.set(this.cache.pinnedCount())
+    return result
   }
 
   async shutdown(): Promise<void> {

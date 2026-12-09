@@ -294,8 +294,10 @@ describe('AppService.hideCatalogSessions', () => {
   })
 
   it.each([
-    ['count_exceeds_batch', { hidden: 3, rejected: [] }],
-    ['count_exceeds_batch', { hidden: 2, rejected: [{ index: 0, code: 'hidden_limit' as const }] }],
+    ['count_mismatch', { hidden: 3, rejected: [] }],
+    ['count_mismatch', { hidden: 2, rejected: [{ index: 0, code: 'hidden_limit' as const }] }],
+    ['count_mismatch', { hidden: 0, rejected: [] }],
+    ['count_mismatch', { hidden: 0, rejected: [{ index: 1, code: 'hidden_limit' as const }] }],
     [
       'rejected_duplicate',
       {

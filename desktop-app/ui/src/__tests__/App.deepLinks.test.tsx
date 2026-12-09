@@ -1140,9 +1140,12 @@ describe('App deep-link orchestration', () => {
       })
     )
 
+    // A shortcut on the agent already selected reveals its blank chat without
+    // waking the host: only a click on the tab is a choice to wake it.
     act(() => emitCommand?.('composer.focus'))
     expect(currentController.handleSelectChatAgent).toHaveBeenLastCalledWith('alpha', {
       selectLatest: false,
+      wake: false,
     })
   })
 

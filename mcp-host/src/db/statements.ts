@@ -59,6 +59,18 @@ export interface PreparedStatements {
   /** T3.1 — deletes up to `@limit` sessions closed before the cutoff. */
   sweepClosedSessionsEmpty: Statement
 
+  /** Migration 020 — channel attachments & atomic session ending. */
+  insertChannelAttachment: Statement
+  selectChannelAttachmentByIdempotencyKey: Statement
+  replaceChannelAttachmentByIdempotencyKey: Statement
+  listActiveChannelAttachments: Statement
+  getChannelAttachmentForOwner: Statement
+  selectExpiredUnpinnedChannelAttachments: Statement
+  deleteChannelAttachmentById: Statement
+  listChannelAttachmentInventory: Statement
+  selectSessionById: Statement
+  endSessionAtomic: Statement
+
   integrityCheck: Statement
 
   /** Emission (same transaction as the change): one coalesced row per `rpc` session. */
@@ -77,12 +89,19 @@ export interface PreparedStatements {
 }
 
 /**
- * Which `sessions` rows feed the catalog: desktop (`rpc`) sessions with an owner
- * and a chat. Channel and cron sessions never leave the host.
+ * Which `sessions` rows feed the catalog: live desktop (`rpc`) sessions with an
+ * owner and a chat. Channel and cron sessions never leave the host.
+ *
+ * An `ended` rpc row only exists in a state.db written before the end op
+ * refused rpc sessions. The active-key index skips it, so its chat may hold a
+ * live session too; publishing both would put two rows of one chat in the same
+ * snapshot page, under one watermark, and control-api would keep whichever it
+ * applied last.
  */
 const CATALOG_SESSION_FILTER_SQL = `s.channel_type = 'rpc'
          AND s.user_id IS NOT NULL
-         AND s.thread_id IS NOT NULL`
+         AND s.thread_id IS NOT NULL
+         AND s.state != 'ended'`
 
 /**
  * Post-commit projection of one `sessions` row (alias `s`) into the catalog
@@ -165,7 +184,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
         cache_tokens_reported,
         title, state, active_task_id, active_trace_context,
-        approval_mode
+        approval_mode, linked_user_id
       ) VALUES (
         @id, @session_key, @source, @user_id, @team_id,
         @channel_type, @channel_id, @thread_id,
@@ -175,24 +194,24 @@ export function prepareStatements(db: Database): PreparedStatements {
         @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens,
         @cache_tokens_reported,
         @title, @state, @active_task_id, @active_trace_context,
-        @approval_mode
+        @approval_mode, @linked_user_id
       )
       ON CONFLICT(id) DO UPDATE SET
         state = excluded.state,
         ended_at = excluded.ended_at,
         end_reason = excluded.end_reason
+       WHERE sessions.state != 'ended'
     `),
     updateSessionState: db.prepare(`
       UPDATE sessions
          SET state = @state,
-             ended_at = COALESCE(@ended_at, ended_at),
-             end_reason = COALESCE(@end_reason, end_reason),
              active_task_id = COALESCE(@active_task_id, active_task_id),
              active_trace_context = CASE
                WHEN @clear_active_trace_context = 1 THEN NULL
                ELSE COALESCE(@active_trace_context, active_trace_context)
              END
        WHERE id = @id
+         AND state != 'ended'
     `),
     updateSessionDeniedTools: db.prepare(`
       UPDATE sessions
@@ -382,16 +401,17 @@ export function prepareStatements(db: Database): PreparedStatements {
        WHERE id = @id
     `),
     selectSessionBySessionKey: db.prepare(`
-      SELECT * FROM sessions WHERE session_key = ?
+      SELECT * FROM sessions WHERE session_key = ? AND state != 'ended'
     `),
     selectSessionsByPrefix: db.prepare(`
-      SELECT * FROM sessions WHERE session_key LIKE ? ORDER BY started_at DESC
+      SELECT * FROM sessions WHERE session_key LIKE ? AND state != 'ended' ORDER BY started_at DESC
     `),
     selectSessionSummariesByPrefix: db.prepare(`
       WITH scoped_sessions AS (
         SELECT *
          FROM sessions
          WHERE user_id = @user_id
+           AND state != 'ended'
            AND session_key >= @prefix_start
            AND session_key < @prefix_end
            AND (
@@ -592,7 +612,7 @@ export function prepareStatements(db: Database): PreparedStatements {
        WHERE ended_at IS NOT NULL
          AND ended_at < ?
       RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
-                started_at, last_activity_at
+                started_at, last_activity_at, state
     `),
 
     ftsSearch: db.prepare(`
@@ -616,6 +636,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         JOIN sessions s ON s.id = m.session_id
        WHERE messages_fts MATCH @query
          AND s.user_id = @user_id
+         AND (@linked_user_id IS NULL OR s.linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
        ORDER BY rank
        LIMIT @limit
     `),
@@ -637,6 +658,7 @@ export function prepareStatements(db: Database): PreparedStatements {
         AND s.user_id = @user_id
         AND (@channel_type IS NULL OR s.channel_type = @channel_type)
         AND (@since IS NULL OR m.timestamp >= @since)
+        AND (@linked_user_id IS NULL OR s.linked_user_id IS NULL OR s.linked_user_id = @linked_user_id)
       ORDER BY rank
       LIMIT @limit
     `),
@@ -666,7 +688,151 @@ export function prepareStatements(db: Database): PreparedStatements {
             AND ended_at < @cutoff
           LIMIT @limit)
       RETURNING id, channel_type, channel_id, user_id, thread_id, session_key,
-                started_at, last_activity_at
+                started_at, last_activity_at, state
+    `),
+    insertChannelAttachment: db.prepare(`
+      INSERT INTO conversation_attachments (
+        attachment_id, session_key, linked_user_id,
+        provider_event_id, provider_attachment_id,
+        storage_rel_path, sha256, byte_length, file_reference_json,
+        width, height, visual_valid,
+        created_at, expires_at, status
+      ) VALUES (
+        @attachment_id, @session_key, @linked_user_id,
+        @provider_event_id, @provider_attachment_id,
+        @storage_rel_path, @sha256, @byte_length, @file_reference_json,
+        @width, @height, @visual_valid,
+        @created_at, @expires_at, @status
+      )
+    `),
+    selectChannelAttachmentByIdempotencyKey: db.prepare(`
+      SELECT *
+        FROM conversation_attachments
+       WHERE session_key = @session_key
+         AND linked_user_id = @linked_user_id
+         AND provider_event_id = @provider_event_id
+         AND provider_attachment_id = @provider_attachment_id
+    `),
+    replaceChannelAttachmentByIdempotencyKey: db.prepare(`
+      UPDATE conversation_attachments
+         SET attachment_id = @attachment_id,
+             storage_rel_path = @storage_rel_path,
+             sha256 = @sha256,
+             byte_length = @byte_length,
+             file_reference_json = @file_reference_json,
+             width = @width,
+             height = @height,
+             visual_valid = @visual_valid,
+             created_at = @created_at,
+             expires_at = @expires_at,
+             status = @status
+       WHERE session_key = @session_key
+         AND linked_user_id = @linked_user_id
+         AND provider_event_id = @provider_event_id
+         AND provider_attachment_id = @provider_attachment_id
+    `),
+    // X113: in the three pin statements below, `s.state != 'ended'` in the
+    // direct sessions subquery is implied by the IN list but lets SQLite use the
+    // partial index idx_sessions_active_session_key instead of scanning sessions.
+    // X402: listActiveChannelAttachments returns only the newest @limit rows,
+    // newest first; hydrateActiveChannelAttachments restores ascending order.
+    listActiveChannelAttachments: db.prepare(`
+      SELECT ca.*
+        FROM conversation_attachments ca
+       WHERE ca.session_key = @session_key
+         AND ca.linked_user_id = @linked_user_id
+         AND ca.status = 'ready'
+         AND (
+           @now_epoch <= ca.expires_at
+           OR EXISTS (
+             SELECT 1
+               FROM sessions s
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+                AND s.state IN ('processing', 'awaiting_approval')
+           )
+           OR EXISTS (
+             SELECT 1
+               FROM pending_approvals pa
+               JOIN sessions s ON s.id = pa.session_id
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+           )
+         )
+       ORDER BY ca.created_at DESC, ca.attachment_id DESC
+       LIMIT @limit
+    `),
+    getChannelAttachmentForOwner: db.prepare(`
+      SELECT ca.*
+        FROM conversation_attachments ca
+       WHERE ca.attachment_id = @attachment_id
+         AND ca.session_key = @session_key
+         AND ca.linked_user_id = @linked_user_id
+         AND ca.status = 'ready'
+         AND (
+           @now_epoch <= ca.expires_at
+           OR EXISTS (
+             SELECT 1
+               FROM sessions s
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+                AND s.state IN ('processing', 'awaiting_approval')
+           )
+           OR EXISTS (
+             SELECT 1
+               FROM pending_approvals pa
+               JOIN sessions s ON s.id = pa.session_id
+              WHERE s.session_key = ca.session_key
+                AND s.state != 'ended'
+           )
+         )
+       LIMIT 1
+    `),
+    selectExpiredUnpinnedChannelAttachments: db.prepare(`
+      SELECT ca.attachment_id, ca.storage_rel_path
+        FROM conversation_attachments ca
+       WHERE (
+           (ca.status IN ('ready', 'expired') AND ca.expires_at < @now_epoch)
+           OR ca.status = 'deleted'
+         )
+         AND NOT EXISTS (
+           SELECT 1
+             FROM sessions s
+            WHERE s.session_key = ca.session_key
+              AND s.state != 'ended'
+              AND s.state IN ('processing', 'awaiting_approval')
+         )
+         AND NOT EXISTS (
+           SELECT 1
+             FROM pending_approvals pa
+             JOIN sessions s ON s.id = pa.session_id
+            WHERE s.session_key = ca.session_key
+              AND s.state != 'ended'
+         )
+       ORDER BY ca.expires_at ASC
+       LIMIT @limit
+    `),
+    deleteChannelAttachmentById: db.prepare(`
+      DELETE FROM conversation_attachments WHERE attachment_id = ?
+    `),
+    // X703: every row, with no expiry or status filter. A row keeps its blob
+    // until the sweep deletes the row, so the store's boot inventory counts
+    // every row whose blob is on disk.
+    listChannelAttachmentInventory: db.prepare(`
+      SELECT storage_rel_path, linked_user_id, byte_length
+       FROM conversation_attachments
+    `),
+    selectSessionById: db.prepare(`
+      SELECT * FROM sessions WHERE id = ?
+    `),
+    endSessionAtomic: db.prepare(`
+      UPDATE sessions
+         SET state = 'ended',
+             ended_at = @ended_at,
+             end_reason = @end_reason,
+             active_task_id = NULL,
+             active_trace_context = NULL
+       WHERE id = @id
     `),
     integrityCheck: db.prepare(`PRAGMA integrity_check`),
 
@@ -685,6 +851,9 @@ export function prepareStatements(db: Database): PreparedStatements {
     `),
     // The session row is already gone, so the projection comes from the
     // RETURNING values. A tombstone needs both timestamps (NOT NULL downstream).
+    // An ended row was never published (CATALOG_SESSION_FILTER_SQL), and its
+    // tombstone, keyed by user and chat downstream, could only delete the live
+    // session of the same chat: it writes nothing.
     catalogDelete: db.prepare(`
       INSERT INTO session_catalog_outbox
         (session_id, version, kind, payload, enqueued_at, quarantined_at)
@@ -703,6 +872,7 @@ export function prepareStatements(db: Database): PreparedStatements {
          AND @channel_type = 'rpc'
          AND @user_id IS NOT NULL
          AND @thread_id IS NOT NULL
+         AND @state != 'ended'
       ${CATALOG_OUTBOX_ON_CONFLICT_SQL}
     `),
     catalogBumpVersion: db.prepare(`

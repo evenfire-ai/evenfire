@@ -392,6 +392,18 @@ describe('hostWakeStore', () => {
       expect(h.store.hostWakePhase(HOST)).toBe('failed')
     })
 
+    it('a re-emission answered not-stateless clears the wake: the host shows idle and the deadline never fires', async () => {
+      h = makeStore()
+      await h.store.requestWake(HOST, { reason: 'intent' })
+      h.wakeHost.mockResolvedValueOnce(answer('not-stateless'))
+      await advance(WAKE_REEMIT_AFTER_MS)
+      expect(h.wakeHost).toHaveBeenLastCalledWith(HOST, { fresh: true })
+      expect(h.store.hostWakePhase(HOST)).toBe('idle')
+      await advance(WAKE_DEADLINE_MS)
+      expect(h.getHostStatus).not.toHaveBeenCalled()
+      expect(h.store.hostWakePhase(HOST)).toBe('idle')
+    })
+
     it('no re-emission when the host already answered', async () => {
       h = makeStore()
       await h.store.requestWake(HOST, { reason: 'intent' })

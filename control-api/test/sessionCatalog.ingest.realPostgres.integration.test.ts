@@ -235,6 +235,34 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
     expect(await listed(hostRef)).toEqual([{ chatId: 'kept', turnCount: 3 }])
   })
 
+  // The same guard as S-10 seen from the other side: a new key whose version
+  // is at or below the watermark is indistinguishable from a late duplicate
+  // of a removed row, so it is dropped as processed and only the next rebuild
+  // brings it back. Reordering converges only because the publisher sends one
+  // batch at a time in ascending version order.
+  it('S-10b: a new session in a batch at or below the watermark is dropped as processed', async () => {
+    const hostRef = newHostRef()
+    const epoch = `${dbId()}.1`
+    expect(
+      (await send(hostRef, epoch, [upsertEvent(5, session({ userId, hostRef, chatId: 'old' }))]))
+        .status
+    ).toBe(200)
+
+    let res!: Awaited<ReturnType<typeof send>>
+    const deltas = await counterDeltas(
+      { ignoredProcessed: [sessionCatalogIngestEventsTotal, { result: 'ignored_processed' }] },
+      async () => {
+        res = await send(hostRef, epoch, [
+          upsertEvent(2, session({ userId, hostRef, chatId: 'new' })),
+        ])
+      }
+    )
+    expect(deltas).toEqual({ ignoredProcessed: 1 })
+    expect(res.status).toBe(200)
+    expect(ok(res.body)).toEqual({ appliedThroughVersion: 2, lastAppliedVersion: 5 })
+    expect(await listed(hostRef)).toEqual([{ chatId: 'old', turnCount: 1 }])
+  })
+
   it('S-11 (H11): a new epoch is adopted, resets the watermark and applies over older rows', async () => {
     const hostRef = newHostRef()
     const first = `${dbId()}.4`

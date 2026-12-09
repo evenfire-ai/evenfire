@@ -151,13 +151,18 @@ export function fakeCatalogFetch(model: ControlApiModel): FakeCatalogFetch {
         if (answer === 'network') throw new TypeError('fetch failed')
         const response = answer ?? model.handle(init.body)
         await fake.beforeRespond?.(init.body)
-        return { status: response.status, json: async () => response.body }
+        return { status: response.status, json: async () => bodyAsFetchReadsIt(response.body) }
       } finally {
         inFlight -= 1
       }
     },
   }
   return fake
+}
+
+/** A string body is raw text, parsed as `fetch` would: an HTML page throws. */
+export function bodyAsFetchReadsIt(body: unknown): unknown {
+  return typeof body === 'string' ? JSON.parse(body) : body
 }
 
 /** Versions of every event of one POST body, in order. */

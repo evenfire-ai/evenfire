@@ -2414,7 +2414,11 @@ describeRealPostgres('P-1 session catalog oracle on real PostgreSQL', () => {
           // Shrinking replays whole runs against PostgreSQL: mutation runs and
           // CI only need the red, and a stuck run fails instead of hanging.
           endOnFailure: process.env.SESSION_CATALOG_MODEL_NO_SHRINK === '1' || !!process.env.CI,
-          interruptAfterTimeLimit: Math.max(120_000, RUNS * 3_000),
+          // A run takes under 1 s on an idle PostgreSQL and near 5 s on a
+          // loaded one (a CI shard shares its database), so 8 s per run keeps
+          // a stuck run a failure without failing a healthy one under load.
+          // RUNS stays at 40 so the coverage check below also runs in CI.
+          interruptAfterTimeLimit: Math.max(120_000, RUNS * 8_000),
           markInterruptAsFailure: true,
         }
       )

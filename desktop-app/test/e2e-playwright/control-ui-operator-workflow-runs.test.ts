@@ -441,7 +441,9 @@ async function loginControlUi(page: Page): Promise<void> {
   await expect(page.getByRole('link', { name: 'Plugins' })).toBeVisible({
     timeout: 30_000,
   })
-  await expect(page.getByRole('button', { name: 'Log out' })).toBeVisible({
+  await expect(
+    page.locator('.cu-sidebar__footer').getByRole('button', { name: 'Settings', exact: true })
+  ).toBeVisible({
     timeout: 30_000,
   })
   await dismissControlUiAccountAlert(page)
@@ -742,7 +744,11 @@ test.describe.serial('Control UI operator workflow runs and Desktop approval bou
       {}
 
     for (const theme of ['dark', 'light'] as const) {
-      await page.getByRole('link', { name: 'Settings', exact: true }).click()
+      await page
+        .locator('.cu-sidebar__footer')
+        .getByRole('button', { name: 'Settings', exact: true })
+        .click()
+      await page.getByRole('menuitem', { name: 'Settings', exact: true }).click()
       const radio = page.getByRole('radio', {
         name: new RegExp(`^${theme === 'dark' ? 'Dark' : 'Light'}`),
       })

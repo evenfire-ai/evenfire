@@ -54,6 +54,8 @@ import {
   stopRegistryPullSecretReconcileCron,
 } from './services/registryPullSecretReconcileCron.js'
 import { countHostsNeedingRebuild } from './services/sessionCatalog/readService.js'
+import { warnIfSessionCatalogTitlesUnavailable } from './services/sessionCatalog/titleCrypto.js'
+import { runSlackSharedWorkspaceStartupCheck } from './services/slackSharedWorkspaceCheck.js'
 import {
   reconcileSubscriptionCatalogsFromEnv,
   startSubscriptionCatalogSyncCron,
@@ -162,6 +164,7 @@ async function main(): Promise<void> {
   ensureStartupActive()
   logger.info({ event: 'control_api_database_ready' }, 'Database schema ready')
   setSessionCatalogNeedsRebuildSource(() => countHostsNeedingRebuild(pool))
+  warnIfSessionCatalogTitlesUnavailable(rootLogger.child({ module: 'session-catalog' }))
   await bootstrapConfiguredPr2Readiness()
   ensureStartupActive()
   const userAccessPolicy = await resolveEffectiveUserAccessPolicy()
@@ -399,6 +402,11 @@ async function main(): Promise<void> {
   ensureStartupActive()
   stopPr2RuntimeEvidence = startControlApiPr2RuntimeEvidence()
   logger.info({ event: 'control_api_running' }, 'Control API running')
+
+  // Report Slack channels that share a workspace without all replying only when
+  // mentioned. Log only, and not awaited: it calls Slack once per channel and
+  // must not hold up the listener. It never rejects.
+  void runSlackSharedWorkspaceStartupCheck(gateway)
 
   // Hosted member-registration self-enrollment (spec §8.4): degrade, never
   // block. Fire-and-forget, and only AFTER the listener is up — the liveness

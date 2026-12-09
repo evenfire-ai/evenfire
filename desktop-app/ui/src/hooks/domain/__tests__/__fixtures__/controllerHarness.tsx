@@ -1,6 +1,8 @@
-import { type ReactNode, useLayoutEffect } from 'react'
+import { type ReactNode, Suspense, useLayoutEffect } from 'react'
 import { expect, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
+import type { TaskTracker } from '@contexts/AgentTaskTrackerContext'
+import { useAgentTaskTracker } from '@contexts/AgentTaskTrackerContext'
 import { act, renderHook, waitFor } from '@testing-library/react'
 import type { HostAuthorityHoldKind } from '../../../../lib/hostAuthorityStore'
 import type { Tone } from '../../../../uiTypes'
@@ -16,6 +18,7 @@ export interface RenderControllerResult {
   >['result']
   rerender: (props?: Partial<ControllerParams>) => void
   unmount: () => void
+  tracker: TaskTracker
   params: Partial<ControllerParams>
   /**
    * The mount's Host authority, from the production store factory. Only
@@ -40,6 +43,8 @@ export interface RenderControllerResult {
 }
 
 export interface RenderControllerOptions {
+  /** Catch a test's intentional render suspension without replacing the hook. */
+  suspenseBoundary?: boolean
   /** Observe committed controller state before its passive effects synchronize refs. */
   onLayoutCommit?: (controller: ReturnType<typeof useAgentChatController>) => void
   /** Called with the controller's return value on every render, for frame-level assertions. */
@@ -94,6 +99,7 @@ export function renderController(
   }
 
   let authority: HarnessHostAuthority | null = null
+  let taskTracker: TaskTracker | undefined
   const currentAuthority = (): HarnessHostAuthority => {
     if (!authority) throw new Error('controller is not mounted')
     return authority
@@ -115,6 +121,7 @@ export function renderController(
         hostAuthorityRevision: hostAuthority.revision,
         ...p,
       } as ControllerParams)
+      taskTracker = useAgentTaskTracker()
       options.onRender?.(controller)
       useLayoutEffect(() => {
         options.onLayoutCommit?.(controller)
@@ -130,7 +137,9 @@ export function renderController(
       initialProps: params,
       reactStrictMode: options.reactStrictMode,
       wrapper: ({ children }: { children: ReactNode }) => (
-        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
+        <AgentTaskTrackerProvider>
+          {options.suspenseBoundary ? <Suspense fallback={null}>{children}</Suspense> : children}
+        </AgentTaskTrackerProvider>
       ),
     }
   )
@@ -140,6 +149,7 @@ export function renderController(
     rerender: (props?: Partial<ControllerParams>) =>
       utils.rerender({ ...params, ...(props ?? {}) }),
     unmount: utils.unmount,
+    tracker: taskTracker!,
     params,
     hostAuthority: {
       hold: (agentRef, kind) =>
