@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { readFileSync } from 'node:fs'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { SLACK_ACK_BUDGET_MS, type ReaderConfig } from '../src/config.js'
+import { SLACK_ACK_BUDGET_MS, SLACK_HANDOFF_RESERVE_MS, type ReaderConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import {
   BOT_A_USER_ID,
@@ -655,6 +655,73 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(handoffs).toHaveLength(1)
     expect(handoffs[0]!.body.content).toBe('please summarise the thread')
   })
+
+  // S12 (pr01-jozer-r2-fix X3; C3 R22-R24): verification may use the pre-ack budget minus
+  // the hand-off reserve. A control-api answer inside that wait is handed off; a later one
+  // is cut off when the wait ends, before the budget, and nothing is handed off.
+  it.each([
+    { answersAt: 1200, handedOff: true },
+    { answersAt: 1600, handedOff: false },
+    { answersAt: 2400, handedOff: false },
+  ])(
+    'verification may use the budget minus the hand-off reserve (control-api answers at $answersAt ms)',
+    async ({ answersAt, handedOff }) => {
+      const verifyWaitMs = SLACK_ACK_BUDGET_MS - SLACK_HANDOFF_RESERVE_MS
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      let gateEntered = false
+      controlApi.setSlackVerifyGate(() => {
+        gateEntered = true
+        return new Promise(resolve => setTimeout(resolve, answersAt))
+      })
+      const arrival = Date.now()
+      const answer = track(deliver(TARGET_OPEN, humanMessage()))
+      try {
+        for (let spin = 0; !gateEntered; spin += 1) {
+          if (spin > 20_000) throw new Error('the verify request never reached the fake control-api')
+          await new Promise(resolve => setImmediate(resolve))
+        }
+        if (handedOff) {
+          await vi.advanceTimersByTimeAsync(answersAt)
+          for (let spin = 0; !answer.settled(); spin += 1) {
+            if (spin > 20_000) throw new Error('the reader did not answer after the hand-off')
+            await new Promise(resolve => setImmediate(resolve))
+          }
+          expect(Date.now() - arrival).toBe(answersAt)
+          expect(await answer.done).toEqual(ACCEPTED)
+        } else {
+          await vi.advanceTimersByTimeAsync(verifyWaitMs - 1)
+          for (let spin = 0; spin < 200; spin += 1) await new Promise(resolve => setImmediate(resolve))
+          expect(answer.settled()).toBe(false)
+          await vi.advanceTimersByTimeAsync(1)
+          for (let spin = 0; !answer.settled(); spin += 1) {
+            if (spin > 20_000) throw new Error('the reader did not answer when the verify wait ended')
+            await new Promise(resolve => setImmediate(resolve))
+          }
+          expect(Date.now() - arrival).toBe(verifyWaitMs)
+          expect(await answer.done).toEqual({
+            status: 504,
+            body: { error: 'slack_target_verify_error' },
+          })
+          // The late control-api answer is let through, so the fake closes its request.
+          await vi.advanceTimersByTimeAsync(answersAt - verifyWaitMs)
+        }
+      } finally {
+        controlApi.setSlackVerifyGate(null)
+        vi.useRealTimers()
+      }
+      // Liveness witness: the request was verified, once.
+      expect(controlApi.slackVerifyCalls).toEqual([TARGET_OPEN.targetId])
+      if (handedOff) {
+        expect(channelReader.handoffs).toHaveLength(1)
+      } else {
+        // The verify wait ended with the abort, and the same path handed nothing off.
+        expect(errorEntries('control-api slack target signature verify error')).toEqual([
+          expect.objectContaining({ error: 'AbortError', targetId: TARGET_OPEN.targetId }),
+        ])
+        expect(channelReader.handoffs).toHaveLength(0)
+      }
+    }
+  )
 
   // S8 (R13, R14, R74), reader half.
   it('twin envelopes never answer non-2xx', async () => {
