@@ -157,6 +157,7 @@ import {
   TeamMember,
   TeamSummary,
   TokenMetadata,
+  UpdateNotificationPreferencesInput,
   UserNotificationPreferences,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
@@ -4820,10 +4821,9 @@ export class AppService {
     }
   }
 
-  async updateNotificationPreferences(body: {
-    preferredMedium: 'telegram' | 'slack' | null
-    channelFallbackEnabled: boolean
-  }): Promise<UserNotificationPreferences> {
+  async updateNotificationPreferences(
+    body: UpdateNotificationPreferencesInput
+  ): Promise<UserNotificationPreferences> {
     const token = this.requireSessionToken()
     return this.authClient.updateNotificationPreferences(token, body)
   }

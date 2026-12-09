@@ -579,10 +579,9 @@ declare global {
       }
       notificationPreferences: {
         get: () => Promise<import('./types').UserNotificationPreferences>
-        update: (payload: {
-          preferredMedium: 'telegram' | 'slack' | null
-          channelFallbackEnabled: boolean
-        }) => Promise<import('./types').UserNotificationPreferences>
+        update: (
+          payload: import('./types').UpdateNotificationPreferencesInput
+        ) => Promise<import('./types').UserNotificationPreferences>
       }
       socialChannels: {
         getSummary: () => Promise<ExternalChannelsSummary>

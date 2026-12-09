@@ -21,6 +21,7 @@ import type {
   ProfileSettingsOpenOptions,
   SandboxUiDeepLinkEnvelope,
   SandboxUiReleasedEvent,
+  UpdateNotificationPreferencesInput,
 } from './types.js'
 
 type SandboxUiQueuedDeepLinkEnvelope = SandboxUiDeepLinkEnvelope & {
@@ -548,10 +549,8 @@ const clerum = Object.freeze({
   },
   notificationPreferences: {
     get: () => ipcRenderer.invoke('notificationPreferences:get'),
-    update: (payload: {
-      preferredMedium: 'telegram' | 'slack' | null
-      channelFallbackEnabled: boolean
-    }) => ipcRenderer.invoke('notificationPreferences:update', payload),
+    update: (payload: UpdateNotificationPreferencesInput) =>
+      ipcRenderer.invoke('notificationPreferences:update', payload),
   },
   socialChannels: {
     getSummary: () => ipcRenderer.invoke('socialChannels:getSummary'),
