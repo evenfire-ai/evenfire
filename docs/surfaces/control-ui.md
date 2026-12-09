@@ -51,8 +51,13 @@ five steps live together.
    the host detail page. A per-tool approval editor with three settings —
    **Default / Required / Skip** — and a risk hint whenever an override
    loosens a tool whose built-in default is Required (for example, setting
-   `shell_exec` or `http_request` to Skip). MCP tools always require approval;
-   native tools carry per-tool overrides, and the safe default per native tool
+   `shell_exec` or `http_request` to Skip). MCP tools require approval in
+   `manual` and `auto` sessions and run without a card at `allow_all`. A native
+   tool set to Required adds no approval step to a Telegram, Slack or Teams
+   session at `allow_all`, the mode those sessions run at unless the Host
+   ceiling or the channel cap is lower (see
+   [Configure approvals](../how-to/configure-approvals.md)). Native tools
+   carry per-tool overrides, and the safe default per native tool
    is baked into `mcp-host`. Of the always-on native tools the
    editor lists, only `http_request` and `shell_exec` default to Required and
    the rest to Skip; conditionally-registered tools carry their own defaults
