@@ -345,6 +345,8 @@ export function useAppController() {
   const [hostAuthorityRevision, setHostAuthorityRevision] = useState(0)
   const selectedAgentRef = useRef(nav.selectedAgent)
   selectedAgentRef.current = nav.selectedAgent
+  const agentWorkspaceAgentRef = useRef(nav.agentWorkspaceAgent)
+  agentWorkspaceAgentRef.current = nav.agentWorkspaceAgent
   const isHostAccessBlocked = useCallback(
     (agentRef: string) => hostAuthority.isBlocked(agentRef),
     [hostAuthority]
@@ -366,9 +368,16 @@ export function useAppController() {
       if (!hostAuthority.hold(agentRef, kind)) return
       setHostAuthorityRevision(revision => revision + 1)
       if (selectedAgentRef.current === agentRef) nav.setSelectedAgent(null)
+      if (agentWorkspaceAgentRef.current === agentRef) nav.setAgentWorkspaceAgent(null)
       void agentsData.refresh()
     },
-    [agentsData.refresh, hostAuthority, invalidateSessionCatalog, nav.setSelectedAgent]
+    [
+      agentsData.refresh,
+      hostAuthority,
+      invalidateSessionCatalog,
+      nav.setAgentWorkspaceAgent,
+      nav.setSelectedAgent,
+    ]
   )
   const onHostAccessRevoked = useCallback(
     (agentRef: string) => blockHostAccess(agentRef, 'revoked'),
@@ -698,7 +707,16 @@ export function useAppController() {
     // A selection restored without a server check (useNavigationController's
     // workspace snapshot) may name an agent whose access is held.
     if (agentRef && isHostAccessBlocked(agentRef)) nav.setSelectedAgent(null)
-  }, [auth.isAuthenticated, isHostAccessBlocked, nav.selectedAgent, nav.setSelectedAgent])
+    const workspaceAgent = nav.agentWorkspaceAgent
+    if (workspaceAgent && isHostAccessBlocked(workspaceAgent)) nav.setAgentWorkspaceAgent(null)
+  }, [
+    auth.isAuthenticated,
+    isHostAccessBlocked,
+    nav.agentWorkspaceAgent,
+    nav.selectedAgent,
+    nav.setAgentWorkspaceAgent,
+    nav.setSelectedAgent,
+  ])
 
   const switchTeamForWorkspace = useCallback(
     async (teamId: string, options: { announce?: boolean } = {}) => {
@@ -1102,16 +1120,19 @@ export function useAppController() {
       if (!agentName) return
       chat.setPendingChatSelection(agentName, null)
       chat.clearActiveChat()
-      // Open/focus the agents tab (single writer). It clears selectedAgent/route,
-      // which the two setters below immediately override in the same batch.
+      // Open/focus the agents tab (single writer). It clears the workspace agent,
+      // the chat agent, and the route; the setters below restore them for this
+      // explicit open. The chat drawer does not call this.
       nav.handleNavSelect(DESKTOP_ROUTES.agents)
       nav.setSelectedAgentRoute(route)
+      nav.setAgentWorkspaceAgent(agentName)
       nav.setSelectedAgent(agentName)
     },
     [
       chat.clearActiveChat,
       chat.setPendingChatSelection,
       nav.handleNavSelect,
+      nav.setAgentWorkspaceAgent,
       nav.setSelectedAgent,
       nav.setSelectedAgentRoute,
     ]
@@ -1227,7 +1248,12 @@ export function useAppController() {
       if (!targetChatId) {
         chat.clearActiveChat()
       }
-      nav.setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
+      // The drawer keeps the current route, including an open Agents workspace.
+      // Resetting the workspace section here is what jumped Members (or the
+      // fleet list) to Connectors when the side chat opened.
+      if (!options.keepNavItem) {
+        nav.setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
+      }
       nav.setSelectedAgent(agentName)
       // Non-drawer: activate the chat tab so `navItem` derives to `chat` in the
       // SAME commit as `setSelectedAgent` — the agent-selection effect replays
@@ -1694,6 +1720,7 @@ export function useAppController() {
     // Navigation
     navItem: nav.navItem,
     selectedAgent: nav.selectedAgent,
+    agentWorkspaceAgent: nav.agentWorkspaceAgent,
     isHostAccessBlocked,
     hostAuthorityRevision,
     selectedAgentRoute: nav.selectedAgentRoute,

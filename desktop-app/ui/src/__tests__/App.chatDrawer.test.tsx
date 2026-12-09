@@ -367,6 +367,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     currentTeamId: 'team-a',
     navItem: DESKTOP_ROUTES.chat,
     selectedAgent: null,
+    agentWorkspaceAgent: null,
     selectedAgentRoute: null,
     selectedContext: null,
     selectedTeam: null,

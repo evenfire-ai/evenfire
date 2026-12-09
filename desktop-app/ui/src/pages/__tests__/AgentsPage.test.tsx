@@ -33,8 +33,12 @@ function emptyCatalog(): AccessCatalog {
   }
 }
 
-function renderAgentsPage(queryClient: QueryClient, selectedAgent: string | null) {
-  const navigation = { selectedAgent } as unknown as NavigationContextValue
+function renderAgentsPage(
+  queryClient: QueryClient,
+  selectedAgent: string | null,
+  agentWorkspaceAgent: string | null = selectedAgent
+) {
+  const navigation = { selectedAgent, agentWorkspaceAgent } as unknown as NavigationContextValue
   return render(
     <QueryClientProvider client={queryClient}>
       <NavigationContext.Provider value={navigation}>
@@ -101,6 +105,20 @@ describe('AgentsPage with an empty or loading catalog', () => {
     expect(queryClient.getQueryState(desktopQueryKeys.accessCatalog)?.fetchStatus).toBe('fetching')
     expect(screen.getByTestId('agent-workspace-stub')).toBeTruthy()
     await finish()
+  })
+
+  it('stays on the fleet when only the chat drawer has selected an agent', () => {
+    const queryClient = newQueryClient()
+    queryClient.setQueryData(desktopQueryKeys.accessCatalog, {
+      ...emptyCatalog(),
+      agentNames: ['jose'],
+      userAgentNames: ['jose'],
+    })
+
+    renderAgentsPage(queryClient, 'jose', null)
+
+    expect(screen.getByTestId('fleet-board-stub')).toBeTruthy()
+    expect(screen.queryByTestId('agent-workspace-stub')).toBeNull()
   })
 
   it('shows the loading state while the first catalog is fetching and nothing is selected', async () => {

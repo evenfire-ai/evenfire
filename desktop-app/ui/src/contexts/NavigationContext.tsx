@@ -4,6 +4,8 @@ import type { AgentWorkspaceRoute, NavItem } from '../uiTypes'
 export interface NavigationContextValue {
   navItem: NavItem
   selectedAgent: string | null
+  /** Agent opened from the Agents list. Null on the fleet. Not the chat agent. */
+  agentWorkspaceAgent: string | null
   selectedAgentRoute: AgentWorkspaceRoute
   handleNavSelect: (item: NavItem) => void
   handleOpenAgentWorkspace: (agentName: string, route?: AgentWorkspaceRoute) => void

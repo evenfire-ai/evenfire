@@ -66,6 +66,7 @@ function controllerComposerElement(
   const navigationValue = {
     navItem: view.navItem,
     selectedAgent: view.selectedAgent,
+    agentWorkspaceAgent: view.agentWorkspaceAgent,
     selectedAgentRoute: view.selectedAgentRoute,
     handleNavSelect: noOp,
     handleOpenAgentWorkspace: noOp,

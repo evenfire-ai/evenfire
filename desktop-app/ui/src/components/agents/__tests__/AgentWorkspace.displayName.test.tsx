@@ -9,7 +9,9 @@ const mcpMock = vi.hoisted(() => ({
 
 const navMock = vi.hoisted(() => ({
   selectedAgent: 'product-agent' as string | null,
+  agentWorkspaceAgent: undefined as string | null | undefined,
   selectedAgentRoute: 'members' as string,
+  handleBackToAgents: vi.fn(),
 }))
 
 const agentsMock = vi.hoisted(() => ({
@@ -49,8 +51,12 @@ vi.mock('@contexts/AuthContext', () => ({
 vi.mock('@contexts/NavigationContext', () => ({
   useNavigationContext: () => ({
     selectedAgent: navMock.selectedAgent,
+    agentWorkspaceAgent:
+      navMock.agentWorkspaceAgent !== undefined
+        ? navMock.agentWorkspaceAgent
+        : navMock.selectedAgent,
     selectedAgentRoute: navMock.selectedAgentRoute,
-    handleBackToAgents: vi.fn(),
+    handleBackToAgents: navMock.handleBackToAgents,
     handleOpenAgentWorkspace: vi.fn(),
     handleSelectChatAgent: vi.fn(),
   }),
@@ -106,6 +112,7 @@ describe('AgentWorkspace hero + breadcrumb — visible agent name (R1-M3)', () =
     cleanup()
     mcpMock.agentDisplayByName = {}
     navMock.selectedAgent = 'product-agent'
+    navMock.agentWorkspaceAgent = undefined
     navMock.selectedAgentRoute = 'members'
     agentsMock.agentNames = ['product-agent']
     vi.clearAllMocks()
@@ -141,6 +148,21 @@ describe('AgentWorkspace hero + breadcrumb — visible agent name (R1-M3)', () =
     expect(hero?.textContent).toBe('alpha')
     expect(screen.getByRole('button', { name: 'alpha' })).toBeTruthy()
   })
+
+  it('keeps the opened agent when the side chat selects a different one', () => {
+    navMock.selectedAgent = 'jose'
+    navMock.agentWorkspaceAgent = 'alpha'
+    navMock.selectedAgentRoute = 'members'
+    mcpMock.agentDisplayByName = { alpha: 'Alpha Host', jose: "Jose's Agent" }
+
+    render(<AgentWorkspace scrollContainerRef={{ current: null }} />)
+
+    expect(document.querySelector('.agent-details-name')?.textContent).toBe('Alpha Host')
+    expect(screen.queryByRole('button', { name: "Jose's Agent" })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Agents' }))
+    expect(navMock.handleBackToAgents).toHaveBeenCalledTimes(1)
+  })
 })
 
 // R1-M3 (class extension): the chat-mode new-chat agent selector must also show
@@ -152,6 +174,7 @@ describe('AgentWorkspace title selector — visible agent name (R1-M3)', () => {
     cleanup()
     mcpMock.agentDisplayByName = {}
     navMock.selectedAgent = 'product-agent'
+    navMock.agentWorkspaceAgent = undefined
     navMock.selectedAgentRoute = 'members'
     agentsMock.agentNames = ['product-agent']
     vi.clearAllMocks()

@@ -3686,12 +3686,22 @@ body.sidebar-resizing {
   display: grid;
   gap: var(--space-2);
   align-content: start;
+  min-width: 0;
 }
 
 .agents-table-card {
   display: grid;
   gap: var(--space-2-5);
   align-content: start;
+  min-width: 0;
+}
+
+/* The fleet table's min-width is wider than a page narrowed by the chat drawer
+   (about 1080px). full-bleed hides overflow-x, which clips the Actions column.
+   Scroll inside the card instead. */
+.agents-table-card > .da-table__scroll--full-bleed {
+  min-width: 0;
+  overflow-x: auto;
 }
 
 /* `.agents-table-row-clickable` is preserved on each `<tr>` purely as a
@@ -3898,6 +3908,7 @@ body.sidebar-resizing {
 
 .agent-page {
   min-height: 0;
+  min-width: 0;
   height: calc(100vh - var(--space-4));
   display: grid;
   grid-template-rows: minmax(0, 1fr);
@@ -4719,6 +4730,7 @@ body.sidebar-resizing {
   overflow: visible;
   height: 100%;
   min-height: 100%;
+  min-width: 0;
   border-color: transparent;
   box-shadow: none;
 }
@@ -4766,6 +4778,9 @@ body.sidebar-resizing {
 .agent-workspace-body-slot {
   flex: 1 1 auto;
   min-height: 0;
+  /* A 0 width floor lets the slot shrink when the chat drawer narrows the
+     page, so the tables below can scroll instead of painting under the drawer. */
+  min-width: 0;
   display: flex;
   flex-direction: column;
   /* Non-chat routes (Details / Connectors / Contexts / Activity / Files) render
@@ -4982,6 +4997,8 @@ body.sidebar-resizing {
 .agent-workspace-shell .agent-mcp-panel,
 .agent-workspace-shell .agent-activity-dashboard {
   flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
   overflow: auto;
   border: none;
   border-radius: 0;
@@ -13113,6 +13130,8 @@ pre {
   border: 1px solid var(--table-frame-border);
   border-radius: var(--table-radius);
   background: var(--table-frame-bg);
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
 }
 
@@ -13309,8 +13328,20 @@ pre {
   padding: var(--table-cell-padding-y) var(--table-cell-padding-x) var(--grid-row-gap);
   display: grid;
   gap: var(--grid-row-gap);
+  min-width: 0;
+  max-width: 100%;
   border-top: 1px solid var(--table-row-divider);
   background: transparent;
+}
+
+/* The health table's min-width (620px) is a grid item. Without a 0 floor the
+   item grows to the table and the section clips the Actions column. The scroll
+   wrapper is the scrollport, so Disconnect stays reachable when the drawer
+   narrows the workspace. */
+.mcp-health-rows > .da-table__scroll {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
 .mcp-health-section--table-only .mcp-health-rows {
@@ -13603,11 +13634,21 @@ pre {
    any non-chat tab, so the "tab area" — the page content between the sidebar and
    the drawer — must shrink for ANY active tab kind, not only the app embed. The
    gutter is `padding-right` on the active tab's `.page` child (app embed slot,
-   files, settings, connectors, agents, plugins, the apps picker — all render a
-   direct `.page`), never on the measured content-panel, so opening the drawer
+   files, settings, connectors, the agents fleet, plugins, the apps picker).
+   The opened agent workspace is `.agent-page` and has its own rule below.
+   The gutter is never on the measured content-panel, so opening the drawer
    (which is `position: fixed`) never changes the panel's `clientWidth` and there
    is no ResizeObserver feedback loop (confirmed in useChatDrawerResize). */
 .content-panel.content-panel--chat-drawer-open > .page {
+  padding-right: var(--app-header-utilities-width);
+}
+
+/* The agent workspace root is `.agent-page`, not `.page`, so the gutter above
+   does not cover it. Without this padding the fixed drawer paints over the
+   trailing table columns (Connectors → Actions). */
+.content-panel.content-panel--chat-drawer-open > .agent-page {
+  box-sizing: border-box;
+  min-width: 0;
   padding-right: var(--app-header-utilities-width);
 }
 

@@ -66,6 +66,7 @@ vi.mock('@contexts/AuthContext', () => ({
 vi.mock('@contexts/NavigationContext', () => ({
   useNavigationContext: () => ({
     selectedAgent: 'trader',
+    agentWorkspaceAgent: 'trader',
     selectedAgentRoute: 'members',
     handleBackToAgents: vi.fn(),
     handleOpenAgentWorkspace: vi.fn(),
