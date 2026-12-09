@@ -11,9 +11,11 @@ type AgentsPageProps = {
 
 export function AgentsPage({ scrollContainerRef }: AgentsPageProps) {
   const { agentNames, loading, error } = useAgentsDataController()
-  const { selectedAgent } = useNavigationContext()
+  // The chat drawer writes `selectedAgent` while this page stays mounted.
+  // Only an agent the user opened from the fleet changes this view.
+  const { agentWorkspaceAgent } = useNavigationContext()
 
-  return selectedAgent ? (
+  return agentWorkspaceAgent ? (
     <AgentWorkspace scrollContainerRef={scrollContainerRef} />
   ) : agentNames.length ? (
     <FleetBoard />

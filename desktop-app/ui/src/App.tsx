@@ -1102,7 +1102,7 @@ export function App() {
   )
   const bootSplashLoading = vm.booting || vm.initialExperienceLoading
   const isAgentChatView =
-    (vm.navItem === DESKTOP_ROUTES.agents && Boolean(vm.selectedAgent)) ||
+    (vm.navItem === DESKTOP_ROUTES.agents && Boolean(vm.agentWorkspaceAgent)) ||
     (vm.navItem === DESKTOP_ROUTES.chat && Boolean(vm.selectedAgent))
   // Universal drawer availability (R2, mini-spec 04a §D): the chat drawer is
   // available over ANY non-chat tab (app, files, settings), never on a chat tab
@@ -3612,6 +3612,7 @@ export function App() {
     () => ({
       navItem: vm.navItem,
       selectedAgent: vm.selectedAgent,
+      agentWorkspaceAgent: vm.agentWorkspaceAgent,
       selectedAgentRoute: vm.selectedAgentRoute,
       handleNavSelect: vm.handleNavSelect,
       handleOpenAgentWorkspace: vm.handleOpenAgentWorkspace,
@@ -3623,6 +3624,7 @@ export function App() {
       vm.handleNavSelect,
       vm.handleOpenAgentWorkspace,
       handleSelectChatAgentWithTabs,
+      vm.agentWorkspaceAgent,
       vm.navItem,
       vm.selectedAgent,
       vm.selectedAgentRoute,

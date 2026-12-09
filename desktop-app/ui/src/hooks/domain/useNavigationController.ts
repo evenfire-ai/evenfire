@@ -27,6 +27,8 @@ import type { AgentWorkspaceRoute, NavItem } from '../../uiTypes'
 export interface WorkspaceNavigationSnapshot {
   workspaceTabs: WorkspaceTabsState
   selectedAgent: string | null
+  /** Agent opened in Settings > Agents. Independent of the chat selection. */
+  agentWorkspaceAgent: string | null
   selectedAgentRoute: AgentWorkspaceRoute
   appsPickerActive: boolean
   lastActiveChatTabId: string | null
@@ -118,6 +120,10 @@ export function useNavigationController() {
   // an app creates a store app tab and clears this.
   const [appsPickerActive, setAppsPickerActive] = useState(false)
   const [selectedAgent, setSelectedAgent] = useState<string | null>(null)
+  // The agent the Settings > Agents section is showing. The chat drawer writes
+  // `selectedAgent` without leaving the current route, so this has to be a
+  // separate selection or opening the drawer navigates the agents page.
+  const [agentWorkspaceAgent, setAgentWorkspaceAgent] = useState<string | null>(null)
   const [selectedAgentRoute, setSelectedAgentRoute] = useState<AgentWorkspaceRoute>(
     AGENT_WORKSPACE_ROUTES.connectors
   )
@@ -156,6 +162,7 @@ export function useNavigationController() {
   const resetSessionNavigation = useCallback(() => {
     beginNavigationIntent()
     setSelectedAgent(null)
+    setAgentWorkspaceAgent(null)
     setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
     setAppsPickerActive(false)
     const chatTabId = nextWorkspaceTabId()
@@ -168,11 +175,12 @@ export function useNavigationController() {
     (): WorkspaceNavigationSnapshot => ({
       workspaceTabs: workspaceTabsRef.current,
       selectedAgent,
+      agentWorkspaceAgent,
       selectedAgentRoute,
       appsPickerActive,
       lastActiveChatTabId: lastActiveChatTabIdRef.current,
     }),
-    [appsPickerActive, selectedAgent, selectedAgentRoute]
+    [agentWorkspaceAgent, appsPickerActive, selectedAgent, selectedAgentRoute]
   )
 
   const restoreWorkspaceNavigation = useCallback(
@@ -181,6 +189,8 @@ export function useNavigationController() {
       const restoredIntentSequence = beginNavigationIntent()
       setWorkspaceTabs(snapshot.workspaceTabs)
       setSelectedAgent(snapshot.selectedAgent)
+      // A snapshot taken before this field existed has no opened workspace.
+      setAgentWorkspaceAgent(snapshot.agentWorkspaceAgent ?? null)
       setSelectedAgentRoute(snapshot.selectedAgentRoute)
       setAppsPickerActive(snapshot.appsPickerActive)
       lastActiveChatTabIdRef.current = snapshot.lastActiveChatTabId
@@ -472,6 +482,7 @@ export function useNavigationController() {
       if (!section) return null
       if (section === 'agents') {
         setSelectedAgent(null)
+        setAgentWorkspaceAgent(null)
         setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
       }
       openSettingsSection(section, options.navigationIntentAlreadyStarted)
@@ -481,7 +492,10 @@ export function useNavigationController() {
   )
 
   const handleBackToAgents = useCallback(() => {
-    setSelectedAgent(null)
+    // Leave the opened agent. Keep `selectedAgent`: it is the chat the drawer
+    // is showing, and clearing it makes the drawer's chat page select an agent
+    // again, which used to put this page straight back into that workspace.
+    setAgentWorkspaceAgent(null)
     setSelectedAgentRoute(AGENT_WORKSPACE_ROUTES.connectors)
   }, [])
 
@@ -513,8 +527,10 @@ export function useNavigationController() {
     openPreviewSection,
     // Agent/chat selection state (stays here through this slice; §4).
     selectedAgent,
+    agentWorkspaceAgent,
     selectedAgentRoute,
     setSelectedAgent,
+    setAgentWorkspaceAgent,
     setSelectedAgentRoute,
     handleNavSelect,
     handleBackToAgents,

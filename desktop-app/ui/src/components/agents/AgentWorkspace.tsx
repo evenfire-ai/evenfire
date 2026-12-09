@@ -78,11 +78,16 @@ function AgentHero({
 export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWorkspaceProps) {
   const {
     selectedAgent,
+    agentWorkspaceAgent,
     selectedAgentRoute,
     handleBackToAgents: onBackToAgents,
     handleOpenAgentWorkspace: onOpenAgentWorkspace,
     handleSelectChatAgent: onSelectChatAgent,
   } = useNavigationContext()
+  const isChatMode = mode === 'chat'
+  // Chat follows the conversation agent. The agents section follows the agent
+  // opened from the fleet, which the side chat does not change.
+  const viewedAgent = isChatMode ? selectedAgent : agentWorkspaceAgent
   const { agentNames } = useAgentsDataController()
   const { me } = useAuthContext()
   const {
@@ -101,7 +106,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
   const currentTeamId = String(me?.teamId ?? '').trim()
   const { agentContextByName, agentDisplayByName, selectedAgentMcpServers } =
     useMcpServersDataController({
-      selectedAgent,
+      selectedAgent: viewedAgent,
     })
   const { sessionStateByChatId, activeChatId, chatList, latestChatSessions } = useChatListContext()
   const activeSessionState = activeChatId ? sessionStateByChatId[activeChatId] : undefined
@@ -152,7 +157,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     return () => window.clearTimeout(timeoutId)
   }, [activeChatId, showScrollToBottom])
 
-  const selectedAgentMcpServerNames = selectedAgent
+  const selectedAgentMcpServerNames = viewedAgent
     ? selectedAgentMcpServers.map(server => server.name)
     : []
 
@@ -177,10 +182,10 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
   // preview rows when that preview is available, and no rows otherwise, for as
   // long as the catalog omits it.
   const connectorActionsByName = useMemo(() => {
-    if (!selectedAgent) return undefined
+    if (!viewedAgent) return undefined
     const map = new Map<string, McpServerConnectorAction>()
     for (const row of deriveConnectorRows(connectorAgents)) {
-      if (row.agentName !== selectedAgent) continue
+      if (row.agentName !== viewedAgent) continue
       if (!isActionableConnector(row.connector)) continue
       const actionInput: ConnectorActionInput = {
         agentName: row.agentName,
@@ -194,16 +199,16 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
       })
     }
     return map
-  }, [connectorAgents, selectedAgent, connectorPendingKey])
-  const selectedAgentContext = selectedAgent
-    ? String(agentContextByName[selectedAgent] || '').trim()
+  }, [connectorAgents, viewedAgent, connectorPendingKey])
+  const selectedAgentContext = viewedAgent
+    ? String(agentContextByName[viewedAgent] || '').trim()
     : ''
-  // Visible agent name (spec.host) for the workspace hero title. `selectedAgent`
+  // Visible agent name (spec.host) for the workspace hero title. `viewedAgent`
   // may be absent from the catalog, so `agentDisplayByName` can miss it — the
   // single sanctioned fallback (Decision #6) then keeps the identifier.
-  // Display-only: lookups/actions keep using `selectedAgent`.
-  const selectedAgentDisplay = selectedAgent
-    ? (agentDisplayByName[selectedAgent] ?? selectedAgent)
+  // Display-only: lookups/actions keep using `viewedAgent`.
+  const selectedAgentDisplay = viewedAgent
+    ? (agentDisplayByName[viewedAgent] ?? viewedAgent)
     : null
 
   // Members tab (spec §5.C). The context detail the projection needs is
@@ -256,7 +261,6 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     [memberContextDetails, memberTeamRows, me]
   )
 
-  const isChatMode = mode === 'chat'
   const isChatScrollNavMode = isChatMode && Boolean(activeChatId)
   const rootBreadcrumbLabel = mode === 'chat' ? 'Chat' : 'Agents'
   // The leading crumb of the chat route always goes to a fresh conversation with
@@ -264,10 +268,10 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
   // agent itself inside an open conversation — the agent is what the user goes
   // back to.
   const backToNewConversation = () => {
-    if (selectedAgent) onSelectChatAgent(selectedAgent, { selectLatest: false })
+    if (viewedAgent) onSelectChatAgent(viewedAgent, { selectLatest: false })
   }
   const rootBreadcrumbItem: PageBreadcrumbItem =
-    mode === 'chat' && selectedAgent
+    mode === 'chat' && viewedAgent
       ? {
           label: isChatScrollNavMode ? selectedAgentDisplay || 'Agent' : rootBreadcrumbLabel,
           onClick: backToNewConversation,
@@ -307,7 +311,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
       ariaLabel={isChatMode ? 'Switch chat agent' : 'Switch agent'}
       emptyLabel="No agents"
       options={agentOptions}
-      selectedId={selectedAgent ?? ''}
+      selectedId={viewedAgent ?? ''}
       selectedLabel={selectedAgentDisplay ?? ''}
       onSelectAgent={agentName => {
         if (isChatMode) {
@@ -330,8 +334,8 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
       selectedId={selectedAgentRoute}
       selectedLabel={AGENT_ROUTE_LABELS[selectedAgentRoute]}
       onSelect={route => {
-        if (selectedAgent) {
-          onOpenAgentWorkspace(selectedAgent, route as AgentWorkspaceRoute)
+        if (viewedAgent) {
+          onOpenAgentWorkspace(viewedAgent, route as AgentWorkspaceRoute)
         }
       }}
     />
@@ -342,10 +346,10 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
   // latest conversation.
   const agentBreadcrumbLabel = selectedAgentDisplay || 'Agent'
   const agentBreadcrumbItem: PageBreadcrumbItem =
-    mode === 'agents' && selectedAgent
+    mode === 'agents' && viewedAgent
       ? {
           label: agentBreadcrumbLabel,
-          onClick: () => onSelectChatAgent(selectedAgent),
+          onClick: () => onSelectChatAgent(viewedAgent),
         }
       : {
           label: agentBreadcrumbLabel,
@@ -355,17 +359,17 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
   // actions that act on it (see ConversationActions). The new-chat landing has
   // no conversation, so it keeps only the root crumb and its own agent selector.
   const openConversation =
-    isChatScrollNavMode && selectedAgent && activeChatId
+    isChatScrollNavMode && viewedAgent && activeChatId
       ? {
-          agentRef: selectedAgent,
+          agentRef: viewedAgent,
           chatId: activeChatId,
-          title: openConversationTitle(chatList, latestChatSessions, selectedAgent, activeChatId),
+          title: openConversationTitle(chatList, latestChatSessions, viewedAgent, activeChatId),
         }
       : null
 
   useEffect(() => {
     setChatScrollNavVisible(true)
-  }, [selectedAgent])
+  }, [viewedAgent])
 
   // The Members tab reads the team directory (see memberTeamRows). It is an
   // app-coordinated query, so a deep-link straight into the Members tab may
@@ -458,9 +462,9 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
                     {activeSessionState?.tokens && (
                       <SessionTokensIndicator tokens={activeSessionState.tokens} />
                     )}
-                    {selectedAgent && (
+                    {viewedAgent && (
                       <ContextWindowIndicator
-                        agentRef={selectedAgent}
+                        agentRef={viewedAgent}
                         chatId={activeChatId}
                         turnSignal={activeSessionState?.tokens?.input}
                       />
@@ -491,7 +495,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
               ) : null}
 
               <McpServerHealthTable
-                hostRef={selectedAgent ?? ''}
+                hostRef={viewedAgent ?? ''}
                 mcpServerNames={selectedAgentMcpServerNames}
                 status={hostRuntimeStatus}
                 now={mcpHealthNow}
@@ -633,7 +637,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
           <div className="degraded-banner" role="alert" data-testid="host-degraded-banner">
             <strong>This agent is degraded.</strong> {hostRuntimeStatus.degraded.message}{' '}
             <span>
-              Open the Control UI &rarr; LLM Secrets tab and ensure <code>{selectedAgent}</code>
+              Open the Control UI &rarr; LLM Secrets tab and ensure <code>{viewedAgent}</code>
               &rsquo;s referenced Secret has the matching provider key. The agent will recover
               within a second.
             </span>

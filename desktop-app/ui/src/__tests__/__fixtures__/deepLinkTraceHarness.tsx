@@ -371,6 +371,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
+      agentWorkspaceAgent: controller.agentWorkspaceAgent,
       selectedAgentRoute: controller.selectedAgentRoute,
       appsPickerActive: controller.appsPickerActive,
       lastActiveChatTabId:
@@ -383,6 +384,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
       const restoredIntent = beginNavigationIntent()
       controller.workspaceTabs = snapshot.workspaceTabs
       controller.selectedAgent = snapshot.selectedAgent
+      controller.agentWorkspaceAgent = snapshot.agentWorkspaceAgent
       controller.selectedAgentRoute = snapshot.selectedAgentRoute
       controller.appsPickerActive = snapshot.appsPickerActive
       stub.force()
@@ -390,6 +392,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     }),
     navItem: DESKTOP_ROUTES.chat,
     selectedAgent: null,
+    agentWorkspaceAgent: null,
     selectedAgentRoute: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,

@@ -668,6 +668,7 @@ type WorkspaceNavigationSnapshot = Pick<
   AppController,
   | 'workspaceTabs'
   | 'selectedAgent'
+  | 'agentWorkspaceAgent'
   | 'selectedAgentRoute'
   | 'appsPickerActive'
   | 'lastActiveChatTabId'
@@ -707,6 +708,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     (): WorkspaceNavigationSnapshot => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
+      agentWorkspaceAgent: controller.agentWorkspaceAgent,
       selectedAgentRoute: controller.selectedAgentRoute,
       appsPickerActive: controller.appsPickerActive,
       lastActiveChatTabId: controller.lastActiveChatTabId,
@@ -719,6 +721,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
       controller.navigationIntentSequence = testNavigationIntentSequence
       controller.workspaceTabs = snapshot.workspaceTabs
       controller.selectedAgent = snapshot.selectedAgent
+      controller.agentWorkspaceAgent = snapshot.agentWorkspaceAgent
       controller.selectedAgentRoute = snapshot.selectedAgentRoute
       controller.appsPickerActive = snapshot.appsPickerActive
       controller.lastActiveChatTabId = snapshot.lastActiveChatTabId
@@ -881,6 +884,7 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     currentTeamId: 'team-a',
     navItem: DESKTOP_ROUTES.chat,
     selectedAgent: null,
+    agentWorkspaceAgent: null,
     selectedAgentRoute: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
