@@ -28,11 +28,13 @@ import {
 import { E2E_EMAIL, EXT_API, RECIPE_NS, clearSession, launchAndLogin, loginAs } from '../workflowUi'
 import { expectDesktopSdkNotificationInBell } from './desktopSdkClientNotification'
 import {
+  enableChannelFallback,
   expireNotificationGraceWindow,
   fetchNotificationDeliveryRow,
   notificationGraceSecondsRemaining,
   purgeStaleSdkNotifications,
   resetUserNotificationPreferences,
+  storedChannelFallback,
   waitForChannelReaderTerminalDelivery,
   waitForDesktopNotificationAck,
 } from './sdkWorkloadFixture'
@@ -287,6 +289,8 @@ test.describe('Evenfire sandbox-ui — cross-user SDK notification delivery', ()
         expect(recipientId).toMatch(/^[0-9a-f-]{36}$/)
         ensureUserCanAccessAgent(recipientId, HOST_REF)
         resetUserNotificationPreferences(recipientId)
+        // The fallback is off without a preferences row: test2 opts in through the product PUT.
+        await enableChannelFallback(recipient.userToken, recipientId)
         purgeStaleSdkNotifications(recipientId)
         // Real challenge/confirm enrollment so the verified medium account exists.
         await enrollTelegramMedium(recipient.userToken, recipientId, TELEGRAM_BINDING)
@@ -402,6 +406,23 @@ test.describe('Evenfire sandbox-ui — cross-user SDK notification delivery', ()
         }
       })
     } finally {
+      // Leave no opted-in preferences row for the next spec of test2. Soft
+      // assertions record a failure without throwing, so they never replace an
+      // error of the test body and the cleanups below still run.
+      if (recipientId) {
+        expect
+          .soft(
+            () => resetUserNotificationPreferences(recipientId),
+            'reset notification preferences'
+          )
+          .not.toThrow()
+        expect
+          .soft(
+            () => expect(storedChannelFallback(recipientId)).toBe(''),
+            'the spec leaves no opted-in row'
+          )
+          .not.toThrow()
+      }
       if (browser) await browser.close().catch(() => undefined)
       cleanupTelegramMediumBinding(TELEGRAM_BINDING)
       removeTelegramCommunicationChannel()
