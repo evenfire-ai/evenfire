@@ -16,9 +16,10 @@ import {
   stubProfileOriginFetch,
 } from '../../testSupport/profileOriginAppService.js'
 
-// The golden is produced by running this file against the code from before the discovered
-// Profile UI origin existed, with EVENFIRE_WRITE_PROFILE_ORIGIN_GOLDEN=1. It records what each
-// action opened or copied then, so a later change that moves an explicit-config URL shows up here.
+// Recorded with EVENFIRE_WRITE_PROFILE_ORIGIN_GOLDEN=1. Account, social and forgot-password
+// links follow the connected environment, the same way share links do. An explicit Profile UI
+// origin is used only when it is paired with the active REST. A signed-in email does not switch
+// them to the registration hub.
 const GOLDEN_PATH = path.join(__dirname, '__fixtures__', 'profileOriginActionUrls.golden.json')
 const WRITE_GOLDEN = process.env.EVENFIRE_WRITE_PROFILE_ORIGIN_GOLDEN === '1'
 
@@ -30,8 +31,8 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
-describe('Profile UI action URLs without discovered data', () => {
-  it('match the golden recorded before the discovered origin layer', async () => {
+describe('Profile UI action URLs without a published origin', () => {
+  it('follow the connected environment, not an unpaired explicit origin or the hub', async () => {
     const cases = {} as Golden['cases']
     for (const explicitCase of PROFILE_UI_EXPLICIT_CASES) {
       cases[explicitCase] = (await recordProfileOriginActionUrls(explicitCase)).urls
@@ -74,13 +75,12 @@ describe('Profile UI action URLs with an origin the active server published', ()
     expect(urls).toEqual(readGolden().cases.paired)
   })
 
-  it('ESC-11: an unpaired explicit origin keeps forgot password and settings; links use the server', async () => {
-    const golden = readGolden().cases.unpaired
+  it('ESC-11: an unpaired explicit origin does not override the origin the active server published', async () => {
     const { urls } = await recordWithDiscovered('unpaired')
     expect(urls).toEqual({
-      forgotPassword: golden.forgotPassword,
-      settingsWithEmail: golden.settingsWithEmail,
-      settingsWithoutEmail: golden.settingsWithoutEmail,
+      forgotPassword: { url: `${DISCOVERED}/forgot-password?email=user%40example.test` },
+      settingsWithEmail: { url: `${DISCOVERED}/settings/profile` },
+      settingsWithoutEmail: { url: `${DISCOVERED}/settings/profile` },
       copyGfsLink: {
         url: `${DISCOVERED}/open/files?uri=${encodeURIComponent(ACTION_GFS_URI)}`,
       },
@@ -88,7 +88,7 @@ describe('Profile UI action URLs with an origin the active server published', ()
         url: `${DISCOVERED}/open/apps/sandbox-recipes/task-board?path=%2Ftasks%2F42`,
       },
     })
-    expect(JSON.stringify(golden.forgotPassword)).toContain(ACTION_EXPLICIT_PROFILE)
+    expect(JSON.stringify(readGolden().cases.unpaired)).not.toContain(ACTION_EXPLICIT_PROFILE)
   })
 
   it('ESC-8: without an explicit origin every action uses the server origin, and settings skips the hub', async () => {

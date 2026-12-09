@@ -402,7 +402,8 @@ describe('AppService explicit Profile UI browser actions', () => {
     config.desktopProfileUiBaseUrlExplicit = false
   })
 
-  it('opens forgot-password and profile settings from a valid explicit root origin', async () => {
+  it('opens forgot-password and profile settings from the connected environment origin', async () => {
+    mockGetActiveDeploymentProfileUiBaseUrl.mockReturnValue('https://profile.self-hosted.example')
     config.desktopProfileUiBaseUrl = 'https://profile.self-hosted.example/'
     config.desktopProfileUiBaseUrlExplicit = true
     const service = new AppService() as unknown as {
@@ -446,33 +447,33 @@ describe('AppService explicit Profile UI browser actions', () => {
     expect(getInvitationProfile).not.toHaveBeenCalled()
   })
 
-  for (const [label, baseUrl] of [
-    ['non-root pathname', 'https://profile.self-hosted.example/profile'],
-    ['search parameters', 'https://profile.self-hosted.example?tenant=one'],
-  ] as const) {
-    it(`rejects an explicit Profile UI base URL with ${label}`, async () => {
-      config.desktopProfileUiBaseUrl = baseUrl
-      config.desktopProfileUiBaseUrlExplicit = true
-      const service = new AppService() as unknown as {
-        memberRegistrationServiceClient: { getInvitationProfile: ReturnType<typeof vi.fn> }
-        openForgotPassword: (email: string) => Promise<{ profileUiUrl: string }>
-        openProfileSettings: (email: string) => Promise<{ profileUiUrl: string }>
-      }
-      const getInvitationProfile = vi.fn()
-      service.memberRegistrationServiceClient = { getInvitationProfile } as never
-
-      await expect(service.openForgotPassword('user@example.com')).rejects.toThrow(
-        'PROFILE_UI_BASE_URL must be an origin URL with a root pathname'
+  it('does not open the browser when the connected environment has no Profile UI origin', async () => {
+    mockGetActiveDeploymentProfileUiBaseUrl.mockImplementation(() => {
+      throw new Error(
+        'Cannot resolve a shareable Profile UI link for the active desktop deployment'
       )
-      await expect(service.openProfileSettings('user@example.com')).rejects.toThrow(
-        'PROFILE_UI_BASE_URL must be an origin URL with a root pathname'
-      )
-      const { shell } = await import('electron')
-
-      expect(shell.openExternal).not.toHaveBeenCalled()
-      expect(getInvitationProfile).not.toHaveBeenCalled()
     })
-  }
+    const service = new AppService() as unknown as {
+      memberRegistrationServiceClient: { getInvitationProfile: ReturnType<typeof vi.fn> }
+      openForgotPassword: (email: string) => Promise<{ profileUiUrl: string }>
+      openProfileSettings: (email: string) => Promise<{ profileUiUrl: string }>
+    }
+    const getInvitationProfile = vi.fn().mockResolvedValue({
+      profileUiBaseUrl: 'https://profile.other.example.test',
+    })
+    service.memberRegistrationServiceClient = { getInvitationProfile } as never
+
+    await expect(service.openForgotPassword('user@example.com')).rejects.toThrow(
+      'Cannot resolve a shareable Profile UI link for the active desktop deployment'
+    )
+    await expect(service.openProfileSettings('user@example.com')).rejects.toThrow(
+      'Cannot resolve a shareable Profile UI link for the active desktop deployment'
+    )
+    const { shell } = await import('electron')
+
+    expect(shell.openExternal).not.toHaveBeenCalled()
+    expect(getInvitationProfile).not.toHaveBeenCalled()
+  })
 })
 
 describe('AppService profile UI link authority', () => {
@@ -532,11 +533,11 @@ describe('AppService profile UI link authority', () => {
     })
   })
 
-  it('keeps invitation profile lookup separate from active-deployment share links', async () => {
+  it('resolves account links from the connected environment and does not ask the invitation hub', async () => {
     const service = makeService() as unknown as {
       me: { id: string; email: string }
       memberRegistrationServiceClient: { getInvitationProfile: ReturnType<typeof vi.fn> }
-      resolveProfileUiBaseUrl: () => Promise<string>
+      resolveProfileUiBaseUrl: () => string
       createSandboxUiDeepLink: (teamId?: string) => Promise<{ url: string }>
     }
     service.me = { id: 'user-1', email: 'user@tenant.example' }
@@ -551,16 +552,13 @@ describe('AppService profile UI link authority', () => {
       path: '/tasks/42',
     })
 
-    await expect(service.resolveProfileUiBaseUrl()).resolves.toBe('https://profile.tenant.example')
+    expect(service.resolveProfileUiBaseUrl()).toBe('https://profile.example.com')
     await expect(service.createSandboxUiDeepLink('team-1')).resolves.toEqual({
       url:
         'https://profile.example.com/open/apps/sandbox-recipes/task-board' +
         '?path=%2Ftasks%2F42&team=team-1',
     })
-    expect(service.memberRegistrationServiceClient.getInvitationProfile).toHaveBeenCalledTimes(1)
-    expect(service.memberRegistrationServiceClient.getInvitationProfile).toHaveBeenCalledWith(
-      'user@tenant.example'
-    )
+    expect(service.memberRegistrationServiceClient.getInvitationProfile).not.toHaveBeenCalled()
   })
 
   it('does not let a build-time Profile origin override the active deployment', async () => {

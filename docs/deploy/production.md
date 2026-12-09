@@ -167,13 +167,24 @@ you (on a local Minikube branch profile the setup script rewrites only this
 one, to the branch's Profile UI port, together with
 `EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`,
 to the branch's forwarded ports). external-rest-api publishes it as
-`profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
-uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
-the response carries `profileUiBaseUrl: null` silently; any other value that is
-not an `http(s)` origin without credentials, path, query or fragment also
-publishes `null` and logs one warning at startup. With `null` the Desktop App
-keeps resolving Profile UI on its
-own.
+`profileUiBaseUrl` in `GET /api/v1/desktop/environment`. The Desktop App uses
+that origin for EvenDrive share links and for Account and social-channel links.
+Base leaves the variable unset. Unset or blank, an `https` public REST host
+that starts with `api.` is published as `profile.` plus the remainder of that
+host, with the same port and no path (`https://api.prod.evenfire.ai` publishes
+`https://profile.prod.evenfire.ai`, and `https://api.dev.evenfire.ai` publishes
+`https://profile.dev.evenfire.ai`). A loopback public REST, a plain `http`
+public REST, and any host that does not start with `api.` still publish
+`profileUiBaseUrl: null`. Any other explicit value that is not an `http(s)`
+origin without credentials, path, query or fragment also publishes `null` and
+logs one warning at startup; that invalid value is not replaced by the
+`api.` rewrite. Set the variable explicitly when Profile UI is not on
+`profile.` plus the REST host, and set
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` to the same origin so invitation
+emails match. With `null` and no previously stored origin, the Desktop App
+derives the same `api.` rewrite for the server it is connected to. It does not
+open a Profile UI origin stored for that email on the registration hub, and it
+does not substitute another environment's hostname.
 
 The server accepts any `http(s)` origin, but the Desktop App keeps only the
 ones it can safely put in a shared link, and treats any other value as `null`

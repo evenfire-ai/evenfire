@@ -143,8 +143,6 @@ import {
 const BACKEND_PROBE_TIMEOUT_MS = 1500
 
 const HOST_WAKE_SCOPE: RpcScope = 'host:wake:write'
-const PROFILE_UI_BASE_URL_ORIGIN_ERROR =
-  'PROFILE_UI_BASE_URL must be an origin URL with a root pathname and no search parameters'
 
 type RuntimeConfigDiscovery = {
   profileId: string | null
@@ -153,32 +151,15 @@ type RuntimeConfigDiscovery = {
   appName: string
 }
 
-function normalizeExplicitProfileUiBaseUrl(rawValue: string): string | null {
-  const value = rawValue.trim()
-  if (!value) return null
-  let url: URL
-  try {
-    url = new URL(value)
-  } catch {
-    return null
-  }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) {
-    return null
-  }
-  if (url.pathname !== '/' || url.search) return null
-  url.hash = ''
-  return url.toString().replace(/\/$/, '')
-}
-
-function requireProfileUiBaseUrlForBrowserAction(): string {
-  if (!config.desktopProfileUiBaseUrlExplicit) {
-    return getDiscoveredProfileUiOrigin() ?? config.desktopProfileUiBaseUrl
-  }
-  const explicitBaseUrl = normalizeExplicitProfileUiBaseUrl(config.desktopProfileUiBaseUrl)
-  if (!explicitBaseUrl) {
-    throw new Error(PROFILE_UI_BASE_URL_ORIGIN_ERROR)
-  }
-  return explicitBaseUrl
+/**
+ * Profile UI origin for the server the app is connected to. A published origin wins, then the
+ * same-environment host derivation (`api.` → `profile.`, loopback port 3001). An explicit
+ * `PROFILE_UI_BASE_URL` is used only when it is paired with that REST. The registration hub is
+ * not consulted: its stored profile URL is the environment that invited the email, which can be
+ * a different server than the one this session is using.
+ */
+function profileUiBaseUrlForConnectedEnvironment(): string {
+  return getActiveDeploymentProfileUiBaseUrl(getDiscoveredProfileUiOrigin())
 }
 
 /**
@@ -190,8 +171,7 @@ function requireProfileUiBaseUrlForBrowserAction(): string {
  *
  * `requireHttps` pins OAuth authorize URLs to `https:` — real providers never
  * issue a plaintext authorize endpoint. The default also permits `http:` for
- * profile-ui links, which legitimately run on `http://localhost` in local dev
- * (see `normalizeExplicitProfileUiBaseUrl`, which accepts both schemes).
+ * profile-ui links, which legitimately run on `http://localhost` in local dev.
  *
  * On rejection only the offending scheme is surfaced — never the full URL,
  * whose query string may carry tokens or other secrets.
@@ -956,7 +936,6 @@ export class AppService {
   private readonly rpcTokenManager = new RpcTokenManager(this.authClient)
   private sessionToken: string | null = null
   private me: SessionMe | null = null
-  private profileUiBaseUrlCache: { key: string; value: string } | null = null
   private accessCatalog: AccessCatalog | null = null
   private teamDirectoryCache: TeamDirectoryResult | null = null
   private teamContextQueue: Promise<void> = Promise.resolve()
@@ -1337,7 +1316,6 @@ export class AppService {
     this.sessionToken = token
     if (tokenChanged) {
       this.rpcTokenManager.clear()
-      this.profileUiBaseUrlCache = null
       this.accessCatalog = null
       await this.tokenStore.setSessionToken(token, getActiveEnvKey())
     }
@@ -1704,7 +1682,6 @@ export class AppService {
     this.sessionToken = null
     this.me = null
     this.clearEffectiveRuntimeRpcEndpoint()
-    this.profileUiBaseUrlCache = null
     this.accessCatalog = null
     this.teamDirectoryCache = null
     this.workflowApprovalTeamById.clear()
@@ -2539,7 +2516,7 @@ export class AppService {
 
   async openForgotPassword(email: string): Promise<{ profileUiUrl: string }> {
     const normalizedEmail = email.trim().toLowerCase()
-    const profileUiBaseUrl = requireProfileUiBaseUrlForBrowserAction()
+    const profileUiBaseUrl = profileUiBaseUrlForConnectedEnvironment()
     const profileUiUrl = new URL('/forgot-password', `${profileUiBaseUrl.replace(/\/+$/, '')}/`)
     if (normalizedEmail) profileUiUrl.searchParams.set('email', normalizedEmail)
     await openExternalDataUrl(profileUiUrl.toString())
@@ -2550,8 +2527,10 @@ export class AppService {
     email: string,
     options: ProfileSettingsOpenOptions = {}
   ): Promise<{ profileUiUrl: string }> {
-    const normalizedEmail = email.trim().toLowerCase()
-    const profileUiBaseUrl = await this.resolveProfileUiBaseUrl(normalizedEmail)
+    // `email` stays in the signature because callers still pass the signed-in address.
+    // It does not choose the origin: the connected server does.
+    void email
+    const profileUiBaseUrl = this.resolveProfileUiBaseUrl()
 
     const network = String(options.network || '')
       .trim()
@@ -2566,50 +2545,13 @@ export class AppService {
     return { profileUiUrl: profileUiUrl.toString() }
   }
 
-  private async resolveProfileUiBaseUrl(
-    email?: string,
-    options: { fallbackOnLookupError?: boolean } = {}
-  ): Promise<string> {
-    const { fallbackOnLookupError = true } = options
-    if (config.desktopProfileUiBaseUrlExplicit) {
-      const explicitBaseUrl = normalizeExplicitProfileUiBaseUrl(config.desktopProfileUiBaseUrl)
-      if (!explicitBaseUrl) {
-        throw new Error(PROFILE_UI_BASE_URL_ORIGIN_ERROR)
-      }
-      return explicitBaseUrl
-    }
-    // The active server is the authority for its own Profile UI, so its answer goes before the
-    // invitation hub, and before the no-email exit so that no hub request is made at all.
-    const discoveredBaseUrl = getDiscoveredProfileUiOrigin()
-    if (discoveredBaseUrl) return discoveredBaseUrl
-    const normalizedEmail = String(email || this.me?.email || '')
-      .trim()
-      .toLowerCase()
-    if (!normalizedEmail) {
-      if (fallbackOnLookupError) return config.desktopProfileUiBaseUrl
-      throw new Error('Cannot resolve the Profile UI for this desktop session')
-    }
-    const cacheKey = `${getActiveEnvKey()}:${this.me?.id || ''}:${normalizedEmail}`
-    if (this.profileUiBaseUrlCache?.key === cacheKey) {
-      return this.profileUiBaseUrlCache.value
-    }
-    try {
-      const activation =
-        await this.memberRegistrationServiceClient.getInvitationProfile(normalizedEmail)
-      const profileUiBaseUrl = String(activation.profileUiBaseUrl || '').trim()
-      if (!profileUiBaseUrl) {
-        if (!fallbackOnLookupError) {
-          throw new Error('the invitation profile did not provide a Profile UI URL')
-        }
-        return config.desktopProfileUiBaseUrl
-      }
-      this.profileUiBaseUrlCache = { key: cacheKey, value: profileUiBaseUrl }
-      return profileUiBaseUrl
-    } catch (error) {
-      if (fallbackOnLookupError) return config.desktopProfileUiBaseUrl
-      const message = error instanceof Error ? error.message : String(error)
-      throw new Error(`Cannot resolve a shareable Profile UI link: ${message}`)
-    }
+  /**
+   * Origin for Account and social-channel links. The email is not an input: those links follow
+   * the connected server, including when it published `profileUiBaseUrl: null` or omitted the
+   * field and nothing is stored.
+   */
+  private resolveProfileUiBaseUrl(): string {
+    return profileUiBaseUrlForConnectedEnvironment()
   }
 
   async completeDesktopSetup(email: string, authorizationToken: string) {
