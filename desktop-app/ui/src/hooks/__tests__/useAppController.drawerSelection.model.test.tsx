@@ -382,7 +382,7 @@ const commandArbs = [
     })
   ),
   // Drawer pick of a chat, the latest chat or a new chat, for the same or another agent,
-  // optionally batched with closing the Apps picker as the NudgeArea "new chat" does.
+  // optionally batched with closing the Apps picker.
   fc
     .tuple(fc.constantFrom(...AGENTS), drawerPickKindArb, fc.boolean(), releasesArb)
     .map(([agent, kind, nudgeBatch, releases]) =>
