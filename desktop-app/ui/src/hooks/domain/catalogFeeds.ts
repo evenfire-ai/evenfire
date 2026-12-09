@@ -32,7 +32,9 @@ import type {
   CatalogLocalEntry,
   CatalogLocalIndex,
   CatalogLocalMask,
+  CatalogLocalReadToken,
   CatalogTailToken,
+  CatalogUnreadWrite,
 } from './catalogFeeds.types'
 
 /**
@@ -97,6 +99,7 @@ function newMask(generation: number): CatalogLocalMask {
     localRows: new Map(),
     localEntries: new Map(),
     failedAgents: new Set(),
+    unreadWrites: new Map(),
   }
 }
 
@@ -139,13 +142,17 @@ function localRowFrom(agent: string, entry: CatalogLocalEntry): CatalogFeedRow {
   }
 }
 
-/** The local index only adds what this device knows; server fields stay. */
+/**
+ * The local index only adds what this device knows; server fields stay. The
+ * unread flag is the index's, not an OR with the row: the catalog never reports
+ * it, and a flag this device changed later is laid over by the caller.
+ */
 function withLocalFields(row: CatalogFeedRow, local: CatalogFeedRow): CatalogFeedRow {
   return {
     ...row,
     localActivityAt: maxOrNull(row.localActivityAt, local.localActivityAt),
     lastActivityAt: maxOrNull(row.lastActivityAt, local.lastActivityAt),
-    unreadTerminal: row.unreadTerminal || local.unreadTerminal,
+    unreadTerminal: local.unreadTerminal,
     lastTerminalAt: laterInstant(row.lastTerminalAt, local.lastTerminalAt),
     origin: row.origin ?? local.origin ?? null,
   }
@@ -182,13 +189,25 @@ export interface CatalogFeeds {
   /** A row for a chat opened before its feed lists it. */
   upsertProvisionalEntry: (agent: string, chatId: string, title: string) => void
   applyTitle: (agent: string, chatId: string, title: string) => void
-  markUnread: (agent: string, chatId: string) => void
-  clearUnread: (agent: string, chatId: string) => void
+  /**
+   * A hidden terminal flagged the chat; `write` is the disk write of the flag.
+   * A rejected write makes the list read the disk again once the chat's writes
+   * settle: the disk decides.
+   */
+  markUnread: (agent: string, chatId: string, write: Promise<unknown>) => void
+  /** The chat was opened; `write` as for `markUnread`. */
+  clearUnread: (agent: string, chatId: string, write: Promise<unknown>) => void
   removeRow: (agent: string, chatId: string) => void
   /** A revoked host: its rows leave every feed until a head brings them back. */
   hideAgent: (agent: string) => void
+  /** Call before each read of a local index whose result goes to `facadeMerged`. */
+  beginLocalRead: () => CatalogLocalReadToken
   /** Folds a facade's local index into the feeds and returns the facade's view. */
-  facadeMerged: (agent: string, index: CatalogLocalIndex) => CatalogFeedRow[]
+  facadeMerged: (
+    agent: string,
+    index: CatalogLocalIndex,
+    token: CatalogLocalReadToken
+  ) => CatalogFeedRow[]
   /** The server's activity for a chat, from any feed that lists it in chain. */
   serverActivityAt: (agent: string, chatId: string) => number | null
   /** The catalog's title for a chat, from any feed that lists it in chain. */
@@ -220,6 +239,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   // The access list a scope starts with is only trusted once menu data loaded:
   // until then it may still be the previous identity's agents.
   let localReadPending = false
+  let unreadSeq = 0
 
   const isCurrent = (token: { generation: number; scope: string }) =>
     token.generation === generation && token.scope === scope
@@ -379,7 +399,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       'head',
       mergeOptions(feed, page.issueSeq, filteredAgents)
     )
-    feed.rows = merged.rows
+    feed.rows = overlayPage(merged.rows, kept)
     feed.chain = merged.chain
     feed.tailInFlight = null
     feed.headState = 'loaded'
@@ -600,6 +620,32 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     deps.onChange()
   }
 
+  /** The flag this device set on the chat, over whatever the row carries. */
+  const withUnreadWrite = (row: CatalogFeedRow): CatalogFeedRow => {
+    const write = mask.unreadWrites.get(catalogFeedRowKey(row))
+    return write === undefined || write.value === row.unreadTerminal
+      ? row
+      : { ...row, unreadTerminal: write.value }
+  }
+
+  /**
+   * What this device knows of a row: the local index, then the unread flag it
+   * set. The same for a row the index adds and for a row a page brings, so the
+   * list does not depend on whether the index or the page lands first.
+   */
+  const overlayLocal = (row: CatalogFeedRow): CatalogFeedRow => {
+    const local = mask.localRows.get(catalogFeedRowKey(row))
+    return withUnreadWrite(local ? withLocalFields(row, local) : row)
+  }
+
+  /** The rows a page brought, with what this device knows of them. */
+  const overlayPage = (rows: CatalogFeedRow[], items: readonly CatalogSessionItem[]) => {
+    const inPage = new Set(items.map(item => `${item.agent}:${item.chatId}`))
+    return rows
+      .map(row => (inPage.has(catalogFeedRowKey(row)) ? overlayLocal(row) : row))
+      .sort(compareCatalogFeedRows)
+  }
+
   const addLocalRows = (feed: CatalogFeedState, agent: string) => {
     const now = deps.now()
     const published = hasPublishedHead(feed)
@@ -607,20 +653,44 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     for (const [key, local] of mask.localRows) {
       if (local.agent !== agent || isTombstoned(local.agent, local.chatId)) continue
       const existing = byKey.get(key)
-      if (existing) byKey.set(key, withLocalFields(existing, local))
+      if (existing) byKey.set(key, overlayLocal(existing))
       // After a head only a local candidate joins; before it, the index is the
       // provisional view.
-      else if (!published || isLocalOnlyCandidate(local, now)) byKey.set(key, local)
+      else if (!published || isLocalOnlyCandidate(local, now)) byKey.set(key, overlayLocal(local))
     }
     feed.rows = [...byKey.values()].sort(compareCatalogFeedRows)
   }
 
-  const applyLocalIndex = (agent: string, index: CatalogLocalIndex) => {
+  const beginLocalRead = (): CatalogLocalReadToken => {
+    const pending = new Set<string>()
+    for (const [key, write] of mask.unreadWrites) if (write.pending > 0) pending.add(key)
+    return { mask, seq: unreadSeq, pending }
+  }
+
+  const applyLocalIndex = (
+    agent: string,
+    index: CatalogLocalIndex,
+    token: CatalogLocalReadToken
+  ) => {
     for (const chatId of index.deletedChatIds) mask.tombstones.add(`${agent}:${chatId}`)
     for (const entry of index.entries) {
       const row = localRowFrom(agent, entry)
-      mask.localRows.set(catalogFeedRowKey(row), row)
-      mask.localEntries.set(catalogFeedRowKey(row), entry)
+      const key = catalogFeedRowKey(row)
+      const write = mask.unreadWrites.get(key)
+      if (write && (write.seq > token.seq || token.pending.has(key))) {
+        // Main does not queue index reads behind index writes: this sample may
+        // predate the flag this device set since, so its flag is not news.
+        const kept = mask.localRows.get(key)
+        mask.localRows.set(key, {
+          ...row,
+          unreadTerminal: kept?.unreadTerminal ?? write.value,
+          lastTerminalAt: kept?.lastTerminalAt ?? null,
+        })
+      } else {
+        if (write) write.value = row.unreadTerminal
+        mask.localRows.set(key, row)
+      }
+      mask.localEntries.set(key, entry)
     }
     for (const feed of feeds.values()) {
       if (feedIncludes(feed.key, agent)) addLocalRows(feed, agent)
@@ -629,10 +699,12 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
 
   const readLocalIndex = (agent: string, forGeneration: number) => {
     const forScope = scope
+    const token = beginLocalRead()
     deps.readLocalIndex(agent).then(
       index => {
         if (disposed || forGeneration !== generation || forScope !== scope) return
-        applyLocalIndex(agent, index)
+        if (token.mask !== mask) return
+        applyLocalIndex(agent, index, token)
         deps.onChange()
       },
       // An unreadable index only loses the local paint of that agent; the
@@ -769,7 +841,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       'tail',
       mergeOptions(feed, page.issueSeq, new Set())
     )
-    feed.rows = merged.rows
+    feed.rows = overlayPage(merged.rows, kept)
     feed.chain = merged.chain
     feed.brokenStreak = 0
     deps.onPublish({
@@ -873,7 +945,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   // ─── Live mutators ───
   //
   // They write every feed whose filter holds the row (`all` and the agent's own
-  // feed), mounted or not, and never a tombstoned chat or a held host's.
+  // feed), mounted or not, and never a tombstoned chat. A held host's rows take
+  // only the unread flag (hidden until the release); the other mutators skip
+  // them.
 
   const feedsOf = (agent: string) => {
     const own = feeds.get(`agent:${agent}`)
@@ -937,10 +1011,10 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
 
   const appendNewEntry: CatalogFeeds['appendNewEntry'] = (agent, meta) => {
     const at = parseInstant(meta.updatedAt) ?? deps.now()
-    const fresh: CatalogFeedRow = {
+    const fresh: CatalogFeedRow = withUnreadWrite({
       ...localRowFrom(agent, meta),
       origin: meta.origin ?? 'local',
-    }
+    })
     stampActivity(
       agent,
       meta.id,
@@ -990,7 +1064,10 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       } else if (feed.key !== 'all') {
         // Opening is not activity: the row joins its agent's feed out of chain
         // and unstamped, and the next head keeps it only if it is listed.
-        replaceRow(feed, { ...localRowFrom(agent, meta), title, localActivityAt: null })
+        replaceRow(
+          feed,
+          withUnreadWrite({ ...localRowFrom(agent, meta), title, localActivityAt: null })
+        )
       }
     }
     deps.onChange()
@@ -1004,21 +1081,24 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     if (existing) {
       if (title) replaceRow(feed, { ...existing, title })
     } else {
-      replaceRow(feed, {
-        agent,
-        chatId,
-        title,
-        lastActivityAt: null,
-        chainId: null,
-        serverActivityAt: null,
-        localActivityAt: null,
-        localActivitySeq: null,
-        origin: null,
-        messageCount: 0,
-        unreadTerminal: false,
-        lastTerminalAt: null,
-        provisional: true,
-      })
+      replaceRow(
+        feed,
+        withUnreadWrite({
+          agent,
+          chatId,
+          title,
+          lastActivityAt: null,
+          chainId: null,
+          serverActivityAt: null,
+          localActivityAt: null,
+          localActivitySeq: null,
+          origin: null,
+          messageCount: 0,
+          unreadTerminal: false,
+          lastTerminalAt: null,
+          provisional: true,
+        })
+      )
     }
     deps.onChange()
   }
@@ -1033,8 +1113,50 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     deps.onChange()
   }
 
-  const setUnread = (agent: string, chatId: string, unread: boolean) => {
-    if (!mayWrite(agent, chatId)) return
+  /**
+   * Counts a disk write of the flag. When the last write of the chat settles
+   * and any of the batch was rejected, the disk is read again: whatever it
+   * holds is what the list shows.
+   */
+  const trackUnreadWrite = (agent: string, entry: CatalogUnreadWrite, write: Promise<unknown>) => {
+    const owner = mask
+    entry.pending += 1
+    void write
+      .then(
+        () => undefined,
+        () => {
+          entry.rejected = true
+        }
+      )
+      .then(() => {
+        if (disposed || mask !== owner) return
+        entry.pending -= 1
+        if (entry.pending > 0 || !entry.rejected) return
+        entry.rejected = false
+        if (deps.getAgentNames().includes(agent)) readLocalIndex(agent, generation)
+      })
+  }
+
+  const setUnread = (agent: string, chatId: string, unread: boolean, write: Promise<unknown>) => {
+    // A held host still takes the flag: its rows are only hidden, and a head on
+    // release would otherwise bring them back without it.
+    if (disposed || generation < 0 || isTombstoned(agent, chatId)) {
+      // Nothing here follows this write any more; its rejection is not news.
+      write.catch(() => undefined)
+      return
+    }
+    unreadSeq += 1
+    const key = `${agent}:${chatId}`
+    const entry = mask.unreadWrites.get(key) ?? {
+      seq: unreadSeq,
+      pending: 0,
+      value: unread,
+      rejected: false,
+    }
+    entry.seq = unreadSeq
+    entry.value = unread
+    mask.unreadWrites.set(key, entry)
+    trackUnreadWrite(agent, entry, write)
     let changed = false
     for (const feed of feedsOf(agent)) {
       const existing = findRow(feed, agent, chatId)
@@ -1069,13 +1191,14 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
    * active chat is still found. Local entries inside the loaded range that the
    * catalog does not list (and are not local candidates) stay out.
    */
-  const facadeMerged: CatalogFeeds['facadeMerged'] = (agent, index) => {
-    applyLocalIndex(agent, index)
+  const facadeMerged: CatalogFeeds['facadeMerged'] = (agent, index, token) => {
+    // A read issued for an earlier mask (a sign-in since) only returns its view.
+    if (token.mask === mask) applyLocalIndex(agent, index, token)
     const key: CatalogFeedKey = `agent:${agent}`
     const feed = feeds.get(key)
     const locals = index.entries
       .filter(entry => !isTombstoned(agent, entry.id))
-      .map(entry => localRowFrom(agent, entry))
+      .map(entry => withUnreadWrite(localRowFrom(agent, entry)))
     if (!feed || !hasPublishedHead(feed)) {
       deps.onChange()
       return locals.sort(compareCatalogFeedRows)
@@ -1145,10 +1268,11 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     upsertHydratedEntry,
     upsertProvisionalEntry,
     applyTitle,
-    markUnread: (agent, chatId) => setUnread(agent, chatId, true),
-    clearUnread: (agent, chatId) => setUnread(agent, chatId, false),
+    markUnread: (agent, chatId, write) => setUnread(agent, chatId, true, write),
+    clearUnread: (agent, chatId, write) => setUnread(agent, chatId, false, write),
     removeRow,
     hideAgent,
+    beginLocalRead,
     facadeMerged,
     serverActivityAt,
     catalogTitle,

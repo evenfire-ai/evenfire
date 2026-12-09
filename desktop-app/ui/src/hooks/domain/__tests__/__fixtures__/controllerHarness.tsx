@@ -1,4 +1,4 @@
-import { type ReactNode, Suspense, useLayoutEffect } from 'react'
+import { type ReactNode, useLayoutEffect } from 'react'
 import { expect, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import type { TaskTracker } from '@contexts/AgentTaskTrackerContext'
@@ -43,8 +43,6 @@ export interface RenderControllerResult {
 }
 
 export interface RenderControllerOptions {
-  /** Catch a test's intentional render suspension without replacing the hook. */
-  suspenseBoundary?: boolean
   /** Observe committed controller state before its passive effects synchronize refs. */
   onLayoutCommit?: (controller: ReturnType<typeof useAgentChatController>) => void
   /** Called with the controller's return value on every render, for frame-level assertions. */
@@ -137,9 +135,7 @@ export function renderController(
       initialProps: params,
       reactStrictMode: options.reactStrictMode,
       wrapper: ({ children }: { children: ReactNode }) => (
-        <AgentTaskTrackerProvider>
-          {options.suspenseBoundary ? <Suspense fallback={null}>{children}</Suspense> : children}
-        </AgentTaskTrackerProvider>
+        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
       ),
     }
   )

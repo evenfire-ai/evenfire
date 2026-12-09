@@ -1,4 +1,3 @@
-import { inject } from 'vitest'
 import { readFileSync } from 'node:fs'
 import sessionProducer from './bug341SessionProducer.json'
 import taskProgressCompleted from './bug341TaskProgressCompleted.json'
@@ -8,10 +7,6 @@ const fixtures: Record<string, unknown> = {
   'bug341SessionProducer.json': sessionProducer,
   'bug341TaskProgressCompleted.json': taskProgressCompleted,
   'bug341TaskProgressGone.json': taskProgressGone,
-}
-
-export function bug341ScratchRoot(): string {
-  return process.env.BUG341_SCRATCH_DIR ?? inject('mockClerumStoreRoot')
 }
 
 export function readBug341Fixture(fileName: string, outputVariable: string): unknown {

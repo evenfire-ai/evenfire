@@ -1226,14 +1226,12 @@ export function useAgentChatController({
         switch (effect.type) {
           case 'mark_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            void chatStore.markUnreadTerminal(agentRef, chatId)
-            markUnreadInList(agentRef, chatId)
+            markUnreadInList(agentRef, chatId, chatStore.markUnreadTerminal(agentRef, chatId))
             break
           }
           case 'clear_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            void chatStore.clearUnreadTerminal(agentRef, chatId)
-            clearUnreadInList(agentRef, chatId)
+            clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
             break
           }
           case 'emit_approval_notification': {
@@ -1644,8 +1642,7 @@ export function useAgentChatController({
       // is fresh-`false` while the persisted disk badge is `true` — CHAT_OPENED's
       // flag-gated effect wouldn't fire, so the badge must still be cleared here.
       dispatchSession(key, { type: 'CHAT_OPENED' })
-      void chatStore.clearUnreadTerminal(agentRef, chatId)
-      clearUnreadInList(agentRef, chatId)
+      clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
       scrollChatToBottom()
 
       // A deliberate user re-open grants a fresh re-rejoin quota — the cap only
