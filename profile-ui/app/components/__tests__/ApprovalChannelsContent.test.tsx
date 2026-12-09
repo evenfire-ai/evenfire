@@ -2,14 +2,38 @@ import React from 'react'
 import type { ReactNode } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom/vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { preferredAccountOptionLabel } from '@lib/approvalChannels'
 import type {
   ApprovalChannelTarget,
   WorkflowApprovalMediumAccount,
 } from '@/app/types/approvalChannels'
-import type { NotificationPreferences } from '@/app/types/profile'
+import type { NotificationPreferenceMedium, NotificationPreferences } from '@/app/types/profile'
 import { ApprovalChannelsContent } from '../../settings/ApprovalChannelsContent'
+
+type PutCase = {
+  id: string
+  stored: unknown
+  active: Array<{ ref: string; medium: NotificationPreferenceMedium }>
+  body: Record<string, unknown>
+}
+
+// The shared PUT case table, read at runtime as the fake server's contract test
+// reads it: the image build type-checks this file with only profile-ui/ in its
+// context, where the repository contract is absent.
+function putCase(id: string): PutCase {
+  const table = JSON.parse(
+    readFileSync(
+      resolve(process.cwd(), '../tests/contracts/notification-preferences-put-cases.json'),
+      'utf8'
+    )
+  ) as { cases: PutCase[] }
+  const found = table.cases.find(candidate => candidate.id === id)
+  if (!found) throw new Error(`case ${id} is missing from the PUT case table`)
+  return found
+}
 
 const mocks = vi.hoisted(() => ({
   getNotificationPreferences: vi.fn(),
@@ -52,7 +76,7 @@ const slackAccount: WorkflowApprovalMediumAccount = {
 const selectedPreferences: NotificationPreferences = {
   preferredMedium: 'slack',
   preferredAccountId: slackAccount.id,
-  channelFallbackEnabled: true,
+  channelFallbackEnabled: false,
   verifiedMedia: ['slack'],
 }
 
@@ -109,6 +133,39 @@ vi.mock('@lib/approvalChannels', async importOriginal => {
 
 function renderTab() {
   return render(<ApprovalChannelsContent />)
+}
+
+const FALLBACK_LABEL = 'Also send plugin notifications to my external channel'
+const FALLBACK_DESCRIPTION =
+  'Plugin notifications go to the Desktop app first. When this is on, a notification the Desktop app does not confirm in time is also sent to your preferred channel. Approval notifications are not affected.'
+const NO_CHANNEL_NOTE = 'No external channels are connected. Connect one under Social channels.'
+
+function fallbackCheckbox() {
+  return screen.getByRole('checkbox', { name: new RegExp(`^${FALLBACK_LABEL}`) })
+}
+
+function pluginSection() {
+  return screen.getByRole('heading', { name: 'Plugin notifications' }).closest('section')!
+}
+
+// A browser dispatches no user click to a disabled form control. jsdom's
+// synthetic click still toggles a disabled checkbox and React then fires its
+// onChange, so a click that may land on a disabled control goes through here.
+function userClick(element: HTMLElement) {
+  if ((element as HTMLInputElement | HTMLButtonElement).disabled) return
+  fireEvent.click(element)
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(res => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+function putBody(call: number): Record<string, unknown> {
+  return mocks.updateNotificationPreferences.mock.calls[call]![0] as Record<string, unknown>
 }
 
 beforeEach(() => {
@@ -186,14 +243,8 @@ describe('Approval channels preferred channel editing', () => {
     ).toHaveTextContent(expectedLabel)
     fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
 
-    await waitFor(() =>
-      expect(mocks.updateNotificationPreferences).toHaveBeenCalledWith({
-        preferredMedium: null,
-        preferredAccountId: null,
-        channelFallbackEnabled: true,
-      })
-    )
-    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1))
+    expect(putBody(0)).toStrictEqual({ preferredMedium: null, preferredAccountId: null })
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: 'Edit preferred approval channel' })).toBeNull()
     )
@@ -231,5 +282,270 @@ describe('Approval channels preferred channel editing', () => {
     renderTab()
 
     await waitFor(() => expect(mocks.routerReplace).toHaveBeenCalledWith('/settings/profile'))
+  })
+})
+
+describe('Approval channels plugin notification fallback', () => {
+  it('shows the plugin notification checkbox unchecked when the stored preference is off', async () => {
+    renderTab()
+
+    expect(await screen.findByRole('heading', { name: 'Plugin notifications' })).toBeInTheDocument()
+    expect(mocks.getNotificationPreferences).toHaveBeenCalledTimes(1)
+    const checkbox = fallbackCheckbox()
+    expect(checkbox).not.toBeChecked()
+    expect(checkbox).toBeEnabled()
+  })
+
+  it('the fallback checkbox is named by its label and described by the description', async () => {
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    const checkbox = screen.getByRole('checkbox', { name: FALLBACK_LABEL })
+    expect(checkbox).toHaveAccessibleName(FALLBACK_LABEL)
+    expect(checkbox).toHaveAccessibleDescription(FALLBACK_DESCRIPTION)
+  })
+
+  it('turning external delivery on sends only the fallback and the marker', async () => {
+    const put = deferred<NotificationPreferences>()
+    mocks.updateNotificationPreferences.mockReturnValue(put.promise)
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(fallbackCheckbox())
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    expect(fallbackCheckbox()).not.toBeChecked()
+
+    await act(async () => {
+      put.resolve({ ...selectedPreferences, channelFallbackEnabled: true })
+    })
+
+    await waitFor(() => expect(fallbackCheckbox()).toBeChecked())
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    expect(putBody(0)).toStrictEqual({
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    })
+    expect(mocks.showToast).toHaveBeenCalledTimes(1)
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      'External delivery of plugin notifications turned on.',
+      { tone: 'success' }
+    )
+  })
+
+  it('turning external delivery off sends only the fallback', async () => {
+    mocks.getNotificationPreferences.mockResolvedValue({
+      ...selectedPreferences,
+      channelFallbackEnabled: true,
+    })
+    mocks.updateNotificationPreferences.mockResolvedValue({
+      ...selectedPreferences,
+      channelFallbackEnabled: false,
+    })
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    expect(fallbackCheckbox()).toBeChecked()
+    fireEvent.click(fallbackCheckbox())
+
+    await waitFor(() => expect(fallbackCheckbox()).not.toBeChecked())
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    expect(putBody(0)).toStrictEqual({ channelFallbackEnabled: false })
+    expect(mocks.showToast).toHaveBeenCalledWith(
+      'External delivery of plugin notifications turned off.',
+      { tone: 'success' }
+    )
+  })
+
+  it('keeps the stored value and shows an error when the update fails', async () => {
+    mocks.updateNotificationPreferences.mockRejectedValue(
+      new Error('500 Internal Server Error - internal_error')
+    )
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(fallbackCheckbox())
+
+    expect(await within(pluginSection()).findByRole('alert')).toHaveTextContent(
+      'Could not update external delivery of plugin notifications.'
+    )
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    expect(fallbackCheckbox()).not.toBeChecked()
+    expect(fallbackCheckbox()).toBeEnabled()
+    expect(mocks.showToast).not.toHaveBeenCalled()
+  })
+
+  it('a successful Refresh clears the fallback error', async () => {
+    mocks.updateNotificationPreferences.mockRejectedValue(
+      new Error('500 Internal Server Error - internal_error')
+    )
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(fallbackCheckbox())
+    // Witness: the failed update showed the error before Refresh.
+    expect(await within(pluginSection()).findByRole('alert')).toHaveTextContent(
+      'Could not update external delivery of plugin notifications.'
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh approval channels' }))
+
+    // Witness: Refresh read the preferences again and the page is ready.
+    await waitFor(() => expect(mocks.getNotificationPreferences).toHaveBeenCalledTimes(2))
+    await screen.findByRole('button', { name: 'Refresh approval channels' })
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    expect(within(pluginSection()).queryByRole('alert')).toBeNull()
+    expect(fallbackCheckbox()).toBeEnabled()
+  })
+
+  it('saving the preferred channel sends only the account and its medium', async () => {
+    const telegramAccount: WorkflowApprovalMediumAccount = {
+      ...slackAccount,
+      id: 'account-2',
+      medium: 'telegram',
+      providerWorkspaceId: null,
+      providerChannelId: 'channel-2',
+      displayName: 'On call',
+    }
+    mocks.listWorkflowApprovalMediums.mockResolvedValue([slackAccount, telegramAccount])
+    // The page holds the fallback as on; the body must not echo it.
+    mocks.getNotificationPreferences.mockResolvedValue({
+      ...selectedPreferences,
+      channelFallbackEnabled: true,
+      verifiedMedia: ['slack', 'telegram'],
+    })
+    mocks.updateNotificationPreferences.mockResolvedValue({
+      ...selectedPreferences,
+      preferredMedium: 'telegram',
+      preferredAccountId: telegramAccount.id,
+      channelFallbackEnabled: true,
+      verifiedMedia: ['slack', 'telegram'],
+    })
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit preferred channel' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit preferred approval channel' })
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Preferred channel' }), {
+      target: { value: telegramAccount.id },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1))
+    expect(putBody(0)).toStrictEqual({
+      preferredMedium: 'telegram',
+      preferredAccountId: telegramAccount.id,
+    })
+    expect(
+      await screen.findByText(preferredAccountOptionLabel(telegramAccount))
+    ).toBeInTheDocument()
+  })
+
+  it('a Teams account is saved with the body of the shared case table', async () => {
+    // The page is the producer of row T1-teams-account-insert: its accounts and
+    // its stored state are the row's, and the body it sends must be the row's.
+    const row = putCase('T1-teams-account-insert')
+    expect(row.stored).toBeNull()
+    const accountIdOf = (ref: string) => `account-${ref}`
+    const accounts: WorkflowApprovalMediumAccount[] = row.active.map(account => ({
+      ...slackAccount,
+      id: accountIdOf(account.ref),
+      medium: account.medium,
+      providerChannelId: `channel-${account.ref}`,
+      displayName: `Channel ${account.ref}`,
+    }))
+    const teamsAccount = accounts.find(account => account.medium === 'teams')!
+    expect(teamsAccount).toBeDefined()
+    const expectedBody = Object.fromEntries(
+      Object.entries(row.body).map(([key, value]) => [
+        key,
+        typeof value === 'string' && value.startsWith('@') ? accountIdOf(value.slice(1)) : value,
+      ])
+    )
+    expect(expectedBody.preferredAccountId).toBe(teamsAccount.id)
+    const verifiedMedia = [...new Set(accounts.map(account => account.medium))].sort()
+    mocks.listWorkflowApprovalMediums.mockResolvedValue(accounts)
+    // No stored row: the GET reports no medium, no account and the fallback off.
+    mocks.getNotificationPreferences.mockResolvedValue({
+      preferredMedium: null,
+      preferredAccountId: null,
+      channelFallbackEnabled: false,
+      verifiedMedia,
+    })
+    mocks.updateNotificationPreferences.mockResolvedValue({
+      preferredMedium: 'teams',
+      preferredAccountId: teamsAccount.id,
+      channelFallbackEnabled: false,
+      verifiedMedia,
+    })
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(screen.getByRole('button', { name: 'Edit preferred channel' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit preferred approval channel' })
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Preferred channel' }), {
+      target: { value: teamsAccount.id },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+
+    await waitFor(() => expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1))
+    expect(putBody(0)).toStrictEqual(expectedBody)
+    expect(await screen.findByText(preferredAccountOptionLabel(teamsAccount))).toBeInTheDocument()
+  })
+
+  it('disables the checkbox and the Edit button while an update is pending', async () => {
+    const put = deferred<NotificationPreferences>()
+    mocks.updateNotificationPreferences.mockReturnValue(put.promise)
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    fireEvent.click(fallbackCheckbox())
+
+    expect(fallbackCheckbox()).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Edit preferred channel' })).toBeDisabled()
+    userClick(fallbackCheckbox())
+    userClick(screen.getByRole('button', { name: 'Edit preferred channel' }))
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('dialog', { name: 'Edit preferred approval channel' })).toBeNull()
+
+    await act(async () => {
+      put.resolve({ ...selectedPreferences, channelFallbackEnabled: true })
+    })
+
+    await waitFor(() => expect(fallbackCheckbox()).toBeEnabled())
+    expect(screen.getByRole('button', { name: 'Edit preferred channel' })).toBeEnabled()
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(1)
+
+    // A pending preferred-channel save disables the checkbox too (shared busy).
+    const save = deferred<NotificationPreferences>()
+    mocks.updateNotificationPreferences.mockReturnValue(save.promise)
+    fireEvent.click(screen.getByRole('button', { name: 'Edit preferred channel' }))
+    const dialog = await screen.findByRole('dialog', { name: 'Edit preferred approval channel' })
+    fireEvent.change(within(dialog).getByRole('combobox', { name: 'Preferred channel' }), {
+      target: { value: '' },
+    })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(2)
+    expect(fallbackCheckbox()).toBeDisabled()
+    userClick(fallbackCheckbox())
+    expect(mocks.updateNotificationPreferences).toHaveBeenCalledTimes(2)
+
+    await act(async () => {
+      save.resolve({
+        ...selectedPreferences,
+        preferredMedium: null,
+        preferredAccountId: null,
+        channelFallbackEnabled: true,
+      })
+    })
+    await waitFor(() => expect(fallbackCheckbox()).toBeEnabled())
+  })
+
+  it('keeps the checkbox enabled when no channel is connected and shows the no-channel note once', async () => {
+    mocks.listWorkflowApprovalMediums.mockResolvedValue([])
+    renderTab()
+
+    await screen.findByRole('heading', { name: 'Plugin notifications' })
+    expect(fallbackCheckbox()).toBeEnabled()
+    expect(screen.getAllByText(NO_CHANNEL_NOTE)).toHaveLength(1)
   })
 })

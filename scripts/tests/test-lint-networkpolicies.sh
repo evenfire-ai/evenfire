@@ -4,19 +4,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 TMP_DIR="$(mktemp -d)"
 
-# The minikube k8s-api-ip patch is a machine-specific, gitignored file rendered
-# at setup time. On a developer box with a live minikube it may already exist;
-# this test shadows it with a dummy render below. Save the real one (if any) and
-# restore it on EXIT so the test leaves the working tree exactly as it found it.
-MINIKUBE_API_IP_PATCH=""
-MINIKUBE_API_IP_PATCH_BACKUP=""
-MINIKUBE_API_IP_PATCH_PREEXISTING=0
+# The minikube overlay renders two generated, gitignored patches
+# (k8s-api-ip.yaml and profile-ui-origin.yaml). A developer's checkout may hold
+# real ones for a live profile -- possibly while a T2 run is deploying from it --
+# so this test renders a COPY of deploy/ and never writes into the checkout.
 cleanup() {
-  if [[ "${MINIKUBE_API_IP_PATCH_PREEXISTING}" -eq 1 ]]; then
-    cp "${MINIKUBE_API_IP_PATCH_BACKUP}" "${MINIKUBE_API_IP_PATCH}"
-  elif [[ -n "${MINIKUBE_API_IP_PATCH:-}" && -f "${MINIKUBE_API_IP_PATCH}" ]]; then
-    rm -f "${MINIKUBE_API_IP_PATCH}"
-  fi
   rm -rf "${TMP_DIR}"
 }
 trap cleanup EXIT
@@ -151,30 +143,34 @@ ${PUBLIC_EXCEPT_BLOCK}"
 run_lint "${TMP_DIR}/public-with-excepts.yaml" >/dev/null
 echo "PASS: lint-networkpolicies allows public-only exception set with explicit ports"
 
-# The minikube overlay references patches/k8s-api-ip.yaml, which is rendered
-# from a gitignored template at setup time (deploy/scripts/minikube-detect-k8s-api-ip.sh)
-# and absent on a fresh checkout — so `kubectl kustomize` would abort with a
-# "no such file" evalsymlink error before ever reaching a lint verdict. Render
-# it inline here from the template with a placeholder CIDR, exactly as the
-# single-writer CI step does (.github/workflows/ci-public.yml), so this test
-# exercises the real rendered overlay instead of failing on a missing env file.
-MINIKUBE_API_IP_TEMPLATE="${ROOT}/deploy/overlays/minikube/patches/k8s-api-ip.yaml.template"
-MINIKUBE_API_IP_PATCH="${ROOT}/deploy/overlays/minikube/patches/k8s-api-ip.yaml"
-if [[ ! -f "${MINIKUBE_API_IP_TEMPLATE}" ]]; then
-  echo "FAIL: missing ${MINIKUBE_API_IP_TEMPLATE}; cannot render the minikube k8s-api-ip patch" >&2
-  exit 1
-fi
-if [[ -f "${MINIKUBE_API_IP_PATCH}" ]]; then
-  # A developer's real rendered patch is present — preserve it so the dummy
-  # render below doesn't clobber it; the EXIT trap restores it verbatim.
-  MINIKUBE_API_IP_PATCH_BACKUP="${TMP_DIR}/k8s-api-ip.yaml.orig"
-  cp "${MINIKUBE_API_IP_PATCH}" "${MINIKUBE_API_IP_PATCH_BACKUP}"
-  MINIKUBE_API_IP_PATCH_PREEXISTING=1
-fi
-sed 's#__K8S_API_IP__#10.96.0.1#g' "${MINIKUBE_API_IP_TEMPLATE}" >"${MINIKUBE_API_IP_PATCH}"
+# The minikube overlay patches with two generated, gitignored files absent on a
+# fresh checkout, so `kubectl kustomize` would abort with an evalsymlink error
+# before reaching a lint verdict. Render a copy of deploy/ instead: k8s-api-ip
+# from its template with a placeholder CIDR (as the single-writer CI step does)
+# and profile-ui-origin through its real generator, for a shared profile and an
+# empty profile cache. The checkout's own generated files are only fingerprinted
+# to prove they are left byte for byte.
+root_generated_digest() {
+  local f
+  for f in k8s-api-ip.yaml profile-ui-origin.yaml; do
+    f="${ROOT}/deploy/overlays/minikube/patches/${f}"
+    if [[ -f "${f}" ]]; then shasum -a 256 "${f}" | awk '{print $1}'; else echo absent; fi
+  done
+}
+ROOT_GENERATED_BEFORE="$(root_generated_digest)"
+MINIKUBE_COPY="${TMP_DIR}/render-copy"
+mkdir -p "${MINIKUBE_COPY}"
+cp -R "${ROOT}/deploy" "${MINIKUBE_COPY}/deploy"
+MINIKUBE_COPY_OVERLAY="${MINIKUBE_COPY}/deploy/overlays/minikube"
+sed 's#__K8S_API_IP__#10.96.0.1#g' "${MINIKUBE_COPY_OVERLAY}/patches/k8s-api-ip.yaml.template" \
+  >"${MINIKUBE_COPY_OVERLAY}/patches/k8s-api-ip.yaml"
+CLERUM_PROFILE_CACHE_ROOT="${TMP_DIR}/profile-cache" \
+  env -u CLERUM_PROFILE_PORTS_ENV -u PROFILE_UI_URL \
+  bash "${ROOT}/scripts/minikube/render-profile-ui-origin-patch.sh" ensure \
+  --context clerum-test --overlay-dir "${MINIKUBE_COPY_OVERLAY}" >/dev/null
 
 MINIKUBE_RENDERED="${TMP_DIR}/minikube-rendered.yaml"
-kubectl kustomize "${ROOT}/deploy/overlays/minikube" >"${MINIKUBE_RENDERED}"
+kubectl kustomize "${MINIKUBE_COPY_OVERLAY}" >"${MINIKUBE_RENDERED}"
 RUBYOPT=--disable=gems ruby -ryaml -e '
   forbidden = %w[allow-dns-egress-sandbox-ui deny-all-sandbox-ui]
   required = %w[sandbox-ui-static-deny-all sandbox-ui-static-dns-egress]
@@ -287,3 +283,9 @@ if run_lint "${BROAD_RENDERED}" >/tmp/lint-netpol-codex-broad.out 2>&1; then
 fi
 grep -q "without public-only exceptions" /tmp/lint-netpol-codex-broad.out
 echo "PASS: lint-networkpolicies rejects a broad Codex proxy egress mutation"
+
+[[ "$(root_generated_digest)" == "${ROOT_GENERATED_BEFORE}" ]] || {
+  echo "FAIL: the checkout's generated minikube patches changed during the test" >&2
+  exit 1
+}
+echo "PASS: the checkout's generated minikube patches are left byte for byte"

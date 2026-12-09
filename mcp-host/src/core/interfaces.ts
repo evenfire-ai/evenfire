@@ -335,4 +335,6 @@ export interface NativeToolConfig {
    *  requires it. Pages are shipped inline, so the value is measured against
    *  the context budget, not the spillover threshold. */
   attachmentTextReadMaxBytes?: number
+  /** profile-ui origin for EvenDrive web links in GFS tool results; null or absent means none. */
+  profileUiBaseUrl?: string | null
 }
