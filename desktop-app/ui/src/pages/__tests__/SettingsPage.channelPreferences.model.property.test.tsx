@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
-import { afterAll, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render } from '@testing-library/react'
+import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { isDeepStrictEqual } from 'node:util'
 import type {
@@ -9,6 +10,7 @@ import type {
 } from '../../../../src/types'
 import { AuthContext } from '../../contexts/AuthContext'
 import { useChannelNotificationPreferencesController } from '../../hooks/domain/useChannelNotificationPreferencesController'
+import { installAntdDomEnvironment } from '../../test/antdDomEnvironment'
 import { SettingsPage } from '../SettingsPage'
 import {
   type FakeStoredRow,
@@ -72,6 +74,7 @@ type World = {
   container: HTMLElement
   update: ReturnType<typeof vi.fn<(body: UpdateNotificationPreferencesInput) => Promise<unknown>>>
   pushToast: ReturnType<typeof vi.fn<(message: string, tone: string) => void>>
+  user: ReturnType<typeof userEvent.setup>
   held: UserNotificationPreferences
   clickContext: ClickContext | null
   failNext: FailureKind | null
@@ -122,14 +125,13 @@ function Harness({ w, auth }: { w: World; auth: ReturnType<typeof makeAuthValue>
 }
 
 const channelSection = (w: World) => {
-  const section = w.container.querySelector<HTMLElement>(
-    'section[aria-labelledby="settings-channel-fallback-heading"]'
-  )
+  const heading = w.container.querySelector<HTMLElement>('#settings-channel-fallback-heading')
+  const section = heading?.closest<HTMLElement>('.ant-card')
   if (!section) throw new Error('the Channel fallback section is not rendered')
   return section
 }
 const mediumSelect = (w: World) => {
-  const select = channelSection(w).querySelector<HTMLSelectElement>('#settings-preferred-medium')
+  const select = channelSection(w).querySelector<HTMLElement>('#settings-preferred-medium')
   if (!select) throw new Error('the preferred channel select is not rendered')
   return select
 }
@@ -138,15 +140,21 @@ const fallbackCheckbox = (w: World) => {
   if (!checkbox) throw new Error('the fallback checkbox is not rendered')
   return checkbox
 }
-const saveButton = (w: World) =>
-  channelSection(w).querySelector<HTMLButtonElement>('.settings-actions button')
+const saveButton = (w: World) => channelSection(w).querySelector<HTMLButtonElement>('button')
 
 const draftMedium = (w: World): DraftMedium => {
-  const value = mediumSelect(w).value
-  if (value === '') return null
-  if (value === 'telegram' || value === 'slack' || value === 'teams') return value
-  throw new Error(`unexpected preferred channel option ${value}`)
+  const label = channelSection(w).querySelector<HTMLElement>('.ant-select-content')?.textContent
+  if (label === 'Most recently verified channel' || label === 'No verified channel') return null
+  if (label === 'Telegram') return 'telegram'
+  if (label === 'Slack') return 'slack'
+  if (label === 'Teams') return 'teams'
+  throw new Error(`unexpected preferred channel label ${label}`)
 }
+
+const mediumSelectDisabled = (w: World) =>
+  mediumSelect(w).closest('.ant-select')?.classList.contains('ant-select-disabled') ?? false
+
+beforeEach(() => installAntdDomEnvironment())
 
 async function mountWorld(s: Scheduler, stored: FakeStoredRow | null): Promise<World> {
   const srv = createNotificationPreferencesFakeServer({ stored, active: ACTIVE })
@@ -154,6 +162,7 @@ async function mountWorld(s: Scheduler, stored: FakeStoredRow | null): Promise<W
     s,
     srv,
     pushToast: vi.fn<(message: string, tone: string) => void>(),
+    user: userEvent.setup(),
     held: { preferredMedium: null, channelFallbackEnabled: false, verifiedMedia: [] },
     clickContext: null,
     failNext: null,
@@ -242,8 +251,7 @@ async function mountWorld(s: Scheduler, stored: FakeStoredRow | null): Promise<W
   })
   w.container = rendered.container
   w.unmount = rendered.unmount
-  const tab = w.container.querySelector<HTMLButtonElement>('#settings-tab-notifications')
-  if (!tab) throw new Error('the Notifications tab is not rendered')
+  const tab = screen.getByRole('tab', { name: 'Notifications' })
   await act(async () => {
     fireEvent.click(tab)
   })
@@ -294,11 +302,15 @@ class SetMediumDraft implements Cmd {
   }
   async run(_m: Model, w: World) {
     const select = mediumSelect(w)
-    if (select.disabled) return
+    if (mediumSelectDisabled(w)) return
     w.expectL2 = null
-    await act(async () => {
-      fireEvent.change(select, { target: { value: this.medium ?? '' } })
-    })
+    await w.user.click(select)
+    const label = this.medium
+      ? this.medium[0]!.toUpperCase() + this.medium.slice(1)
+      : w.held.verifiedMedia.length > 1
+        ? 'Most recently verified channel'
+        : 'No verified channel'
+    await w.user.click(screen.getByRole('option', { name: label }))
     if (draftMedium(w) !== this.medium) {
       w.violations.push(`S-e: picked ${this.medium}, the select shows ${draftMedium(w)}`)
     }
@@ -578,7 +590,7 @@ describe('SettingsPage channel preference Save (model)', () => {
         await rest(w)
         checkAtRest(w)
         // Liveness: the example's GET answered and the form is loaded.
-        expect(mediumSelect(w).disabled).toBe(false)
+        expect(mediumSelectDisabled(w)).toBe(false)
       } finally {
         await unmountWorld(w)
       }
