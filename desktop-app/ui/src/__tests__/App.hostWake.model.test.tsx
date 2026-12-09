@@ -792,19 +792,32 @@ describe('host wake oracle — chat store wait', () => {
     return real
   }
 
+  /** Calls issued in 20 ms of real time once the test is done; any is a chain left running. */
+  const callsAfterTheTest = async (real: Real) => {
+    const before = real.bridge.chat.loadMessages.mock.calls.length
+    await new Promise(resolve => realSetTimeout(resolve, 20))
+    return real.bridge.chat.loadMessages.mock.calls.length - before
+  }
+
   it('gives up when the app keeps calling the chat store', async () => {
     // Each answer, one real macrotask later, issues the next call, the way an
-    // effect that re-reads on every answer would.
+    // effect that re-reads on every answer would; the chain stops with the test.
+    let stop = false
     const real: Real = stalledStore(
       () =>
         new Promise(resolve => realSetTimeout(resolve, 1)).then(() => {
-          void real.bridge.chat.loadMessages(A, X)
+          if (!stop) void real.bridge.chat.loadMessages(A, X)
         }) as Promise<unknown>
     )
     void real.bridge.chat.loadMessages(A, X)
-    await expect(releaseAll(real)).rejects.toThrow(
-      /the chat store did not settle: still called after \d+ rounds\npending: loadMessages/
-    )
+    try {
+      await expect(releaseAll(real)).rejects.toThrow(
+        /the chat store did not settle: still called after \d+ rounds\npending: loadMessages/
+      )
+    } finally {
+      stop = true
+    }
+    expect(await callsAfterTheTest(real)).toBe(0)
   }, 20_000)
 
   it('gives up when a chat store call never returns', async () => {
@@ -813,5 +826,6 @@ describe('host wake oracle — chat store wait', () => {
     await expect(releaseAll(real)).rejects.toThrow(
       /the chat store did not settle: a call ran past \d+ms\npending: loadMessages/
     )
+    expect(await callsAfterTheTest(real)).toBe(0)
   }, 20_000)
 })
