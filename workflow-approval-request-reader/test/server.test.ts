@@ -2206,7 +2206,7 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     name: 'teams-two',
     appId: 'teams-app-two',
   }
-  // Bot A of the owner's BUG-344 capture workspace, on a channel that answers every
+  // Bot A of the BUG-344 share fixtures, on a channel that answers every
   // message, so the capture payloads can be delivered as Slack sent them.
   const TARGET_CAPTURE_A_OPEN: FakeSlackTarget = {
     targetId: 'slack:capture-a-open',
