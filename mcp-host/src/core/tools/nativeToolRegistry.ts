@@ -363,6 +363,7 @@ export class NativeToolRegistry implements ToolRegistry {
     const gfsScopes = getGfsToolScopes(gfsEnv)
     if (gfsScopes && gfsScopes.size > 0) {
       const gfsClient = createGfscClient(gfsEnv, { maxRetryWaitMs: config.toolTimeout })
+      const webLinks = { webLinkBase: config.profileUiBaseUrl ?? null }
       const gfsTools = [
         ...(gfsScopes.has('gfs.read')
           ? buildGfsReadTools(gfsClient, {
@@ -371,20 +372,22 @@ export class NativeToolRegistry implements ToolRegistry {
               callerIdentity: gfsDownload?.callerIdentity,
               callerWorkspacePath: gfsDownload?.callerWorkspacePath,
               retentionOwnerId: gfsDownload?.retentionOwnerId,
+              ...webLinks,
             })
           : []),
-        ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient) : []),
+        ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient, webLinks) : []),
         ...(attachmentSaveAvailable(gfsScopes, sourceMessage?.attachments) ||
         (gfsScopes.has('gfs.write') &&
           (attachmentOptions?.channelAttachments?.attachments.length ?? 0) > 0)
           ? buildGfsAttachmentSaveTools(
               gfsClient,
               sourceMessage?.attachments ?? [],
-              attachmentOptions?.channelAttachments
+              attachmentOptions?.channelAttachments,
+              webLinks
             )
           : []),
         ...(gfsScopes.has('gfs.read') && gfsScopes.has('gfs.write')
-          ? buildGfsCopyTools(gfsClient)
+          ? buildGfsCopyTools(gfsClient, webLinks)
           : []),
       ]
       for (const tool of gfsTools) {

@@ -12,6 +12,12 @@
 # The script rewrites all four in one patch. This suite drives the real script with
 # a PATH kubectl stub: no cluster, no context, no credentials.
 #
+# The control-plane copies of the same origin (control-api-config,
+# clerum-channel-reader-config and the evenfire.ai/profile-ui-origin annotation
+# on control-api, HCC and workflow-recipes) come from the overlay render, not
+# from this script. Its --verify-cluster-origin guard only reads them, so the
+# guard cases also assert that no write ever reaches control-plane or channels.
+#
 # Every negative assertion is paired with a positive witness proving the path
 # under test actually ran (the stub call log and the captured patch payload).
 # The stub logs the raw argv, so every call is also checked for the profile's
@@ -86,6 +92,32 @@ if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" == "external-res
   exit 0
 fi
 
+# The control-plane copies the guard reads. Each answers its own variable so a
+# case can misalign exactly one of them.
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "control-api-config" ]]; then
+  printf '%s' "${TEST_S1:-}"
+  exit 0
+fi
+if [[ "${1:-}" == "get" && "${2:-}" == "configmap" && "${3:-}" == "clerum-channel-reader-config" ]]; then
+  printf '%s' "${TEST_S6:-}"
+  exit 0
+fi
+# Like the real kubectl, an annotation key whose dot is not escaped in the
+# jsonpath reads as a nested path and answers nothing.
+if [[ "${1:-}" == "get" && "${2:-}" == "deployment" && "${3:-}" != "external-rest-api" ]]; then
+  annotation_query=false
+  for arg in "$@"; do
+    [[ "${arg}" == 'jsonpath={.spec.template.metadata.annotations.evenfire\.ai/profile-ui-origin}' ]] &&
+      annotation_query=true
+  done
+  [[ "${annotation_query}" == "true" ]] || exit 0
+  case "${3:-}" in
+    control-api) printf '%s' "${TEST_S1A_CONTROL_API-${TEST_S1A:-}}"; exit 0 ;;
+    host-context-controller) printf '%s' "${TEST_S1A_HCC-${TEST_S1A:-}}"; exit 0 ;;
+    workflow-recipes) printf '%s' "${TEST_S1A_WRC-${TEST_S1A:-}}"; exit 0 ;;
+  esac
+fi
+
 if [[ "${1:-}" == "patch" && "${2:-}" == "deployment" && "${3:-}" == "external-rest-api" ]]; then
   next_is_patch=false
   for arg in "$@"; do
@@ -130,7 +162,9 @@ export TEST_STATE_DIR="${STATE_DIR}"
 export PATH="${STUB_BIN}:${PATH}"
 # The default profile cache must never resolve to the operator's real profiles.
 export CLERUM_PROFILE_CACHE_ROOT="${TMP_DIR}/cache-root"
-unset MINIKUBE_PROFILE KUBECONTEXT CLERUM_PROFILE_PORTS_ENV PROFILE_UI_URL
+unset MINIKUBE_PROFILE KUBECONTEXT CLERUM_PROFILE_PORTS_ENV PROFILE_UI_URL BRANCH_PROFILE_DEPLOY_DIR
+# The applied render carries the branch origin unless a case says otherwise.
+export TEST_S1="${EXPECTED_ORIGIN}" TEST_S6="${EXPECTED_ORIGIN}" TEST_S1A="${EXPECTED_ORIGIN}"
 
 ASSERTIONS=0
 fail() {
@@ -399,7 +433,9 @@ EXTERNAL_REST_API_PORT=24097
 RPC_PROXY_PORT=24100
 EOF
 export TEST_CURRENT_ORIGIN=''
-run_sync derived --context "${PROFILE}" --ports-env "${TMP_DIR}/ports-minimal.env"
+# --write-era-only: this case is about the external-rest-api values, and the
+# stubbed control-plane render carries the main ports file's origin.
+run_sync derived --context "${PROFILE}" --ports-env "${TMP_DIR}/ports-minimal.env" --write-era-only
 assert_rc 0 'derived'
 assert_patch_has '"value":"http://127.0.0.1:24007"' 'derived'
 assert_patch_has '"name":"EXTERNAL_REST_API_PUBLIC_BASE_URL","value":"http://127.0.0.1:24097"' 'derived'
@@ -487,6 +523,190 @@ run_sync explicit-missing --context "${PROFILE}" --ports-env "${TMP_DIR}/does-no
 assert_rc 1 'explicit-missing'
 assert_out_has 'profile ports file does not exist' 'explicit-missing'
 assert_no_kubectl_calls 'explicit-missing'
+
+# ---- 13. Guard: a control-plane copy on another origin fails loud, read-only --
+GUARD_READS=(
+  'get configmap control-api-config -n control-plane'
+  'get configmap clerum-channel-reader-config -n channels'
+  'get deployment control-api -n control-plane'
+  'get deployment host-context-controller -n control-plane'
+  'get deployment workflow-recipes -n control-plane'
+)
+assert_guard_read_everything() {
+  local label="$1" needle
+  for needle in "${GUARD_READS[@]}"; do
+    assert_log_has "${needle}" "${label} reads ${needle}"
+  done
+  assert_log_has 'evenfire\.ai/profile-ui-origin' "${label} reads the origin annotation"
+}
+assert_guard_read_nothing() {
+  local label="$1" needle
+  for needle in "${GUARD_READS[@]}"; do
+    if grep -Fq -- "${needle}" "${LOG_FILE}"; then
+      fail "${label}: unexpected guard read '${needle}'"
+    fi
+  done
+  ok
+}
+assert_no_control_plane_write() {
+  local label="$1"
+  if grep -E ' (patch|apply|rollout|scale|annotate|set|delete|edit|replace|label) ' "${LOG_FILE}" |
+    grep -Eq -- '-n (control-plane|channels)|namespace=(control-plane|channels)|(control-api|host-context-controller|workflow-recipes|control-api-config|clerum-channel-reader-config)( |$)'; then
+    fail "${label}: the guard wrote to control-plane or channels"
+  fi
+  ok
+}
+assert_no_era_write() {
+  local label="$1"
+  assert_no_patch "${label}"
+  [[ ! -f "${STATE_DIR}/rollout-status" ]] || fail "${label}: unexpected external-rest-api rollout wait"
+  ok
+}
+era_drift() {
+  export TEST_CURRENT_ORIGIN='http://localhost:3001'
+  export TEST_CURRENT_PROFILE_UI_BASE='http://127.0.0.1:3001'
+  export TEST_CURRENT_PUBLIC_BASE='http://127.0.0.1:8091'
+  export TEST_CURRENT_RPC_PROXY_BASE='http://127.0.0.1:8094'
+}
+era_aligned() {
+  export TEST_CURRENT_ORIGIN="${EXPECTED_ORIGIN}"
+  export TEST_CURRENT_PROFILE_UI_BASE="${EXPECTED_ORIGIN}"
+  export TEST_CURRENT_PUBLIC_BASE="${EXPECTED_EXTERNAL_REST_API_URL}"
+  export TEST_CURRENT_RPC_PROXY_BASE="${EXPECTED_RPC_PROXY_URL}"
+}
+cluster_aligned() {
+  export TEST_S1="${EXPECTED_ORIGIN}" TEST_S6="${EXPECTED_ORIGIN}" TEST_S1A="${EXPECTED_ORIGIN}"
+  unset TEST_S1A_CONTROL_API TEST_S1A_HCC TEST_S1A_WRC
+}
+
+# Every control-plane copy, misaligned one at a time, in the verify mode.
+for stale in S1 S6 TEST_S1A_CONTROL_API TEST_S1A_HCC TEST_S1A_WRC; do
+  cluster_aligned
+  era_drift
+  case "${stale}" in
+    S1) export TEST_S1='http://127.0.0.1:3001'; expect='control-api-config' ;;
+    S6) export TEST_S6='http://127.0.0.1:3001'; expect='clerum-channel-reader-config' ;;
+    TEST_S1A_CONTROL_API) export TEST_S1A_CONTROL_API=''; expect='control-plane/control-api evenfire.ai' ;;
+    TEST_S1A_HCC) export TEST_S1A_HCC='http://127.0.0.1:3001'; expect='control-plane/host-context-controller evenfire.ai' ;;
+    TEST_S1A_WRC) export TEST_S1A_WRC='http://127.0.0.1:3001'; expect='control-plane/workflow-recipes evenfire.ai' ;;
+  esac
+  run_sync "guard-${stale}" --context "${PROFILE}" --ports-env "${PORTS_ENV}" --verify-cluster-origin
+  assert_rc 1 "guard-${stale}"
+  assert_out_has 'does not carry this branch' "guard-${stale}"
+  assert_out_has "${expect}" "guard-${stale} names the stale copy"
+  assert_out_has 'make minikube-deploy-all' "guard-${stale} prints the remedy"
+  assert_guard_read_everything "guard-${stale}"
+  assert_no_control_plane_write "guard-${stale}"
+  assert_no_era_write "guard-${stale}"
+  assert_every_call_used_context "guard-${stale}"
+done
+cluster_aligned
+
+# ---- 14. Guard: an aligned render passes after the same reads, writing nothing --
+era_drift
+run_sync guard-aligned --context "${PROFILE}" --ports-env "${PORTS_ENV}" --verify-cluster-origin
+assert_rc 0 'guard-aligned'
+assert_out_has 'carry the branch Profile UI origin' 'guard-aligned'
+assert_guard_read_everything 'guard-aligned'
+assert_no_control_plane_write 'guard-aligned'
+assert_no_era_write 'guard-aligned'
+assert_every_call_used_context 'guard-aligned'
+
+# ---- 15. The standalone target verifies before external-rest-api's own exit --
+# An external-rest-api already on the branch origin must not hide a
+# control-plane render that still carries another one.
+era_aligned
+export TEST_S1='http://127.0.0.1:3001'
+run_sync standalone-era-aligned-s1-stale --context "${PROFILE}" --ports-env "${PORTS_ENV}"
+assert_rc 1 'standalone-era-aligned-s1-stale'
+assert_out_has 'does not carry this branch' 'standalone-era-aligned-s1-stale'
+assert_log_has 'get configmap control-api-config -n control-plane' 'standalone-era-aligned-s1-stale reads S1'
+assert_no_control_plane_write 'standalone-era-aligned-s1-stale'
+cluster_aligned
+
+# ---- 16. An applied overlay older than the generated patch is skipped --------
+OLD_OVERLAY="${TMP_DIR}/old-overlay"
+mkdir -p "${OLD_OVERLAY}"
+grep -v 'patches/profile-ui-origin.yaml' "${ROOT}/deploy/overlays/minikube/kustomization.yaml" \
+  >"${OLD_OVERLAY}/kustomization.yaml"
+grep -q 'patches/k8s-api-ip.yaml' "${OLD_OVERLAY}/kustomization.yaml" ||
+  fail 'old-overlay fixture lost the rest of the kustomization'
+export TEST_S1='http://127.0.0.1:3001' TEST_S6='http://127.0.0.1:3001' TEST_S1A=''
+era_drift
+run_sync old-overlay --context "${PROFILE}" --ports-env "${PORTS_ENV}" \
+  --verify-cluster-origin --overlay-dir "${OLD_OVERLAY}"
+assert_rc 0 'old-overlay'
+assert_out_has 'does not render patches/profile-ui-origin.yaml' 'old-overlay'
+assert_guard_read_nothing 'old-overlay'
+assert_no_era_write 'old-overlay'
+# The same overlay through BRANCH_PROFILE_DEPLOY_DIR, the way full-setup and the
+# upgrade lane point at a release tree.
+mkdir -p "${TMP_DIR}/old-deploy/overlays"
+cp -R "${OLD_OVERLAY}" "${TMP_DIR}/old-deploy/overlays/minikube"
+run_sync_env old-overlay-deploy-dir "BRANCH_PROFILE_DEPLOY_DIR=${TMP_DIR}/old-deploy" \
+  --context "${PROFILE}" --ports-env "${PORTS_ENV}" --verify-cluster-origin
+assert_rc 0 'old-overlay-deploy-dir'
+assert_out_has 'does not render patches/profile-ui-origin.yaml' 'old-overlay-deploy-dir'
+assert_guard_read_nothing 'old-overlay-deploy-dir'
+cluster_aligned
+
+# ---- 17. Modes: what each flag writes and reads -------------------------------
+# --write-era-only runs right after an apply: one external-rest-api patch, no
+# control-plane read (the guard runs at the end of the deploy instead).
+era_drift
+export TEST_S1='http://127.0.0.1:3001'
+run_sync write-era-only --context "${PROFILE}" --ports-env "${PORTS_ENV}" --write-era-only
+assert_rc 0 'write-era-only'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL\",\"value\":\"${EXPECTED_ORIGIN}\"" 'write-era-only'
+[[ "$(grep -c '^--context=[^ ]* patch ' "${LOG_FILE}")" == 1 ]] || fail 'write-era-only: expected exactly one patch'
+ok
+assert_log_has 'rollout status deployment/external-rest-api -n profiles' 'write-era-only waits for the rollout'
+assert_guard_read_nothing 'write-era-only'
+assert_every_call_used_context 'write-era-only'
+cluster_aligned
+
+# --verify-cluster-origin never writes, even with external-rest-api drifted.
+era_drift
+run_sync verify-only --context "${PROFILE}" --ports-env "${PORTS_ENV}" --verify-cluster-origin
+assert_rc 0 'verify-only'
+assert_out_has 'carry the branch Profile UI origin' 'verify-only'
+assert_guard_read_everything 'verify-only'
+assert_no_era_write 'verify-only'
+if grep -Fq 'external-rest-api' "${LOG_FILE}"; then
+  fail 'verify-only: must not touch profiles/external-rest-api'
+fi
+ok
+
+# No flag: verify, then rewrite.
+era_drift
+run_sync both --context "${PROFILE}" --ports-env "${PORTS_ENV}"
+assert_rc 0 'both'
+assert_guard_read_everything 'both'
+assert_patch_has "\"name\":\"EXTERNAL_REST_API_CORS_ORIGIN\",\"value\":\"${EXPECTED_ORIGIN}\"" 'both'
+first_guard="$(grep -n 'get configmap control-api-config' "${LOG_FILE}" | head -1 | cut -d: -f1)"
+first_patch="$(grep -n ' patch deployment external-rest-api' "${LOG_FILE}" | head -1 | cut -d: -f1)"
+[[ -n "${first_guard}" && -n "${first_patch}" && "${first_guard}" -lt "${first_patch}" ]] ||
+  fail 'both: the guard must run before the external-rest-api rewrite'
+ok
+
+run_sync exclusive --context "${PROFILE}" --ports-env "${PORTS_ENV}" --write-era-only --verify-cluster-origin
+assert_rc 1 'exclusive'
+assert_out_has 'mutually exclusive' 'exclusive'
+assert_no_kubectl_calls 'exclusive'
+
+# Without a branch profile every mode is the same no-op.
+for mode in --write-era-only --verify-cluster-origin; do
+  run_sync "non-branch${mode}" --context 'clerum-feature-noports' "${mode}"
+  assert_rc 0 "non-branch${mode}"
+  assert_out_has 'nothing to sync' "non-branch${mode}"
+  assert_no_kubectl_calls "non-branch${mode}"
+done
+
+# ---- 18. A profile name that could forge a path or a line is refused --------
+run_sync newline-profile --context "$(printf 'clerum-feat-cors-1234abcd\nclerum-dev')" --ports-env "${PORTS_ENV}" --dry-run
+assert_rc 1 'newline-profile'
+assert_out_has 'whitespace or control characters' 'newline-profile'
+assert_no_kubectl_calls 'newline-profile'
 
 ports_hash_after="$(shasum -a 256 "${PORTS_ENV}" | awk '{print $1}')"
 [[ "${ports_hash_before}" == "${ports_hash_after}" ]] || fail 'persisted ports.env was rewritten'
