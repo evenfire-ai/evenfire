@@ -111,12 +111,15 @@ export function publishFirstSendWorkspaceChat(
   )
   const active = activeWorkspaceTab(state)
   if (active?.id === origin.id) {
-    const saved = existing ?? {
-      id: origin.id,
-      kind: 'chat' as const,
-      title: title?.trim() || 'Conversation',
-      chat: { agentRef, chatId },
-    }
+    const saved = existing
+      ? { ...existing, draftOwnerId: existing.draftOwnerId ?? ownerId }
+      : {
+          id: origin.id,
+          kind: 'chat' as const,
+          title: title?.trim() || 'Conversation',
+          chat: { agentRef, chatId },
+          draftOwnerId: ownerId,
+        }
     return {
       state: {
         tabs: state.tabs.flatMap(tab => (tab.id === origin.id ? (existing ? [] : [saved]) : [tab])),
@@ -125,12 +128,15 @@ export function publishFirstSendWorkspaceChat(
       savedTabId: saved.id,
     }
   }
-  const saved = existing ?? {
-    id: newTabId,
-    kind: 'chat' as const,
-    title: title?.trim() || 'Conversation',
-    chat: { agentRef, chatId },
-  }
+  const saved = existing
+    ? { ...existing, draftOwnerId: existing.draftOwnerId ?? ownerId }
+    : {
+        id: newTabId,
+        kind: 'chat' as const,
+        title: title?.trim() || 'Conversation',
+        chat: { agentRef, chatId },
+        draftOwnerId: ownerId,
+      }
   const tabs = state.tabs.map(tab =>
     tab.id === origin.id ? { ...tab, draftOwnerId: newBlankDraftOwnerId(tab.id) } : tab
   )

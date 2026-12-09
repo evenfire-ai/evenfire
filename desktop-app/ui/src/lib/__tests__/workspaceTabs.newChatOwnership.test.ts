@@ -7,11 +7,58 @@ import {
   openChatTab,
   openFilesTab,
   prepareNewChatWorkspaceTab,
+  publishFirstSendWorkspaceChat,
   reconcileWorkspaceChatTab,
   selectWorkspaceTab,
 } from '../workspaceTabs'
 
 describe('prepareNewChatWorkspaceTab', () => {
+  it('keeps the exact blank birth attached to its promoted saved chat', () => {
+    const state = createWorkspaceTabsState('blank', 'agent-a')
+    const ownerId = state.tabs[0]!.draftOwnerId!
+
+    const published = publishFirstSendWorkspaceChat(
+      state,
+      ownerId,
+      'agent-a',
+      'created-chat',
+      'created-tab'
+    )
+
+    expect(published?.state.tabs).toEqual([
+      expect.objectContaining({
+        id: 'blank',
+        draftOwnerId: ownerId,
+        chat: { agentRef: 'agent-a', chatId: 'created-chat' },
+      }),
+    ])
+  })
+
+  it('transfers the first-send owner to an inactive saved tab and gives the blank a new birth', () => {
+    const withApp = openAppTab(createWorkspaceTabsState('blank', 'agent-a'), {
+      id: 'app',
+      appRef: 'ns/app',
+      title: 'App',
+    })
+    const ownerId = withApp.tabs.find(tab => tab.id === 'blank')!.draftOwnerId!
+
+    const published = publishFirstSendWorkspaceChat(
+      withApp,
+      ownerId,
+      'agent-a',
+      'created-chat',
+      'created-tab'
+    )
+
+    expect(published?.state.tabs.find(tab => tab.id === 'created-tab')).toMatchObject({
+      draftOwnerId: ownerId,
+      chat: { agentRef: 'agent-a', chatId: 'created-chat' },
+    })
+    const remainingBlank = published?.state.tabs.find(tab => tab.id === 'blank')
+    expect(remainingBlank?.draftOwnerId).toEqual(expect.any(String))
+    expect(remainingBlank?.draftOwnerId).not.toBe(ownerId)
+  })
+
   it('preserves an occupied active blank when a different saved chat is projected', () => {
     const blank = createWorkspaceTabsState('blank', 'agent-a')
     const owner = blank.tabs[0]!.draftOwnerId
