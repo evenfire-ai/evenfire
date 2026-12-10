@@ -509,6 +509,15 @@ kubectl -n <namespace> patch host <name> --type=merge \
 To keep the cluster default's `defaultPolicy`, `channels` and `tools` for this
 agent, add them to the same patch (see [Dev mode](#dev-mode-no-cluster)).
 
+This command needs a Host CRD that declares `modeCeiling`. On an older CRD
+(v0.12.1) the field is unknown: depending on the client's field validation,
+`kubectl` refuses it, or the API server prunes it and the patch leaves an
+empty `spec.approval`, which replaces the cluster default for this agent and
+sets no ceiling. On that CRD Desktop and email sessions already read Manual:
+the v0.12.1 mcp-host has no approval modes, and a current mcp-host reads an
+absent ceiling as `manual` for them. Apply the current Host CRD before you run
+the command.
+
 When it writes, it sends the Host with the version it just read, and retries on a version
 conflict, a 429, a server error or no answer, starting no new attempt more
 than 20 seconds after the click. Running chats apply the lower ceiling at
