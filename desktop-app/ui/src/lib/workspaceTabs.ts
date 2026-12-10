@@ -747,14 +747,16 @@ export function closeWorkspaceTab(state: WorkspaceTabsState, id: string): Worksp
  *   reference so a `setState` bails out.
  * - Never spawns a duplicate persisted chat tab (dedupe by `agentRef + chatId`).
  * - Blank branch: keeps the already-active blank chat binding; from another
- *   active tab it reuses an eligible blank or appends one.
+ *   active tab it reuses the explicitly addressed blank when eligible, else the
+ *   first eligible blank, or appends one.
  * - It only touches chat tabs; app/files/settings tabs are left untouched.
  */
 export function reconcileWorkspaceChatTab(
   state: WorkspaceTabsState,
   active: ActiveChat | null,
   newTabId: string,
-  isBlankOccupied: (draftOwnerId: string | undefined) => boolean = () => false
+  isBlankOccupied: (draftOwnerId: string | undefined) => boolean = () => false,
+  addressedBlankId?: string
 ): WorkspaceTabsState {
   if (!active || !active.agentRef) return state
   const current = activeWorkspaceTab(state)
@@ -783,13 +785,16 @@ export function reconcileWorkspaceChatTab(
     // no blank chat tab at all — the invariant is "+1 blank at most, and only if
     // none existed". Focus the reused blank (as append activates the new one);
     // the drawer seam then keeps its non-chat tab active.
-    const existingBlank = state.tabs.find(
-      tab =>
-        isBlankChatTab(tab) &&
-        (tab.chat?.agentRef == null ||
-          tab.chat.agentRef === active.agentRef ||
-          !isBlankOccupied(tab.draftOwnerId))
-    )
+    const isEligibleBlank = (tab: WorkspaceTab): boolean =>
+      isBlankChatTab(tab) &&
+      (tab.chat?.agentRef == null ||
+        tab.chat.agentRef === active.agentRef ||
+        !isBlankOccupied(tab.draftOwnerId))
+    // An explicitly addressed blank (the drawer's own composer) wins over tab
+    // order, so reconciling its new agent never retargets an unrelated blank.
+    const existingBlank =
+      state.tabs.find(tab => tab.id === addressedBlankId && isEligibleBlank(tab)) ??
+      state.tabs.find(isEligibleBlank)
     if (existingBlank) {
       return existingBlank.chat?.agentRef === active.agentRef
         ? { ...state, activeTabId: existingBlank.id }
