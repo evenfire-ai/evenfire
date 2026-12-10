@@ -951,13 +951,20 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
   // - a chat whose local writes were all issued before a hydration created its
   //   entry: the entry keeps the server mark until a later write, so a re-read
   //   index does not count those writes as local activity (accepted out of scope);
-  // - a local write past the grace that the outbox has not brought to the
-  //   catalog yet: it shows again from the head after the catch-up.
+  // - a send past the grace that the outbox has not brought to the catalog
+  //   yet: it shows again from the head after the catch-up. A rejoined task's
+  //   end is not excused: its reply is a local write the index keeps, so the
+  //   row holds its activity and place while the catalog still lists the task.
   const beforeCreate = writtenOnlyBeforeCreate(real)
+  for (const k of real.outboxEndsTask.keys()) {
+    if (now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS) {
+      count('rejoined chats judged past the grace before the catch-up')
+    }
+  }
   const undetermined = new Set([
     ...real.unloadedActivity,
     ...[...real.outboxPending.keys()].filter(
-      k => now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
+      k => !real.outboxEndsTask.has(k) && now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
     ),
     ...[...real.local.values()]
       .filter(
@@ -2219,6 +2226,34 @@ class RejoinOnCatalogChat extends Step {
 }
 
 /**
+ * A rejoined task's end, then a head past the grace before the outbox catches
+ * up: the catalog still lists the task, and only the reply the index keeps
+ * holds the row's activity (L1).
+ */
+class RejoinPastGrace extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number
+  ) {
+    super('rest')
+  }
+  label() {
+    return `rejoinPastGrace(${this.agent}#${this.pick})`
+  }
+  async apply(real: Real) {
+    if (!(await rejoinOnCatalogChat(real, this.agent, this.pick))) return
+    await drain(real)
+    real.clock.offset += CATALOG_LAG_GRACE_MS + 1_000
+    // The head is a sub-step of its own: it judges only what it issued.
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+  }
+}
+
+/**
  * Marks a catalog session as running a task, opens it and lands the task's
  * terminal. False when nothing was written (no such session, or no stream).
  */
@@ -2658,6 +2693,9 @@ const raceCommandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
     .tuple(agentArb, pickArb, settleArb)
     .map(([agent, pick, after]) => new RejoinOnCatalogChat(agent, pick, after)),
   fc.constant(new OutboxCatchUp('rest')),
+  ...[1, 2].map(() =>
+    fc.tuple(agentArb, pickArb).map(([agent, pick]) => new RejoinPastGrace(agent, pick))
+  ),
   // Weighted: it needs an opened catalog chat, which many runs do not have.
   ...[1, 2, 3].map(() =>
     fc
@@ -3395,6 +3433,7 @@ describe('session lists — reference model (F4d2)', () => {
         'hydrated across reread (rejoin)',
         'outbox catch-ups (send)',
         'pages of an ended task the outbox lags',
+        'rejoined chats judged past the grace before the catch-up',
       ]) {
         expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
       }
