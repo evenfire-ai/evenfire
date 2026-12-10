@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { acknowledgeNotificationDelivery } from '../src/services/notificationDeliveryQueueService.js'
 import {
   enqueueApprovalRequestedNotification,
   enqueuePluginWorkloadSdkNotification,
@@ -694,7 +695,9 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
     it('a delivery never claimed, or claimed with no recorded medium, is refused through every medium', async () => {
       const slack = slackAccount('plugin-r31', 'U-plugin-r31')
       const telegram = telegramAccount('7300031')
-      const app = routeApp(await gatewayOwning({ 'plugin-r31': PLUGIN_HOST }))
+      const gateway = await gatewayOwning({ 'plugin-r31': PLUGIN_HOST })
+      const app = routeApp(gateway)
+      const reads = vi.spyOn(gateway, 'getResource')
       const userId = await pluginUser('telegram')
       await insertAccount(userId, slack)
       await insertAccount(userId, telegram)
@@ -734,6 +737,8 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
         queued: await claimState(queued),
         unrecorded: await claimState(unrecorded),
       }).toEqual(before)
+      // No channel was recorded, so the Slack refusals read no channel owner.
+      expect(reads).not.toHaveBeenCalled()
 
       // Witness: once claimed through Telegram, both deliveries are acked through it.
       await makeDue(unrecorded)
@@ -776,6 +781,237 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       // Witness: the Telegram claimant acks the same delivery.
       expect((await terminal(app, 'ack', delivery, PLUGIN_HOST, telegram)).status).toBe(204)
       expect(await claimState(delivery)).toMatchObject({ status: 'sent' })
+    })
+
+    /** Channel owner reads of `channels/<name>` the gateway has served. */
+    function channelReads(reads: ReturnType<typeof vi.spyOn>, name: string): number {
+      return reads.mock.calls.filter(
+        ([plural, readName]) => plural === 'communicationchannels' && readName === name
+      ).length
+    }
+
+    async function leaseState(id: string) {
+      const { rows } = await pool.query<{ status: string; attempts: number; next: number }>(
+        `SELECT status, attempts, extract(epoch FROM next_attempt_at)::float8 AS next
+           FROM notification_deliveries WHERE id = $1`,
+        [id]
+      )
+      return rows[0]
+    }
+
+    it('a Slack plugin delivery is acked only by the owner of the claimed channel, through an active row of that channel', async () => {
+      const otherHost = 'plugin-s6-other-host'
+      const gateway = await gatewayOwning({ 'plugin-s6a': PLUGIN_HOST, 'plugin-s6b': PLUGIN_HOST })
+      const app = routeApp(gateway)
+      const reads = vi.spyOn(gateway, 'getResource')
+      const onA = slackAccount('plugin-s6a', 'U-plugin-s6')
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, onA)
+      const owned = await pluginDelivery(userId)
+      const foreign = await pluginDelivery(userId)
+      const disabledRow = await pluginDelivery(userId)
+      const otherChannelRow = await pluginDelivery(userId)
+      const all = [owned, foreign, disabledRow, otherChannelRow]
+
+      expect(await claimedIds(app, PLUGIN_HOST, onA)).toEqual([...all].sort())
+      for (const id of all) {
+        expect(await claimState(id)).toMatchObject({
+          status: 'retrying',
+          claimedMedium: 'slack',
+          claimedRef: 'channels/plugin-s6a',
+        })
+      }
+      expect(channelReads(reads, 'plugin-s6a')).toBe(1)
+
+      // Another Host: refused after one live read of the claimed channel.
+      const before = await claimState(foreign)
+      expect((await terminal(app, 'ack', foreign, otherHost, onA)).status).toBe(404)
+      expect(await claimState(foreign)).toEqual(before)
+      expect(channelReads(reads, 'plugin-s6a')).toBe(2)
+
+      // The owner Host acks.
+      expect((await terminal(app, 'ack', owned, PLUGIN_HOST, onA)).status).toBe(204)
+      expect(await claimState(owned)).toMatchObject({ status: 'sent' })
+
+      // The caller owns the claimed channel (the predicate answers true), but
+      // the only row of that channel is disabled: refused.
+      const owns = vi.fn(async (_ref: string) => true)
+      const terminalValues = {
+        medium: 'slack',
+        providerUserId: onA.providerUserId,
+        providerChannelId: onA.providerChannelId,
+        providerWorkspaceId: WORKSPACE,
+        hostRef: PLUGIN_HOST,
+        ownsCommunicationChannel: owns,
+      }
+      await pool.query(
+        `UPDATE workflow_approval_medium_accounts SET disabled_at = now()
+          WHERE user_id = $1::uuid AND communication_channel_ref = 'channels/plugin-s6a'`,
+        [userId]
+      )
+      expect(await acknowledgeNotificationDelivery({ id: disabledRow, ...terminalValues })).toBe(
+        false
+      )
+      expect(owns).toHaveBeenCalledTimes(1)
+      expect(owns).toHaveBeenLastCalledWith('channels/plugin-s6a')
+      await expect(owns.mock.results[0]!.value).resolves.toBe(true)
+
+      // The same conversation is active on another channel the caller owns:
+      // still refused, the claim bound the delivery to channel A.
+      await insertAccount(userId, slackAccount('plugin-s6b', 'U-plugin-s6'))
+      expect(
+        await acknowledgeNotificationDelivery({ id: otherChannelRow, ...terminalValues })
+      ).toBe(false)
+      expect(owns).toHaveBeenCalledTimes(2)
+      expect(owns).toHaveBeenLastCalledWith('channels/plugin-s6a')
+      for (const id of [disabledRow, otherChannelRow]) {
+        expect(await claimState(id)).toMatchObject({
+          status: 'retrying',
+          claimedRef: 'channels/plugin-s6a',
+        })
+      }
+    })
+
+    it('a Slack plugin delivery is failed only by the owner of the claimed channel', async () => {
+      const gateway = await gatewayOwning({ 'plugin-s7': PLUGIN_HOST })
+      const app = routeApp(gateway)
+      const reads = vi.spyOn(gateway, 'getResource')
+      const onA = slackAccount('plugin-s7', 'U-plugin-s7')
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, onA)
+      const delivery = await pluginDelivery(userId)
+      expect(await claimedIds(app, PLUGIN_HOST, onA)).toEqual([delivery])
+      const claimed = await leaseState(delivery)
+      expect(claimed).toMatchObject({ status: 'retrying', attempts: 1 })
+
+      expect((await terminal(app, 'fail', delivery, 'plugin-s7-other-host', onA)).status).toBe(404)
+      expect(await leaseState(delivery)).toEqual(claimed)
+      expect(channelReads(reads, 'plugin-s7')).toBe(2)
+
+      // Witness: the owner's fail moves the lease and keeps the delivery retrying.
+      expect((await terminal(app, 'fail', delivery, PLUGIN_HOST, onA)).status).toBe(204)
+      const failed = await leaseState(delivery)
+      expect(failed).toMatchObject({ status: 'retrying', attempts: 1 })
+      expect(failed.next).toBeGreaterThan(claimed.next)
+    })
+
+    it('a re-claim through another channel binds the delivery to it; the first claimant is refused', async () => {
+      const hostOne = 'plugin-r34-host-1'
+      const hostTwo = 'plugin-r34-host-2'
+      const app = routeApp(
+        await gatewayOwning({
+          'plugin-r34a': hostOne,
+          'plugin-r34b': hostTwo,
+          'plugin-r34c': hostOne,
+          'plugin-r34d': hostOne,
+        })
+      )
+
+      // Re-claimed on another Host's channel, for the same conversation.
+      const onA = slackAccount('plugin-r34a', 'U-plugin-r34-x')
+      const onB = slackAccount('plugin-r34b', 'U-plugin-r34-x')
+      const userX = await pluginUser('slack')
+      await insertAccount(userX, onA)
+      await insertAccount(userX, onB)
+      const movedHost = await pluginDelivery(userX)
+      expect(await claimedIds(app, hostOne, onA)).toEqual([movedHost])
+      await makeDue(movedHost)
+      expect(await claimedIds(app, hostTwo, onB)).toEqual([movedHost])
+      const onHostTwo = await claimState(movedHost)
+      expect(onHostTwo).toMatchObject({
+        claimedMedium: 'slack',
+        claimedRef: 'channels/plugin-r34b',
+      })
+      expect((await terminal(app, 'ack', movedHost, hostOne, onA)).status).toBe(404)
+      expect(await claimState(movedHost)).toEqual(onHostTwo)
+      // Witness: the second claimant acks it.
+      expect((await terminal(app, 'ack', movedHost, hostTwo, onB)).status).toBe(204)
+
+      // Re-claimed on another channel of the same Host, which has no row of
+      // the first claimant's conversation.
+      const onC = slackAccount('plugin-r34c', 'U-plugin-r34-y')
+      const onD = {
+        ...slackAccount('plugin-r34d', 'U-plugin-r34-y'),
+        providerChannelId: 'D-r34-other',
+      }
+      const userY = await pluginUser('slack')
+      await insertAccount(userY, onC)
+      await insertAccount(userY, onD)
+      const movedChannel = await pluginDelivery(userY)
+      expect(await claimedIds(app, hostOne, onC)).toEqual([movedChannel])
+      await makeDue(movedChannel)
+      expect(await claimedIds(app, hostOne, onD)).toEqual([movedChannel])
+      const onChannelD = await claimState(movedChannel)
+      expect(onChannelD).toMatchObject({ claimedRef: 'channels/plugin-r34d' })
+      expect((await terminal(app, 'ack', movedChannel, hostOne, onC)).status).toBe(404)
+      expect(await claimState(movedChannel)).toEqual(onChannelD)
+      // Witness: the conversation of channel D acks it.
+      expect((await terminal(app, 'ack', movedChannel, hostOne, onD)).status).toBe(204)
+    })
+
+    it('a failed owner read of the claimed channel answers 500 and leaves the delivery claimed', async () => {
+      const onA = slackAccount('plugin-s11', 'U-plugin-s11')
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, onA)
+      const delivery = await pluginDelivery(userId)
+      expect(
+        await claimedIds(
+          routeApp(await gatewayOwning({ 'plugin-s11': PLUGIN_HOST })),
+          PLUGIN_HOST,
+          onA
+        )
+      ).toEqual([delivery])
+      const claimed = await leaseState(delivery)
+
+      // A new router holds no owner entry, so the ack reads the owner live.
+      const failing = await gatewayOwning({ 'plugin-s11': PLUGIN_HOST })
+      const reads = vi.spyOn(failing, 'getResource')
+      failing.failGetResource('communicationchannels', new Error('apiserver unavailable'))
+      const response = await terminal(routeApp(failing), 'ack', delivery, PLUGIN_HOST, onA)
+      expect(response.status).toBe(500)
+      expect(reads).toHaveBeenCalledTimes(1)
+      expect(reads).toHaveBeenLastCalledWith('communicationchannels', 'plugin-s11', 'channels')
+      expect(await leaseState(delivery)).toEqual(claimed)
+    })
+
+    it('ack reads only the claimed channel, not the other channels of the same conversation', async () => {
+      const hostA = 'plugin-s25-host-a'
+      const hostB = 'plugin-s25-host-b'
+      const gateway = await gatewayOwning({ 'plugin-s25a': hostA, 'plugin-s25b': hostB })
+      const app = routeApp(gateway)
+      const readStore = gateway.getResource.bind(gateway)
+      const reads = vi.spyOn(gateway, 'getResource')
+      const onA = slackAccount('plugin-s25a', 'U-plugin-s25')
+      const onB = slackAccount('plugin-s25b', 'U-plugin-s25')
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, onA)
+      await insertAccount(userId, onB)
+      const first = await pluginDelivery(userId)
+      const second = await pluginDelivery(userId)
+      const third = await pluginDelivery(userId)
+      expect(await claimedIds(app, hostA, onA)).toEqual([first, second, third].sort())
+      expect(reads).toHaveBeenCalledTimes(1)
+      expect(channelReads(reads, 'plugin-s25a')).toBe(1)
+
+      expect((await terminal(app, 'ack', first, hostA, onA)).status).toBe(204)
+      expect(reads).toHaveBeenCalledTimes(1)
+
+      reads.mockImplementation(async (plural, name, namespace) => {
+        if (name === 'plugin-s25b') throw new Error('apiserver unavailable')
+        return readStore(plural, name, namespace)
+      })
+      expect((await terminal(app, 'ack', second, hostA, onA)).status).toBe(204)
+      expect(reads).toHaveBeenCalledTimes(1)
+
+      const before = await claimState(third)
+      expect((await terminal(app, 'ack', third, hostB, onB)).status).toBe(404)
+      expect(reads).toHaveBeenCalledTimes(2)
+      expect(reads).toHaveBeenLastCalledWith('communicationchannels', 'plugin-s25a', 'channels')
+      expect(await claimState(third)).toEqual(before)
+      expect({ first: await claimState(first), second: await claimState(second) }).toMatchObject({
+        first: { status: 'sent' },
+        second: { status: 'sent' },
+      })
     })
   })
 })

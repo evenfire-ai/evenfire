@@ -7,8 +7,10 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import {
+  acknowledgeNotificationDelivery,
   claimNotificationDeliveries,
   claimUserBoundNotificationDeliveries,
+  failNotificationDelivery,
 } from '../src/services/notificationDeliveryQueueService.js'
 import {
   enqueueApprovalRequestedNotification,
@@ -820,6 +822,60 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       ])
 
       await claimRound()
+    })
+
+    it('Slack: ack and fail of a plugin delivery are refused when the only row of the claimed channel is projected', async () => {
+      const userId = await insertUser(`s8-${randomUUID()}@fixture.example.test`)
+      await optInChannelFallback(userId)
+      const ref = `${NS}/slack-s8`
+      await pool.query(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+            communication_channel_ref, verified_at, projected)
+         VALUES ($1, 'slack', 'U0S8', $2, 'D0S8', $3, now(), true)`,
+        [userId, WORKSPACE, ref]
+      )
+      const delivery = await pluginDelivery(userId)
+      // A claim through the channel, as the claim UPDATE records it.
+      await pool.query(
+        `UPDATE notification_deliveries
+            SET status = 'retrying', attempts = 1,
+                next_attempt_at = now() + INTERVAL '30 seconds',
+                claimed_medium = 'slack', claimed_communication_channel_ref = $2
+          WHERE id = $1`,
+        [delivery, ref]
+      )
+      const state = async () =>
+        (
+          await pool.query<{ status: string; attempts: number }>(
+            `SELECT status, attempts FROM notification_deliveries WHERE id = $1`,
+            [delivery]
+          )
+        ).rows[0]
+      const owns = vi.fn(async (_ref: string) => true)
+      const values = {
+        id: delivery,
+        medium: 'slack',
+        providerUserId: 'U0S8',
+        providerChannelId: 'D0S8',
+        providerWorkspaceId: WORKSPACE,
+        hostRef: HOST,
+        ownsCommunicationChannel: owns,
+      }
+
+      expect(await acknowledgeNotificationDelivery(values)).toBe(false)
+      expect(await failNotificationDelivery(values)).toBe(false)
+      expect(owns.mock.calls).toEqual([[ref], [ref]])
+      for (const result of owns.mock.results) await expect(result.value).resolves.toBe(true)
+      expect(await state()).toEqual({ status: 'retrying', attempts: 1 })
+
+      // Witness: once the row is code-confirmed, the same ack succeeds.
+      await pool.query(
+        `UPDATE workflow_approval_medium_accounts SET projected = false WHERE user_id = $1::uuid`,
+        [userId]
+      )
+      expect(await acknowledgeNotificationDelivery(values)).toBe(true)
+      expect(await state()).toMatchObject({ status: 'sent' })
     })
   })
 })

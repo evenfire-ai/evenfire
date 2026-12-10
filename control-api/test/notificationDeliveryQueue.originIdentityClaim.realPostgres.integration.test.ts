@@ -728,17 +728,24 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       }
     }
 
-    const ack = await request(app)
+    // A new router holds no owner entry: an owner call from ack or fail would
+    // read the channel from this gateway.
+    const terminalGateway = await gatewayWithChannel(s.ref, s.hostRef)
+    const terminalApp = routeApp(terminalGateway)
+    const terminalReads = vi.spyOn(terminalGateway, 'getResource')
+    const ack = await request(terminalApp)
       .post(`/workflow-approval-notifications/deliveries/${acked}/ack`)
       .send(fields(acked))
       .set('Authorization', `Bearer ${token}`)
-    const fail = await request(app)
+    const fail = await request(terminalApp)
       .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
       .send({ ...fields(failed), error: 'slack_post_failed' })
       .set('Authorization', `Bearer ${token}`)
 
     expect(ack.status).toBe(204)
     expect(fail.status).toBe(204)
+    // An approval delivery records no channel: ack and fail make no owner call.
+    expect(terminalReads).not.toHaveBeenCalled()
     const rows = await pool.query<{ id: string; status: string; attempts: number }>(
       `SELECT id, status, attempts FROM notification_deliveries WHERE id = ANY($1::uuid[])`,
       [[acked, failed]]

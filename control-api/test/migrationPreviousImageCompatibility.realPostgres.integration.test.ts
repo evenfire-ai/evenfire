@@ -416,7 +416,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
       communicationChannelRef: string | null
     }
 
-    it('the previous image acks a delivery the new claim wrote; after its claim, a Telegram or Teams ack matches only the stale medium', async () => {
+    it('the previous image acks a delivery the new claim wrote; after its claim, an ack matches only the stale medium, and through Slack only an owned, active stale channel', async () => {
       vi.resetModules()
       const actualDb = await vi.importActual<typeof import('../src/db.js')>('../src/db.js')
       vi.doMock('../src/db.js', () => ({
@@ -536,6 +536,9 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
               [id]
             )
           ).rows[0]
+        // The CommunicationChannels the acking Host owns.
+        const ownedRefs = new Set<string>()
+        const ownsCommunicationChannel = vi.fn(async (ref: string) => ownedRefs.has(ref))
         const terminalValues = (id: string, account: Account) => ({
           id,
           medium: account.medium,
@@ -543,6 +546,7 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
           providerChannelId: account.providerChannelId,
           providerWorkspaceId: account.providerWorkspaceId,
           hostRef: HOST,
+          ownsCommunicationChannel,
         })
         const newAck = (id: string, account: Account) =>
           terminal.acknowledgeNotificationDelivery(terminalValues(id, account), db)
@@ -582,6 +586,30 @@ describeRealPostgres('D34 previous-image writer compatibility on real PostgreSQL
         expect(await newAck(staleSlack.id, staleSlack.accounts.telegram)).toBe(false)
         expect(await newAck(staleSlack.id, staleSlack.accounts.teams)).toBe(false)
         expect(await state(staleSlack.id)).toMatchObject({ status: 'retrying', attempts: 2 })
+        expect(ownsCommunicationChannel).not.toHaveBeenCalled()
+
+        // Through Slack, the stale channel binds the ack: refused while the
+        // caller does not own it, or while its row is projected or disabled.
+        const staleRef = staleSlack.accounts.slack.communicationChannelRef!
+        const staleRow = (assignments: string) =>
+          databasePool.query(
+            `UPDATE workflow_approval_medium_accounts SET ${assignments}
+              WHERE medium = 'slack' AND communication_channel_ref = $1`,
+            [staleRef]
+          )
+        const slackAck = () => newAck(staleSlack.id, staleSlack.accounts.slack)
+        expect(await slackAck()).toBe(false)
+        ownedRefs.add(staleRef)
+        await staleRow('projected = true')
+        expect(await slackAck()).toBe(false)
+        await staleRow('projected = false, disabled_at = now()')
+        expect(await slackAck()).toBe(false)
+        expect(ownsCommunicationChannel.mock.calls).toEqual([[staleRef], [staleRef], [staleRef]])
+        expect(await state(staleSlack.id)).toMatchObject({ status: 'retrying', attempts: 2 })
+        // Witness: owned, active and code-confirmed, the same Slack ack succeeds.
+        await staleRow('disabled_at = NULL')
+        expect(await slackAck()).toBe(true)
+        expect(await state(staleSlack.id)).toMatchObject({ status: 'sent' })
 
         // A stale medium equal to the body's: 204, for Telegram and for Teams.
         for (const medium of ['telegram', 'teams'] as const) {

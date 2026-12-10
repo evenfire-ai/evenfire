@@ -26,15 +26,23 @@ function normalizeProviderWorkspaceId(value: unknown): string | null {
   return normalized ? normalized : null
 }
 
+type TerminalNotificationDeliveryParams = {
+  id: string
+  medium: unknown
+  providerUserId?: unknown
+  providerChannelId?: unknown
+  providerWorkspaceId?: unknown
+  hostRef?: unknown
+  /**
+   * Whether the caller Host owns a CommunicationChannel, by its `ns/name` ref.
+   * A Slack ack or fail of a plugin delivery asks it for the channel the
+   * delivery was claimed through; a read error propagates.
+   */
+  ownsCommunicationChannel: (communicationChannelRef: string) => Promise<boolean>
+}
+
 export async function acknowledgeNotificationDelivery(
-  params: {
-    id: string
-    medium: unknown
-    providerUserId?: unknown
-    providerChannelId?: unknown
-    providerWorkspaceId?: unknown
-    hostRef?: unknown
-  },
+  params: TerminalNotificationDeliveryParams,
   db: DbClient = pool
 ): Promise<boolean> {
   // Record which channel actually delivered the notification. Only a successful
@@ -45,7 +53,10 @@ export async function acknowledgeNotificationDelivery(
   // and applies to every channel delivery (approvals + SDK) for uniform medium
   // attribution — the column is nullable TEXT with no CHECK, so this is additive.
   // A plugin SDK delivery is acked (and failed) only through the medium its
-  // claim recorded in claimed_medium (see updateTerminalNotificationDelivery).
+  // claim recorded in claimed_medium and, through Slack, only by the owner of
+  // the channel recorded in claimed_communication_channel_ref, through an
+  // active, code-confirmed row of that channel (see
+  // updateTerminalNotificationDelivery).
   const result = await updateTerminalNotificationDelivery(
     params,
     "status = 'sent', delivered_medium = $2",
@@ -62,14 +73,7 @@ export async function acknowledgeNotificationDelivery(
 }
 
 export async function failNotificationDelivery(
-  params: {
-    id: string
-    medium: unknown
-    providerUserId?: unknown
-    providerChannelId?: unknown
-    providerWorkspaceId?: unknown
-    hostRef?: unknown
-  },
+  params: TerminalNotificationDeliveryParams,
   db: DbClient = pool
 ): Promise<boolean> {
   // A failed/retrying delivery is not a real delivery: do not write
@@ -162,18 +166,33 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
 }
 
 async function updateTerminalNotificationDelivery(
-  params: {
-    id: string
-    medium: unknown
-    providerUserId?: unknown
-    providerChannelId?: unknown
-    providerWorkspaceId?: unknown
-    hostRef?: unknown
-  },
+  params: TerminalNotificationDeliveryParams,
   setClause: string,
   db: DbClient
 ): Promise<{ updated: boolean; eventType: string | null; notificationId: string | null }> {
   const terminalParams = normalizeTerminalParams(params)
+  // A Slack plugin delivery is bound to the CommunicationChannel its claim
+  // recorded: the caller must own that channel. No row (an unknown id or an
+  // approval event) and a NULL column give no claimed ref and no owner call;
+  // the UPDATE then refuses a Slack plugin delivery. Other media pass NULL.
+  let claimedCommunicationChannelRef: string | null = null
+  if (terminalParams[1] === 'slack') {
+    const claimed = await db.query(
+      `SELECT claimed_communication_channel_ref AS ref
+         FROM notification_deliveries
+        WHERE id = $1
+          AND event_type = 'plugin_workload_sdk.notification'`,
+      [terminalParams[0]]
+    )
+    const row = claimed.rows[0] as { ref?: string | null } | undefined
+    claimedCommunicationChannelRef = row?.ref ?? null
+    if (
+      claimedCommunicationChannelRef !== null &&
+      !(await params.ownsCommunicationChannel(claimedCommunicationChannelRef))
+    ) {
+      return { updated: false, eventType: null, notificationId: null }
+    }
+  }
   const result = await db.query(
     `UPDATE notification_deliveries
         SET ${setClause}
@@ -387,6 +406,10 @@ async function updateTerminalNotificationDelivery(
             -- claimed, or claimed by an image that did not record it) never
             -- equals, so such a delivery answers 404 and is claimed again.
             AND notification_deliveries.claimed_medium = $2
+            -- Slack: only the channel the delivery was claimed through ($7,
+            -- whose owner was checked above; NULL never matches), and only a
+            -- code-confirmed row of that channel.
+            AND ($2 <> 'slack' OR notification_deliveries.claimed_communication_channel_ref = $7::text)
             AND EXISTS (
               SELECT 1
                 FROM workflow_approval_medium_accounts wama
@@ -396,11 +419,12 @@ async function updateTerminalNotificationDelivery(
                  AND wama.provider_channel_id = $3
                  AND ($5::text IS NULL OR wama.provider_workspace_id = $5)
                  AND wama.disabled_at IS NULL
+                 AND ($2 <> 'slack' OR (wama.communication_channel_ref = $7::text AND NOT wama.projected))
             )
           )
         )
       RETURNING id, event_type AS "eventType", payload->>'notificationId' AS "notificationId"`,
-    terminalParams
+    [...terminalParams, claimedCommunicationChannelRef]
   )
   const row = result.rows[0] as { eventType?: string; notificationId?: string } | undefined
   return {

@@ -2388,6 +2388,7 @@ describe('User Approval Request Routes', () => {
           providerChannelId: 'telegram-chat-1',
           providerWorkspaceId: null,
           hostRef: SANDBOX_CALLER,
+          ownsCommunicationChannel: expect.any(Function),
         }
       )
       expect(notificationDeliveryQueueService.failNotificationDelivery).toHaveBeenCalledWith({
@@ -2397,6 +2398,7 @@ describe('User Approval Request Routes', () => {
         providerChannelId: 'telegram-chat-1',
         providerWorkspaceId: null,
         hostRef: SANDBOX_CALLER,
+        ownsCommunicationChannel: expect.any(Function),
       })
     })
   })

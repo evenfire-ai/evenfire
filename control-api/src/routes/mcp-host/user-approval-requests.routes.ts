@@ -438,7 +438,7 @@ function canAccessApprovalBinding(
   )
 }
 
-/** How long the Slack delivery claim trusts the owner Host it read for a CommunicationChannel. */
+/** How long the Slack delivery claim, ack and fail trust the owner Host read for a CommunicationChannel. */
 const COMMUNICATION_CHANNEL_OWNER_TTL_MS = 30_000
 const COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES = 1024
 
@@ -467,10 +467,10 @@ export function createUserApprovalRequestsRoutes(
   })
   const enforceMediumResolve = (req: Request, res: Response, callerKey: string) =>
     enforceMediumResolveRateLimit(req, res, `medium-resolve:${callerKey}`)
-  // channel-reader claims each polled Slack channel every cycle, so the claim
-  // route keeps the owner of each CommunicationChannel for a short time instead
-  // of reading it from the apiserver on every claim. The resolve path does not
-  // use it and reads the owner live.
+  // channel-reader claims each polled Slack channel every cycle, so the claim,
+  // ack and fail routes keep the owner of each CommunicationChannel for a short
+  // time instead of reading it from the apiserver on every request. The resolve
+  // path does not use it and reads the owner live.
   const communicationChannelOwners = createCommunicationChannelOwnerCache({
     ttlMs: COMMUNICATION_CHANNEL_OWNER_TTL_MS,
     maxEntries: COMMUNICATION_CHANNEL_OWNER_MAX_ENTRIES,
@@ -1016,7 +1016,8 @@ export function createUserApprovalRequestsRoutes(
           // A Slack plugin delivery is addressed to a user, not to a Host: only the
           // CommunicationChannel records its owner Host, so the caller must own the
           // polled channel, as read within the last 30 seconds, before any
-          // delivery of it is claimed.
+          // delivery of it is claimed. Ack and fail check the owner of the
+          // channel the delivery was claimed through against the same cache.
           const communicationChannelRef = singleQueryString(req.query.communicationChannelRef)
           if (
             normalizeNotificationDeliveryMedium(req.query.medium) === 'slack' &&
@@ -1063,13 +1064,15 @@ export function createUserApprovalRequestsRoutes(
             return
           }
           const body = requestBodyRecord(req.body)
+          const callerKey = getMcpHostCallerKey(caller.claims)
           const ok = await acknowledgeNotificationDelivery({
             id,
             medium: body.medium,
             providerUserId: body.providerUserId,
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
-            hostRef: getMcpHostCallerKey(caller.claims),
+            hostRef: callerKey,
+            ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
         } catch (err) {
@@ -1099,13 +1102,15 @@ export function createUserApprovalRequestsRoutes(
             return
           }
           const body = requestBodyRecord(req.body)
+          const callerKey = getMcpHostCallerKey(caller.claims)
           const ok = await failNotificationDelivery({
             id,
             medium: body.medium,
             providerUserId: body.providerUserId,
             providerChannelId: body.providerChannelId,
             providerWorkspaceId: nullableString(body.providerWorkspaceId),
-            hostRef: getMcpHostCallerKey(caller.claims),
+            hostRef: callerKey,
+            ownsCommunicationChannel: ref => communicationChannelOwners.ownerIs(ref, callerKey),
           })
           res.status(ok ? 204 : 404).send()
         } catch (err) {
