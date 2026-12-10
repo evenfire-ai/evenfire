@@ -45,7 +45,11 @@
  * each one.
  *
  * **The oracle's own readers.** The ceiling and the channel switches come
- * from mcp-host's `readModeCeiling` and `readChannelSwitch`; the block, the
+ * from mcp-host's `readModeCeiling` and `readChannelSwitch`. The ceiling is
+ * read per session channel (`rpc`, `email`, `telegram`, `slack`, `teams`) on
+ * a loaded Host: an absent one is allow_all for Telegram, Slack and Teams and
+ * manual for the others (#1828 M1), so "Manual", for the switch, is manual on
+ * all five. The block, the
  * tools (true, false or absent), the policy, the approvers and the judge come
  * from readers in this file, not from the product's helpers. The one product
  * helper left is `looseningItems`, for S7 (see its import). The section's
@@ -68,8 +72,10 @@
  *   PUT: they time out on the real 30 s client timer, not the virtual clock.
  * - E24 (a reload while the switch runs) and E25 (two browser tabs).
  * - Ruling 52: every seeded block goes through the run's CRD, and the CRD
- *   never changes in a run, so no PUT stores less than it sends; the prune
- *   checks (§6.4 step 9, §6.3 step 5) never fire here.
+ *   never changes in a run, so no per-tool PUT stores less than it sends;
+ *   the per-tool prune check (§6.4 step 9) never fires here. The switch's
+ *   does (§6.3 step 5): under the v0.12.1 CRD it writes a `modeCeiling` the
+ *   CRD prunes, and an absent ceiling is not Manual, so it fails not stored.
  *
  * The agents are `alpha` and `beta`, names no other test file uses: the
  * Host-changed notice also crosses threads on its BroadcastChannel.
@@ -239,6 +245,9 @@ const MODE_BY_LABEL: Readonly<Record<string, 'manual' | 'auto' | 'allow_all'>> =
   Auto: 'auto',
   'Allow all': 'allow_all',
 }
+/** The Highest mode value of an agent that stores no ceiling (#1828 M1). */
+const CEILING_NOT_SET_LABEL =
+  'Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams'
 const POLICY_TEXT: Readonly<Record<'open' | 'cli_only' | 'designated_approvers', string>> = {
   open: 'Any channel user',
   cli_only: 'Nobody (Desktop only)',
@@ -379,6 +388,8 @@ type World = {
   fake: FakeControlApi
   clock: VirtualClock
   crd: HostCrdApprovalVersion
+  /** Agents with an active Telegram, Slack or Teams channel: control-api's approval lock applies. */
+  liveBot: Agent[]
   page: HostPageHandle
   instance: Instance
   instanceSeq: number
@@ -514,15 +525,43 @@ function snapshotOf(block: Record<string, unknown> | undefined) {
   return { effective: config, hostSpec: config, hostLoaded: true }
 }
 
-/** The ceiling a Desktop (rpc) session runs under (approvalMode.ts readModeCeiling). */
+/**
+ * The ceiling a Desktop (rpc) session runs under (approvalMode.ts
+ * readModeCeiling): the one a per-tool save's loosening check is measured at.
+ */
 function ceilingOfBlock(
   block: Record<string, unknown> | undefined
 ): 'manual' | 'auto' | 'allow_all' {
   return readModeCeiling(snapshotOf(block), 'rpc')
 }
 
-function ceilingOf(host: unknown): 'manual' | 'auto' | 'allow_all' {
-  return ceilingOfBlock(blockOf(host))
+/** The session channels mcp-host reads a ceiling for; `rpc` is Desktop. */
+const SESSION_CHANNELS = ['rpc', 'email', 'telegram', 'slack', 'teams'] as const
+
+/** Every session channel's ceiling, as one comparable value. */
+function ceilingKeyOfBlock(block: Record<string, unknown> | undefined): string {
+  return JSON.stringify(
+    SESSION_CHANNELS.map(channel => [channel, readModeCeiling(snapshotOf(block), channel)])
+  )
+}
+
+function ceilingKeyOf(host: unknown): string {
+  return ceilingKeyOfBlock(blockOf(host))
+}
+
+/** "Manual", as the switch reports it: every session channel's ceiling is manual. */
+function manualEverywhere(host: unknown): boolean {
+  return SESSION_CHANNELS.every(
+    channel => readModeCeiling(snapshotOf(blockOf(host)), channel) === 'manual'
+  )
+}
+
+/** What the Highest mode row's value says of each channel's ceiling. */
+function shownCeilingKey(label: string): string {
+  const mode = MODE_BY_LABEL[label]
+  if (mode !== undefined) return ceilingKeyOfBlock({ modeCeiling: mode })
+  if (label === CEILING_NOT_SET_LABEL) return ceilingKeyOfBlock({})
+  return label
 }
 
 /**
@@ -636,7 +675,7 @@ function unstoredLeaves(
   stored: Record<string, unknown> | undefined
 ): string[] {
   const out: string[] = []
-  if (ceilingOfBlock(sent) !== ceilingOfBlock(stored)) out.push('modeCeiling')
+  if (ceilingKeyOfBlock(sent) !== ceilingKeyOfBlock(stored)) out.push('modeCeiling')
   if (policyOf(sent) !== policyOf(stored)) out.push('defaultPolicy')
   if (judgeOf(sent) !== judgeOf(stored)) out.push('shellClassifierModel')
   for (const type of CHANNEL_TYPES) {
@@ -744,6 +783,8 @@ type Setup = {
   crd: HostCrdApprovalVersion
   start: Agent
   blocks: Record<Agent, BlockSeed | null>
+  /** Agents with an active Telegram, Slack or Teams channel (#1828 M2); none when absent. */
+  liveBot?: Agent[]
   random: number
   /** A fixed example's name: what it must reach (`PINS`). Generated runs have none. */
   pin?: keyof typeof PINS
@@ -857,6 +898,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     hosts: { alpha: seeds.alpha, beta: seeds.beta },
     crd: setup.crd,
     versionRule: true,
+    activeFixedModeChannels: setup.liveBot ?? [],
     defaults: pageMountDefaults(),
     schedule: scheduleHook(() => world as World),
   })
@@ -905,6 +947,7 @@ async function startWorld(scheduler: fc.Scheduler, setup: Setup): Promise<World>
     fake,
     clock,
     crd: setup.crd,
+    liveBot: setup.liveBot ?? [],
     page: undefined as unknown as HostPageHandle,
     instance: { id: 1, agent: setup.start, tab: APPROVALS_SLUG, viewId: null, mountStep: 0 },
     instanceSeq: 1,
@@ -1287,7 +1330,7 @@ function settleSwitch(w: World, record: SwitchRecord): void {
     const expected =
       outcome.kind !== 'failed'
         ? 'Manual is saved.'
-        : switchMayHaveSaved(w, record)
+        : switchMayHaveSaved(w, record) && !switchSettledNotManual(w, record)
           ? 'Manual may have been saved. Reload to check.'
           : 'Manual was not saved.'
     // Shown in the tab that ran it; a continuation is shown by its toast.
@@ -1322,6 +1365,31 @@ function switchInInstance(w: World, record: SwitchRecord): boolean {
  * sends (see "What is out of the model"), so a 2xx answer never leaves the
  * ceiling in doubt.
  */
+/**
+ * Whether the run's last read or answer showed the ceiling is not Manual now,
+ * after which no earlier PUT of the run can store it: a read with no approval
+ * block (the switch writes nothing then), or a 2xx PUT answer holding a Host
+ * that is not Manual on every channel.
+ */
+function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
+  const outcome = record.outcome
+  if (outcome?.kind === 'failed' && outcome.noApprovalBlock) return true
+  return w.fake.log.some(entry => {
+    const tag = w.owners.get(entry.seq)
+    const body = entry.response?.body
+    return (
+      tag?.kind === 'switch' &&
+      tag.id === record.id &&
+      entry.kind === 'write' &&
+      entry.delivered &&
+      entry.response?.status === 200 &&
+      isRecord(body) &&
+      isRecord(body.spec) &&
+      !manualEverywhere(body)
+    )
+  })
+}
+
 function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
   return w.fake.log.some(entry => {
     const tag = w.owners.get(entry.seq)
@@ -1395,8 +1463,12 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
     const outcome = record.outcome as OffSwitchOutcome
     const owner = `switch #${record.id} of ${record.agent} (${outcome.kind})`
     const applied = 'Running chats apply it at their next tool call.'
-    // A failure after a PUT that may have stored Manual never says it was not saved.
-    const mayHaveSaved = outcome.kind === 'failed' && switchMayHaveSaved(w, record)
+    // A failure after a PUT that may have stored Manual never says it was not
+    // saved, unless a later answer of the run settled the ceiling as not Manual.
+    const mayHaveSaved =
+      outcome.kind === 'failed' &&
+      switchMayHaveSaved(w, record) &&
+      !switchSettledNotManual(w, record)
     if (switchInInstance(w, record)) {
       // In its tab the result shows the outcome; only a failure also toasts.
       if (outcome.kind === 'failed') {
@@ -1433,7 +1505,12 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       const stillRunning =
         "Still running without a card: tools set to Skip, tools that never ask, approvals chats already gave and scheduled tasks; the agent's Approvals tab lists the tools."
       const already = outcome.kind === 'already' ? ' It was already Manual.' : ''
-      const text = `Manual is saved for agent ${record.agent}.${already} ${applied} ${stillRunning}`
+      // control-api's warning on a lower ceiling (#1828 M2), as its own sentence.
+      const warning =
+        outcome.kind === 'saved' && outcome.ceilingWarning
+          ? ` ${outcome.ceilingWarning.replace(/([^.!?])$/, '$1.')}`
+          : ''
+      const text = `Manual is saved for agent ${record.agent}.${already} ${applied}${warning} ${stillRunning}`
       due.push({
         owner,
         matches: shown => shown === text,
@@ -1583,7 +1660,15 @@ function shownGroup(group: 'tools' | 'ceiling'): GroupValues | null {
   if (!root) return null
   const mode = rowValue(root, 'Highest mode')
   if (mode === null) return null
-  if (group === 'ceiling') return { ceiling: MODE_BY_LABEL[mode] ?? mode }
+  if (group === 'ceiling') {
+    // The ceiling lives in the block, and whether the block exists is the
+    // tools group's key (lib/hostApprovalDisplay): on a composed Host with no
+    // block the ceiling group has no place, and the read view shows the
+    // per-channel reading of no block until a load or a tools write says
+    // otherwise. Before #1828 M1 that reading was Manual too.
+    if (inheritingShown(root)) return null
+    return { ceiling: shownCeilingKey(mode) }
+  }
   const section = perToolSection()
   const policyValue = rowValue(root, 'Policy') ?? ''
   const policy = policyValue.startsWith('Unknown policy') ? 'unknown' : policyValue
@@ -1596,7 +1681,7 @@ function shownGroup(group: 'tools' | 'ceiling'): GroupValues | null {
 }
 
 function sameGroup(shown: GroupValues, source: unknown, group: 'tools' | 'ceiling'): boolean {
-  if (group === 'ceiling') return 'ceiling' in shown && shown.ceiling === ceilingOf(source)
+  if (group === 'ceiling') return 'ceiling' in shown && shown.ceiling === ceilingKeyOf(source)
   if (!('block' in shown)) return false
   const expected = toolsGroupOf(source)
   const policy = expected.policy.startsWith('unknown:') ? 'unknown' : expected.policy
@@ -1661,7 +1746,7 @@ function checkGroups(w: World, atRest: boolean): void {
 
 /** A Host's values for a group, as the tab shows them. */
 function groupOf(host: unknown, group: 'tools' | 'ceiling'): GroupValues {
-  return group === 'ceiling' ? { ceiling: ceilingOf(host) } : toolsGroupOf(host)
+  return group === 'ceiling' ? { ceiling: ceilingKeyOf(host) } : toolsGroupOf(host)
 }
 
 // ── The checks at rest ──────────────────────────────────────────────────────
@@ -1839,9 +1924,33 @@ function checkS4(w: World): void {
   for (const record of w.switches) {
     const outcome = record.outcome
     if (!outcome) throw harnessError(`switch #${record.id} never ended`)
-    if (outcome.kind === 'failed') continue
-    count(w.stats, 'checks', 'S4')
     const owner: Owner = { kind: 'switch', id: record.id }
+    if (outcome.kind === 'failed') {
+      // #1828 M1: an agent with no approval block. The switch never creates
+      // one, so its deciding read held none, and it says nothing was saved.
+      if (outcome.noApprovalBlock) {
+        count(w.stats, 'checks', 'S4')
+        const last = ownedReads(w, owner)
+          .filter(read => read.delivered && isRecord(hostOfRead(read)?.spec))
+          .at(-1)
+        if (!last || blockOf(hostOfRead(last)) !== undefined) {
+          flag(
+            w,
+            'S4',
+            `switch #${record.id} reported no approval block, but its last read held one`
+          )
+        }
+        if (outcome.mayHaveSaved) {
+          flag(w, 'S4', `switch #${record.id} reported no approval block and a possible save`)
+        }
+      }
+      continue
+    }
+    count(w.stats, 'checks', 'S4')
+    // #1828 M2: control-api's warning comes only for an agent with a live bot.
+    if (outcome.kind === 'saved' && outcome.ceilingWarning && !w.liveBot.includes(record.agent)) {
+      flag(w, 'S4', `switch #${record.id} reported a lowered-ceiling warning with no live bot`)
+    }
     // Ruling 69: only reads whose answer the switch received are its evidence.
     const reads = ownedReads(w, owner).filter(read => {
       const host = hostOfRead(read)
@@ -1850,8 +1959,8 @@ function checkS4(w: World): void {
     const writes = w.timeline.filter(
       event => event.owner?.kind === 'switch' && event.owner.id === record.id
     )
-    const readSaw = reads.some(read => ceilingOf(hostOfRead(read)) === 'manual')
-    const wrote = writes.some(event => ceilingOf(event.after) === 'manual')
+    const readSaw = reads.some(read => manualEverywhere(hostOfRead(read)))
+    const wrote = writes.some(event => manualEverywhere(event.after))
     if (outcome.kind === 'already' && (!readSaw || writes.length > 0)) {
       flag(
         w,
@@ -1866,11 +1975,11 @@ function checkS4(w: World): void {
         `switch #${record.id} reported Manual with no read or write of its own that holds it`
       )
     }
-    if (ceilingOf(outcome.stored) !== 'manual') {
+    if (!manualEverywhere(outcome.stored)) {
       flag(
         w,
         'S4',
-        `switch #${record.id} reported Manual from a Host whose ceiling is ${ceilingOf(outcome.stored)}`
+        `switch #${record.id} reported Manual from a Host whose ceilings are ${ceilingKeyOf(outcome.stored)}`
       )
     }
   }
@@ -1888,10 +1997,14 @@ function checkS4(w: World): void {
         `the pre-PR A PUT #${event.entry?.seq} was accepted and changed ${event.agent}'s approval block`
       )
     }
-    const before = ceilingOf(event.before)
-    const after = ceilingOf(event.after)
+    const before = ceilingKeyOf(event.before)
+    const after = ceilingKeyOf(event.after)
     if (event.owner?.kind === 'switch') {
-      if (after !== 'manual') flag(w, 'S4', `switch PUT #${event.entry?.seq} stored ${after}`)
+      // Under v0.12.1 the CRD prunes the modeCeiling the switch sends (step 5).
+      const pruned = w.crd === 'v0.12.1' && blockOf(event.after)?.modeCeiling === undefined
+      if (!manualEverywhere(event.after) && !pruned) {
+        flag(w, 'S4', `switch PUT #${event.entry?.seq} stored ${after}`)
+      }
       continue
     }
     const afterSwitch = w.switches.some(
@@ -2049,6 +2162,15 @@ function checkL3(w: World): void {
     if (!outcome) continue
     const { conflicts, held } = l3Run(w, record)
     if (!held) continue
+    // L3 promises a save where one can be stored: not on an agent with no
+    // approval block (the switch writes none), nor under a CRD that prunes
+    // the ceiling it writes.
+    if (
+      outcome.kind === 'failed' &&
+      (outcome.noApprovalBlock || switchSettledNotManual(w, record))
+    ) {
+      continue
+    }
     const elapsed = (record.settleClock ?? 0) - record.startClock
     count(w.stats, 'checks', 'L3')
     if (outcome.kind === 'failed') {
@@ -2664,7 +2786,7 @@ class External extends Command {
     if (tools) count(w.stats, 'events', 'E4')
     if (!sameJson(blockOf(before), blockOf(after)) && !tools) count(w.stats, 'events', 'E4x')
     if (change.kind === 'spec') count(w.stats, 'events', 'E5')
-    const raised = ceilingOf(after) !== 'manual' && ceilingOf(before) === 'manual'
+    const raised = !manualEverywhere(after) && manualEverywhere(before)
     if (
       raised &&
       w.switches.some(
@@ -2675,7 +2797,7 @@ class External extends Command {
     }
     // E20: between a per-tool dialog (open, or confirmed and saving) and the write.
     if (
-      ceilingOf(before) !== ceilingOf(after) &&
+      ceilingKeyOf(before) !== ceilingKeyOf(after) &&
       (dialogNamed('alertdialog', LOOSENING_DIALOG_TITLE) !== null ||
         w.saves.some(save => save.agent === agent && !save.outcome))
     ) {
@@ -3169,6 +3291,7 @@ const setupArb: fc.Arbitrary<Setup> = fc.record({
     alpha: fc.option(blockSeedArb, { freq: 4, nil: null }),
     beta: fc.option(blockSeedArb, { freq: 2, nil: null }),
   }),
+  liveBot: fc.subarray<Agent>(['alpha', 'beta']),
   random: fc.nat(),
 })
 
@@ -3277,8 +3400,7 @@ const PINS = {
     const raised =
       settled !== undefined &&
       w.timeline.some(
-        event =>
-          event.kind === 'external' && event.step > settled && ceilingOf(event.after) !== 'manual'
+        event => event.kind === 'external' && event.step > settled && !manualEverywhere(event.after)
       )
     return raised ? null : 'no outside raise after the switch saved Manual'
   },
@@ -3350,6 +3472,29 @@ const PINS = {
     return view?.dirty && view.base?.inherited === false && root !== null && inheritingShown(root)
       ? null
       : 'the section did not edit from a base with the block while the tab showed none'
+  },
+  noBlockSwitch: (w: World) => {
+    const record = w.switches[0]
+    const outcome = record?.outcome
+    return outcome?.kind === 'failed' &&
+      outcome.noApprovalBlock === true &&
+      writesOf(w, { kind: 'switch', id: record.id }).length === 0 &&
+      w.fake.stored('alpha').spec.approval === undefined
+      ? null
+      : 'the switch did not end on an agent with no approval block without a write'
+  },
+  absentCeilingLiveBot: (w: World) => {
+    const record = w.switches[0]
+    const outcome = record?.outcome
+    const put = record ? writesOf(w, { kind: 'switch', id: record.id })[0] : undefined
+    const before = w.timeline.find(event => event.entry?.seq === put?.seq)?.before
+    return outcome?.kind === 'saved' &&
+      outcome.ceilingWarning !== undefined &&
+      before !== undefined &&
+      blockOf(before) !== undefined &&
+      blockOf(before)?.modeCeiling === undefined
+      ? null
+      : 'the switch did not save Manual over an absent ceiling with the live-bot warning'
   },
   switchMaybeSaved: (w: World) => {
     const record = w.switches[0]
@@ -3676,6 +3821,34 @@ const EXAMPLES: Example[] = [
       new UntilSettled(16),
       new External('alpha', { kind: 'ceiling', value: 'allow_all' }),
     ],
+  ],
+  // #1828 M1 and S4: an agent with no approval block. The switch writes
+  // nothing and ends with the command that adds the block.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 20,
+      pin: 'noBlockSwitch',
+    },
+    [new Step(4), new SetToManual(false), new UntilSettled(16)],
+  ],
+  // #1828 M1 and M2: a block of its own with no ceiling is not Manual for
+  // Telegram, Slack and Teams, so the switch writes it; with a live bot,
+  // control-api answers the lowered-ceiling warning, which the result shows.
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: { ...OPEN_BLOCK, ceiling: null }, beta: null },
+      liveBot: ['alpha'],
+      random: 21,
+      pin: 'absentCeilingLiveBot',
+    },
+    [new Step(4), new SetToManual(false), new UntilSettled(16)],
   ],
   // L1 at rest: a save settles and the load its notice sends fails (500); the
   // tools group keeps what the save stored.

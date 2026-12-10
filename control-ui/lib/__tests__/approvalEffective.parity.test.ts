@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  FIXED_MODE_CHANNEL_TYPES as MCP_HOST_FIXED_MODE_CHANNEL_TYPES,
   readChannelSwitch,
   readModeCeiling,
 } from '../../../mcp-host/src/core/approval/approvalMode'
@@ -8,7 +9,13 @@ import {
   approverPolicyRefusal,
 } from '../../../mcp-host/src/core/approval/approverPolicy'
 import type { ApprovalConfig } from '../../../mcp-host/src/core/extensions/approvalTypes'
-import { type EffectiveApproval, effectiveApproval, toolsEqual } from '../approvalEffective'
+import {
+  type EffectiveApproval,
+  FIXED_MODE_CHANNEL_TYPES,
+  SESSION_CHANNEL_TYPES,
+  effectiveApproval,
+  toolsEqual,
+} from '../approvalEffective'
 
 // The oracle is mcp-host's own readers, imported by relative path (no package
 // imports in that graph, so control-ui CI needs no mcp-host install).
@@ -24,6 +31,8 @@ const TABLE: ReadonlyArray<readonly [string, Block | null | undefined]> = [
   ['empty block', {}],
   ['absent ceiling, auto policy open', { defaultPolicy: 'channel_users' }],
   ['bogus ceiling', { modeCeiling: 'bogus' }],
+  ['null ceiling', { modeCeiling: null }],
+  ['ceiling manual', { modeCeiling: 'manual' }],
   ['ceiling auto', { modeCeiling: 'auto' }],
   ['ceiling allow_all', { modeCeiling: 'allow_all' }],
   ['missing channel (channels empty)', { channels: {} }],
@@ -96,13 +105,37 @@ function normalizedLetsRaise(
 }
 
 describe('effectiveApproval parity with mcp-host readers', () => {
-  it.each(TABLE)('ceiling: %s', (_name, block) => {
+  it.each(TABLE)('ceiling per channel: %s', (_name, block) => {
     const cfg = (block ?? undefined) as ApprovalConfig | undefined
-    // The Host the tab shows was read, and its modeCeiling is the one a Desktop
-    // (rpc) session runs under.
-    expect(effectiveApproval(block).modeCeiling).toBe(
-      readModeCeiling({ effective: cfg, hostSpec: cfg, hostLoaded: true }, 'rpc')
+    const eff = effectiveApproval(block)
+    // The Host the tab shows was read, so mcp-host reads it as loaded.
+    for (const channel of SESSION_CHANNEL_TYPES) {
+      expect(eff.ceilings[channel], channel).toBe(
+        readModeCeiling({ effective: cfg, hostSpec: cfg, hostLoaded: true }, channel)
+      )
+    }
+    // modeCeiling is the Desktop and email reading.
+    expect(eff.modeCeiling).toBe(eff.ceilings.rpc)
+    expect(eff.modeCeiling).toBe(eff.ceilings.email)
+    // Only an absent ceiling reads differently per channel.
+    const perChannel = new Set(Object.values(eff.ceilings)).size > 1
+    expect(perChannel).toBe(!eff.modeCeilingSet)
+  })
+
+  it("an absent ceiling reads per channel, and the fixed-mode channels are mcp-host's", () => {
+    expect([...FIXED_MODE_CHANNEL_TYPES].sort()).toEqual(
+      [...MCP_HOST_FIXED_MODE_CHANNEL_TYPES].sort()
     )
+    // Positive partner: the absent rows above do differ by channel.
+    expect(effectiveApproval({}).ceilings).toEqual({
+      rpc: 'manual',
+      email: 'manual',
+      telegram: 'allow_all',
+      slack: 'allow_all',
+      teams: 'allow_all',
+    })
+    expect(effectiveApproval(undefined).modeCeilingSet).toBe(false)
+    expect(effectiveApproval({ modeCeiling: null }).modeCeilingSet).toBe(true)
   })
 
   it.each(TABLE)('channel switch: %s', (_name, block) => {

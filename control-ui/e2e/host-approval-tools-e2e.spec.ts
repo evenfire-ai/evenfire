@@ -7,7 +7,8 @@
  *         confirmed save stores `tools.http_request: false`.
  *   HAT2. http_request back to Default clears the override.
  *   HAT3. Cancel discards an in-flight shell_exec change.
- *   HAT4. "Set to Manual now" stores `modeCeiling: manual` (or reports "Already Manual").
+ *   HAT4. "Set to Manual now" stores `modeCeiling: manual` on a Host with approval settings of
+ *         its own (or reports "Already Manual"); an absent ceiling is not Manual (#1828).
  *   HAT5. The version rule: a Host PUT without `resourceVersion` that changes
  *         `spec.approval` is refused with 409 `approval_requires_version`; the same body
  *         with the stored version is accepted.
@@ -180,13 +181,16 @@ test.describe('Approvals tab E2E -- per-tool overrides, off switch, version rule
   })
 
   test('HAT4. "Set to Manual now" stores Manual', async () => {
+    // The switch never creates an approval block, so the Host needs one.
+    await resetApprovalTools(page)
     await openApprovalsTab(page)
     await page.getByRole('button', { name: 'Set to Manual now', exact: true }).click()
     await expect(page.getByText(/Manual is saved\./)).toBeVisible({ timeout: 30_000 })
 
-    // An absent ceiling is Manual.
+    // An absent ceiling runs Telegram, Slack and Teams at allow_all, so the
+    // switch stores manual itself.
     const stored = await readHost(page)
-    expect(stored.spec?.approval?.modeCeiling ?? 'manual').toBe('manual')
+    expect(stored.spec?.approval?.modeCeiling).toBe('manual')
   })
 
   test('HAT5. A version-less PUT that changes spec.approval is refused with 409', async () => {

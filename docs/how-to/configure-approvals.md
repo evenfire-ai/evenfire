@@ -416,8 +416,10 @@ Open the agent in Control UI and choose the **Approvals** tab, between
 **Access** and **Advanced** (`/agents/<name>/approval-settings`; the older
 `/agents/<name>/approvals` link redirects there). It does three things.
 
-- **Reads every approval setting.** The highest mode and what it lets run,
-  the shell judge (shown in Auto and Allow all), which channels may change the
+- **Reads every approval setting.** The highest mode and what it lets run
+  (on an agent that stores none, per channel: Manual for Desktop and email,
+  Allow all for Telegram, Slack and Teams), the shell judge (shown in Auto and
+  Allow all), which channels may change the
   mode, who may raise it from a channel (the policy and each channel's
   approvers), and the per-tool overrides. Approver IDs and email addresses
   show on this page, which any admin who can open the agent can read. The
@@ -444,10 +446,27 @@ the agent page read the Host's version first and refuse to save without one
 
 The button writes `modeCeiling: manual` and nothing else in `spec`. It needs
 no confirmation, and it is available even when the tab could not load the
-agent's settings. It reads the Host, and if the ceiling is already Manual (or
-the Host has no `spec.approval`) it reports "Manual is saved. It was already
-Manual." and writes nothing; it never creates an approval block. Otherwise it
-sends the Host with the version it just read, and retries on a version
+agent's settings. It reads the Host, and if the stored ceiling is already
+`manual` it reports "Manual is saved. It was already Manual." and writes
+nothing. A block with no `modeCeiling` is not Manual: its Telegram, Slack and
+Teams sessions run at Allow all, so the button writes `manual` there too.
+
+It never creates an approval block: mcp-host would then use that block
+instead of the cluster default as a whole. On a Host with no `spec.approval`
+it writes nothing, and the page says that Desktop and email sessions are
+already Manual, that Telegram, Slack and Teams sessions run at Allow all
+because the agent has no approval settings of its own, and that this command
+stops them by adding settings that replace the cluster default for this agent:
+
+```bash
+kubectl -n <namespace> patch host <name> --type=merge \
+  -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'
+```
+
+To keep the cluster default's `defaultPolicy`, `channels` and `tools` for this
+agent, add them to the same patch (see [Dev mode](#dev-mode-no-cluster)).
+
+When it writes, it sends the Host with the version it just read, and retries on a version
 conflict, a 429, a server error or no answer, starting no new attempt more
 than 20 seconds after the click. Running chats apply the lower ceiling at
 their next tool call, as in [Kill switch](#kill-switch). If it gives up after
@@ -472,7 +491,9 @@ if approvals are off for the cluster (below).
 
 **On a Host with an active Telegram, Slack or Teams channel** control-api
 accepts the lower ceiling and answers with a warning that those sessions get
-approval cards again (see [Kill switch](#kill-switch)).
+approval cards again (see [Kill switch](#kill-switch)). The page shows that
+warning with the result, and in the message it leaves if you navigate away
+before the switch ends.
 
 **It can be refused.** The general Host save validates the whole spec, so an
 unrelated field can refuse it. One case: a Host whose spec names the
@@ -489,20 +510,23 @@ kubectl -n <namespace> patch host <name> --type=json \
 ```
 
 The patch needs `spec.approval` to exist, and sets `modeCeiling` whether or not
-the block already has one. On a Host without `spec.approval` the ceiling is
-already Manual.
+the block already has one. On a Host without `spec.approval` use the merge
+patch above.
 
 **Known limit: a Host CRD rolled back.** After a rollback to a Host CRD without
-`modeCeiling`, the switch reports "It was already Manual." while the stored
-ceiling is only hidden by the older schema. After upgrading the CRD again,
-check the ceiling.
+`modeCeiling`, the API server drops the ceiling the switch writes, and the
+page says "This cluster's Host schema is older than this Control UI and did
+not store: modeCeiling." with the command. Upgrade the CRD again, then set
+the ceiling.
 
 ### Other things to know
 
 - **Agents with no approval settings of their own.** The tab says the agent
   uses the cluster default, which the page cannot show. mcp-host reads the
   ceiling and the channel switches from the Host's own block only, so such an
-  agent already runs Manual. Its first per-tool save asks you to pick who may
+  agent runs Desktop and email sessions at Manual and Telegram, Slack and
+  Teams sessions at Allow all, and **Set to Manual now** shows the command
+  above instead of writing. Its first per-tool save asks you to pick who may
   approve from a channel ("Any channel user" or "Nobody (Desktop only)") and
   writes that `defaultPolicy` with the tools. The dialog warns that the cluster
   rules stop applying for this agent and may have been stricter than the

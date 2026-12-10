@@ -104,18 +104,16 @@ const PER_TOOL_ANCHOR = 'approval-per-tool-overrides'
 
 /**
  * Spec §6.3 step 7, verbatim, around its lists. The "It was already Manual"
- * clause shows only when no attempt of the run may have written. The
- * cluster-default clause shows only for an agent with no approval settings of
- * its own (`inherited`), which it names itself (Ruling 48(a)). The never-ask
- * list is "listed below", in a disclosure as in the read view (Ruling 48(b)).
+ * clause shows only when no attempt of the run may have written. The switch
+ * reports Manual only from a stored `modeCeiling`, so the agent always has
+ * approval settings of its own, and the message names no cluster default. The
+ * never-ask list is "listed below", in a disclosure as in the read view
+ * (Ruling 48(b)).
  */
-function manualMessage(parts: { already: boolean; skip: string; inherited?: boolean }): string {
-  const clusterDefault = parts.inherited
-    ? '; on an agent without its own settings, also any the cluster default sets to Skip, not shown here'
-    : ''
+function manualMessage(parts: { already: boolean; skip: string }): string {
   return (
     `Manual is saved.${parts.already ? ' It was already Manual.' : ''} Running chats apply it at their next tool call. ` +
-    `Still running without a card: tools set to Skip (${parts.skip}${clusterDefault}); ` +
+    `Still running without a card: tools set to Skip (${parts.skip}); ` +
     'tools that never ask (listed below); ' +
     "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec and http_request, in chats that were already in Manual; cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule). " +
     'This has no effect if your platform team turned approvals off for the cluster.'
@@ -137,6 +135,19 @@ function fallback(namespace: string, name: string): string {
   return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 }
 
+// New copy (#1828 M1, for the owner's sign-off): an agent with no approval
+// settings of its own, where the switch writes nothing, and the command it
+// shows instead, which adds the block with a merge patch.
+const NO_APPROVAL_BLOCK =
+  'Desktop and email sessions are already Manual. Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops them: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
+function noBlockFallback(namespace: string, name: string): string {
+  return `kubectl -n ${namespace} patch host ${name} --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
+}
+// control-api's warning on a lower ceiling while a Telegram, Slack or Teams
+// channel is active (#1828 M2), as the switch's result and toast show it.
+const CEILING_WARNING =
+  'spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again.'
+
 // New copy (Task 21c, for the owner's sign-off): a failure in the tab that ran
 // the switch, and the root toasts. As in the per-tool save (C18), only a
 // continuation's toast names the agent. The error ends in a full stop; these
@@ -148,8 +159,10 @@ const FALLBACK_INTRO = 'To set Manual by hand, run:'
 // manifest warning when a manifest sets the agent's settings.
 const STILL_RUNNING_TOAST =
   "Still running without a card: tools set to Skip, tools that never ask, approvals chats already gave and scheduled tasks; the agent's Approvals tab lists the tools."
-const savedFor = (agent: string, warning?: string) =>
-  `Manual is saved for agent ${agent}. Running chats apply it at their next tool call. ${STILL_RUNNING_TOAST}` +
+const savedFor = (agent: string, warning?: string, ceilingWarning?: string) =>
+  `Manual is saved for agent ${agent}. Running chats apply it at their next tool call. ` +
+  (ceilingWarning ? `${ceilingWarning} ` : '') +
+  STILL_RUNNING_TOAST +
   (warning ? ` ${warning}` : '')
 const alreadyFor = (agent: string, warning?: string) =>
   `Manual is saved for agent ${agent}. It was already Manual. Running chats apply it at their next tool call. ${STILL_RUNNING_TOAST}` +
@@ -169,12 +182,14 @@ const mayHaveSavedFor = (agent: string, message: string, command: string) =>
 /** The fake as control-api runs since spec §6.8, holding foo with `approval` (none when undefined). */
 function tabFake(
   approval: Record<string, unknown> | undefined,
-  others: Record<string, HostObject> = {}
+  others: Record<string, HostObject> = {},
+  activeFixedModeChannels?: string[]
 ): FakeControlApi {
   return createFakeControlApi({
     hosts: { ...others, foo: seedHost('foo', approval === undefined ? {} : { approval }) },
     crd: 'current',
     versionRule: true,
+    activeFixedModeChannels,
   })
 }
 
@@ -576,14 +591,19 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('already Manual on an inheriting Host mentions cluster-default Skip tools', async () => {
+    it('an agent with no approval settings: nothing written, and the command that adds them (#1828 M1)', async () => {
       const fake = tabFake(undefined)
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
       await clickAndSettle()
 
       expect(resultParagraphs()).toEqual([
-        manualMessage({ already: true, skip: NO_SKIP, inherited: true }),
+        `Manual was not saved. ${NO_APPROVAL_BLOCK}`,
+        FALLBACK_INTRO,
+      ])
+      expect(fallbackShown()).toBe(noBlockFallback('mcp-host', 'foo'))
+      expect(tab.toasts('error'), 'the root toast').toEqual([
+        `Manual was not saved. ${NO_APPROVAL_BLOCK}`,
       ])
       expect(reads(fake), "the switch's own read").toHaveLength(1)
       expect(writes(fake), 'nothing written').toEqual([])
@@ -591,17 +611,35 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('an agent with its own settings, even an empty block, gets the message without the cluster-default clause (Ruling 48(a))', async () => {
+    it('an agent with its own settings but no ceiling, even an empty block, gets Manual written (#1828 M1)', async () => {
       // `{}` is a block of the agent's own (Review Focus 1): mcp-host reads no
-      // cluster default for it.
+      // cluster default for it, and runs Telegram, Slack and Teams at allow_all.
       const fake = tabFake({})
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
       await clickAndSettle()
 
-      expect(resultParagraphs()).toEqual([manualMessage({ already: true, skip: NO_SKIP })])
+      expect(resultParagraphs()).toEqual([manualMessage({ already: false, skip: NO_SKIP })])
       expect(resultParagraphs()[0]).not.toContain('cluster default')
-      expect(writes(fake), 'nothing written').toEqual([])
+      expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      tab.unmount()
+    })
+
+    it("shows control-api's warning when the agent has an active Telegram, Slack or Teams channel (#1828 M2)", async () => {
+      const fake = tabFake({ modeCeiling: 'auto' }, {}, ['foo'])
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      await clickAndSettle()
+
+      expect(resultParagraphs()).toEqual([
+        manualMessage({ already: false, skip: NO_SKIP }),
+        CEILING_WARNING,
+      ])
+      // In the live region, so it is announced with the message.
+      expect(text(switchLiveRegion())).toContain(CEILING_WARNING)
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
+      expect(tab.toasts(), 'no toast: the tab shows the outcome').toEqual([])
       tab.unmount()
     })
 
@@ -1302,6 +1340,64 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       } finally {
         unsubscribe()
       }
+      tab.unmount()
+    })
+
+    it("a switch that saves after the tab was left adds control-api's warning to the root toast (#1828 M2)", async () => {
+      const fake = tabFake({ modeCeiling: 'auto' }, {}, ['foo'])
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      await clickSetToManual()
+      await act(async () => {
+        await put.arrived
+      })
+      const emitted: Array<[string, unknown]> = []
+      const unsubscribe = subscribeRootToast((message, options) => {
+        emitted.push([message, options])
+      })
+      try {
+        tab.leave()
+        await act(async () => {
+          put.deliverNow()
+        })
+        await waitFor(() => expect(tab.toasts('success')).toHaveLength(1))
+      } finally {
+        unsubscribe()
+      }
+      const saved = savedFor('foo', undefined, CEILING_WARNING)
+      expect(tab.toasts('success')).toEqual([saved])
+      expect(emitted).toEqual([[saved, { tone: 'success', durationMs: 15_000 }]])
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      tab.unmount()
+    })
+
+    it('an agent with no approval settings, after the tab was left: the root toast carries the command that adds them (#1828 M1)', async () => {
+      const fake = tabFake(undefined)
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const read = fake.hold({ method: 'GET', path: FOO })
+      await clickSetToManual()
+      await act(async () => {
+        await read.arrived
+      })
+      const emitted: Array<[string, unknown]> = []
+      const unsubscribe = subscribeRootToast((message, options) => {
+        emitted.push([message, options])
+      })
+      try {
+        tab.leave()
+        await act(async () => {
+          read.deliverNow()
+        })
+        await waitFor(() => expect(tab.toasts('error')).toHaveLength(1))
+      } finally {
+        unsubscribe()
+      }
+      const failed = `Manual was not saved for agent foo. ${NO_APPROVAL_BLOCK} To set Manual by hand, run: ${noBlockFallback('mcp-host', 'foo')}`
+      expect(tab.toasts('error')).toEqual([failed])
+      expect(emitted).toEqual([[failed, { tone: 'error', durationMs: 30_000 }]])
+      expect(writes(fake), 'nothing written').toEqual([])
       tab.unmount()
     })
 

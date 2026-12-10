@@ -12,7 +12,6 @@ import {
   APPLIED_AT_NEXT_CALL_TEXT,
   APPROVALS_OFF_NOTE,
   CHATS_ALREADY_GAVE_TEXT,
-  CLUSTER_DEFAULT_SKIP_CLAUSE,
   HOW_TO_CHANGE_LABEL,
   HOW_TO_CHANGE_URL,
   KILL_SWITCH_HOW_TO_URL,
@@ -26,6 +25,7 @@ import {
   SET_MANUAL_LABEL,
   SKIP_TOOLS_TEXT,
   STILL_RUNNING_TEXT,
+  ceilingWarningText,
   offSwitchFailedText,
 } from './constants'
 import type { FailedResultProps, OffSwitchProps, SavedResultProps } from './types'
@@ -34,16 +34,13 @@ import type { FailedResultProps, OffSwitchProps, SavedResultProps } from './type
  * The switch's success message, for a run that stored Manual or found it. Its
  * Skip list comes from the switch's own read or write (`outcome.stored`),
  * never from the page, with every stored key set to Skip whatever its name.
- * The cluster-default clause shows only when that Host has no approval
- * settings of its own, as the clause says: the test the protocol's
- * `inherited` makes, which also covers a `saved` run whose last read found
- * the block gone. The never-ask list, the mcp-host producer fixture's, is
- * "listed below", in the read view's disclosure.
+ * That Host has approval settings of its own: the switch reports Manual only
+ * from a stored `modeCeiling`. The never-ask list, the mcp-host producer
+ * fixture's, is "listed below", in the read view's disclosure.
  */
 function SavedMessage({ outcome }: SavedResultProps) {
   const block = approvalBlockOf(outcome.stored)
-  const listed = skipOverrides(effectiveApproval(block).tools).join(', ') || NO_SKIP_TEXT
-  const skip = block === undefined ? `${listed}; ${CLUSTER_DEFAULT_SKIP_CLAUSE}` : listed
+  const skip = skipOverrides(effectiveApproval(block).tools).join(', ') || NO_SKIP_TEXT
   const lead = [
     MANUAL_SAVED_TEXT,
     ...(outcome.kind === 'already' ? [ALREADY_MANUAL_TEXT] : []),
@@ -62,6 +59,16 @@ function SavedMessage({ outcome }: SavedResultProps) {
       {` (${skip}); ${NEVER_ASK_LISTED_BELOW_TEXT}; ${CHATS_ALREADY_GAVE_TEXT} ${NO_EFFECT_WHEN_OFF_TEXT}`}
     </p>
   )
+}
+
+/**
+ * control-api's warning that the write lowered the ceiling while a Telegram,
+ * Slack or Teams channel of the agent is active (`outcome.ceilingWarning`),
+ * in the live region with the message, so it is announced with it.
+ */
+function CeilingWarning({ outcome }: SavedResultProps) {
+  if (outcome.kind !== 'saved' || !outcome.ceilingWarning) return null
+  return <p>{ceilingWarningText(outcome.ceilingWarning)}</p>
 }
 
 /**
@@ -139,7 +146,12 @@ export function OffSwitch({ host, result, onSetManual }: OffSwitchProps) {
         }
       >
         <div aria-live="polite" role="status">
-          {saved ? <SavedMessage outcome={saved} /> : null}
+          {saved ? (
+            <>
+              <SavedMessage outcome={saved} />
+              <CeilingWarning outcome={saved} />
+            </>
+          ) : null}
         </div>
         {saved ? (
           <>

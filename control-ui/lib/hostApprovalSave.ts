@@ -27,6 +27,7 @@ import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import { type HostResource, REQUEST_TIMED_OUT_MESSAGE, apiSend, getHost } from './api'
 import {
   type EffectiveApproval,
+  SESSION_CHANNEL_TYPES,
   approvalBlockOf,
   effectiveApproval,
   toolsEqual,
@@ -242,7 +243,10 @@ function holdsSave(block: Record<string, unknown> | undefined, input: ToolsSaveI
 /**
  * Step 9: each leaf whose effective value the stored block does not hold, with
  * the value it holds. A CRD-defaulted value, and a pruned value whose default
- * is the value sent, read the same on both sides: they count as stored.
+ * is the value sent, read the same on both sides: they count as stored. An
+ * absent ceiling has no single effective value (mcp-host reads it per
+ * channel), so the ceiling compares as its stored mode or null when absent:
+ * a pruned `manual` is not stored, and its live value is null.
  */
 function unstoredLeaves(
   sent: Record<string, unknown>,
@@ -254,7 +258,9 @@ function unstoredLeaves(
   const compare = (path: string, sentValue: unknown, liveValue: unknown) => {
     if (JSON.stringify(sentValue) !== JSON.stringify(liveValue)) leaves.push([path, liveValue])
   }
-  compare('modeCeiling', want.modeCeiling, have.modeCeiling)
+  const ceilingOf = (approval: EffectiveApproval) =>
+    approval.modeCeilingSet ? approval.modeCeiling : null
+  compare('modeCeiling', ceilingOf(want), ceilingOf(have))
   compare('defaultPolicy', want.policy, have.policy)
   compare('shellClassifierModel', want.shellClassifierModel, have.shellClassifierModel)
   for (const type of Object.keys(want.channels) as Array<keyof EffectiveApproval['channels']>) {
@@ -270,7 +276,9 @@ function unstoredLeaves(
 
 /**
  * The Host a PUT answers. control-api answers `{ ...host, warnings }` when a
- * write newly assigns a stale model (resources.ts). A body with no `spec` is no
+ * write newly assigns a stale model, or lowers the ceiling while a Telegram,
+ * Slack or Teams channel is active (resources.ts); `ceilingLoweredWarning`
+ * reads the latter before this drops the list. A body with no `spec` is no
  * Host.
  */
 function answeredHost(value: unknown): HostResource | undefined {
@@ -448,8 +456,22 @@ const KUBERNETES_NAME =
   /^(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/
 /** The last error of an attempt whose read, or whose PUT's 2xx answer, held no Host. */
 const NO_HOST_MESSAGE = 'Control API answered without a Host.'
+/** control-api's code for its warning on a lower ceiling while a fixed-mode channel is active. */
+const CEILING_LOWERED_WARNING_CODE = 'approval_ceiling_lowered'
 
 /**
+ * Step 3's message for an agent with no `spec.approval`: the switch writes
+ * nothing, and `offSwitchNoBlockFallback` is the command that would.
+ */
+export const NO_APPROVAL_BLOCK_MESSAGE =
+  'Desktop and email sessions are already Manual. Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops them: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
+
+/**
+ * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
+ * `manual` (or a present value that is not a mode). An absent `modeCeiling`
+ * is not Manual: mcp-host then runs Telegram, Slack and Teams sessions at
+ * allow_all (./approvalEffective `ceilings`).
+ *
  * - `saved`: the ceiling is Manual now, and this run wrote it, or may have.
  *   `stored` is the PUT's answer, or, after a PUT whose answer was lost or a
  *   5xx, the run's next read once it shows Manual.
@@ -457,12 +479,11 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
  *   write, showed a manifest managing `spec.approval`: the apiserver moves a
  *   field's ownership to the manager whose Update changed it, so the answer
  *   can show no Apply ownership after the switch's own write.
- * - `already`: the run's read found the ceiling Manual (an absent or invalid
- *   ceiling included), and no attempt of this run may have written. `stored`
- *   is that read. `inherited` is true when the Host has no `spec.approval`
- *   (absent or null). mcp-host reads the ceiling from the Host's own block
- *   only, so such a Host runs Manual, and the switch never creates the block
- *   (step 3).
+ *   `ceilingWarning` is the message of control-api's `approval_ceiling_lowered`
+ *   warning, when the PUT's answer carried one: the write lowered the ceiling
+ *   while a Telegram, Slack or Teams channel of the agent is active.
+ * - `already`: the run's read found the ceiling Manual, and no attempt of
+ *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
  *   is the last error: the client's formatted error of the last request,
  *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, each
@@ -473,11 +494,26 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
  *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
  *   with no Host, and no later answer of the run settled the ceiling. The run
  *   ended on another error after that, so the ceiling may be Manual now.
+ *   `noApprovalBlock` marks step 3's outcome for an agent with no
+ *   `spec.approval` (absent or null): the switch never creates the block, so
+ *   it writes nothing; `message` is `NO_APPROVAL_BLOCK_MESSAGE` and
+ *   `fallback` the command that adds the block (`offSwitchNoBlockFallback`).
  */
 export type OffSwitchOutcome =
-  | { kind: 'saved'; stored: HostResource; manifestBefore?: ManifestSignal }
-  | { kind: 'already'; stored: HostResource; inherited: boolean }
-  | { kind: 'failed'; message: string; fallback: string; mayHaveSaved: boolean }
+  | {
+      kind: 'saved'
+      stored: HostResource
+      manifestBefore?: ManifestSignal
+      ceilingWarning?: string
+    }
+  | { kind: 'already'; stored: HostResource }
+  | {
+      kind: 'failed'
+      message: string
+      fallback: string
+      mayHaveSaved: boolean
+      noApprovalBlock?: true
+    }
 
 /** An attempt the run makes again (step 4), after `retryAfterMs` and a backoff. */
 type OffSwitchRetry = { kind: 'retry'; message: string; retryAfterMs: number }
@@ -619,10 +655,25 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   const signal = manifestSignal(fresh)
   if (signal.managed && !run.manifestBefore) run.manifestBefore = signal
 
-  // Step 3. Only a run that sent nothing that may have landed says "already".
+  // Step 3. The switch never creates the block: mcp-host would then use it
+  // instead of the cluster default as a whole. Such an agent runs Desktop and
+  // email at Manual and Telegram, Slack and Teams at allow_all, so the run
+  // ends with the command that adds the block, and writes nothing. A PUT of
+  // an earlier attempt is not still pending: the block this read lacks was
+  // there at that PUT's version, so the Host has moved past it.
+  if (block === undefined) {
+    return {
+      kind: 'failed',
+      message: NO_APPROVAL_BLOCK_MESSAGE,
+      fallback: offSwitchNoBlockFallback(host, run.namespace ?? run.callerNamespace),
+      mayHaveSaved: false,
+      noApprovalBlock: true,
+    }
+  }
+  // Only a run that sent nothing that may have landed says "already".
   if (ceilingIsManual(block)) {
     if (run.mayHaveWritten) return { kind: 'saved', stored: fresh }
-    return { kind: 'already', stored: fresh, inherited: block === undefined }
+    return { kind: 'already', stored: fresh }
   }
 
   // Step 4: the fresh spec with `modeCeiling: manual`, never without this read's version.
@@ -651,8 +702,12 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
       return { kind: 'retry', message: NO_HOST_MESSAGE, retryAfterMs: 0 }
     }
     // Step 5: the step-9 prune check on the switch's one leaf, on effective
-    // values. An older CRD prunes modeCeiling, and absent is Manual: stored.
-    if (ceilingIsManual(approvalBlockOf(stored))) return { kind: 'saved', stored }
+    // values. An older CRD prunes modeCeiling, and an absent ceiling is not
+    // Manual for Telegram, Slack and Teams sessions: not stored.
+    if (ceilingIsManual(approvalBlockOf(stored))) {
+      const ceilingWarning = ceilingLoweredWarning(put.value)
+      return { kind: 'saved', stored, ...(ceilingWarning ? { ceilingWarning } : {}) }
+    }
     // This answer is the Host as stored now, and it is not Manual. No earlier
     // PUT of the run can store Manual after it. If this write changed the
     // stored object, it moved the version, so every earlier PUT now meets a
@@ -678,18 +733,35 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
 }
 
 /**
- * Whether mcp-host runs this block's ceiling as Manual. It reads the ceiling
- * from the Host's own block only, so no block, and an absent or invalid
- * ceiling, are Manual.
+ * Whether mcp-host runs every session of this block under a Manual ceiling.
+ * It reads the ceiling from the Host's own block only: a stored `manual`, or
+ * a present value that is not a mode, is Manual on every channel; an absent
+ * ceiling, or no block, is allow_all for Telegram, Slack and Teams.
  */
 function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
-  return effectiveApproval(block).modeCeiling === 'manual'
+  const { ceilings } = effectiveApproval(block)
+  return SESSION_CHANNEL_TYPES.every(channel => ceilings[channel] === 'manual')
+}
+
+/**
+ * The message of control-api's `approval_ceiling_lowered` warning in a PUT's
+ * answer, or undefined when it carries none. Other warnings (a stale model)
+ * are not the switch's.
+ */
+function ceilingLoweredWarning(answer: unknown): string | undefined {
+  const warnings = isPlainObject(answer) ? answer.warnings : undefined
+  if (!Array.isArray(warnings)) return undefined
+  const warning = warnings.find(
+    entry => isPlainObject(entry) && entry.code === CEILING_LOWERED_WARNING_CODE
+  )
+  return isPlainObject(warning) && typeof warning.message === 'string' ? warning.message : undefined
 }
 
 /**
  * A read's answer is a Host object when it has `metadata` and `spec` objects.
- * Without `spec` it would have no approval block, which reads as inheriting and
- * so as Already Manual, though nothing in it says what the ceiling is.
+ * Without `spec` it would have no approval block, which reads as an agent with
+ * no approval settings of its own, though nothing in it says what the
+ * ceiling is.
  */
 function isHostObject(value: unknown): value is HostResource {
   return isPlainObject(value) && isPlainObject(value.metadata) && isPlainObject(value.spec)
@@ -749,10 +821,23 @@ function offSwitchFailed(
 }
 
 /**
- * Step 6: the how-to's command that lowers the ceiling by hand. The
- * admin pastes it into a shell, so a name or namespace that is no Kubernetes
- * name (no Host can have one) stays a placeholder, as does a namespace nothing
- * gave. Exported for the tab, which shows it for a run that threw.
+ * The command's target. The admin pastes it into a shell, so a name or
+ * namespace that is no Kubernetes name (no Host can have one) stays a
+ * placeholder, as does a namespace nothing gave.
+ */
+function kubectlTarget(name: string, namespace: string | undefined): string {
+  const ns =
+    namespace !== undefined && KUBERNETES_NAMESPACE.test(namespace)
+      ? namespace
+      : NAMESPACE_PLACEHOLDER
+  const host = KUBERNETES_NAME.test(name) ? name : NAME_PLACEHOLDER
+  return `-n ${ns} patch host ${host}`
+}
+
+/**
+ * Step 6: the how-to's command that lowers the ceiling by hand, with the
+ * name and namespace checks of `kubectlTarget`. Exported for the tab, which
+ * shows it for a run that threw.
  *
  * The JSON Patch op is `add`, not `replace`: `replace` fails when the block
  * has no `modeCeiling`, which the Host CRD does not default, while `add` sets
@@ -760,10 +845,17 @@ function offSwitchFailed(
  * never creates the block.
  */
 export function offSwitchFallback(name: string, namespace: string | undefined): string {
-  const ns =
-    namespace !== undefined && KUBERNETES_NAMESPACE.test(namespace)
-      ? namespace
-      : NAMESPACE_PLACEHOLDER
-  const host = KUBERNETES_NAME.test(name) ? name : NAME_PLACEHOLDER
-  return `kubectl -n ${ns} patch host ${host} --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
+  return `kubectl ${kubectlTarget(name, namespace)} --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
+}
+
+/**
+ * Step 3: the command for an agent with no `spec.approval`, with the same
+ * name and namespace checks. It creates the block with `modeCeiling: manual`,
+ * which replaces the cluster default for that agent (the message says so). A
+ * merge patch, not a JSON Patch `add` of `/spec/approval`: on a block created
+ * since the read, `add` would replace the whole block, while the merge patch
+ * sets only `modeCeiling` and keeps the rest.
+ */
+export function offSwitchNoBlockFallback(name: string, namespace: string | undefined): string {
+  return `kubectl ${kubectlTarget(name, namespace)} --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
 }

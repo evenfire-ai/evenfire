@@ -82,6 +82,14 @@ const AUTO_DESCRIPTION =
 const ALLOW_ALL_DESCRIPTION =
   "Gated calls run with no card, including tools set to Required. cron_manage asks whenever Manual would; guardrail 'ask' rules still ask. For single-user agents."
 const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
+// New copy (#1828 M1, for the owner's sign-off): an agent that stores no
+// ceiling, which mcp-host reads per channel.
+const CEILING_NOT_SET =
+  'Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams'
+const CEILING_NOT_SET_NOTE =
+  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
+const FIXED_CHANNEL_ALLOW_ALL =
+  "Telegram, Slack and Teams: gated calls run with no card, including tools set to Required. There is no approval step, so a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused."
 // Spec §6.10, verbatim.
 const JUDGE_NOTE = 'Which model judges shell commands in Auto.'
 // Spec §6.6, as the per-tool section capitalises it.
@@ -489,7 +497,8 @@ describe('HostApprovalsTab', () => {
       await act(async () => {
         bLoad.deliverNow()
       })
-      await waitFor(() => expect(rowValue('Highest mode')).toBe('Manual'))
+      // b stores no ceiling.
+      await waitFor(() => expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET))
       expect(overrides(driver.readView())).toEqual(B_VIEW)
       expect(unanswered(fake)).toEqual([])
       tab.unmount()
@@ -979,7 +988,7 @@ describe('HostApprovalsTab', () => {
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       const driver = await approvalSettingsDriver()
 
-      expect(rowValue('Highest mode'), 'the read view of the empty block').toBe('Manual')
+      expect(rowValue('Highest mode'), 'the read view of the empty block').toBe(CEILING_NOT_SET)
       expect(screen.queryByText(INHERITING_BANNER)).toBeNull()
       // Not a first save either: no policy dialog, and the PUT goes out.
       await driver.edit()
@@ -1062,14 +1071,34 @@ describe('HostApprovalsTab', () => {
       tab.unmount()
     })
 
-    it('names the cluster default in the Manual description of an agent without its own settings', async () => {
+    it('shows the ceiling per channel, and names the cluster default, for an agent without its own settings (#1828 M1)', async () => {
       const fake = tabFake(undefined)
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
 
-      expect(rowValue('Highest mode')).toBe('Manual')
+      expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
       expect(rowNotes('Highest mode')).toEqual([
-        'Gated tool calls ask, except tools set to Skip (any the cluster default sets to Skip, not shown here), tools that never ask (listed below), and approvals chats already gave.',
+        CEILING_NOT_SET_NOTE,
+        'Desktop and email: Gated tool calls ask, except tools set to Skip (any the cluster default sets to Skip, not shown here), tools that never ask (listed below), and approvals chats already gave.',
+        FIXED_CHANNEL_ALLOW_ALL,
+      ])
+      // Desktop and email run at Manual, so the never-ask list shows; no
+      // session can run in Auto, so the judge row does not.
+      expect(screen.getByText(/^Tools that never ask \(\d+\)$/).closest('details')).not.toBeNull()
+      expect(readRow('Shell judge'), 'no judge row').toBeNull()
+      tab.unmount()
+    })
+
+    it('shows the ceiling per channel for a block of its own with no ceiling, with its Skip overrides (#1828 M1)', async () => {
+      const fake = tabFake({ tools: { http_request: false } })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+
+      expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
+      expect(rowNotes('Highest mode')).toEqual([
+        CEILING_NOT_SET_NOTE,
+        'Desktop and email: Gated tool calls ask, except tools set to Skip (http_request), tools that never ask (listed below), and approvals chats already gave.',
+        FIXED_CHANNEL_ALLOW_ALL,
       ])
       tab.unmount()
     })
@@ -1164,7 +1193,7 @@ describe('HostApprovalsTab', () => {
 
       const driver = await openApprovalSettings(page)
       expect(overrides(driver.readView())).toEqual({ json_transform: 'Required' })
-      expect(rowValue('Highest mode')).toBe('Manual')
+      expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
       const hostPath = `/api/v1/admin/hosts/${segment}`
       expect(reads(fake, `${hostPath}/detail`).some(entry => entry.delivered)).toBe(true)
 

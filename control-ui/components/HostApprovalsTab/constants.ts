@@ -57,6 +57,24 @@ export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
   allow_all: 'Allow all',
 }
 
+/**
+ * The Highest mode row of an agent that stores no `modeCeiling` (or no
+ * approval settings): mcp-host reads it per channel.
+ */
+export const CEILING_NOT_SET_TEXT =
+  'Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams'
+
+/** The first note under `CEILING_NOT_SET_TEXT`. */
+export const CEILING_NOT_SET_NOTE =
+  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
+
+/**
+ * What Allow all lets run in a Telegram, Slack or Teams session, where there
+ * is no approval step.
+ */
+export const FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION =
+  "Telegram, Slack and Teams: gated calls run with no card, including tools set to Required. There is no approval step, so a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused."
+
 /** Auto's description in the Approval modes view. */
 export const AUTO_DESCRIPTION =
   'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address.'
@@ -179,8 +197,6 @@ export const ALREADY_MANUAL_TEXT = 'It was already Manual.'
 export const APPLIED_AT_NEXT_CALL_TEXT = 'Running chats apply it at their next tool call.'
 export const STILL_RUNNING_TEXT = 'Still running without a card'
 export const SKIP_TOOLS_TEXT = 'tools set to Skip'
-/** Only for an agent with no approval settings of its own: the clause scopes itself to one. */
-export const CLUSTER_DEFAULT_SKIP_CLAUSE = `on an agent without its own settings, also ${CLUSTER_DEFAULT_SKIP_TEXT}`
 /**
  * The success message's never-ask list is "listed below", in the read view's
  * disclosure, as for the Manual row: about 50 tools, each with its
@@ -195,6 +211,15 @@ export const NO_EFFECT_WHEN_OFF_TEXT =
 /** `text` ending its own sentence: a full stop is added only when it has none. */
 function asSentence(text: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+/**
+ * control-api's warning on a lower ceiling while a Telegram, Slack or Teams
+ * channel of the agent is active, as the switch's result and toast show it:
+ * its own message, ending its sentence.
+ */
+export function ceilingWarningText(message: string): string {
+  return asSentence(message)
 }
 
 /** A failed switch that sent nothing that may have stored Manual. */
@@ -328,9 +353,12 @@ export function offSwitchContinuationToast(
   switch (outcome.kind) {
     case 'saved':
       return {
-        message: [`Manual is saved for agent ${host}.`, APPLIED_AT_NEXT_CALL_TEXT, ...after].join(
-          ' '
-        ),
+        message: [
+          `Manual is saved for agent ${host}.`,
+          APPLIED_AT_NEXT_CALL_TEXT,
+          ...(outcome.ceilingWarning ? [ceilingWarningText(outcome.ceilingWarning)] : []),
+          ...after,
+        ].join(' '),
         options: { tone: 'success', durationMs: SWITCH_SUCCESS_CONTINUATION_DURATION_MS },
       }
     case 'already':

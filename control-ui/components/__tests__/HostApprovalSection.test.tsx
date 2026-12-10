@@ -833,10 +833,11 @@ describe('HostApprovalSection — saving', () => {
     expect(onSettled.mock.calls[0][0]).toEqual({
       kind: 'not_stored',
       fields: ['modeCeiling'],
-      live: { modeCeiling: 'manual' },
+      live: { modeCeiling: null },
     })
     expect(sectionMessage()).toHaveTextContent(notStoredMessage(['modeCeiling']))
-    expect(sectionMessage()).toHaveTextContent('Stored now: modeCeiling: manual')
+    // No ceiling is stored now, which mcp-host reads per channel (#1828 M1).
+    expect(sectionMessage()).toHaveTextContent('Stored now: modeCeiling: not set')
     expect(rowSelect('system_info').value, 'still in the edit view').toBe('required')
   })
 

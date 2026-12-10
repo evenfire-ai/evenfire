@@ -13,8 +13,45 @@ export type EffectiveChannel = {
   approvers: string[]
 }
 
+export type ApprovalMode = 'manual' | 'auto' | 'allow_all'
+
+/**
+ * The channel types a session runs on, as mcp-host's readers take them.
+ * `rpc` is Desktop: mcp-host has no separate desktop channel type.
+ */
+export const SESSION_CHANNEL_TYPES = ['rpc', 'email', 'telegram', 'slack', 'teams'] as const
+export type SessionChannelType = (typeof SESSION_CHANNEL_TYPES)[number]
+
+/**
+ * Channels whose sessions run at allow_all with no approval step, and read an
+ * absent ceiling as allow_all (mcp-host's `FIXED_MODE_CHANNEL_TYPES`). Pinned
+ * by the parity test.
+ */
+export const FIXED_MODE_CHANNEL_TYPES: ReadonlySet<SessionChannelType> = new Set([
+  'telegram',
+  'slack',
+  'teams',
+])
+
 export type EffectiveApproval = {
-  modeCeiling: 'manual' | 'auto' | 'allow_all'
+  /**
+   * The ceiling Desktop and email sessions run under: the stored mode, and
+   * manual when `modeCeiling` is absent or not a mode. `ceilings` has every
+   * channel's.
+   */
+  modeCeiling: ApprovalMode
+  /**
+   * Whether the block stores `modeCeiling` (any value). When it does not,
+   * the ceiling differs by channel (`ceilings`).
+   */
+  modeCeilingSet: boolean
+  /**
+   * The ceiling each session channel runs under, as mcp-host's
+   * `readModeCeiling` reads a Host it has loaded. An absent `modeCeiling`
+   * (or no block) is allow_all for Telegram, Slack and Teams and manual for
+   * Desktop and email; a present value that is not a mode is manual for all.
+   */
+  ceilings: Record<SessionChannelType, ApprovalMode>
   policy: 'open' | 'cli_only' | 'designated_approvers' | { unknown: string }
   channels: Record<'telegram' | 'email' | 'slack' | 'teams', EffectiveChannel>
   tools: Record<string, boolean>
@@ -100,11 +137,19 @@ export function effectiveApproval(
 ): EffectiveApproval {
   const b = isPlainObject(block) ? block : {}
   const ceiling = b.modeCeiling
+  const modeCeilingSet = ceiling !== undefined
+  const stored: ApprovalMode = ceiling === 'auto' || ceiling === 'allow_all' ? ceiling : 'manual'
+  const ceilings = {} as EffectiveApproval['ceilings']
+  for (const type of SESSION_CHANNEL_TYPES) {
+    ceilings[type] = modeCeilingSet || !FIXED_MODE_CHANNEL_TYPES.has(type) ? stored : 'allow_all'
+  }
   const model = b.shellClassifierModel
   const channels = {} as EffectiveApproval['channels']
   for (const type of CHANNEL_TYPES) channels[type] = readChannel(b.channels, type)
   return {
-    modeCeiling: ceiling === 'auto' || ceiling === 'allow_all' ? ceiling : 'manual',
+    modeCeiling: stored,
+    modeCeilingSet,
+    ceilings,
     policy: readPolicy(b.defaultPolicy),
     channels,
     tools: readTools(b.tools),

@@ -428,10 +428,11 @@ describe('per-tool save protocol (spec §6.4)', () => {
       )
       const outcome = await saveTools(toolsSave())
 
+      // No ceiling is stored now: mcp-host reads that per channel (#1828 M1).
       expect(outcome).toEqual({
         kind: 'not_stored',
         fields: ['modeCeiling'],
-        live: { modeCeiling: 'manual' },
+        live: { modeCeiling: null },
       })
       // The PUT was applied: the tools are stored, and the pruned fields are gone.
       expect(writes(fake).map(entry => entry.applied)).toEqual([true])
@@ -439,6 +440,27 @@ describe('per-tool save protocol (spec §6.4)', () => {
         channels: { telegram: { enabled: true } },
         tools: DRAFT_TOOLS,
       })
+    })
+
+    it('T5m v0.12.1: a pruned Manual ceiling is reported, since absent is not Manual (#1828 M1)', async () => {
+      // Absent runs Telegram, Slack and Teams at allow_all, so a dropped
+      // `manual` is a real loss, not a value that reads the same.
+      const fake = createFake(
+        { modeCeiling: 'manual', tools: { ...BASE_TOOLS } },
+        { crd: 'v0.12.1' }
+      )
+      const outcome = await saveTools(toolsSave())
+
+      expect(outcome).toEqual({
+        kind: 'not_stored',
+        fields: ['modeCeiling'],
+        live: { modeCeiling: null },
+      })
+      expect(sentApproval(writes(fake)[0]), 'what the PUT sent').toEqual({
+        modeCeiling: 'manual',
+        tools: DRAFT_TOOLS,
+      })
+      expect(storedApproval(fake), 'what the cluster stored').toEqual({ tools: DRAFT_TOOLS })
     })
 
     it('T5d a defaulted value counts as stored', async () => {

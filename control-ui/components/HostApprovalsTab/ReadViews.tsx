@@ -12,6 +12,8 @@ import {
   APPROVAL_MODES_TITLE,
   APPROVERS_LABEL,
   AUTO_DESCRIPTION,
+  CEILING_NOT_SET_NOTE,
+  CEILING_NOT_SET_TEXT,
   CHANNELS_ENABLED_LABEL,
   CHANNEL_LABELS,
   CHANNEL_ORDER,
@@ -19,6 +21,7 @@ import {
   CLUSTER_DEFAULT_SKIP_TEXT,
   DESKTOP_SWITCH_TEXT,
   EMAIL_APPROVER_NOTE,
+  FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
   HIGHEST_MODE_LABEL,
   JUDGE_DEFAULT_MODEL,
   JUDGE_LABEL,
@@ -72,6 +75,35 @@ function modeDescription(
 }
 
 /**
+ * The Highest mode row's value and notes. With a stored `modeCeiling`, one
+ * mode for every session. Without one, mcp-host reads the ceiling per
+ * channel: Desktop and email at Manual, described as Manual, and Telegram,
+ * Slack and Teams at Allow all, which has no approval step there.
+ */
+function highestMode(
+  approval: EffectiveApproval,
+  inherited: boolean
+): { value: string; notes: string[]; manualApplies: boolean } {
+  const ceiling = approval.modeCeiling
+  if (approval.modeCeilingSet) {
+    return {
+      value: MODE_LABELS[ceiling],
+      notes: [modeDescription(ceiling, inherited, approval.tools)],
+      manualApplies: ceiling === 'manual',
+    }
+  }
+  return {
+    value: CEILING_NOT_SET_TEXT,
+    notes: [
+      CEILING_NOT_SET_NOTE,
+      `Desktop and email: ${modeDescription('manual', inherited, approval.tools)}`,
+      FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
+    ],
+    manualApplies: true,
+  }
+}
+
+/**
  * "Tools that never ask (N)": a disclosure, closed until opened, of every tool
  * with its conditions: about 50 tools do not read well inline. The Manual row
  * shows it, and so does the off switch's result.
@@ -117,31 +149,31 @@ function channelSwitchesText(channels: EffectiveApproval['channels']): string {
 
 /**
  * "Approval modes": the ceiling and what it lets run, the shell
- * judge in Auto and Allow all, and the channels whose chats may change their
- * mode. An agent with no approval settings of its own is Manual: mcp-host
- * reads the ceiling and the channel switches from the agent's own block only.
- * Its heading, the tab's first, takes the focus from code only, after a
- * Retry that loads, so keyboard users are not dropped to the page body.
+ * judge in Auto and Allow all, and the channel switches. mcp-host reads the
+ * ceiling and the channel switches from the agent's own block only, so an
+ * agent with no approval settings of its own, like one that stores no
+ * ceiling, runs Desktop and email at Manual and Telegram, Slack and Teams at
+ * Allow all. Its heading, the tab's first, takes the focus from code only,
+ * after a Retry that loads, so keyboard users are not dropped to the page body.
  */
 export function ApprovalModesView({ host, headingRef }: ApprovalModesViewProps) {
   const titleId = useId()
   const block = approvalBlockOf(host)
   const approval = effectiveApproval(block)
-  const ceiling = approval.modeCeiling
+  const mode = highestMode(approval, block === undefined)
+  // The judge works in Auto, which a session can reach only under a stored
+  // Auto or Allow all ceiling.
+  const judged = approval.modeCeilingSet && approval.modeCeiling !== 'manual'
   return (
     <section aria-labelledby={titleId} className="cu-host-approvals-tab__group">
       <h3 className="cu-host-approvals-tab__title" id={titleId} ref={headingRef} tabIndex={-1}>
         {APPROVAL_MODES_TITLE}
       </h3>
       <dl className="cu-host-approvals-tab__rows">
-        <ReadRow
-          label={HIGHEST_MODE_LABEL}
-          notes={[modeDescription(ceiling, block === undefined, approval.tools)]}
-          value={MODE_LABELS[ceiling]}
-        >
-          {ceiling === 'manual' ? <NeverAskList /> : null}
+        <ReadRow label={HIGHEST_MODE_LABEL} notes={mode.notes} value={mode.value}>
+          {mode.manualApplies ? <NeverAskList /> : null}
         </ReadRow>
-        {ceiling === 'auto' || ceiling === 'allow_all' ? (
+        {judged ? (
           <ReadRow
             label={JUDGE_LABEL}
             notes={[JUDGE_NOTE]}

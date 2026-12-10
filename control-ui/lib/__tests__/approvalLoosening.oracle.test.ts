@@ -20,6 +20,10 @@
  *   - manual allows manual;
  *   - auto allows manual and auto;
  *   - allow_all allows all three.
+ *   An absent ceiling is per channel (#1828 M1): manual for rpc and email,
+ *   allow_all for Telegram, Slack and Teams, where the channel cap still
+ *   allows manual. A save passes the function the ceiling Desktop and email
+ *   read, manual; a test below checks that it misses nothing there.
  *   A key whose effectiveMode is "*" applies under each ceiling.
  * - Per-call fields are unioned: effectiveMode (within the ceiling),
  *   channelType, cronFired and judge.
@@ -56,6 +60,7 @@ import {
   NATIVE_TOOLS,
   TOOL_PARITY_EXCLUSIONS,
 } from '../../components/HostApprovalSection/constants'
+import { effectiveApproval } from '../approvalEffective'
 import {
   LOOSENING_RULES,
   type LooseningItem,
@@ -431,6 +436,94 @@ describe('looseningItems against the oracle, single path', () => {
     }
     // Partner: the same tools do list items when their value changes.
     expect(singlePathItems('shell_exec', 'absent', 'false', 'manual')).toHaveLength(1)
+  })
+})
+
+describe('looseningItems under an absent ceiling (#1828 M1)', () => {
+  // The modes each channel can run at when the Host stores no ceiling:
+  // Desktop and email read it as manual; Telegram, Slack and Teams request
+  // allow_all and read it as allow_all, and their cap may still keep them at manual.
+  const MODES_UNDER_ABSENT: Record<string, readonly string[]> = {
+    rpc: ['manual'],
+    email: ['manual'],
+    telegram: ['manual', 'allow_all'],
+    slack: ['manual', 'allow_all'],
+    teams: ['manual', 'allow_all'],
+  }
+
+  function absentWitness(
+    tool: string,
+    from: Override,
+    to: Override,
+    stateless: Flag,
+    allowStatelessCron: Flag
+  ): string | null {
+    for (const channelType of FIELD_VALUES.channelType) {
+      for (const effectiveMode of MODES_UNDER_ABSENT[channelType]) {
+        for (const cronFired of FIELD_VALUES.cronFired) {
+          for (const judge of FIELD_VALUES.judge) {
+            const context = {
+              effectiveMode,
+              channelType,
+              cronFired,
+              stateless,
+              allowStatelessCron,
+              judge,
+            }
+            const before = { ...context, override: from }
+            if (asks(tool, before) && !asks(tool, { ...context, override: to })) {
+              return contextKey(before)
+            }
+          }
+        }
+      }
+    }
+    return null
+  }
+
+  it('the ceiling a save passes for an absent ceiling misses no loosening of any channel', () => {
+    // What saveTools passes (step 6): effectiveApproval(freshBlock).modeCeiling.
+    const ceiling = effectiveApproval({}).modeCeiling
+    expect(ceiling).toBe('manual')
+    const missed: string[] = []
+    let positives = 0
+    for (const tool of ORACLE_TOOLS) {
+      for (const from of OVERRIDES) {
+        for (const to of OVERRIDES) {
+          if (from === to) continue
+          for (const stateless of FLAGS) {
+            for (const allowStatelessCron of FLAGS) {
+              const witness = absentWitness(tool, from, to, stateless, allowStatelessCron)
+              if (witness === null) continue
+              positives += 1
+              const items = singlePathItems(tool, from, to, ceiling)
+              if (!items.some(item => item.path === `tools.${tool}`)) {
+                missed.push(`tools.${tool} ${from} → ${to} asks at ${witness}`)
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(missed).toEqual([])
+    // Partner: the absent ceiling does loosen, on rpc and email at manual.
+    expect(positives).toBeGreaterThan(0)
+  })
+
+  it('why manual suffices: Telegram, Slack and Teams at allow_all ask for nothing', () => {
+    const asking: string[] = []
+    let checked = 0
+    for (const tool of ORACLE_TOOLS) {
+      for (const [key, answer] of ANSWERS.get(tool) ?? []) {
+        const [effectiveMode, , channelType, cronFired] = key.split('|')
+        if (effectiveMode !== 'allow_all' || cronFired !== 'false') continue
+        if (!['telegram', 'slack', 'teams'].includes(channelType)) continue
+        checked += 1
+        if (answer) asking.push(`${tool} at ${key}`)
+      }
+    }
+    expect(asking).toEqual([])
+    expect(checked).toBeGreaterThan(0)
   })
 })
 
