@@ -58,8 +58,9 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
 
   const retry = () => {
     if (!feed) return
-    // A broken chain has no cursor left to retry: only a new head restarts it.
-    if (failureRow === 'broken') feed.refresh({ forced: true })
+    // A broken chain, or a first head that never published, has no cursor to
+    // retry: only a new head restarts it.
+    if (failureRow === 'broken' || failureRow === 'head') feed.refresh({ forced: true })
     else feed.retryTail()
   }
 
@@ -176,7 +177,9 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
 
           {!loading && failureRow !== null ? (
             <div className="all-sessions-more" role="status" data-testid="all-sessions-more-failed">
-              <span>Couldn't load more sessions.</span>
+              <span>
+                {failureRow === 'head' ? "Couldn't load sessions." : "Couldn't load more sessions."}
+              </span>
               <Button color="neutral" onClick={retry} size="xs" variant="text">
                 Retry
               </Button>

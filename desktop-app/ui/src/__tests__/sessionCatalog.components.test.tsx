@@ -708,17 +708,26 @@ describe('All sessions table (C10) [comp]', () => {
     expect(tableRows()).toEqual(keysOf(inServerOrder(server.rows().filter(r => r.hostRef === B))))
   }, 30_000)
 
-  it('A3-198: a focus kept through a window does not skip the back-off of a first head that failed', async () => {
+  const FIRST_HEAD_FAILED = "Couldn't load sessions."
+  /** What the table shows for a feed whose first head failed: loading, empty, or its own Retry row. */
+  const firstHeadState = () => ({
+    loading: loadingShown(),
+    empty: emptyShown(),
+    failure: failedMoreRow()?.textContent?.includes(FIRST_HEAD_FAILED) ?? false,
+  })
+  const firstHeadFailedShown = { loading: false, empty: false, failure: true }
+
+  it('A3-198: a focus kept through a window does not skip the back-off of a first head that failed; the table offers Retry, which loads the agent’s sessions', async () => {
     const bridge = installShellBridge()
     installViewport(20)
-    const { faults } = bootWithoutLocalRowsOfB(bridge)
+    const { server, faults, held } = bootWithoutLocalRowsOfB(bridge)
     faults.push({ match: isHeadOf(B), error: () => serverError(502) })
     await bootApp()
     await openTable(B)
     const headsOfB = () =>
       catalogCalls(bridge).filter(call => call.feed === `agent:${B}` && !call.tail).length
     expect(headsOfB(), 'the failed first head').toBe(1)
-    expect(shownState()).toEqual({ loading: false, empty: true })
+    expect(firstHeadState()).toEqual(firstHeadFailedShown)
 
     // Past `all`'s cooldown, still inside B's back-off (60 s after one 5xx):
     // a focus head of `all` opens the window, and a second focus lands in it.
@@ -733,11 +742,40 @@ describe('All sessions table (C10) [comp]', () => {
     })
     await waitPastRetryAfter()
     expect(headsOfB(), 'no head inside the back-off').toBe(1)
-    // The failed first head leaves the feed failed: the table says it is empty,
-    // it does not keep loading.
-    expect(recorder.vm?.sessionsTableFeed?.loading).toBe(false)
-    expect(shownState()).toEqual({ loading: false, empty: true })
+    // The failed first head is neither "No sessions" nor an endless load.
+    expect(firstHeadState()).toEqual(firstHeadFailedShown)
+
+    // No cursor to retry: Retry is a head, and the table loads while it is out.
+    faults.push({ match: isHeadOf(B), hold: true })
+    fireEvent.click(within(failedMoreRow()!).getByRole('button', { name: 'Retry' }))
+    await settleTable()
+    expect(headsOfB(), 'Retry sent a head').toBe(2)
+    expect(firstHeadState()).toEqual({ loading: true, empty: false, failure: false })
+
+    act(() => held[0]!.release())
+    await settleTable()
+    expect(tableRows()).toEqual(keysOf(inServerOrder(server.rows().filter(r => r.hostRef === B))))
+    expect(failedMoreRow()).toBeNull()
   }, 30_000)
+
+  it('A3-198 (local rows): a first head that failed under the agent’s local sessions says the sessions did not load, not that more did not', async () => {
+    const bridge = installShellBridge()
+    installViewport(20)
+    const { server, faults } = serveCatalog(bridge, [
+      ...catalogRowsFor(),
+      ...sessionsOf(B, 'b', 5, DEC_1),
+    ])
+    faults.push({ match: isHeadOf(B), error: () => serverError(502) })
+    await bootApp()
+    await openTable(B)
+    expect(tableRows()).toEqual([`${B}/${Z}`])
+    expect(firstHeadState()).toEqual(firstHeadFailedShown)
+
+    fireEvent.click(within(failedMoreRow()!).getByRole('button', { name: 'Retry' }))
+    await settleTable()
+    expect(tableRows()).toEqual(keysOf(inServerOrder(server.rows().filter(r => r.hostRef === B))))
+    expect(failedMoreRow()).toBeNull()
+  })
 })
 
 describe('Sidebar over the paged `all` feed (L4) [comp]', () => {

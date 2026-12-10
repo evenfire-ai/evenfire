@@ -29,6 +29,7 @@ import {
 import type {
   CatalogFacadeIntent,
   CatalogFeedKey,
+  CatalogFeedView,
   CatalogLocalEntry,
   CatalogLocalIndex,
   CatalogLocalReadToken,
@@ -103,7 +104,7 @@ export interface SessionsTableFeed {
   loading: boolean
   canPaginate: boolean
   loadingMore: boolean
-  failureRow: 'broken' | 'tail' | null
+  failureRow: CatalogFeedView['failureRow']
   /** The chain still has pages, also while a rate-limit window keeps it from paging. */
   hasMore: boolean
   loadMore: () => void
