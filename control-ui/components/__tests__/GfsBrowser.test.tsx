@@ -36,6 +36,7 @@ import { linksToHttp } from '../../../control-api/src/routes/gfs/links.js'
 import { resolveUriToHttp, toResolveView } from '../../../control-api/src/routes/gfs/resolve.js'
 import { GfsBrowser } from '../GfsBrowser'
 import { ToastProvider } from '../Toast'
+import activeUserFixture from './fixtures/evendrive-active-users.json'
 
 vi.mock('@lib/api', () => ({
   apiGet: vi.fn(),
@@ -480,6 +481,7 @@ describe('GfsBrowser', () => {
           displayName: 'Ada Lovelace',
           picture: null,
           activeTeamCount: 1,
+          lifecycleState: activeUserFixture.directory.active[0].lifecycleState as 'active',
         },
       ],
     })
