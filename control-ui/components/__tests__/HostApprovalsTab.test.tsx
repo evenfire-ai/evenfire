@@ -79,8 +79,10 @@ const INHERITING_BANNER =
   'This agent has no approval settings of its own. It uses the cluster default, which this page cannot show. Your first save here replaces it for this agent.'
 const AUTO_DESCRIPTION =
   'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address.'
+// New copy (#1828, for the owner's sign-off): Telegram, Slack and Teams have
+// no approval step at Allow all.
 const ALLOW_ALL_DESCRIPTION =
-  "Gated calls run with no card, including tools set to Required. cron_manage asks whenever Manual would; guardrail 'ask' rules still ask. For single-user agents."
+  "Gated calls run with no card, including tools set to Required. In Desktop and email, cron_manage asks whenever Manual would and guardrail 'ask' rules still ask. Telegram, Slack and Teams have no approval step, so there a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused. For single-user agents."
 const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
 // New copy (#1828 M1, for the owner's sign-off): an agent that stores no
 // ceiling, which mcp-host reads per channel.
@@ -1103,14 +1105,14 @@ describe('HostApprovalsTab', () => {
       tab.unmount()
     })
 
-    it('lists the channels that may change the mode, with each default', async () => {
+    it('lists the channels that may run above Manual, with each default', async () => {
       const fake = tabFake({
         channels: { telegram: { allowModeChange: false }, email: { allowModeChange: true } },
       })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
 
-      expect(rowValue('Channels that may change the mode')).toBe(
+      expect(rowValue('Channels that may run above Manual')).toBe(
         'Desktop always · Telegram off · Slack on · Teams on · Email on'
       )
       tab.unmount()
@@ -1118,13 +1120,13 @@ describe('HostApprovalsTab', () => {
       const defaults = tabFake({})
       const again = renderApprovalsTab({ fake: defaults, host: 'foo' })
       await approvalSettingsDriver()
-      expect(rowValue('Channels that may change the mode')).toBe(
+      expect(rowValue('Channels that may run above Manual')).toBe(
         'Desktop always · Telegram on · Slack on · Teams on · Email off'
       )
       again.unmount()
     })
 
-    it('shows who can raise the mode: the policy and each channel with its approvers', async () => {
+    it('shows who can approve, or run above Manual: the policy and each channel with its approvers', async () => {
       const fake = tabFake({
         defaultPolicy: 'designated_approvers',
         channels: {
@@ -1136,7 +1138,9 @@ describe('HostApprovalsTab', () => {
       await approvalSettingsDriver()
 
       expect(
-        screen.getByRole('heading', { name: 'Who can raise the mode from a channel' })
+        screen.getByRole('heading', {
+          name: 'Who can approve, or run above Manual, from a channel',
+        })
       ).toBeInTheDocument()
       expect(rowValue('Policy')).toBe('Listed approvers only')
       expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['on', ['123456789']])

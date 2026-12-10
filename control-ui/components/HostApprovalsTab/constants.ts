@@ -79,9 +79,13 @@ export const FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION =
 export const AUTO_DESCRIPTION =
   'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address.'
 
-/** Allow all's description in the Approval modes view. */
+/**
+ * Allow all's description in the Approval modes view. Telegram, Slack and
+ * Teams have no approval step at Allow all; Desktop and email keep the cards
+ * of cron_manage and guardrail 'ask' rules.
+ */
 export const ALLOW_ALL_DESCRIPTION =
-  "Gated calls run with no card, including tools set to Required. cron_manage asks whenever Manual would; guardrail 'ask' rules still ask. For single-user agents."
+  "Gated calls run with no card, including tools set to Required. In Desktop and email, cron_manage asks whenever Manual would and guardrail 'ask' rules still ask. Telegram, Slack and Teams have no approval step, so there a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused. For single-user agents."
 
 /**
  * Manual's description. `skip` is the Skip list; the tools that never ask
@@ -111,8 +115,13 @@ export const JUDGE_NOTE = 'Which model judges shell commands in Auto.'
 /** The judge row's model when `shellClassifierModel` is absent. */
 export const JUDGE_DEFAULT_MODEL = 'default'
 
-export const CHANNEL_SWITCHES_LABEL = 'Channels that may change the mode'
-/** Desktop chats change their mode in any case. */
+/**
+ * `allowModeChange` per channel. Telegram, Slack and Teams sessions do not
+ * change modes: on, they run at Allow all up to the highest mode; off caps
+ * them at Manual. On email it lets a session store a mode above Manual.
+ */
+export const CHANNEL_SWITCHES_LABEL = 'Channels that may run above Manual'
+/** Desktop chats may run above Manual in any case, up to the highest mode. */
 export const DESKTOP_SWITCH_TEXT = 'Desktop always'
 
 /** The channel order of the tab's layout. */
@@ -129,9 +138,14 @@ export function onOff(value: boolean): string {
   return value ? 'on' : 'off'
 }
 
-// ── Who can raise the mode from a channel ──────────────────────────────────
+// ── Who can approve, or run above Manual, from a channel ─────────────────
 
-export const WHO_CAN_RAISE_TITLE = 'Who can raise the mode from a channel'
+/**
+ * The policy and the approvers decide who can approve from a channel and
+ * whose channel sessions may run above Manual: a Telegram, Slack or Teams
+ * session at Allow all, or an email session that stored a higher mode.
+ */
+export const WHO_CAN_RAISE_TITLE = 'Who can approve, or run above Manual, from a channel'
 export const POLICY_LABEL = 'Policy'
 /** On an inheriting agent, the row that stands for every channel's approvers. */
 export const APPROVERS_LABEL = 'Approvers'

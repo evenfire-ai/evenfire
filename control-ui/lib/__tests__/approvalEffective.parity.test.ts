@@ -91,7 +91,7 @@ const TABLE: ReadonlyArray<readonly [string, Block | null | undefined]> = [
   ],
 ]
 
-/** Whether the normalized block lets `owner` raise the mode on `channel`. */
+/** Whether the normalized block lets `owner`'s sessions on `channel` run above manual (on email, raise). */
 function normalizedLetsRaise(
   eff: EffectiveApproval,
   channel: (typeof CHANNELS)[number],

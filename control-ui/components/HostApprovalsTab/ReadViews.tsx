@@ -187,7 +187,7 @@ export function ApprovalModesView({ host, headingRef }: ApprovalModesViewProps) 
 }
 
 /**
- * "Who can raise the mode from a channel": the policy, and each channel's
+ * "Who can approve, or run above Manual, from a channel": the policy, and each channel's
  * `enabled` (on or off) and approvers (approvers match by exact string). An
  * agent with no approval settings of its own takes the policy, the approvers
  * and `enabled` from the cluster default, one row each.

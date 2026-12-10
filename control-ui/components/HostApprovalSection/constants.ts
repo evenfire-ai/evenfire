@@ -452,7 +452,7 @@ export const LOOSENING_RULE_TEXT: Readonly<
       name.includes('__') ? MCP_NAME_UNKNOWN_DEFAULT_TEXT : UNKNOWN_DEFAULT_TEXT
     }`,
   policy_open_on_first_save: () =>
-    'Any channel user can approve tool calls from a channel, and raise the mode where the channel allows it. The cluster default this replaces may have been stricter.',
+    'Any channel user can approve tool calls from a channel, and their sessions there can run above Manual where the channel allows it. The cluster default this replaces may have been stricter.',
 }
 
 const TOOLS_PATH_PREFIX = 'tools.'

@@ -215,7 +215,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       ['added_tool', `Set to Skip. ${unknownDefault}`],
       [
         'cron_manage',
-        'Back to Default, which does not always ask. By default it runs without a card on a stateless Host that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless Host that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too.',
+        'Back to Default, which does not always ask. By default it runs without a card on a stateless Host that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless Host that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too, except in a Telegram, Slack or Teams session at Allow all, which refuses it.',
       ],
       ['custom_lookup', `Required removed. ${unknownDefault}`],
       ['file_write', 'Back to Default, which never asks: calls can run without an approval card.'],
@@ -377,7 +377,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual([
       [
         'Policy',
-        'Any channel user can approve tool calls from a channel, and raise the mode where the channel allows it. The cluster default this replaces may have been stricter.',
+        'Any channel user can approve tool calls from a channel, and their sessions there can run above Manual where the channel allows it. The cluster default this replaces may have been stricter.',
       ],
     ])
     expect(fake.log).toEqual([])

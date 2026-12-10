@@ -29,9 +29,11 @@ export interface ApprovalToolCatalogEntry {
 // on a stateless Host that allows cron management, which also runs in tasks
 // fired by a schedule (mcpApprovalGateController.ts, cronManageGateOnly); it
 // agrees with the off switch's message, "on stateless agents they still ask
-// before creating or enabling another schedule".
+// before creating or enabling another schedule". A Telegram, Slack or Teams
+// session at Allow all has no approval step: decideApproval refuses that
+// create or enable there (X4) instead of asking.
 export const CRON_MANAGE_CONDITIONS =
-  'By default it runs without a card on a stateless Host that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless Host that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too.'
+  'By default it runs without a card on a stateless Host that has not allowed cron management, and in tasks fired by a schedule. It asks otherwise. On a stateless Host that allows cron management, creating or enabling a schedule always asks, in tasks fired by a schedule too, except in a Telegram, Slack or Teams session at Allow all, which refuses it.'
 
 export const WORKFLOW_TRIGGER_CONDITIONS =
   'By default it runs without a card from Telegram, Slack and Teams tasks, and in tasks fired by a schedule. It asks in an interactive Desktop chat.'
