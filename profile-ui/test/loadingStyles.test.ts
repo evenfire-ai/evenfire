@@ -16,6 +16,19 @@ function selectorRule(selector: string): string {
   return match?.[1] ?? ''
 }
 
+function selectorGroupRule(selectors: string[]): string {
+  const rule = css.match(/[^{}]+\{[^{}]*\}/g)?.find(block => {
+    const openingBrace = block.indexOf('{')
+    const listedSelectors = block
+      .slice(0, openingBrace)
+      .split(',')
+      .map(item => item.trim())
+    return selectors.every(selector => listedSelectors.includes(selector))
+  })
+  if (!rule) return ''
+  return rule.slice(rule.indexOf('{') + 1, -1)
+}
+
 function colorToken(name: string): string {
   const match = css.match(new RegExp(`${name}:\\s*(#[\\da-fA-F]{6})`))
   assert.ok(match, `missing color token ${name}`)
@@ -157,5 +170,18 @@ test('disabled OIDC buttons use a distinct surface that keeps inverse text legib
   assert.ok(
     contrastRatio(inverseText, disabledSurface) >= 4.5,
     'disabled OIDC foreground must meet 4.5:1 contrast'
+  )
+})
+
+test('white primary OIDC text meets contrast in enabled and hover states', () => {
+  const primaryRule = selectorGroupRule([
+    '.cu-oidc-button.cu-btn--primary',
+    '.cu-oidc-button.cu-btn--primary:hover:not(:disabled)',
+  ])
+  assert.match(primaryRule, /background:\s*var\(--cu-brand-dark-blue\)/)
+
+  assert.ok(
+    contrastRatio(colorToken('--cu-text-inverse'), colorToken('--cu-brand-dark-blue')) >= 4.5,
+    'white primary OIDC foreground must meet 4.5:1 contrast'
   )
 })
