@@ -5933,6 +5933,113 @@ describe('App deep-link orchestration', () => {
     queryClient.clear()
   })
 
+  it('does not reuse a blank that only holds an attached file for another agent’s New Chat', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    composerPanelHarness.useActualChatPage = true
+    const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    })
+    restoreScrollIntoView = () => {
+      if (previousScroll) Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    const resource = 'gfs://main/0123456789abcdef0123456789abcdef'
+    let tabs = createWorkspaceTabsState('blank-x', 'agent-x')
+    tabs = openFilesTab(tabs, { id: 'files', path: resource })
+    tabs = openChatTab(tabs, { id: 'blank-y', agentRef: 'agent-y', chatId: null })
+    tabs = selectWorkspaceTab(tabs, 'files')
+    await act(async () => realController.current?.setWorkspaceTabs(tabs))
+    const ownerX = tabs.tabs.find(tab => tab.id === 'blank-x')?.draftOwnerId
+    const ownerY = tabs.tabs.find(tab => tab.id === 'blank-y')?.draftOwnerId
+    if (!ownerX || !ownerY) throw new Error('Missing blank owners')
+
+    // Make blank-x the drawer's composer, then attach a file through the real input.
+    const blankXSelector = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-tab-id="blank-x"] .chat-view-tab__select'
+    )
+    if (!blankXSelector) throw new Error('The blank-x workspace tab selector was not rendered')
+    fireEvent.click(blankXSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe('blank-x'))
+    const filesSelector = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-tab-id="files"] .chat-view-tab__select'
+    )
+    if (!filesSelector) throw new Error('The Files workspace tab selector was not rendered')
+    fireEvent.click(filesSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe('files'))
+    expect(realController.current?.lastActiveChatTabId).toBe('blank-x')
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('The App content panel is unavailable')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await waitFor(() =>
+      expect(document.querySelector('.agent-workspace-greeting-row')).not.toBeNull()
+    )
+    const drawerPicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!drawerPicker) throw new Error('The drawer ComposerPanel picker is unavailable')
+    fireEvent.change(drawerPicker, {
+      target: { files: [new File(['only a file'], 'only-a-file.txt', { type: 'text/plain' })] },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    // The attachment alone occupies blank-x: it has no text.
+    expect(getComposerDraft(null, 'agent-x', ownerX)).toBe('')
+    expect(hasComposerAttachmentOwnerContent(ownerX)).toBe(true)
+
+    // An unrelated selection addresses blank-y; New Chat must not take blank-x.
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-y', {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: 'blank-y',
+      })
+    })
+    await act(async () => sidebarHarness.props?.onNewChat?.())
+    await waitFor(() => expect(getComposerDraft(null, 'agent-y', ownerY)).toBe(resource))
+    expect(
+      realController.current?.workspaceTabs.tabs.find(tab => tab.id === 'blank-x')
+    ).toMatchObject({ draftOwnerId: ownerX, chat: { agentRef: 'agent-x', chatId: null } })
+    expect(getComposerDraft(null, 'agent-x', ownerX)).toBe('')
+    expect(hasComposerAttachmentOwnerContent(ownerX)).toBe(true)
+    expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+    expect(
+      realController.current?.workspaceTabs.tabs.filter(
+        tab => tab.kind === 'chat' && tab.chat?.chatId === null
+      )
+    ).toHaveLength(2)
+    queryClient.clear()
+  })
+
   it('binds the drawer composer to the selected same-agent blank birth', async () => {
     composerPanelHarness.useRealComposerPanel = true
     composerPanelHarness.renderSendButton = true
