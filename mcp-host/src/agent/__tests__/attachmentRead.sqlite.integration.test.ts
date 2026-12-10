@@ -115,7 +115,11 @@ describe('clerum__attachment_read persistence boundary (#666)', () => {
         workspaceService: undefined,
         modelName: 'test-model',
         approvalConfig: undefined,
-        approvalConfigProvider: () => ({ effective: undefined, hostSpec: undefined }),
+        approvalConfigProvider: () => ({
+          effective: undefined,
+          hostSpec: undefined,
+          hostLoaded: false,
+        }),
         config: {
           maxTaskDuration: 300000,
           maxToolCallsPerTask: 10,

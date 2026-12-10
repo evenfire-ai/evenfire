@@ -281,11 +281,7 @@ export function ChatThread({
   onScrollPositionChange,
   agentContextByName,
 }: ChatThreadProps) {
-  const {
-    selectedAgent,
-    handleSelectChatAgent: onStartNewChat,
-    openSessionsSection,
-  } = useNavigationContext()
+  const { selectedAgent, openSessionsSection } = useNavigationContext()
   const { decideApproval, pushToast } = useNotificationsContext()
   const activateChatLink = useChatLinkActivation()
   const handleAssistantMarkdownClick = useCallback(
@@ -1012,7 +1008,6 @@ export function ChatThread({
         <NudgeArea
           agentRef={selectedAgent}
           chatId={activeChatId}
-          onStartNewChat={() => onStartNewChat(selectedAgent, { selectLatest: false })}
           onRefreshState={() => onSelectChat(activeChatId)}
         />
       )}
