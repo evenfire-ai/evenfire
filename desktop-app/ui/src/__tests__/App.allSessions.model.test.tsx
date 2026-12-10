@@ -46,8 +46,9 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * "raw" (no read released and no animation frame flushed), so the next gesture
  * lands inside H1 (the effect's index read), H2 (the last-active write of a
  * switch), H3 (the catalog continuation: its frame and its `listSessions` read)
- * and the transcript loads. The clock moves past the 5 s catalog cache before
- * every gesture, so `listSessions` reaches the scheduler instead of the cache.
+ * and the transcript loads. The clock moves past the feeds' head cooldown
+ * before every gesture, so `listSessions` reaches the scheduler instead of
+ * being skipped.
  * H4 is React's own commit, not controlled; H5–H8 (access holds, delete and
  * rename IPC) are not generated.
  *

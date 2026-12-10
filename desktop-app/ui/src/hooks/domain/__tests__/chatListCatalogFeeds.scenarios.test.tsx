@@ -672,6 +672,73 @@ describe('renames on a sleeping host', () => {
     // The first attempt plus the four retries the budget allows.
     expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(5)
   })
+
+  it('a deterministic 503 from an awake host stops PATCHing at its own cap and keeps the title', async () => {
+    const hostWakeStore = wakeStore()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
+    clerum.catalogServer.setRows([dbRow(A, 'c1', T, { title: 'old' })])
+    clerum.rpc.renameSession.mockRejectedValue(
+      await ipcHttpError('rpc:renameSession', 503, 'Service Unavailable', { error: 'broken' })
+    )
+    const view = renderController({ selectedAgent: A, agentNames: [A], hostWakeStore })
+    await waitFor(() => expect(listIds(view)).toEqual(['c1']))
+    await act(async () => {
+      await view.result.current.handleRenameChatForAgent(A, 'c1', 'new')
+    })
+
+    // The host keeps answering (a send, a reconnect, an opened chat): every
+    // proof of life retries the rename, which fails again with the same 503.
+    // Each retry leaves right after the proof of life, so none shows a newer one.
+    const proofsOfLife = async (count: number) => {
+      for (let n = 0; n < count; n += 1) {
+        await act(async () => {
+          hostWakeStore.noteHostAlive(A, hostWakeStore.scopeGeneration())
+        })
+        await settle()
+      }
+    }
+    await proofsOfLife(30)
+    // Literal on purpose: the user's own attempt plus the 20 retries that
+    // proofs of life fired (the cap of the unspent 503s, not the budget of 5).
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(21)
+
+    await proofsOfLife(5)
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(21)
+    expect(view.result.current.chatList[0]!.title).toBe('new')
+  })
+
+  it('reconnects past the 503 cap do not retire the rename of a sleeping host', async () => {
+    const hostWakeStore = wakeStore()
+    clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
+    clerum.catalogServer.setRows([dbRow(A, 'c1', T, { title: 'old' })])
+    clerum.rpc.renameSession.mockRejectedValue(
+      await ipcHttpError('rpc:renameSession', 503, 'Service Unavailable', { error: 'asleep' })
+    )
+    const view = renderController({ selectedAgent: A, agentNames: [A], hostWakeStore })
+    await waitFor(() => expect(listIds(view)).toEqual(['c1']))
+    await act(async () => {
+      await view.result.current.handleRenameChatForAgent(A, 'c1', 'new')
+    })
+
+    // The network flaps more times than the 503 cap (20) while the host sleeps:
+    // a reconnect says nothing about the host, so every one retries and none
+    // spends a budget.
+    for (let n = 0; n < 25; n += 1) {
+      await act(async () => {
+        window.dispatchEvent(new Event('online'))
+      })
+      await settle()
+    }
+    expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(26)
+
+    // The host wakes: the rename still goes, and lands.
+    clerum.rpc.renameSession.mockResolvedValue({ title: 'new' })
+    await act(async () => {
+      hostWakeStore.noteHostAlive(A, hostWakeStore.scopeGeneration())
+    })
+    await waitFor(() => expect(clerum.rpc.renameSession).toHaveBeenCalledTimes(27))
+    expect(view.result.current.chatList[0]!.title).toBe('new')
+  })
 })
 
 describe('scope and mount', () => {

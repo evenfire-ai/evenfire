@@ -177,7 +177,11 @@ export interface CatalogFeedView {
   hasMore: boolean
   loadingMore: boolean
   canPaginate: boolean
-  failureRow: 'broken' | 'tail' | null
+  /**
+   * `head`: no head ever published and none in flight; only a forced head
+   * retries it (`refresh({ forced: true })`), `retryTail` has no cursor to use.
+   */
+  failureRow: 'broken' | 'head' | 'tail' | null
   retryAfterVersion: number
   loadMore: () => void
   retryTail: () => void

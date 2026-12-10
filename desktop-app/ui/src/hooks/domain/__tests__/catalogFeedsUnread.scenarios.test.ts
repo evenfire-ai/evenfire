@@ -228,6 +228,30 @@ describe('what the disk is read again for', () => {
   })
 })
 
+describe('the local index over a row the feed lists', () => {
+  it('a read that finds the badge gone takes it off a listed row', async () => {
+    h = await createFeedsHarness({ agents: [A], local: store => seedChat(store, A, K, true) })
+    h.server.setRows([catalogRow(A, K)])
+    await h.start(['all', `agent:${A}`])
+    expect(h.shownUnread('all', A, K)).toBe(true)
+
+    // Cleared on disk by a write this list did not issue: the disk decides.
+    await h.store.clearUnreadTerminal(A, K)
+    const token = h.feeds.beginLocalRead()
+    const index = await h.store.getIndex(A)
+    h.feeds.facadeMerged(
+      A,
+      { entries: index.chats, deletedChatIds: deletedChatIdsForScope(index, SCOPE) },
+      token
+    )
+    await h.settle()
+
+    expect(await h.diskUnread(A, K)).toBe(false)
+    expect(h.shownUnread('all', A, K)).toBe(false)
+    expect(h.shownUnread(`agent:${A}`, A, K)).toBe(false)
+  })
+})
+
 describe('a terminal while the host is on hold', () => {
   it('a chat the feed already confirmed shows the badge after the release', async () => {
     h = await createFeedsHarness({ agents: [A], local: store => seedChat(store, A, K, false) })

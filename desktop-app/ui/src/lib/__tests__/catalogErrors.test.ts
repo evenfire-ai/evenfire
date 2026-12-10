@@ -26,4 +26,16 @@ describe('catalogRetryAfterMs', () => {
 
     expect(catalogRetryAfterMs(uncapped)).toBe(CATALOG_RETRY_AFTER_MAX_MS)
   })
+
+  it.each([
+    ['past 2^53', '9007199254740993'],
+    ['past the largest double', '9'.repeat(400)],
+  ])('caps a marker %s instead of reading it as no wait', async (_, digits) => {
+    const produced = await rateLimited('7')
+    const uncapped = new Error(
+      produced.message.replace(/catalogRetryAfterMs=\d+$/, `catalogRetryAfterMs=${digits}`)
+    )
+
+    expect(catalogRetryAfterMs(uncapped)).toBe(CATALOG_RETRY_AFTER_MAX_MS)
+  })
 })

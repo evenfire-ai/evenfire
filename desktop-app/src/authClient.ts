@@ -359,12 +359,19 @@ const UNVETTED_CATALOG_MARKERS = /(?:^|\s)catalogRetryAfterMs=\S*/g
 function markedCatalogFailure(error: unknown): unknown {
   if (!(error instanceof ApiError)) return error
   const message = error.message.replace(UNVETTED_CATALOG_MARKERS, '')
-  const seconds = error.status === 429 ? vettedRetryAfterSeconds(error.retryAfter) : null
-  const wait =
-    seconds === null
-      ? ''
-      : ` catalogRetryAfterMs=${Math.min(seconds * 1000, CATALOG_RETRY_AFTER_MAX_MS)}`
+  const waitMs = error.status === 429 ? catalogRetryAfterWaitMs(error.retryAfter) : null
+  const wait = waitMs === null ? '' : ` catalogRetryAfterMs=${waitMs}`
   return new ApiError(`${message}${wait}`, error.status, error.bodyText, error.retryAfter)
+}
+
+/**
+ * A positive delta-seconds `Retry-After`, capped. Unlike the sign-in marker, a
+ * value too large for an exact integer is still a long wait: it gets the cap,
+ * not the renderer's short floor for a 429 without one.
+ */
+function catalogRetryAfterWaitMs(value: string | undefined): number | null {
+  if (!value || !/^[1-9]\d*$/.test(value)) return null
+  return Math.min(Number(value) * 1000, CATALOG_RETRY_AFTER_MAX_MS)
 }
 
 export class AuthClient {

@@ -584,6 +584,25 @@ describe('the tombstone mask', () => {
     expect(h.tombstoneCalls).toHaveLength(3)
   })
 
+  it('a tombstone listing of the previous team does not open the new team’s mask', async () => {
+    h = await createFeedsHarness({ agents: ['a'] })
+    h.server.setRows(sessions('a', 2))
+    h.holdTombstones(true)
+    await h.start(['all'])
+    const [previousListing] = h.tombstoneCalls
+
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    await h.settle()
+    previousListing!.release()
+    await h.settle()
+    expect(h.visibleKeys('all')).toEqual([])
+    expect(h.publications).toEqual([])
+
+    h.tombstoneCalls.at(-1)!.release()
+    await h.settle()
+    expect(h.visibleKeys('all')).toEqual(keysOf(sessions('a', 2)))
+  })
+
   it.each([
     ['publishes', 'release'],
     ['fails again', 'badGateway'],
@@ -1006,6 +1025,52 @@ describe('engine rules without a scenario of their own', () => {
     const view = h.feeds.catalogFeed('all')
     expect(view.headState).toBe('failed')
     expect(view.loading).toBe(false)
+  })
+
+  it('shows a first head that failed as a retry row, and its retry as loading until it lands', async () => {
+    h = await createFeedsHarness({ agents: ['a'] })
+    h.server.setRows(sessions('a', 2))
+    h.server.failNext(errors.badGateway)
+    await h.start(['all'])
+    const failed = h.feeds.catalogFeed('all')
+    expect(failed.rows).toEqual([])
+    expect(failed.loading).toBe(false)
+    expect(failed.failureRow).toBe('head')
+
+    h.server.holdCalls(true)
+    failed.refresh({ forced: true })
+    await h.settle()
+    const retrying = h.feeds.catalogFeed('all')
+    expect(retrying.loading).toBe(true)
+    expect(retrying.failureRow).toBeNull()
+
+    h.server.holdCalls(false)
+    for (const call of h.server.pending()) call.release()
+    await h.settle()
+    const loaded = h.feeds.catalogFeed('all')
+    expect(h.visibleKeys('all')).toEqual(keysOf(sessions('a', 2)))
+    expect(loaded.loading).toBe(false)
+    expect(loaded.failureRow).toBeNull()
+  })
+
+  it('shows the retry of a failed first head as loading while its page waits for the mask', async () => {
+    h = await createFeedsHarness({ agents: ['a'] })
+    h.server.setRows(sessions('a', 2))
+    h.server.failNext(errors.badGateway)
+    h.holdTombstones(true)
+    await h.start(['all'])
+    expect(h.feeds.catalogFeed('all').failureRow).toBe('head')
+
+    h.feeds.catalogFeed('all').refresh({ forced: true })
+    await h.settle()
+    const parked = h.feeds.catalogFeed('all')
+    expect(parked.loading).toBe(true)
+    expect(parked.failureRow).toBeNull()
+
+    h.tombstoneCalls[0]!.release()
+    await h.settle()
+    expect(h.visibleKeys('all')).toEqual(keysOf(sessions('a', 2)))
+    expect(h.feeds.catalogFeed('all').failureRow).toBeNull()
   })
 
   it('drops a tail of the replaced chain even when the new head kept its cursor', async () => {

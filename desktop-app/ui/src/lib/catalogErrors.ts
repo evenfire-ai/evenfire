@@ -49,6 +49,7 @@ export function catalogRetryAfterMs(error: unknown): number | null {
   const message = error instanceof Error ? error.message : String(error)
   const match = RETRY_AFTER_MARKER.exec(message)
   if (!match) return null
-  const value = Number(match[1])
-  return Number.isSafeInteger(value) ? Math.min(value, CATALOG_RETRY_AFTER_MAX_MS) : null
+  // The marker is digits only, so any value is a number: one past 2^53 (or
+  // Infinity) is still a wait longer than the cap, not a missing one.
+  return Math.min(Number(match[1]), CATALOG_RETRY_AFTER_MAX_MS)
 }

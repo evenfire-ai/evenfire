@@ -937,9 +937,19 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const feed = feeds.get(key)
     const rows = visibleRows(key)
     const headState = feed?.headState ?? 'idle'
+    // `failed` stays until a head publishes, so a retry of a feed that never
+    // published reads its head in flight (or parked for the mask) instead:
+    // without this the retry looked like an empty catalog.
+    const headPending =
+      feed !== undefined && (feed.headInFlight !== null || feed.pendingHead !== null)
+    const failedHead = headState === 'failed' && !headPending
     return {
       rows,
-      loading: (headState === 'loading' || headState === 'idle') && rows.length === 0,
+      loading:
+        (headState === 'loading' ||
+          headState === 'idle' ||
+          (headState === 'failed' && headPending)) &&
+        rows.length === 0,
       headState,
       hasMore: feed?.chain.status === 'open',
       loadingMore: (feed?.tailInFlight ?? null) !== null,
@@ -947,9 +957,11 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       failureRow:
         feed?.chain.status === 'broken' && feed.headInFlight === null
           ? 'broken'
-          : feed?.chain.tailError
-            ? 'tail'
-            : null,
+          : failedHead
+            ? 'head'
+            : feed?.chain.tailError
+              ? 'tail'
+              : null,
       retryAfterVersion,
       loadMore: () => loadMore(key),
       retryTail: () => retryTail(key),

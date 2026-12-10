@@ -50,6 +50,15 @@ import { useMountedCatalogFeeds } from './useMountedCatalogFeeds'
 // optimistic local title is KEPT (no rollback, no more PATCH); an explicit
 // fresh user rename replaces the entry and starts a new budget.
 export const MAX_RENAME_SYNC_ATTEMPTS = 5
+// A 502/503 that no proof of life of the Host followed may be a sleeping Host,
+// so it does not spend the budget above. A retry fired BY a proof of life is
+// different: the Host was awake when the PATCH left, yet it never shows a newer
+// proof of life during the PATCH, so a deterministic 503 from an awake Host
+// would be retried on every answer forever. Only those retries count toward
+// this cap; reconnects and catalog pages say nothing about the Host, so a
+// sleeping Host never reaches it. Higher than the normal budget so a Host that
+// is still waking up when it first answers keeps its rename.
+export const MAX_RENAME_UNAVAILABLE_ATTEMPTS = 20
 
 const CATALOG_OFFLINE_TOAST = 'Chat list is offline. Showing saved chats.'
 
@@ -210,6 +219,8 @@ function classifyRenameError(
 interface RenameFlush {
   inFlightKeys?: Set<string>
   agentRef?: string
+  // The flush was fired by a proof of life of `agentRef` (E16).
+  afterProofOfLife?: boolean
 }
 
 /** One user rename waiting for the server (spec 15 §2.5). */
@@ -232,6 +243,10 @@ type PendingRenameEntry = {
   // does NOT increment it — that is a wait for materialization, not a
   // failure. Drives the retry budget above.
   failureCount: number
+  // 502/503 failures of retries fired by a proof of life that did not spend
+  // `failureCount` (no newer proof of life after the PATCH left); capped by
+  // MAX_RENAME_UNAVAILABLE_ATTEMPTS.
+  unavailableCount: number
   // R1-M1: budget exhausted — keep the optimistic local title but stop
   // auto-retrying on host answers/online. Only 'offline' entries can reach this;
   // a fresh user rename makes a new entry.
@@ -1119,7 +1134,7 @@ export function useChatListController({
    * rolls the optimistic title back and toasts. Never logs the raw title.
    */
   const attemptRenameRpc = useCallback(
-    async (entry: PendingRenameEntry) => {
+    async (entry: PendingRenameEntry, afterProofOfLife = false) => {
       const key = pendingRenameKey(entry.agentRef, entry.chatId)
       // FIX 1: never fire a duplicate PATCH for a key whose entry is already
       // sending (a flush landing during the initial/awaited attempt), and
@@ -1230,14 +1245,21 @@ export function useChatListController({
         // survive as long as that takes. A 502/503 or a waking host is the
         // host asleep, not the rename failing, unless the host had already
         // answered after this PATCH left: with the host alive the error is the
-        // rename's. On the budget's last failure the entry stops auto-retrying
-        // while keeping its optimistic title (case E/F).
+        // rename's. An unspent 502/503 of a retry fired by a proof of life
+        // counts toward its own, higher cap. On
+        // either budget's last failure the entry stops auto-retrying while
+        // keeping its optimistic title (case E/F).
         const aliveAfterSend = hostWakeStore?.lastAliveAt(entry.agentRef) ?? null
         const hostAnsweredSince =
           aliveAfterSend !== null && (aliveAtSend === null || aliveAfterSend > aliveAtSend)
         if (kind === 'network' || (kind === 'unavailable' && hostAnsweredSince)) {
           entry.failureCount += 1
           if (entry.failureCount >= MAX_RENAME_SYNC_ATTEMPTS) {
+            entry.retriesExhausted = true
+          }
+        } else if (kind === 'unavailable' && afterProofOfLife) {
+          entry.unavailableCount += 1
+          if (entry.unavailableCount >= MAX_RENAME_UNAVAILABLE_ATTEMPTS) {
             entry.retriesExhausted = true
           }
         }
@@ -1268,7 +1290,7 @@ export function useChatListController({
    * returned) only the 'offline' entries retry, for `agentRef` when given.
    */
   const flushPendingRenames = useCallback(
-    async ({ inFlightKeys, agentRef }: RenameFlush = {}) => {
+    async ({ inFlightKeys, agentRef, afterProofOfLife = false }: RenameFlush = {}) => {
       for (const entry of [...pendingRenamesRef.current.values()]) {
         if (agentRef !== undefined && entry.agentRef !== agentRef) continue
         // FIX 1: skip a key with a PATCH already in flight (attemptRenameRpc
@@ -1288,7 +1310,7 @@ export function useChatListController({
         } else if (entry.state !== 'offline') {
           continue
         }
-        await attemptRenameRpc(entry)
+        await attemptRenameRpc(entry, afterProofOfLife)
       }
     },
     [attemptRenameRpc, isHostAccessBlocked]
@@ -1343,6 +1365,7 @@ export function useChatListController({
         state: 'in-flight',
         sending: true,
         failureCount: 0,
+        unavailableCount: 0,
         retriesExhausted: false,
         settled: false,
       }
@@ -1367,14 +1390,7 @@ export function useChatListController({
       }
       await attemptRenameRpc(entry)
     },
-    [
-      authUserKey,
-      chatStore,
-      applyLocalTitleOnly,
-      attemptRenameRpc,
-      settlePendingRename,
-      catalogTitleRenameState,
-    ]
+    [chatStore, applyLocalTitleOnly, attemptRenameRpc, settlePendingRename, catalogTitleRenameState]
   )
 
   const handleRenameChat = useCallback(
@@ -1409,7 +1425,7 @@ export function useChatListController({
   useEffect(() => {
     if (!hostWakeStore) return
     return hostWakeStore.subscribeHostAlive(agentRef => {
-      void flushPendingRenames({ agentRef })
+      void flushPendingRenames({ agentRef, afterProofOfLife: true })
     })
   }, [flushPendingRenames, hostWakeStore])
 

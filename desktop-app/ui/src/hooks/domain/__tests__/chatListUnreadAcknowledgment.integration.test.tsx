@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import fc from 'fast-check'
 import { SidebarNav } from '@components/SidebarNav'
@@ -662,5 +662,161 @@ it("a list read retried after a rejection takes the disk's terminal written in b
   } finally {
     app.nav.unmount()
     controller.unmount()
+  }
+})
+
+/**
+ * The list follows each disk write of the flag through the promise the
+ * controller hands to the engine: a write main refuses brings the disk's flag
+ * back, but only once no other write of the flag is unanswered. Each handoff
+ * has a scenario that turns red when it hands the engine anything but the real
+ * write: the mark and the cold-start clear when refused, each clear of a
+ * flagged chat while it is the one still unanswered.
+ */
+describe('a refused write of the flag brings back what the disk holds', () => {
+  it('the mark of a hidden terminal', async () => {
+    const bridge = installMockClerum()
+    const refuseMark = deferred<void>()
+    const defaultMark = bridge.chat.markUnreadTerminal.getMockImplementation()!
+    bridge.chat.markUnreadTerminal.mockImplementation((agent: string, id: string) => {
+      if (agent !== X || id !== CHAT) return defaultMark(agent, id)
+      // Main refuses before writing: the store was unbound in between.
+      return refuseMark.promise.then(() => Promise.reject(new Error('Not authenticated')))
+    })
+    bridge.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'fixture-completion' })
+    await bridge.chat.create(X, CHAT)
+    await bridge.chat.create(X, LATER)
+
+    const { controller, app, repaint } = mount(bridge)
+    try {
+      await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(2))
+      await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+      await app.open(X, CHAT)
+      await act(async () => {
+        await controller.result.current.handleSendAgentMessage('fixture request')
+      })
+      await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+      await app.open(X, LATER)
+      await act(async () => {
+        bridge.emitTaskProgress('fixture-completion', terminal)
+      })
+      await waitFor(() => expect(bridge.chat.markUnreadTerminal).toHaveBeenCalledWith(X, CHAT))
+      await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(true))
+
+      await act(async () => {
+        refuseMark.resolve()
+      })
+      await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(false))
+      expect(await diskUnread(bridge, X, CHAT)).toBe(false)
+      repaint()
+      expect(app.hasUnreadBadge(X, CHAT)).toBe(false)
+    } finally {
+      refuseMark.resolve()
+      app.nav.unmount()
+      controller.unmount()
+    }
+  })
+
+  it('the clear of an opening on a cold start (only the unconditional clear runs)', async () => {
+    const bridge = installMockClerum()
+    const refuseClear = deferred<void>()
+    const defaultClear = bridge.chat.clearUnreadTerminal.getMockImplementation()!
+    await bridge.chat.create(X, CHAT)
+    await bridge.chat.markUnreadTerminal(X, CHAT)
+    bridge.chat.clearUnreadTerminal.mockImplementation((agent: string, id: string) => {
+      if (agent !== X || id !== CHAT) return defaultClear(agent, id)
+      return refuseClear.promise.then(() => Promise.reject(new Error('Not authenticated')))
+    })
+
+    const { controller, app, repaint } = mount(bridge)
+    try {
+      await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(true))
+      await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+      await app.open(X, CHAT)
+      await waitFor(() => expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledWith(X, CHAT))
+      // A fresh state machine has not flagged the chat: one clear, no effect.
+      expect(bridge.chat.clearUnreadTerminal).toHaveBeenCalledTimes(1)
+      await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(false))
+
+      await act(async () => {
+        refuseClear.resolve()
+      })
+      await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(true))
+      expect(await diskUnread(bridge, X, CHAT)).toBe(true)
+      repaint()
+      expect(app.hasUnreadBadge(X, CHAT)).toBe(true)
+    } finally {
+      refuseClear.resolve()
+      app.nav.unmount()
+      controller.unmount()
+    }
+  })
+
+  for (const refused of ['state-machine', 'unconditional'] as const) {
+    it(`an opening of a flagged chat: main refuses the ${refused} clear while the other one writes late`, async () => {
+      const bridge = installMockClerum()
+      const defaultClear = bridge.chat.clearUnreadTerminal.getMockImplementation()!
+      const lateWrite = deferred<void>()
+      const refuse = deferred<void>()
+      let armed = false
+      let targetCalls = 0
+      bridge.chat.clearUnreadTerminal.mockImplementation((agent: string, id: string) => {
+        if (!armed || agent !== X || id !== CHAT) return defaultClear(agent, id)
+        targetCalls++
+        // The opening dispatches CHAT_OPENED (whose effect clears) first, then
+        // the unconditional clear.
+        const isRefused = (targetCalls === 1) === (refused === 'state-machine')
+        if (isRefused) {
+          return refuse.promise.then(() => Promise.reject(new Error('Not authenticated')))
+        }
+        return lateWrite.promise.then(() => defaultClear(agent, id))
+      })
+      bridge.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'fixture-completion' })
+      await bridge.chat.create(X, CHAT)
+      await bridge.chat.create(X, LATER)
+
+      const { controller, app, repaint } = mount(bridge)
+      try {
+        await waitFor(() => expect(controller.result.current.latestChatSessions).toHaveLength(2))
+        await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
+        await app.open(X, CHAT)
+        await act(async () => {
+          await controller.result.current.handleSendAgentMessage('fixture request')
+        })
+        await waitFor(() => expect(bridge.hasProgressHandler('fixture-completion')).toBe(true))
+        await app.open(X, LATER)
+        await act(async () => {
+          bridge.emitTaskProgress('fixture-completion', terminal)
+        })
+        await waitFor(async () => expect(await diskUnread(bridge, X, CHAT)).toBe(true))
+        await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(true))
+
+        armed = true
+        await app.open(X, CHAT)
+        await waitFor(() => expect(targetCalls).toBe(2))
+        await waitFor(() => expect(latestUnread(controller, X, CHAT)).toBe(false))
+        // Main refuses one clear while the other has not written yet.
+        await act(async () => {
+          refuse.resolve()
+          await new Promise(resolve => setTimeout(resolve, 50))
+        })
+        await act(async () => {
+          lateWrite.resolve()
+        })
+        await waitFor(async () => expect(await diskUnread(bridge, X, CHAT)).toBe(false))
+        await act(async () => {
+          await new Promise(resolve => setTimeout(resolve, 50))
+        })
+
+        expect(latestUnread(controller, X, CHAT)).toBe(false)
+        repaint()
+        expect(app.hasUnreadBadge(X, CHAT)).toBe(false)
+      } finally {
+        refuse.resolve()
+        lateWrite.resolve()
+        app.nav.unmount()
+        controller.unmount()
+      }
+    })
   }
 })
