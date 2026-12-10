@@ -128,6 +128,33 @@ describe('useAppController: a send the server rejects', () => {
     expect(app.result.current.failedAgentSend).toBeNull()
   })
 
+  it('keeps the originating owner on a retained failure after the view state is cleared', async () => {
+    const { app, clerum } = await boot()
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || blank.chat?.chatId !== null || !blank.draftOwnerId) {
+      throw new Error('The test needs an owned blank composer')
+    }
+    const ownerId = blank.draftOwnerId
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await networkError())
+
+    await send(app, 'first send that fails after promotion')
+    await waitFor(() => expect(app.result.current.failedAgentSend).not.toBeNull())
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(true)
+
+    // Typing, adding an attachment or switching chats clears the transient
+    // banner state; the retained failure itself stays and still names its owner.
+    act(() => app.result.current.clearComposerSendError())
+    expect(app.result.current.failedAgentSend).toMatchObject({
+      content: 'first send that fails after promotion',
+      workspaceTabId: ownerId,
+    })
+
+    act(() => app.result.current.handleDiscardFailedAgentSend())
+
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(false)
+    expect(app.result.current.failedAgentSend).toBeNull()
+  })
+
   it('recovers a promoted failure through the originating handoff owner', async () => {
     const { app, clerum } = await boot()
     const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
