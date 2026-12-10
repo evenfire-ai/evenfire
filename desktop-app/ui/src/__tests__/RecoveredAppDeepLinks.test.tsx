@@ -7955,6 +7955,33 @@ describe('App deep-link orchestration', () => {
       false,
       false,
     ],
+    [
+      'edit after visiting a sibling saved chat',
+      'edit',
+      'typed after the saved workspace handoff',
+      false,
+      false,
+      true,
+      false,
+    ],
+    [
+      'edit after rejected send while visiting a sibling saved chat',
+      'edit',
+      null,
+      true,
+      false,
+      true,
+      false,
+    ],
+    [
+      'edit after rejected follow-up while visiting a sibling saved chat',
+      'edit',
+      null,
+      false,
+      false,
+      true,
+      true,
+    ],
     ['clear', 'clear', '', false, false, false, false],
     ['clear after a rejected send', 'clear', '', true, false, false, false],
     ['unchanged draft after a rejected send', 'clear', null, true, false, false, false],
@@ -7982,6 +8009,15 @@ describe('App deep-link orchestration', () => {
       const actual =
         await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
       const realController: { current: AppController | null } = { current: null }
+      // Returning to a saved chat selects it provisionally; Send is refused until the
+      // selection settles, so wait for the confirmed transcript before sending.
+      const settleSavedChatSelection = async () => {
+        await waitFor(() => expect(realController.current?.chatMessagesLoading).toBe(false))
+        await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+        await act(async () => {
+          await new Promise(resolve => setTimeout(resolve, 0))
+        })
+      }
       vi.mocked(useAppController).mockImplementation(() => {
         realController.current = actual.useAppController()
         composerPanelHarness.controller = realController.current as unknown as Record<
@@ -8193,6 +8229,7 @@ describe('App deep-link orchestration', () => {
             })
           })
           await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+          await settleSavedChatSelection()
         }
         if (_action === 'edit') {
           expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.attachments).toEqual([
@@ -8232,6 +8269,7 @@ describe('App deep-link orchestration', () => {
               })
             })
             await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+            await settleSavedChatSelection()
             expect(realController.current?.composerFileAttachments).toContainEqual(
               expect.objectContaining({ filename: 'later-edit.txt', status: 'ready' })
             )
