@@ -16,6 +16,29 @@ function selectorRule(selector: string): string {
   return match?.[1] ?? ''
 }
 
+function colorToken(name: string, stylesheet = css): string {
+  const match = stylesheet.match(new RegExp(`${name}:\\s*(#[\\da-fA-F]{6})`))
+  assert.ok(match, `missing color token ${name}`)
+  return match[1]
+}
+
+function relativeLuminance(hex: string): number {
+  const channels = hex.slice(1).match(/[0-9a-fA-F]{2}/g)
+  assert.equal(channels?.length, 3)
+  const linear = channels!.map(channel => {
+    const value = Number.parseInt(channel, 16) / 255
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const luminances = [relativeLuminance(foreground), relativeLuminance(background)].sort(
+    (left, right) => right - left
+  )
+  return (luminances[0] + 0.05) / (luminances[1] + 0.05)
+}
+
 function extractBlocks(cssText: string, atRule: string): string[] {
   const blocks: string[] = []
   let cursor = 0
@@ -109,4 +132,49 @@ test('profile sidebar loading placeholders have visible stable skeleton styling'
   assert.match(iconRule, /height:\s*1\.1rem/)
   assert.match(labelRule, /height:\s*0\.75rem/)
   assert.match(labelRule, /max-width:\s*7\.5rem/)
+})
+
+test('recognized OIDC providers share the white frame and 18px logo bounds', () => {
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame'), /width:\s*24px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame'), /height:\s*24px/)
+  assert.match(
+    selectorRule('.cu-oidc-provider-logo-frame'),
+    /background:\s*var\(--cu-text-inverse\)/
+  )
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame'), /border-radius:\s*50%/)
+  assert.match(selectorRule('.cu-oidc-provider-logo'), /width:\s*18px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo'), /height:\s*18px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo'), /object-fit:\s*contain/)
+  assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
+  assert.match(selectorRule('.cu-btn.cu-oidc-button:disabled'), /opacity:\s*1/)
+})
+
+test('disabled OIDC buttons use a distinct surface that keeps inverse text legible', () => {
+  const disabledRule = selectorRule('.cu-btn.cu-oidc-button:disabled')
+  assert.match(disabledRule, /border-color:\s*var\(--cu-border-hover\)/)
+  assert.match(disabledRule, /background:\s*var\(--cu-bg-elevated\)/)
+  assert.match(disabledRule, /opacity:\s*1/)
+  assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
+
+  const inverseText = colorToken('--cu-text-inverse')
+  const enabledSurface = colorToken('--cu-brand-blue')
+  const disabledSurface = colorToken('--cu-bg-elevated')
+  assert.notEqual(disabledSurface, enabledSurface)
+  assert.ok(
+    contrastRatio(inverseText, disabledSurface) >= 4.5,
+    'disabled OIDC foreground must meet 4.5:1 contrast'
+  )
+})
+
+test('enabled OIDC backgrounds match the Desktop login accent', () => {
+  const desktopTokens = readFileSync(
+    resolve(process.cwd(), '../desktop-app/ui/src/styles/tokens.css'),
+    'utf8'
+  )
+  assert.match(selectorRule('.cu-oidc-button.cu-btn--primary'), /background:\s*var\(--cu-accent\)/)
+  assert.match(
+    selectorRule('.cu-btn--primary.cu-oidc-button:hover:not(:disabled)'),
+    /background:\s*var\(--cu-accent-hover\)/
+  )
+  assert.equal(colorToken('--cu-brand-blue'), colorToken('--brand-blue', desktopTokens))
 })
