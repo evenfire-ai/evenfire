@@ -17,7 +17,7 @@ import type {
   ChatTombstoneListing,
 } from '../../../../../src/types'
 import { renderController } from './__fixtures__/controllerHarness'
-import { hideServerError } from './__fixtures__/fakeCatalogServer'
+import { hideRateLimited, hideServerError } from './__fixtures__/fakeCatalogServer'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -72,11 +72,11 @@ async function tombstoneOf(chatId: string, agent = A) {
 }
 
 /** A deletion this device made before the controller mounted. */
-async function deletedBeforeMount(chatId: string, agent = A) {
+async function deletedBeforeMount(chatId: string, agent = A, scope = USER) {
   await clerum.chat.create(agent, chatId)
   const fence: ChatDeleteFence = {
     version: 1,
-    authorityScope: USER,
+    authorityScope: scope,
     bindingGeneration: 1,
     sessionGeneration: 1,
   }
@@ -312,5 +312,42 @@ describe('the hide sync', () => {
     await settle(50)
     expect(clerum.catalogServer.hideCalls).toHaveLength(sent)
     await waitFor(() => expect(latestIds(view)).toEqual(['keep']))
+  })
+
+  it('1900-R1-L3: a team switch of the same user keeps the 429 window; the hide goes out once it ends', async () => {
+    await deletedBeforeMount('x')
+    clerum.catalogServer.failNextHides(await hideRateLimited('60'))
+    const view = renderController(BASE)
+    await waitFor(() => expect(clerum.catalogServer.hideCalls).toHaveLength(1))
+    await settle()
+
+    view.rerender({ currentTeamId: 'team-2', chatAuthorityTeamId: 'team-2' })
+    await settle(50)
+    expect(clerum.catalogServer.hideCalls).toHaveLength(1)
+    expect((await tombstoneOf('x'))?.serverHiddenAt).toBeUndefined()
+
+    // Past the window, the next trigger sends it.
+    const now = Date.now()
+    vi.spyOn(Date, 'now').mockReturnValue(now + 61_000)
+    act(() => {
+      window.dispatchEvent(new Event('online'))
+    })
+    await waitFor(() => expect(clerum.catalogServer.hiddenKeys()).toEqual([`${A}:x`]))
+    expect(clerum.catalogServer.hideCalls).toHaveLength(2)
+  })
+
+  it("1900-R1-L3: a user switch drops the previous user's 429 window; the next user's hide goes out at once", async () => {
+    await deletedBeforeMount('x')
+    clerum.catalogServer.failNextHides(await hideRateLimited('60'))
+    const view = renderController(BASE)
+    await waitFor(() => expect(clerum.catalogServer.hideCalls).toHaveLength(1))
+    await settle()
+
+    const user2: ChatAuthorityScope = { ...USER, userId: 'user-2' }
+    clerum.bindIdentity(user2)
+    await deletedBeforeMount('y', A, user2)
+    view.rerender({ currentUserId: 'user-2' })
+    await waitFor(() => expect(clerum.catalogServer.hiddenKeys()).toEqual([`${A}:y`]))
+    expect(clerum.catalogServer.hideCalls).toHaveLength(2)
   })
 })
