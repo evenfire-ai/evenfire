@@ -975,6 +975,10 @@ h3 {
   padding: var(--space-1-5);
   display: grid;
   gap: var(--space-2-5);
+  align-content: start;
+}
+
+.notification-menu-body:has(> .notification-menu-loading, > .notification-menu-empty) {
   align-content: safe center;
 }
 
