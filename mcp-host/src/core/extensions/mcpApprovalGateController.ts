@@ -108,7 +108,7 @@ export const STATELESS_CRON_APPROVAL_PROMPT =
   'disable the schedule to restore suspension.'
 
 /** cron_manage actions that create or enable a schedule (gated on stateless hosts). */
-const STATELESS_CRON_GATED_ACTIONS: ReadonlySet<string> = new Set(['create', 'enable'])
+export const STATELESS_CRON_GATED_ACTIONS: ReadonlySet<string> = new Set(['create', 'enable'])
 
 export class UnifiedApprovalGateController implements LoopController {
   private readonly delegate = new DefaultLoopController()

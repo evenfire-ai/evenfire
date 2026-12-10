@@ -1,4 +1,4 @@
-import type { ApprovalMode } from './approvalMode'
+import { type ApprovalMode, FIXED_MODE_CHANNEL_TYPES } from './approvalMode'
 import type { GateCause } from './gateCause'
 import { grantNames } from './nativeApprovalCause'
 import type { ShellVerdict } from './shellClassifier'
@@ -17,6 +17,8 @@ export type CellId =
   | 'A9'
   | 'X1'
   | 'X2'
+  | 'X3'
+  | 'X4'
   | 'U1'
 
 export type ModeDecision =
@@ -24,6 +26,7 @@ export type ModeDecision =
   | { kind: 'card'; cell: CellId; scope: 'exact_invocation' | 'as_produced'; shellCard?: true }
   | { kind: 'classify'; cell: 'A3' }
   | { kind: 'stop'; cell: 'A4' }
+  | { kind: 'deny'; cell: 'X3' | 'X4' }
 
 const MANUAL_GRANT_CAUSES = new Set<GateCause>(['ordinary', 'admin_forced'])
 const EXACT_CARD_CAUSES = new Set<GateCause>([
@@ -58,7 +61,11 @@ function nameGranted(input: {
   )
 }
 
-/** Manual column. Cron always reports `C1`; other tools report `M1` or `M2`. */
+/**
+ * Manual column. `decideApproval` also sends `cron_manage` here in every
+ * mode, except in Telegram, Slack and Teams at allow_all. Cron always reports
+ * `C1` here; other tools report `M1` or `M2`.
+ */
 function manualColumn(
   input: {
     toolName: string
@@ -89,12 +96,19 @@ const shellCard: ModeDecision = {
 /**
  * Pure decision table. `CANCELLED` is `A4` before any other cell, including a
  * second read that would be manual or `admin_forced`. Any other verdict is
- * used only when this call is still `A3`.
+ * used only when this call is still `A3`. In Telegram, Slack and Teams at
+ * allow_all no cell is a card except `U1`: a guardrail ask is `X3` (deny), a
+ * stateless schedule call is `X4` (deny), and any other `cron_manage` call is
+ * `X1` (run).
  */
 export function decideApproval(input: {
   mode: ApprovalMode
+  /** The session's `channel_type`. */
+  channelType: string | undefined
   toolName: string
   cause: GateCause | undefined
+  /** A `cron_manage` `create` or `enable` call on a Host with `statelessLifecycle`. */
+  statelessCronSchedule: boolean
   grants: {
     task: ReadonlySet<string>
     always: ReadonlySet<string>
@@ -117,12 +131,24 @@ export function decideApproval(input: {
   if (input.cause === 'none') return { kind: 'run', cell: 'N1' }
 
   const tool = toolClass(input.toolName)
+  if (
+    input.mode === 'allow_all' &&
+    input.channelType !== undefined &&
+    FIXED_MODE_CHANNEL_TYPES.has(input.channelType)
+  ) {
+    // Telegram, Slack and Teams in allow_all have no approval step. A guardrail
+    // ask is refused first, then a schedule a stateless Host would keep alive;
+    // every other cron_manage call runs.
+    if (input.cause === 'guardrail_ask') return { kind: 'deny', cell: 'X3' }
+    if (input.statelessCronSchedule) return { kind: 'deny', cell: 'X4' }
+    if (tool === 'cron') return { kind: 'run', cell: 'X1' }
+  }
   if (tool === 'cron') return manualColumn(input, true)
   // An unknown mode is manual. Falling through would use the auto column.
   if (input.mode !== 'auto' && input.mode !== 'allow_all') return manualColumn(input, false)
   if (input.mode === 'allow_all') {
-    // A guardrail ask is the operator's rule: allow-all still shows its exact
-    // card. Every other cause runs.
+    // Outside Telegram, Slack and Teams a guardrail ask is the operator's rule:
+    // allow-all shows its exact card. Every other cause runs.
     if (input.cause === 'guardrail_ask') {
       return { kind: 'card', cell: 'X2', scope: 'exact_invocation' }
     }

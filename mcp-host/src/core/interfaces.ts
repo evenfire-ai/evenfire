@@ -338,4 +338,6 @@ export interface NativeToolConfig {
   attachmentTextReadMaxBytes?: number
   /** The process's git probe (`probeGitRead`). Absent or unavailable: no `git_read`. */
   gitRead?: GitReadAvailability
+  /** profile-ui origin for EvenDrive web links in GFS tool results; null or absent means none. */
+  profileUiBaseUrl?: string | null
 }

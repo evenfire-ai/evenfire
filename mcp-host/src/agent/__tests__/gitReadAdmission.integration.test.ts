@@ -162,7 +162,11 @@ async function run(options: {
     workspaceService: undefined,
     modelName: 'claude-test',
     approvalConfig,
-    approvalConfigProvider: () => ({ effective: approvalConfig, hostSpec: approvalConfig }),
+    approvalConfigProvider: () => ({
+      effective: approvalConfig,
+      hostSpec: approvalConfig,
+      hostLoaded: true,
+    }),
     guardrailsConfig: options.guardrails,
     coreEvents: { emit: () => {}, on: () => {}, off: () => {} } as never,
     cronScheduler: scheduler,

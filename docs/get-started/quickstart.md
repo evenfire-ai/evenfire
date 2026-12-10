@@ -210,8 +210,12 @@ curl -s -X POST "$RPC/api/v1/rpc/hosts/$HOST/approvals/approve" \
 Setup does not read Telegram values from `.env`; channel credentials are set
 only through the Control UI (or the admin API).
 
-Approval requests arrive on Telegram with inline **Approve / Deny** buttons.
-Details: [Connect Telegram](../how-to/connect-telegram.md).
+A Telegram session runs at `allow_all` on a Host with no approval ceiling, so
+its tool calls run with no approval message, and a guardrail `ask` is refused.
+When the Host's `spec.approval.modeCeiling` or the Telegram cap keeps the
+session below `allow_all`, tool approvals arrive on Telegram with inline
+**Approve / Deny** buttons. Details: [Connect Telegram](../how-to/connect-telegram.md)
+and [Configure approvals](../how-to/configure-approvals.md#approval-modes).
 
 ## Troubleshooting
 

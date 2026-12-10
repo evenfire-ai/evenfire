@@ -96,6 +96,7 @@ function snapshot(spec: ApprovalConfig | undefined): ApprovalConfigSnapshot {
       modeCeiling: 'allow_all',
     },
     hostSpec: spec,
+    hostLoaded: spec !== undefined,
   }
 }
 
@@ -295,6 +296,35 @@ describe('handleSetApprovalModeRoute', () => {
     expect(manager.getSessionByKey(rpcKey())?.approval_mode).toBe('allow_all')
   })
 
+  it('the PATCH on a loaded Host with no spec.approval returns ceiling and effective manual', async () => {
+    const manager = new ConversationManager(new InMemoryConversationStore())
+    await seedRpc(manager)
+    // The env policy carries an allow_all ceiling; the ceiling reads the Host
+    // spec only, so it is ignored.
+    const { effective } = snapshot(undefined)
+    const captured = makeRes()
+    await handleSetApprovalModeRoute(
+      makeReq({ caller: RPC_CALLER, body: { mode: 'allow_all' } }),
+      captured.res,
+      makeHandlers({
+        setApprovalModeHandler: realHandler(manager, {
+          effective,
+          hostSpec: undefined,
+          hostLoaded: true,
+        }),
+      })
+    )
+    expect(captured.statusCode).toBe(200)
+    expect(captured.jsonBody).toEqual({
+      approvalMode: 'allow_all',
+      modeCeiling: 'manual',
+      channelCap: 'allow_all',
+      effectiveApprovalMode: 'manual',
+    })
+    // Witness: the route stored the requested mode.
+    expect(manager.getSessionByKey(rpcKey())?.approval_mode).toBe('allow_all')
+  })
+
   it('leaves a waiting card waiting', async () => {
     const manager = new ConversationManager(new InMemoryConversationStore())
     const conv = await manager.getOrCreate(rpcKey(), {
@@ -472,7 +502,7 @@ describe('session reads project the live approval config', () => {
     expect(page).toMatchObject(expected)
   })
 
-  it('treats a Host with no spec.approval as manual and honors a dev-mode host spec', async () => {
+  it('treats a Host not read yet as manual and honors a dev-mode host spec', async () => {
     const manager = new ConversationManager(new InMemoryConversationStore())
     await manager.getOrCreate(rpcKey(), {
       userId: USER,
@@ -483,7 +513,11 @@ describe('session reads project the live approval config', () => {
       approvalMode: 'allow_all',
     })
     const model = () => ({ providerType: 'claude', modelName: 'claude-sonnet-4-5' })
-    const absent = handlersFor(manager, { effective: undefined, hostSpec: undefined }, model)
+    const absent = handlersFor(
+      manager,
+      { effective: undefined, hostSpec: undefined, hostLoaded: false },
+      model
+    )
     const absentPage = await absent.handleSessionMessages(USER, AGENT, CHAT, {})
     expect(absentPage).toMatchObject({
       approvalMode: 'allow_all',
@@ -526,6 +560,7 @@ describe('session reads project the live approval config', () => {
         channels: { email: { enabled: true, allowModeChange: false } },
         modeCeiling: 'allow_all',
       },
+      hostLoaded: true,
     }
     const { handleSessionsList } = handlersFor(manager, live, () => ({
       providerType: 'unknown',

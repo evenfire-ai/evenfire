@@ -166,8 +166,10 @@ describe('git_read CRD overrides', () => {
     const cause = gateOutcome(registry, 'git_read', { subcommand: 'status' }, tools)
     return decideApproval({
       mode: 'auto',
+      channelType: 'rpc',
       toolName: 'git_read',
       cause,
+      statelessCronSchedule: false,
       grants: noGrants,
       contentRead: false,
       classifierAvailable: true,

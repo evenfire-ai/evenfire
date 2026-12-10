@@ -192,8 +192,10 @@ export type BrowserSignInHarness = {
   routes: HarnessRoutes
   hold(point: HoldPoint): HarnessHold
   /**
-   * Waits until 3 `setImmediate` turns in a row find the scheduler idle and, unless
-   * `{ owner: false }`, the auth owner queue settled.
+   * Waits until 3 `setImmediate` turns in a row find the scheduler idle, no file or DNS request
+   * in flight and, unless `{ owner: false }`, the auth owner queue settled. It throws when 1000
+   * turns with no request in flight pass without that, or once the turns with a request in
+   * flight add up to 5 s.
    */
   drain(options?: HarnessDrainOptions): Promise<void>
   /**
@@ -324,6 +326,14 @@ const FETCH_HOLD_POINTS: Readonly<Record<string, HoldPoint>> = {
 const SWITCH_TEAM_ROUTE = 'POST /api/v1/me/switch-team'
 const DRAIN_QUIET_TURNS = 3
 const DRAIN_TURN_LIMIT = 1000
+/** Real time a drain may spend on turns with real I/O in flight (see `drain`). */
+const DRAIN_IO_WAIT_LIMIT_MS = 5_000
+/**
+ * libuv requests, as `process.getActiveResourcesInfo()` names them (`FSReqPromise`,
+ * `FSReqCallback`, `CloseReq`, `GetAddrInfoReqWrap`): one-off file or DNS work that ends on its
+ * own. Handles (`Timeout`, `PipeWrap`, `TTYWrap`) stay open and are not requests.
+ */
+const LIBUV_REQUEST = /Req/
 const CONSOLE_LEVELS = ['log', 'info', 'warn', 'error', 'debug'] as const
 const SAVED_ENVIRONMENT = [
   'CLERUM_DESKTOP_CONFIG_PATH',
@@ -435,6 +445,11 @@ function replyText(reply: unknown): string | null {
     // A reply JSON cannot serialize is scanned as String() gives it: the scan reads text.
     return String(reply)
   }
+}
+
+/** The libuv requests in flight in this process, by resource name (`LIBUV_REQUEST`). */
+function requestsInFlight(): string[] {
+  return process.getActiveResourcesInfo().filter(name => LIBUV_REQUEST.test(name))
 }
 
 function requestUrl(input: RequestInfo | URL): string {
@@ -943,8 +958,15 @@ export async function createBrowserSignInHarness(
       let ownerSettled = !owner
       let ownerAsked = false
       let quietTurns = 0
-      for (let turn = 0; quietTurns < DRAIN_QUIET_TURNS; turn += 1) {
-        if (turn >= DRAIN_TURN_LIMIT) {
+      // Real file I/O, such as the GFS upload state an install op reads inside the owner, ends
+      // in real time on a libuv pool thread, however many turns pass meanwhile: a turn can take
+      // 1.5 µs on Linux, so 1000 of them can be over before one slow read. A turn with a
+      // request in flight is therefore neither quiet nor counted; those turns have a time limit
+      // of their own instead.
+      let countedTurns = 0
+      let ioWaitMs = 0
+      while (quietTurns < DRAIN_QUIET_TURNS) {
+        if (countedTurns >= DRAIN_TURN_LIMIT) {
           throw new Error(
             ownerSettled
               ? `drain: the scheduler was still busy after ${DRAIN_TURN_LIMIT} turns`
@@ -960,10 +982,23 @@ export async function createBrowserSignInHarness(
             ownerAsked = false
           })
         }
+        const turnStartedAt = performance.now()
         if (scheduler && scheduler.count() > 0) await scheduler.waitIdle()
         await new Promise<void>(resolve => setImmediate(resolve))
         const schedulerBusy = scheduler !== undefined && scheduler.count() > 0
-        quietTurns = schedulerBusy || !ownerSettled ? 0 : quietTurns + 1
+        const requests = requestsInFlight()
+        if (requests.length === 0) {
+          countedTurns += 1
+        } else {
+          ioWaitMs += performance.now() - turnStartedAt
+          if (ioWaitMs > DRAIN_IO_WAIT_LIMIT_MS) {
+            throw new Error(
+              `drain: real I/O was still in flight after ${DRAIN_IO_WAIT_LIMIT_MS} ms` +
+                ` (${[...new Set(requests)].join(', ')})`
+            )
+          }
+        }
+        quietTurns = schedulerBusy || !ownerSettled || requests.length > 0 ? 0 : quietTurns + 1
       }
     },
     storedSessionTokens: () => new Map(savedTokens),
@@ -981,8 +1016,8 @@ export async function createBrowserSignInHarness(
         }
         tokenStoreModule.openTokenStoreAdmission()
         await harness.drain()
-        // A call that found no token goes on to the store's file fallbacks, real I/O that
-        // `setImmediate` turns do not wait for.
+        // A call that found no token goes on to the store's file fallbacks. The drain waits for
+        // their file I/O while it is in flight; this waits until no store call is left at all.
         for (let turn = 0; unsettledStoreCalls > 0; turn += 1) {
           if (turn >= DRAIN_TURN_LIMIT) {
             throw new Error(
