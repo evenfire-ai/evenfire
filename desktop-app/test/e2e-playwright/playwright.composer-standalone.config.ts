@@ -19,7 +19,7 @@ export default defineConfig({
   retries: 0,
   workers: 1,
   reporter: 'list',
-  outputDir: path.resolve(__dirname, 'composer-standalone-results'),
+  outputDir: path.resolve(__dirname, 'test-results/composer-standalone'),
   use: {
     baseURL: rendererBaseURL,
     screenshot: 'only-on-failure',
