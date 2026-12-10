@@ -1144,6 +1144,28 @@ function checkTableAtRest(real: Real) {
   if (feed && !feed.loading && feed.rows.length < TABLE_ROWS && feed.canPaginate) {
     violation(real, 'L5', `${feed.key}: the sentinel is on screen and the feed can still page`)
   }
+  // The table's own rows, as the lists' (S1, S2): L5 only finds the rows it
+  // lacks, so a row that does not belong there is judged here.
+  const team = currentServerTeam(real)
+  for (const row of feed?.rows ?? []) {
+    const key = `${row.agentRef}:${row.id}`
+    if (tableProbe.filter !== null && row.agentRef !== tableProbe.filter) {
+      violation(real, 'L5', `${feed!.key}: ${key} is outside the table's filter`)
+    }
+    if (real.deleted.has(key)) {
+      violation(real, 'S2', `${key} is in the table after its delete resolved`)
+    }
+    if (!visibleToModel(real, row.agentRef)) {
+      violation(real, 'S1', `${key} is in the table without access to its host`)
+    }
+    if (
+      !real.local.has(key) &&
+      !row.id.startsWith(teamPrefix(team)) &&
+      !row.id.startsWith(sharedPrefix())
+    ) {
+      violation(real, 'S1', `${key} is in the table from another team (now ${team})`)
+    }
+  }
   if (presentation) {
     const labels = Object.values(presentation.sessionLabels).map(p => p.label)
     if (new Set(labels).size !== labels.length) violation(real, 'S8', 'two sessions share a label')
