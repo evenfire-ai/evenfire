@@ -9,6 +9,7 @@ import {
   type UnreadWriteOutcome,
   createFeedsHarness,
 } from './__fixtures__/catalogFeedsHarness'
+import type { FakeCatalogServer } from './__fixtures__/fakeCatalogServer'
 
 /**
  * Model-based oracle of the unread badge over the real feeds engine and a real
@@ -40,11 +41,13 @@ type ChatRef = (typeof CHATS)[number]
 const keyOf = (chat: { agent: string; chatId: string }) => `${chat.agent}:${chat.chatId}`
 
 /**
- * Newer sessions of X, drawn per run: none puts every tracked chat on the
- * first page (a head brings it), a full page (50) puts all of them on a tail,
- * and counts in between split them.
+ * Newer sessions of X, drawn per run. Up to 47 leave every tracked chat on the
+ * first page (a head brings it); 48 and 49 split them, the last ones on a
+ * tail; a full page (50) puts all of them on a tail. A flat draw over 0..50
+ * would reach a tail in only a few runs, so the split and full counts get
+ * half of the draws.
  */
-const fillersArb = fc.integer({ min: 0, max: 50 })
+const fillersArb = fc.oneof(fc.constantFrom(48, 49, 50), fc.integer({ min: 0, max: 47 }))
 const fillers = (count: number) =>
   Array.from({ length: count }, (_, i) =>
     dbRow(X, `filler-${String(i).padStart(3, '0')}`, T0 - i * 1000)
@@ -361,6 +364,37 @@ async function checkAtRest(world: World) {
   expect(rereads, 're-reads without a rejected write').toBeLessThanOrEqual(world.rejectedWrites)
 }
 
+/** Runs in which some tracked chat reached a feed through a head, and through a tail. */
+interface PageReach {
+  head: number
+  tail: number
+}
+
+/**
+ * Watches the catalog responses the engine itself requested in this run and
+ * counts, once per run, whether a tracked chat came in a head and in a tail.
+ */
+function recordPageReach(reach: PageReach) {
+  const catalog = (
+    window as unknown as { clerum: { catalog: Pick<FakeCatalogServer, 'listSessions'> } }
+  ).clerum.catalog
+  const list = catalog.listSessions
+  const tracked = new Set(CHATS.map(keyOf))
+  const seen = new Set<'head' | 'tail'>()
+  catalog.listSessions = async query => {
+    const page = await list(query)
+    const kind = query?.cursor ? 'tail' : 'head'
+    if (
+      !seen.has(kind) &&
+      page.items.some(item => tracked.has(keyOf({ agent: item.agent, chatId: item.chatId })))
+    ) {
+      seen.add(kind)
+      reach[kind] += 1
+    }
+    return page
+  }
+}
+
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
   vi.setSystemTime(T0 + 60_000)
@@ -379,7 +413,8 @@ async function runOracle(
   scheduler: fc.Scheduler,
   initial: readonly boolean[],
   commands: Iterable<fc.AsyncCommand<Model, World>>,
-  fillerCount: number
+  fillerCount: number,
+  reach?: PageReach
 ) {
   const disk = new Map(CHATS.map((chat, i) => [keyOf(chat), initial[i]!]))
   // The engine's own index reads begin through the gate.
@@ -403,6 +438,7 @@ async function runOracle(
     ...fillers(fillerCount),
     ...CHATS.map(chat => dbRow(chat.agent, chat.chatId, T0 - 3_600_000)),
   ])
+  if (reach) recordPageReach(reach)
   const world: World = {
     h,
     scheduler,
@@ -435,16 +471,23 @@ async function runOracle(
 
 for (const seed of seeds) {
   it(`at rest every listed chat shows the disk's unread flag (seed ${seed})`, async () => {
+    const reach: PageReach = { head: 0, tail: 0 }
     await fc.assert(
       fc.asyncProperty(
         fc.scheduler(),
         fc.array(fc.boolean(), { minLength: CHATS.length, maxLength: CHATS.length }),
         commandsArb,
         fillersArb,
-        runOracle
+        (scheduler, initial, commands, fillerCount) =>
+          runOracle(scheduler, initial, commands, fillerCount, reach)
       ),
       { seed, numRuns, endOnFailure: true }
     )
+    // The overlay of a page runs on heads and on tails; the filler draw must
+    // keep both paths in a good share of the runs, or the oracle stops seeing one.
+    const floor = Math.ceil(numRuns / 5)
+    expect(reach.head, 'runs with a tracked chat served by a head').toBeGreaterThanOrEqual(floor)
+    expect(reach.tail, 'runs with a tracked chat served by a tail').toBeGreaterThanOrEqual(floor)
   }, 120_000)
 }
 
