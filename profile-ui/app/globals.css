@@ -430,9 +430,8 @@ code {
   overflow-wrap: anywhere;
 }
 
-.cu-oidc-button.cu-btn--primary,
-.cu-oidc-button.cu-btn--primary:hover:not(:disabled) {
-  background: var(--cu-brand-dark-blue);
+.cu-oidc-button.cu-btn--primary {
+  background: var(--cu-accent);
 }
 
 .cu-btn.cu-oidc-button:disabled {
@@ -448,6 +447,10 @@ code {
 .cu-btn--primary:hover:not(:disabled) {
   border-color: rgba(var(--cu-accent-rgb), 0.44);
   background: linear-gradient(180deg, var(--cu-accent) 0%, var(--cu-accent-hover) 100%);
+}
+
+.cu-btn--primary.cu-oidc-button:hover:not(:disabled) {
+  background: var(--cu-accent-hover);
 }
 
 .cu-btn--ghost {
