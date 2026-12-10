@@ -365,6 +365,11 @@ field is refused, its answer's `warnings` list carries one entry with `code`
 `approval_ceiling_lowered`, `field` `spec.approval.modeCeiling` and the
 message
 `spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again`.
+The warning comes only in that answer. If **Set to Manual now** gets no answer
+to its write and then finds Manual on a later read, it shows no warning,
+though those sessions get cards again all the same. The warning judges the
+request, not what was stored: on a Host CRD that prunes `modeCeiling`
+(v0.12.1), the answer carries it although no ceiling was stored.
 The check compares the incoming Host CR with the stored one, not the
 effective policy: an absent stored ceiling ranks `allow_all`, so adding
 `manual` or `auto` warns, and copying a `cli_only` or `designated_approvers`
