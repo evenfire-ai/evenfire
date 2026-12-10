@@ -76,10 +76,13 @@ export type CommunicationChannelOwnerCache = {
  * passing for at most `ttlMs` after the read that stored its entry.
  *
  * Every live read takes a sequence number from a counter of this cache, and
- * its start time from `now`, before it awaits. Its result changes the entry
- * of its ref only when its sequence number is greater than the entry's, so a
- * read that started earlier never replaces or removes the result of one that
- * started later, whatever order they finish in:
+ * its start time from `now`, before it awaits. While an entry exists, a read's
+ * result changes it only when the read's sequence number is greater than the
+ * entry's, so a read that started earlier never replaces or removes an entry
+ * that a read started later stored. The sequence number is kept only in the
+ * entry: once an entry is removed (a missing channel, expiry or the size bound
+ * below), a read that started earlier and finishes later stores its owner.
+ * That owner still expires `ttlMs` after its own read started.
  * - an owner is stored with `expiresAt` = the read's start + `ttlMs`;
  * - a missing channel removes the entry;
  * - a channel without an owner, and a malformed ref, leave the entry as it is;

@@ -243,7 +243,7 @@ const failArb = fc.constant(new FailNextReadCommand())
 const settleArb = fc.integer({ min: 1, max: 3 }).map(n => new SettleCommand(n))
 
 describe('communication channel owner cache model', () => {
-  it('claims pass only for a recent owner, an owner is answered on its first claim, and older reads never win', async () => {
+  it('claims pass only for a recent owner, an owner is answered on its first claim, and an older read never replaces or removes an entry a newer read stored', async () => {
     // Witnesses that the runs exercised the cache: claims answered from an
     // entry, claims that read, and reads that finished out of start order.
     const seen = { hits: 0, reads: 0, outOfOrder: 0 }
