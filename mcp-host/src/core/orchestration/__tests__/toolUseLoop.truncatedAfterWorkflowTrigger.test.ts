@@ -5,6 +5,7 @@
  * result comes from the real WorkflowTriggerTool against a stubbed gateway.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { anthropicMaxTokensResponse } from '../../../llm/__tests__/anthropicMaxTokensResponse'
 import { gateStep } from '../../../workflow/userApprovalRequester'
 import { makeFakeConversation } from '../../conversation/__testing__/makeFakeConversation'
 import { LlmError, LlmErrorCode } from '../../errors'
@@ -112,12 +113,8 @@ describe('runToolUseLoop — truncated tool calls after a workflow trigger', () 
       register: vi.fn(),
     }
     const usage = { input_tokens: 1, output_tokens: 8192, total_tokens: 8193 }
-    const cut: ToolCompletionResponse = {
-      content: null,
-      tool_calls: [{ id: 'tc_cut', name: 'clerum__gfs_write', arguments: { content: 'part' } }],
-      usage,
-      finish_reason: FinishReason.Length,
-    }
+    const cutWrite = (id: string) =>
+      anthropicMaxTokensResponse([{ id, name: 'clerum__gfs_write', input: { drive: 'main' } }])
     const completeWithTools = vi
       .fn()
       .mockResolvedValueOnce({
@@ -128,8 +125,8 @@ describe('runToolUseLoop — truncated tool calls after a workflow trigger', () 
         usage,
         finish_reason: FinishReason.ToolUse,
       })
-      .mockResolvedValueOnce({ ...cut })
-      .mockResolvedValueOnce({ ...cut, tool_calls: [{ ...cut.tool_calls![0], id: 'tc_cut_2' }] })
+      .mockResolvedValueOnce(await cutWrite('tc_cut'))
+      .mockResolvedValueOnce(await cutWrite('tc_cut_2'))
     const config = buildLoopConfig({
       reasoning: new DefaultReasoningPort(
         { complete: vi.fn(), completeWithTools, modelName: () => 'claude-test' },

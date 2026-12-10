@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { anthropicMaxTokensResponse } from '../../../llm/__tests__/anthropicMaxTokensResponse'
 import { RuntimeActionAuthorityError } from '../../../runtime/actionAuthority'
 import { LlmError } from '../../errors'
 import { LlmPort } from '../../interfaces'
@@ -95,13 +96,12 @@ describe('DefaultReasoningPort.respondWithTools', () => {
 
   it('classifies tool calls cut at the output limit as truncated_tool_calls, never tool_calls', async () => {
     const mockLlm = createMockLlmPort()
-    ;(mockLlm.completeWithTools as any).mockResolvedValue({
-      content: 'Writing it now.',
-      tool_calls: [{ id: 'tc_1', name: 'clerum__gfs_write', arguments: { content: 'part' } }],
-      usage: { input_tokens: 10, output_tokens: 4096, total_tokens: 4106 },
-      usage_reported: true,
-      finish_reason: FinishReason.Length,
-    })
+    // The claude driver's response to a real max_tokens cut. usage_reported is
+    // set the way OpenAI-family drivers report their counters, to show it is kept.
+    const cut = await anthropicMaxTokensResponse([
+      { id: 'tc_1', name: 'clerum__gfs_write', input: { drive: 'main' } },
+    ])
+    ;(mockLlm.completeWithTools as any).mockResolvedValue({ ...cut, usage_reported: false })
 
     const port = new DefaultReasoningPort(
       mockLlm,
@@ -112,13 +112,14 @@ describe('DefaultReasoningPort.respondWithTools', () => {
       available_tools: [],
     })
 
+    expect(cut.finish_reason).toBe(FinishReason.Length)
     expect(result).toEqual({
       type: 'truncated_tool_calls',
-      calls: [{ id: 'tc_1', name: 'clerum__gfs_write', arguments: { content: 'part' } }],
-      content: 'Writing it now.',
+      calls: [{ id: 'tc_1', name: 'clerum__gfs_write', arguments: { drive: 'main' } }],
+      content: undefined,
       reasoning_content: undefined,
-      usage: { input_tokens: 10, output_tokens: 4096, total_tokens: 4106 },
-      usage_reported: true,
+      usage: cut.usage,
+      usage_reported: false,
       model: 'test-model',
     })
   })
