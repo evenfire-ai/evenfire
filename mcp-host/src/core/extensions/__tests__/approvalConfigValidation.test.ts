@@ -1,4 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { logger } from '../../../logger'
+import type { NativeToolConfig } from '../../interfaces'
+import { knownNativeToolNames } from '../../tools/nativeToolRegistry'
 import { validateApprovalConfig } from '../approvalConfigValidation'
 import type { ApprovalConfig } from '../approvalTypes'
 
@@ -7,13 +10,36 @@ describe('validateApprovalConfig', () => {
   let logSpy: ReturnType<typeof vi.spyOn>
 
   beforeEach(() => {
-    warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {})
+    logSpy = vi.spyOn(logger, 'info').mockImplementation(() => {})
   })
 
   afterEach(() => {
     warnSpy.mockRestore()
     logSpy.mockRestore()
+  })
+
+  it('an override for git_read does not warn with the known set production builds (R3)', () => {
+    const config: ApprovalConfig = {
+      defaultPolicy: 'channel_users',
+      channels: {},
+      tools: { git_read: false },
+    }
+    const nativeConfig: NativeToolConfig = {
+      workspacePath: '/tmp',
+      shellTimeout: 5000,
+      toolTimeout: 60000,
+      toolProgressInterval: 30000,
+      httpAllowlist: [],
+      envAllowlist: ['PATH'],
+      memoryMaxSize: 1048576,
+    }
+    validateApprovalConfig(config, knownNativeToolNames(nativeConfig), [])
+    expect(warnSpy).not.toHaveBeenCalled()
+    // The audit line shows the override took effect.
+    expect(logSpy.mock.calls.map((c: unknown[]) => String(c[1])).join('\n')).toContain(
+      'git_read=false'
+    )
   })
 
   it('emits no warnings or audit log when config has no tools field', () => {
@@ -37,7 +63,7 @@ describe('validateApprovalConfig', () => {
       new Set(['http_request', 'shell_exec']),
       ['api.example.com'] // non-empty allowlist to avoid secondary http_request warning
     )
-    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[0]))
+    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[1]))
     // Unknown tools get "not in the always-on set" warnings mentioning them by name
     expect(
       warnings.some((w: string) => w.includes('"typo_one"') && w.includes('always-on set'))
@@ -65,7 +91,7 @@ describe('validateApprovalConfig', () => {
       new Set(['http_request']),
       [] // empty allowlist
     )
-    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[0]))
+    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[1]))
     expect(
       warnings.some((w: string) => w.includes('http_request') && w.includes('allowlist'))
     ).toBe(true)
@@ -78,7 +104,7 @@ describe('validateApprovalConfig', () => {
       tools: { http_request: false },
     }
     validateApprovalConfig(config, new Set(['http_request']), ['api.github.com'])
-    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[0]))
+    const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[1]))
     expect(
       warnings.some((w: string) => w.includes('http_request') && w.includes('allowlist'))
     ).toBe(false)
@@ -103,7 +129,7 @@ describe('validateApprovalConfig', () => {
     validateApprovalConfig(config, new Set(['http_request', 'shell_exec', 'file_read']), [
       'api.github.com',
     ])
-    const logs = logSpy.mock.calls.map((c: unknown[]) => String(c[0]))
+    const logs = logSpy.mock.calls.map((c: unknown[]) => String(c[1]))
     expect(logs.length).toBe(1)
     const summary = logs[0]
     expect(summary).toContain('Per-tool approval overrides in effect')
