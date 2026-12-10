@@ -807,10 +807,20 @@ describe.each(['current', 'v0.12.1'] as const)(
           },
         ],
       })
-      expect(observed(LOCK_VERSIONLESS_LOWERED)).toMatchObject({
+      // The lock ran before the version rule, which refused the write: the
+      // 409 carries no warning, on the real routes and on the fake alike.
+      const versionless = {
         status: 409,
         body: { error: 'conflict', reason: 'approval_requires_version' },
-      })
+      }
+      const fakeVersionless = faked.find(
+        observation => observation.label === LOCK_VERSIONLESS_LOWERED
+      )
+      for (const observation of [observed(LOCK_VERSIONLESS_LOWERED), fakeVersionless]) {
+        expect(observation && { status: observation.status, body: observation.body }).toEqual(
+          versionless
+        )
+      }
     })
   }
 )
