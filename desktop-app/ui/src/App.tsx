@@ -1908,7 +1908,24 @@ export function App() {
       const isCurrentGeneration = () =>
         previewRefreshGenerationRef.current.get(gfsUri) === generation && ownsAuthority()
       try {
-        const resource = await window.clerum.gfs.resolve(gfsUri)
+        const editorWorkspace = editorOwner.getWorkspace()?.workspace
+        let resource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>>
+        if (editorWorkspace) {
+          const resolved = await window.clerum.gfs.resolveWithEditorEvidence(
+            gfsUri,
+            editorWorkspace.identity
+          )
+          if (!isCurrentGeneration()) return
+          if (resolved.editorEvidence === 'session_expired')
+            editorOwner.purgeReadEntries(editorWorkspace.identity.workspaceIncarnation)
+          if (resolved.legacy.kind === 'error') throw new Error(resolved.legacy.message)
+          resource = {
+            ...resolved.legacy.resource,
+            pathCache: resolved.legacy.resource.pathCache ?? null,
+          }
+        } else {
+          resource = await window.clerum.gfs.resolve(gfsUri)
+        }
         if (!isCurrentGeneration()) return
         const preview =
           resource.kind === 'file'

@@ -87,6 +87,13 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
       kind: 'saved',
       version: ifMatch + 1,
     })),
+    resolveWithEditorEvidence: vi.fn(async (uri: string) => ({
+      legacy: {
+        kind: 'resolved',
+        resource: { kind: 'file', gfsUri: uri, name: 'ordinary.md', bytes: 7, version: 4 },
+      },
+      editorEvidence: 'session_expired',
+    })),
   }
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
     setTimeout(() => callback(performance.now()), 0)
@@ -393,6 +400,116 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   await waitFor(() => expect(watchSubscriptions.at(-1)).toContain(inactiveKey))
   act(() => deliver!({ type: 'changed', keys: [inactiveKey] }))
   await waitFor(() => expect(inactiveRead).toHaveBeenCalledTimes(2))
+  const ordinaryUri = 'gfs://main/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee'
+  const ordinaryKey = `file:${ordinaryUri}`
+  act(() =>
+    capture.current!.setWorkspaceTabs(state =>
+      openPreviewTab(state, {
+        id: 'ordinary-file-view',
+        gfsUri: ordinaryUri,
+        fileKind: 'markdown',
+        byteLength: 7,
+      })
+    )
+  )
+  await waitFor(() => expect(watchSubscriptions.at(-1)).toContain(ordinaryKey))
+  bridge.gfs.resolveWithEditorEvidence.mockResolvedValueOnce({
+    legacy: {
+      kind: 'resolved',
+      resource: {
+        kind: 'file',
+        gfsUri: ordinaryUri,
+        name: 'ordinary.md',
+        bytes: 7,
+        version: 4,
+        pathCache: null,
+      },
+    },
+    editorEvidence: null,
+  })
+  bridge.gfs.resolveWithEditorEvidence.mockClear()
+  const beforeFalseAuthority = entries.map(entry => entry.value.reader.view())
+  act(() => deliver!({ type: 'changed', keys: [ordinaryKey] }))
+  await waitFor(() =>
+    expect(
+      bridge.gfs.resolveWithEditorEvidence.mock.calls.some(([uri]: [string]) => uri === ordinaryUri)
+    ).toBe(true)
+  )
+  await waitFor(() =>
+    expect(
+      capture.current!.workspaceTabs.tabs.find(tab => tab.id === 'ordinary-file-view')?.title
+    ).toBe('ordinary.md')
+  )
+  const evidenceCall = bridge.gfs.resolveWithEditorEvidence.mock.calls.find(
+    ([uri]: [string]) => uri === ordinaryUri
+  )
+  expect(evidenceCall?.[1]).toMatchObject({
+    workspaceIncarnation: workspaceId,
+    accountId: workspace.workspace.identity.accountId,
+  })
+  entries.forEach((entry, index) =>
+    expect(entry.value.reader.view()).toEqual(beforeFalseAuthority[index])
+  )
+
+  const failedUri = 'gfs://main/12121212121212121212121212121212'
+  const failedKey = `file:${failedUri}`
+  act(() =>
+    capture.current!.setWorkspaceTabs(state =>
+      openPreviewTab(state, {
+        id: 'failed-file-view',
+        gfsUri: failedUri,
+        fileKind: 'markdown',
+        byteLength: 7,
+      })
+    )
+  )
+  await waitFor(() => expect(watchSubscriptions.at(-1)).toContain(failedKey))
+  bridge.gfs.resolveWithEditorEvidence.mockResolvedValueOnce({
+    legacy: { kind: 'error', message: 'httpStatus=404' },
+    editorEvidence: null,
+  })
+  const beforeReadFailure = entries.map(entry => entry.value.reader.view())
+  act(() => deliver!({ type: 'changed', keys: [failedKey] }))
+  await waitFor(() =>
+    expect(
+      bridge.gfs.resolveWithEditorEvidence.mock.calls.some(([uri]: [string]) => uri === failedUri)
+    ).toBe(true)
+  )
+  await waitFor(() =>
+    expect(
+      capture.current!.workspaceTabs.tabs.find(tab => tab.id === 'failed-file-view')?.title
+    ).toBe('File unavailable')
+  )
+  entries.forEach((entry, index) =>
+    expect(entry.value.reader.view()).toEqual(beforeReadFailure[index])
+  )
+
+  const expiredUri = 'gfs://main/ffffffffffffffffffffffffffffffff'
+  const expiredKey = `file:${expiredUri}`
+  act(() =>
+    capture.current!.setWorkspaceTabs(state =>
+      openPreviewTab(state, {
+        id: 'expired-file-view',
+        gfsUri: expiredUri,
+        fileKind: 'markdown',
+        byteLength: 7,
+      })
+    )
+  )
+  await waitFor(() => expect(watchSubscriptions.at(-1)).toContain(expiredKey))
+  bridge.gfs.resolveWithEditorEvidence.mockClear()
+  act(() => deliver!({ type: 'changed', keys: [expiredKey] }))
+  await waitFor(() =>
+    expect(
+      bridge.gfs.resolveWithEditorEvidence.mock.calls.some(([uri]: [string]) => uri === expiredUri)
+    ).toBe(true)
+  )
+  await waitFor(() =>
+    expect(
+      capture.current!.workspaceTabs.tabs.find(tab => tab.id === 'expired-file-view')?.title
+    ).toBe('ordinary.md')
+  )
+  entries.forEach(entry => expect(entry.value.reader.view()).toEqual({ kind: 'concealed' }))
   // An unmounted App's old watch handle must not affect the retained document workspace.
   const obsoleteDeliver = deliver!
   app.unmount()
@@ -400,8 +517,11 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   render(appTree)
   await waitFor(() => expect(deliver).toBeTypeOf('function'))
   expect(deliver).not.toBe(obsoleteDeliver)
+  const beforeObsoleteExpiry = entries.map(entry => entry.value.reader.view())
   act(() => obsoleteDeliver({ type: 'sessionExpired' }))
-  entries.forEach(entry => expect(entry.value.reader.view().kind).toBe('visible'))
+  entries.forEach((entry, index) =>
+    expect(entry.value.reader.view()).toEqual(beforeObsoleteExpiry[index])
+  )
   // The legacy purge still updates the existing shared access state.
   const vm = capture.current!
   const scope = gfsSessionScope({
