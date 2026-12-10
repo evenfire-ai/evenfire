@@ -272,6 +272,13 @@ const hideTimers = vi.hoisted(() => ({
   list: [] as HideTimer[],
   /** The sync of the mounted controller (the last one created). */
   owner: 0,
+  /**
+   * Index of the first timer armed once no fault can reach a hide any more
+   * (the final head, after its faults are cleared and in-flight work drains).
+   * Only a timer armed before it may excuse a tombstone (L3): a later one is
+   * the sync failing on its own.
+   */
+  faultFreeFrom: Number.POSITIVE_INFINITY,
   clearTimer: null as null | ((handle: unknown) => void),
 }))
 vi.mock('../hiddenSessionsSync', async importOriginal => {
@@ -2585,6 +2592,8 @@ async function finalHead(real: Real) {
   // The outbox catches up in the end: no local write stays unjudged.
   catchUpOutbox(real, 'finalHead')
   await drain(real)
+  // Every injected fault met its POST by now: no later failure is expected.
+  hideTimers.faultFreeFrom = hideTimers.list.length
   real.clock.offset += PAST_EVERY_WINDOW_MS
   const activeAtHead = activeKey(real)
   // L3 holds from the triggers the run had and the timers a failed hide
@@ -2648,11 +2657,16 @@ async function fireDueHideTimers(real: Real) {
 
 /**
  * L3: with the catalog reachable, every tombstone of the user is acknowledged,
- * or the hide sync holds a timer that sends it again (a window or back-off the
- * final head has not reached); every one the catalog did not reject is hidden.
+ * or the hide sync holds a timer, armed by an injected fault, that sends it
+ * again (a window or back-off the final head has not reached); every one the
+ * catalog did not reject is hidden. A timer armed after the faults stopped
+ * excuses nothing: a retry that failed again re-arms one every time.
  */
 async function checkL3(real: Real) {
-  const armed = hideTimers.list.some(t => t.owner === hideTimers.owner && t.state === 'armed')
+  const armed = hideTimers.list.some(
+    (t, index) =>
+      index < hideTimers.faultFreeFrom && t.owner === hideTimers.owner && t.state === 'armed'
+  )
   const bound = real.clerum.boundIdentity()
   if (!bound) return
   const hidden = new Set(Object.values(real.servers).flatMap(server => server.hiddenKeys()))
@@ -2951,6 +2965,7 @@ async function setup(
 ): Promise<Real> {
   runId += 1
   hideTimers.list = []
+  hideTimers.faultFreeFrom = Number.POSITIVE_INFINITY
   probe.feeds = null
   probe.fsm = null
   // Only `Date` is faked (the store stamps with `new Date()`); timers stay real.
