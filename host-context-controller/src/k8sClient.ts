@@ -1115,9 +1115,10 @@ export class McpServerWatcher implements McpServerProvider {
     // B2: Wire the CC cache-sync flag. While it is false HostReconciler
     // creates or updates no reader RBAC or Deployment, patches no revision and
     // writes no SecretResolved condition (runtime teardown still deletes them;
-    // the reader Service and egress NetworkPolicy are reconciled regardless),
-    // and the channel-ingress and stateless lifecycle checks do not trust the
-    // CC count.
+    // the egress NetworkPolicy is still reconciled, and the reader Service is
+    // reconciled on every pass that reaches the reader block, which a pass
+    // that did not apply the Host Deployment does not), and the channel-ingress
+    // and stateless lifecycle checks do not trust the CC count.
     this.hostReconciler.setIsCommunicationChannelCacheSynced(() =>
       this.isCommunicationChannelCacheSynced()
     )
