@@ -173,7 +173,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(listedItems(dialog)).toEqual([
       [
         'git_read',
-        'git_read asks whenever file_read or shell_exec is Required. This save leaves none of them Required, so git_read calls can run without an approval card.',
+        'git_read asks whenever file_read or shell_exec is Required. This save leaves neither of them Required, so git_read calls can run without an approval card.',
       ],
       [
         'shell_exec',
@@ -226,7 +226,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       ['file_write', 'Back to Default, which never asks: calls can run without an approval card.'],
       [
         'git_read',
-        'git_read asks whenever file_read or shell_exec is Required. This save leaves none of them Required, so git_read calls can run without an approval card.',
+        'git_read asks whenever file_read or shell_exec is Required. This save leaves neither of them Required, so git_read calls can run without an approval card.',
       ],
       ['http_request', 'Set to Skip: calls can run without an approval card.'],
       [

@@ -470,8 +470,11 @@ export const LOOSENING_RULE_TEXT: Readonly<
     `${removed ? 'Required removed.' : 'Set to Skip.'} ${
       name.includes('__') ? MCP_NAME_UNKNOWN_DEFAULT_TEXT : UNKNOWN_DEFAULT_TEXT
     }`,
-  leader_required_removed: ({ name }) =>
-    `${name} asks whenever ${(NATIVE_TOOLS.find(tool => tool.name === name)?.follows ?? []).join(' or ')} is Required. This save leaves none of them Required, so ${name} calls can run without an approval card.`,
+  leader_required_removed: ({ name }) => {
+    const leaders = NATIVE_TOOLS.find(tool => tool.name === name)?.follows ?? []
+    const noneOf = leaders.length === 2 ? 'neither of them' : 'none of them'
+    return `${name} asks whenever ${leaders.join(' or ')} is Required. This save leaves ${noneOf} Required, so ${name} calls can run without an approval card.`
+  },
   policy_open_on_first_save: () =>
     'Any channel user can approve tool calls from a channel, and their sessions there can run above Manual where the channel allows it. The cluster default this replaces may have been stricter.',
 }
