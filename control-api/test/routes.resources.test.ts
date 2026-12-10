@@ -1001,16 +1001,19 @@ describe('routes/resources', () => {
 
   describe('Host approval lock while a Telegram, Slack or Teams channel is active', () => {
     const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
+    const ceilingWarning = {
+      code: 'approval_ceiling_lowered',
+      field: 'spec.approval.modeCeiling',
+      message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+    }
     const lockingApproval = {
       modeCeiling: 'manual',
       defaultPolicy: 'cli_only',
       channels: { telegram: { allowModeChange: false } },
     }
+    // The lower ceiling in lockingApproval adds no error: it is accepted with a
+    // warning (owner decision M2 on #1828), and a refused write carries none.
     const lockErrors = [
-      {
-        field: 'spec.approval.modeCeiling',
-        message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
-      },
       {
         field: 'spec.approval.defaultPolicy',
         message: `spec.approval.defaultPolicy cannot restrict approvers ${ACTIVE}`,
@@ -1174,6 +1177,69 @@ describe('routes/resources', () => {
       }
     })
 
+    it('PUT and POST hosts accept a lower ceiling and answer its warning', async () => {
+      const gateway = new MockGateway('mcp-server')
+      const app = makeApp(gateway)
+      const update = vi.spyOn(gateway, 'updateResource')
+      const create = vi.spyOn(gateway, 'createResource')
+
+      await request(app)
+        .post('/admin/hosts')
+        .send({
+          metadata: { name: 'agent-lowered' },
+          spec: { contextRef: 'c1', approval: { modeCeiling: 'auto' } },
+        })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-lowered')
+      update.mockClear()
+      const lowered = await request(app)
+        .put('/admin/hosts/agent-lowered')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(200)
+      expect(lowered.body.warnings).toEqual([ceilingWarning])
+      expect(lowered.body.spec.approval).toEqual({ modeCeiling: 'manual' })
+      expect(hostWrites(update)).toHaveLength(1)
+      const stored = (await gateway.getResource(
+        'hosts',
+        'agent-lowered',
+        config.hostsNamespace
+      )) as { spec: Record<string, unknown> }
+      expect(stored.spec.approval).toEqual({ modeCeiling: 'manual' })
+
+      // Raising the ceiling, or leaving it as stored, answers no warning.
+      for (const modeCeiling of ['manual', 'allow_all']) {
+        const answer = await request(app)
+          .put('/admin/hosts/agent-lowered')
+          .send({ spec: { contextRef: 'c1', approval: { modeCeiling } } })
+          .expect(200)
+        expect(answer.body.warnings, modeCeiling).toBeUndefined()
+        expect(answer.body.spec.approval).toEqual({ modeCeiling })
+      }
+
+      // POST: a new Host named by an already confirmed Telegram channel.
+      await confirmTelegramChannel(app, gateway, 'agent-lowered-new')
+      create.mockClear()
+      const created = await request(app)
+        .post('/admin/hosts')
+        .send({
+          metadata: { name: 'agent-lowered-new' },
+          spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+        })
+        .expect(201)
+      expect(created.body.warnings).toEqual([ceilingWarning])
+      expect(hostWrites(create)).toHaveLength(1)
+
+      // Witness: the same create on a Host with no channel answers no warning.
+      const plain = await request(app)
+        .post('/admin/hosts')
+        .send({
+          metadata: { name: 'agent-lowered-plain' },
+          spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
+        })
+        .expect(201)
+      expect(plain.body.warnings).toBeUndefined()
+    })
+
     it('a failed channel list stops the Host write', async () => {
       const gateway = new FailingChannelListGateway('mcp-server')
       const app = makeApp(gateway)
@@ -1185,17 +1251,8 @@ describe('routes/resources', () => {
       const list = vi.spyOn(gateway, 'listResource')
       const update = vi.spyOn(gateway, 'updateResource')
 
-      // Control: with a working list the same PUT is refused with 422.
-      await request(app)
-        .put('/admin/hosts/agent-list')
-        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
-        .expect(422)
-      expect(channelLists(list)).toEqual([
-        ['communicationchannels', config.communicationChannelsNamespace],
-      ])
-
-      list.mockClear()
-      update.mockClear()
+      // A lower ceiling reads the channel list to decide its warning, so a
+      // failed list stops it too.
       gateway.failChannelList = true
       const res = await request(app)
         .put('/admin/hosts/agent-list')
@@ -1210,6 +1267,19 @@ describe('routes/resources', () => {
         spec: Record<string, unknown>
       }
       expect(stored.spec.approval).toBeUndefined()
+
+      // Control: with a working list the same PUT is written, with the warning.
+      list.mockClear()
+      gateway.failChannelList = false
+      const control = await request(app)
+        .put('/admin/hosts/agent-list')
+        .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
+        .expect(200)
+      expect(control.body.warnings).toEqual([ceilingWarning])
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(update)).toHaveLength(1)
     })
 
     it('a failed channel list stops the Host create', async () => {
@@ -1224,15 +1294,6 @@ describe('routes/resources', () => {
         spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
       }
 
-      // Control: with a working list the same POST is refused with 422.
-      await request(app).post('/admin/hosts').send(createBody).expect(422)
-      expect(channelLists(list)).toEqual([
-        ['communicationchannels', config.communicationChannelsNamespace],
-      ])
-      expect(hostWrites(create)).toHaveLength(0)
-
-      list.mockClear()
-      create.mockClear()
       gateway.failChannelList = true
       const res = await request(app).post('/admin/hosts').send(createBody)
       expect(res.status).toBeGreaterThanOrEqual(500)
@@ -1243,6 +1304,16 @@ describe('routes/resources', () => {
       await expect(
         gateway.getResource('hosts', 'agent-create-list', config.hostsNamespace)
       ).rejects.toThrow('hosts/agent-create-list not found')
+
+      // Control: with a working list the same POST is written, with the warning.
+      list.mockClear()
+      gateway.failChannelList = false
+      const control = await request(app).post('/admin/hosts').send(createBody).expect(201)
+      expect(control.body.warnings).toEqual([ceilingWarning])
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(create)).toHaveLength(1)
     })
 
     it('PUT refuses an unknown spec.approval key and writes nothing', async () => {
@@ -1326,14 +1397,15 @@ describe('routes/resources', () => {
 
     // The PUT lock compares against the stored spec: re-saving a capping value
     // the Host already stores is not a change for the worse, so it is written
-    // without a channel lookup. The worse PUT in each row is the witness that
-    // the lock runs on this Host and sees the active Telegram channel.
+    // without a channel lookup and with no warning. The worse PUT in each row
+    // is the witness that the lock runs on this Host and sees the active
+    // Telegram channel: refused, or for a lower ceiling written with the warning.
     it.each([
       {
         stored: { modeCeiling: 'auto' },
         worse: { modeCeiling: 'manual' },
         field: 'spec.approval.modeCeiling',
-        message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
+        message: null,
       },
       {
         stored: {
@@ -1363,7 +1435,7 @@ describe('routes/resources', () => {
         stored: { channels: { telegram: { allowModeChange: false } } },
         worse: { modeCeiling: 'auto', channels: { telegram: { allowModeChange: false } } },
         field: 'spec.approval.modeCeiling',
-        message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
+        message: null,
       },
     ])(
       'PUT re-saves a Host that already stores a capping value while a Telegram channel is active',
@@ -1382,19 +1454,27 @@ describe('routes/resources', () => {
         const update = vi.spyOn(gateway, 'updateResource')
         const lists = vi.spyOn(gateway, 'listResource')
 
-        await request(app)
+        const resaved = await request(app)
           .put('/admin/hosts/agent-capped')
           .send({ spec: { contextRef: 'c1', approval: stored } })
           .expect(200)
+        expect(resaved.body.warnings).toBeUndefined()
         expect(hostWrites(update)).toHaveLength(1)
         expect(channelLists(lists)).toEqual([])
 
-        const refused = await request(app)
+        const answer = await request(app)
           .put('/admin/hosts/agent-capped')
           .send({ spec: { contextRef: 'c1', approval: worse } })
-          .expect(422)
-        expect(refused.body).toEqual({ errors: [{ field, message }] })
-        expect(hostWrites(update)).toHaveLength(1)
+        if (message === null) {
+          // A lower ceiling is written, with the warning.
+          expect(answer.status).toBe(200)
+          expect(answer.body.warnings).toEqual([{ ...ceilingWarning, field }])
+          expect(hostWrites(update)).toHaveLength(2)
+        } else {
+          expect(answer.status).toBe(422)
+          expect(answer.body).toEqual({ errors: [{ field, message }] })
+          expect(hostWrites(update)).toHaveLength(1)
+        }
         expect(channelLists(lists)).toEqual([
           ['communicationchannels', config.communicationChannelsNamespace],
         ])

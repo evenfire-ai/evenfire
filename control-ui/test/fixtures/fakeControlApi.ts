@@ -31,14 +31,23 @@
  *     listed in `staleModels`: one the stored spec does not reference in
  *     `spec.model`, `spec.allowedModels` or `spec.llmPolicy.fallbacks`
  *     (hostSpecValidation.ts `maybeWarnStale`; resources.ts answers
- *     `{ ...host, warnings }`).
+ *     `{ ...host, warnings }`);
+ *   - for a Host named in `activeFixedModeChannels` (one with an active
+ *     Telegram, Slack or Teams channel), the approval lock
+ *     (hostSpecValidation.ts `hostApprovalLockIssue`) runs after the model
+ *     check and before the version checks. It compares the request's
+ *     `spec.approval` with the stored one: a more restricting `defaultPolicy`,
+ *     or `allowModeChange: false` newly set for Telegram, Slack or Teams,
+ *     answers 422 field by field; otherwise a lower `modeCeiling` adds the
+ *     `approval_ceiling_lowered` warning after any stale-model warning.
  *
  * Any other request answers its `defaults` entry, or control-api's unknown-route
  * `404 { error: 'Not Found' }` (control-api/src/app.ts).
  *
  * Not modelled: the model allowlist (every model is accepted), warnings for
- * fallbacks and `allowedModels` entries, other Host validation, and pruning on
- * read. The apiserver also prunes a stored block on read when the CRD lacks a
+ * fallbacks and `allowedModels` entries, other Host validation, the
+ * CommunicationChannel read behind the approval lock (the option stands for
+ * it), and pruning on read. The apiserver also prunes a stored block on read when the CRD lacks a
  * field; the fake serves a seed as given, so a seed written under a newer CRD
  * stands for a CRD that changed between the read and the write.
  *
@@ -154,6 +163,8 @@ export type FakeControlApiOptions = {
   schedule?: (point: FakePoint, entry: FakeLogEntry) => Promise<void>
   /** Enabled models the allowlist marks stale; assigning one newly warns. */
   staleModels?: Array<{ provider: string; model: string }>
+  /** Hosts with an active Telegram, Slack or Teams channel: the approval lock applies to them. */
+  activeFixedModeChannels?: string[]
 }
 
 /** control-api's warning for a newly assigned stale model (staleModelWarning.ts). */
@@ -162,6 +173,13 @@ export type StaleModelWarning = {
   provider: string
   model: string
   field: string
+}
+
+/** control-api's warning for a lower ceiling while a fixed-mode channel is active (hostSpecValidation.ts). */
+export type ApprovalCeilingLoweredWarning = {
+  code: 'approval_ceiling_lowered'
+  field: 'spec.approval.modeCeiling'
+  message: string
 }
 
 type Answer = { status: number; body: unknown }
@@ -376,6 +394,83 @@ function staleModelWarnings(
   return [{ code: 'stale_model_assigned', provider, model, field: 'spec.model.name' }]
 }
 
+// hostSpecValidation.ts's approval lock, with its messages.
+const ACTIVE_FIXED_MODE_CHANNEL_SUFFIX =
+  'while a Telegram, Slack or Teams channel is active for this Host'
+const FIXED_MODE_CHANNEL_KEYS = ['telegram', 'slack', 'teams'] as const
+const CEILING_LOWERED_WARNING: ApprovalCeilingLoweredWarning = {
+  code: 'approval_ceiling_lowered',
+  field: 'spec.approval.modeCeiling',
+  message: `spec.approval.modeCeiling is lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+}
+
+function approvalBlockOf(spec: Record<string, unknown> | undefined) {
+  const approval = spec?.approval
+  return isRecord(approval) ? approval : undefined
+}
+
+/** Unset is allow_all (Telegram, Slack and Teams read it so); any other non-mode value is manual. */
+function ceilingRank(approval: Record<string, unknown> | undefined): number {
+  const ceiling = approval?.modeCeiling === undefined ? 'allow_all' : approval.modeCeiling
+  return ceiling === 'allow_all' ? 2 : ceiling === 'auto' ? 1 : 0
+}
+
+/** Unset and channel_users 0, designated_approvers 1, cli_only or any other value 2. */
+function approverPolicyRank(approval: Record<string, unknown> | undefined): number {
+  const policy = approval?.defaultPolicy
+  if (policy === undefined || policy === null || policy === '' || policy === 'channel_users') {
+    return 0
+  }
+  return policy === 'designated_approvers' ? 1 : 2
+}
+
+/** `allowModeChange: false`, or a present `channels` or entry that is not an object. */
+function channelSwitchOff(
+  approval: Record<string, unknown> | undefined,
+  channel: (typeof FIXED_MODE_CHANNEL_KEYS)[number]
+): boolean {
+  const channels = approval?.channels
+  if (channels === undefined) return false
+  if (!isRecord(channels)) return true
+  const entry = channels[channel]
+  if (entry === undefined) return false
+  if (!isRecord(entry)) return true
+  return entry.allowModeChange === false
+}
+
+/**
+ * hostSpecValidation.ts `hostApprovalLockIssue` for a Host with an active
+ * Telegram, Slack or Teams channel: the 422 of its refusals, or the warnings
+ * of an accepted write.
+ */
+function approvalLock(
+  incomingSpec: Record<string, unknown>,
+  storedSpec: Record<string, unknown> | undefined
+): { refusal: Answer } | { warnings: ApprovalCeilingLoweredWarning[] } {
+  const incoming = approvalBlockOf(incomingSpec)
+  const stored = approvalBlockOf(storedSpec)
+  const errors: Array<{ field: string; message: string }> = []
+  if (approverPolicyRank(incoming) > approverPolicyRank(stored)) {
+    const field = 'spec.approval.defaultPolicy'
+    errors.push({
+      field,
+      message: `${field} cannot restrict approvers ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
+    })
+  }
+  for (const channel of FIXED_MODE_CHANNEL_KEYS) {
+    if (channelSwitchOff(incoming, channel) && !channelSwitchOff(stored, channel)) {
+      const field = `spec.approval.channels.${channel}.allowModeChange`
+      errors.push({
+        field,
+        message: `${field} cannot be false ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
+      })
+    }
+  }
+  if (errors.length > 0) return { refusal: { status: 422, body: { errors } } }
+  const lowered = ceilingRank(incoming) < ceilingRank(stored)
+  return { warnings: lowered ? [{ ...CEILING_LOWERED_WARNING }] : [] }
+}
+
 function toResponse(answer: Answer): Response {
   return new Response(answer.body === undefined ? null : JSON.stringify(answer.body), {
     status: answer.status,
@@ -437,6 +532,11 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
     const issue = hostSpecIssue(body.spec)
     if (issue) return issue
     const current = hosts.get(name)
+    // The lock compares with the stored spec, or the unset one for a missing Host.
+    const lock = options.activeFixedModeChannels?.includes(name)
+      ? approvalLock(body.spec, current?.spec)
+      : { warnings: [] }
+    if ('refusal' in lock) return lock.refusal
     if (!current) return hostNotFound(name)
     const version = sentVersion(body)
     if (version !== undefined) {
@@ -444,7 +544,10 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
     } else if (options.versionRule && !sameJson(body.spec.approval, current.spec.approval)) {
       return conflict('approval_requires_version')
     }
-    const warnings = staleModelWarnings(body.spec, current.spec, options.staleModels ?? [])
+    const warnings: Array<StaleModelWarning | ApprovalCeilingLoweredWarning> = [
+      ...staleModelWarnings(body.spec, current.spec, options.staleModels ?? []),
+      ...lock.warnings,
+    ]
     const stored = wireCopy(storeSpec(name, current, body.spec))
     // control-api answers with the replace's own response. A replace that left
     // the stored spec as it was kept `metadata.generation`, so before answering,

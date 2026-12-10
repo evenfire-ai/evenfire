@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
 import { config } from '../src/config.js'
 import {
+  type HostWriteWarning,
   hasActiveFixedModeChannel,
   hostApprovalLockIssue,
 } from '../src/routes/admin/hostSpecValidation.js'
@@ -14,15 +15,17 @@ import { MockGateway } from './mockGateway.js'
 
 // While a Host has an active Telegram, Slack or Teams channel, mcp-host
 // runs those sessions at allow_all. control-api refuses a Host write that would
-// cap them again: a lower ceiling, a more restricting approver policy, or
-// allowModeChange false for one of those channels. Only a change for the worse
-// against the stored spec is a candidate, and the channel list is read once,
-// only when there is one.
+// cap them again through a more restricting approver policy or allowModeChange
+// false for one of those channels. A lower ceiling is accepted with a warning
+// (owner decision M2 on #1828): it is the kill switch. Only a change for the
+// worse against the stored spec is a candidate, and the channel list is read
+// once, only when there is one.
 
 const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
-const CEILING_ERROR = {
+const CEILING_WARNING = {
+  code: 'approval_ceiling_lowered',
   field: 'spec.approval.modeCeiling',
-  message: `spec.approval.modeCeiling cannot be lowered ${ACTIVE}`,
+  message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
 }
 const POLICY_ERROR = {
   field: 'spec.approval.defaultPolicy',
@@ -43,17 +46,30 @@ function spec(approval?: unknown): Record<string, unknown> {
   return approval === undefined ? { contextRef: 'ctx-a' } : { contextRef: 'ctx-a', approval }
 }
 
+/** The lock's answer and the warnings it pushed. */
 async function lockIssue(
   stored: Record<string, unknown> | undefined,
   incoming: Record<string, unknown>,
   lookup: (hostName: string) => Promise<boolean>
 ) {
-  return hostApprovalLockIssue({
+  const warnings: HostWriteWarning[] = []
+  const issue = await hostApprovalLockIssue({
     incoming,
     stored,
     hostName: HOST,
     hasActiveFixedModeChannel: lookup,
+    warnings,
   })
+  return { issue, warnings }
+}
+
+/** Accepted with nothing to warn of. */
+const ACCEPTED = { issue: null, warnings: [] }
+/** Accepted, with the lowered-ceiling warning. */
+const WARNED = { issue: null, warnings: [CEILING_WARNING] }
+/** Refused with these errors, and no warning. */
+function refused(...errors: unknown[]) {
+  return { issue: { errors }, warnings: [] }
 }
 
 const channelsNamespace = config.communicationChannelsNamespace
@@ -105,23 +121,23 @@ function telegramTarget(channelName: string): TelegramApprovalTarget {
 }
 
 describe('hostApprovalLockIssue', () => {
-  it('lowering the ceiling is refused while a Telegram, Slack or Teams channel is active', async () => {
-    const refused: Array<[unknown, unknown]> = [
+  it('lowering the ceiling is accepted with a warning while a Telegram, Slack or Teams channel is active', async () => {
+    const lowered: Array<[unknown, unknown]> = [
       [undefined, { modeCeiling: 'manual' }],
       [undefined, { modeCeiling: 'auto' }],
       [{ modeCeiling: 'allow_all' }, { modeCeiling: 'auto' }],
       [{ modeCeiling: 'auto' }, { modeCeiling: 'manual' }],
       [{ defaultPolicy: 'channel_users' }, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
     ]
-    for (const [stored, incoming] of refused) {
+    for (const [stored, incoming] of lowered) {
       const lookup = lookupReturning(true)
-      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual({
-        errors: [CEILING_ERROR],
-      })
+      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual(WARNED)
+      // The lookup decides whether to warn.
       expect(lookup).toHaveBeenCalledTimes(1)
       expect(lookup).toHaveBeenCalledWith(HOST)
     }
 
+    // Raising, or leaving the ceiling as stored, carries no warning.
     const accepted: Array<[unknown, unknown]> = [
       [{ modeCeiling: 'auto' }, { modeCeiling: 'auto' }], // equal
       [undefined, { modeCeiling: 'allow_all' }], // equal to the unset ceiling
@@ -133,11 +149,13 @@ describe('hostApprovalLockIssue', () => {
     ]
     for (const [stored, incoming] of accepted) {
       const lookup = lookupReturning(true)
-      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toBeNull()
+      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual(ACCEPTED)
       expect(lookup).not.toHaveBeenCalled()
     }
 
-    // R72: several candidates in one write give one error per field, in a fixed order.
+    // R72: several candidates in one write give one error per refused field, in
+    // a fixed order. The lower ceiling in the same write adds no error and,
+    // since the write is refused, no warning.
     const several = lookupReturning(true)
     await expect(
       lockIssue(
@@ -153,24 +171,19 @@ describe('hostApprovalLockIssue', () => {
         }),
         several
       )
-    ).resolves.toEqual({
-      errors: [
-        CEILING_ERROR,
-        POLICY_ERROR,
-        switchError('telegram'),
-        switchError('slack'),
-        switchError('teams'),
-      ],
-    })
+    ).resolves.toEqual(
+      refused(POLICY_ERROR, switchError('telegram'), switchError('slack'), switchError('teams'))
+    )
     expect(several).toHaveBeenCalledTimes(1)
 
     // R77: a stored approval block written past the schema is read the way
-    // mcp-host reads it, and nothing throws. A non-object approval block reads as unset, so a lower ceiling is a candidate.
+    // mcp-host reads it, and nothing throws. A non-object approval block reads
+    // as unset, so a lower ceiling is a candidate, and warns.
     for (const storedApproval of [[], null, 'x']) {
       const lookup = lookupReturning(true)
       await expect(
         lockIssue(spec(storedApproval), spec({ modeCeiling: 'manual' }), lookup)
-      ).resolves.toEqual({ errors: [CEILING_ERROR] })
+      ).resolves.toEqual(WARNED)
       expect(lookup).toHaveBeenCalledTimes(1)
     }
 
@@ -179,7 +192,7 @@ describe('hostApprovalLockIssue', () => {
       const lookup = lookupReturning(true)
       await expect(
         lockIssue(spec({ modeCeiling: storedCeiling }), spec({ modeCeiling: 'manual' }), lookup)
-      ).resolves.toBeNull()
+      ).resolves.toEqual(ACCEPTED)
       expect(lookup).not.toHaveBeenCalled()
     }
 
@@ -199,7 +212,7 @@ describe('hostApprovalLockIssue', () => {
           spec({ channels: { [channel]: { allowModeChange: false } } }),
           lookup
         )
-      ).resolves.toBeNull()
+      ).resolves.toEqual(ACCEPTED)
       expect(lookup).not.toHaveBeenCalled()
     }
   })
@@ -211,7 +224,7 @@ describe('hostApprovalLockIssue', () => {
         const stored = storedPolicy === undefined ? {} : { defaultPolicy: storedPolicy }
         await expect(
           lockIssue(spec(stored), spec({ defaultPolicy: incomingPolicy }), lookup)
-        ).resolves.toEqual({ errors: [POLICY_ERROR] })
+        ).resolves.toEqual(refused(POLICY_ERROR))
         expect(lookup).toHaveBeenCalledTimes(1)
       }
     }
@@ -238,7 +251,7 @@ describe('hostApprovalLockIssue', () => {
     ]
     for (const [stored, incoming] of accepted) {
       const lookup = lookupReturning(true)
-      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toBeNull()
+      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual(ACCEPTED)
       expect(lookup).not.toHaveBeenCalled()
     }
 
@@ -254,7 +267,7 @@ describe('hostApprovalLockIssue', () => {
           spec({ defaultPolicy: incomingPolicy, channels: designatedChannels }),
           lookup
         )
-      ).resolves.toEqual({ errors: [POLICY_ERROR] })
+      ).resolves.toEqual(refused(POLICY_ERROR))
       expect(lookup).toHaveBeenCalledTimes(1)
     }
   })
@@ -287,10 +300,10 @@ describe('hostApprovalLockIssue', () => {
         const result = await lockIssue(spec(stored), spec(incoming), lookup)
         if (refusedFrom[storedName].includes(incomingName)) {
           refusedCells += 1
-          expect(result, `${storedName} -> ${incomingName}`).toEqual({ errors: [POLICY_ERROR] })
+          expect(result, `${storedName} -> ${incomingName}`).toEqual(refused(POLICY_ERROR))
           expect(lookup).toHaveBeenCalledTimes(1)
         } else {
-          expect(result, `${storedName} -> ${incomingName}`).toBeNull()
+          expect(result, `${storedName} -> ${incomingName}`).toEqual(ACCEPTED)
           expect(lookup).not.toHaveBeenCalled()
         }
       }
@@ -315,7 +328,7 @@ describe('hostApprovalLockIssue', () => {
             spec({ channels: { [channel]: { enabled: true, allowModeChange: false } } }),
             lookup
           )
-        ).resolves.toEqual({ errors: [switchError(channel)] })
+        ).resolves.toEqual(refused(switchError(channel)))
         expect(lookup).toHaveBeenCalledTimes(1)
       }
 
@@ -327,7 +340,7 @@ describe('hostApprovalLockIssue', () => {
           spec({ channels: { [channel]: { allowModeChange: false } } }),
           resaved
         )
-      ).resolves.toBeNull()
+      ).resolves.toEqual(ACCEPTED)
       expect(resaved).not.toHaveBeenCalled()
     }
 
@@ -335,7 +348,7 @@ describe('hostApprovalLockIssue', () => {
     // Telegram candidate in the same spec variant, so the null is not the lookup's.
     const lookup = lookupReturning(true)
     const emailOff = { channels: { email: { allowModeChange: false } } }
-    await expect(lockIssue(spec(undefined), spec(emailOff), lookup)).resolves.toBeNull()
+    await expect(lockIssue(spec(undefined), spec(emailOff), lookup)).resolves.toEqual(ACCEPTED)
     expect(lookup).not.toHaveBeenCalled()
     await expect(
       lockIssue(
@@ -345,11 +358,11 @@ describe('hostApprovalLockIssue', () => {
         }),
         lookup
       )
-    ).resolves.toEqual({ errors: [switchError('telegram')] })
+    ).resolves.toEqual(refused(switchError('telegram')))
     expect(lookup).toHaveBeenCalledTimes(1)
   })
 
-  it('no active Telegram, Slack or Teams channel, no refusal', async () => {
+  it('no active Telegram, Slack or Teams channel, no refusal and no warning', async () => {
     const candidates: unknown[] = [
       { modeCeiling: 'manual' },
       { defaultPolicy: 'cli_only' },
@@ -359,7 +372,7 @@ describe('hostApprovalLockIssue', () => {
     ]
     for (const incoming of candidates) {
       const lookup = lookupReturning(false)
-      await expect(lockIssue(spec(undefined), spec(incoming), lookup)).resolves.toBeNull()
+      await expect(lockIssue(spec(undefined), spec(incoming), lookup)).resolves.toEqual(ACCEPTED)
       // The candidate was evaluated: the lookup ran and answered false.
       expect(lookup).toHaveBeenCalledTimes(1)
       expect(lookup).toHaveBeenCalledWith(HOST)
@@ -372,22 +385,49 @@ describe('hostApprovalLockIssue', () => {
         spec({ defaultPolicy: 'cli_only' }),
         raised
       )
-    ).resolves.toBeNull()
+    ).resolves.toEqual(ACCEPTED)
     expect(raised).toHaveBeenCalledTimes(1)
   })
 
   it('create uses the unset baseline', async () => {
     const lookup = lookupReturning(true)
+    const warnings: HostWriteWarning[] = []
     await expect(
       hostApprovalLockIssue({
         incoming: spec({ modeCeiling: 'auto' }),
         stored: undefined,
         hostName: HOST,
         hasActiveFixedModeChannel: lookup,
+        warnings,
       })
-    ).resolves.toEqual({ errors: [CEILING_ERROR] })
+    ).resolves.toBeNull()
+    expect(warnings).toEqual([CEILING_WARNING])
     expect(lookup).toHaveBeenCalledTimes(1)
     expect(lookup).toHaveBeenCalledWith(HOST)
+    // The other two items are still refused on create.
+    await expect(
+      lockIssue(undefined, spec({ modeCeiling: 'auto', defaultPolicy: 'cli_only' }), lookup)
+    ).resolves.toEqual(refused(POLICY_ERROR))
+  })
+
+  it('the warning goes into the sink the caller passes, beside what it holds', async () => {
+    const stale = {
+      code: 'stale_model_assigned' as const,
+      provider: 'claude',
+      model: 'claude-sonnet-4-5',
+      field: 'spec.model.name',
+    }
+    const warnings: HostWriteWarning[] = [stale]
+    await expect(
+      hostApprovalLockIssue({
+        incoming: spec({ modeCeiling: 'manual' }),
+        stored: spec({ modeCeiling: 'auto' }),
+        hostName: HOST,
+        hasActiveFixedModeChannel: lookupReturning(true),
+        warnings,
+      })
+    ).resolves.toBeNull()
+    expect(warnings).toEqual([stale, CEILING_WARNING])
   })
 
   it('no candidate, no channel list', async () => {
@@ -409,14 +449,14 @@ describe('hostApprovalLockIssue', () => {
       },
     ]
     for (const approval of unchanged) {
-      await expect(lockIssue(spec(approval), spec(approval), lookup)).resolves.toBeNull()
+      await expect(lockIssue(spec(approval), spec(approval), lookup)).resolves.toEqual(ACCEPTED)
     }
     expect(lookup).toHaveBeenCalledTimes(0)
 
     // Witness: the same spy counts a call as soon as the write has a candidate.
     await expect(
       lockIssue(spec({ modeCeiling: 'auto' }), spec({ modeCeiling: 'manual' }), lookup)
-    ).resolves.toEqual({ errors: [CEILING_ERROR] })
+    ).resolves.toEqual(WARNED)
     expect(lookup).toHaveBeenCalledTimes(1)
   })
 })

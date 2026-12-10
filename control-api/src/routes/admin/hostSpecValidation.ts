@@ -388,9 +388,11 @@ export interface HostSpecValidationContext {
    * discipline as `tolerations`: the validator only fills the sink on ACCEPT; the
    * caller returns it in the success body only after the write persists — a write
    * rejected by a later gate carries no warning. Independent of `stored`: warnings
-   * apply on both create (all assignments new) and update.
+   * apply on both create (all assignments new) and update. The sink is the
+   * route's whole `warnings` list, so it is typed as every Host write warning;
+   * this validator adds only `StaleModelWarning`s.
    */
-  warnings?: StaleModelWarning[]
+  warnings?: HostWriteWarning[]
 }
 
 // spec.lifecycle follows the facade's contract for optional spec objects,
@@ -421,9 +423,9 @@ const HostLifecycleSchema = z
  * Validate a Host spec before it reaches the K8s API.
  *
  * - `spec.approval`: modeCeiling and per-channel allowModeChange, plus the existing policy fields.
- *   Their shape only: the refusal of a change that caps an active Telegram,
- *   Slack or Teams channel is `hostApprovalLockIssue`, which the routes call
- *   after this check.
+ *   Their shape only: what a change that caps an active Telegram, Slack or
+ *   Teams channel gets (a refusal, or for a lower ceiling a warning) is
+ *   `hostApprovalLockIssue`, which the routes call after this check.
  * - `spec.lifecycle` (stateless agents): optional object carrying a boolean
  *   `stateless`; absent means disabled (the admin facade full-replaces the CR,
  *   so Control UI must echo the full spec it read).
@@ -1047,6 +1049,31 @@ const FIXED_MODE_CHANNEL_KEYS = ['telegram', 'slack', 'teams'] as const
 const ACTIVE_FIXED_MODE_CHANNEL_SUFFIX =
   'while a Telegram, Slack or Teams channel is active for this Host'
 
+export const APPROVAL_CEILING_LOWERED = 'approval_ceiling_lowered' as const
+
+/**
+ * The non-blocking warning of a Host write that lowers `spec.approval.modeCeiling`
+ * while a Telegram, Slack or Teams channel of the Host is active. The write is
+ * accepted: lowering the ceiling is the kill switch. Its sessions in those
+ * channels, which run at allow_all with no approval step, get approval cards
+ * again. Returned in the success body's `warnings` beside `StaleModelWarning`s;
+ * a client tells the two apart by `code`.
+ */
+export interface ApprovalCeilingLoweredWarning {
+  code: typeof APPROVAL_CEILING_LOWERED
+  field: 'spec.approval.modeCeiling'
+  message: string
+}
+
+/** Every warning a Host create or update can answer with, in its `warnings` list. */
+export type HostWriteWarning = StaleModelWarning | ApprovalCeilingLoweredWarning
+
+const CEILING_LOWERED_WARNING: ApprovalCeilingLoweredWarning = {
+  code: APPROVAL_CEILING_LOWERED,
+  field: 'spec.approval.modeCeiling',
+  message: `spec.approval.modeCeiling is lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+}
+
 /** The one gateway read `hasActiveFixedModeChannel` needs. */
 export interface CommunicationChannelLister {
   listResource(plural: 'communicationchannels', namespace: string): Promise<unknown[]>
@@ -1088,6 +1115,12 @@ export interface HostApprovalLockInput {
   hostName: string
   /** Called once, and only when the write makes a candidate change. */
   hasActiveFixedModeChannel: (hostName: string) => Promise<boolean>
+  /**
+   * OUTPUT sink, as `validateHostSpec`'s: receives the lowered-ceiling warning
+   * when the write is accepted. The route returns it only after the write
+   * persists.
+   */
+  warnings: HostWriteWarning[]
 }
 
 /** `spec.approval` when it is a plain object; any other value reads as unset. */
@@ -1100,9 +1133,9 @@ function approvalBlock(
 
 /**
  * Ceiling rank as mcp-host reads it for Telegram, Slack and Teams sessions, the
- * sessions this lock protects: unset is `allow_all`, and a present value that
- * is not a mode (`null` included) is `manual`. mcp-host reads an unset ceiling
- * as `manual` for every other session.
+ * sessions the lowered-ceiling warning is about: unset is `allow_all`, and a
+ * present value that is not a mode (`null` included) is `manual`. mcp-host
+ * reads an unset ceiling as `manual` for every other session.
  */
 function ceilingRank(approval: Record<string, unknown> | undefined): number {
   const ceiling = approval?.modeCeiling === undefined ? 'allow_all' : approval.modeCeiling
@@ -1149,12 +1182,20 @@ function channelSwitchOff(
 }
 
 /**
- * Refuse a Host write that lowers `spec.approval.modeCeiling`, raises
- * `defaultPolicy` to a more restricting value, or sets `allowModeChange: false`
- * for Telegram, Slack or Teams while one of the Host's Telegram, Slack or Teams
- * channels is active. mcp-host runs those sessions at `allow_all`; each of these changes
- * would cap them. Only a change for the worse against `stored` is a candidate,
- * so a Host that already stores such a value re-saves unchanged. With no
+ * While one of the Host's Telegram, Slack or Teams channels is active, refuse
+ * a Host write that raises `defaultPolicy` to a more restricting value or sets
+ * `allowModeChange: false` for Telegram, Slack or Teams, and warn on one that
+ * lowers `spec.approval.modeCeiling`. mcp-host runs those sessions at
+ * `allow_all`, and each of these changes would cap them.
+ *
+ * A lower ceiling is accepted (owner decision M2 on #1828): it is the kill
+ * switch, and Control UI's "Set to Manual now" writes it. It pushes one
+ * `ApprovalCeilingLoweredWarning` into `input.warnings`, and only when the
+ * write is not refused. A write that also trips a refusal answers the
+ * refusals alone.
+ *
+ * Only a change for the worse against `stored` is a candidate, so a Host that
+ * already stores such a value re-saves unchanged, with no warning. With no
  * candidate the channel list is not read.
  */
 export async function hostApprovalLockIssue(
@@ -1164,13 +1205,7 @@ export async function hostApprovalLockIssue(
   const stored = approvalBlock(input.stored)
   const errors: Array<{ field: string; message: string }> = []
 
-  if (ceilingRank(incoming) < ceilingRank(stored)) {
-    const field = 'spec.approval.modeCeiling'
-    errors.push({
-      field,
-      message: `${field} cannot be lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
-    })
-  }
+  const ceilingLowered = ceilingRank(incoming) < ceilingRank(stored)
   if (approverPolicyRank(incoming) > approverPolicyRank(stored)) {
     const field = 'spec.approval.defaultPolicy'
     errors.push({
@@ -1188,7 +1223,9 @@ export async function hostApprovalLockIssue(
     }
   }
 
-  if (errors.length === 0) return null
+  if (errors.length === 0 && !ceilingLowered) return null
   if (!(await input.hasActiveFixedModeChannel(input.hostName))) return null
-  return { errors }
+  if (errors.length > 0) return { errors }
+  input.warnings.push({ ...CEILING_LOWERED_WARNING })
+  return null
 }

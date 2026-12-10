@@ -47,6 +47,7 @@ import {
 import { enumerateHostModelReferences } from './hostModelReferences.js'
 import { validateHostSecretRef } from './hostSecrets.js'
 import {
+  type HostWriteWarning,
   createHostValidationDeps,
   hasActiveFixedModeChannel,
   hostApprovalLockIssue,
@@ -57,7 +58,6 @@ import {
   emitHostSpecIncoherenceTolerated,
 } from './hostWriteGateAudit.js'
 import { collectResourceSpecFieldIssues, validateResourceName } from './resourceFieldValidation.js'
-import type { StaleModelWarning } from './staleModelWarning.js'
 
 export const adminResourcesLogger = rootLogger.child({ module: 'admin-resources' })
 const log = adminResourcesLogger
@@ -634,10 +634,10 @@ export function createAdminResourcesRouter(
         }
         credentials?: Record<string, string>
       }
-      // Fase 6 soft-quarantine warnings granted during Host validation, returned
-      // in the 201 body only after the CR persists (below). Empty for every
-      // non-host create.
-      const hostWarnings: StaleModelWarning[] = []
+      // Fase 6 soft-quarantine warnings granted during Host validation, and the
+      // approval lock's lowered-ceiling warning, returned in the 201 body only
+      // after the CR persists (below). Empty for every non-host create.
+      const hostWarnings: HostWriteWarning[] = []
 
       // FIX-A1: validate metadata.name (RFC1123) for ALL plurals BEFORE any spec
       // validation or side effect (e.g. CC credentials Secret creation). An
@@ -813,15 +813,17 @@ export function createAdminResourcesRouter(
             // (spec issue → secretRef issue) is byte-identical to before.
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            // Telegram, Slack and Teams sessions run at allow_all: refuse a spec
-            // that would cap them while one of those channels is active. Create
-            // compares with the unset spec. A failed channel list propagates.
+            // Telegram, Slack and Teams sessions run at allow_all: while one of
+            // those channels is active, refuse a spec that would cap them through
+            // the policy or a channel switch, and warn on a lower ceiling.
+            // Create compares with the unset spec. A failed channel list propagates.
             const approvalLockIssue = await hostApprovalLockIssue({
               incoming: hostSpec,
               stored: undefined,
               hostName: body.metadata.name,
               hasActiveFixedModeChannel: hostName =>
                 hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
+              warnings: hostWarnings,
             })
             if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
@@ -950,9 +952,10 @@ export function createAdminResourcesRouter(
       // Pieza D tolerations granted during Host validation, emitted only after
       // the CR persists (below). Empty for every non-host / non-tolerated write.
       const hostTolerations: HostSpecIncoherenceToleratedEvent[] = []
-      // Fase 6 soft-quarantine warnings, returned in the 200 body only after the
-      // CR persists (below). Empty for every non-host / non-stale write.
-      const hostWarnings: StaleModelWarning[] = []
+      // Fase 6 soft-quarantine warnings and the approval lock's lowered-ceiling
+      // warning, returned in the 200 body only after the CR persists (below).
+      // Empty for every non-host write and every write with nothing to warn of.
+      const hostWarnings: HostWriteWarning[] = []
 
       // N1 — the CR read by the ratchet below is the single pre-write read for
       // hosts + contexts. For CONTEXTS it is handed to updateResource
@@ -1060,13 +1063,15 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             // Same approval lock as create, against the stored spec: only a change
-            // for the worse is refused, so a Host already capped re-saves unchanged.
+            // for the worse is refused or warned of, so a Host already capped
+            // re-saves unchanged.
             const approvalLockIssue = await hostApprovalLockIssue({
               incoming: hostSpec,
               stored: storedHostSpec,
               hostName: req.params.name,
               hasActiveFixedModeChannel: hostName =>
                 hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
+              warnings: hostWarnings,
             })
             if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
             return gateway.updateResource(plural, req.params.name, body, ns, {

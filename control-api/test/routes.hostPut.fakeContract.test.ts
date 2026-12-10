@@ -266,6 +266,88 @@ const SCRIPT: Step[] = [
   },
 ]
 
+// The approval lock's script (hostSpecValidation.ts hostApprovalLockIssue),
+// run on a Host with an active Telegram channel. Its seed has an open policy,
+// so a more restricting one is a candidate, and no ceiling, which the lock
+// ranks allow_all.
+const LOCK_SEED: HarnessObject = {
+  ...SEED,
+  spec: {
+    ...(SEED.spec as Record<string, unknown>),
+    approval: { defaultPolicy: 'channel_users', channels: {} },
+  },
+}
+const ACTIVE_TELEGRAM_CHANNEL: HarnessObject = {
+  apiVersion: 'clerum.io/v1alpha1',
+  kind: 'CommunicationChannel',
+  metadata: { name: 'foo-telegram' },
+  spec: {
+    hostRef: 'foo',
+    telegram: [{ channelId: '-1001234567890', chatType: 'group', title: 'Release room' }],
+  },
+}
+const LOCK_READ = 'lock: read'
+const LOCK_LOWERED = 'lock: versioned PUT lowering the ceiling'
+const LOCK_RE_READ = 'lock: re-read'
+const LOCK_RAISED = 'lock: versioned PUT raising the ceiling'
+const LOCK_RE_READ_2 = 'lock: second re-read'
+const LOCK_POLICY = 'lock: versioned PUT restricting the policy'
+const LOCK_SWITCH_AND_CEILING = 'lock: versioned PUT lowering the ceiling and a channel switch'
+const LOCK_VERSIONLESS_LOWERED = 'lock: version-less PUT lowering the ceiling'
+
+function withApproval(answers: Answers, label: string, change: Record<string, unknown>) {
+  const spec = specOf(answers, label)
+  return {
+    metadata: { resourceVersion: versionOf(answers, label) },
+    spec: { ...spec, approval: { ...(spec.approval as Record<string, unknown>), ...change } },
+  }
+}
+
+const LOCK_SCRIPT: Step[] = [
+  { label: LOCK_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: LOCK_LOWERED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => withApproval(a, LOCK_READ, { modeCeiling: 'manual' }),
+  },
+  { label: LOCK_RE_READ, method: 'GET', path: HOST_PATH },
+  {
+    // v0.12.1 pruned the stored manual, so there this PUT leaves the spec unchanged.
+    label: LOCK_RAISED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => withApproval(a, LOCK_RE_READ, { modeCeiling: 'allow_all' }),
+  },
+  { label: LOCK_RE_READ_2, method: 'GET', path: HOST_PATH },
+  {
+    label: LOCK_POLICY,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => withApproval(a, LOCK_RE_READ_2, { defaultPolicy: 'cli_only' }),
+  },
+  {
+    label: LOCK_SWITCH_AND_CEILING,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a =>
+      withApproval(a, LOCK_RE_READ_2, {
+        modeCeiling: 'auto',
+        channels: { telegram: { allowModeChange: false } },
+      }),
+  },
+  {
+    // The lock runs before the version rule, which then refuses the write.
+    label: LOCK_VERSIONLESS_LOWERED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => {
+      const { spec } = withApproval(a, LOCK_RE_READ_2, { modeCeiling: 'manual' })
+      return { spec }
+    },
+  },
+]
+
 /** What the routes did at the apiserver and the administrative-operation service during one step. */
 type StepEffects = {
   replaces: HarnessWrite[]
@@ -293,10 +375,10 @@ function answerVersion(body: unknown): string | undefined {
   return isRecord(host.metadata) ? (host.metadata.resourceVersion as string) : undefined
 }
 
-async function runScript(side: Side): Promise<Observation[]> {
+async function runScript(side: Side, script: Step[] = SCRIPT): Promise<Observation[]> {
   const answers: Answers = {}
   const observations: Observation[] = []
-  for (const step of SCRIPT) {
+  for (const step of script) {
     const before = side.stored().metadata.resourceVersion
     const answer = await side.send(step, step.body?.(answers))
     answers[step.label] = answer
@@ -653,6 +735,82 @@ describe.each(['current', 'v0.12.1'] as const)(
       } finally {
         vi.unstubAllEnvs()
       }
+    })
+  }
+)
+
+describe.each(['current', 'v0.12.1'] as const)(
+  'fake control-api against the real Host routes while a Telegram channel is active (%s Host CRD)',
+  crd => {
+    let harness: HostRouteHarness
+    let real: Observation[] = []
+    let faked: Observation[] = []
+    const observed = (label: string): Observation => {
+      const observation = real.find(candidate => candidate.label === label)
+      if (!observation) throw new Error(`no real observation for "${label}"`)
+      return observation
+    }
+
+    beforeAll(async () => {
+      harness = buildHostRouteHarness({ crd, allowedModels: ALLOWED_MODELS })
+      harness.store.seed('hosts', LOCK_SEED)
+      harness.store.seed('communicationchannels', ACTIVE_TELEGRAM_CHANNEL)
+      const seedRead = await request(harness.app)
+        .get(HOST_PATH)
+        .set('x-correlation-id', CORRELATION_ID)
+      expect(seedRead.status).toBe(200)
+      const fake = createFakeControlApi({
+        hosts: { foo: seedRead.body as HostObject },
+        crd,
+        versionRule: true,
+        activeFixedModeChannels: ['foo'],
+      })
+      real = await runScript(realSide(harness, new Map()), LOCK_SCRIPT)
+      faked = await runScript(fakeSide(fake), LOCK_SCRIPT)
+    })
+
+    afterAll(() => harness?.dispose())
+
+    it('answers and stores as the real routes at every step of the lock script', () => {
+      expect(faked.map(observation => observation.label)).toEqual(
+        LOCK_SCRIPT.map(step => step.label)
+      )
+      for (const [index, observation] of real.entries()) {
+        expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
+      }
+    })
+
+    it('real routes: a lower ceiling is written with its warning, and the other lock items are refused', () => {
+      const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
+      const lowered = observed(LOCK_LOWERED)
+      expect(lowered.status).toBe(200)
+      expect(lowered.storedMoved).toBe(true)
+      expect((lowered.body as { warnings?: unknown }).warnings).toEqual([
+        {
+          code: 'approval_ceiling_lowered',
+          field: 'spec.approval.modeCeiling',
+          message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+        },
+      ])
+      const raised = observed(LOCK_RAISED)
+      expect(raised.status).toBe(200)
+      expect((raised.body as { warnings?: unknown }).warnings).toBeUndefined()
+      for (const label of [LOCK_POLICY, LOCK_SWITCH_AND_CEILING]) {
+        expect(observed(label).status, label).toBe(422)
+        expect(observed(label).storedMoved, label).toBe(false)
+      }
+      expect(observed(LOCK_SWITCH_AND_CEILING).body).toEqual({
+        errors: [
+          {
+            field: 'spec.approval.channels.telegram.allowModeChange',
+            message: `spec.approval.channels.telegram.allowModeChange cannot be false ${ACTIVE}`,
+          },
+        ],
+      })
+      expect(observed(LOCK_VERSIONLESS_LOWERED)).toMatchObject({
+        status: 409,
+        body: { error: 'conflict', reason: 'approval_requires_version' },
+      })
     })
   }
 )
