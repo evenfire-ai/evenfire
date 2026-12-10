@@ -408,7 +408,9 @@ async function updateTerminalNotificationDelivery(
             AND notification_deliveries.claimed_medium = $2
             -- Slack: only the channel the delivery was claimed through ($7,
             -- whose owner was checked above; NULL never matches), and only a
-            -- code-confirmed row of that channel.
+            -- code-confirmed row of that channel. The live column is checked
+            -- again here because a re-claim through another channel can land
+            -- between the owner read above and this UPDATE.
             AND ($2 <> 'slack' OR notification_deliveries.claimed_communication_channel_ref = $7::text)
             AND EXISTS (
               SELECT 1

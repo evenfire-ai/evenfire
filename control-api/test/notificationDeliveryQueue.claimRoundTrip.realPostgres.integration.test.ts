@@ -9,7 +9,10 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
-import { acknowledgeNotificationDelivery } from '../src/services/notificationDeliveryQueueService.js'
+import {
+  acknowledgeNotificationDelivery,
+  failNotificationDelivery,
+} from '../src/services/notificationDeliveryQueueService.js'
 import {
   enqueueApprovalRequestedNotification,
   enqueuePluginWorkloadSdkNotification,
@@ -967,6 +970,109 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       expect(await claimState(movedChannel)).toEqual(onChannelD)
       // Witness: the conversation of channel D acks it.
       expect((await terminal(app, 'ack', movedChannel, hostOne, onD)).status).toBe(204)
+    })
+
+    // A re-claim that lands between the terminal path's owner read of the
+    // claimed channel and its UPDATE. The owner callback runs in that window,
+    // so it performs the second Host's real-route re-claim the first time it
+    // is asked about the first channel, then answers as the first channel's
+    // owner would. Both channels hold a row of the same conversation, so only
+    // the live claimed-channel predicate can refuse the first claimant.
+    async function reclaimRace(tag: 'r35' | 'r36') {
+      const hostOne = `plugin-${tag}-host-1`
+      const hostTwo = `plugin-${tag}-host-2`
+      const app = routeApp(
+        await gatewayOwning({ [`plugin-${tag}a`]: hostOne, [`plugin-${tag}b`]: hostTwo })
+      )
+      const onA = slackAccount(`plugin-${tag}a`, `U-plugin-${tag}`)
+      const onB = slackAccount(`plugin-${tag}b`, `U-plugin-${tag}`)
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, onA)
+      await insertAccount(userId, onB)
+
+      function ownerThatLosesTheLease(id: string) {
+        const reclaims: string[][] = []
+        const state: { afterReclaim?: Awaited<ReturnType<typeof leaseState>> } = {}
+        const owns = vi.fn(async (ref: string) => {
+          if (ref === onA.communicationChannelRef && reclaims.length === 0) {
+            await makeDue(id)
+            reclaims.push(await claimedIds(app, hostTwo, onB))
+            state.afterReclaim = await leaseState(id)
+          }
+          return ref === onA.communicationChannelRef
+        })
+        return {
+          owns,
+          reclaims,
+          get afterReclaim() {
+            return state.afterReclaim
+          },
+        }
+      }
+
+      const asA = (id: string, owns: (ref: string) => Promise<boolean>) => ({
+        id,
+        medium: 'slack',
+        providerUserId: onA.providerUserId,
+        providerChannelId: onA.providerChannelId,
+        providerWorkspaceId: WORKSPACE,
+        hostRef: hostOne,
+        ownsCommunicationChannel: owns,
+      })
+
+      return { app, hostOne, hostTwo, onA, onB, userId, ownerThatLosesTheLease, asA }
+    }
+
+    it("a re-claim through another channel between the owner read and the update refuses the first claimant's ack", async () => {
+      const { app, hostOne, hostTwo, onA, onB, userId, ownerThatLosesTheLease, asA } =
+        await reclaimRace('r35')
+      const acked = await pluginDelivery(userId)
+      expect(await claimedIds(app, hostOne, onA)).toEqual([acked])
+      expect(await claimState(acked)).toMatchObject({
+        status: 'retrying',
+        attempts: 1,
+        claimedMedium: 'slack',
+        claimedRef: 'channels/plugin-r35a',
+      })
+      const a = ownerThatLosesTheLease(acked)
+
+      expect(await acknowledgeNotificationDelivery(asA(acked, a.owns))).toBe(false)
+      // The owner check passed for the first channel, and the second Host's
+      // re-claim ran inside the window and claimed this delivery.
+      expect(a.owns.mock.calls).toEqual([['channels/plugin-r35a']])
+      await expect(a.owns.mock.results[0]!.value).resolves.toBe(true)
+      expect(a.reclaims).toEqual([[acked]])
+      // The first claimant's ack wrote nothing.
+      expect(await claimState(acked)).toEqual({
+        status: 'retrying',
+        attempts: 2,
+        claimedMedium: 'slack',
+        claimedRef: 'channels/plugin-r35b',
+      })
+      // Witness: the second claimant acks it.
+      expect((await terminal(app, 'ack', acked, hostTwo, onB)).status).toBe(204)
+      expect(await claimState(acked)).toMatchObject({ status: 'sent' })
+    })
+
+    it("a re-claim through another channel between the owner read and the update refuses the first claimant's fail", async () => {
+      const { app, hostOne, hostTwo, onA, onB, userId, ownerThatLosesTheLease, asA } =
+        await reclaimRace('r36')
+      const failed = await pluginDelivery(userId)
+      expect(await claimedIds(app, hostOne, onA)).toEqual([failed])
+      const f = ownerThatLosesTheLease(failed)
+
+      expect(await failNotificationDelivery(asA(failed, f.owns))).toBe(false)
+      expect(f.owns.mock.calls).toEqual([['channels/plugin-r36a']])
+      await expect(f.owns.mock.results[0]!.value).resolves.toBe(true)
+      expect(f.reclaims).toEqual([[failed]])
+      // The lease is exactly as the second Host's claim left it: the first
+      // claimant's fail moved neither the attempts nor next_attempt_at.
+      const leaseB = await leaseState(failed)
+      expect(leaseB).toEqual(f.afterReclaim)
+      expect(leaseB).toMatchObject({ status: 'retrying', attempts: 2 })
+      // Witness: the second claimant's fail moves the lease.
+      expect((await terminal(app, 'fail', failed, hostTwo, onB)).status).toBe(204)
+      expect((await leaseState(failed)).next).toBeGreaterThan(leaseB.next)
     })
 
     it('a failed owner read of the claimed channel answers 500 and leaves the delivery claimed', async () => {
