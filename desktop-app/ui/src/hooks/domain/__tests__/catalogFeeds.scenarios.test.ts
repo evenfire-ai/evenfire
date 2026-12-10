@@ -584,6 +584,25 @@ describe('the tombstone mask', () => {
     expect(h.tombstoneCalls).toHaveLength(3)
   })
 
+  it('a tombstone listing of the previous team does not open the new team’s mask', async () => {
+    h = await createFeedsHarness({ agents: ['a'] })
+    h.server.setRows(sessions('a', 2))
+    h.holdTombstones(true)
+    await h.start(['all'])
+    const [previousListing] = h.tombstoneCalls
+
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    await h.settle()
+    previousListing!.release()
+    await h.settle()
+    expect(h.visibleKeys('all')).toEqual([])
+    expect(h.publications).toEqual([])
+
+    h.tombstoneCalls.at(-1)!.release()
+    await h.settle()
+    expect(h.visibleKeys('all')).toEqual(keysOf(sessions('a', 2)))
+  })
+
   it.each([
     ['publishes', 'release'],
     ['fails again', 'badGateway'],
