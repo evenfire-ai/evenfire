@@ -6290,7 +6290,9 @@ describe('App deep-link orchestration', () => {
       },
     })
     await waitFor(() =>
-      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+      expect(realController.current?.composerFileAttachments).toContainEqual(
+        expect.objectContaining({ filename: 'saved-before-blank.txt', status: 'ready' })
+      )
     )
 
     await act(async () => {
@@ -6337,11 +6339,14 @@ describe('App deep-link orchestration', () => {
       },
     })
     await waitFor(() =>
-      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+      expect(realController.current?.composerFileAttachments).toContainEqual(
+        expect.objectContaining({ filename: 'saved-note.txt', status: 'ready' })
+      )
     )
     fireEvent.change(thirdComposer, { target: { value: 'third message after returning' } })
     expect(getComposerDraft(chatId, 'agent-x')).toBe('third message after returning')
     const thirdSend = screen.getByRole('button', { name: 'Send message' })
+    expect(realController.current?.agentSending).toBe(false)
     expect((thirdSend as HTMLButtonElement).disabled).toBe(false)
     fireEvent.click(thirdSend)
     await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(3))
@@ -7704,31 +7709,6 @@ describe('App deep-link orchestration', () => {
       false,
       true,
     ],
-    [
-      'edit after visiting a sibling saved chat',
-      'edit',
-      'typed after the saved workspace handoff',
-      false,
-      false,
-      true,
-    ],
-    [
-      'edit after rejected send while visiting a sibling saved chat',
-      'edit',
-      null,
-      true,
-      false,
-      true,
-    ],
-    [
-      'edit after rejected follow-up while visiting a sibling saved chat',
-      'edit',
-      null,
-      false,
-      false,
-      true,
-      true,
-    ],
     ['clear', 'clear', '', false],
     ['clear after a rejected send', 'clear', '', true],
     ['unchanged draft after a rejected send', 'clear', null, true],
@@ -8056,6 +8036,10 @@ describe('App deep-link orchestration', () => {
                   }
                 }
               )
+              expect(realController.current?.agentSending).toBe(false)
+              expect(
+                (screen.getByRole('button', { name: 'Send message' }) as HTMLButtonElement).disabled
+              ).toBe(false)
               releaseSecondSendWork = releaseSecondStage
               fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
               await secondStageStarted

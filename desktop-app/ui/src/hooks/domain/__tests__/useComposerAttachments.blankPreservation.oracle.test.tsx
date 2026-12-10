@@ -255,6 +255,40 @@ describe('blank composer attachment preservation oracle', () => {
     expect(hook.result.current.composerFileAttachments[0]?.filename).toBe('owner-a.txt')
   })
 
+  it('keeps an in-flight saved-chat file read through a same-agent blank visit', async () => {
+    const hook = renderHook(
+      ({ ownerId }: { ownerId: string | null }) =>
+        useComposerAttachments({
+          ownerId,
+          acceptedDestinationAgent: 'agent-a',
+          selectedAgent: 'agent-a',
+          clearSendError: vi.fn(),
+        }),
+      { initialProps: { ownerId: null } }
+    )
+
+    act(() => {
+      hook.result.current.handleAddComposerFiles(
+        [new File(['ordinary saved chat'], 'saved-chat-in-flight.txt', { type: 'text/plain' })],
+        ''
+      )
+    })
+    expect(hook.result.current.composerFileAttachments.map(file => file.status)).toEqual([
+      'reading',
+    ])
+
+    hook.rerender({ ownerId: 'same-agent-blank' })
+    expect(hook.result.current.composerFileAttachments).toEqual([])
+    hook.rerender({ ownerId: null })
+
+    await waitFor(() =>
+      expect(hook.result.current.composerFileAttachments).toContainEqual(
+        expect.objectContaining({ filename: 'saved-chat-in-flight.txt', status: 'ready' })
+      )
+    )
+    hook.unmount()
+  })
+
   it('consumes only the exact members captured by a send', () => {
     const hook = renderHook(() =>
       useComposerAttachments({

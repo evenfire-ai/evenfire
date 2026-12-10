@@ -223,7 +223,6 @@ export function useComposerAttachments({
   const [, setAttachmentStateVersion] = useState(0)
   const attachmentStatesRef = useRef(new Map<string, ComposerAttachmentOwnerState>())
   const attachmentOrderByOwnerRef = useRef(new Map<string, number>())
-  const pendingFileReadOwnerByIdRef = useRef(new Map<string, string>())
   const activeOwnerKey = attachmentOwnerKey(ownerId)
   const activeOwnerKeyRef = useRef(activeOwnerKey)
   activeOwnerKeyRef.current = activeOwnerKey
@@ -816,22 +815,17 @@ export function useComposerAttachments({
         }
         commitComposerFiles(key, previous => [...previous, { ...base, status: 'reading' }])
         void readComposerFile(file, id).then(result => {
-          const resultOwnerKey = pendingFileReadOwnerByIdRef.current.get(id) ?? key
-          pendingFileReadOwnerByIdRef.current.delete(id)
-          if (!isOwnerKeyLive(resultOwnerKey)) return
+          if (!isOwnerKeyLive(key)) return
           // A file removed while it was read leaves neither a chip nor a notice.
-          if (!readOwnerState(resultOwnerKey).files.some(item => item.id === id)) return
+          if (!readOwnerState(key).files.some(item => item.id === id)) return
           if (result.status === 'failed') {
-            commitComposerFiles(resultOwnerKey, previous => previous.filter(item => item.id !== id))
-            updateOwnerRefusals(resultOwnerKey, previous => [
-              ...previous,
-              { id, text: result.error },
-            ])
+            commitComposerFiles(key, previous => previous.filter(item => item.id !== id))
+            updateOwnerRefusals(key, previous => [...previous, { id, text: result.error }])
             return
           }
           // The same bytes under the same name are one document: the second copy
           // leaves no chip, and the user is told why it did not appear.
-          const duplicate = readOwnerState(resultOwnerKey).files.some(
+          const duplicate = readOwnerState(key).files.some(
             item =>
               item.id !== id &&
               item.status === 'ready' &&
@@ -839,14 +833,14 @@ export function useComposerAttachments({
               item.digestHex === result.digestHex
           )
           if (duplicate) {
-            commitComposerFiles(resultOwnerKey, previous => previous.filter(item => item.id !== id))
-            updateOwnerRefusals(resultOwnerKey, previous => [
+            commitComposerFiles(key, previous => previous.filter(item => item.id !== id))
+            updateOwnerRefusals(key, previous => [
               ...previous,
               { id, text: `"${result.filename}" is already attached.` },
             ])
             return
           }
-          commitComposerFiles(resultOwnerKey, previous =>
+          commitComposerFiles(key, previous =>
             previous.map(item =>
               item.id === id ? { ...result, addedOrder: item.addedOrder } : item
             )
