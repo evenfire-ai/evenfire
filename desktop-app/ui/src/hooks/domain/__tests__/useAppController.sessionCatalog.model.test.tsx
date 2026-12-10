@@ -379,7 +379,7 @@ function useModelTable(vm: ReturnType<typeof useAppController>) {
   const feed = open && vm.sessionsTableFeed?.key === key ? vm.sessionsTableFeed : null
   useCatalogAutoPaginate(feed, feed !== null && !feed.loading && feed.rows.length < TABLE_ROWS)
   const { agentDisplayByName, agentNames } = useAgentsDataController()
-  const presentation = useSessionPresentationOf(vm.sessionUnion)
+  const presentation = useSessionPresentationOf(vm.latestChatSessions, vm.sessionUnion)
   tableProbe.agentInputs.add(`${identity(agentDisplayByName)}|${identity(agentNames)}`)
   tableProbe.sessionInputs.add(`${identity(vm.sessionUnion)}|${identity(presentation.agentLabels)}`)
   tableProbe.open = open

@@ -831,6 +831,51 @@ describe('All sessions presentation and agent selector (C10, C11) [comp]', () =>
     expect(tableRowButton(A, 'a-plan').getAttribute('aria-label')).toBe(label)
   })
 
+  it('1900-R1-M2: filtering the table by an agent does not rename a row of `all` in the sidebar; the table-only row sharing its title is the one told apart', async () => {
+    const bridge = installShellBridge()
+    installViewport(20)
+    // `all`'s first page is all A: B's sessions, one titled like A's newest,
+    // are older than 50 of A, so only B's own feed lists them.
+    const titled = (rows: SessionCatalogDbRow[]) => [
+      { ...rows[0]!, title: 'Report' },
+      ...rows.slice(1),
+    ]
+    serveCatalog(bridge, [
+      ...titled(sessionsOf(A, 'a', 60, DEC_1)),
+      ...titled(sessionsOf(B, 'b', 60, DEC_1 - 30 * DAY)),
+    ])
+    await bootApp()
+    await waitFor(() => expect(sidebarRowButton(A, 'a0001')).toBeTruthy())
+
+    const sidebarNames = () => {
+      const row = sidebarRowButton(A, 'a0001').closest<HTMLElement>(
+        '[data-testid="latest-session-row"]'
+      )!
+      return {
+        open: sidebarRowButton(A, 'a0001').getAttribute('aria-label'),
+        rename: within(row)
+          .getByRole('button', { name: /^Rename / })
+          .getAttribute('aria-label'),
+        delete: within(row)
+          .getByRole('button', { name: /^Delete / })
+          .getAttribute('aria-label'),
+        secondary: row.querySelector('.nav-latest-session__agent')?.textContent,
+      }
+    }
+    const unfiltered = {
+      open: 'Open Report',
+      rename: 'Rename Report',
+      delete: 'Delete Report',
+      secondary: A,
+    }
+    expect(sidebarNames()).toEqual(unfiltered)
+
+    await openTable(B)
+    expect(tableRows()).toContain(`${B}/b0001`)
+    expect(sidebarNames()).toEqual(unfiltered)
+    expect(tableRowButton(B, 'b0001').getAttribute('aria-label')).toBe(`Open Report (${B} · b0001)`)
+  })
+
   it('S-156: an agent named like another agent’s identifier is told apart from the start, and a page of that agent does not rename it', async () => {
     const bridge = installShellBridge()
     installViewport(20)

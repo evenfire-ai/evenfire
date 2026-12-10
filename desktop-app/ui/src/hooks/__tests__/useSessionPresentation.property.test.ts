@@ -68,7 +68,7 @@ function present(
 ) {
   const agentLabels = presentAgents(displayByName, agentNames)
   const union = sessionUnion(all, others)
-  return { agentLabels, union, sessions: presentSessions(union, agentLabels) }
+  return { agentLabels, union, sessions: presentSessions(all, union, agentLabels) }
 }
 
 describe('useSessionPresentation input — properties (C11)', () => {
@@ -107,6 +107,20 @@ describe('useSessionPresentation input — properties (C11)', () => {
           }
         }
       ),
+      runs
+    )
+  })
+
+  it('a row of `all` keeps the label `all` alone gives it, whichever other feeds are mounted', () => {
+    fc.assert(
+      fc.property(scenarioArb, ({ all, others, displayByName, agentNames }) => {
+        const { agentLabels, sessions } = present(all, others, displayByName, agentNames)
+        const allOnly = presentSessions(all, all, agentLabels)
+        for (const row of all) {
+          const key = sessionPresentationKey(row.agentRef, row.id)
+          expect(sessions[key]).toEqual(allOnly[key])
+        }
+      }),
       runs
     )
   })

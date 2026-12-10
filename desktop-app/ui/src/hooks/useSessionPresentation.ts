@@ -23,12 +23,18 @@ export function presentAgents(
   return agentDisplayLabels([...Object.keys(agentDisplayByName), ...agentNames], agentDisplayByName)
 }
 
-/** Session labels and titles, by `sessionPresentationKey`, over the session union. */
+/**
+ * Session labels and titles, by `sessionPresentationKey`, over the session
+ * union. Labels are allocated over `all` first; a row only another feed lists
+ * is labelled around them, so loading or filtering another feed never renames
+ * a row of `all`.
+ */
 export function presentSessions(
+  all: ReadonlyArray<{ agentRef: string; id: string; title: string }>,
   sessions: ReadonlyArray<{ agentRef: string; id: string; title: string }>,
   agentLabels: Record<string, string>
 ): Record<string, SessionPresentation> {
-  const labels = sessionDisplayLabels(sessions, agentLabels)
+  const labels = sessionDisplayLabels(all, agentLabels, sessions)
   return Object.fromEntries(
     sessions.map(session => {
       const key = sessionPresentationKey(session.agentRef, session.id)
@@ -41,16 +47,18 @@ export function presentSessions(
  * Presentation labels for the cross-agent session list, shared by every surface
  * that shows a session so one chat carries the same title, label and accessible
  * name everywhere. Labels are allocated over the union of the mounted feeds,
- * never a filtered subset: a filter must not change what a row is called. An
- * agent the catalog has no name for keeps its identifier.
+ * never a filtered subset, and the rows of `all` keep the labels `all` alone
+ * gives them: a filter must not change what a row is called. An agent the
+ * catalog has no name for keeps its identifier.
  */
 export function useSessionPresentation() {
-  const { sessionUnion } = useChatListContext()
-  return useSessionPresentationOf(sessionUnion)
+  const { latestChatSessions, sessionUnion } = useChatListContext()
+  return useSessionPresentationOf(latestChatSessions, sessionUnion)
 }
 
-/** `useSessionPresentation` over a given session union, for callers outside the chat-list context. */
+/** `useSessionPresentation` over given `all` rows and session union, for callers outside the chat-list context. */
 export function useSessionPresentationOf(
+  all: ReadonlyArray<{ agentRef: string; id: string; title: string }>,
   sessionUnion: ReadonlyArray<{ agentRef: string; id: string; title: string }>
 ) {
   const { agentDisplayByName, agentNames } = useAgentsDataController()
@@ -61,8 +69,8 @@ export function useSessionPresentationOf(
   )
 
   const sessionLabels = useMemo(
-    () => presentSessions(sessionUnion, agentLabels),
-    [sessionUnion, agentLabels]
+    () => presentSessions(all, sessionUnion, agentLabels),
+    [all, sessionUnion, agentLabels]
   )
 
   return { agentLabels, sessionLabels }
