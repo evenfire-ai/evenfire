@@ -21,11 +21,15 @@ vi.hoisted(() => {
  * M-CR · the channel-reader accept mark model (PR #1764, X1-X3).
  *
  * A real ChannelReader with an rpcClient fake and a Slack adapter stub whose
- * authorizations, mcp-host forward answers and downloads fc.scheduler()
- * releases in any order, so jobs, twins and repeats interleave. Hand-offs are
- * text messages, approval commands, `tool:a:` approval clicks, attachment
- * messages, workflow result clicks and invalid bodies. Rebuilds run through
- * the real restart(), held open between a start and a finish command.
+ * answers fc.scheduler() releases in any order (authorizations, mcp-host
+ * forwards, result downloads, attachment ingests, file downloads and Slack
+ * posts), so jobs, twins and repeats interleave. Hand-offs are text messages,
+ * approval commands, `tool:a:` approval clicks, attachment messages, workflow
+ * result clicks and invalid bodies. Each hand-off arrives after a macrotask,
+ * as an HTTP request does: every job is then parked on a scheduled answer or
+ * on the rebuild. Rebuilds run through the real restart(), its teardown held
+ * open between a start and a finish command; the rebuilt adapter is the same
+ * stub, able to deliver.
  *
  * The reference model predicts every answer: a hand-off is accepted iff its
  * body is valid, its Key (target, provider event id) has no live mark, its
@@ -122,6 +126,8 @@ type Model = {
   refusedWhileJobPending: number
   fillCommands: number
   fillSaturated: number
+  /** Invalid bodies sent while their Key had a live mark: still a 400 (X1 after the body check). */
+  invalidWithLiveMark: number
 }
 
 const INVALID: SlackHandoffResponse = {
@@ -234,12 +240,14 @@ class Real {
           response: 'workflow result fixture',
         }))
       }),
-      ingestChannelAttachment: vi.fn(async meta => ({
-        ok: true as const,
-        attachmentId: `att-${meta.providerAttachmentId}`,
-        fileReference: { name: meta.filename ?? 'file.bin' },
-        expiresAt: '2026-12-01T00:00:00.000Z',
-      })),
+      ingestChannelAttachment: vi.fn(meta =>
+        released(`attachment ingest ${meta.messageId}`, () => ({
+          ok: true as const,
+          attachmentId: `att-${meta.providerAttachmentId}`,
+          fileReference: { name: meta.filename ?? 'file.bin' },
+          expiresAt: '2026-12-01T00:00:00.000Z',
+        }))
+      ),
       authorizeProviderMessage: vi.fn((identity: ProviderIdentity) => {
         this.authorizeCalls.push(identity)
         const key = markKey(
@@ -267,9 +275,10 @@ class Real {
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => adapter.deliverable,
       fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async (_channelId: string, content: string, replyTo?: string) => {
+      sendMessage: vi.fn((_channelId: string, content: string, replyTo?: string) => {
         this.sent.push({ threadTs: replyTo, content })
-        return `sent-${this.sent.length}`
+        const id = `sent-${this.sent.length}`
+        return released(`slack post ${id}`, () => id)
       }),
       editMessage: vi.fn(async () => undefined),
       downloadAttachment: vi.fn(
@@ -483,6 +492,7 @@ async function deliver(model: Model, real: Real, spec: DeliverySpec): Promise<Ou
     queue.push(seq)
     model.queued.set(spec.sender, queue)
   }
+  if (outcome === 'invalid' && model.live.has(key)) model.invalidWithLiveMark += 1
   if (outcome === 'markRefused') {
     const acceptedMessages = model.deliveries.filter(
       d =>
@@ -922,6 +932,7 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
               refusedWhileJobPending: 0,
               fillCommands: 0,
               fillSaturated: 0,
+              invalidWithLiveMark: 0,
             }
             const real = new Real(s, model)
             await fc.asyncModelRun(() => ({ model, real }), commands)
@@ -939,9 +950,7 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
             coverage.clickMarkRefusals += refused.filter(d => d.label === 'resultClick').length
             const invalid = model.deliveries.filter(d => d.outcome === 'invalid')
             coverage.invalid400 += invalid.length
-            coverage.invalid400WithLiveMark += invalid.filter(d =>
-              accepted.some(a => a.seq < d.seq && a.target === d.target && a.eventId === d.eventId)
-            ).length
+            coverage.invalid400WithLiveMark += model.invalidWithLiveMark
             coverage.unavailable503 += model.deliveries.filter(
               d => d.outcome === 'unavailable'
             ).length
