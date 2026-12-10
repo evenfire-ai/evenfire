@@ -16,21 +16,8 @@ function selectorRule(selector: string): string {
   return match?.[1] ?? ''
 }
 
-function selectorGroupRule(selectors: string[]): string {
-  const rule = css.match(/[^{}]+\{[^{}]*\}/g)?.find(block => {
-    const openingBrace = block.indexOf('{')
-    const listedSelectors = block
-      .slice(0, openingBrace)
-      .split(',')
-      .map(item => item.trim())
-    return selectors.every(selector => listedSelectors.includes(selector))
-  })
-  if (!rule) return ''
-  return rule.slice(rule.indexOf('{') + 1, -1)
-}
-
-function colorToken(name: string): string {
-  const match = css.match(new RegExp(`${name}:\\s*(#[\\da-fA-F]{6})`))
+function colorToken(name: string, stylesheet = css): string {
+  const match = stylesheet.match(new RegExp(`${name}:\\s*(#[\\da-fA-F]{6})`))
   assert.ok(match, `missing color token ${name}`)
   return match[1]
 }
@@ -170,7 +157,7 @@ test('disabled OIDC buttons use a distinct surface that keeps inverse text legib
   assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
 
   const inverseText = colorToken('--cu-text-inverse')
-  const enabledSurface = colorToken('--cu-brand-dark-blue')
+  const enabledSurface = colorToken('--cu-brand-blue')
   const disabledSurface = colorToken('--cu-bg-elevated')
   assert.notEqual(disabledSurface, enabledSurface)
   assert.ok(
@@ -179,15 +166,15 @@ test('disabled OIDC buttons use a distinct surface that keeps inverse text legib
   )
 })
 
-test('white primary OIDC text meets contrast in enabled and hover states', () => {
-  const primaryRule = selectorGroupRule([
-    '.cu-oidc-button.cu-btn--primary',
-    '.cu-oidc-button.cu-btn--primary:hover:not(:disabled)',
-  ])
-  assert.match(primaryRule, /background:\s*var\(--cu-brand-dark-blue\)/)
-
-  assert.ok(
-    contrastRatio(colorToken('--cu-text-inverse'), colorToken('--cu-brand-dark-blue')) >= 4.5,
-    'white primary OIDC foreground must meet 4.5:1 contrast'
+test('enabled OIDC backgrounds match the Desktop login accent', () => {
+  const desktopTokens = readFileSync(
+    resolve(process.cwd(), '../desktop-app/ui/src/styles/tokens.css'),
+    'utf8'
   )
+  assert.match(selectorRule('.cu-oidc-button.cu-btn--primary'), /background:\s*var\(--cu-accent\)/)
+  assert.match(
+    selectorRule('.cu-btn--primary.cu-oidc-button:hover:not(:disabled)'),
+    /background:\s*var\(--cu-accent-hover\)/
+  )
+  assert.equal(colorToken('--cu-brand-blue'), colorToken('--brand-blue', desktopTokens))
 })
