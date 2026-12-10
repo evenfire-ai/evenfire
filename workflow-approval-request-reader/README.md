@@ -168,7 +168,8 @@ Neither record carries a token, a signature, a body or a Slack user or channel i
   as one. The reader does not dedupe Slack deliveries: every Slack delivery that
   passes admission is handed off, and channel-reader decides whether its event
   was already accepted. Decision callbacks (Telegram `callback_query`, Slack
-  `block_actions`) are not deduped by the reader either. All three are in-memory and best-effort: they reset on restart, so
+  `block_actions`) are not deduped by the reader either. The rate limit and the
+  Teams dedupe are in-memory and best-effort: they reset on restart, so
   downstream approval handling must stay idempotent and authorization-backed.
 - **Network**: NetworkPolicy restricts ingress on 8098 to `webhook-proxy` pods
   and the `ingress-nginx` namespace; dedicated egress policies cover mcp-host,
