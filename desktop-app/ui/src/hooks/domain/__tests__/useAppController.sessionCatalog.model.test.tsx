@@ -509,6 +509,11 @@ type Real = {
    * after the write. Key → that instant.
    */
   outboxPending: Map<string, number>
+  /**
+   * Tasks whose end the outbox has not brought to the catalog yet: until it
+   * catches up, the session still reads as running that task. Key → task.
+   */
+  outboxEndsTask: Map<string, string>
   /** The team main was bound to when each catalog request left, by `issueSeq`. */
   issuedTeamBySeq: Map<number, Team>
   /**
@@ -705,6 +710,15 @@ function onDispatch(real: Real, d: Dispatch) {
       `phase=${d.before?.phase}->${d.after?.phase} local=${entry.lastLocalAt} applied=${entry.lastAppliedSeq}`
   )
   if (event.type === 'CATALOG_SNAPSHOT') {
+    // A page still running a task this device saw end: the outbox lags (S4).
+    const lagging = real.outboxEndsTask.get(d.key.replace('::', ':'))
+    if (
+      lagging !== undefined &&
+      d.before?.phase !== 'processing' &&
+      event.activeTaskId === lagging
+    ) {
+      count('pages of an ended task the outbox lags')
+    }
     const withinGrace =
       entry.lastLocalAt !== null && event.issuedAt - entry.lastLocalAt < CATALOG_LAG_GRACE_MS
     const applicable = event.issueSeq > entry.lastAppliedSeq && !withinGrace
@@ -2152,11 +2166,17 @@ function catchUpOutbox(real: Real, by: 'command' | 'finalHead') {
   for (const [key, at] of real.outboxPending) {
     const [agent, chatId] = key.split(':') as [string, string]
     const row = serverRow(real, agent, chatId)
-    if (row && Number(row.lastActivityAt) < at) {
+    if (!row) continue
+    const serverAt = Number(row.lastActivityAt)
+    const ended = real.outboxEndsTask.get(key)
+    if (ended !== undefined && row.activeTaskId === ended) {
+      replaceRow(real, row, dbRow(agent, chatId, Math.max(serverAt, at), { title: row.title }))
+    } else if (serverAt < at) {
       replaceRow(real, row, { ...row, lastActivityAt: at })
     }
   }
   real.outboxPending.clear()
+  real.outboxEndsTask.clear()
 }
 
 class OutboxCatchUp extends Step {
@@ -2237,14 +2257,13 @@ async function rejoinOnCatalogChat(real: Real, agent: Agent, pick: number) {
   await settle()
   await storeIdle()
   if (real.clerum.chat.appendMessages.mock.calls.length === appends) return false
-  // The task's end reaches the catalog in one update: idle, with the activity
-  // of the reply. Left running, a later page would hand the ended task back.
+  // The task's end reaches the catalog in one outbox update, as a send's
+  // activity does: idle, with the activity of the reply. Until the outbox
+  // catches up, pages still list the session as running the task.
   const reply = (await real.clerum.readIndex(agent)).chats.find(c => c.id === target.chatId)
-  const running = serverRow(real, agent, target.chatId)
-  if (running) {
-    const endedAt = Math.max(at, reply ? Date.parse(reply.updatedAt) : at)
-    replaceRow(real, running, dbRow(agent, target.chatId, endedAt, { title: running.title }))
-  }
+  const key = `${agent}:${target.chatId}`
+  real.outboxPending.set(key, Math.max(at, reply ? Date.parse(reply.updatedAt) : at))
+  real.outboxEndsTask.set(key, taskId)
   count('terminal of a rejoined task')
   return true
 }
@@ -2855,6 +2874,7 @@ async function setup(
     hideRetryUntil: 0,
     indexUnscheduled: false,
     outboxPending: new Map(),
+    outboxEndsTask: new Map(),
     issuedTeamBySeq: new Map(),
     stampChoice: new Map(),
     readAtIssue: counts.readAtIssue ?? false,
@@ -3369,6 +3389,7 @@ describe('session lists — reference model (F4d2)', () => {
         'hydrated across reread (none)',
         'hydrated across reread (rejoin)',
         'outbox catch-ups',
+        'pages of an ended task the outbox lags',
       ]) {
         expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
       }
