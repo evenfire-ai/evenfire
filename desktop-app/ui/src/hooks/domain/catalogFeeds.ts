@@ -520,6 +520,13 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
         feed.pendingHead.facade = intent.facade ?? feed.pendingHead.facade
         return
       }
+      if (feed.headFailures > 0) {
+        // As in `requestHead`: after a failed head the back-off spaces non-forced
+        // heads out, facade or not. Only a cooldown that no failure set (the
+        // head's own 429) lets a kept facade go out.
+        feed.deferred = null
+        return
+      }
     }
     feed.deferred = null
     launchHead(feed, intent)

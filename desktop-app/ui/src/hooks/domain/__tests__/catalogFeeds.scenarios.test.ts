@@ -770,6 +770,33 @@ describe('rate limits and cooldown', () => {
     expect(h.publications.at(-1)?.facade?.rev).toBe(2)
   })
 
+  it('a facade kept while its feed was unmounted does not skip the back-off of a failed head', async () => {
+    h = await createFeedsHarness({ agents: ['a'] })
+    h.server.setRows(sessions('a', 2))
+    h.server.failNext(errors.badGateway)
+    const unmount = h.feeds.mountFeed('agent:a')
+    await h.start([])
+    expect(h.requests('a')).toEqual(['head'])
+    expect(h.feeds.catalogFeed('agent:a').failureRow).toBe('head')
+
+    await h.settle(10_000)
+    unmount()
+    h.feeds.requestHead('agent:a', { facade: { rev: 2 } })
+    h.feeds.mountFeed('agent:a')
+    await h.settle()
+
+    expect(h.requests('a')).toEqual(['head'])
+    expect(h.facadeSettled).toEqual([])
+    const view = h.feeds.catalogFeed('agent:a')
+    expect(view.loading).toBe(false)
+    expect(view.failureRow).toBe('head')
+
+    view.refresh({ forced: true })
+    await h.settle()
+    expect(h.requests('a')).toEqual(['head', 'head'])
+    expect(h.visibleKeys('agent:a')).toEqual(keysOf(sessions('a', 2)))
+  })
+
   it('S-149: rate limits do not stretch the outage cooldown', async () => {
     h = await createFeedsHarness({ agents: ['a'] })
     h.server.setRows(sessions('a', 2))
