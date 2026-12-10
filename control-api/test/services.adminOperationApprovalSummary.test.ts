@@ -9,6 +9,9 @@ import { rootLogger } from '../src/observability/logger.js'
 import {
   type HostApprovalChange,
   MAX_APPROVAL_CHANGE_SUMMARY_LENGTH,
+  buildApprovalChangeSummary,
+  buildHostApprovalChange,
+  logHostApprovalChange,
   serializeApprovalChangeSummary,
 } from '../src/services/hostApprovalAudit.js'
 import { ControlApiAdministrativeOperationService } from '../src/services/tracing/adminOperationService.js'
@@ -223,13 +226,12 @@ describe('the intent event of a Host request', () => {
     expect(summary).not.toMatch(/seeded-approver/)
   })
 
-  it('a non-schema approval key leaves no identity in the summary or the log line, and the real change stays', async () => {
-    const info = vi.fn()
-    vi.spyOn(rootLogger, 'child').mockReturnValue({ info } as never)
+  it('a PUT with a non-schema approval key is refused with 422 and stores no intent summary', async () => {
     const { spec, resourceVersion } = await readHost()
     const approval = spec.approval as Record<string, unknown>
+    const before = intents().length
 
-    const res = await request(harness!.app)
+    const refused = await request(harness!.app)
       .put(HOST_PATH)
       .send({
         metadata: { resourceVersion },
@@ -243,36 +245,26 @@ describe('the intent event of a Host request', () => {
         },
       })
 
-    expect(res.status).toBe(200)
-    const summary = intents()[0].input.summary!
-    // Positive partner: the real change is there.
-    expect(JSON.parse(summary).fields.modeCeiling).toEqual({ old: 'manual', new: 'allow_all' })
-    expect(summary).not.toMatch(/seeded-|approverIds/)
-    expect(info).toHaveBeenCalled()
-    expect(JSON.stringify(info.mock.calls)).toContain('allow_all')
-    expect(JSON.stringify(info.mock.calls)).not.toMatch(/seeded-|approverIds/)
-  })
+    // RV-02: spec.approval is strict, so the request never reaches the write.
+    expect(refused.status).toBe(422)
+    expect(JSON.stringify(refused.body)).toContain('spec.approval')
+    expect(intents()).toHaveLength(before)
+    expect(harness!.store.get('hosts', 'foo')?.spec?.approval).toEqual(approval)
 
-  it('unknown keys with long values do not push the real change out of the summary', async () => {
-    const { spec, resourceVersion } = await readHost()
-    const approval = spec.approval as Record<string, unknown>
-    const unknown: Record<string, string> = {}
-    for (let index = 0; index < 30; index += 1) unknown[`extra${index}`] = 'v'.repeat(128)
-
-    const res = await request(harness!.app)
+    // Positive partner: the same PUT without the unknown key stores its summary.
+    const accepted = await request(harness!.app)
       .put(HOST_PATH)
       .send({
         metadata: { resourceVersion },
-        spec: { ...spec, approval: { ...approval, modeCeiling: 'allow_all', ...unknown } },
+        spec: { ...spec, approval: { ...approval, modeCeiling: 'allow_all' } },
       })
-
-    expect(res.status).toBe(200)
-    const parsed = JSON.parse(intents()[0].input.summary!)
-    expect(parsed.truncated).toBeUndefined()
-    expect(parsed.fields.modeCeiling).toEqual({ old: 'manual', new: 'allow_all' })
-    expect(Object.keys(parsed.fields)).toEqual(['modeCeiling'])
+    expect(accepted.status).toBe(200)
+    expect(intents()).toHaveLength(before + 1)
+    expect(JSON.parse(intents()[before].input.summary!).fields.modeCeiling).toEqual({
+      old: 'manual',
+      new: 'allow_all',
+    })
   })
-
   it('an empty approval block that appears is logged and summarized, and one that goes is too', async () => {
     const info = vi.fn()
     vi.spyOn(rootLogger, 'child').mockReturnValue({ info } as never)
@@ -344,6 +336,62 @@ describe('the intent event of a Host request', () => {
     const parsed = JSON.parse(create!.input.summary!) as HostApprovalChange
     expect(parsed.inheritedBefore).toBe(true)
     expect(parsed.fields.modeCeiling).toEqual({ old: null, new: 'auto' })
+  })
+})
+
+describe('unknown approval keys in the audit builders', () => {
+  // A Host write through the routes refuses them (RV-02, above). The builders
+  // still read any block, a direct write to the CR included, so these pin
+  // that an unknown key never reaches the summary or the log line.
+  const BEFORE = SEED.spec!.approval as Record<string, unknown>
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  it('a non-schema approval key leaves no identity in the summary or the log line, and the real change stays', () => {
+    const after = {
+      ...BEFORE,
+      modeCeiling: 'allow_all',
+      approverIds: ['seeded-one@example.invalid', 'seeded-two@example.invalid'],
+    }
+
+    const summary = buildApprovalChangeSummary({ before: BEFORE, after, host: 'foo' })!
+    // Positive partner: the real change is there.
+    expect(JSON.parse(summary).fields.modeCeiling).toEqual({ old: 'manual', new: 'allow_all' })
+    expect(summary).not.toMatch(/seeded-|approverIds/)
+
+    const info = vi.fn()
+    vi.spyOn(rootLogger, 'child').mockReturnValue({ info } as never)
+    const change = buildHostApprovalChange({ before: BEFORE, after })!
+    logHostApprovalChange({
+      change,
+      host: 'foo',
+      namespace: 'hosts',
+      operatorSub: null,
+      operationId: null,
+      via: 'host_put',
+    })
+    expect(info).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(info.mock.calls)).toContain('allow_all')
+    expect(JSON.stringify(info.mock.calls)).not.toMatch(/seeded-|approverIds/)
+  })
+
+  it('unknown keys with long values do not push the real change out of the summary', () => {
+    const unknown: Record<string, string> = {}
+    for (let index = 0; index < 30; index += 1) unknown[`extra${index}`] = 'v'.repeat(128)
+
+    const summary = buildApprovalChangeSummary({
+      before: BEFORE,
+      after: { ...BEFORE, modeCeiling: 'allow_all', ...unknown },
+      host: 'foo',
+    })!
+
+    const parsed = JSON.parse(summary)
+    expect(parsed.truncated).toBeUndefined()
+    expect(parsed.fields.modeCeiling).toEqual({ old: 'manual', new: 'allow_all' })
+    expect(Object.keys(parsed.fields)).toEqual(['modeCeiling'])
+    expect(summary).not.toMatch(/extra\d|vvvv/)
   })
 })
 
