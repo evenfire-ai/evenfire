@@ -1042,7 +1042,15 @@ export async function claimNotificationDeliveries(params: {
          UPDATE notification_deliveries nd
             SET status = 'retrying',
                 attempts = nd.attempts + 1,
-                next_attempt_at = NOW() + INTERVAL '30 seconds'
+                next_attempt_at = NOW() + INTERVAL '30 seconds',
+                -- Record what this claim claimed through: ack and fail accept
+                -- only that medium, and for a Slack plugin delivery only that
+                -- CommunicationChannel. A re-claim overwrites both together.
+                claimed_medium = $1::text,
+                claimed_communication_channel_ref = CASE
+                  WHEN $1 = 'slack' AND nd.event_type = 'plugin_workload_sdk.notification' THEN $6::text
+                  ELSE NULL
+                END
            FROM locked c
           WHERE nd.id = c.id
       RETURNING nd.id,

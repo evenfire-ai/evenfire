@@ -44,6 +44,8 @@ export async function acknowledgeNotificationDelivery(
   // desktop ACK path (notificationAckService sets delivered_medium = 'desktop')
   // and applies to every channel delivery (approvals + SDK) for uniform medium
   // attribution — the column is nullable TEXT with no CHECK, so this is additive.
+  // A plugin SDK delivery is acked (and failed) only through the medium its
+  // claim recorded in claimed_medium (see updateTerminalNotificationDelivery).
   const result = await updateTerminalNotificationDelivery(
     params,
     "status = 'sent', delivered_medium = $2",
@@ -381,6 +383,10 @@ async function updateTerminalNotificationDelivery(
           )
           OR (
             event_type = 'plugin_workload_sdk.notification'
+            -- Only the medium the delivery was claimed through: a NULL (never
+            -- claimed, or claimed by an image that did not record it) never
+            -- equals, so such a delivery answers 404 and is claimed again.
+            AND notification_deliveries.claimed_medium = $2
             AND EXISTS (
               SELECT 1
                 FROM workflow_approval_medium_accounts wama

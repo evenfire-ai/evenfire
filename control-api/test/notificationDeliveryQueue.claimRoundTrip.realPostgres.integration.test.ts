@@ -1,14 +1,18 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import express from 'express'
-import { randomBytes } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { Pool } from 'pg'
 import request from 'supertest'
+import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
-import { enqueueApprovalRequestedNotification } from '../src/services/notificationEmitter.js'
+import {
+  enqueueApprovalRequestedNotification,
+  enqueuePluginWorkloadSdkNotification,
+} from '../src/services/notificationEmitter.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
@@ -430,5 +434,348 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
         expect.soft({ label, moved: after.next > claimedRow.next }).toEqual({ label, moved: true })
       }
     }
+  })
+
+  // Plugin SDK deliveries (plugin_workload_sdk.notification): the claim records
+  // the medium it claimed through (claimed_medium) and, for Slack, the
+  // CommunicationChannel (claimed_communication_channel_ref); ack and fail
+  // accept only the recorded medium.
+  describe('plugin SDK deliveries: ack and fail follow the claim', () => {
+    const PLUGIN_HOST = 'plugin-host'
+    const WORKSPACE = 'T123'
+    let previousDesktopFirst: boolean
+
+    beforeAll(() => {
+      // Desktop-first holds a plugin notification for the desktop grace window
+      // (notificationEmitter.ts next_attempt_at); with it off the delivery is
+      // claimable at once, as after the grace window ends.
+      previousDesktopFirst = config.notificationsDesktopFirstEnabled
+      config.notificationsDesktopFirstEnabled = false
+    })
+
+    afterAll(() => {
+      config.notificationsDesktopFirstEnabled = previousDesktopFirst
+    })
+
+    type Account = {
+      medium: 'slack' | 'telegram' | 'teams'
+      providerUserId: string
+      providerChannelId: string
+      providerWorkspaceId: string | null
+      communicationChannelRef: string | null
+    }
+
+    const slackAccount = (channelName: string, providerUserId: string): Account => ({
+      medium: 'slack',
+      providerUserId,
+      providerChannelId: `D-${providerUserId}`,
+      providerWorkspaceId: WORKSPACE,
+      communicationChannelRef: `channels/${channelName}`,
+    })
+    const telegramAccount = (chatId: string): Account => ({
+      medium: 'telegram',
+      providerUserId: chatId,
+      providerChannelId: chatId,
+      providerWorkspaceId: null,
+      communicationChannelRef: null,
+    })
+    const teamsAccount = (tenant: string, conversation: string): Account => ({
+      medium: 'teams',
+      providerUserId: `aad-${tenant}`,
+      providerChannelId: conversation,
+      providerWorkspaceId: tenant,
+      communicationChannelRef: null,
+    })
+
+    const tokenFor = (hostRef: string) =>
+      issueMcpHostControlJwt(SANDBOX_NS, 'source-recipe', [hostRef], {
+        scopes: ['workflow:approval:resolve'],
+      }).token
+
+    /** A gateway holding `channels/<name>` CommunicationChannels owned by the given Hosts. */
+    async function gatewayOwning(owners: Record<string, string>): Promise<MockGateway> {
+      const gateway = new MockGateway()
+      for (const [name, hostRef] of Object.entries(owners)) {
+        await gateway.createResource(
+          'communicationchannels',
+          { metadata: { name }, spec: { hostRef } },
+          'channels'
+        )
+      }
+      return gateway
+    }
+
+    /** A user opted in to the channel fallback, with a stored preferred medium. */
+    async function pluginUser(preferredMedium: Account['medium'] | null): Promise<string> {
+      const user = await pool.query<{ id: string }>(
+        `INSERT INTO users (email) VALUES ($1) RETURNING id`,
+        [`plugin-${randomBytes(4).toString('hex')}@fixture.example.test`]
+      )
+      const userId = user.rows[0].id
+      await pool.query(
+        `INSERT INTO user_notification_preferences
+           (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled)
+         VALUES ($1::uuid, $2, NULL, true)`,
+        [userId, preferredMedium]
+      )
+      return userId
+    }
+
+    async function preferMedium(userId: string, medium: Account['medium']): Promise<void> {
+      await pool.query(
+        `UPDATE user_notification_preferences SET preferred_medium = $2 WHERE user_id = $1::uuid`,
+        [userId, medium]
+      )
+    }
+
+    /** One active, code-confirmed (not projected) account row. */
+    async function insertAccount(userId: string, account: Account): Promise<void> {
+      await pool.query(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+            communication_channel_ref, verified_at)
+         VALUES ($1, $2, $3, $4, $5, $6, now())`,
+        [
+          userId,
+          account.medium,
+          account.providerUserId,
+          account.providerWorkspaceId,
+          account.providerChannelId,
+          account.communicationChannelRef,
+        ]
+      )
+    }
+
+    /** The real producer (enqueuePluginWorkloadSdkNotification) writes the delivery. */
+    async function pluginDelivery(userId: string): Promise<string> {
+      const notificationId = randomUUID()
+      await enqueuePluginWorkloadSdkNotification(pool as unknown as DbClient, {
+        notificationId,
+        recipeNamespace: SANDBOX_NS,
+        recipeName: 'recipe',
+        callerRef: `${SANDBOX_NS}/recipe`,
+        eventType: 'recipe.notice',
+        userRef: userId,
+        title: 'Fixture notice',
+        body: 'Fixture body',
+      })
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT id FROM notification_deliveries WHERE dedupe_key = $1`,
+        [`${notificationId}:plugin_workload_sdk.notification`]
+      )
+      expect(rows).toHaveLength(1)
+      return rows[0].id
+    }
+
+    /** One claim through the real route, polling the account's channel or conversation. */
+    async function claimedIds(
+      app: express.Express,
+      hostRef: string,
+      account: Account
+    ): Promise<string[]> {
+      const query: Record<string, string> = { medium: account.medium, limit: '10' }
+      if (account.medium === 'slack') {
+        query.communicationChannelRef = account.communicationChannelRef!
+        query.providerWorkspaceId = WORKSPACE
+      } else {
+        query.providerChannelId = account.providerChannelId
+        if (account.providerWorkspaceId) query.providerWorkspaceId = account.providerWorkspaceId
+      }
+      const response = await request(app)
+        .get('/api/v1/workflow-approval-notifications/deliveries')
+        .query(query)
+        .set('Authorization', `Bearer ${tokenFor(hostRef)}`)
+      expect(response.status).toBe(200)
+      return (response.body.deliveries as Array<{ id: string }>).map(row => row.id).sort()
+    }
+
+    /** Ack or fail through the real route with the account's provider values. */
+    function terminal(
+      app: express.Express,
+      action: 'ack' | 'fail',
+      id: string,
+      hostRef: string,
+      account: Account
+    ) {
+      return request(app)
+        .post(`/api/v1/workflow-approval-notifications/deliveries/${id}/${action}`)
+        .set('Authorization', `Bearer ${tokenFor(hostRef)}`)
+        .send({
+          medium: account.medium,
+          providerUserId: account.providerUserId,
+          providerChannelId: account.providerChannelId,
+          providerWorkspaceId: account.providerWorkspaceId,
+        })
+    }
+
+    async function claimState(id: string) {
+      const { rows } = await pool.query<{
+        status: string
+        attempts: number
+        claimedMedium: string | null
+        claimedRef: string | null
+      }>(
+        `SELECT status, attempts, claimed_medium AS "claimedMedium",
+                claimed_communication_channel_ref AS "claimedRef"
+           FROM notification_deliveries WHERE id = $1`,
+        [id]
+      )
+      return rows[0]
+    }
+
+    /** Moves the lease of a claimed delivery to the past, so the next poll claims it again. */
+    async function makeDue(id: string): Promise<void> {
+      await pool.query(
+        `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 second' WHERE id = $1`,
+        [id]
+      )
+    }
+
+    it('Telegram and Teams deliveries record their medium and are acked and failed through it', async () => {
+      const app = routeApp(await gatewayOwning({}))
+      const accounts = [
+        telegramAccount('7300010'),
+        teamsAccount('tenant-plugin-10', '19:plugin-10@thread.tacv2'),
+      ]
+      for (const account of accounts) {
+        const userId = await pluginUser(null)
+        await insertAccount(userId, account)
+        const acked = await pluginDelivery(userId)
+        const failed = await pluginDelivery(userId)
+
+        expect(await claimedIds(app, PLUGIN_HOST, account)).toEqual([acked, failed].sort())
+        for (const id of [acked, failed]) {
+          expect({ medium: account.medium, row: await claimState(id) }).toEqual({
+            medium: account.medium,
+            row: {
+              status: 'retrying',
+              attempts: 1,
+              claimedMedium: account.medium,
+              claimedRef: null,
+            },
+          })
+        }
+        expect((await terminal(app, 'ack', acked, PLUGIN_HOST, account)).status).toBe(204)
+        expect((await terminal(app, 'fail', failed, PLUGIN_HOST, account)).status).toBe(204)
+        expect(await claimState(acked)).toMatchObject({ status: 'sent' })
+        expect(await claimState(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
+      }
+    })
+
+    it('a delivery claimed through Slack is refused through Telegram, even with a matching Telegram row', async () => {
+      const slack = slackAccount('plugin-r30', 'U-plugin-r30')
+      const telegram = telegramAccount('7300030')
+      const app = routeApp(await gatewayOwning({ 'plugin-r30': PLUGIN_HOST }))
+      // Both rows are active: the stored preference makes the poll claim through Slack.
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, slack)
+      await insertAccount(userId, telegram)
+      const delivery = await pluginDelivery(userId)
+
+      expect(await claimedIds(app, PLUGIN_HOST, slack)).toEqual([delivery])
+      const claimed = await claimState(delivery)
+      for (const action of ['ack', 'fail'] as const) {
+        const refused = await terminal(app, action, delivery, PLUGIN_HOST, telegram)
+        expect({ action, status: refused.status }).toEqual({ action, status: 404 })
+        expect(await claimState(delivery)).toEqual(claimed)
+      }
+      expect(claimed).toEqual({
+        status: 'retrying',
+        attempts: 1,
+        claimedMedium: 'slack',
+        claimedRef: 'channels/plugin-r30',
+      })
+
+      // Witness: the same delivery is acked through the medium it was claimed through.
+      expect((await terminal(app, 'ack', delivery, PLUGIN_HOST, slack)).status).toBe(204)
+      expect(await claimState(delivery)).toMatchObject({ status: 'sent' })
+    })
+
+    it('a delivery never claimed, or claimed with no recorded medium, is refused through every medium', async () => {
+      const slack = slackAccount('plugin-r31', 'U-plugin-r31')
+      const telegram = telegramAccount('7300031')
+      const app = routeApp(await gatewayOwning({ 'plugin-r31': PLUGIN_HOST }))
+      const userId = await pluginUser('telegram')
+      await insertAccount(userId, slack)
+      await insertAccount(userId, telegram)
+      const queued = await pluginDelivery(userId)
+      // A claim that recorded no medium: the previous image's claim UPDATE
+      // sets status, attempts and the lease only.
+      const unrecorded = await pluginDelivery(userId)
+      await pool.query(
+        `UPDATE notification_deliveries
+            SET status = 'retrying', attempts = 1, next_attempt_at = now() + INTERVAL '30 seconds'
+          WHERE id = $1`,
+        [unrecorded]
+      )
+      const before = { queued: await claimState(queued), unrecorded: await claimState(unrecorded) }
+      expect(before).toEqual({
+        queued: { status: 'queued', attempts: 0, claimedMedium: null, claimedRef: null },
+        unrecorded: { status: 'retrying', attempts: 1, claimedMedium: null, claimedRef: null },
+      })
+
+      for (const [label, id] of [
+        ['never claimed', queued],
+        ['no recorded medium', unrecorded],
+      ] as const) {
+        for (const account of [telegram, slack]) {
+          for (const action of ['ack', 'fail'] as const) {
+            const refused = await terminal(app, action, id, PLUGIN_HOST, account)
+            expect({ label, medium: account.medium, action, status: refused.status }).toEqual({
+              label,
+              medium: account.medium,
+              action,
+              status: 404,
+            })
+          }
+        }
+      }
+      expect({
+        queued: await claimState(queued),
+        unrecorded: await claimState(unrecorded),
+      }).toEqual(before)
+
+      // Witness: once claimed through Telegram, both deliveries are acked through it.
+      await makeDue(unrecorded)
+      expect(await claimedIds(app, PLUGIN_HOST, telegram)).toEqual([queued, unrecorded].sort())
+      for (const id of [queued, unrecorded]) {
+        expect((await terminal(app, 'ack', id, PLUGIN_HOST, telegram)).status).toBe(204)
+      }
+    })
+
+    it('a re-claim through Telegram records Telegram and clears the channel; the first Slack claimant is refused', async () => {
+      const slack = slackAccount('plugin-r34', 'U-plugin-r34')
+      const telegram = telegramAccount('7300034')
+      const app = routeApp(await gatewayOwning({ 'plugin-r34': PLUGIN_HOST }))
+      const userId = await pluginUser('slack')
+      await insertAccount(userId, slack)
+      await insertAccount(userId, telegram)
+      const delivery = await pluginDelivery(userId)
+
+      expect(await claimedIds(app, PLUGIN_HOST, slack)).toEqual([delivery])
+      expect(await claimState(delivery)).toMatchObject({
+        claimedMedium: 'slack',
+        claimedRef: 'channels/plugin-r34',
+      })
+
+      await preferMedium(userId, 'telegram')
+      await makeDue(delivery)
+      expect(await claimedIds(app, PLUGIN_HOST, telegram)).toEqual([delivery])
+      const reclaimed = await claimState(delivery)
+      expect(reclaimed).toEqual({
+        status: 'retrying',
+        attempts: 2,
+        claimedMedium: 'telegram',
+        claimedRef: null,
+      })
+
+      const refused = await terminal(app, 'ack', delivery, PLUGIN_HOST, slack)
+      expect(refused.status).toBe(404)
+      expect(await claimState(delivery)).toEqual(reclaimed)
+
+      // Witness: the Telegram claimant acks the same delivery.
+      expect((await terminal(app, 'ack', delivery, PLUGIN_HOST, telegram)).status).toBe(204)
+      expect(await claimState(delivery)).toMatchObject({ status: 'sent' })
+    })
   })
 })

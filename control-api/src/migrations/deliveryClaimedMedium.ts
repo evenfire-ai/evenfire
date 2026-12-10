@@ -12,10 +12,11 @@ export const DELIVERY_CLAIMED_MEDIUM_MIGRATION = '0164_delivery_claimed_medium'
  *   CommunicationChannel ref of that call when it was a Slack claim of a
  *   `plugin_workload_sdk.notification` delivery, else NULL.
  *
- * Neither column is backfilled. A delivery claimed by the previous image keeps
- * both NULL, so its ack or fail answers 404 and it is claimed again after the
- * lease (one duplicate send per delivery claimed in the ~30 seconds before the
- * deploy).
+ * Neither column is backfilled. A plugin delivery claimed by the previous image
+ * before the deploy keeps both NULL, so its ack or fail answers 404 and it is
+ * claimed again after the lease (one duplicate send per plugin delivery claimed
+ * in the ~30 seconds before the deploy). The ack and fail of an approval
+ * delivery do not depend on either column.
  *
  * The `disabled_reason` CHECK of `external_channel_identities` is declared
  * inline on the column in 0163, so PostgreSQL names it

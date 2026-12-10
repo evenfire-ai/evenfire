@@ -702,6 +702,21 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       providerWorkspaceId: string
     }>
     expect(claimed.map(row => row.id).sort()).toEqual([acked, failed].sort())
+    // The claim records the medium of an approval delivery and no channel: the
+    // claimed channel is recorded only for a Slack plugin delivery.
+    const recorded = await pool.query<{
+      id: string
+      claimedMedium: string | null
+      claimedRef: string | null
+    }>(
+      `SELECT id, claimed_medium AS "claimedMedium",
+              claimed_communication_channel_ref AS "claimedRef"
+         FROM notification_deliveries WHERE id = ANY($1::uuid[]) ORDER BY id`,
+      [[acked, failed]]
+    )
+    expect(recorded.rows).toEqual(
+      [acked, failed].sort().map(id => ({ id, claimedMedium: 'slack', claimedRef: null }))
+    )
     const byId = new Map(claimed.map(row => [row.id, row]))
     const fields = (id: string) => {
       const row = byId.get(id)!
