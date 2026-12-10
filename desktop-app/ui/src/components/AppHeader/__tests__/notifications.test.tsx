@@ -140,80 +140,178 @@ describe('AppHeader notification tray presentation', () => {
     vi.unstubAllGlobals()
   })
 
-  it('keeps loading and empty content at the same minimum height and lets longer content scroll', async () => {
+  it('keeps real tray loading and empty heights stable and top-aligns populated overlay and drawer lists', async () => {
+    let settleRefresh: () => void = () => undefined
+    notificationMocks.refresh.mockImplementationOnce(
+      () =>
+        new Promise<void>(resolve => {
+          settleRefresh = resolve
+        })
+    )
+
+    const { rerender } = render(<AppHeader />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
+    await screen.findByRole('status', { name: 'Loading notifications and approvals' })
+
     const browser = await chromium.launch()
     try {
-      const page = await browser.newPage({ viewport: { width: 720, height: 900 } })
-      await page.setContent(`<!doctype html>
-        <div class="notification-menu" style="width: 600px; max-height: 150px">
-          <div class="notification-menu-body">
-            <div class="notification-menu-loading"><span class="notification-inline-spinner"></span></div>
-          </div>
-        </div>`)
-      await page.addStyleTag({
-        content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
-      })
-      await page.addStyleTag({
-        content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
-      })
+      const page = await browser.newPage({ viewport: { width: 720, height: 480 } })
+      const installTray = async (tray: HTMLElement) => {
+        await page.setContent(
+          `<!doctype html><div id="tray-host" style="position:absolute;top:10px;right:10px">${tray.outerHTML}</div>`
+        )
+        await page.addStyleTag({
+          content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
+        })
+        await page.addStyleTag({
+          content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
+        })
+        await page.addStyleTag({ content: '* { transition: none !important; }' })
+      }
 
+      await installTray(screen.getByRole('dialog', { name: 'Notifications and approvals' }))
       const loading = await page.locator('.notification-menu-body').evaluate(element => {
         const body = element as HTMLElement
         const child = body.firstElementChild as HTMLElement
         return {
-          height: body.getBoundingClientRect().height,
-          contentHeight: child.getBoundingClientRect().height,
-          centered:
-            Math.abs(
-              child.getBoundingClientRect().top +
-                child.getBoundingClientRect().height / 2 -
-                (body.getBoundingClientRect().top + body.getBoundingClientRect().height / 2)
-            ) < 1,
+          bodyHeight: body.getBoundingClientRect().height,
+          minHeight: getComputedStyle(body).minHeight,
+          childTop: child.getBoundingClientRect().top,
+          bodyTop: body.getBoundingClientRect().top,
+          childHeight: child.getBoundingClientRect().height,
+          bodyCenter: body.getBoundingClientRect().top + body.getBoundingClientRect().height / 2,
+          childCenter: child.getBoundingClientRect().top + child.getBoundingClientRect().height / 2,
         }
       })
+      expect(loading.minHeight).toBe('54px')
+      expect(Math.abs(loading.childCenter - loading.bodyCenter)).toBeLessThan(1)
 
-      await page.locator('.notification-menu-body').evaluate(body => {
-        body.innerHTML =
-          '<p class="notification-menu-empty">No notifications or pending approvals right now.</p>'
-      })
+      await act(async () => settleRefresh())
+      const emptyTray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
+      expect(emptyTray.querySelector('.notification-menu-empty')).not.toBeNull()
+      await installTray(emptyTray)
       const empty = await page.locator('.notification-menu-body').evaluate(element => {
         const body = element as HTMLElement
         const child = body.firstElementChild as HTMLElement
         return {
-          height: body.getBoundingClientRect().height,
-          centered:
-            Math.abs(
-              child.getBoundingClientRect().top +
-                child.getBoundingClientRect().height / 2 -
-                (body.getBoundingClientRect().top + body.getBoundingClientRect().height / 2)
-            ) < 1,
+          bodyHeight: body.getBoundingClientRect().height,
+          minHeight: getComputedStyle(body).minHeight,
+          bodyCenter: body.getBoundingClientRect().top + body.getBoundingClientRect().height / 2,
+          childCenter: child.getBoundingClientRect().top + child.getBoundingClientRect().height / 2,
         }
       })
+      expect(empty.bodyHeight).toBe(loading.bodyHeight)
+      expect(empty.minHeight).toBe('54px')
+      expect(Math.abs(empty.childCenter - empty.bodyCenter)).toBeLessThan(1)
 
-      expect(empty.height).toBe(loading.height)
-      expect(loading.centered).toBe(true)
-      expect(empty.centered).toBe(true)
+      const timestamp = Date.now()
+      notificationMocks.notifications.push(
+        ...Array.from(
+          { length: 3 },
+          (_, index): AppNotification => ({
+            id: `notification-${index}`,
+            kind: 'assistant_reply',
+            agentName: `Agent ${index}`,
+            text: `Notification ${index}: The deployment is ready.`,
+            timestamp: timestamp - index,
+            read: true,
+          })
+        )
+      )
+      rerender(<AppHeader />)
+      const overlayTray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
+      expect(overlayTray.querySelectorAll('[data-testid="notification-menu-item"]')).toHaveLength(3)
+      await installTray(overlayTray)
 
-      await page.locator('.notification-menu-body').evaluate(body => {
-        body.innerHTML = `<p class="notification-menu-empty">${'A longer informational notification. '.repeat(40)}</p>`
-      })
-      const longContent = await page.locator('.notification-menu-body').evaluate(element => {
-        const body = element as HTMLElement
-        const content = body.firstElementChild as HTMLElement
-        const startsAtTop = content.getBoundingClientRect().top >= body.getBoundingClientRect().top
-        const before = body.scrollTop
-        body.scrollTop = body.scrollHeight
-        return {
-          canScroll: body.scrollHeight > body.clientHeight,
-          reachedEnd: body.scrollTop > before,
-          contentFits: content.scrollHeight === content.clientHeight,
-          startsAtTop,
+      for (const mode of ['overlay', 'drawer'] as const) {
+        if (mode === 'drawer') {
+          rerender(<AppHeader notificationTrayMode="drawer" notificationTrayReady />)
         }
-      })
-      expect(longContent.canScroll).toBe(true)
-      expect(longContent.reachedEnd).toBe(true)
-      expect(longContent.contentFits).toBe(true)
-      expect(longContent.startsAtTop).toBe(true)
+        const tray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
+        if (mode === 'drawer') {
+          expect(tray.classList.contains('notification-menu--app-drawer')).toBe(true)
+          await page.setViewportSize({ width: 1280, height: 800 })
+          await page.setContent(
+            `<!doctype html><html><body style="margin:0">${tray.outerHTML}</body></html>`
+          )
+          await page.addStyleTag({
+            content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
+          })
+          await page.addStyleTag({
+            content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
+          })
+        }
+        const populated = await page.locator('.notification-menu-body').evaluate(element => {
+          const body = element as HTMLElement
+          const firstContent = body.firstElementChild as HTMLElement
+          const bodyStyle = getComputedStyle(body)
+          const firstContentOffset =
+            firstContent.getBoundingClientRect().top - body.getBoundingClientRect().top
+          const before = body.scrollTop
+          body.scrollTop = body.scrollHeight
+          return {
+            minHeight: bodyStyle.minHeight,
+            firstContentOffset,
+            paddingTop: Number.parseFloat(bodyStyle.paddingTop),
+            canScroll: body.scrollHeight > body.clientHeight,
+            reachedEnd: body.scrollTop > before,
+            contentFits: firstContent.scrollHeight === firstContent.clientHeight,
+          }
+        })
+        expect(populated.minHeight).toBe('54px')
+        expect(populated.firstContentOffset).toBeGreaterThanOrEqual(populated.paddingTop)
+        expect(populated.firstContentOffset - populated.paddingTop).toBeLessThan(2)
+      }
+
+      notificationMocks.notifications.push(
+        ...Array.from(
+          { length: 15 },
+          (_, index): AppNotification => ({
+            id: `long-notification-${index}`,
+            kind: 'assistant_reply',
+            agentName: `Long agent ${index}`,
+            text: `Notification ${index}: ${'Additional detail that should expand naturally. '.repeat(8)}`,
+            timestamp: timestamp - index - 3,
+            read: true,
+          })
+        )
+      )
+      for (const mode of ['overlay', 'drawer'] as const) {
+        rerender(
+          <AppHeader notificationTrayMode={mode} notificationTrayReady={mode === 'drawer'} />
+        )
+        const tray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
+        if (mode === 'drawer') {
+          expect(tray.classList.contains('notification-menu--app-drawer')).toBe(true)
+          await page.setViewportSize({ width: 1280, height: 800 })
+          await page.setContent(
+            `<!doctype html><html><body style="margin:0">${tray.outerHTML}</body></html>`
+          )
+          await page.addStyleTag({
+            content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
+          })
+          await page.addStyleTag({
+            content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
+          })
+        } else {
+          await page.setViewportSize({ width: 720, height: 480 })
+          await installTray(tray)
+        }
+        const longContent = await page.locator('.notification-menu-body').evaluate(element => {
+          const body = element as HTMLElement
+          const firstContent = body.firstElementChild as HTMLElement
+          const before = body.scrollTop
+          body.scrollTop = body.scrollHeight
+          return {
+            canScroll: body.scrollHeight > body.clientHeight,
+            reachedEnd: body.scrollTop > before,
+            contentFits: firstContent.scrollHeight === firstContent.clientHeight,
+          }
+        })
+        expect(longContent.canScroll).toBe(true)
+        expect(longContent.reachedEnd).toBe(true)
+        expect(longContent.contentFits).toBe(true)
+      }
     } finally {
       await browser.close()
     }
