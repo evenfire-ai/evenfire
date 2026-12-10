@@ -306,6 +306,45 @@ describe('reader adapter binding', () => {
       expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
     })
+
+    it('sends the unresolved-sender notice once the CC has its adapter again', async () => {
+      const setup = await excludedWhileHeld('message m-c1', {
+        authorized: false,
+        reason: 'unresolved',
+      } as never)
+      await swapExcludingC1(setup)
+      const { c0, c1, rpc, reader } = setup
+
+      // Witness: the notice path ran while c1 had no adapter.
+      expect(warnings()).toContain(
+        '[Main] Skipping unresolved-sender notice for telegram CommunicationChannel channels/c1: no adapter of its own'
+      )
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+
+      state.secrets.set('s1', 'granted')
+      fireWatch([c0, c1])
+      await reader.restart()
+      expect(channelNames(reader)).toEqual(['c0', 'c1'])
+      const c1Now = telegramAdapterOf(reader, 'c1')!
+
+      // A new provider message id: m-c1 was recorded as processed before the notice.
+      state.pendingMessages.set('chat-c1', [telegramMessage(c1, 'm-c1b')])
+      await reader.pollCycle()
+      await reader.flushConversationQueues()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+      expect(c1Now.sendMessage).toHaveBeenCalledTimes(1)
+      expect(c1Now.sendMessage).toHaveBeenCalledWith(
+        'chat-c1',
+        "I can't accept messages from this account. If you think that is wrong, contact your administrator."
+      )
+
+      // The limiter still holds the sender once the notice was attempted.
+      state.pendingMessages.set('chat-c1', [telegramMessage(c1, 'm-c1c')])
+      await reader.pollCycle()
+      await reader.flushConversationQueues()
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(3)
+      expect(c1Now.sendMessage).toHaveBeenCalledTimes(1)
+    })
   })
 
   it('a Telegram CC with no Secret is not polled through a sibling', async () => {

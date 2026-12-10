@@ -2815,10 +2815,6 @@ export class ChannelReader {
       }
       return
     }
-    // Record on ATTEMPT, not on success: a conversation Slack keeps rejecting
-    // must not produce one outbound call per inbound message.
-    this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
-
     const adapter = this.adapterForMessage(msg)
     if (!adapter) {
       const target = msg.providerIdentity?.providerTarget
@@ -2829,6 +2825,12 @@ export class ChannelReader {
       )
       return
     }
+    // Record on ATTEMPT, not on success: a conversation Slack keeps rejecting
+    // must not produce one outbound call per inbound message. A turn with no
+    // adapter is not an attempt, so it records nothing and the notice goes out
+    // once the CommunicationChannel has its adapter again.
+    this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
+
     let content: string
     if (msg.channelType === 'telegram') {
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
