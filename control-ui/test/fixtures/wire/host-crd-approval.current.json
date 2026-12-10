@@ -4,12 +4,12 @@
     "defaultPolicy": {
       "type": "string",
       "enum": ["cli_only", "channel_users", "designated_approvers"],
-      "description": "Who can approve tool calls. cli_only: Only HTTP /approve /deny endpoints. channel_users: Any authorized channel user. designated_approvers: Only users in approvers list. An explicit cli_only or designated_approvers also governs approval modes on Telegram, email, Slack and Teams: cli_only refuses every raise and runs every such session as manual, and designated_approvers lets only a listed approver raise or keep a raised mode. Every other such session runs as manual. A change applies at each session's next tool call."
+      "description": "Who can approve tool calls. cli_only: Only HTTP /approve /deny endpoints. channel_users: Any authorized channel user. designated_approvers: Only users in approvers list. An explicit cli_only or designated_approvers also caps approval modes on Telegram, email, Slack and Teams: cli_only runs every such session as manual and refuses every email raise, and under designated_approvers only a listed approver's sessions run above manual. Every other such session runs as manual. A change applies at each session's next tool call. control-api refuses a change to a more restricting value (unset or channel_users, then designated_approvers, then cli_only) while a Telegram, Slack or Teams channel of this Host is active."
     },
     "modeCeiling": {
       "type": "string",
       "enum": ["manual", "auto", "allow_all"],
-      "description": "Highest interactive approval mode sessions on this Host may run. manual asks on every gated tool. auto judges shell on supported models and runs http_request with no card. allow_all runs gated tools, except cron_manage, which asks exactly when manual would, and a guardrail ask, which still shows its card. Absent means manual. mcp-host reads this from the Host CR only (dev mode reads CLERUM_APPROVAL_CONFIG). An older CRD prunes an unknown value, which fails safe to manual."
+      "description": "Highest interactive approval mode sessions on this Host may run. manual asks on every gated tool. auto judges shell on supported models and runs http_request with no card. allow_all runs gated tools. Outside Telegram, Slack and Teams, cron_manage asks as in manual and a guardrail ask shows its card. Telegram, Slack and Teams have no approval step: there a guardrail ask and a cron_manage create or enable on a stateless Host are refused, and every other cron_manage call runs. Absent, once mcp-host has read the Host, means allow_all for Telegram, Slack and Teams sessions and manual for every other session; a Host not read yet reads manual. mcp-host reads this from the Host CR only (dev mode reads CLERUM_APPROVAL_CONFIG). An older CRD prunes the field, which is the same as absent. control-api refuses a lower value while a Telegram, Slack or Teams channel of this Host is active; a direct write to the CR is not checked."
     },
     "shellClassifierModel": {
       "type": "string",
@@ -28,7 +28,7 @@
             },
             "approvers": {
               "type": "array",
-              "description": "List of Telegram user IDs allowed to approve. Under designated_approvers, only these users' Telegram sessions may raise or keep a mode above manual.",
+              "description": "List of Telegram user IDs allowed to approve. Under designated_approvers, only these users' Telegram sessions run above manual.",
               "items": {
                 "type": "string"
               }
@@ -36,7 +36,7 @@
             "allowModeChange": {
               "type": "boolean",
               "default": true,
-              "description": "When true or absent, a Telegram session may store auto or allow_all, up to modeCeiling. Only false caps that channel at manual."
+              "description": "When true or absent, Telegram sessions run at allow_all, up to modeCeiling. Only false caps that channel at manual. control-api refuses a change to false while a Telegram, Slack or Teams channel of this Host is active."
             }
           }
         },
@@ -70,7 +70,7 @@
             },
             "approvers": {
               "type": "array",
-              "description": "List of Slack user IDs allowed to approve. Under designated_approvers, only these users' Slack sessions may raise or keep a mode above manual.",
+              "description": "List of Slack user IDs allowed to approve. Under designated_approvers, only these users' Slack sessions run above manual.",
               "items": {
                 "type": "string"
               }
@@ -78,7 +78,7 @@
             "allowModeChange": {
               "type": "boolean",
               "default": true,
-              "description": "When true or absent, a Slack session may store auto or allow_all, up to modeCeiling. Only false caps that channel at manual."
+              "description": "When true or absent, Slack sessions run at allow_all, up to modeCeiling. Only false caps that channel at manual. control-api refuses a change to false while a Telegram, Slack or Teams channel of this Host is active."
             }
           }
         },
@@ -91,7 +91,7 @@
             },
             "approvers": {
               "type": "array",
-              "description": "List of Teams user IDs allowed to approve. Under designated_approvers, only these users' Teams sessions may raise or keep a mode above manual.",
+              "description": "List of Teams user IDs allowed to approve. Under designated_approvers, only these users' Teams sessions run above manual.",
               "items": {
                 "type": "string"
               }
@@ -99,7 +99,7 @@
             "allowModeChange": {
               "type": "boolean",
               "default": true,
-              "description": "When true or absent, a Microsoft Teams session may store auto or allow_all, up to modeCeiling. Only false caps that channel at manual."
+              "description": "When true or absent, Microsoft Teams sessions run at allow_all, up to modeCeiling. Only false caps that channel at manual. control-api refuses a change to false while a Telegram, Slack or Teams channel of this Host is active."
             }
           }
         }
@@ -107,7 +107,7 @@
     },
     "tools": {
       "type": "object",
-      "description": "Per-tool approval overrides for native mcp-host tools. Map of native tool name (e.g. http_request, shell_exec) to boolean: true forces approval, false skips approval. Absent entries fall through to each tool's built-in default. Out of scope: MCP tools (gated separately).",
+      "description": "Per-tool approval overrides for native mcp-host tools. Map of native tool name (e.g. http_request, shell_exec) to boolean: true requires approval in manual and auto sessions; it does not add an approval step to a Telegram, Slack or Teams session running at allow_all. false skips approval. Absent entries fall through to each tool's built-in default. file_read: true also requires approval of json_transform calls that read a file, with the same limit for Telegram, Slack and Teams sessions at allow_all; file_read: false never loosens json_transform. Out of scope: MCP tools (gated separately).",
       "additionalProperties": {
         "type": "boolean"
       }
@@ -122,6 +122,6 @@
   },
   "_source": {
     "command": "parsed from charts/clerum-crds/crds/host.yaml at spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.approval",
-    "sha256": "acae500f8731ee6a6fa1175e9955e8b1e22652437273255c663bade7d9d7371c"
+    "sha256": "ec0f0790651d3c620b2996d8bf9383cd0a614880aa4515efde08f515b3a21714"
   }
 }
