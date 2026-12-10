@@ -22,6 +22,10 @@ const APPROVED_REPLY = 'Approved. Processing...'
 const NOT_WAITING_PROMPT_REPLY =
   'The message you replied to has no approval waiting. Use the buttons on a current ' +
   'approval message, or reply to that message with the command.'
+/** The reply to a typed command when the receiving bot's slot holds more than one entry. */
+const AMBIGUOUS_NOTICE_REPLY =
+  'More than one approval is waiting here. Use the buttons on the approval message you mean, ' +
+  'or reply to that message with the command.'
 const WORKFLOW_APPROVAL_REQUEST_ID = '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50'
 /** One millisecond past PENDING_APPROVAL_TTL_MS (`main.ts`, 10 minutes). */
 const PAST_PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 + 1
@@ -104,6 +108,7 @@ type Outcome =
   | 'refused'
   | 'noPending'
   | 'notWaitingPrompt'
+  | 'ambiguous'
   | 'notice'
   | 'dropped'
   | 'chat'
@@ -125,19 +130,26 @@ type Copy = {
 
 /**
  * Every message of the model is from one sender in one supergroup with no
- * thread, so all of them belong to one mcp-host session
- * (`<sender>:telegram:<chatId>`). mcp-host runs one task per session and
- * locks it while its request waits: a new task starts only after the waiting
- * request is decided. A chat message forwarded by both bots is one task: the
- * second delivery gets the task of the first (messageHandler.ts:414-421).
+ * thread. The mcp-host session also includes the CommunicationChannel that
+ * delivered the message (X25, `mcpHostSessionOf` in main.ts), so each tag
+ * (`telegram-a`, `telegram-a2`, `telegram-b`) is its own session. mcp-host
+ * runs one task per session and locks it while its request waits. A chat
+ * message forwarded by both bots is one task: the second delivery gets the
+ * task of the first (messageHandler.ts:414-421). The model keeps one lock for
+ * all tags, so it never holds two live requests at once.
  */
 type Model = {
-  /** The request the session waits on; a prime is generated only when null. */
+  /** The request a session waits on; a prime is generated only when null. */
   waitingRequestId: string | null
   /** Requests mcp-host has decided; a later decision of one is refused. */
   resolved: string[]
-  /** The reader's entries: one per bot scope and task (X8), the latest task of the session only (X16). */
-  entries: Array<{ bot: BotName; requestId: string }>
+  /**
+   * The reader's entries: one per bot scope and task (X8). A prompt retires
+   * only the entries of other tasks delivered through the same tag (X16,
+   * X25), so a bot's slot can keep a decided request's entry or hold entries
+   * delivered through two tags.
+   */
+  entries: Array<{ bot: BotName; requestId: string; tag: string }>
   copies: Copy[]
   /** Every decision RPC, in order, with the request it carries. */
   decided: string[]
@@ -257,13 +269,18 @@ function expectedOutcome(model: Model, receiver: BotName, label: FormLabel, repl
   if (to === 'other') return { outcome: 'dropped' as const, requestId: null }
   if (to === 'none') return { outcome: 'notice' as const, requestId: null }
   if (form.kind === 'workflow') return { outcome: 'workflow' as const, requestId: null }
-  // A typed command decides the receiving bot's entry; each bot holds at most
-  // one, because a new task of the session retires the earlier ones.
-  const entry = model.entries.find(candidate => candidate.bot === receiver)
-  if (!entry) return { outcome: 'noPending' as const, requestId: null }
+  // A typed command decides the receiving bot's entry when its slot holds
+  // exactly one. A prompt retires only the entries of its own tag, so the slot
+  // can hold entries delivered through both of A's tags.
+  const inSlot = model.entries.filter(candidate => candidate.bot === receiver)
+  if (inSlot.length === 0) return { outcome: 'noPending' as const, requestId: null }
   // The user answered another message of this bot: nothing is decided and the
-  // entry stays.
+  // entries stay. The reader checks the reply before it counts the slot.
   if (replyTo === receiver) return { outcome: 'notWaitingPrompt' as const, requestId: null }
+  // More than one entry: the reader cannot tell which prompt the user means,
+  // answers the ambiguous notice, decides nothing and keeps the entries.
+  if (inSlot.length > 1) return { outcome: 'ambiguous' as const, requestId: null }
+  const entry = inSlot[0]!
   const requestId = entry.requestId
   model.decided.push(requestId)
   // Either way the entry goes: a decision removes it, and so does mcp-host's
@@ -453,11 +470,16 @@ class PrimeCommand implements fc.AsyncCommand<Model, Real> {
     const messageId = real.nextMessageId
     const requestId = `approval-${messageId}`
     model.waitingRequestId = requestId
-    // The new task retires every entry of the session's earlier tasks (X16).
-    model.entries = this.receivers.map(bot => ({ bot, requestId }))
     const messages: Message[] = []
     for (const bot of this.receivers) {
       const tag = bot === 'A' ? this.tagForA : TAG_FOR_B
+      // Each copy's prompt retires the entries of the earlier tasks of its own
+      // session, the ones delivered through the same tag (X16, X25); an entry
+      // delivered through another tag stays.
+      model.entries = model.entries.filter(
+        candidate => candidate.tag !== tag || candidate.requestId === requestId
+      )
+      model.entries.push({ bot, requestId, tag })
       const key = copyKey(tag, messageId)
       model.copies.push({ key, bot, tag, outcome: 'prime', requestId })
       const message = buildCopy(bot, tag, messageId, '@bot_a @bot_b run the tool', null)
@@ -633,6 +655,7 @@ function violationsAtRest(model: Model, real: Real): string[] {
         .length,
       noPending: replies.filter(content => content === NO_PENDING_REPLY).length,
       notWaitingPrompt: replies.filter(content => content === NOT_WAITING_PROMPT_REPLY).length,
+      ambiguous: replies.filter(content => content === AMBIGUOUS_NOTICE_REPLY).length,
       approved: replies.filter(content => content === APPROVED_REPLY).length,
       refused: replies.filter(
         content => copy.requestId !== null && content === refusedReply(copy.requestId)
@@ -648,6 +671,7 @@ function violationsAtRest(model: Model, real: Real): string[] {
       notices: copy.outcome === 'notice' ? 1 : 0,
       noPending: copy.outcome === 'noPending' ? 1 : 0,
       notWaitingPrompt: copy.outcome === 'notWaitingPrompt' ? 1 : 0,
+      ambiguous: copy.outcome === 'ambiguous' ? 1 : 0,
       approved: copy.outcome === 'decide' ? 1 : 0,
       refused: copy.outcome === 'refused' ? 1 : 0,
       // A workflow decision's reply comes from the coordinator; every other
@@ -661,7 +685,13 @@ function violationsAtRest(model: Model, real: Real): string[] {
     }
     if (
       copy.outcome === 'workflow' &&
-      got.notices + got.noPending + got.notWaitingPrompt + got.approved + got.refused > 0
+      got.notices +
+        got.noPending +
+        got.notWaitingPrompt +
+        got.ambiguous +
+        got.approved +
+        got.refused >
+        0
     ) {
       violations.push(`workflow copy ${copy.key} got a tool approval reply`)
     }
@@ -720,11 +750,16 @@ describe('Telegram group approval addressing model', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     let runs = 0
     // Volume witnesses: every outcome and interleaving the invariants cover was
-    // exercised. A refused second decision needs a prime through both bots
-    // and then a decision through each before the next prime; under the
-    // session lock it occurs in about one of four 200-run batches, so it is
-    // checked when it occurs and pinned deterministically by the shared-request
-    // tests of pendingApprovalStore.test.ts (S33) and pendingApprovalScope.test.ts.
+    // exercised. A refused decision and the ambiguous notice have no witness
+    // here: they are checked when they occur, but not every 200-run batch
+    // reaches them, so a witness that must end above 0 would fail. A refused
+    // decision needs a decision through one bot and then a command to a kept
+    // entry of the same request through the other: a prime through both bots
+    // decided through each, or bot B deciding, a later prime that does not
+    // reach A's tag, and a command then sent to A. The ambiguous notice needs
+    // A's slot to hold entries delivered through both of its tags. The refused
+    // decision is pinned deterministically by the shared-request tests of
+    // pendingApprovalStore.test.ts (S33) and pendingApprovalScope.test.ts.
     const coverage = {
       decides: 0,
       decidesAcrossChannelsOfBotA: 0,
