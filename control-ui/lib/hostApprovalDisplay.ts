@@ -16,6 +16,15 @@
  *   save creates it).
  * Every other key, in or out of `spec.approval`, comes from loads only.
  *
+ * **The ceiling view.** Whether the agent stores a ceiling at all depends on
+ * whether it has a block, and an absent ceiling reads per channel (#1828 M1).
+ * The composed Host takes block existence from the tools group, so on its own
+ * it can show "no block, so not set" beside a ceiling the switch just stored.
+ * `view()` therefore also gives the ceiling group's block as the source that
+ * set the group's value had it: the switch's saved answer, or the shown load.
+ * The tab reads the ceiling from there; everything else, the per-tool base
+ * and the composed block's existence included, from the composed Host.
+ *
  * A write's time is when it settles: the tab calls `applyWrite` once, with the
  * stored Host its PUT answered or, after an unanswered PUT, its re-read. Each
  * successful write takes the next number of the state's write sequence, and
@@ -68,6 +77,23 @@ export type ApprovalTabState = {
    * `applyLoad` or `applyWrite` that returned true. Read-only.
    */
   snapshot(): HostResource | null
+  /**
+   * The composed Host and the ceiling view, from one composition, so they
+   * never disagree: null until a load has applied. Read-only.
+   */
+  view(): ApprovalDisplayView | null
+}
+
+/** What the tab shows: the composed Host and the ceiling group's block. */
+export type ApprovalDisplayView = {
+  host: HostResource
+  /**
+   * The ceiling group's `spec.approval`, as the source that set the group's
+   * value had it: the last ceiling write when it settled after the shown load
+   * started, else the shown load. It holds that source's `modeCeiling`, when
+   * it had one, and nothing else; undefined when that source had no block.
+   */
+  ceilingBlock: Record<string, unknown> | undefined
 }
 
 /** One key of a group, as a write stored it: present with its value, or absent. */
@@ -82,7 +108,7 @@ type Leaf = { present: true; value: unknown } | { present: false }
  * starts a fresh load.
  */
 type GroupValues =
-  | { group: 'ceiling'; modeCeiling: Leaf }
+  | { group: 'ceiling'; block: boolean; modeCeiling: Leaf }
   | { group: 'tools'; block: boolean; tools: Leaf; defaultPolicy: Leaf }
 
 /** The tools group first: it decides whether the block, which holds the ceiling, exists. */
@@ -119,7 +145,9 @@ function leafOf(block: Record<string, unknown> | undefined, key: string): Leaf {
 
 function groupValuesOf(group: WriteGroup, stored: HostResource): GroupValues {
   const block = approvalBlockOf(stored)
-  if (group === 'ceiling') return { group, modeCeiling: leafOf(block, 'modeCeiling') }
+  if (group === 'ceiling') {
+    return { group, block: block !== undefined, modeCeiling: leafOf(block, 'modeCeiling') }
+  }
   return {
     group,
     block: block !== undefined,
@@ -150,9 +178,18 @@ function overlay(target: HostResource, values: GroupValues): void {
   }
   // The ceiling lives in the block, and whether the block exists is not the
   // ceiling group's key: on a composed Host with no block it has no place, so
-  // the tab shows what the load (or a tools write) says about the block.
+  // the composed Host shows what the load (or a tools write) says about the
+  // block. The ceiling view (`ceilingBlockOf`) keeps the ceiling's own source.
   const block = approvalBlockOf(target)
   if (block) setLeaf(block, 'modeCeiling', values.modeCeiling)
+}
+
+/** The ceiling view's block: the ceiling group's values as its source had them. */
+function ceilingBlockOf(values: GroupValues): Record<string, unknown> | undefined {
+  if (values.group !== 'ceiling' || !values.block) return undefined
+  const block: Record<string, unknown> = {}
+  setLeaf(block, 'modeCeiling', values.modeCeiling)
+  return block
 }
 
 /**
@@ -172,7 +209,7 @@ export function createApprovalTabState(host: string): ApprovalTabState {
   const lastWrites: Partial<Record<WriteGroup, { seq: number; values: GroupValues }>> = {}
   /** The load shown, and the write sequence when it started. */
   let shown: { data: HostResource; seqAtStart: number } | null = null
-  let composed: HostResource | null = null
+  let composed: ApprovalDisplayView | null = null
 
   function compose(): void {
     if (!shown) return
@@ -181,7 +218,14 @@ export function createApprovalTabState(host: string): ApprovalTabState {
       const write = lastWrites[group]
       if (write && write.seq > shown.seqAtStart) overlay(next, write.values)
     }
-    composed = next
+    // The ceiling's source: its write when that settled after the shown load
+    // started (the same test the overlay makes), else the shown load.
+    const ceilingWrite = lastWrites.ceiling
+    const ceilingSource =
+      ceilingWrite && ceilingWrite.seq > shown.seqAtStart
+        ? ceilingWrite.values
+        : groupValuesOf('ceiling', shown.data)
+    composed = { host: next, ceilingBlock: ceilingBlockOf(ceilingSource) }
   }
 
   function isNewestLoad(token: ApprovalLoadToken): boolean {
@@ -208,7 +252,8 @@ export function createApprovalTabState(host: string): ApprovalTabState {
       compose()
       return true
     },
-    snapshot: () => composed,
+    snapshot: () => composed?.host ?? null,
+    view: () => composed,
   }
 }
 

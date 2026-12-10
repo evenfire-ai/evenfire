@@ -525,6 +525,65 @@ describe('approval tab display state', () => {
   })
 })
 
+describe('the ceiling view (#1828 M1)', () => {
+  it("keeps the ceiling of the switch's answer while the composed Host shows no block", () => {
+    const tab = createApprovalTabState('foo')
+    const load = tab.startLoad()
+    // The load: no block. Another writer then creates one, and the switch
+    // stores Manual on it; its notice's load has not landed.
+    expect(tab.applyLoad(load, host('foo', 'rv-1', undefined))).toBe(true)
+    expect(tab.view()?.ceilingBlock).toBeUndefined()
+    expect(
+      tab.applyWrite('ceiling', host('foo', 'rv-3', { modeCeiling: 'manual', tools: {} }))
+    ).toBe(true)
+
+    const shown = tab.view()
+    // Block existence stays the tools group's: the composed Host has no block.
+    expect(shown?.host).toEqual(host('foo', 'rv-1', undefined))
+    expect(tab.snapshot()).toBe(shown?.host)
+    // The ceiling comes from the switch's answer, which had a block.
+    expect(shown?.ceilingBlock).toEqual({ modeCeiling: 'manual' })
+  })
+
+  it('takes the ceiling from a load that started after the write, and keeps a write over an older load', () => {
+    const tab = createApprovalTabState('foo')
+    const older = tab.startLoad()
+    expect(
+      tab.applyWrite('ceiling', host('foo', 'rv-2', { modeCeiling: 'manual', tools: {} }))
+    ).toBe(true)
+    // A load that started before the write: the write's ceiling stays.
+    expect(tab.applyLoad(older, host('foo', 'rv-1', { tools: {} }))).toBe(true)
+    expect(tab.view()?.ceilingBlock).toEqual({ modeCeiling: 'manual' })
+    // A load that started after it: its block, here one with no ceiling.
+    const newer = tab.startLoad()
+    expect(tab.applyLoad(newer, host('foo', 'rv-4', { tools: {} }))).toBe(true)
+    expect(tab.view()?.ceilingBlock).toEqual({})
+    // And with no block at all.
+    const latest = tab.startLoad()
+    expect(tab.applyLoad(latest, host('foo', 'rv-5', undefined))).toBe(true)
+    expect(tab.view()?.ceilingBlock).toBeUndefined()
+  })
+
+  it('a tools write does not move the ceiling view', () => {
+    const tab = createApprovalTabState('foo')
+    const load = tab.startLoad()
+    expect(tab.applyLoad(load, host('foo', 'rv-1', undefined))).toBe(true)
+    // A first save creates the block, with no ceiling; the ceiling view keeps the load's.
+    expect(
+      tab.applyWrite('tools', host('foo', 'rv-2', { defaultPolicy: 'cli_only', tools: {} }))
+    ).toBe(true)
+    expect(tab.view()?.ceilingBlock).toBeUndefined()
+    expect(tab.snapshot()?.spec?.approval).toEqual({ defaultPolicy: 'cli_only', tools: {} })
+  })
+
+  it('view() is null until a load lands', () => {
+    const tab = createApprovalTabState('foo')
+    expect(tab.view()).toBeNull()
+    tab.applyWrite('ceiling', host('foo', 'rv-2', { modeCeiling: 'manual' }))
+    expect(tab.view()).toBeNull()
+  })
+})
+
 describe('Host-changed notice', () => {
   it('T31 a notice posted in one document reaches a listener in another', async () => {
     expect(typeof BroadcastChannel, 'Node 24 provides BroadcastChannel under jsdom').toBe(

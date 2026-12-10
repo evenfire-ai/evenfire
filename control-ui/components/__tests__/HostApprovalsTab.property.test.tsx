@@ -1660,15 +1660,7 @@ function shownGroup(group: 'tools' | 'ceiling'): GroupValues | null {
   if (!root) return null
   const mode = rowValue(root, 'Highest mode')
   if (mode === null) return null
-  if (group === 'ceiling') {
-    // The ceiling lives in the block, and whether the block exists is the
-    // tools group's key (lib/hostApprovalDisplay): on a composed Host with no
-    // block the ceiling group has no place, and the read view shows the
-    // per-channel reading of no block until a load or a tools write says
-    // otherwise. Before #1828 M1 that reading was Manual too.
-    if (inheritingShown(root)) return null
-    return { ceiling: shownCeilingKey(mode) }
-  }
+  if (group === 'ceiling') return { ceiling: shownCeilingKey(mode) }
   const section = perToolSection()
   const policyValue = rowValue(root, 'Policy') ?? ''
   const policy = policyValue.startsWith('Unknown policy') ? 'unknown' : policyValue
@@ -3473,6 +3465,27 @@ const PINS = {
       ? null
       : 'the section did not edit from a base with the block while the tab showed none'
   },
+  switchOverStaleNoBlock: (w: World) => {
+    const record = w.switches[0]
+    const settled = record?.settleLogLen
+    // The load the switch's notice sends fails, so the tab keeps the composed
+    // Host of its last load, which had no block.
+    const reloadFailed =
+      settled !== undefined &&
+      w.fake.log.some(
+        entry =>
+          entry.path === '/api/v1/admin/hosts/alpha/detail' &&
+          entry.seq > settled &&
+          entry.response?.status === 500
+      )
+    const root = tabRoot()
+    return record?.outcome?.kind === 'saved' &&
+      reloadFailed &&
+      root !== null &&
+      inheritingShown(root)
+      ? null
+      : 'the switch did not save Manual while the tab showed no block, with its reload failing'
+  },
   noBlockSwitch: (w: World) => {
     const record = w.switches[0]
     const outcome = record?.outcome
@@ -3820,6 +3833,28 @@ const EXAMPLES: Example[] = [
       new SetToManual(false),
       new UntilSettled(16),
       new External('alpha', { kind: 'ceiling', value: 'allow_all' }),
+    ],
+  ],
+  // L1 and S6 on the ceiling group: the tab loaded alpha with no block, a
+  // writer outside the tab then created one, and the switch saves Manual on
+  // it. The load its notice sends fails, so the tab keeps its last load's
+  // composed Host, with no block; the Highest mode must still show what the
+  // switch stored (the shrunk counterexample of seeds 4242 and 1643544292).
+  [
+    scriptedScheduler(),
+    {
+      crd: 'current',
+      start: 'alpha',
+      blocks: { alpha: null, beta: null },
+      random: 22,
+      pin: 'switchOverStaleNoBlock',
+    },
+    [
+      new Step(4),
+      new External('alpha', { kind: 'create' }),
+      new ArmFault('alpha', 'load', '500'),
+      new SetToManual(false),
+      new UntilSettled(16),
     ],
   ],
   // #1828 M1 and S4: an agent with no approval block. The switch writes

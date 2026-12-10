@@ -48,10 +48,21 @@ function viewOf(host: string): ApprovalsTabView {
     host,
     state: createApprovalTabState(host),
     snapshot: null,
+    ceilingBlock: undefined,
     loadPending: true,
     loadError: null,
     switchResult: null,
   }
+}
+
+/**
+ * What the display state shows now, from one `view()` call: the composed Host
+ * and the ceiling group's block, so the two never come from different
+ * compositions.
+ */
+function shownOf(state: ApprovalTabState): Pick<ApprovalsTabView, 'snapshot' | 'ceilingBlock'> {
+  const shown = state.view()
+  return { snapshot: shown?.host ?? null, ceilingBlock: shown?.ceilingBlock }
 }
 
 /** The namespace of the Host the tab shows, for the switch's fallback; undefined before a load. */
@@ -206,10 +217,10 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     // older one, or one of an agent the tab no longer shows) decides nothing.
     if (!current.state.isNewestLoad(token)) return
     if (applied) {
-      const snapshot = current.state.snapshot()
+      const shownNow = shownOf(current.state)
       setView(shown =>
         shown.state === current.state
-          ? { ...shown, snapshot, loadPending: false, loadError: null }
+          ? { ...shown, ...shownNow, loadPending: false, loadError: null }
           : shown
       )
       setShownOnce(true)
@@ -287,8 +298,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           // started. A stored Host of another name seeds nothing: the load the
           // notice starts shows what is stored.
           if (current.state.applyWrite('tools', outcome.stored)) {
-            const snapshot = current.state.snapshot()
-            setView(shown => (shown.state === current.state ? { ...shown, snapshot } : shown))
+            const shownNow = shownOf(current.state)
+            setView(shown => (shown.state === current.state ? { ...shown, ...shownNow } : shown))
           }
           showToast(TOOLS_SAVED_TOAST, { tone: 'success' })
         }
@@ -332,10 +343,10 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         // and the snapshot stays null.
         const seeded =
           outcome.kind !== 'failed' && current.state.applyWrite('ceiling', outcome.stored)
-        const snapshot = current.state.snapshot()
+        const shownNow = shownOf(current.state)
         setView(shown =>
           shown.state === current.state
-            ? { ...shown, ...(seeded ? { snapshot } : {}), switchResult: outcome }
+            ? { ...shown, ...(seeded ? shownNow : {}), switchResult: outcome }
             : shown
         )
         // A failure always also goes to the root toast. In this tab, which
@@ -428,7 +439,11 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
       {view.snapshot !== null ? (
         <>
-          <ApprovalModesView headingRef={headingRef} host={view.snapshot} />
+          <ApprovalModesView
+            ceilingBlock={view.ceilingBlock}
+            headingRef={headingRef}
+            host={view.snapshot}
+          />
           <WhoCanRaiseView host={view.snapshot} />
         </>
       ) : view.loadPending ? (
@@ -437,7 +452,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       {showSection ? (
         <div id={PER_TOOL_SECTION_ID}>
           <HostApprovalSection
-            ceiling={effectiveApproval(block).modeCeiling}
+            ceiling={effectiveApproval(view.ceilingBlock).modeCeiling}
             host={host}
             inherited={block === undefined}
             loadPending={view.loadPending}

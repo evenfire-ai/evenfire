@@ -28,10 +28,16 @@ export interface ApprovalsTabView {
   /** The agent's display state (lib/hostApprovalDisplay): load epochs, write groups. */
   state: ApprovalTabState
   /**
-   * `state.snapshot()` as of the last load or write the state applied: null
+   * `state.view().host` as of the last load or write the state applied: null
    * until a load applies.
    */
   snapshot: HostResource | null
+  /**
+   * `state.view().ceilingBlock`, from the same call as `snapshot`: the
+   * ceiling group's block as its source had it. The Highest mode, the judge
+   * row and the per-tool section's ceiling read it.
+   */
+  ceilingBlock: Record<string, unknown> | undefined
   /**
    * Whether the newest load has not settled, applied or failed. It is the Save
    * release the per-tool section waits for, so Save re-enables once the
@@ -93,6 +99,8 @@ export interface ReadViewProps {
 export interface ApprovalModesViewProps extends ReadViewProps {
   /** The view's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>
+  /** The ceiling group's block (`ApprovalsTabView.ceilingBlock`), which the ceiling rows read. */
+  ceilingBlock: Record<string, unknown> | undefined
 }
 
 export interface ReadRowProps {
