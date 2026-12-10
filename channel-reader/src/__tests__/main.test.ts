@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { EmailAdapter } from '../channels/email'
 import { SlackAdapter } from '../channels/slack'
 import { TeamsAdapter } from '../channels/teams'
+import { TelegramAdapter } from '../channels/telegram'
 import type { ResolvedCredentials } from '../credentials'
 import type { TeamsMessageHandoff } from '../handoffServer'
 import {
@@ -1367,7 +1369,15 @@ describe('ChannelReader cron result delivery', () => {
     await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
     expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
-    expect(adapter.sendMessage).toHaveBeenCalledWith('424242', 'cron output', undefined, undefined)
+    expect(adapter.sendMessage).toHaveBeenCalledWith(
+      '424242',
+      'cron output',
+      undefined,
+      undefined,
+      {
+        runId: 'cron-result-1',
+      }
+    )
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', result.origin)
   })
@@ -1467,7 +1477,9 @@ describe('ChannelReader cron result delivery', () => {
       await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
       expect(a.sendMessage).toHaveBeenCalledTimes(1)
-      expect(a.sendMessage).toHaveBeenCalledWith('424242', 'cron output', undefined, undefined)
+      expect(a.sendMessage).toHaveBeenCalledWith('424242', 'cron output', undefined, undefined, {
+        runId: 'cron-result-1',
+      })
       expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
       expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', origin)
       expect(b.sendMessage).not.toHaveBeenCalled()
@@ -1516,7 +1528,9 @@ describe('ChannelReader cron result delivery', () => {
       // Witness that the loop went past the miss and B is live: one send, with
       // result-2's text. The exact counts rule out a send or ack of result-1.
       expect(b.sendMessage).toHaveBeenCalledTimes(1)
-      expect(b.sendMessage).toHaveBeenCalledWith('424242', 'cron output 2', undefined, undefined)
+      expect(b.sendMessage).toHaveBeenCalledWith('424242', 'cron output 2', undefined, undefined, {
+        runId: 'cron-result-2',
+      })
       expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
       expect(vi.mocked(rpc.acknowledgeCronResult).mock.calls[0]?.[0]).toBe('cron-result-2')
       expect(
@@ -1528,6 +1542,178 @@ describe('ChannelReader cron result delivery', () => {
       expect(error).not.toHaveBeenCalled()
     }
   )
+
+  const emailOrigin = {
+    channelType: 'email' as const,
+    channelId: 'INBOX',
+    sender: 'sender@allowed.com',
+  }
+
+  /** A real EmailAdapter with an SMTP transporter set and no connect(). */
+  function emailAdapterWithTransporter() {
+    const adapter = new EmailAdapter()
+    const sendMail = vi.fn(async () => ({ messageId: 'sent-1' }))
+    ;(adapter as unknown as { transporter: { sendMail: typeof sendMail } }).transporter = {
+      sendMail,
+    }
+    return { adapter, sendMail }
+  }
+
+  /** The structured (logCaughtError) lines among the console.error calls. */
+  function jsonErrorLines(error: { mock: { calls: unknown[][] } }): Array<Record<string, unknown>> {
+    return error.mock.calls
+      .map(([line]) => line)
+      .filter((line): line is string => typeof line === 'string' && line.startsWith('{'))
+      .map(line => JSON.parse(line) as Record<string, unknown>)
+  }
+
+  it.each([
+    {
+      state: 'an email adapter with no known recipient',
+      medium: 'email' as const,
+      origin: emailOrigin,
+      build: () => emailAdapterWithTransporter(),
+      warnLine: '[Email] Cannot determine recipient email, cannot send reply',
+      errorName: 'email_recipient_unknown',
+    },
+    {
+      state: 'an email adapter with no SMTP transporter',
+      medium: 'email' as const,
+      origin: emailOrigin,
+      build: () => ({ adapter: new EmailAdapter(), sendMail: undefined }),
+      warnLine: '[Email] SMTP transporter not configured, cannot send message',
+      errorName: 'email_not_connected',
+    },
+    {
+      state: 'a Telegram adapter with no bot',
+      medium: 'telegram' as const,
+      origin: { channelType: 'telegram' as const, channelId: '424242', sender: '123456' },
+      build: () => ({ adapter: new TelegramAdapter(null), sendMail: undefined }),
+      warnLine: '[Telegram] Bot not connected, cannot send message',
+      errorName: 'telegram_not_connected',
+    },
+    {
+      state: 'a Slack adapter that is not connected',
+      medium: 'slack' as const,
+      origin: { channelType: 'slack' as const, channelId: 'C0CRONTEST', sender: 'U0CRONTEST' },
+      build: () => ({ adapter: new SlackAdapter(null), sendMail: undefined }),
+      warnLine: '[Slack] Not connected, cannot send message',
+      errorName: 'slack_not_connected',
+    },
+  ])(
+    'does not acknowledge a result that $state cannot send',
+    async ({ medium, origin, build, warnLine, errorName }) => {
+      vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const rpc = rpcClient()
+      rpc.getCronResults = vi.fn(async () => [cronResult({ origin })])
+      const { adapter, sendMail } = build()
+      const reader = new ChannelReader({
+        rpcClient: rpc,
+        notificationDeliveryClient: null,
+        adapters: new Map([[medium, adapter as never]]),
+      })
+
+      await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
+
+      expect(rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+      // Witness 1: the send was attempted on the chosen adapter.
+      expect(warn.mock.calls.filter(([line]) => line === warnLine)).toHaveLength(1)
+      // Witness 2: the per-result catch logged the failed send.
+      expect(
+        jsonErrorLines(error).filter(line => line.msg === 'cron_result_deliver_failed')
+      ).toEqual([
+        expect.objectContaining({
+          cronResultId: 'cron-result-1',
+          channelType: medium,
+          message: errorName,
+        }),
+      ])
+      if (sendMail) expect(sendMail).not.toHaveBeenCalled()
+    }
+  )
+
+  it('still delivers the later results of a poll when one result cannot be sent', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    const origin2 = { channelType: 'telegram' as const, channelId: '424242', sender: '123456' }
+    rpc.getCronResults = vi.fn(async () => [
+      cronResult({ origin: emailOrigin }),
+      cronResult({ id: 'cron-result-2', origin: origin2, response: 'cron output 2' }),
+    ])
+    const { adapter: email } = emailAdapterWithTransporter()
+    const telegram = telegramAdapter()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([
+        ['email', email as never],
+        ['telegram', telegram as never],
+      ]),
+    })
+
+    await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
+
+    // Witnesses that the loop passed the failed result: result-2 was sent and
+    // acknowledged; the exact ack count rules out an ack of result-1.
+    expect(telegram.sendMessage).toHaveBeenCalledTimes(1)
+    expect(telegram.sendMessage).toHaveBeenCalledWith(
+      '424242',
+      'cron output 2',
+      undefined,
+      undefined,
+      { runId: 'cron-result-2' }
+    )
+    expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-2', origin2)
+    expect(
+      warn.mock.calls.filter(
+        ([line]) => line === '[Email] Cannot determine recipient email, cannot send reply'
+      )
+    ).toHaveLength(1)
+    expect(jsonErrorLines(error).filter(line => line.msg === 'cron_result_deliver_failed')).toEqual(
+      [expect.objectContaining({ cronResultId: 'cron-result-1', channelType: 'email' })]
+    )
+  })
+
+  it('stops the poll when an acknowledgement fails', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    rpc.getCronResults = vi.fn(async () => [
+      cronResult(),
+      cronResult({ id: 'cron-result-2', response: 'cron output 2' }),
+    ])
+    rpc.acknowledgeCronResult = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Failed to acknowledge cron result: 503'))
+    const telegram = telegramAdapter()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['telegram', telegram as never]]),
+    })
+
+    await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
+
+    // Witnesses: the first result was sent, and its failed ack reached the
+    // outer catch of the poll. Only the conversation and the text are checked,
+    // so this test pins the same behaviour with and without the runId option.
+    expect(telegram.sendMessage).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(telegram.sendMessage).mock.calls[0]?.slice(0, 2)).toEqual([
+      '424242',
+      'cron output',
+    ])
+    expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(rpc.acknowledgeCronResult).mock.calls[0]?.[0]).toBe('cron-result-1')
+    const lines = jsonErrorLines(error)
+    expect(lines.filter(line => line.msg === 'cron_poll_failed')).toHaveLength(1)
+    expect(lines.filter(line => line.msg === 'cron_result_deliver_failed')).toEqual([])
+  })
 })
 
 describe('ChannelReader pollCycle provider guards', () => {
