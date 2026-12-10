@@ -272,68 +272,151 @@ test('the lane objects give the fake provider and each channel the same per-run 
 const evaluator = require(path.join(laneDir, 'evaluate.cjs'))
 
 // Replays with a reader stand-in that answers each delivery as the fixture
-// expects, and builds the channel-reader log of one Provider Event line per
-// expected hand-off.
+// expects, and builds channel-reader's log lines for the expected hand-offs:
+// `log` has one Provider Event line per distinct Key (the receiving channel's
+// namespace/name and the provider event id), and `accepted` one
+// `accepted:<Key>` duplicate line per further hand-off of a Key (a twin of a
+// message channel-reader already accepted). A test that expects red evaluates
+// both lists, so it is red only for the reason it injects.
 async function headRun() {
   const answers = { handoff: { ok: true }, ignored: { ok: true, ignored: true } }
   let i = 0
   const deliveries = allDeliveries()
   const post = async () => ({ status: 200, body: answers[deliveries[i++].expect] })
-  const results = await server.replay(fixture, fakeAppsConfig(), RUN_EPOCH, post)
-  const log = results.deliveries
-    .filter(delivery => delivery.expect === 'handoff')
-    .map(delivery => `[Main]   Provider Event: ${delivery.providerEventId}`)
-  return { results, log }
+  const apps = fakeAppsConfig()
+  const results = await server.replay(fixture, apps, RUN_EPOCH, post)
+  const log = []
+  const accepted = []
+  const keys = new Set()
+  for (const delivery of results.deliveries.filter(d => d.expect === 'handoff')) {
+    const { namespace, name } = apps.apps[delivery.app]
+    const key = `${namespace}/${name}:${delivery.providerEventId}`
+    if (keys.has(key)) {
+      accepted.push(`[Main] Duplicate provider message ignored: accepted:${key}`)
+    } else {
+      keys.add(key)
+      log.push(`[Main]   Provider Event: ${delivery.providerEventId}`)
+    }
+  }
+  return { results, log, accepted }
 }
 
+function scenarioId(results, name) {
+  const ids = new Set(results.deliveries.filter(d => d.scenario === name).map(d => d.providerEventId))
+  assert.equal(ids.size, 1, name)
+  return [...ids][0]
+}
+
+const SCENARIO_1 = 'a mention of bot A reaches both apps, B first'
+const SCENARIO_2 = 'a human mention leads, then a mention of bot A'
+
 test('a run that matches every expectation is green', async () => {
-  const { results, log } = await headRun()
+  const { results, log, accepted } = await headRun()
   const expected = fixture.scenarios.reduce((sum, s) => sum + s.expectProviderEvents, 0)
   assert.ok(expected > 0)
   assert.equal(log.length, expected)
-  const otherRun = '[Main]   Provider Event: slack:T00000001:C00000001:not-this-run'
-  const verdict = evaluator.evaluate(results, [otherRun, ...log].join('\n'))
+  const expectedAccepted = fixture.scenarios.reduce((sum, s) => sum + s.expectAcceptDuplicates, 0)
+  assert.ok(expectedAccepted > 0)
+  assert.equal(accepted.length, expectedAccepted)
+  const otherRun = [
+    '[Main]   Provider Event: slack:T00000001:C00000001:not-this-run',
+    '[Main] Duplicate provider message ignored: provider:channels/lane-slack-a:slack:T00000001:C00000001:not-this-run',
+  ]
+  const text = [...otherRun, ...log, ...accepted].join('\n')
+  const verdict = evaluator.evaluate(results, text)
   assert.equal(verdict.exitCode, 0, verdict.lines.join('\n'))
   const passes = verdict.lines.filter(line => line.startsWith('SCENARIO PASS'))
   assert.equal(passes.length, fixture.scenarios.length)
-  assert.equal(evaluator.countProviderEvents(results, [otherRun, ...log].join('\n')), expected)
+  assert.equal(evaluator.countProviderEvents(results, text), expected)
 })
 
 test('a shared dedupe key that drops one bot is a red scenario', async () => {
-  const { results, log } = await headRun()
+  const { results, log, accepted } = await headRun()
   const bare = results.deliveries.filter(d => d.scenario === 'a bare /approve reaches both apps')
   assert.equal(bare.length, 2)
   bare[1].verdict = 'ignored'
   const dropped = `[Main]   Provider Event: ${bare[1].providerEventId}`
   const withoutOne = [...log]
   withoutOne.splice(withoutOne.lastIndexOf(dropped), 1)
-  const verdict = evaluator.evaluate(results, withoutOne.join('\n'))
+  const verdict = evaluator.evaluate(results, [...withoutOne, ...accepted].join('\n'))
   assert.equal(verdict.exitCode, 1)
   const red = verdict.lines.filter(line => line.startsWith('SCENARIO FAIL'))
   assert.equal(red.length, 1)
   assert.match(red[0], /bare \/approve.*expected handoff, reader answered ignored.*saw 1/)
 })
 
-test('a Duplicate line for a run id is red, whatever the key prefix', async () => {
-  for (const prefix of ['provider:', 'provider:channels/lane-slack-b:']) {
-    const { results, log } = await headRun()
-    const id = results.deliveries.find(d => d.expect === 'handoff').providerEventId
+test('a provider: Duplicate line for a run id is red, in both key forms', async () => {
+  for (const prefix of ['provider:', 'provider:channels/lane-slack-a:']) {
+    const { results, log, accepted } = await headRun()
+    const id = scenarioId(results, SCENARIO_1)
     const line = `[Main] Duplicate provider message ignored: ${prefix}${id}`
-    const verdict = evaluator.evaluate(results, [...log, line].join('\n'))
-    assert.equal(verdict.exitCode, 1, prefix)
-    assert.ok(verdict.lines.some(l => /no Duplicate provider message line, saw 1/.test(l)))
-    assert.ok(verdict.lines.some(l => /^Provider Event lines for this run: [1-9]/.test(l)))
+    // One more line, next to the expected accepted: lines.
+    const added = evaluator.evaluate(results, [...log, ...accepted, line].join('\n'))
+    assert.equal(added.exitCode, 1, prefix)
+    assert.ok(added.lines.some(l => /^Provider Event lines for this run: [1-9]/.test(l)))
+    const addedRed = added.lines.filter(l => l.startsWith('SCENARIO FAIL'))
+    assert.deepEqual(addedRed, [
+      `SCENARIO FAIL: ${SCENARIO_1}: expected no provider: Duplicate provider message line, saw 1`,
+    ])
+    // The same line in place of the scenario's accepted: line: the duplicate
+    // count stays the same, the prefix is what makes it red.
+    const own = accepted.filter(l => l.endsWith(`:${id}`))
+    assert.equal(own.length, 1)
+    const swapped = accepted.filter(l => l !== own[0])
+    const replaced = evaluator.evaluate(results, [...log, ...swapped, line].join('\n'))
+    assert.equal(replaced.exitCode, 1, prefix)
+    const replacedRed = replaced.lines.filter(l => l.startsWith('SCENARIO FAIL'))
+    assert.deepEqual(replacedRed, [
+      `SCENARIO FAIL: ${SCENARIO_1}: expected 1 accepted: Duplicate provider message line(s), saw 0; ` +
+        'expected no provider: Duplicate provider message line, saw 1',
+    ])
   }
 })
 
+test('accepted: Duplicate lines are green at the expected count, red with one more', async () => {
+  const { results, log, accepted } = await headRun()
+  const exact = evaluator.evaluate(results, [...log, ...accepted].join('\n'))
+  assert.equal(exact.exitCode, 0, exact.lines.join('\n'))
+  for (const scenario of fixture.scenarios.filter(s => s.expectAcceptDuplicates > 0)) {
+    assert.ok(
+      exact.lines.includes(
+        `SCENARIO PASS: ${scenario.name} (${scenario.expectProviderEvents} Provider Event line(s), ` +
+          `${scenario.expectAcceptDuplicates} accepted: Duplicate line(s))`
+      ),
+      scenario.name
+    )
+  }
+  // One more accepted: line for a scenario that expects one, and for one that
+  // expects none.
+  const id1 = scenarioId(results, SCENARIO_1)
+  const extra1 = accepted.find(l => l.endsWith(`:${id1}`))
+  assert.ok(extra1)
+  const red1 = evaluator.evaluate(results, [...log, ...accepted, extra1].join('\n'))
+  assert.equal(red1.exitCode, 1)
+  assert.deepEqual(red1.lines.filter(l => l.startsWith('SCENARIO FAIL')), [
+    `SCENARIO FAIL: ${SCENARIO_1}: expected 1 accepted: Duplicate provider message line(s), saw 2`,
+  ])
+  const id2 = scenarioId(results, SCENARIO_2)
+  const extra2 = `[Main] Duplicate provider message ignored: accepted:channels/lane-slack-a:${id2}`
+  const red2 = evaluator.evaluate(results, [...log, ...accepted, extra2].join('\n'))
+  assert.equal(red2.exitCode, 1)
+  assert.deepEqual(red2.lines.filter(l => l.startsWith('SCENARIO FAIL')), [
+    `SCENARIO FAIL: ${SCENARIO_2}: expected 0 accepted: Duplicate provider message line(s), saw 1`,
+  ])
+})
+
 test('the known 400 is a red scenario, any other error status is a harness failure', async () => {
-  const { results, log } = await headRun()
+  const { results, log, accepted } = await headRun()
+  const text = [...log, ...accepted].join('\n')
   const edit = results.deliveries.find(d => d.scenario === 'an edit reaches both apps')
   Object.assign(edit, { status: 400, body: { error: 'invalid_decision_payload' }, verdict: 'rejected' })
-  const red = evaluator.evaluate(results, log.join('\n'))
+  const red = evaluator.evaluate(results, text)
   assert.equal(red.exitCode, 1)
+  const redLines = red.lines.filter(line => line.startsWith('SCENARIO FAIL'))
+  assert.equal(redLines.length, 1)
+  assert.match(redLines[0], /^SCENARIO FAIL: an edit reaches both apps: #\d app [AB]: expected ignored, reader answered rejected \(400\)$/)
   Object.assign(edit, { status: 401, body: { error: 'invalid_provider_signature' }, verdict: 'unexpected' })
-  const harness = evaluator.evaluate(results, log.join('\n'))
+  const harness = evaluator.evaluate(results, text)
   assert.equal(harness.exitCode, 2)
   assert.ok(harness.lines.some(line => /HARNESS FAIL: .*status 401/.test(line)))
 })

@@ -26,6 +26,7 @@
     {
       "name": "a mention of bot A reaches both apps, B first",
       "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 1,
       "deliveries": [
         {
           "app": "B",
@@ -143,7 +144,7 @@
         {
           "app": "A",
           "source": "capture",
-          "expect": "ignored",
+          "expect": "handoff",
           "payload": {
             "token": "fake-verification-token",
             "team_id": "T00000001",
@@ -203,6 +204,7 @@
     {
       "name": "a human mention leads, then a mention of bot A",
       "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 0,
       "deliveries": [
         {
           "app": "B",
@@ -404,6 +406,7 @@
     {
       "name": "a message that mentions both bots",
       "expectProviderEvents": 2,
+      "expectAcceptDuplicates": 1,
       "deliveries": [
         {
           "app": "B",
@@ -600,7 +603,7 @@
         {
           "app": "A",
           "source": "capture",
-          "expect": "ignored",
+          "expect": "handoff",
           "payload": {
             "token": "fake-verification-token",
             "team_id": "T00000001",
@@ -668,6 +671,7 @@
     {
       "name": "a post by bot A comes back to both apps",
       "expectProviderEvents": 0,
+      "expectAcceptDuplicates": 0,
       "deliveries": [
         {
           "app": "A",
@@ -812,6 +816,7 @@
     {
       "name": "an edit reaches both apps",
       "expectProviderEvents": 0,
+      "expectAcceptDuplicates": 0,
       "deliveries": [
         {
           "app": "A",
@@ -1000,6 +1005,7 @@
     {
       "name": "a bare /approve reaches both apps",
       "expectProviderEvents": 2,
+      "expectAcceptDuplicates": 0,
       "deliveries": [
         {
           "app": "B",
@@ -1114,6 +1120,7 @@
     {
       "name": "/approve with a mention of bot A",
       "expectProviderEvents": 1,
+      "expectAcceptDuplicates": 1,
       "deliveries": [
         {
           "app": "B",
@@ -1231,7 +1238,7 @@
         {
           "app": "A",
           "source": "synthetic",
-          "expect": "ignored",
+          "expect": "handoff",
           "payload": {
             "token": "fake-verification-token",
             "team_id": "T00000001",
