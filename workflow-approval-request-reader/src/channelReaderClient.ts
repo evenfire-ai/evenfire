@@ -124,17 +124,12 @@ async function postHandoff(
  * `mentionedTargetBot` is true when the Slack event text contains the target's own
  * mention in any position. channel-reader acts on a mentioned text approval command,
  * and on a bare one in a 1:1 DM; it answers a bare one elsewhere with a notice.
- *
- * `slackRetryNum` is the delivery's Slack retry number (0 for the first delivery) for an
- * Events API message, and null for a click, which Slack never retries: the body carries
- * `slackRetryNum` only when it is a number.
  */
 export async function handoffSlackMessageToChannelReader(
   cfg: ReaderConfig,
   target: SlackTargetHandoffContext,
   command: ReaderMessageCommand,
   mentionedTargetBot: boolean,
-  slackRetryNum: number | null,
   waitMs: number
 ): Promise<ChannelReaderHandoffResult> {
   const channelRef = splitCommunicationChannelRef(target.communicationChannelRef)
@@ -159,7 +154,6 @@ export async function handoffSlackMessageToChannelReader(
     ...(command.slackEventKind ? { slackEventKind: command.slackEventKind } : {}),
     ...(hasAttachments ? { attachments: command.attachments } : {}),
     mentionedTargetBot,
-    ...(slackRetryNum === null ? {} : { slackRetryNum }),
     providerTarget: {
       hostRef: target.hostRef,
       communicationChannelNamespace: channelRef.namespace,

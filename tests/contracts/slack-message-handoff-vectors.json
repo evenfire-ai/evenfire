@@ -10,7 +10,6 @@
     "threadTs": null,
     "responseThreadTs": null,
     "mentionedTargetBot": true,
-    "slackRetryNum": 0,
     "slackEventKind": "event_callback",
     "providerTarget": {
       "hostRef": "test-host",
@@ -29,7 +28,6 @@
     "threadTs": null,
     "responseThreadTs": null,
     "mentionedTargetBot": true,
-    "slackRetryNum": 0,
     "slackEventKind": "event_callback",
     "attachments": [
       {

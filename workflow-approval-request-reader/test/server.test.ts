@@ -931,7 +931,6 @@ describe('workflow approval request reader server', () => {
           providerMessageTs: '1710000000.000001',
         }),
         true,
-        0,
         expect.any(Number)
       )
     })
@@ -1155,7 +1154,6 @@ describe('workflow approval request reader server', () => {
           threadTs: '1710000000.000001',
         }),
         false,
-        null,
         expect.any(Number)
       )
     })
@@ -1214,7 +1212,6 @@ describe('workflow approval request reader server', () => {
           providerEventId: 'slack:T123:C123:1710000000.000004',
         }),
         false,
-        0,
         expect.any(Number)
       )
     })
@@ -1272,7 +1269,6 @@ describe('workflow approval request reader server', () => {
           providerEventId: 'slack:T123:C123:1710000000.000003',
         }),
         false,
-        0,
         expect.any(Number)
       )
     })
@@ -1510,7 +1506,6 @@ describe('workflow approval request reader server', () => {
           providerEventId: 'slack:T123:C123:1710000999.000002',
         }),
         true,
-        0,
         expect.any(Number)
       )
     })
@@ -1588,7 +1583,6 @@ describe('workflow approval request reader server', () => {
           threadTs: null,
         }),
         true,
-        0,
         expect.any(Number)
       )
     })
@@ -2832,10 +2826,10 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(handoffs[0]!.body.content).toBe('hi')
   })
 
-  // PR01 S19 (R69-R73, R77): an Events API message carries its Slack retry number, a
-  // click carries none, the enrollment body is unchanged, and a malformed header is
-  // refused after verification, with no handoff.
-  it('the Slack message handoff carries the retry number', async () => {
+  // PR01 S19 (R69-R73, R77); pr01-slack-accept-mark X7: no Slack hand-off carries the
+  // retry number (a message with or without the header, a click, an enrollment), and a
+  // malformed header is still refused after verification, with no handoff.
+  it('no Slack handoff carries the retry number', async () => {
     const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const deliverCapture = (payload: Record<string, unknown>, retryNum?: string) =>
       postWebhook(
@@ -2910,15 +2904,12 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
             String((payload.event as Record<string, unknown>).client_msg_id)
           )
         )
-      expect(captureEventId(CAPTURE_A_ORIGINAL)?.body).toMatchObject({
-        kind: 'slack.message',
-        content: 'BUG-344 original',
-        slackRetryNum: 0,
-      })
-      expect(captureEventId(CAPTURE_A_SHARE_COMMENT_MESSAGE)?.body).toMatchObject({
-        kind: 'slack.message',
-        slackRetryNum: 2,
-      })
+      const originalBody = captureEventId(CAPTURE_A_ORIGINAL)?.body
+      expect(originalBody).toMatchObject({ kind: 'slack.message', content: 'BUG-344 original' })
+      expect(originalBody).not.toHaveProperty('slackRetryNum')
+      const retriedBody = captureEventId(CAPTURE_A_SHARE_COMMENT_MESSAGE)?.body
+      expect(retriedBody).toMatchObject({ kind: 'slack.message' })
+      expect(retriedBody).not.toHaveProperty('slackRetryNum')
       const clickBody = handoffs.find(
         handoff => handoff.body.content === 'tool:a:retryNumClick001'
       )?.body

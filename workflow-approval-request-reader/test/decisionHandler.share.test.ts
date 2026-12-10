@@ -290,7 +290,6 @@ describe('empty shares', () => {
         } satisfies SlackTargetHandoffContext,
         command,
         false,
-        0,
         2500
       )
       expect(result).toEqual({ ok: true })

@@ -97,10 +97,10 @@ Slack adapter that can deliver, or the budget spent) answers
 no more, so the same failure answers `200` and logs the error
 `slack_handoff_dropped`; a click is never capped, since Slack never retries one.
 Any other end answers `200`, including channel-reader's
-`429 conversation_queue_saturated` for a full conversation queue. The reader sends Slack's `X-Slack-Retry-Num` header in each
-message hand-off (not an enrollment's or a click's) as `slackRetryNum` (0 when
-absent); on any Slack request, a header that is not a non-negative integer is
-refused with `400 invalid_slack_retry_num`.
+`429 conversation_queue_saturated` for a full conversation queue. The reader reads
+Slack's `X-Slack-Retry-Num` header (0 when absent) for the last-retry cap only; no
+hand-off carries it. On any Slack request, a header that is not a non-negative
+integer is refused with `400 invalid_slack_retry_num`.
 
 Measurement: two `info` records time the Slack path. `slack_verify_duration`
 is written once per signature verification, unless control-api is not

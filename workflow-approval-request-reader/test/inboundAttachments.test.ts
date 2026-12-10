@@ -274,7 +274,6 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         responseThreadTs: null,
         slackEventKind: 'event_callback',
         mentionedTargetBot: false,
-        slackRetryNum: 0,
         attachments: [
           {
             providerAttachmentId: 'F_PDF_1',
@@ -1454,7 +1453,6 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         slackTarget,
         slackTextCmd,
         false,
-        0,
         2500
       )
       const slackAttachRes = await handoffSlackMessageToChannelReader(
@@ -1462,7 +1460,6 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         slackTarget,
         slackAttachCmd,
         false,
-        0,
         2500
       )
       const teamsTextRes = await handoffTeamsMessageToChannelReader(cfg, teamsTarget, teamsTextCmd)
@@ -1562,10 +1559,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       expect('slackEventType' in blockActionCmd!).toBe(false)
 
       expect(
-        await handoffSlackMessageToChannelReader(cfg, slackTarget, plainMessageCmd!, false, 0, 2500)
+        await handoffSlackMessageToChannelReader(cfg, slackTarget, plainMessageCmd!, false, 2500)
       ).toEqual({ ok: true })
       expect(
-        await handoffSlackMessageToChannelReader(cfg, slackTarget, blockActionCmd!, false, null, 2500)
+        await handoffSlackMessageToChannelReader(cfg, slackTarget, blockActionCmd!, false, 2500)
       ).toEqual({ ok: true })
 
       expect(handoff.received).toHaveLength(2)

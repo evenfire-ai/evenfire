@@ -901,7 +901,8 @@ export function createServer(cfg = config): http.Server {
         writeJson(res, 429, { error: 'rate_limited' })
         return true
       }
-      // Read once for every Slack request, before the limiter and the handoff.
+      // Read once for every Slack request, before the limiter and the handoff. Only the
+      // last-retry cap reads the number; the hand-off does not carry it.
       let slackRetryNum = 0
       if (medium === 'slack') {
         const parsedRetryNum = parseSlackRetryNum(req)
@@ -1111,7 +1112,6 @@ export function createServer(cfg = config): http.Server {
                 slackTarget,
                 message,
                 mentionedTargetBot,
-                retryNum,
                 waitMs
               )
             )

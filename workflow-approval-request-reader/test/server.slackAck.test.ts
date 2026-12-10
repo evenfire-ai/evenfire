@@ -372,7 +372,8 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       handoffs[0]!.body.providerEventId,
       handoffs[0]!.body.providerEventId,
     ])
-    expect(handoffs.map(handoff => handoff.body.slackRetryNum)).toEqual([0, 0, 1])
+    // X7: no hand-off carries the retry number.
+    expect(handoffs.every(handoff => !('slackRetryNum' in handoff.body))).toBe(true)
   })
 
   // S2 (R2, R3), reader half.
@@ -451,14 +452,12 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       expect(await handoffCount(2)).toHaveLength(2)
       expect(channelReader.endings[1]).toMatchObject({ index: 1, ending: retryAnswer.status })
 
-      // Slack's retry of the envelope is handed off with its retry number.
+      // Slack's retry of the envelope is handed off, without its retry number (X7).
       expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
       const handoffs = await handoffCount(3)
       expect(handoffs).toHaveLength(3)
-      expect(handoffs[2]!.body).toMatchObject({
-        providerEventId: handoffs[0]!.body.providerEventId,
-        slackRetryNum: 1,
-      })
+      expect(handoffs[2]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
+      expect(handoffs[2]!.body).not.toHaveProperty('slackRetryNum')
       expect(channelReader.endings[2]).toMatchObject({ index: 2, ending: retryAnswer.status })
       expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
     }
@@ -474,7 +473,8 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
     const handoffs = await handoffCount(2)
     expect(handoffs).toHaveLength(2)
-    expect(handoffs.map(handoff => handoff.body.slackRetryNum)).toEqual([0, 1])
+    // X7: neither hand-off carries the retry number.
+    expect(handoffs.every(handoff => !('slackRetryNum' in handoff.body))).toBe(true)
     expect(warnEntries('slack_handoff_transient')).toEqual([
       expect.objectContaining({ status: 503, error: 'slack_adapter_unavailable' }),
     ])
@@ -532,10 +532,8 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     await handoffCount(1)
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
     const handoffs = await handoffCount(2)
-    expect(handoffs[1]!.body).toMatchObject({
-      providerEventId: handoffs[0]!.body.providerEventId,
-      slackRetryNum: 1,
-    })
+    expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
+    expect(handoffs[1]!.body).not.toHaveProperty('slackRetryNum')
     expect(first.settled()).toBe(false)
     release.resolve(OK)
     expect(await first.done).toEqual(ACCEPTED)
@@ -842,7 +840,8 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       const event = humanMessage()
       expect(await deliver(TARGET_OPEN, event, '3')).toEqual(ACCEPTED)
       const handoffs = await handoffCount(1)
-      expect(handoffs[0]!.body.slackRetryNum).toBe(3)
+      expect(handoffs).toHaveLength(1)
+      expect(handoffs[0]!.body).not.toHaveProperty('slackRetryNum')
       const dropped = errorEntries('slack_handoff_dropped')
       expect(dropped).toEqual([
         expect.objectContaining({
