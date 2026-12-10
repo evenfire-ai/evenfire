@@ -188,6 +188,15 @@ export interface ChannelReaderRuntimeSource {
   sender: string
 }
 
+/**
+ * The origin of a cron result as mcp-host returns it: the runtime source of
+ * the turn that created the job, plus that turn's provider target when it had
+ * one (mcp-host copies it into the job origin).
+ */
+export interface CronResultOrigin extends ChannelReaderRuntimeSource {
+  providerTarget?: ProviderTargetIdentity
+}
+
 export interface RPCClientOptions {
   sleep?: (ms: number) => Promise<void>
   drainRetryMaxMs?: number
@@ -1116,7 +1125,7 @@ export class RPCClient {
   async getCronResults(): Promise<
     Array<{
       id: string
-      origin: ChannelReaderRuntimeSource
+      origin: CronResultOrigin
       response: string
       attachments?: Attachment[]
       cronJobId: string
@@ -1134,7 +1143,7 @@ export class RPCClient {
       const data = (await response.json()) as {
         results: Array<{
           id: string
-          origin: ChannelReaderRuntimeSource
+          origin: CronResultOrigin
           response: string
           attachments?: Attachment[]
           cronJobId: string

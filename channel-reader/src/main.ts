@@ -31,6 +31,7 @@ import { createProgressStream } from './progressClient'
 import { formatFinalMessage, formatProgressUpdate } from './progressFormatter'
 import {
   type ChannelReaderRuntimeSource,
+  type CronResultOrigin,
   type MessageResponse,
   RPCClient,
   type ShellAction,
@@ -1392,6 +1393,22 @@ export class ChannelReader {
     return this.adapterForChannelType(source.channelType)
   }
 
+  /**
+   * The adapter that delivers a cron result: the origin's CommunicationChannel
+   * adapter when the origin names one (no default, as adapterForMessage), else
+   * the runtime-channel lookup.
+   */
+  private adapterForCronOrigin(origin: CronResultOrigin): ChannelAdapter | undefined {
+    const target = origin.providerTarget
+    if (target?.communicationChannelNamespace && target.communicationChannelName) {
+      return this.adapterForCommunicationChannelRef(origin.channelType, {
+        namespace: target.communicationChannelNamespace,
+        name: target.communicationChannelName,
+      })
+    }
+    return this.adapterForRuntimeSource(origin)
+  }
+
   private slackReplyInThreads(
     providerTarget: ProviderTargetIdentity,
     responseThreadTs: string | null
@@ -2201,7 +2218,16 @@ export class ChannelReader {
       // the channel its remaining providers.
       emailGroups: if (spec.email?.length) {
         const adapter = this.adapterForChannel('email', channelCRD)
-        if (!adapter) break emailGroups
+        if (!adapter) {
+          console.warn(
+            '[Main] Skipping Email groups for ' +
+              channelCRD.namespace +
+              '/' +
+              channelCRD.name +
+              ': no email adapter; other providers on this channel still poll'
+          )
+          break emailGroups
+        }
         for (const group of spec.email) {
           const allowedSenders = new Set(group.emails)
           const messages = await adapter.fetchMessages(group.channelId, allowedSenders)
@@ -3829,12 +3855,22 @@ export class ChannelReader {
   /**
    * Poll mcp-host for pending cron task results and deliver them to channels.
    * Cron tasks bypass the approval gate, so mcp-host only emits completed results.
+   * A result whose origin names its CommunicationChannel goes out only through
+   * that channel's adapter; any other result through the adapter of its runtime
+   * channel or the medium's default.
+   * A result is acknowledged once its adapter's send returns without throwing.
+   * The result id is passed as `runId`, so a disconnected adapter or an email
+   * with no recipient throws; the result stays in mcp-host for the next cycle,
+   * and later results of the same poll are still attempted. A result Telegram
+   * or Slack has nothing to send for (empty text and no attachment the adapter
+   * can deliver, including file attachments mcp-host stripped on the first
+   * read) is acknowledged without a message.
    */
   private async pollCronResults(): Promise<void> {
     try {
       const results = await this.rpcClient.getCronResults()
       for (const result of results) {
-        const adapter = this.adapterForRuntimeSource(result.origin)
+        const adapter = this.adapterForCronOrigin(result.origin)
         if (!adapter) {
           console.warn(
             `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
@@ -3843,21 +3879,35 @@ export class ChannelReader {
         }
 
         // Cron tasks bypass the approval gate, so mcp-host only ever emits completed
-        // cron results (status === 'completed', no approval payload). Deliver and acknowledge.
+        // cron results (status === 'completed', no approval payload). Deliver, then
+        // acknowledge any send that did not throw.
         console.log(
           `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
         )
-        await adapter.sendMessage(
-          result.origin.channelId,
-          result.response,
-          undefined,
-          result.attachments
-        )
+        try {
+          // The cron result id as runId makes the Telegram, Slack and email adapters
+          // throw on a send that did not happen, so an undelivered result is not
+          // acknowledged (mcp-host deletes a result on the ack).
+          await adapter.sendMessage(
+            result.origin.channelId,
+            result.response,
+            undefined,
+            result.attachments,
+            { runId: result.id }
+          )
+        } catch (err) {
+          logCaughtError('error', 'cron_result_deliver_failed', err, {
+            cronResultId: result.id,
+            channelType: result.origin.channelType,
+          })
+          continue
+        }
         await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
         console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
       }
     } catch (err) {
-      // Silent — cron results are best-effort, don't break poll loop
+      // A failed read or ack stops this poll; the unacknowledged results are read
+      // again next cycle.
       logCaughtError('error', 'cron_poll_failed', err)
     }
   }
