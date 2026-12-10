@@ -561,6 +561,10 @@ type Real = {
   hideFault: null | 'rateLimit' | 'server' | 'badRequest'
   /** End of the Retry-After of a hide answered with 429: no hide POST before it. */
   hideRetryUntil: number
+  /** The catalog's hidden cap is full until the next hide POST meets it. */
+  hideCapFull: boolean
+  /** A capped hide was answered in this run: later hides are judged hidden (L3). */
+  hideCapMet: boolean
   /** `chat:getIndex` answers without the scheduler (a held gesture's own reads). */
   indexUnscheduled: boolean
   /**
@@ -2508,8 +2512,33 @@ class DeleteWithFailingHide extends DeleteChat {
       for (const server of Object.values(real.servers)) {
         server.setHiddenLimit(server.hiddenKeys().length)
       }
+      real.hideCapFull = true
     } else real.hideFault = this.kind
     await super.apply(real)
+  }
+}
+
+/**
+ * A delete that meets a full hidden cap, then another delete: the cap was a
+ * fault of the first POST, so the second hide is judged hidden (L3).
+ */
+class DeleteAfterCappedHide extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly first: number,
+    readonly second: number
+  ) {
+    super('rest')
+  }
+  label() {
+    return `deleteAfterCappedHide(#${this.first},#${this.second})`
+  }
+  async apply(real: Real) {
+    await new DeleteWithFailingHide('hiddenLimit', this.first, 'rest').apply(real)
+    await drain(real)
+    await new DeleteChat(this.second, 'rest').apply(real)
   }
 }
 
@@ -2599,7 +2628,14 @@ function activeKey(real: Real): string | null {
   return v.selectedAgent && v.activeChatId ? `${v.selectedAgent}:${v.activeChatId}` : null
 }
 
+/** The hidden cap is a fault of one POST: the catalog has room again after it. */
+function liftHideCap(real: Real) {
+  real.hideCapFull = false
+  for (const server of Object.values(real.servers)) server.setHiddenLimit(Number.POSITIVE_INFINITY)
+}
+
 function clearFaults(real: Real) {
+  liftHideCap(real)
   real.failNextHead = false
   real.rateLimitNext = false
   real.rejectNextTail = false
@@ -2855,6 +2891,7 @@ const raceCommandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
       )
       .map(([kind, pick, after]) => new DeleteWithFailingHide(kind, pick, after))
   ),
+  fc.tuple(pickArb, pickArb).map(([first, second]) => new DeleteAfterCappedHide(first, second)),
   ...[1, 2].map(() =>
     fc.tuple(agentArb, pickArb).map(([agent, pick]) => new RejoinPastGrace(agent, pick))
   ),
@@ -3082,6 +3119,8 @@ async function setup(
     deleted: new Set(),
     hideFault: null,
     hideRetryUntil: 0,
+    hideCapFull: false,
+    hideCapMet: false,
     indexUnscheduled: false,
     outboxPending: new Map(),
     outboxEndsTask: new Map(),
@@ -3344,7 +3383,20 @@ async function setup(
             : failures.hideBadRequest
       )
     }
+    const capped = real.hideCapFull
     const answer = server.hideSessions(clerum.boundIdentity(), scope, items)
+    // The fake answers at once: the cap met this POST, and lifts for the next.
+    if (capped) {
+      liftHideCap(real)
+      real.hideCapMet = true
+    } else if (real.hideCapMet && fault === null) {
+      void answer.then(
+        result => {
+          if (result.status === 'ok' && result.hidden > 0) count('hides judged after a capped one')
+        },
+        () => undefined
+      )
+    }
     count(fault ? `hide posts (${fault})` : 'hide posts')
     void answer.then(
       () => {
@@ -3604,6 +3656,7 @@ describe('session lists — reference model (F4d2)', () => {
         'hide posts (badRequest)',
         'acks rejected',
         'hide timers fired',
+        'hides judged after a capped one',
       ]) {
         expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
       }
