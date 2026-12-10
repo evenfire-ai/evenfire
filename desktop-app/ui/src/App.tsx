@@ -69,7 +69,9 @@ import { createChatLinkActivation } from '@lib/chatLinkActivation'
 import type { ChatLocalMatch } from '@lib/chatLocalSearch'
 import { buildLoadedChatSemanticModels } from '@lib/chatMessageSemantics'
 import {
+  hasComposerAttachmentOwnerContent,
   hasComposerDraftForWorkspaceOwner,
+  isComposerDraftOwnerAttachmentLive,
   releaseComposerDraftForWorkspaceTab,
 } from '@lib/composerDraftStore'
 import { findConversationEntry, openConversationTitle } from '@lib/conversationEntry'
@@ -915,7 +917,8 @@ export function App() {
         agentRef,
         chatDrawerDivertableRef.current,
         undefined,
-        hasComposerDraftForWorkspaceOwner
+        ownerId =>
+          hasComposerDraftForWorkspaceOwner(ownerId) || hasComposerAttachmentOwnerContent(ownerId)
       )
       if (prefillNewConversationWithGfsResource(sourceTab, agentRef, destination.draftOwnerId)) {
         workspaceTabsRef.current = destination.state
@@ -1120,7 +1123,13 @@ export function App() {
   const handleSelectChatAgentWithTabs = React.useCallback(
     (
       agentName: string,
-      options: { selectLatest?: boolean; chatId?: string; isRemote?: boolean; title?: string } = {}
+      options: {
+        selectLatest?: boolean
+        chatId?: string
+        isRemote?: boolean
+        title?: string
+        workspaceTabId?: string
+      } = {}
     ) => {
       // The controller's handleSelectChatAgent owns the tab store now (it
       // activates the matching chat tab so `navItem` derives to `chat` in the
@@ -1128,12 +1137,28 @@ export function App() {
       // is visible, selection swaps the drawer's chat in place (`keepNavItem`)
       // instead of navigating to full-screen and tearing the live app down.
       vm.clearAppsPicker()
+      const drawerBlank = chatDrawerVisibleRef.current
+        ? vm
+            .getWorkspaceTabs()
+            .tabs.find(
+              tab =>
+                tab.id === vm.lastActiveChatTabId &&
+                tab.kind === 'chat' &&
+                tab.chat?.chatId === null
+            )
+        : undefined
       vm.handleSelectChatAgent(
         agentName,
-        chatDrawerVisibleRef.current ? { ...options, keepNavItem: true } : options
+        chatDrawerVisibleRef.current
+          ? {
+              ...options,
+              ...(options.workspaceTabId || !drawerBlank ? {} : { workspaceTabId: drawerBlank.id }),
+              keepNavItem: true,
+            }
+          : options
       )
     },
-    [vm.clearAppsPicker, vm.handleSelectChatAgent]
+    [vm.clearAppsPicker, vm.getWorkspaceTabs, vm.handleSelectChatAgent, vm.lastActiveChatTabId]
   )
   const bootSplashLoading = vm.booting || vm.initialExperienceLoading
   const isAgentChatView =
@@ -3085,7 +3110,8 @@ export function App() {
         state,
         active,
         id,
-        hasComposerDraftForWorkspaceOwner
+        ownerId =>
+          hasComposerDraftForWorkspaceOwner(ownerId) || hasComposerAttachmentOwnerContent(ownerId)
       )
       // Drawer mode: the active tab is the app tab. Keep the chat tab reconcile
       // created/aligned (so the switcher lists it) but DON'T let it steal the
@@ -3862,9 +3888,16 @@ export function App() {
       ? activeWorkspaceTabForComposer.id
       : null
   const composerDraftOwnerId = chatDrawerVisible
-    ? (drawerComposerTab?.draftOwnerId ?? null)
-    : activeWorkspaceTabForComposer?.kind === 'chat'
-      ? (activeWorkspaceTabForComposer.draftOwnerId ?? null)
+    ? drawerComposerTab?.draftOwnerId &&
+      (drawerComposerTab.chat?.chatId == null ||
+        isComposerDraftOwnerAttachmentLive(drawerComposerTab.draftOwnerId))
+      ? drawerComposerTab.draftOwnerId
+      : null
+    : activeWorkspaceTabForComposer?.kind === 'chat' &&
+        activeWorkspaceTabForComposer.draftOwnerId &&
+        (activeWorkspaceTabForComposer.chat?.chatId == null ||
+          isComposerDraftOwnerAttachmentLive(activeWorkspaceTabForComposer.draftOwnerId))
+      ? activeWorkspaceTabForComposer.draftOwnerId
       : null
   const chatComposerStateValue = React.useMemo(
     () => ({
