@@ -289,6 +289,19 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
     return { id, email }
   }
 
+  // The channel fallback is opt-in: with no preferences row the GET answers
+  // channelFallbackEnabled false and a PUT that keeps it on without the opt-in
+  // marker is refused. The PUTs below keep it on, so V and W start opted in.
+  // The four columns exist at the base SHA too.
+  async function optInChannelFallback(userId: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO user_notification_preferences
+         (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled)
+       VALUES ($1::uuid, NULL, NULL, true)`,
+      [userId]
+    )
+  }
+
   async function session(user: { id: string; email: string }): Promise<string> {
     const issued = await createUserSession({
       userId: user.id,
@@ -586,6 +599,8 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
 
   it('Profile and preferences skip the projected row: U keeps its preferred row, V has no Slack medium, W does', async () => {
     const world = await seedWorld()
+    await optInChannelFallback(world.v)
+    await optInChannelFallback(world.w)
     const expectedPreferences = expectedVAndWPreferences(world)
 
     // Without the projected rows.
@@ -602,6 +617,7 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
       [world.w]
     )
     expect(cleared.rowCount).toBe(1)
+    await optInChannelFallback(world.w)
     const projectedRows = await projectEmailLinkRows(world)
     const uWith = await observeUPreference(world)
     expect(listedIds(uWith.admin)).toEqual(
@@ -802,6 +818,8 @@ describeRealPostgres('Projected account rows in Profile, preferences and targetR
   // beforeEach TRUNCATE leaves out the two identity tables the base does not have.
   it('without a projected row the readers give the base results', async () => {
     const world = await seedWorld()
+    await optInChannelFallback(world.v)
+    await optInChannelFallback(world.w)
     const u = await observeUPreference(world)
     expect(listedIds(u.admin)).toEqual([world.uCodeRow, world.uTelegramRow].sort())
     expect(preferredIds(u.admin)).toEqual([world.uTelegramRow])

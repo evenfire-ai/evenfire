@@ -183,6 +183,18 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
     return id
   }
 
+  // The plugin branch of the claim escalates only for a user whose preferences
+  // row has channel_fallback_enabled = true (opt-in). NULL preferences keep the
+  // claim's default medium choice. The four columns exist at the base SHA too.
+  async function optInChannelFallback(userId: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO user_notification_preferences
+         (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled)
+       VALUES ($1::uuid, NULL, NULL, true)`,
+      [userId]
+    )
+  }
+
   // Columns that exist at the base SHA too, so the Telegram fixtures run
   // unchanged there. `projected` keeps its default (false).
   async function insertAccount(input: {
@@ -347,6 +359,7 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
 
     it('Telegram: every claim branch gives the base result for the same fixtures', async () => {
       const userId = await insertUser('telegram-approver@example.test')
+      await optInChannelFallback(userId)
       await insertAccount({
         userId,
         medium: 'telegram',
@@ -554,6 +567,9 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       const ana = await insertUser('ana@example.test')
       const bob = await insertUser('bob@example.test')
       const carol = await insertUser('carol@example.test')
+      await optInChannelFallback(ana)
+      await optInChannelFallback(bob)
+      await optInChannelFallback(carol)
       const refA = addChannel('slack-a', [ana])
       const refB = addChannel('slack-b', [ana, bob, carol])
       emails.set('U0ANA1', 'ana@example.test')
@@ -637,10 +653,24 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         { provider_channel_id: 'D0ANADM1', communication_channel_ref: refA, projected: false },
         { provider_channel_id: 'C0CHANB1', communication_channel_ref: refB, projected: false },
       ])
+
+      // Witness for carol's queued delivery above: once her row is
+      // code-confirmed, the same delivery is claimed through ref B. Her opt-in
+      // is seeded, so only the projected state of her row kept it out.
+      expect(await codeLink(carol, 'U0CAROL1', 'slack-b', 'C0CHANB2')).toMatchObject({ ok: true })
+      expect(claimed(await claimSlack(refB))).toEqual([
+        {
+          id: forCarol,
+          medium: 'slack',
+          providerUserId: 'U0CAROL1',
+          providerChannelId: 'C0CHANB2',
+        },
+      ])
     })
 
     it('the Telegram default-medium subqueries ignore a newer projected Slack row', async () => {
       const u = await insertUser('u-telegram@example.test')
+      await optInChannelFallback(u)
       addChannel('slack-b', [u])
       await insertCodeIdentity(u, 'U0USER1', 2)
       await insertAccount({

@@ -108,6 +108,19 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     return result.rows[0].id
   }
 
+  // The plugin branch of the claim escalates only for a user whose preferences
+  // row has channel_fallback_enabled = true (opt-in, migration
+  // 0161_notification_channel_fallback_default_off). NULL preferences keep the
+  // claim's default medium choice.
+  async function optInChannelFallback(userId: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO user_notification_preferences
+         (user_id, preferred_medium, preferred_account_id, channel_fallback_enabled)
+       VALUES ($1::uuid, NULL, NULL, true)`,
+      [userId]
+    )
+  }
+
   async function createTeam(members: Array<{ userId: string; status: 'active' | 'deleted' }>) {
     const team = await pool.query<{ id: string }>(
       `INSERT INTO teams (name) VALUES ($1) RETURNING id`,
@@ -936,6 +949,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     const foreign = `${SANDBOX_NS}/foreign-${suffix()}`
     const [, name] = s.ref.split('/')
     const userId = await createUser()
+    await optInChannelFallback(userId)
     await createAccountRow({
       userId,
       workspaceId: s.workspaceId,
