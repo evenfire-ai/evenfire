@@ -354,6 +354,19 @@ function entryKey(eventId: string): string {
   return `provider:channels/${TARGET}:slack:T0FIXTURE:C0FIXTURE:${eventId}`
 }
 
+/** The accept mark `handleSlackHandoff` writes when it accepts a hand-off. */
+function acceptKey(eventId: string): string {
+  return `accepted:channels/${TARGET}:slack:T0FIXTURE:C0FIXTURE:${eventId}`
+}
+
+/** Duplicate lines logged so far (needs `quietLogs()`, which spies on console.warn). */
+function duplicateLines(): string[] {
+  return vi
+    .mocked(console.warn)
+    .mock.calls.map(call => String(call[0]))
+    .filter(line => line.includes('Duplicate provider message ignored'))
+}
+
 const ENROLLMENT_FAILED = 'Slack verification failed. Check that the code is active and try again.'
 const ENROLLMENT_UNCONFIRMED =
   'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
@@ -498,7 +511,23 @@ describe('authorization outcomes inside the job', () => {
     handOff: () => Promise<unknown>
     /** Replies and notices sent, by every send path the column uses. */
     replies: () => string[]
+    /** Every entry of processedProviderEvents: job marks and accept marks. */
     marks: () => number
+    /**
+     * Accept marks the first hand-off writes. A Slack hand-off is marked when
+     * it is accepted (X3), so a repeat of its Key is refused before the queue.
+     * Teams hand-offs and Telegram polls have no accept mark.
+     */
+    acceptMarks: 0 | 1
+    /** Repeats refused by an accept mark, each logged as a duplicate. */
+    acceptRefusals: () => number
+  }
+
+  function acceptDuplicateLines(): string[] {
+    return vi
+      .mocked(console.warn)
+      .mock.calls.map(call => String(call[0]))
+      .filter(line => line.startsWith('[Main] Duplicate provider message ignored: accepted:'))
   }
 
   function slackColumn(host: FakeMcpHost): Column {
@@ -512,6 +541,8 @@ describe('authorization outcomes inside the job', () => {
       },
       replies: () => [...h.sent.map(s => s.content), ...h.ephemeral.map(e => e.content)],
       marks: () => h.entries.size,
+      acceptMarks: 1,
+      acceptRefusals: () => acceptDuplicateLines().length,
     }
   }
 
@@ -525,6 +556,8 @@ describe('authorization outcomes inside the job', () => {
       },
       replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
       marks: () => t.entries.size,
+      acceptMarks: 0,
+      acceptRefusals: () => acceptDuplicateLines().length,
     }
   }
 
@@ -537,6 +570,8 @@ describe('authorization outcomes inside the job', () => {
       },
       replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
       marks: () => t.entries.size,
+      acceptMarks: 0,
+      acceptRefusals: () => acceptDuplicateLines().length,
     }
   }
 
@@ -584,9 +619,12 @@ describe('authorization outcomes inside the job', () => {
     undecided.map(([row, answer]) => [column, row, build, answer] as const)
   )
 
-  // S202 (R203, R204): no mark and no reply, so the next delivery authorizes again.
+  // S202 (R203, R204): no job mark and no reply. A Teams or Telegram repeat is
+  // authorized again. A Slack repeat is refused by the accept mark the first
+  // hand-off wrote, before the queue, and stays silent (R12: the user gets no
+  // reply after a transient authorize refusal).
   it.each(rows)(
-    'an undecided or refused authorization ends the job with no mark and no reply (%s, %s)',
+    'an undecided or refused authorization ends the job with no job mark and no reply (%s, %s)',
     async (_column, _row, build, answer) => {
       quietLogs()
       const host = new FakeMcpHost()
@@ -597,21 +635,23 @@ describe('authorization outcomes inside the job', () => {
       expect(host.authorizeCount).toBe(1)
       expect(host.createCount).toBe(0)
       expect(column.replies()).toEqual([])
-      expect(column.marks()).toBe(0)
+      expect(column.marks()).toBe(column.acceptMarks)
 
-      // The same event again: no mark held it, so it is authorized again.
       await expect(column.handOff()).resolves.toEqual({ ok: true })
-      expect(host.authorizeCount).toBe(2)
+      // Liveness witness: the repeat was either authorized again or refused at accept.
+      expect(host.authorizeCount).toBe(column.acceptMarks === 1 ? 1 : 2)
+      expect(column.acceptRefusals()).toBe(column.acceptMarks)
       expect(host.createCount).toBe(0)
       expect(column.replies()).toEqual([])
     }
   )
 
   // S202 (R110), the table's last row: an unresolved sender is a decision. The
-  // event is marked and the notice is sent once (Slack sends it as an
-  // ephemeral message, Teams and Telegram with sendMessage).
+  // event gets a job mark and the notice is sent once (Slack sends it as an
+  // ephemeral message, Teams and Telegram with sendMessage). A Slack event also
+  // holds its accept mark, so its repeat is refused before the queue.
   it.each(columns)(
-    'an undecided or refused authorization ends the job with no mark and no reply (%s, unresolved: marked, one notice)',
+    'an undecided or refused authorization ends the job with no job mark and no reply (%s, unresolved: marked, one notice)',
     async (_column, build) => {
       quietLogs()
       const host = new FakeMcpHost()
@@ -621,12 +661,13 @@ describe('authorization outcomes inside the job', () => {
       await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(1)
       expect(column.replies()).toHaveLength(1)
-      expect(column.marks()).toBe(1)
+      expect(column.marks()).toBe(1 + column.acceptMarks)
 
       await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(1)
       expect(host.createCount).toBe(0)
       expect(column.replies()).toHaveLength(1)
+      expect(column.acceptRefusals()).toBe(column.acceptMarks)
     }
   )
 })
@@ -700,7 +741,7 @@ describe('create outcomes inside the job', () => {
 
   // S204 (R205, R205c)
   it.each(rows.map(row => [row.name, row] as const))(
-    'a failed create gets one reply and leaves the event unmarked unless the body says it is not retryable (%s)',
+    'a failed create gets one reply and leaves no job mark unless the body says it is not retryable (%s)',
     async (_name, row) => {
       quietLogs()
       const { host, sent, reader, entries } = harness()
@@ -713,20 +754,25 @@ describe('create outcomes inside the job', () => {
       expect(host.createCount).toBe(1)
       expect(sent.map(reply => reply.content)).toEqual([row.reply])
       expect(entries.has(entryKey('ev-create'))).toBe(row.marked)
+      expect(entries.has(acceptKey('ev-create'))).toBe(true)
 
-      // The same event again: a retryable failure left no mark and creates
-      // again; a non-retryable one was marked and creates nothing.
+      // The same event again, retryable or not: the hand-off is refused by the
+      // accept mark, so no second job runs (R12, MS-6).
       await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
         ok: true,
       })
       await reader.flushConversationQueues()
-      expect(host.createCount).toBe(row.marked ? 1 : 2)
-      expect(sent).toHaveLength(row.marked ? 1 : 2)
+      expect(host.createCount).toBe(1)
+      expect(sent).toHaveLength(1)
+      // Liveness witness: the repeat reached the hand-off and met the mark.
+      expect(duplicateLines()).toEqual([
+        `[Main] Duplicate provider message ignored: ${acceptKey('ev-create')}`,
+      ])
     }
   )
 
   // S204 (R205b): mcp-host draining until the retry loop gives up.
-  it('a failed create gets one reply and leaves the event unmarked unless the body says it is not retryable (503 host_draining until the loop gives up)', async () => {
+  it('a failed create gets one reply and leaves no job mark unless the body says it is not retryable (503 host_draining until the loop gives up)', async () => {
     quietLogs()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
@@ -756,11 +802,13 @@ describe('create outcomes inside the job', () => {
 })
 
 describe('jobs of one sender run in order', () => {
-  // S205 (R207): a repeated event waits behind the first job and is skipped.
-  it('a repeated event and a second click queue behind the first job of their sender', async () => {
+  // S205 (R207): a repeated event is refused by the accept mark, before the
+  // queue; a second click with a new trigger waits behind the first job.
+  it('a repeated event is refused at accept and a second click queues behind the first job of its sender', async () => {
     quietLogs()
 
-    // R207: both deliveries answer ok; the second job finds the first's mark.
+    // R207: both deliveries answer ok; the repeat meets the first's accept mark
+    // and takes no queue slot.
     const repeated = harness()
     const gate = deferred<void>()
     repeated.host.authorize = async () => {
@@ -779,19 +827,28 @@ describe('jobs of one sender run in order', () => {
     expect(repeated.host.createCount).toBe(1)
     expect(await completeRuns()).toEqual(['task-fixture-1'])
     expect(repeated.shown()).toEqual([TASK_RESPONSE])
+    expect(duplicateLines()).toEqual([
+      `[Main] Duplicate provider message ignored: ${acceptKey('ev-repeat')}`,
+    ])
 
-    // Variant (R203): the first authorize answers 503, so the first job leaves
-    // no mark and the second job authorizes again and creates once.
+    // Variant (R203, R12): the first authorize answers 503, so the first job
+    // leaves no job mark and no reply. The repeat is still refused by the accept
+    // mark: no second job runs, and the user gets no reply.
     const variant = harness()
     const answers = [json(503, { error: 'unavailable' }), json(200, { authorized: true })]
     variant.host.authorize = async () => answers.shift() ?? json(500, { error: 'unexpected' })
     await variant.reader.handleSlackHandoff(slackHandoff('ev-repeat'))
     await variant.reader.handleSlackHandoff(slackHandoff('ev-repeat'))
     await variant.reader.flushConversationQueues()
-    expect(variant.host.authorizeCount).toBe(2)
-    expect(variant.host.createCount).toBe(1)
-    expect(await completeRuns()).toEqual(['task-fixture-1'])
-    expect(variant.shown()).toEqual([TASK_RESPONSE])
+    // Liveness witness: the first job ran and asked for its authorization once.
+    expect(variant.host.authorizeCount).toBe(1)
+    expect(variant.host.createCount).toBe(0)
+    expect(variant.entries.has(entryKey('ev-repeat'))).toBe(false)
+    expect(variant.shown()).toEqual([])
+    expect(duplicateLines()).toEqual([
+      `[Main] Duplicate provider message ignored: ${acceptKey('ev-repeat')}`,
+      `[Main] Duplicate provider message ignored: ${acceptKey('ev-repeat')}`,
+    ])
 
     // R213: a click is answered while authorize is pending; it is marked
     // before its command runs, and the command is awaited inside the job.
@@ -847,6 +904,11 @@ describe('jobs of one sender run in order', () => {
     expect(await settledSoon(reader.handleSlackHandoff(click))).toEqual({ ok: true })
     await reader.handleSlackHandoff(slackHandoff('ev-chat-1'))
     await reader.handleSlackHandoff(click)
+    // The repeated click is refused by its accept mark during its own hand-off,
+    // before it could take a queue slot.
+    expect(duplicateLines()).toEqual([
+      `[Main] Duplicate provider message ignored: ${acceptKey('ev-click-throws')}`,
+    ])
     await reader.handleSlackHandoff(slackHandoff('ev-chat-2'))
     await reader.flushConversationQueues()
 
@@ -867,11 +929,13 @@ describe('jobs of one sender run in order', () => {
     expect(workerLines).toHaveLength(1)
     expect(workerLines[0]?.[1]).toBe('chat.update failed')
 
-    // The repeated click was skipped as processed, before the second chat
-    // message's job ran.
+    // The repeated click was refused at accept, before the second chat
+    // message's job ran, and no job logged it as a duplicate.
     const warn = vi.mocked(console.warn)
     const duplicateIndex = warn.mock.calls.findIndex(call =>
-      String(call[0]).includes(`Duplicate provider message ignored: ${entryKey('ev-click-throws')}`)
+      String(call[0]).includes(
+        `Duplicate provider message ignored: ${acceptKey('ev-click-throws')}`
+      )
     )
     expect(duplicateIndex).toBeGreaterThanOrEqual(0)
     const duplicateOrder = warn.mock.invocationCallOrder[duplicateIndex]!
@@ -880,8 +944,8 @@ describe('jobs of one sender run in order', () => {
       .filter(([url]) => new URL(url).pathname === '/v1/runtime/messages')
       .map(([, order]) => order)
     expect(createOrders).toHaveLength(2)
-    expect(createOrders[0]!).toBeLessThan(duplicateOrder)
     expect(duplicateOrder).toBeLessThan(createOrders[1]!)
+    expect(duplicateLines()).toHaveLength(1)
   })
 })
 describe('Slack hand-offs that report their own failures', () => {
@@ -931,7 +995,7 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(host.createCount).toBe(0)
   })
 
-  it('a failed workflow-result delivery posts its own text or logs, and writes no mark', async () => {
+  it('a failed workflow-result delivery posts its own text or logs, and keeps the accept mark', async () => {
     quietLogs()
     const workflowRunId = '11111111-2222-4333-8444-555555555555'
     const downloadPath = '/v1/runtime/workflow-results/latest'
@@ -948,10 +1012,12 @@ describe('Slack hand-offs that report their own failures', () => {
     await flush()
     expect(failedDownload.host.count(downloadPath)).toBe(1)
     expect(failedDownload.sent.map(reply => reply.content)).toEqual(['run fixture not found'])
-    expect(failedDownload.entries.size).toBe(0)
+    // The click was accepted before its delivery ran, so it keeps its accept
+    // mark whatever the delivery's outcome; a user's new click is a new Key.
+    expect([...failedDownload.entries.keys()]).toEqual([acceptKey('ev-download-404')])
 
     // R126: a delivery that throws is logged once; the branch is not enqueued
-    // and writes no mark.
+    // and writes no job mark, only the accept mark.
     const throwing = harness()
     const error = vi.mocked(console.error)
     error.mockClear()
@@ -966,7 +1032,7 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(throwing.host.count(downloadPath)).toBe(1)
     expect(throwing.adapter.sendMessage).toHaveBeenCalledTimes(1)
     expect(errorLines(error, 'slack_workflow_result_delivery_failed')).toHaveLength(1)
-    expect(throwing.entries.size).toBe(0)
+    expect([...throwing.entries.keys()]).toEqual([acceptKey('ev-download-post-throws')])
     expect(throwing.host.authorizeCount).toBe(0)
     expect(throwing.host.createCount).toBe(0)
   })
@@ -988,7 +1054,8 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(withAdapter.host.count(downloadPath)).toBe(1)
 
     // R125: without the Slack adapter the hand-off is refused as retryable,
-    // so the reader keeps the event for a later delivery; nothing is fetched.
+    // so Slack delivers the event again; nothing is fetched and no accept mark
+    // is written.
     const noAdapter = harness({ withAdapter: false })
     await expect(
       noAdapter.reader.handleSlackHandoff({
@@ -1000,6 +1067,7 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(noAdapter.host.count(downloadPath)).toBe(0)
     expect(noAdapter.host.requests).toHaveLength(0)
     expect(noAdapter.sent).toHaveLength(0)
+    expect(noAdapter.entries.size).toBe(0)
 
     // R129: a Teams workflow-result hand-off without a Teams adapter still
     // answers ok (the harness holds only a Slack adapter).

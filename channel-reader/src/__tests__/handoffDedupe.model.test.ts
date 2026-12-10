@@ -8,8 +8,8 @@ import type {
   TeamsMessageHandoff,
 } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
-import { type MessageResponse, RPCClient } from '../rpcClient'
-import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
+import { RPCClient } from '../rpcClient'
+import type { Message, ProviderIdentity } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -19,7 +19,8 @@ vi.hoisted(() => {
  * The Slack boundary of the S110 model: every `WebClient` the real
  * `SlackAdapter`s build reads its `auth.test` answer from the harness of the
  * current run, and records its posts with the adapter generation that built it.
- * Dev's dedupe and mention model below uses an adapter fake and never builds one.
+ * The dedupe and mention model that lived here moved to slackAcceptMark.model.test.ts
+ * (M-CR), which uses an adapter fake and never builds one.
  */
 const slackBoundary = vi.hoisted(() => ({
   generation: 0,
@@ -76,400 +77,6 @@ vi.mock('@slack/web-api', () => ({
   }),
 }))
 
-const MENTION_NOTICE =
-  'Approval commands must mention this bot. Send it again starting with a mention of me, for example: @bot /approve'
-
-const TARGETS = ['slack-a', 'slack-b'] as const
-const EVENT_IDS = ['e1', 'e2', 'e3'] as const
-
-/**
- * Fixed, labelled contents. The reference model classifies a delivery by its
- * label, never by calling the production recognisers.
- */
-const CONTENTS = {
-  chat: { text: 'hello bot', isCommand: false },
-  toolCommand: { text: '/approve', isCommand: true },
-  workflowCommand: { text: '/deny my-workflow', isCommand: true },
-  notACommand: { text: '/deny always', isCommand: false },
-} as const
-type ContentLabel = keyof typeof CONTENTS
-
-type Target = (typeof TARGETS)[number]
-type EventId = (typeof EVENT_IDS)[number]
-
-type Delivery = {
-  seq: number
-  target: Target
-  eventId: EventId
-  label: ContentLabel
-  mentioned: boolean
-  authorized: boolean
-  /** Reference model: first delivery of (target, event id), so it must be processed. */
-  processed: boolean
-}
-
-type Model = {
-  deliveries: Delivery[]
-  delivered: Set<string>
-  inFlight: Set<string>
-}
-
-const completedResponse: MessageResponse = { success: true, status: 'completed', response: 'ok' }
-
-function deliveryKey(target: string, eventId: string): string {
-  return `${target}|${eventId}`
-}
-
-function messageTs(seq: number): string {
-  return `${1764500000 + seq}.000100`
-}
-
-function seqFromTs(ts: string | undefined): number {
-  return Number.parseInt(String(ts).split('.')[0]!, 10) - 1764500000
-}
-
-class Real {
-  readonly sent: Array<{ threadTs: string | undefined; content: string }> = []
-  readonly authorizeCalls: ProviderIdentity[] = []
-  /** Most authorizations waiting at once, to show that the scheduler reordered them. */
-  maxPendingAuthorizations = 0
-  readonly inFlight: Array<Promise<unknown>> = []
-  readonly handlerSeqs: number[] = []
-  readonly forwardedSeqs: number[] = []
-  /**
-   * The answer for each (target, event id). The queue worker asks for the
-   * authorization after the hand-off returned, so it is set per delivery.
-   */
-  readonly authorizedFor = new Map<string, boolean>()
-  readonly reader: ChannelReader
-
-  constructor(readonly scheduler: fc.Scheduler) {
-    const rpc: NonNullable<ChannelReaderOptions['rpcClient']> = {
-      healthCheck: vi.fn(async () => true),
-      sendMessage: vi.fn(async (message: Message) => {
-        this.forwardedSeqs.push(seqFromTs(message.messageId))
-        return completedResponse
-      }),
-      getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
-      getTaskResult: vi.fn(async () => completedResponse),
-      sendApproval: vi.fn(async () => ({ success: true as const })),
-      sendDenial: vi.fn(async () => ({ success: true as const })),
-      sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
-      resolveWorkflowApproval: vi.fn(async () => null),
-      fetchDeliveries: vi.fn(async () => []),
-      acknowledge: vi.fn(async () => undefined),
-      fail: vi.fn(async () => undefined),
-      confirmTelegramChallenge: vi.fn(async () => ({
-        ok: true as const,
-        accountId: 'account-1',
-        userEmail: 'user@example.com',
-      })),
-      getCronResults: vi.fn(async () => []),
-      acknowledgeCronResult: vi.fn(async () => undefined),
-      // The scheduler decides when each authorization answers, which walks the
-      // await between the dedupe check and the dedupe mark.
-      authorizeProviderMessage: vi.fn((identity: ProviderIdentity) => {
-        this.authorizeCalls.push(identity)
-        const authorized =
-          this.authorizedFor.get(
-            deliveryKey(
-              identity.providerTarget?.communicationChannelName ?? '',
-              identity.providerEventId.split(':').at(-1) ?? ''
-            )
-          ) ?? false
-        // A refused sender is refused with reason 'unresolved', as
-        // RPCClient.authorizeProviderMessage reports it (src/rpcClient.ts).
-        const answer = scheduler.schedule(
-          Promise.resolve(
-            authorized ? { authorized } : { authorized, reason: 'unresolved' as const }
-          ),
-          `authorize ${identity.providerTarget?.communicationChannelName} ${identity.providerEventId}`
-        )
-        this.maxPendingAuthorizations = Math.max(this.maxPendingAuthorizations, scheduler.count())
-        return answer
-      }),
-    }
-    const adapter: ChannelAdapter = {
-      channelType: 'slack',
-      connect: vi.fn(async () => undefined),
-      disconnect: vi.fn(async () => undefined),
-      canDeliver: () => true,
-      fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async (_channelId, content, replyTo) => {
-        this.sent.push({ threadTs: replyTo, content })
-        return `sent-${this.sent.length}`
-      }),
-      editMessage: vi.fn(async () => undefined),
-    }
-    this.reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
-    const internals = this.reader as unknown as {
-      handleApprovalCommand: (msg: Message, ...rest: unknown[]) => Promise<void>
-      workflowApprovalCoordinator: {
-        handleDecisionCommand: (msg: Message, ...rest: unknown[]) => Promise<void>
-      }
-    }
-    const handleApprovalCommand = internals.handleApprovalCommand.bind(this.reader)
-    internals.handleApprovalCommand = async (msg, ...rest) => {
-      this.handlerSeqs.push(seqFromTs(msg.messageId))
-      return handleApprovalCommand(msg, ...rest)
-    }
-    const coordinator = internals.workflowApprovalCoordinator
-    const handleDecisionCommand = coordinator.handleDecisionCommand.bind(coordinator)
-    coordinator.handleDecisionCommand = async (msg, ...rest) => {
-      this.handlerSeqs.push(seqFromTs(msg.messageId))
-      return handleDecisionCommand(msg, ...rest)
-    }
-  }
-}
-
-class DeliverCommand implements fc.AsyncCommand<Model, Real> {
-  constructor(
-    private readonly target: Target,
-    private readonly eventId: EventId,
-    private readonly label: ContentLabel,
-    private readonly mentioned: boolean,
-    private readonly authorized: boolean
-  ) {}
-
-  // A second delivery of the same (target, event id) while the first still
-  // waits on its authorization is excluded: both pass the dedupe check before
-  // either marks it. That gap is pre-existing and outside this model; on the
-  // production path the approval reader marks the event before the hand-off.
-  check(model: Readonly<Model>): boolean {
-    return !model.inFlight.has(deliveryKey(this.target, this.eventId))
-  }
-
-  async run(model: Model, real: Real): Promise<void> {
-    const key = deliveryKey(this.target, this.eventId)
-    const seq = model.deliveries.length
-    model.deliveries.push({
-      seq,
-      target: this.target,
-      eventId: this.eventId,
-      label: this.label,
-      mentioned: this.mentioned,
-      authorized: this.authorized,
-      processed: !model.delivered.has(key),
-    })
-    model.delivered.add(key)
-    model.inFlight.add(key)
-
-    const handoff: SlackMessageHandoff = {
-      kind: 'slack.message',
-      content: CONTENTS[this.label].text,
-      // One sender per event id. The per-conversation FIFO (conversationQueueKey
-      // in src/main.ts) runs one sender's messages one at a time, so two
-      // senders are needed for two authorizations to wait at once.
-      providerUserId: this.eventId === 'e2' ? 'U0FIXTUREUSER2' : 'U0FIXTUREUSER',
-      providerWorkspaceId: 'T0FIXTURE',
-      providerChannelId: 'C0FIXTURE',
-      providerEventId: `slack:T0FIXTURE:C0FIXTURE:${this.eventId}`,
-      providerMessageTs: messageTs(seq),
-      responseThreadTs: messageTs(seq),
-      providerTarget: {
-        hostRef: 'test-host',
-        communicationChannelNamespace: 'channels',
-        communicationChannelName: this.target,
-      },
-      mentionedTargetBot: this.mentioned,
-    }
-    // A repeat is never authorized, so only the first delivery's answer is read.
-    if (model.deliveries[seq]!.processed) real.authorizedFor.set(key, this.authorized)
-    real.inFlight.push(real.reader.handleSlackHandoff(handoff))
-  }
-
-  toString(): string {
-    return `Deliver(${this.target},${this.eventId},${this.label},${this.mentioned ? 'mentioned' : 'bare'},${this.authorized ? 'authorized' : 'unauthorized'})`
-  }
-}
-
-class ResolveOneCommand implements fc.AsyncCommand<Model, Real> {
-  check(): boolean {
-    return true
-  }
-
-  async run(_model: Model, real: Real): Promise<void> {
-    if (real.scheduler.count() > 0) await real.scheduler.waitOne()
-  }
-
-  toString(): string {
-    return 'ResolveOne'
-  }
-}
-
-/**
- * A hand-off returns once its message is queued on the per-conversation FIFO
- * (`enqueueConversationMessage` in src/main.ts); the queue worker asks for the
- * authorization later, one message at a time. Release every authorization the
- * workers ask for until the queues are drained.
- */
-async function settle(model: Model, real: Real): Promise<void> {
-  let drained = false
-  const drain = Promise.all(real.inFlight)
-    .then(() => real.reader.flushConversationQueues())
-    .then(() => {
-      drained = true
-    })
-  while (!drained) {
-    if (real.scheduler.count() > 0) await real.scheduler.waitAll()
-    else await new Promise(resolve => setTimeout(resolve, 0))
-  }
-  await drain
-  model.inFlight.clear()
-}
-
-function count(values: number[], seq: number): number {
-  return values.filter(value => value === seq).length
-}
-
-/** The invariants, evaluated with no authorization pending. */
-function violationsAtRest(model: Model, real: Real): string[] {
-  const violations: string[] = []
-
-  // A delivery to one target never suppresses a delivery to another, and a
-  // repeat of one (target, event id) is authorized once.
-  const expectedAuthorized = model.deliveries
-    .filter(d => d.processed)
-    .map(d => deliveryKey(d.target, d.eventId))
-    .sort()
-  const actualAuthorized = real.authorizeCalls
-    .map(identity =>
-      deliveryKey(
-        identity.providerTarget?.communicationChannelName ?? '',
-        identity.providerEventId.split(':').at(-1) ?? ''
-      )
-    )
-    .sort()
-  if (JSON.stringify(actualAuthorized) !== JSON.stringify(expectedAuthorized)) {
-    violations.push(
-      `authorizations ${JSON.stringify(actualAuthorized)} != ${JSON.stringify(expectedAuthorized)}`
-    )
-  }
-
-  const noticeSeqs = real.sent
-    .filter(reply => reply.content === MENTION_NOTICE)
-    .map(reply => seqFromTs(reply.threadTs))
-  let expectedNotices = 0
-  for (const d of model.deliveries) {
-    const acted = d.processed && d.authorized
-    const isCommand = CONTENTS[d.label].isCommand
-    const wantNotice = acted && isCommand && !d.mentioned ? 1 : 0
-    const wantHandler = acted && isCommand && d.mentioned ? 1 : 0
-    const wantForward = acted && !isCommand ? 1 : 0
-    expectedNotices += wantNotice
-    const got = {
-      notice: count(noticeSeqs, d.seq),
-      handler: count(real.handlerSeqs, d.seq),
-      forward: count(real.forwardedSeqs, d.seq),
-    }
-    if (got.notice !== wantNotice || got.handler !== wantHandler || got.forward !== wantForward) {
-      violations.push(
-        `delivery ${d.seq} ${JSON.stringify(d)}: got ${JSON.stringify(got)}, want notice ${wantNotice} handler ${wantHandler} forward ${wantForward}`
-      )
-    }
-  }
-  // One notice per target that received a bare command, and no approval
-  // decided by a command that did not mention the bot.
-  if (noticeSeqs.length !== expectedNotices) {
-    violations.push(`notices ${noticeSeqs.length} != ${expectedNotices}`)
-  }
-  for (const seq of real.handlerSeqs) {
-    if (!model.deliveries[seq]?.mentioned)
-      violations.push(`unmentioned delivery ${seq} reached a handler`)
-  }
-  return violations
-}
-
-class SettleCommand implements fc.AsyncCommand<Model, Real> {
-  check(): boolean {
-    return true
-  }
-
-  async run(model: Model, real: Real): Promise<void> {
-    await settle(model, real)
-    expect(violationsAtRest(model, real)).toEqual([])
-  }
-
-  toString(): string {
-    return 'Settle'
-  }
-}
-
-describe('channel-reader hand-off dedupe and mention model', () => {
-  it('keeps per-target dedupe, the mention notice and the approval handlers consistent under any authorization order', async () => {
-    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    let runs = 0
-    let deliveriesChecked = 0
-    // Volume witnesses: every invariant above must have been exercised.
-    const coverage = {
-      runsWithConcurrentAuthorizations: 0,
-      droppedRepeats: 0,
-      eventIdsDeliveredToBothTargets: 0,
-      notices: 0,
-      handlerEntries: 0,
-      forwards: 0,
-      unauthorizedDeliveries: 0,
-    }
-    try {
-      await fc.assert(
-        fc.asyncProperty(
-          fc.scheduler(),
-          fc.commands(
-            [
-              fc
-                .tuple(
-                  fc.constantFrom(...TARGETS),
-                  fc.constantFrom(...EVENT_IDS),
-                  fc.constantFrom(...(Object.keys(CONTENTS) as ContentLabel[])),
-                  fc.boolean(),
-                  fc.boolean()
-                )
-                .map(args => new DeliverCommand(...args) as fc.AsyncCommand<Model, Real>),
-              fc.constant(new SettleCommand()),
-              fc.constant(new ResolveOneCommand()),
-            ],
-            { maxCommands: 30 }
-          ),
-          async (s, commands) => {
-            const model: Model = { deliveries: [], delivered: new Set(), inFlight: new Set() }
-            const real = new Real(s)
-            await fc.asyncModelRun(() => ({ model, real }), commands)
-            await settle(model, real)
-            expect(violationsAtRest(model, real)).toEqual([])
-            runs += 1
-            deliveriesChecked += model.deliveries.length
-            if (real.maxPendingAuthorizations >= 2) coverage.runsWithConcurrentAuthorizations += 1
-            coverage.droppedRepeats += model.deliveries.filter(d => !d.processed).length
-            coverage.eventIdsDeliveredToBothTargets += EVENT_IDS.filter(id =>
-              TARGETS.every(target => model.delivered.has(deliveryKey(target, id)))
-            ).length
-            coverage.notices += real.sent.filter(reply => reply.content === MENTION_NOTICE).length
-            coverage.handlerEntries += real.handlerSeqs.length
-            coverage.forwards += real.forwardedSeqs.length
-            coverage.unauthorizedDeliveries += model.deliveries.filter(
-              d => d.processed && !d.authorized
-            ).length
-          }
-        ),
-        { numRuns: 200 }
-      )
-    } finally {
-      log.mockRestore()
-      warn.mockRestore()
-    }
-    expect(runs).toBe(200)
-    expect(deliveriesChecked).toBeGreaterThan(0)
-    for (const [name, value] of Object.entries(coverage)) {
-      expect(value, name).toBeGreaterThan(0)
-    }
-  })
-})
-
 // ---------------------------------------------------------------------------
 // S110 · channel-reader accept-on-enqueue model (spec r8, C6 "Model-based test")
 //
@@ -523,8 +130,19 @@ type S110Handoff = {
   conversationKey: string
   markKey: string
   expected: SlackHandoffResponse
-  /** Why the model expects that answer, for the coverage witnesses. */
-  expectedReason: 'accepted' | 'notDeliverable' | 'absent' | 'saturated'
+  /**
+   * Why the model expects that answer, for the coverage witnesses.
+   * `acceptMarked`: a Slack repeat of a Key channel-reader already accepted,
+   * answered ok by the accept mark before any adapter or queue check (X1).
+   */
+  expectedReason: 'accepted' | 'acceptMarked' | 'notDeliverable' | 'absent' | 'saturated'
+  /** An `acceptMarked` repeat sent while its adapter could not deliver (D1). */
+  refusedWhileUndeliverable?: boolean
+  /**
+   * An `acceptMarked` repeat sent during the same rebuild in which its Key was
+   * accepted (R35).
+   */
+  refusedInRebuildOfAcceptance?: boolean
   acceptedDuringRebuild: boolean
   /** Index of the restart in progress when it was accepted during a rebuild. */
   rebuildRestart: number | null
@@ -567,7 +185,11 @@ type S110Model = {
   handoffs: S110Handoff[]
   /** Per conversation key: accepted hand-offs whose job has not ended. */
   queued: Map<string, number[]>
-  /** Mark keys of every accepted hand-off. */
+  /**
+   * Mark keys of every accepted hand-off. For a Slack hand-off this is also
+   * channel-reader's accept mark: no command removes one (no sweep runs, and
+   * restart() keeps processedProviderEvents).
+   */
   acceptedMarkKeys: Set<string>
   /** Set from the start of the restart's teardown until restart() settles. */
   rebuilding: boolean
@@ -694,10 +316,6 @@ class S110Real {
   readonly unkeyedConfirmNonces: string[] = []
   /** The mark entry each keyed confirm saw, to check that X102 never replaced it (S-104). */
   readonly markAtConfirm = new Map<string, unknown>()
-  /** Jobs that ended without an authorize: skipped as processed or in flight. */
-  skippedRepeats = 0
-  /** Of those, the jobs whose mark was already written when they started. */
-  skippedAsProcessed = 0
   private restartOutcome: S110RestartOutcome = 'ok'
   readonly internals: {
     adapterRebuild: Promise<void> | null
@@ -772,18 +390,10 @@ class S110Real {
       const busyKeys = [...this.running.values()].filter(value => value > 0).length
       this.maxConcurrentKeys = Math.max(this.maxConcurrentKeys, busyKeys)
       this.jobsStarted.push(seq)
-      const authorizesBefore = this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0
-      const markedAtStart = (
-        this.reader as unknown as { processedProviderEvents: Map<string, unknown> }
-      ).processedProviderEvents.has(handoff.markKey)
       try {
         await handleMessages(messages)
       } finally {
         this.running.set(key, (this.running.get(key) ?? 1) - 1)
-        if ((this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0) === authorizesBefore) {
-          this.skippedRepeats += 1
-          if (markedAtStart) this.skippedAsProcessed += 1
-        }
         this.jobsEnded.push(seq)
         const queue = this.model.queued.get(key) ?? []
         const index = queue.indexOf(seq)
@@ -1117,7 +727,12 @@ class S110Real {
     const total = [...model.queued.values()].reduce((sum, queue) => sum + queue.length, 0)
     let expected: SlackHandoffResponse
     let expectedReason: S110Handoff['expectedReason']
-    if (!model.rebuilding && adapterState !== 'deliverable') {
+    if (model.acceptedMarkKeys.has(markKey)) {
+      // X1, D1: the accept mark is checked first, in every adapter state and
+      // during a rebuild; the repeat takes no queue slot.
+      expected = { ok: true }
+      expectedReason = 'acceptMarked'
+    } else if (!model.rebuilding && adapterState !== 'deliverable') {
       expected = { ok: false, status: 503, error: 'slack_adapter_unavailable' }
       expectedReason = adapterState
     } else if (
@@ -1147,6 +762,17 @@ class S110Real {
       rebuildRestart: accepted && model.rebuilding ? model.restarts.length - 1 : null,
       idleFresh:
         accepted && !model.rebuilding && depth === 0 && !model.acceptedMarkKeys.has(markKey),
+      refusedWhileUndeliverable:
+        expectedReason === 'acceptMarked' && !model.rebuilding && adapterState !== 'deliverable',
+      refusedInRebuildOfAcceptance:
+        expectedReason === 'acceptMarked' &&
+        model.rebuilding &&
+        model.handoffs.some(
+          earlier =>
+            earlier.markKey === markKey &&
+            earlier.acceptedDuringRebuild &&
+            earlier.rebuildRestart === model.restarts.length - 1
+        ),
     }
     model.handoffs.push(handoff)
     if (accepted) {
@@ -1269,6 +895,15 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       // S-203: no 503 while the rebuild flag was set or for a deliverable adapter.
       if (handoff.acceptedDuringRebuild || handoff.expectedReason === 'accepted') {
         violations.push(`S-203: hand-off ${seq} answered 503 during a rebuild or when deliverable`)
+      }
+    }
+    // X1: a repeat refused by the accept mark takes no queue slot, so it runs
+    // no job, creates no task and reaches no approve route.
+    if (handoff.expectedReason === 'acceptMarked') {
+      if (real.jobsStarted.includes(seq)) violations.push(`X1: refused repeat ${seq} ran a job`)
+      if (real.createSeqs.includes(seq)) violations.push(`X1: refused repeat ${seq} created a task`)
+      if (real.approveSeqs.includes(seq)) {
+        violations.push(`X1: refused click ${seq} reached the approve route`)
       }
     }
     // L-201, observed during the run: an idle key's answer arrives while its
@@ -1616,7 +1251,12 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       runsWithHandoffDuringRebuild: 0,
       notDeliverable503: 0,
       absentAdapter503: 0,
-      repeatsSkippedAsProcessed: 0,
+      // Slack repeats channel-reader refused by its accept mark, counted from
+      // its own duplicate lines (liveness witness of X1; Addendum 3), and those
+      // sent while the adapter could not deliver (D1).
+      repeatsRefusedByAcceptMark: 0,
+      repeatsRefusedByAcceptMarkWhileUndeliverable: 0,
+      repeatsRefusedByAcceptMarkInRebuildOfAcceptance: 0,
       runsWithConcurrentJobsOfDifferentKeys: 0,
       hungKeys: 0,
       idleKeyAnswersWithPendingAuthorize: 0,
@@ -1713,6 +1353,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
               s.schedule(Promise.resolve(), 'conversations.info')
             const model = s110EmptyModel()
             const real = new S110Real(s, model)
+            const warnsBefore = warn.mock.calls.length
             try {
               await real.initialize()
               await fc.asyncModelRun(() => ({ model, real }), commands)
@@ -1734,7 +1375,21 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.absentAdapter503 += model.handoffs.filter(
               h => h.expectedReason === 'absent'
             ).length
-            coverage.repeatsSkippedAsProcessed += real.skippedAsProcessed
+            const acceptDuplicateLines = warn.mock.calls
+              .slice(warnsBefore)
+              .filter(call =>
+                String(call[0]).startsWith('[Main] Duplicate provider message ignored: accepted:')
+              ).length
+            const refusedRepeats = model.handoffs.filter(h => h.expectedReason === 'acceptMarked')
+            // Every repeat the model refuses is one refusal logged by channel-reader.
+            expect(acceptDuplicateLines).toBe(refusedRepeats.length)
+            coverage.repeatsRefusedByAcceptMark += acceptDuplicateLines
+            coverage.repeatsRefusedByAcceptMarkWhileUndeliverable += refusedRepeats.filter(
+              h => h.refusedWhileUndeliverable
+            ).length
+            coverage.repeatsRefusedByAcceptMarkInRebuildOfAcceptance += refusedRepeats.filter(
+              h => h.refusedInRebuildOfAcceptance
+            ).length
             if (real.maxConcurrentKeys >= 2) coverage.runsWithConcurrentJobsOfDifferentKeys += 1
             coverage.hungKeys += model.hungKeys.size
             coverage.idleKeyAnswersWithPendingAuthorize += model.handoffs.filter(

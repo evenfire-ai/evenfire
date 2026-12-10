@@ -234,8 +234,9 @@ describe('Slack inbound attachments (X7)', () => {
     expect(await reader.handleSlackHandoff(sameTs)).toEqual({ ok: true })
     await reader.flushConversationQueues()
 
+    // The second copy is refused by the accept mark, before the queue.
     expect(warn).toHaveBeenCalledWith(
-      '[Main] Duplicate provider message ignored: provider:channels/slack-cc:slack:T123:C123:Ev1'
+      '[Main] Duplicate provider message ignored: accepted:channels/slack-cc:slack:T123:C123:Ev1'
     )
     // Witness: the first handoff ingested its file and was forwarded once.
     expect(rpc.ingestChannelAttachment).toHaveBeenCalledTimes(1)
@@ -1175,7 +1176,7 @@ describe('Slack message handoff intake', () => {
       expect(await reader.handleSlackHandoff(second)).toEqual({ ok: true })
       await reader.flushConversationQueues()
       expect(warn).toHaveBeenCalledWith(
-        `[Main] Duplicate provider message ignored: provider:channels/slack-cc:${plainMessage.providerEventId}`
+        `[Main] Duplicate provider message ignored: accepted:channels/slack-cc:${plainMessage.providerEventId}`
       )
       expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
 

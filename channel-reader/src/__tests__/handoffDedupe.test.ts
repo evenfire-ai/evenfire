@@ -139,11 +139,13 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    // The repeat is refused by slack-a's accept mark, before the queue.
     expect(duplicateWarnings(warn)).toEqual([
-      `[Main] Duplicate provider message ignored: provider:channels/slack-a:${SLACK_EVENT_ID}`,
+      `[Main] Duplicate provider message ignored: accepted:channels/slack-a:${SLACK_EVENT_ID}`,
     ])
-    // Liveness witness: every hand-off, including the dropped repeat, entered handleMessages.
-    expect(providerEventLines(log)).toHaveLength(3)
+    // Liveness witness: the two accepted hand-offs entered handleMessages; the
+    // refused repeat did not.
+    expect(providerEventLines(log)).toHaveLength(2)
   })
 
   it('same event id from two targets is processed twice, from one target once (Telegram group)', async () => {
@@ -210,11 +212,11 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     expect(rpc.sendApproval).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
     expect(duplicateWarnings(warn)).toEqual([
-      `[Main] Duplicate provider message ignored: provider:channels/slack-a:${SLACK_EVENT_ID}`,
+      `[Main] Duplicate provider message ignored: accepted:channels/slack-a:${SLACK_EVENT_ID}`,
     ])
-    // Liveness witness: both deliveries entered handleMessages, and the first
-    // was authorized before it got the notice.
-    expect(providerEventLines(log)).toHaveLength(2)
+    // Liveness witness: the first delivery entered handleMessages and was
+    // authorized before it got the notice; the redelivery was refused at accept.
+    expect(providerEventLines(log)).toHaveLength(1)
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
   })
 
