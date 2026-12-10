@@ -218,7 +218,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
   it('other statuses and codes keep their class', async () => {
     const recorded: Array<[string, string]> = [
       ['sender whose email matches no user', 'account_unresolved'],
-      ['caller that does not own the receiving host', 'account_unresolved'],
+      ['caller that does not own the receiving host', 'channel_access_denied'],
       ['matched user without access to the receiving channel', 'channel_access_denied'],
       ['trace binding naming another host than the caller', 'error'],
       ['slack lookup provider failure', 'error'],

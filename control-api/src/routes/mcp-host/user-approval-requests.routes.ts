@@ -900,13 +900,19 @@ export function createUserApprovalRequestsRoutes(
             providerTarget,
           } = parsedIdentity.identity
 
+          // A caller resolves senders only for a Host it owns: the target Host
+          // must be one of the caller's hostRefs, for every medium.
+          const targetHostRef = providerTarget?.hostRef?.trim() || ''
+          if (!targetHostRef || !caller.claims.hostRefs.includes(targetHostRef)) {
+            return res.status(403).json({ error: 'communication_channel_access_denied' })
+          }
+
           // Slack senders resolve through the External channel identity (account
           // row, identity, email lookup); see resolveExternalChannelSender.
           let resolvedUserId: string
           if (medium === 'slack') {
             const resolved = await resolveExternalChannelSender(
               {
-                callerHostRefs: caller.claims.hostRefs,
                 providerUserId,
                 providerWorkspaceId,
                 providerChannelId: providerChannelId!,

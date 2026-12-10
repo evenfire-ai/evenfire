@@ -129,6 +129,18 @@ function issueProviderDecisionControlToken(
   }).token
 }
 
+// The resolve route answers only for a target Host the caller owns. The
+// caller key stays SANDBOX_CALLER (the first hostRef); 'agent-a' is the Host
+// the resolve bodies below target.
+function issueResolveControlToken() {
+  return mcpHostJwt.issueMcpHostControlJwt(
+    SANDBOX_NS,
+    SANDBOX_CALLER_RECIPE,
+    [SANDBOX_CALLER, 'agent-a'],
+    { scopes: ['workflow:approval:resolve'] }
+  ).token
+}
+
 async function seedAutonomousWorkflowRecipe(gateway: MockGateway): Promise<void> {
   await gateway.createResource(
     'workflowrecipes',
@@ -1485,7 +1497,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('returns the bound Clerum user id for verified Telegram provider identity', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce({
@@ -1538,7 +1550,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('rejects a verified Telegram identity after current channel access is removed', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce({
@@ -1576,7 +1588,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('requires stable Slack workspace identity', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1599,7 +1611,7 @@ describe('User Approval Request Routes', () => {
     it.each(['Telegram', ' telegram '])(
       'runs the Telegram channel checks for a non-canonical medium spelling (%s)',
       async medium => {
-        const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        const token = issueResolveControlToken()
         vi.mocked(
           workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
         ).mockResolvedValueOnce({
@@ -1649,7 +1661,7 @@ describe('User Approval Request Routes', () => {
     )
 
     it('runs the Slack sender checks for an upper-case slack medium', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce({
@@ -1673,6 +1685,11 @@ describe('User Approval Request Routes', () => {
             providerUserId: 'U123',
             providerWorkspaceId: 'T123',
             providerChannelId: 'C123',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-slack',
+            },
           },
         })
 
@@ -1701,7 +1718,7 @@ describe('User Approval Request Routes', () => {
     ])(
       'rejects a non-canonical %s medium without a workspace or tenant before any lookup',
       async (medium, error) => {
-        const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        const token = issueResolveControlToken()
 
         const res = await request(app)
           .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1729,7 +1746,7 @@ describe('User Approval Request Routes', () => {
       config.approvalRlRequestPerMin = 3
       try {
         const limitedApp = createApp(gateway as never)
-        const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        const token = issueResolveControlToken()
         const send = () =>
           request(limitedApp)
             .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1755,7 +1772,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('requires stable provider channel identity', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1775,7 +1792,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('rejects oversized provider identity parts before resolving medium accounts', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1796,7 +1813,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('does not leak unknown provider identities', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce(null)
@@ -1809,6 +1826,11 @@ describe('User Approval Request Routes', () => {
             medium: 'telegram',
             providerUserId: 'unknown-user',
             providerChannelId: 'tg-chat-1',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-telegram',
+            },
           },
         })
 

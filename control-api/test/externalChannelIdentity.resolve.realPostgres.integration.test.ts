@@ -252,13 +252,9 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     return `${NS}/${name}`
   }
 
-  function resolve(
-    channelName: string,
-    options: { hostRefs?: string[]; conv?: string; workspaceId?: string } = {}
-  ) {
+  function resolve(channelName: string, options: { conv?: string; workspaceId?: string } = {}) {
     return resolveExternalChannelSender(
       {
-        callerHostRefs: options.hostRefs ?? [HOST],
         providerUserId: SENDER,
         providerWorkspaceId: options.workspaceId ?? WORKSPACE,
         providerChannelId: options.conv ?? CONV,
@@ -1071,26 +1067,6 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
     ])
     await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(0)
-  })
-
-  it('a caller that does not own providerTarget.hostRef gets the base answer', async () => {
-    const ana = await insertUser('ana@example.test')
-    addChannel('slack-a', [ana])
-    slack.email = 'ana@example.test'
-
-    await expect(resolve('slack-a', { hostRefs: ['host-other'] })).resolves.toEqual({
-      ok: false,
-      status: 404,
-      error: 'medium_account_not_found',
-    })
-    expect(slack.usersInfoCalls).toBe(0)
-    expect(await identities()).toEqual([])
-    expect(await accounts()).toEqual([])
-    expect(await unmatched()).toEqual([])
-
-    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
-    expect(slack.usersInfoCalls).toBe(1)
-    expect((await identities())[0]?.origin).toBe('email')
   })
 
   it('retiring a user disables its identity and every row of the key', async () => {

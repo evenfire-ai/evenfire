@@ -31,7 +31,6 @@ export type ExternalChannelDisableReason =
 export type SlackIdentityKey = { providerScopeId: string; providerAccountId: string }
 
 export type ResolveExternalChannelSenderInput = {
-  callerHostRefs: readonly string[]
   providerUserId: string
   providerWorkspaceId: string | null
   providerChannelId: string
@@ -87,10 +86,8 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
 /**
  * Resolves a Slack sender to an Evenfire user for the mcp-host resolve route.
  *
- * When `providerTarget.hostRef` is not one of the caller's `hostRefs`, the
- * route answers as before 0163_external_channel_identities: the
- * identity-only account lookup, the account's channel ref equal to the
- * receiving ref, and the access check; no lookup and no write. Otherwise, in order: (1) an account row of the
+ * The route has already refused a `providerTarget.hostRef` that is not one of
+ * the caller's `hostRefs`. In order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
  * (2b) a key blocked by a user or admin unlink, then the receiving channel's
  * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) an unmatched row of the
@@ -118,24 +115,6 @@ export async function resolveExternalChannelSender(
     undefined,
     { channelBinding: 'identity-only' }
   )
-
-  if (!hostRef || !input.callerHostRefs.includes(hostRef)) {
-    if (!account) return NOT_FOUND
-    if (
-      !channel ||
-      (account.communicationChannelRef || '') !== channel.ref ||
-      !(await userCanAccessSlackCommunicationChannel({
-        gateway: deps.gateway,
-        userId: account.userId,
-        hostRef: channel.hostRef,
-        channelName: channel.name,
-        channelNamespace: channel.namespace,
-      }))
-    ) {
-      return ACCESS_DENIED
-    }
-    return { ok: true, userId: account.userId }
-  }
 
   if (account) {
     return finishResolve(input, deps, account.userId, account.communicationChannelRef)

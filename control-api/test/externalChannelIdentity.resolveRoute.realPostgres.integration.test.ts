@@ -99,7 +99,11 @@ type SlackFake = {
   usersInfoCalls: number
 }
 
-type ChannelFixture = { users: string[]; hostRef: string }
+type ChannelFixture = {
+  users: string[]
+  hostRef: string
+  telegram?: Array<{ channelId: string; chatType: string }>
+}
 type RouteAnswer = { status: number; body: unknown }
 
 function databaseUrl(baseUrl: string, database: string): string {
@@ -164,6 +168,7 @@ describeRealPostgres(
             credentialsSecretRef: { name: `cc-${name}-credentials` },
             slackSettings: { workspaceId: WORKSPACE },
             access: { users: channel.users },
+            ...(channel.telegram ? { telegram: channel.telegram } : {}),
           },
         }
       },
@@ -461,25 +466,321 @@ describeRealPostgres(
       expect(slack.usersInfoCalls).toBe(0)
     })
 
-    it('gives a caller that does not own the receiving host the base answer, then links for the owner', async () => {
+    const ACCESS_DENIED_ANSWER = {
+      status: 403,
+      body: { error: 'communication_channel_access_denied' },
+    }
+
+    function sqlOf(call: unknown[]): string {
+      const first = call[0] as string | { text?: string }
+      return typeof first === 'string' ? first : (first?.text ?? '')
+    }
+
+    /** Spies on every read the resolve can make after the rate-limit count. */
+    function spyOnResolveReads() {
+      const queries = vi.spyOn(pool, 'query')
+      const resources = vi.spyOn(gateway, 'getResource')
+      const secrets = vi.spyOn(gateway, 'getSecret')
+      return {
+        reads: () => ({
+          queries: queries.mock.calls.map(sqlOf).filter(sql => !sql.includes('rate_limit')),
+          resources: resources.mock.calls.length,
+          secrets: secrets.mock.calls.length,
+          slack: slack.authCalls + slack.usersInfoCalls,
+        }),
+        clear: () => {
+          queries.mockClear()
+          resources.mockClear()
+          secrets.mockClear()
+          slack.authCalls = 0
+          slack.usersInfoCalls = 0
+        },
+        restore: () => {
+          queries.mockRestore()
+          resources.mockRestore()
+          secrets.mockRestore()
+        },
+      }
+    }
+
+    const NO_READS = { queries: [], resources: 0, secrets: 0, slack: 0 }
+
+    async function insertMediumAccount(row: {
+      medium: string
+      providerUserId: string
+      workspace: string | null
+      conversation: string
+      ref: string
+    }): Promise<void> {
+      await pool.query(
+        `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       VALUES ($1, $2, $3, $4, $5, $6, now())`,
+        [MEMBER_U, row.medium, row.providerUserId, row.workspace, row.conversation, row.ref]
+      )
+    }
+
+    function teamsBody(hostRef: string | undefined, medium = 'teams') {
+      return {
+        providerIdentity: {
+          medium,
+          providerUserId: TEAMS_SENDER,
+          providerWorkspaceId: TEAMS_TENANT,
+          providerChannelId: TEAMS_CONV,
+          providerChannelType: 'personal',
+          providerTarget: {
+            ...(hostRef === undefined ? {} : { hostRef }),
+            communicationChannelNamespace: NS,
+            communicationChannelName: 'teams-a',
+          },
+        },
+      }
+    }
+
+    const TELEGRAM_SENDER = 'tg-sender-fixture'
+    const TELEGRAM_CHAT = 'tg-chat-fixture'
+
+    async function seedTelegramMemberU(): Promise<void> {
+      channels.set(`${NS}/tg-a`, {
+        users: [MEMBER_U],
+        hostRef: HOST,
+        telegram: [{ channelId: TELEGRAM_CHAT, chatType: 'private' }],
+      })
+      await insertMediumAccount({
+        medium: 'telegram',
+        providerUserId: TELEGRAM_SENDER,
+        workspace: null,
+        conversation: TELEGRAM_CHAT,
+        ref: `${NS}/tg-a`,
+      })
+    }
+
+    function telegramBody(hostRef: string, medium = 'telegram') {
+      return {
+        providerIdentity: {
+          medium,
+          providerUserId: TELEGRAM_SENDER,
+          providerChannelId: TELEGRAM_CHAT,
+          providerChannelType: 'private',
+          providerTarget: {
+            hostRef,
+            communicationChannelNamespace: NS,
+            communicationChannelName: 'tg-a',
+          },
+        },
+      }
+    }
+
+    it('refuses a caller that does not own the receiving host before any read, with or without an account row', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       const body = { providerIdentity: slackIdentity('slack-a') }
+      const spies = spyOnResolveReads()
+      let notOwner: RouteAnswer
+      try {
+        // No account row and no identity.
+        notOwner = await resolveThroughRoute([OTHER_HOST], body)
+        expect(notOwner).toEqual(ACCESS_DENIED_ANSWER)
+        expect(spies.reads()).toEqual(NO_READS)
 
-      const notOwner = await resolveThroughRoute([OTHER_HOST], body)
-      expect(notOwner).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+        // Witness: the owner's request for the same body reaches every spy.
+        await expect(resolveThroughRoute([HOST], body)).resolves.toEqual({
+          status: 200,
+          body: { userId: MEMBER_U },
+        })
+        const ownerReads = spies.reads()
+        expect(ownerReads.queries.length).toBeGreaterThan(0)
+        expect(ownerReads.resources).toBeGreaterThan(0)
+        expect(ownerReads.secrets).toBeGreaterThan(0)
+        expect(ownerReads.slack).toBe(2)
+
+        // The owner's link left an account row of the conversation.
+        expect((await accounts()).map(row => row.communication_channel_ref)).toEqual([
+          'channels/slack-a',
+        ])
+        spies.clear()
+        await expect(resolveThroughRoute([OTHER_HOST], body)).resolves.toEqual(ACCESS_DENIED_ANSWER)
+        expect(spies.reads()).toEqual(NO_READS)
+
+        // Witness: the owner now resolves through that row, with reads.
+        await expect(resolveThroughRoute([HOST], body)).resolves.toEqual({
+          status: 200,
+          body: { userId: MEMBER_U },
+        })
+        const rowReads = spies.reads()
+        expect(rowReads.queries.length).toBeGreaterThan(0)
+        expect(rowReads.resources).toBeGreaterThan(0)
+      } finally {
+        spies.restore()
+      }
+      record('caller that does not own the receiving host', notOwner)
+    })
+
+    it('refuses a Telegram, a Teams and a trace-bound request for a host the caller does not own', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await seedTelegramMemberU()
+      await insertMediumAccount({
+        medium: 'teams',
+        providerUserId: TEAMS_SENDER,
+        workspace: TEAMS_TENANT,
+        conversation: TEAMS_CONV,
+        ref: `${NS}/teams-a`,
+      })
+
+      await expect(resolveThroughRoute([OTHER_HOST], telegramBody(HOST))).resolves.toEqual(
+        ACCESS_DENIED_ANSWER
+      )
+      await expect(resolveThroughRoute([OTHER_HOST], teamsBody(HOST))).resolves.toEqual(
+        ACCESS_DENIED_ANSWER
+      )
+      // Witness: the owner of the same targets resolves both.
+      await expect(resolveThroughRoute([HOST], telegramBody(HOST))).resolves.toEqual({
+        status: 200,
+        body: { userId: MEMBER_U },
+      })
+      await expect(resolveThroughRoute([HOST], teamsBody(HOST))).resolves.toEqual({
+        status: 200,
+        body: { userId: MEMBER_U },
+      })
+
+      const traceBound = {
+        providerIdentity: slackIdentity('slack-a'),
+        traceBinding: {
+          runId: '4b7e2f10-9c3d-4e5a-8f61-2a3b4c5d6e7f',
+          sessionId: 'session-fixture',
+          origin: 'channel_event',
+        },
+      }
+      await expect(resolveThroughRoute([OTHER_HOST], traceBound)).resolves.toEqual(
+        ACCESS_DENIED_ANSWER
+      )
+      expect(slack.usersInfoCalls).toBe(0)
+      // Witness: a caller that owns the target reaches the trace binding check.
+      await expect(resolveThroughRoute([OTHER_HOST, HOST], traceBound)).resolves.toEqual({
+        status: 403,
+        body: { error: 'trace_binding_host_mismatch' },
+      })
+      expect(slack.usersInfoCalls).toBe(1)
+    })
+
+    it('refuses a missing or blank target host and trims the owner target host', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      const missing = slackIdentity('slack-a')
+      delete (missing.providerTarget as { hostRef?: string }).hostRef
+
+      await expect(resolveThroughRoute([HOST], { providerIdentity: missing })).resolves.toEqual(
+        ACCESS_DENIED_ANSWER
+      )
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a', '   ') })
+      ).resolves.toEqual(ACCESS_DENIED_ANSWER)
       expect(slack.authCalls).toBe(0)
       expect(slack.usersInfoCalls).toBe(0)
-      expect(await identities()).toEqual([])
-      expect(await accounts()).toEqual([])
-      expect(await unmatched()).toEqual([])
 
-      const owner = await resolveThroughRoute([HOST], body)
-      expect(owner).toEqual({ status: 200, body: { userId: MEMBER_U } })
+      // Witness: the owner's host with surrounding whitespace is trimmed and resolves.
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a', ` ${HOST} `) })
+      ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
       expect(slack.usersInfoCalls).toBe(1)
-      expect(await identities()).toEqual([
-        { user_id: MEMBER_U, origin: 'email', disabled_reason: null, active: true },
-      ])
-      record('caller that does not own the receiving host', notOwner)
+    })
+
+    it('checks the target host before every medium branch, whatever the medium spelling', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await seedTelegramMemberU()
+      const slackUpper = {
+        providerIdentity: { ...slackIdentity('slack-a'), medium: 'SLACK' },
+      }
+
+      // Not owned: 403 for every medium, before its branch.
+      await expect(resolveThroughRoute([OTHER_HOST], slackUpper)).resolves.toEqual(
+        ACCESS_DENIED_ANSWER
+      )
+      await expect(
+        resolveThroughRoute([OTHER_HOST], telegramBody(HOST, ' Telegram '))
+      ).resolves.toEqual(ACCESS_DENIED_ANSWER)
+      for (const medium of ['email', '', 'discord']) {
+        await expect(resolveThroughRoute([OTHER_HOST], teamsBody(HOST, medium))).resolves.toEqual(
+          ACCESS_DENIED_ANSWER
+        )
+        await expect(resolveThroughRoute([HOST], teamsBody(undefined, medium))).resolves.toEqual(
+          ACCESS_DENIED_ANSWER
+        )
+      }
+      expect(slack.usersInfoCalls).toBe(0)
+
+      // Owned: each spelling keeps its own branch.
+      await expect(resolveThroughRoute([HOST], slackUpper)).resolves.toEqual({
+        status: 200,
+        body: { userId: MEMBER_U },
+      })
+      expect(slack.usersInfoCalls).toBe(1)
+      await expect(resolveThroughRoute([HOST], telegramBody(HOST, ' Telegram '))).resolves.toEqual({
+        status: 200,
+        body: { userId: MEMBER_U },
+      })
+      for (const medium of ['email', '']) {
+        await expect(resolveThroughRoute([HOST], teamsBody(HOST, medium))).resolves.toMatchObject({
+          status: 500,
+        })
+      }
+      await expect(resolveThroughRoute([HOST], teamsBody(HOST, 'discord'))).resolves.toEqual({
+        status: 404,
+        body: { error: 'medium_account_not_found' },
+      })
+      await insertMediumAccount({
+        medium: 'discord',
+        providerUserId: TEAMS_SENDER,
+        workspace: TEAMS_TENANT,
+        conversation: TEAMS_CONV,
+        ref: `${NS}/teams-a`,
+      })
+      await expect(resolveThroughRoute([HOST], teamsBody(HOST, 'discord'))).resolves.toEqual({
+        status: 200,
+        body: { userId: MEMBER_U },
+      })
+    })
+
+    it('answers 400, a missing scope and 429 before the target host check', async () => {
+      await expect(
+        resolveThroughRoute([OTHER_HOST], {
+          providerIdentity: { ...slackIdentity('slack-a'), providerUserId: '' },
+        })
+      ).resolves.toEqual({ status: 400, body: { error: 'provider identity user is required' } })
+
+      const unscoped = await request(app)
+        .post('/workflow-approval-mediums/resolve')
+        .set(
+          'Authorization',
+          `Bearer ${
+            issueMcpHostControlJwt('sandbox-recipes', 'resolve-route-fixture', [OTHER_HOST], {
+              scopes: ['workflow:approval:decide'],
+            }).token
+          }`
+        )
+        .send({ providerIdentity: slackIdentity('slack-a') })
+      expect({ status: unscoped.status, body: unscoped.body as unknown }).toEqual({
+        status: 403,
+        body: { error: 'insufficient_scope' },
+      })
+
+      const previousLimit = config.approvalRlRequestPerMin
+      config.approvalRlRequestPerMin = 1
+      let limitedApp: express.Express
+      try {
+        limitedApp = routeApp()
+      } finally {
+        config.approvalRlRequestPerMin = previousLimit
+      }
+      const body = { providerIdentity: slackIdentity('slack-a') }
+      // A caller of its own, so the bucket the other 429 test filled does not count.
+      const limitedCaller = 'host-limited-guard'
+      // Witness: the first request is admitted and reaches the guard.
+      await expect(resolveThroughRoute([limitedCaller], body, limitedApp)).resolves.toEqual(
+        ACCESS_DENIED_ANSWER
+      )
+      const limited = await resolveThroughRoute([limitedCaller], body, limitedApp)
+      expect(limited.status).toBe(429)
+      expect(limited.body).toMatchObject({ error: 'Too Many Requests', code: 'rate_limited' })
     })
 
     it('links a first email match and answers with the user', async () => {

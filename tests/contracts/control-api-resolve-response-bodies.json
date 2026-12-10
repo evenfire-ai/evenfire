@@ -10,9 +10,9 @@
     },
     {
       "case": "caller that does not own the receiving host",
-      "status": 404,
+      "status": 403,
       "body": {
-        "error": "medium_account_not_found"
+        "error": "communication_channel_access_denied"
       }
     },
     {

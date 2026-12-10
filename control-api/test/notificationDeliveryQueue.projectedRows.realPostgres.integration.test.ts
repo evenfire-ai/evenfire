@@ -468,7 +468,6 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
         await import('../src/services/externalChannelIdentityService.js')
       return resolveExternalChannelSender(
         {
-          callerHostRefs: [HOST],
           providerUserId: sender,
           providerWorkspaceId: WORKSPACE,
           providerChannelId: conversation,

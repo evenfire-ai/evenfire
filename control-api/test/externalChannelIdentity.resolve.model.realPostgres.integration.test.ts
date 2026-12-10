@@ -790,7 +790,6 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   function resolve(key: Key, bot: Bot) {
     return resolveExternalChannelSender(
       {
-        callerHostRefs: [HOST],
         providerUserId: PROVIDER_USER[key],
         providerWorkspaceId: WORKSPACE,
         providerChannelId: conversation(key, bot),
