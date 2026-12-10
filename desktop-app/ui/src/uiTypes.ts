@@ -181,6 +181,7 @@ export type FailedAgentSend = {
    */
   agentRef?: string
   chatId?: string | null
+  /** Originating composer draft owner; the legacy field name is retained for stored failures. */
   workspaceTabId?: string | null
   userMessageId?: string
   /** Model validated by the image guard when this attempt carried images. */

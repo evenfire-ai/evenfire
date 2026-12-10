@@ -241,8 +241,6 @@ afterEach(() => {
     workspaceChatTabId: null,
     composerDraftOwnerId: null,
     composerAttachmentOwnerKey: JSON.stringify(['ordinary-saved-composer']),
-    composerModelAgentRef: undefined,
-    composerModelChatId: undefined,
     requiresWorkspaceDraftOwner: false,
     activeMessageCount: 0,
     composerFocusRequestId: 0,
@@ -557,6 +555,56 @@ describe('ComposerPanel reference submenu portaling', () => {
 })
 
 describe('ComposerPanel Agent Files picker binding', () => {
+  it('rejects stale context from the same blank owner and accepts a fresh picker result', () => {
+    globalFilesMock.showAgentFiles = true
+    agentFilesPickerMock.agentContextByName = { 'agent-1': 'context-a', 'agent-2': 'context-b' }
+    agentFilesPickerMock.sharedFilesByContext = {
+      'context-a': { loaded: true, loading: false, items: [{}] },
+      'context-b': { loaded: true, loading: false, items: [{}] },
+    }
+    navigationSelectionState.selectedAgent = 'agent-1'
+    composerState.composerAttachmentOwnerKey = JSON.stringify(['workspace-composer', 'birth-a'])
+
+    const view = render(<ComposerPanel inline={false} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Agent Files' }))
+    const staleAdd = agentFilesPickerMock.onAdd
+    if (!staleAdd) throw new Error('The initial Agent Files picker did not bind its add action')
+    const referenceA: ComposerReferenceAttachment = {
+      id: 'agent-file:context-a:filesystem-a:/note.md:file',
+      type: 'agent_file',
+      contextId: 'context-a',
+      filesystemName: 'filesystem-a',
+      path: '/note.md',
+      kind: 'file',
+      label: 'note.md',
+    }
+    act(() => staleAdd([referenceA]))
+    expect(actionsMock.handleAddComposerReferenceAttachments).toHaveBeenCalledWith([referenceA])
+    actionsMock.handleAddComposerReferenceAttachments.mockClear()
+
+    navigationSelectionState.selectedAgent = 'agent-2'
+    view.rerender(<ComposerPanel inline={false} />)
+    expect(composerState.composerAttachmentOwnerKey).toBe(
+      JSON.stringify(['workspace-composer', 'birth-a'])
+    )
+    act(() => staleAdd([referenceA]))
+    expect(actionsMock.handleAddComposerReferenceAttachments).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add context' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Agent Files' }))
+    const freshAdd = agentFilesPickerMock.onAdd
+    if (!freshAdd) throw new Error('The retargeted Agent Files picker did not bind its add action')
+    const referenceB: ComposerReferenceAttachment = {
+      ...referenceA,
+      id: 'agent-file:context-b:filesystem-b:/note.md:file',
+      contextId: 'context-b',
+      filesystemName: 'filesystem-b',
+    }
+    act(() => freshAdd([referenceB]))
+    expect(actionsMock.handleAddComposerReferenceAttachments).toHaveBeenCalledWith([referenceB])
+  })
+
   it.each(['A to B', 'A to B to A'] as const)(
     'rejects an add from a stale modal binding after %s',
     transition => {
@@ -1525,6 +1573,7 @@ describe('ComposerPanel failed-send recovery actions', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Discard failed input' }))
     expect(actionsMock.handleDiscardFailedAgentSend).toHaveBeenCalledTimes(1)
+    expect(actionsMock.handleDiscardFailedAgentSend).toHaveBeenCalledWith()
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry last send' }))
     expect(actionsMock.handleRetryFailedAgentSend).toHaveBeenCalledTimes(1)

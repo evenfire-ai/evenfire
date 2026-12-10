@@ -473,6 +473,17 @@ export function finishComposerDraftSend(
     emit(tabListenerKey(originOwnerId))
 }
 
+/** Discard one promoted blank's empty failed-send handoff without touching siblings. */
+export function discardComposerDraftHandoff(
+  chatId: string | null,
+  agentRef: string,
+  ownerId: string
+): void {
+  if (!chatId || savedBindingByWorkspaceDraftOwner.get(ownerId) !== keyFor(chatId, agentRef)) return
+  finishPendingWorkspaceDraftSend(ownerId)
+  if (activeComposerHandoffs.delete(ownerId)) emit(tabListenerKey(ownerId))
+}
+
 /** End only the old blank editor's temporary permission, not saved-text recovery. */
 export function endComposerDraftHandoff(ownerId: string): void {
   if (activeComposerHandoffs.delete(ownerId)) emit(tabListenerKey(ownerId))

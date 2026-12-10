@@ -1553,7 +1553,12 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
             >
               {failedAgentSend.answeredWithoutFiles ? 'Recover files' : 'Recover input'}
             </Button>
-            <Button onClick={onDiscardFailedSend} disabled={agentSending} size="xs" variant="ghost">
+            <Button
+              onClick={() => onDiscardFailedSend()}
+              disabled={agentSending}
+              size="xs"
+              variant="ghost"
+            >
               Discard failed input
             </Button>
           </div>

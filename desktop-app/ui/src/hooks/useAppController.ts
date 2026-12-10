@@ -10,7 +10,10 @@ import type {
 } from '../../../src/types'
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '../constants/navigation'
 import { pickLatestAgent } from '../lib/agents'
-import { isComposerDraftOwnerHandoffActive } from '../lib/composerDraftStore'
+import {
+  isComposerDraftOwnerAttachmentLive,
+  isComposerDraftOwnerHandoffActive,
+} from '../lib/composerDraftStore'
 import { toPrettyJson } from '../lib/format'
 import { gfsSessionScope } from '../lib/gfsSessionAuthority'
 import {
@@ -417,13 +420,21 @@ export function useAppController() {
           if (chatId && activeBlankOwner) return null
           return unresolvedOwner
         }
-        if (nav.activeTab.draftOwnerId) return nav.activeTab.draftOwnerId
+        if (
+          nav.activeTab.draftOwnerId &&
+          (!chatId || isComposerDraftOwnerAttachmentLive(nav.activeTab.draftOwnerId))
+        )
+          return nav.activeTab.draftOwnerId
         return chatId ? null : unresolvedOwner
       }
       const matchingTabs = nav.workspaceTabs.tabs.filter(matchesComposer)
       const drawerTab =
         matchingTabs.find(tab => tab.id === nav.lastActiveChatTabId) ?? matchingTabs[0]
-      if (drawerTab?.draftOwnerId) return drawerTab.draftOwnerId
+      if (
+        drawerTab?.draftOwnerId &&
+        (!chatId || isComposerDraftOwnerAttachmentLive(drawerTab.draftOwnerId))
+      )
+        return drawerTab.draftOwnerId
       if (!drawerTab && chatId) {
         const activeBlank = nav.workspaceTabs.tabs.find(
           tab =>

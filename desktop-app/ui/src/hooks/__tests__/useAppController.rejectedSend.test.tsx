@@ -15,6 +15,8 @@ import fc from 'fast-check'
 import {
   getComposerDraft,
   getComposerDraftRevision,
+  isComposerDraftOwnerAttachmentLive,
+  isComposerDraftOwnerHandoffActive,
   isComposerDraftOwnerRetired,
   resetComposerDraftStore,
   setComposerDraft,
@@ -103,6 +105,54 @@ describe('useAppController: a send the server rejects', () => {
     await waitFor(() => expect(app.result.current.selectedAgent).toBe(AGENT))
     return { app, clerum, handle }
   }
+
+  it('retains the originating blank owner on a promoted failure so Discard ends its handoff', async () => {
+    const { app, clerum } = await boot()
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || blank.chat?.chatId !== null || !blank.draftOwnerId) {
+      throw new Error('The test needs an owned blank composer')
+    }
+    const ownerId = blank.draftOwnerId
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await networkError())
+
+    await send(app, 'first send that fails after promotion')
+    await waitFor(() => expect(app.result.current.activeChatId).not.toBeNull())
+    await waitFor(() => expect(app.result.current.failedAgentSend).not.toBeNull())
+    expect(app.result.current.failedAgentSend?.workspaceTabId).toBe(ownerId)
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(true)
+
+    act(() => app.result.current.handleDiscardFailedAgentSend())
+
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(false)
+    expect(isComposerDraftOwnerAttachmentLive(ownerId)).toBe(false)
+    expect(app.result.current.failedAgentSend).toBeNull()
+  })
+
+  it('recovers a promoted failure through the originating handoff owner', async () => {
+    const { app, clerum } = await boot()
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || blank.chat?.chatId !== null || !blank.draftOwnerId) {
+      throw new Error('The test needs an owned blank composer')
+    }
+    const ownerId = blank.draftOwnerId
+    await addReference(app)
+    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(await networkError())
+
+    await send(app, 'recover this promoted send')
+    await waitFor(() => expect(app.result.current.failedAgentSend).not.toBeNull())
+    expect(app.result.current.failedAgentSend?.workspaceTabId).toBe(ownerId)
+
+    act(() => app.result.current.handleRecoverFailedAgentSend(ownerId))
+
+    expect(getComposerDraft(app.result.current.activeChatId, AGENT)).toBe(
+      'recover this promoted send'
+    )
+    expect(app.result.current.composerReferenceAttachments.map(item => item.id)).toEqual([
+      REFERENCE.id,
+    ])
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(true)
+    expect(app.result.current.failedAgentSend).toBeNull()
+  })
 
   async function createChat(app: App): Promise<string> {
     await act(async () => {

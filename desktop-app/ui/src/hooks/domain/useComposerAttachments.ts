@@ -223,6 +223,7 @@ export function useComposerAttachments({
   const [, setAttachmentStateVersion] = useState(0)
   const attachmentStatesRef = useRef(new Map<string, ComposerAttachmentOwnerState>())
   const attachmentOrderByOwnerRef = useRef(new Map<string, number>())
+  const pendingFileReadOwnerByIdRef = useRef(new Map<string, string>())
   const activeOwnerKey = attachmentOwnerKey(ownerId)
   const activeOwnerKeyRef = useRef(activeOwnerKey)
   activeOwnerKeyRef.current = activeOwnerKey
@@ -230,6 +231,7 @@ export function useComposerAttachments({
   const imageAdmissionAgent = acceptedDestinationAgent ?? selectedAgent
   const selectedAgentTransitionRef = useRef(0)
   const committedSelectedAgentRef = useRef(selectedAgent)
+  const ordinaryAttachmentAgentRef = useRef(selectedAgent)
   const composerAttachmentResetReadyRef = useRef(false)
   const [selectedAgentTransition, setSelectedAgentTransition] = useState(0)
   const [resetReadyTransition, setResetReadyTransition] = useState<number | null>(null)
@@ -245,11 +247,12 @@ export function useComposerAttachments({
       }
       if (
         !Array.isArray(identity) ||
-        identity[0] !== 'workspace-composer' ||
-        typeof identity[1] !== 'string'
+        (identity[0] !== 'workspace-composer' && identity[0] !== 'ordinary-saved-composer')
       ) {
         return false
       }
+      if (identity[0] === 'ordinary-saved-composer') return identity.length === 1
+      if (typeof identity[1] !== 'string') return false
       return isComposerOwnerLive(identity[1])
     },
     [isComposerOwnerLive, ownerId]
@@ -260,6 +263,18 @@ export function useComposerAttachments({
   const readOwnerState = useCallback((key: string) => {
     return attachmentStatesRef.current.get(key) ?? EMPTY_COMPOSER_ATTACHMENT_OWNER_STATE
   }, [])
+  const hasPendingComposerAttachments = useCallback(
+    (key: string) => {
+      const state = readOwnerState(key)
+      return Boolean(
+        state.images.length ||
+        state.files.length ||
+        state.references.length ||
+        state.refusals.length
+      )
+    },
+    [readOwnerState]
+  )
 
   const updateOwnerState = useCallback(
     (
@@ -550,10 +565,13 @@ export function useComposerAttachments({
     ]
   )
 
-  // Preserve feature-owned attachments across destination changes. The legacy
-  // saved-composer lane keeps its existing per-agent reset behavior.
+  // Preserve each owner when the composer moves between a blank and a saved
+  // chat for the same agent. The ordinary saved-composer lane still resets on
+  // an agent change, as it did before blank owners were introduced.
   useEffect(() => {
-    if (!ownerId) resetComposerAttachments(activeOwnerKey)
+    const changedAgent = ordinaryAttachmentAgentRef.current !== selectedAgent
+    ordinaryAttachmentAgentRef.current = selectedAgent
+    if (changedAgent) resetComposerAttachments(attachmentOwnerKey(null))
     setResetReadyTransition(selectedAgentTransition)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- match the agent-change
     // reset semantics of the original single effect (fires on selectedAgent only).
@@ -652,7 +670,7 @@ export function useComposerAttachments({
   const handleUpdateComposerImageAttachment = useCallback(
     (attachment: ComposerImageAttachment) => {
       const key = activeOwnerKey
-      if (ownerId && !composerDestinationAccepted) {
+      if (!isOwnerKeyLive(key) || (ownerId && !composerDestinationAccepted)) {
         revokeComposerPreviewUrls([attachment])
         return
       }
@@ -679,6 +697,7 @@ export function useComposerAttachments({
       clearSendError,
       commitComposerImages,
       composerDestinationAccepted,
+      isOwnerKeyLive,
       ownerId,
       revokeComposerPreviewUrls,
     ]
@@ -797,17 +816,22 @@ export function useComposerAttachments({
         }
         commitComposerFiles(key, previous => [...previous, { ...base, status: 'reading' }])
         void readComposerFile(file, id).then(result => {
-          if (!isOwnerKeyLive(key)) return
+          const resultOwnerKey = pendingFileReadOwnerByIdRef.current.get(id) ?? key
+          pendingFileReadOwnerByIdRef.current.delete(id)
+          if (!isOwnerKeyLive(resultOwnerKey)) return
           // A file removed while it was read leaves neither a chip nor a notice.
-          if (!readOwnerState(key).files.some(item => item.id === id)) return
+          if (!readOwnerState(resultOwnerKey).files.some(item => item.id === id)) return
           if (result.status === 'failed') {
-            commitComposerFiles(key, previous => previous.filter(item => item.id !== id))
-            updateOwnerRefusals(key, previous => [...previous, { id, text: result.error }])
+            commitComposerFiles(resultOwnerKey, previous => previous.filter(item => item.id !== id))
+            updateOwnerRefusals(resultOwnerKey, previous => [
+              ...previous,
+              { id, text: result.error },
+            ])
             return
           }
           // The same bytes under the same name are one document: the second copy
           // leaves no chip, and the user is told why it did not appear.
-          const duplicate = readOwnerState(key).files.some(
+          const duplicate = readOwnerState(resultOwnerKey).files.some(
             item =>
               item.id !== id &&
               item.status === 'ready' &&
@@ -815,14 +839,14 @@ export function useComposerAttachments({
               item.digestHex === result.digestHex
           )
           if (duplicate) {
-            commitComposerFiles(key, previous => previous.filter(item => item.id !== id))
-            updateOwnerRefusals(key, previous => [
+            commitComposerFiles(resultOwnerKey, previous => previous.filter(item => item.id !== id))
+            updateOwnerRefusals(resultOwnerKey, previous => [
               ...previous,
               { id, text: `"${result.filename}" is already attached.` },
             ])
             return
           }
-          commitComposerFiles(key, previous =>
+          commitComposerFiles(resultOwnerKey, previous =>
             previous.map(item =>
               item.id === id ? { ...result, addedOrder: item.addedOrder } : item
             )
@@ -1125,6 +1149,7 @@ export function useComposerAttachments({
     composerAttachmentResetReadyRef,
     composerReferenceAttachments: projectedReferences,
     composerDestinationAccepted,
+    hasPendingComposerAttachments,
     resetComposerAttachments,
     consumeComposerAttachments,
     captureComposerImageReadOwner,
