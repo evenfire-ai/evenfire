@@ -42,12 +42,16 @@ const FRONT_MATTER_FENCE = [
   'flowchart LR',
   '  A["probe"] --> B',
 ].join('\n')
+// U+00A0 written as an escape so it is visible here. Mermaid serializes it in
+// its SVG as the HTML entity `&nbsp;`, which is not valid XML (spec 140 R14).
+const NBSP = '\u00a0'
 const JOURNEY_FENCE = [
   'journey',
-  '  title My working day',
-  '  section Go to work',
-  '    Make tea: 5: Me',
+  `  title My${NBSP}working day`,
+  `  section Go${NBSP}to work`,
+  `    Make${NBSP}tea: 5: Me`,
 ].join('\n')
+const SEQUENCE_NBSP_FENCE = ['sequenceDiagram', `  Alice->>Bob: hello${NBSP}there`].join('\n')
 
 // Settings-free statements that make Mermaid itself request a URL during its
 // live render (spec 140 r3, R15). They are valid diagrams, so the directive
@@ -213,9 +217,9 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
     }
   }, 120_000)
 
-  it('renders a journey diagram whose labels contain U+00A0', async () => {
+  it('renders journey and sequence diagrams whose text contains U+00A0 (serialized as &nbsp;)', async () => {
     const { page, pageErrors } = await openPreview(
-      ['# Journey', '', fence(JOURNEY_FENCE)].join('\n')
+      ['# NBSP', '', fence(JOURNEY_FENCE), fence(SEQUENCE_NBSP_FENCE)].join('\n')
     )
     try {
       const images = page
@@ -229,17 +233,29 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
           },
           { timeout: 30_000 }
         )
-        .toBe(1)
+        .toBe(2)
       const state = await articleState(page)
       expect(state.notes).toEqual([])
-      expect(state.images).toBe(1)
-      const size = await images.first().evaluate(async img => {
-        const image = img as HTMLImageElement
-        await image.decode()
-        return { width: image.naturalWidth, height: image.naturalHeight }
-      })
-      expect(size.width).toBeGreaterThan(0)
-      expect(size.height).toBeGreaterThan(0)
+      expect(state.images).toBe(2)
+      const shown = await images.evaluateAll(elements =>
+        Promise.all(
+          (elements as HTMLImageElement[]).map(async image => {
+            await image.decode()
+            const markup = decodeURIComponent(image.src.slice(image.src.indexOf(',') + 1))
+            return {
+              width: image.naturalWidth,
+              height: image.naturalHeight,
+              hasNbsp: markup.includes('\u00a0'),
+            }
+          })
+        )
+      )
+      for (const image of shown) {
+        expect(image.width).toBeGreaterThan(0)
+        expect(image.height).toBeGreaterThan(0)
+        // The U+00A0 survived into the image: the &nbsp; path was exercised.
+        expect(image.hasNbsp).toBe(true)
+      }
       expect(
         await page.evaluate(
           () => (window as unknown as { __cspViolations: string[] }).__cspViolations
@@ -250,6 +266,7 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
       await page.close()
     }
   }, 120_000)
+
   it('R15: settings-free fences that reference file: hosts are valid diagrams the gate does not block', async () => {
     // Renderer-only (plain Chromium): nothing here can stop Mermaid's own
     // request to the host, so this test deliberately asserts no request
