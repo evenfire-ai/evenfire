@@ -140,6 +140,85 @@ describe('AppHeader notification tray presentation', () => {
     vi.unstubAllGlobals()
   })
 
+  it('keeps loading and empty content at the same minimum height and lets longer content scroll', async () => {
+    const browser = await chromium.launch()
+    try {
+      const page = await browser.newPage({ viewport: { width: 720, height: 900 } })
+      await page.setContent(`<!doctype html>
+        <div class="notification-menu" style="width: 600px; max-height: 150px">
+          <div class="notification-menu-body">
+            <div class="notification-menu-loading"><span class="notification-inline-spinner"></span></div>
+          </div>
+        </div>`)
+      await page.addStyleTag({
+        content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
+      })
+      await page.addStyleTag({
+        content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
+      })
+
+      const loading = await page.locator('.notification-menu-body').evaluate(element => {
+        const body = element as HTMLElement
+        const child = body.firstElementChild as HTMLElement
+        return {
+          height: body.getBoundingClientRect().height,
+          contentHeight: child.getBoundingClientRect().height,
+          centered:
+            Math.abs(
+              child.getBoundingClientRect().top +
+                child.getBoundingClientRect().height / 2 -
+                (body.getBoundingClientRect().top + body.getBoundingClientRect().height / 2)
+            ) < 1,
+        }
+      })
+
+      await page.locator('.notification-menu-body').evaluate(body => {
+        body.innerHTML =
+          '<p class="notification-menu-empty">No notifications or pending approvals right now.</p>'
+      })
+      const empty = await page.locator('.notification-menu-body').evaluate(element => {
+        const body = element as HTMLElement
+        const child = body.firstElementChild as HTMLElement
+        return {
+          height: body.getBoundingClientRect().height,
+          centered:
+            Math.abs(
+              child.getBoundingClientRect().top +
+                child.getBoundingClientRect().height / 2 -
+                (body.getBoundingClientRect().top + body.getBoundingClientRect().height / 2)
+            ) < 1,
+        }
+      })
+
+      expect(empty.height).toBe(loading.height)
+      expect(loading.centered).toBe(true)
+      expect(empty.centered).toBe(true)
+
+      await page.locator('.notification-menu-body').evaluate(body => {
+        body.innerHTML = `<p class="notification-menu-empty">${'A longer informational notification. '.repeat(40)}</p>`
+      })
+      const longContent = await page.locator('.notification-menu-body').evaluate(element => {
+        const body = element as HTMLElement
+        const content = body.firstElementChild as HTMLElement
+        const startsAtTop = content.getBoundingClientRect().top >= body.getBoundingClientRect().top
+        const before = body.scrollTop
+        body.scrollTop = body.scrollHeight
+        return {
+          canScroll: body.scrollHeight > body.clientHeight,
+          reachedEnd: body.scrollTop > before,
+          contentFits: content.scrollHeight === content.clientHeight,
+          startsAtTop,
+        }
+      })
+      expect(longContent.canScroll).toBe(true)
+      expect(longContent.reachedEnd).toBe(true)
+      expect(longContent.contentFits).toBe(true)
+      expect(longContent.startsAtTop).toBe(true)
+    } finally {
+      await browser.close()
+    }
+  })
+
   // Rename propagation: the tray header shows the catalog display name
   // (spec.host); pseudo-agents absent from the catalog pass through as-is.
   it('shows the agent display name from the access catalog in the tray', () => {

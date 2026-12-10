@@ -262,8 +262,18 @@ code {
   border-radius: 50%;
 }
 
+.cu-oidc-provider-logo-frame--google {
+  width: 24px;
+  height: 24px;
+}
+
 .cu-oidc-provider-logo {
   object-fit: contain;
+}
+
+.cu-oidc-provider-logo--google {
+  width: 14px;
+  height: 14px;
 }
 
 .cu-auth-password-actions {
@@ -423,9 +433,13 @@ code {
 }
 
 .cu-oidc-button {
-  color: var(--cu-brand-dark-blue);
+  color: var(--cu-text-inverse);
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.cu-oidc-button:disabled {
+  opacity: 1;
 }
 
 .cu-oidc-button .cu-btn__content {

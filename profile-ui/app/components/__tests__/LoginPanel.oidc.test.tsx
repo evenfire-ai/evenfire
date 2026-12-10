@@ -105,8 +105,15 @@ describe('LoginPanel OIDC sign-in button', () => {
     render(<LoginPanel />)
 
     const provider = await screen.findByRole('button', { name: `Continue with ${displayLabel}` })
-    expect(provider.querySelector('img')?.getAttribute('src')).toMatch(new RegExp(filename + '$'))
-    expect(provider.querySelector('img')).toHaveAttribute('alt', '')
+    const logo = provider.querySelector('img')
+    expect(logo?.getAttribute('src')).toMatch(new RegExp(filename + '$'))
+    expect(logo).toHaveAttribute('alt', '')
+    if (filename === 'google.png') {
+      expect(logo).toHaveClass('cu-oidc-provider-logo--google')
+      expect(logo).toHaveAttribute('width', '14')
+      expect(logo).toHaveAttribute('height', '14')
+      expect(logo?.parentElement).toHaveClass('cu-oidc-provider-logo-frame--google')
+    }
   })
 
   // The error statuses carry an enabled configuration with a label, so the status check

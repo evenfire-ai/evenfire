@@ -563,6 +563,12 @@ describe('AuthPage: the login screen from main’s model (design §10.1)', () =>
     const logo = requiredProviderButton(label).querySelector('img')
     expect(logo?.getAttribute('src')).toBe(expectedLogo)
     expect(logo?.getAttribute('alt')).toBe('')
+    if (label === 'Google Workspace') {
+      expect(logo?.classList.contains('auth-provider-logo--google')).toBe(true)
+      expect(logo?.getAttribute('width')).toBe('14')
+      expect(logo?.getAttribute('height')).toBe('14')
+      expect(logo?.parentElement?.classList.contains('auth-provider-logo-frame--google')).toBe(true)
+    }
   })
 
   it('opens a dedicated password form and returns to the provider selection', async () => {

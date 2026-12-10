@@ -110,3 +110,12 @@ test('profile sidebar loading placeholders have visible stable skeleton styling'
   assert.match(labelRule, /height:\s*0\.75rem/)
   assert.match(labelRule, /max-width:\s*7\.5rem/)
 })
+
+test('Google OIDC buttons keep compact branding and inverse text in disabled states', () => {
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame--google'), /width:\s*24px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame--google'), /height:\s*24px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo--google'), /width:\s*14px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo--google'), /height:\s*14px/)
+  assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
+  assert.match(selectorRule('.cu-oidc-button:disabled'), /opacity:\s*1/)
+})

@@ -21,10 +21,19 @@ function providerLogo(label: string): string | undefined {
 export function OidcButtonContent({ label }: { label: string }) {
   const logo = providerLogo(label)
   if (!logo) return <>Continue with {label}</>
+  const isGoogle = logo.endsWith('/google.png')
   return (
     <span className="cu-btn__content">
-      <span className="cu-oidc-provider-logo-frame">
-        <Image className="cu-oidc-provider-logo" src={logo} alt="" width={18} height={18} />
+      <span
+        className={`cu-oidc-provider-logo-frame${isGoogle ? ' cu-oidc-provider-logo-frame--google' : ''}`}
+      >
+        <Image
+          className={`cu-oidc-provider-logo${isGoogle ? ' cu-oidc-provider-logo--google' : ''}`}
+          src={logo}
+          alt=""
+          width={isGoogle ? 14 : 18}
+          height={isGoogle ? 14 : 18}
+        />
       </span>
       <span>Continue with {label}</span>
     </span>

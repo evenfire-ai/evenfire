@@ -58,8 +58,16 @@ export function BrowserSignInPanel({
       {showStart ? (
         <Button block disabled={startDisabled || redeeming} onClick={onStart}>
           {logo ? (
-            <span className="auth-provider-logo-frame">
-              <img className="auth-provider-logo" src={logo} alt="" width={18} height={18} />
+            <span
+              className={`auth-provider-logo-frame${logo === googleLogo ? ' auth-provider-logo-frame--google' : ''}`}
+            >
+              <img
+                className={`auth-provider-logo${logo === googleLogo ? ' auth-provider-logo--google' : ''}`}
+                src={logo}
+                alt=""
+                width={logo === googleLogo ? 14 : 18}
+                height={logo === googleLogo ? 14 : 18}
+              />
             </span>
           ) : null}
           {BROWSER_SIGN_IN_COPY.continueWith(label)}
