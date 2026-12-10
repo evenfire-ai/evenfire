@@ -29,13 +29,20 @@ import type { InternalToolDefinition } from '../../workflow/types'
 import {
   type CallerOutputLookup,
   callerOutputUnavailableMessage,
+  directlyInside,
   resolveCallerOutputDir,
 } from '../../workspace/callerOutputs'
 import { ScopedWorkspace } from '../../workspace/scopedWorkspace'
 import type { Workspace } from '../../workspace/service'
 import type { AttachmentReadLedger } from '../attachments/attachmentReadBudget'
 import { attachmentSaveAvailable } from '../attachments/attachmentSave'
-import { type ExecutionContext, NativeToolConfig, Tool, ToolRegistry } from '../interfaces'
+import {
+  type ExecutionContext,
+  type FileReads,
+  NativeToolConfig,
+  Tool,
+  ToolRegistry,
+} from '../interfaces'
 import { BasicSafety } from '../safety/safety'
 import type { SessionSearchService } from '../sessionSearch'
 import type { SpilloverStorage } from '../spillover'
@@ -72,15 +79,6 @@ const CHAT_HIDDEN_INTERNAL_TOOL_NAMES = new Set([
 /** Tools that write a document into the caller's outputs directory. */
 const GENERATOR_PREFIX = 'clerum__generate_'
 
-/** Whether `file`, links resolved, sits directly in `dir`. */
-function directlyInside(file: string, dir: string): boolean {
-  try {
-    return fs.realpathSync(path.dirname(file)) === dir && !fs.lstatSync(file).isSymbolicLink()
-  } catch {
-    return false
-  }
-}
-
 /** Adapter: wraps an InternalToolDefinition as a native Tool for use in chat mode. */
 class InternalToolAdapter implements Tool {
   constructor(
@@ -96,7 +94,14 @@ class InternalToolAdapter implements Tool {
      * verified the call writes nothing.
      */
     private readonly callerOutputs?: () => CallerOutputLookup
-  ) {}
+  ) {
+    // Present only when the definition declares them: a tool without them
+    // keeps the plain native approval and guardrail rules.
+    if (def.approvalAlso) this.approvalAlso = def.approvalAlso
+    if (def.fileReads) this.fileReads = def.fileReads
+  }
+  readonly approvalAlso?: (params: Record<string, unknown>) => readonly string[]
+  readonly fileReads?: (params: Record<string, unknown>) => FileReads | undefined
   name(): string {
     return this.def.name
   }
@@ -364,6 +369,18 @@ export class NativeToolRegistry implements ToolRegistry {
     if (gfsScopes && gfsScopes.size > 0) {
       const gfsClient = createGfscClient(gfsEnv, { maxRetryWaitMs: config.toolTimeout })
       const webLinks = { webLinkBase: config.profileUiBaseUrl ?? null }
+      // The upload reads from the root file_write writes to, which is the
+      // verified caller root only when the Host has its GFS store; the legacy
+      // root is shared by the whole Host, so without the store there is no
+      // upload. A sender-less message has no outputs root and no upload either:
+      // its root would be shared by every sender-less message of its channel.
+      // It does not depend on download delivery, which guards bytes coming in.
+      const uploadRoot = gfsDownload?.callerWorkspacePath
+      const secretEntriesProvider = attachmentOptions?.secretEntriesProvider
+      const upload =
+        uploadRoot && callerOutputRoot && secretEntriesProvider
+          ? { workspaceRoot: uploadRoot, outputRoot: callerOutputRoot, secretEntriesProvider }
+          : undefined
       const gfsTools = [
         ...(gfsScopes.has('gfs.read')
           ? buildGfsReadTools(gfsClient, {
@@ -375,7 +392,9 @@ export class NativeToolRegistry implements ToolRegistry {
               ...webLinks,
             })
           : []),
-        ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient, webLinks) : []),
+        ...(gfsScopes.has('gfs.write')
+          ? buildGfsWriteTools(gfsClient, { ...webLinks, ...(upload ? { upload } : {}) })
+          : []),
         ...(attachmentSaveAvailable(gfsScopes, sourceMessage?.attachments) ||
         (gfsScopes.has('gfs.write') &&
           (attachmentOptions?.channelAttachments?.attachments.length ?? 0) > 0)

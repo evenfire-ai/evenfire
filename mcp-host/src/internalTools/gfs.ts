@@ -1,5 +1,6 @@
 import type { FileReferenceV1 } from '@clerum/gfs-interaction-policy'
 import type { FileReferenceResolution } from '../agent/fileReferenceResolver'
+import type { ArtifactSecretEntry } from '../artifacts/artifactRedaction'
 import { attachmentSaveName } from '../core/attachments/attachmentSave'
 import type { Attachment } from '../core/types'
 import { logger } from '../logger'
@@ -32,6 +33,7 @@ import {
 import { gfsStoreSpaceGuidance } from './gfsSpaceGuidance'
 import { withGfsWebLinks } from './gfsWebLinks'
 import { decodeTextContent } from './textContent'
+import { readWorkspaceFileForUpload } from './workspaceUpload'
 
 /**
  * Agent gfs READ tools (spec community.md §Operator surfaces, plan P3-S04).
@@ -120,6 +122,8 @@ export const GFS_TOOL_NAMES: readonly string[] = [
   'clerum__gfs_rename',
   'clerum__gfs_save_attachment',
   'clerum__gfs_copy',
+  'clerum__gfs_create_file_from_workspace',
+  'clerum__gfs_write_from_workspace',
 ]
 
 /** Where EvenDrive web links point; absent or null means no links. */
@@ -894,6 +898,10 @@ export interface GfscWriteClient extends GfscReadClient {
     },
     call?: GfscCallOptions
   ): Promise<unknown>
+  replaceFromBytes(
+    args: { drive: string; resourceId: string; contentBase64: string; ifMatch: number },
+    call?: GfscCallOptions
+  ): Promise<unknown>
   createFile(
     args: {
       drive: string
@@ -979,6 +987,44 @@ function isValidIfMatch(value: unknown): value is number {
   return Number.isSafeInteger(value) && (value as number) >= 0
 }
 
+export const GFS_CREATE_FILE_FROM_WORKSPACE_TOOL = 'clerum__gfs_create_file_from_workspace'
+export const GFS_WRITE_FROM_WORKSPACE_TOOL = 'clerum__gfs_write_from_workspace'
+
+/**
+ * What the upload tools need, all derived by the Host and never from tool
+ * arguments. Without it they are not built: a workflow step, which has no
+ * caller root, never gets them even when its recipe names them.
+ */
+export interface GfsWorkspaceUploadOptions {
+  /** The caller root file_read and file_write use. */
+  workspaceRoot: string
+  /** The caller root its generated documents live under. */
+  outputRoot: string
+  /** The ConfigStore secrets text is redacted of before it leaves the Host. */
+  secretEntriesProvider: () => ArtifactSecretEntry[]
+}
+
+export interface GfsWriteToolOptions extends GfsWebLinkOptions {
+  upload?: GfsWorkspaceUploadOptions
+}
+
+function inlineWriteGuidance(uploadTool: string): string {
+  return (
+    ' For more than a few KB of text, write it to the workspace (file_write, in parts with append, one call per response) ' +
+    `and publish it with ${uploadTool}; files that already exist in the workspace (generated documents, shell output) ` +
+    `can be published directly with ${uploadTool}.`
+  )
+}
+
+const UPLOAD_PATH_PARAM = {
+  type: 'string',
+  description:
+    'Workspace-relative path of the file to upload, as file_write takes it. A generated document is `.clerum-outputs/<name>`, with the name its "File generated:" result shows.',
+} as const
+
+const UPLOAD_NOTE =
+  'The content never passes through the model. Text is redacted of configured secrets before it is sent; the result reports the bytes and sha256 of what was sent and `redaction` (applied, scanned or skipped:binary). Admin-managed identity files and platform state cannot be uploaded.'
+
 /**
  * Agent gfs WRITE tool (plan P4-S04). clerum__gfs_write replaces a file and
  * REQUIRES If-Match (the resource version) — agent writes are writer-routed
@@ -987,17 +1033,18 @@ function isValidIfMatch(value: unknown): value is number {
  */
 export function buildGfsWriteTools(
   client: GfscWriteClient,
-  { webLinkBase }: GfsWebLinkOptions = {}
+  { webLinkBase, upload }: GfsWriteToolOptions = {}
 ): InternalToolDefinition[] {
   const linkWrite = webLinksFor('clerum__gfs_write', webLinkBase)
   const linkCreateFile = webLinksFor('clerum__gfs_create_file', webLinkBase)
   const linkCreateFolder = webLinksFor('clerum__gfs_create_folder', webLinkBase)
   const linkRename = webLinksFor('clerum__gfs_rename', webLinkBase)
-  return [
+  const tools: InternalToolDefinition[] = [
     {
       name: 'clerum__gfs_write',
       description:
-        'Conditionally replace the complete content of an existing gfs file. Requires If-Match (the current version).',
+        'Conditionally replace the complete content of an existing gfs file. Requires If-Match (the current version).' +
+        (upload ? inlineWriteGuidance(GFS_WRITE_FROM_WORKSPACE_TOOL) : ''),
       parameters: {
         type: 'object',
         required: ['drive', 'resourceId', 'content', 'ifMatch'],
@@ -1032,7 +1079,9 @@ export function buildGfsWriteTools(
     },
     {
       name: 'clerum__gfs_create_file',
-      description: 'Create one file under an existing gfs folder.',
+      description:
+        'Create one file under an existing gfs folder.' +
+        (upload ? inlineWriteGuidance(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL) : ''),
       parameters: {
         type: 'object',
         required: ['drive', 'parentResourceId', 'name', 'content'],
@@ -1131,6 +1180,123 @@ export function buildGfsWriteTools(
         } catch (err) {
           return mutationFail(err)
         }
+      },
+    },
+  ]
+  if (upload) tools.push(...buildGfsUploadTools(client, upload, webLinkBase))
+  return tools
+}
+
+/**
+ * Upload a caller workspace file to GFS: create a file, or replace one under
+ * If-Match. Both declare the file they read, so the Host's file_read rules
+ * and a `file_read` approval override apply to it as they do to file_read.
+ */
+function buildGfsUploadTools(
+  client: GfscWriteClient,
+  { workspaceRoot, outputRoot, secretEntriesProvider }: GfsWorkspaceUploadOptions,
+  webLinkBase: string | null | undefined
+): InternalToolDefinition[] {
+  const linkCreate = webLinksFor(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, webLinkBase)
+  const linkReplace = webLinksFor(GFS_WRITE_FROM_WORKSPACE_TOOL, webLinkBase)
+  const fileReads = (params: Record<string, unknown>) =>
+    typeof params.path === 'string' ? { paths: [params.path] } : undefined
+  const approvalAlso = () => ['file_read']
+  // Reads the file, sends it with `send`, and reports what was sent.
+  const upload = async (
+    args: Record<string, unknown>,
+    link: LinkViews,
+    send: (contentBase64: string) => Promise<unknown>
+  ): Promise<InternalToolResult> => {
+    const read = await readWorkspaceFileForUpload(
+      args.path as string,
+      { workspaceRoot, outputRoot },
+      secretEntriesProvider()
+    )
+    if (!read.ok) return invalidArgs(`Upload refused: ${read.error}`)
+    try {
+      const resource = await send(read.bytes.toString('base64'))
+      return ok(
+        link({
+          path: args.path,
+          bytes: read.bytes.length,
+          sha256: read.sha256,
+          redaction: read.redaction,
+          resource,
+        })
+      )
+    } catch (err) {
+      return mutationFail(err)
+    }
+  }
+  return [
+    {
+      name: GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+      description: `Create one file under an existing gfs folder from a file in this caller workspace. ${UPLOAD_NOTE}`,
+      parameters: {
+        type: 'object',
+        required: ['drive', 'path', 'parentResourceId', 'name'],
+        properties: {
+          drive: { type: 'string', description: 'gfs drive name.' },
+          path: UPLOAD_PATH_PARAM,
+          parentResourceId: { type: 'string', description: 'Destination folder resource id.' },
+          name: {
+            type: 'string',
+            description: 'New file name including its file extension, e.g. "report.md".',
+          },
+        },
+      },
+      fileReads,
+      approvalAlso,
+      execute: (args, _outputDir, context) =>
+        upload(args, linkCreate, contentBase64 =>
+          client.createFileFromBytes(
+            {
+              drive: args.drive as string,
+              parentResourceId: args.parentResourceId as string,
+              name: args.name as string,
+              contentBase64,
+            },
+            callOptions(context)
+          )
+        ),
+    },
+    {
+      name: GFS_WRITE_FROM_WORKSPACE_TOOL,
+      description: `Conditionally replace the complete content of an existing gfs file with a file from this caller workspace. Requires If-Match (the current version). ${UPLOAD_NOTE}`,
+      parameters: {
+        type: 'object',
+        required: ['drive', 'path', 'resourceId', 'ifMatch'],
+        properties: {
+          drive: { type: 'string', description: 'gfs drive name.' },
+          path: UPLOAD_PATH_PARAM,
+          resourceId: { type: 'string', description: 'Resource id (32-hex rid).' },
+          ifMatch: {
+            type: 'integer',
+            minimum: 0,
+            description: 'The resource version being replaced.',
+          },
+        },
+      },
+      fileReads,
+      approvalAlso,
+      execute: async (args, _outputDir, context): Promise<InternalToolResult> => {
+        if (!isValidIfMatch(args.ifMatch)) {
+          return invalidArgs(
+            `${GFS_WRITE_FROM_WORKSPACE_TOOL} requires a non-negative safe-integer If-Match`
+          )
+        }
+        return upload(args, linkReplace, contentBase64 =>
+          client.replaceFromBytes(
+            {
+              drive: args.drive as string,
+              resourceId: args.resourceId as string,
+              contentBase64,
+              ifMatch: args.ifMatch as number,
+            },
+            callOptions(context)
+          )
+        )
       },
     },
   ]

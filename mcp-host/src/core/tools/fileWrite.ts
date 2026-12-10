@@ -20,7 +20,8 @@ export class FileWriteTool implements Tool {
   description() {
     return (
       'Write content to a file within the workspace directory. ' +
-      "Creates the file if it doesn't exist. Creates parent directories if needed."
+      "Creates the file if it doesn't exist. Creates parent directories if needed. " +
+      'For long content, write it in parts with append: true, one call per response.'
     )
   }
   parametersSchema() {

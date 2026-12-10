@@ -256,9 +256,9 @@ export async function admitToolCall(
 
 /**
  * Applies the Host's `file_read` rules (rules only; hooks are not called) to
- * the files a native tool call declares with `Tool.fileReads`. Today only
- * `json_transform {file}` declares reads; a tool that reads files without
- * declaring them is not covered. Only a strictly stricter result replaces the
+ * the files a native tool call declares with `Tool.fileReads`. Today
+ * `json_transform {file}` and the GFS upload tools (`path`) declare reads; a
+ * tool that reads files without declaring them is not covered. Only a strictly stricter result replaces the
  * call's own decision, marked `fromFileReads`; the deny and ask branches then
  * act on it as usual.
  */
