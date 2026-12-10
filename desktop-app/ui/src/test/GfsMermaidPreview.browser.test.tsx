@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
@@ -70,8 +71,13 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
     )
     if (!loaded) throw new Error('ui/vite.config.ts did not load')
     const { config } = loaded
+    // A fresh dependency cache per run, scanned from the fixture page before the
+    // server answers: every run starts cold and deterministic, so Vite never
+    // discovers a dependency mid-load and reloads the page (re-optimization).
+    const cacheDir = mkdtempSync(path.join(tmpdir(), 'gfs-mermaid-vite-cache-'))
     const vite = await createServer({
       configFile: false,
+      cacheDir,
       root: uiRoot,
       base: '/',
       define: config.define,
@@ -80,6 +86,7 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
       logLevel: 'warn',
       optimizeDeps: {
         ...config.optimizeDeps,
+        entries: ['gfs-mermaid-preview.html'],
         include: [...(config.optimizeDeps?.include ?? []), 'mermaid'],
       },
       server: { host: '127.0.0.1', port: 0, strictPort: false, hmr: false },
@@ -173,6 +180,7 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
     } finally {
       await browser?.close()
       await vite.close()
+      rmSync(cacheDir, { recursive: true, force: true })
     }
   }, 120_000)
 })
