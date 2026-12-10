@@ -2211,4 +2211,41 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
     })
   })
+
+  // S14 (R13): production twins share the Key (Slack redelivers the same
+  // event id), so the accept mark answers the twin before the queue.
+  it('T-A4-e (same Key) · the twin of an accepted Slack post is answered ok with no notice and no queue slot', async () => {
+    await withQueueBounds(2, 256, async () => {
+      const h = slackHarness()
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      const post = slackHandoff('C1', { content: 'post P' })
+      const twin = slackHandoff('C1', {
+        content: 'post P',
+        providerEventId: post.providerEventId,
+        providerMessageTs: post.providerMessageTs,
+      })
+      expect(await h.reader.handleSlackHandoff(post)).toEqual({ ok: true })
+      expect(await h.reader.handleSlackHandoff(twin)).toEqual({ ok: true })
+      expect(noticeCalls(h.adapter)).toHaveLength(0)
+      const queued = [...queueInternals(h.reader).conversationQueues.values()].reduce(
+        (sum, state) => sum + state.queue.length,
+        0
+      )
+      expect(queued).toBe(1)
+
+      h.gate.release(first.providerEventId)
+      await h.reader.flushConversationQueues()
+      expect(h.gate.entered.filter(id => id === post.providerEventId)).toHaveLength(1)
+      expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
+      // Witness: the accepted post ran its job once.
+      expect(
+        log.mock.calls
+          .map(call => String(call[0]))
+          .filter(line => line.includes('Provider Event:') && line.includes(post.providerEventId))
+      ).toHaveLength(1)
+    })
+  })
 })
