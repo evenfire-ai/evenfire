@@ -111,6 +111,7 @@ async function mountConflictPage() {
     isCurrent: () => entryOwnership.current,
     subscribe,
     snapshot: owner.getSnapshot,
+    hasCloseDecisionHold: owner.hasCloseDecisionHold,
     eligibilityRevision,
     save,
     retry,
@@ -172,6 +173,126 @@ async function mountConflictPage() {
     },
   }
 }
+
+it('keeps the receiptless 412 modal visible and waits for explicit Fetch before reading', async () => {
+  const owner = new EditorDocumentOwner()
+  owner.publish(
+    {
+      authenticated: true,
+      me: { id: 'member' },
+      sessionGeneration: 1,
+      sandboxUiSessionEpoch: 1,
+      editorService: {
+        environmentKey: 'dev',
+        restRouteBase: 'https://service.example.test',
+        configuredRpcOrigin: null,
+      },
+    } as never,
+    owner.capture()
+  )
+  const workspace = owner.getWorkspace()!
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce({
+      kind: 'content' as const,
+      text: 'base',
+      version: 1,
+      bytes: new TextEncoder().encode('base'),
+      codec: { bom: false, newline: 'lf' as const },
+      resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
+    })
+    .mockResolvedValueOnce({
+      kind: 'content' as const,
+      text: 'server version 2',
+      version: 2,
+      bytes: new TextEncoder().encode('server version 2'),
+      codec: { bom: false, newline: 'lf' as const },
+      resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
+    })
+  const admitted = owner.admitReadEntry(
+    workspace.workspace.identity.workspaceIncarnation,
+    workspace.registry.begin()!,
+    { drive: 'main', resourceId: 'resource' },
+    () => true,
+    {
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    }
+  )
+  if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+  const reader = admitted.entry.value.reader
+  const retry = vi.fn(() => reader.startReload())
+  const closeHold = owner.holdCloseDecision(admitted.entry.workspaceId, admitted.entry.id)
+  try {
+    await act(async () => {
+      reader.start()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    render(
+      <EditorWorkspacePage
+        entry={admitted.entry as EditorEntry<DocumentEditorEntry>}
+        name="note.md"
+        isCurrent={() => true}
+        subscribe={owner.subscribe}
+        snapshot={owner.getSnapshot}
+        hasCloseDecisionHold={owner.hasCloseDecisionHold}
+        eligibilityRevision={() => 0}
+        save={vi.fn()}
+        retry={retry}
+        resolveConflict={vi.fn()}
+      />
+    )
+    const input = await screen.findByRole('textbox', { name: 'Edit note.md' })
+    fireEvent.change(input, { target: { value: 'local draft' } })
+    await waitFor(() => expect(reader.hasUnresolvedText()).toBe(true))
+    await act(async () => {
+      reader.startSave({
+        budgetMs: 5000,
+        canSave: () => true,
+        eligibilityRevision: () => 0,
+        canAttribute: () => true,
+        attributionRevision: () => 0,
+        send: async () => ({ kind: 'conflict' }),
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => expect(reader.saveResult()).toMatchObject({ kind: 'conflict' }))
+    expect(screen.queryByRole('dialog', { name: 'Resolve file change' })).toBeNull()
+    expect(read).toHaveBeenCalledOnce()
+    closeHold.release()
+    const dialog = await screen.findByRole('dialog', { name: 'Resolve file change' })
+    expect(
+      within(dialog).getByText('Loading the current server version before you choose.')
+    ).toBeTruthy()
+    expect(within(dialog).getByRole('button', { name: 'Fetch current version' })).toBeTruthy()
+    expect(read).toHaveBeenCalledOnce()
+    expect(reader.conflictObservation()).toBeNull()
+    expect(reader.hasConflictChoice()).toBe(false)
+
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Fetch current version' }))
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2))
+    await waitFor(() =>
+      expect(reader.conflictObservation()).toEqual({
+        text: 'server version 2',
+        version: 2,
+      })
+    )
+    expect(reader.hasConflictChoice()).toBe(false)
+    expect(retry).toHaveBeenCalledOnce()
+  } finally {
+    closeHold.release()
+    cleanup()
+    owner.destroy()
+  }
+})
 
 it('keeps native composition as a close obligation after write denial until compositionend', async () => {
   const owner = new EditorDocumentOwner()
@@ -1759,6 +1880,7 @@ it('keeps a clean conflict decision in the document close guard until it is dism
         isCurrent={() => true}
         subscribe={owner.subscribe}
         snapshot={owner.getSnapshot}
+        hasCloseDecisionHold={owner.hasCloseDecisionHold}
         eligibilityRevision={() => 0}
         save={vi.fn()}
         retry={vi.fn()}
@@ -1766,6 +1888,7 @@ it('keeps a clean conflict decision in the document close guard until it is dism
       />
     )
     expect(reader.restrictWrite()).toBe(true)
+    const closeHold = owner.holdCloseDecision()
     await act(async () => {
       reader.startSave({
         intent: 'recovery',
@@ -1779,6 +1902,8 @@ it('keeps a clean conflict decision in the document close guard until it is dism
       await Promise.resolve()
       await Promise.resolve()
     })
+    expect(screen.queryByRole('dialog', { name: 'Resolve file change' })).toBeNull()
+    act(() => closeHold.release())
     expect(await screen.findByRole('dialog', { name: 'Resolve file change' })).toBeTruthy()
     expect(reader.discardVisibleDraft()).toBe(true)
     await waitFor(() => expect(reader.view()).toMatchObject({ kind: 'visible', text: 'base' }))

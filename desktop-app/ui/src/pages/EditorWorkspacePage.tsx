@@ -46,6 +46,7 @@ type EditorWorkspacePageProps = {
   isCurrent(): boolean
   subscribe(listener: () => void): () => void
   snapshot(): number
+  hasCloseDecisionHold?(): boolean
   eligibilityRevision(): number
   save(intent?: 'ordinary' | 'recovery'): void
   retry(): void
@@ -92,6 +93,7 @@ export function EditorWorkspacePage({
   isCurrent,
   subscribe,
   snapshot,
+  hasCloseDecisionHold,
   eligibilityRevision,
   save,
   retry,
@@ -275,6 +277,7 @@ export function EditorWorkspacePage({
       : null)
   const conflictDecisionOpen =
     conflictVersion !== null &&
+    !(hasCloseDecisionHold?.() ?? false) &&
     !composition.current &&
     reader.captureComposition() === null &&
     !rejectedComposition.current &&
@@ -289,6 +292,7 @@ export function EditorWorkspacePage({
     () => (conflictDecisionOpen ? reader.captureConflictDecision(eligibilityRevision) : null),
     [
       reader,
+      hasCloseDecisionHold,
       conflictDecisionOpen,
       conflictObservation?.version,
       conflictObservation?.text,

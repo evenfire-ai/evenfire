@@ -80,12 +80,12 @@ it('vetoes a cancelable document close while the document owner retains editor w
 
 it('keeps an open editor decision in the close guard after its work is otherwise clean', () => {
   owner = new EditorDocumentOwner()
-  const release = owner.holdCloseDecision()
+  const hold = owner.holdCloseDecision()
   dispose = installEditorCloseGuard(window, owner)
   const pending = new Event('beforeunload', { cancelable: true })
   window.dispatchEvent(pending)
   expect(pending.defaultPrevented).toBe(true)
-  release()
+  hold.release()
   const clear = new Event('beforeunload', { cancelable: true })
   window.dispatchEvent(clear)
   expect(clear.defaultPrevented).toBe(false)

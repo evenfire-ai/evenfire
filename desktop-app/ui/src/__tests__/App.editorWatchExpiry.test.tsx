@@ -17,6 +17,8 @@ import type { GfsWatchEvent } from '../../../src/types'
 const scrollIntoViewBefore = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
 const pendingReadReleases = new Set<() => void>()
 let disposeCloseGuard: (() => void) | undefined
+let resolveEditorClosePrompt: ((result: { kind: 'resolve' | 'cancelled' }) => void) | undefined
+let rejectEditorClosePrompt: ((error: Error) => void) | undefined
 
 const capture = vi.hoisted(() => ({
   current: null as null | ReturnType<typeof import('@hooks/useAppController').useAppController>,
@@ -109,7 +111,13 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
     close: vi.fn().mockResolvedValue(undefined),
     minimize: vi.fn().mockResolvedValue(undefined),
     toggleMaximize: vi.fn().mockResolvedValue(undefined),
-    showEditorClosePrompt: vi.fn().mockResolvedValue({ kind: 'resolve' }),
+    showEditorClosePrompt: vi.fn(
+      () =>
+        new Promise<{ kind: 'resolve' | 'cancelled' }>((resolve, reject) => {
+          resolveEditorClosePrompt = resolve
+          rejectEditorClosePrompt = reject
+        })
+    ),
     cancelEditorClosePrompt: vi.fn().mockResolvedValue(true),
   }
   bridge.shortcuts = { onCommand: vi.fn(() => vi.fn()) }
@@ -315,9 +323,19 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   act(() => {
     window.dispatchEvent(new Event('editor:close-resolution-requested'))
   })
+  await waitFor(() => expect(bridge.window.showEditorClosePrompt).toHaveBeenCalledOnce())
+  expect(owner.hasEditorCloseInteraction()).toBe(true)
+  await act(async () => resolveEditorClosePrompt?.({ kind: 'resolve' }))
   await waitFor(() => expect(screen.getByText(/Unsaved work in watched\.md/)).toBeTruthy())
+  expect(owner.hasEditorCloseInteraction()).toBe(true)
   fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
   await waitFor(() => expect(screen.queryByText(/Unsaved work in watched\.md/)).toBeNull())
+  expect(owner.hasEditorCloseInteraction()).toBe(false)
+  act(() => window.dispatchEvent(new Event('editor:close-resolution-requested')))
+  await waitFor(() => expect(bridge.window.showEditorClosePrompt).toHaveBeenCalledTimes(2))
+  expect(owner.hasEditorCloseInteraction()).toBe(true)
+  await act(async () => resolveEditorClosePrompt?.({ kind: 'cancelled' }))
+  await waitFor(() => expect(owner.hasEditorCloseInteraction()).toBe(false))
   await waitFor(() =>
     expect(
       watchSubscriptions.some(keys =>
@@ -650,9 +668,19 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   const nativeClose = new Event('beforeunload', { cancelable: true })
   act(() => window.dispatchEvent(nativeClose))
   expect(nativeClose.defaultPrevented).toBe(true)
+  await waitFor(() => expect(bridge.window.showEditorClosePrompt).toHaveBeenCalledTimes(3))
+  await act(async () => resolveEditorClosePrompt?.({ kind: 'resolve' }))
   expect(await screen.findByText(/Unsaved work in first\.md/)).toBeTruthy()
   fireEvent.click(screen.getByRole('button', { name: 'Keep editing' }))
   await waitFor(() => expect(screen.queryByText(/Unsaved work in first\.md/)).toBeNull())
+  const reportError = vi.fn()
+  vi.stubGlobal('reportError', reportError)
+  act(() => window.dispatchEvent(new Event('editor:close-resolution-requested')))
+  await waitFor(() => expect(bridge.window.showEditorClosePrompt).toHaveBeenCalledTimes(4))
+  expect(owner.hasEditorCloseInteraction()).toBe(true)
+  await act(async () => rejectEditorClosePrompt?.(new Error('native prompt failed')))
+  await waitFor(() => expect(owner.hasEditorCloseInteraction()).toBe(false))
+  expect(reportError).toHaveBeenCalledOnce()
   holdRecovery = true
   releaseRecovery = undefined
   expect(entries[0]!.value.reader.start()).toBe('started')

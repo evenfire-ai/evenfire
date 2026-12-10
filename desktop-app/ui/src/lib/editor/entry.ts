@@ -370,6 +370,10 @@ export class EditorEntryReadOwner {
     this.changed()
   }
 
+  hasConflictDecisionOpen(): boolean {
+    return !this.disposed && this.conflictDecisionOpen
+  }
+
   /** Replace local text only for the exact still-current displayed conflict decision. */
   reloadObservedDecision(receipt: object, decisionCurrent: () => boolean): boolean {
     const accepted = this.consumeConflictDecision(receipt, decisionCurrent)

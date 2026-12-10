@@ -24,6 +24,48 @@ it.each([false, true])(
   }
 )
 
+it('publishes each close-hold acquire and exact release to owner subscribers', () => {
+  const owner = new EditorDocumentOwner()
+  const listener = vi.fn()
+  const unsubscribe = owner.subscribe(listener)
+  try {
+    const hold = owner.holdCloseDecision()
+    expect(listener).toHaveBeenCalledTimes(1)
+    expect(owner.getSnapshot()).toBe(1)
+
+    hold.release()
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(owner.getSnapshot()).toBe(2)
+
+    hold.release()
+    expect(listener).toHaveBeenCalledTimes(2)
+    expect(owner.getSnapshot()).toBe(2)
+    expect(owner.hasEditorCloseInteraction()).toBe(false)
+  } finally {
+    unsubscribe()
+    owner.destroy()
+  }
+})
+
+it('allows only the sole current close hold to complete its tab interaction', () => {
+  const owner = new EditorDocumentOwner()
+  const first = owner.holdCloseDecision()
+  const second = owner.holdCloseDecision()
+  try {
+    expect(owner.hasEditorCloseInteraction()).toBe(true)
+    expect(owner.canCompleteCloseDecision(first.token)).toBe(false)
+    expect(owner.canCompleteCloseDecision(second.token)).toBe(false)
+    second.release()
+    expect(owner.canCompleteCloseDecision(first.token)).toBe(true)
+    first.release()
+    expect(owner.canCompleteCloseDecision(first.token)).toBe(false)
+  } finally {
+    first.release()
+    second.release()
+    owner.destroy()
+  }
+})
+
 async function ready() {
   const owner = new EditorEntryReadOwner({
     read: async () => ({

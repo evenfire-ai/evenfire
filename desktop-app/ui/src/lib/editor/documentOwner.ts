@@ -69,7 +69,7 @@ export class EditorDocumentOwner {
   private readonly listeners = new Set<() => void>()
   private notificationBatch: { readers: Array<() => void>; revision: number | null } | null = null
   private readonly readOwners = new Map<EditorEntry<DocumentEditorEntry>, () => void>()
-  private readonly closeDecisions = new Set<symbol>()
+  private readonly closeDecisions = new Map<symbol, { workspaceId?: string; entryId?: string }>()
   private compositionReceipts = new WeakMap<
     EditorEntry<DocumentEditorEntry>,
     WeakMap<
@@ -614,6 +614,7 @@ export class EditorDocumentOwner {
       return false
     const releaseGate = this.readOwners.get(entry)
     if (!releaseGate || !slot.registry.retire(entry)) return false
+    this.releaseCloseDecisionHolds(workspaceId, entry.id)
     this.forgetEntryClaims(entry)
     this.readOwners.delete(entry)
     entry.value.reader.dispose()
@@ -689,15 +690,58 @@ export class EditorDocumentOwner {
   }
 
   /** Keep a displayed editor resolution inside the document-level native close guard. */
-  holdCloseDecision(): () => void {
+  holdCloseDecision(
+    workspaceId?: string,
+    entryId?: string
+  ): { token: symbol; release: () => void } {
     const token = Symbol('editor close decision')
-    this.closeDecisions.add(token)
+    this.closeDecisions.set(token, { workspaceId, entryId })
+    this.changed()
     let active = true
-    return () => {
+    const release = () => {
       if (!active) return
       active = false
-      this.closeDecisions.delete(token)
+      if (this.closeDecisions.delete(token)) this.changed()
     }
+    return { token, release }
+  }
+
+  private releaseCloseDecisionHolds(workspaceId?: string, entryId?: string): void {
+    let changed = false
+    for (const [token, target] of this.closeDecisions) {
+      if (
+        (workspaceId === undefined || target.workspaceId === workspaceId) &&
+        (entryId === undefined || target.entryId === entryId)
+      ) {
+        this.closeDecisions.delete(token)
+        changed = true
+      }
+    }
+    if (changed) this.changed()
+  }
+
+  hasEditorCloseInteraction(): boolean {
+    if (this.hasCloseDecisionHold()) return true
+    const slot = this.slot
+    if (!slot) return false
+    for (const entry of this.readOwners.keys()) {
+      if (slot.registry.isLive(entry) && entry.value.reader.hasConflictDecisionOpen()) return true
+    }
+    return false
+  }
+
+  readonly hasCloseDecisionHold = (): boolean => {
+    return this.closeDecisions.size > 0
+  }
+
+  canCompleteCloseDecision(token: symbol): boolean {
+    if (!this.closeDecisions.has(token) || this.closeDecisions.size !== 1) return false
+    const slot = this.slot
+    if (!slot) return true
+    for (const entry of this.readOwners.keys()) {
+      if (slot.registry.isLive(entry) && entry.value.reader.hasConflictDecisionOpen()) return false
+    }
+    return true
   }
 
   /** Text-free exact composition obligation, including for a concealed entry. */
@@ -887,6 +931,7 @@ export class EditorDocumentOwner {
       return false
     const releaseGate = this.readOwners.get(entry)
     if (!releaseGate || !slot.registry.retire(entry)) return false
+    this.releaseCloseDecisionHolds(workspaceId, entryId)
     this.forgetEntryClaims(entry)
     this.readOwners.delete(entry)
     entry.value.reader.dispose()
@@ -1092,6 +1137,7 @@ export class EditorDocumentOwner {
   }
 
   private fenceReadEntries(slot: WorkspaceSlot): void {
+    this.releaseCloseDecisionHolds(slot.workspace.identity.workspaceIncarnation)
     this.readFence += 1
     // A nested call occurs only from a notification in the active transaction,
     // after its entire entry snapshot has already been fenced.
@@ -1177,6 +1223,7 @@ export class EditorDocumentOwner {
   }
 
   private disposeReadOwners(): void {
+    if (this.slot) this.releaseCloseDecisionHolds(this.slot.workspace.identity.workspaceIncarnation)
     this.compositionReceipts = new WeakMap()
     this.hiddenAbandonReceipts = new WeakMap()
     this.compositionReceiptIndex = new WeakMap()
@@ -1268,7 +1315,7 @@ export class EditorDocumentOwner {
   /** Called synchronously immediately before an accepted logout navigation reset. */
   readonly retire = (): void => {
     this.resetFence += 1
-    this.closeDecisions.clear()
+    this.releaseCloseDecisionHolds()
     const hadSlot = this.slot !== null
     this.disposeReadOwners()
     if (this.slot) {

@@ -1962,6 +1962,27 @@ it.each(['held', 'inconclusive'] as const)(
   }
 )
 
+it('retires only the close hold bound to the exact clean entry incarnation', async () => {
+  const owner = setup()
+  const workspace = owner.getWorkspace()!
+  const id = workspace.workspace.identity.workspaceIncarnation
+  const admitted = owner.admitReadEntry(id, workspace.registry.begin()!, key, () => true, deps())
+  if (admitted.kind !== 'admitted') throw new Error('expected admission')
+  admitted.entry.value.reader.start()
+  await flush()
+  const retiredHold = owner.holdCloseDecision(id, admitted.entry.id)
+  const successorHold = owner.holdCloseDecision(id, 'successor-entry')
+  try {
+    expect(owner.retireReadEntry(id, admitted.entry)).toBe(true)
+    expect(owner.canCompleteCloseDecision(retiredHold.token)).toBe(false)
+    expect(owner.canCompleteCloseDecision(successorHold.token)).toBe(true)
+  } finally {
+    retiredHold.release()
+    successorHold.release()
+    owner.destroy()
+  }
+})
+
 it('retires an exact committed no-work entry after binding loss and fences its held read', async () => {
   const owner = setup()
   const current = owner.getWorkspace()!

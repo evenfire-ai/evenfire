@@ -308,6 +308,11 @@ export function App() {
   const vm = useAppController()
   const queryClient = desktopQueryClient
   const editorOwner = editorDocumentOwner(document)
+  const editorOwnerRevision = React.useSyncExternalStore(
+    editorOwner.subscribe,
+    editorOwner.getSnapshot,
+    editorOwner.getSnapshot
+  )
   const editorAccessScope = gfsSessionScope({
     isAuthenticated: vm.isAuthenticated,
     me: vm.me,
@@ -433,6 +438,7 @@ export function App() {
     workspaceId: string
     entryId: string
     source: 'tab' | 'document'
+    closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
   } | null>(null)
   const [editorCloseRiskAcknowledged, setEditorCloseRiskAcknowledged] = React.useState<{
     workspaceId: string
@@ -444,14 +450,36 @@ export function App() {
     workspaceId: string
     entryId: string
     entry: NonNullable<ReturnType<typeof editorOwner.getLiveEntryForLifecycle>>
+    closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
   } | null>(null)
+  React.useEffect(() => {
+    if (
+      !editorCloseTarget ||
+      editorOwner.classifyEntry(editorCloseTarget.workspaceId, editorCloseTarget.entryId) === 'live'
+    )
+      return
+    editorCloseTarget.closeHold?.release()
+    setEditorCloseTarget(current => (current === editorCloseTarget ? null : current))
+    setEditorCloseRiskAcknowledged(current =>
+      current?.workspaceId === editorCloseTarget.workspaceId &&
+      current.entryId === editorCloseTarget.entryId
+        ? null
+        : current
+    )
+  }, [editorCloseTarget, editorOwner, editorOwnerRevision])
   React.useLayoutEffect(
-    () => (editorCloseTarget ? editorOwner.holdCloseDecision() : undefined),
+    () => (editorCloseTarget ? editorCloseTarget.closeHold.release : undefined),
     [editorCloseTarget, editorOwner]
   )
   React.useEffect(() => {
     const request = () => {
-      if (editorCloseTarget || editorClosePromptRef.current || hasBlockingDesktopDialog()) return
+      if (
+        editorCloseTarget ||
+        editorClosePromptRef.current ||
+        editorOwner.hasEditorCloseInteraction() ||
+        hasBlockingDesktopDialog()
+      )
+        return
       const live = editorLiveStateRef.current
       const currentTabs = live.vm.getWorkspaceTabsSnapshot?.() ?? live.workspaceTabs
       const activeWorkspaceTab =
@@ -463,7 +491,8 @@ export function App() {
       const entry = editorOwner.getLiveEntryForLifecycle(target.workspaceId, target.entryId)
       if (!entry) return
       const promptId = crypto.randomUUID()
-      editorClosePromptRef.current = { promptId, ...target, entry }
+      const closeHold = editorOwner.holdCloseDecision(target.workspaceId, target.entryId)
+      editorClosePromptRef.current = { promptId, ...target, entry, closeHold }
       void window.clerum.window.showEditorClosePrompt(promptId).then(
         result => {
           const pending = editorClosePromptRef.current
@@ -473,19 +502,24 @@ export function App() {
             result.kind !== 'resolve' ||
             editorOwner.getLiveEntryForLifecycle(pending.workspaceId, pending.entryId) !==
               pending.entry
-          )
+          ) {
+            pending.closeHold.release()
             return
+          }
           setEditorCloseRiskAcknowledged(null)
           setEditorCloseTarget({
             workspaceId: pending.workspaceId,
             entryId: pending.entryId,
             tabId: null,
             source: 'document',
+            closeHold: pending.closeHold,
           })
         },
         error => {
-          if (editorClosePromptRef.current?.promptId === promptId)
+          if (editorClosePromptRef.current?.promptId === promptId) {
+            editorClosePromptRef.current.closeHold.release()
             editorClosePromptRef.current = null
+          }
           globalThis.reportError(
             new Error('The editor close prompt could not be presented', {
               cause: error,
@@ -500,12 +534,10 @@ export function App() {
   React.useEffect(() => {
     const unsubscribe = editorOwner.subscribe(() => {
       const pending = editorClosePromptRef.current
-      if (
-        !pending ||
-        editorOwner.getLiveEntryForLifecycle(pending.workspaceId, pending.entryId) === pending.entry
-      )
+      if (!pending || editorOwner.classifyEntry(pending.workspaceId, pending.entryId) === 'live')
         return
       editorClosePromptRef.current = null
+      pending.closeHold.release()
       void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
         globalThis.reportError(
           new Error('The editor close prompt could not be canceled', {
@@ -522,7 +554,8 @@ export function App() {
     () => () => {
       const pending = editorClosePromptRef.current
       editorClosePromptRef.current = null
-      if (pending)
+      if (pending) {
+        pending.closeHold.release()
         void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
           globalThis.reportError(
             new Error('The editor close prompt could not be canceled', {
@@ -530,6 +563,7 @@ export function App() {
             })
           )
         })
+      }
     },
     []
   )
@@ -1114,7 +1148,13 @@ export function App() {
 
   const canCloseWorkspaceTab = React.useCallback((_tab: WorkspaceTab) => true, [])
   const canCommitWorkspaceTabClose = React.useCallback(
-    (tab: WorkspaceTab) => {
+    (tab: WorkspaceTab, closeDecisionToken?: symbol) => {
+      if (
+        tab.kind === 'editor' &&
+        editorOwner.hasEditorCloseInteraction() &&
+        (!closeDecisionToken || !editorOwner.canCompleteCloseDecision(closeDecisionToken))
+      )
+        return false
       if (
         tab.kind !== 'editor' ||
         !tab.editor ||
@@ -1132,10 +1172,16 @@ export function App() {
   )
 
   const handleCloseWorkspaceTab = React.useCallback(
-    (id: string) => {
+    (id: string, closeDecisionToken?: symbol) => {
       const current = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabsRef.current
       const target = current.tabs.find(tab => tab.id === id)
       if (!target || !canCloseWorkspaceTab(target)) return
+      if (
+        target.kind === 'editor' &&
+        editorOwner.hasEditorCloseInteraction() &&
+        (!closeDecisionToken || !editorOwner.canCompleteCloseDecision(closeDecisionToken))
+      )
+        return
       if (target.kind === 'editor' && target.editor) {
         const entry = editorOwner.getLiveEntryForLifecycle(
           target.editor.workspaceIncarnation,
@@ -1148,6 +1194,10 @@ export function App() {
             workspaceId: target.editor.workspaceIncarnation,
             entryId: target.editor.entryIncarnation,
             source: 'tab',
+            closeHold: editorOwner.holdCloseDecision(
+              target.editor.workspaceIncarnation,
+              target.editor.entryIncarnation
+            ),
           })
           if (current.activeTabId !== id) {
             vm.beginUserNavigationIntent()
@@ -1170,7 +1220,9 @@ export function App() {
       activateAndLaunch(
         state => {
           const target = state.tabs.find(tab => tab.id === id)
-          return target && canCommitWorkspaceTabClose(target) ? closeWorkspaceTab(state, id) : state
+          return target && canCommitWorkspaceTabClose(target, closeDecisionToken)
+            ? closeWorkspaceTab(state, id)
+            : state
         },
         wasActive ? () => revealWorkspaceTab(activeWorkspaceTab(projected), false) : undefined,
         ACTIVATED_TAB_LAUNCH
@@ -2402,6 +2454,7 @@ export function App() {
         isCurrent={current}
         subscribe={subscribeEditorSignals}
         snapshot={editorSignalsSnapshot}
+        hasCloseDecisionHold={editorOwner.hasCloseDecisionHold}
         eligibilityRevision={editorAuthorityRevision}
         save={save}
         retry={() => {
@@ -2483,7 +2536,8 @@ export function App() {
       if (!closeCurrent() || reader.hasUnresolvedText()) return
       setEditorCloseTarget(null)
       setEditorCloseRiskAcknowledged(null)
-      if (editorCloseTarget.tabId) handleCloseWorkspaceTab(editorCloseTarget.tabId)
+      if (editorCloseTarget.tabId)
+        handleCloseWorkspaceTab(editorCloseTarget.tabId, editorCloseTarget.closeHold.token)
     }
     if (!visible) {
       return (
@@ -2583,7 +2637,8 @@ export function App() {
             if (applied) {
               setEditorCloseTarget(null)
               setEditorCloseRiskAcknowledged(null)
-              if (editorCloseTarget.tabId) handleCloseWorkspaceTab(editorCloseTarget.tabId)
+              if (editorCloseTarget.tabId)
+                handleCloseWorkspaceTab(editorCloseTarget.tabId, editorCloseTarget.closeHold.token)
             }
           }}
           tone="danger"
@@ -4075,6 +4130,7 @@ export function App() {
     [
       activeSandboxUiApp,
       chatDrawerVisible,
+      editorOwner,
       sandboxUiMounted,
       vm.activeChatId,
       vm.busy,
