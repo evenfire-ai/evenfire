@@ -508,6 +508,8 @@ export function App() {
           : null
       if (requestedIntent !== null && !live.vm.isNavigationIntentCurrent(requestedIntent)) return
       const target = requestedTarget ?? editorOwner.captureCloseTarget(selectedEditorEntry)
+      if (target && editorOwner.classifyEntry(target.workspaceId, target.entryId) === 'absent')
+        return
       if (!target) return
       const entry = editorOwner.getLiveEntryForLifecycle(target.workspaceId, target.entryId)
       if (!entry) return
@@ -520,11 +522,15 @@ export function App() {
           const pending = editorClosePromptRef.current
           if (!pending || pending.promptId !== promptId) return
           editorClosePromptRef.current = null
+          const lifecycleEntry = editorOwner.getLiveEntryForLifecycle(
+            pending.workspaceId,
+            pending.entryId
+          )
           if (
             result.kind !== 'resolve' ||
             !live.vm.isNavigationIntentCurrent(pending.navigationIntent) ||
-            editorOwner.getLiveEntryForLifecycle(pending.workspaceId, pending.entryId) !==
-              pending.entry
+            editorOwner.classifyEntry(pending.workspaceId, pending.entryId) === 'absent' ||
+            (lifecycleEntry !== null && lifecycleEntry !== pending.entry)
           ) {
             pending.closeHold.release()
             return

@@ -1163,12 +1163,16 @@ export class EditorDocumentOwner {
       !(this.slot.current || this.slot.recoveryEligible)
     )
       return false
-    this.fenceReadEntries(this.slot)
+    this.fenceReadEntries(this.slot, { releaseCloseDecisionHolds: false })
     return true
   }
 
-  private fenceReadEntries(slot: WorkspaceSlot): void {
-    this.releaseCloseDecisionHolds(slot.workspace.identity.workspaceIncarnation)
+  private fenceReadEntries(
+    slot: WorkspaceSlot,
+    options: { releaseCloseDecisionHolds?: boolean } = {}
+  ): void {
+    if (options.releaseCloseDecisionHolds !== false)
+      this.releaseCloseDecisionHolds(slot.workspace.identity.workspaceIncarnation)
     this.readFence += 1
     // A nested call occurs only from a notification in the active transaction,
     // after its entire entry snapshot has already been fenced.
