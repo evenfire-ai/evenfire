@@ -970,10 +970,16 @@ h3 {
 
 .notification-menu-body {
   overflow: auto;
+  min-height: 54px;
+  box-sizing: border-box;
   padding: var(--space-1-5);
   display: grid;
   gap: var(--space-2-5);
   align-content: start;
+}
+
+.notification-menu-body:has(> .notification-menu-loading, > .notification-menu-empty) {
+  align-content: safe center;
 }
 
 .notification-menu-section {
@@ -1042,10 +1048,6 @@ h3 {
 .notification-section-refresh:hover:enabled {
   border-color: rgba(var(--accent-rgb), 0.42);
   background: var(--surface-hover);
-}
-
-.notification-menu-body:has(> .notification-menu-loading) {
-  align-content: center;
 }
 
 .notification-menu-loading {
@@ -11397,13 +11399,15 @@ button.page-breadcrumb-link:hover:enabled {
   display: grid;
   flex: none;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 24px;
+  height: 24px;
   background: var(--accent-contrast);
   border-radius: 50%;
 }
 
 .auth-provider-logo {
+  width: 18px;
+  height: 18px;
   object-fit: contain;
 }
 
