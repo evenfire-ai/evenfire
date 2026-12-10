@@ -71,7 +71,7 @@ describe('db.initDb', () => {
     // 0136_llm_catalog_dismissed_backfill (as in dev), then one transaction per
     // PR1 version. PR2 uses 18 transactions for schema changes, constraint
     // validations, and receipts. The two retention versions,
-    // 0159_oidc_member_links, 0160_oidc_desktop_sign_in and 0161_session_catalog
+    // 0159_oidc_member_links, 0160_oidc_desktop_sign_in and 0163_session_catalog
     // use one each.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
     expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 23)

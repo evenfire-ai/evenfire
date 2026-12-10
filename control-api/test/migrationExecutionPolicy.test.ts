@@ -237,7 +237,7 @@ describe('D34 migration execution policy', () => {
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
       '0160_oidc_desktop_sign_in',
-      '0161_session_catalog',
+      '0163_session_catalog',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -583,7 +583,7 @@ describe('D34 PR1 migration runner', () => {
 
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
-    // 0153-0154, 0157 to 0161_session_catalog); a version with it commits
+    // 0153-0154, 0157 to 0163_session_catalog); a version with it commits
     // its schema, each validation and its receipt separately: 0151 1 + 4 + 1,
     // 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
     const transactions = 21 + 6 + 3 + 3 + 4
@@ -881,7 +881,7 @@ describe('D34 PR1 migration runner', () => {
       // users, which needs a lock on it.
       ['0159_oidc_member_links', 2],
       ['0160_oidc_desktop_sign_in', 2],
-      ['0161_session_catalog', 2],
+      ['0163_session_catalog', 2],
     ])
   })
 
@@ -1178,7 +1178,7 @@ describe('PR1 earlier-head guard', () => {
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
       '0160_oidc_desktop_sign_in',
-      '0161_session_catalog',
+      '0163_session_catalog',
     ])
   })
 })
