@@ -32,8 +32,9 @@ import {
 } from './helpers/fakeBoundaries.js'
 
 const slackApi = vi.hoisted(() => {
-  // channel-reader's config reads these at import (channel-reader/src/config.ts); the
-  // values are the ones channel-reader's own test config sets (its vitest.config.ts).
+  // channel-reader's config reads these at import (channel-reader/src/config.ts). The
+  // queue bounds are the ones channel-reader's vitest.config.ts sets; the host ref is the
+  // one its own tests set (for example src/__tests__/conversationQueueOrder.test.ts).
   process.env.CLERUM_HOST_REF ??= 'test-host'
   process.env.CLERUM_CONVERSATION_QUEUE_MAX_DEPTH ??= '64'
   process.env.CLERUM_CONVERSATION_QUEUE_MAX_TOTAL ??= '256'
@@ -100,7 +101,7 @@ const CR_ADAPTER_UNAVAILABLE: SlackHandoffResponse = {
 const RETRYABLE_NOTICE_PREFIX = 'Unable to process your request right now'
 const MCP_HOST_BUSY: MessageResponse = {
   success: false,
-  error: { code: 'host_busy', message: 'host busy', retryable: true },
+  error: { code: 'host_busy', message: 'host busy', retryable: true, provider: 'fixture' },
 }
 const COMPLETED: MessageResponse = { success: true, status: 'completed', response: 'done' }
 
@@ -409,12 +410,10 @@ beforeEach(() => {
   slackApi.postMessage.mockReset().mockResolvedValue({ ok: true, ts: '1810100999.000100' })
   slackApi.update.mockReset().mockResolvedValue({ ok: true })
   slackApi.postEphemeral.mockReset().mockResolvedValue({ ok: true })
-  slackApi.conversationsInfo
-    .mockReset()
-    .mockResolvedValue({
-      ok: true,
-      channel: { id: SLACK_CHANNEL_ID, name: 'general', is_private: true },
-    })
+  slackApi.conversationsInfo.mockReset().mockResolvedValue({
+    ok: true,
+    channel: { id: SLACK_CHANNEL_ID, name: 'general', is_private: true },
+  })
   slackApi.conversationsList.mockReset().mockResolvedValue({ ok: true, channels: [] })
   slackApi.conversationsHistory.mockReset().mockResolvedValue({ ok: true, messages: [] })
   slackApi.conversationsReplies.mockReset().mockResolvedValue({ ok: true, messages: [] })
