@@ -55,6 +55,9 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
   // Pages whose rows are all held back still leave the table empty while more
   // may come: "No sessions" only once nothing is left to load or retry.
   const mayHaveMore = failureRow !== null || feed?.loadingMore === true || feed?.hasMore === true
+  // With no row yet and the chain still open (a tail in flight, or a Retry-After
+  // window pausing it), the table is still loading; a failure row speaks for itself.
+  const pagingIntoEmpty = rows.length === 0 && failureRow === null && mayHaveMore
 
   const retry = () => {
     if (!feed) return
@@ -95,7 +98,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
             </Field>
           </div>
 
-          {loading ? (
+          {loading || pagingIntoEmpty ? (
             <EmptyState title="Loading sessions…" body="Fetching your recent sessions." />
           ) : rows.length === 0 && !mayHaveMore ? (
             <EmptyState

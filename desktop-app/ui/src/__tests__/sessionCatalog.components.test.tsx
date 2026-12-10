@@ -611,7 +611,11 @@ describe('All sessions table (C10) [comp]', () => {
     await openTable(null)
     const tails = () => catalogCalls(bridge).filter(c => c.feed === 'all' && c.tail).length
     expect(tails(), 'the rate-limited tail').toBe(1)
-    expect({ rows: tableRowCount(), empty: emptyShown() }).toEqual({ rows: 0, empty: false })
+    expect({ rows: tableRowCount(), empty: emptyShown(), loading: loadingShown() }).toEqual({
+      rows: 0,
+      empty: false,
+      loading: true,
+    })
 
     await act(async () => {
       await new Promise(resolve => setTimeout(resolve, 5_500))
@@ -999,13 +1003,17 @@ describe('All sessions table — chains, holds and retries (C10) [comp]', () => 
     await openTable(A)
     expect(tableRowCount()).toBe(CATALOG_PAGE_LIMIT)
 
-    // While paging on with every row held back, the empty table is not "No sessions".
+    // While paging on with every row held back, the empty table reads as
+    // loading: neither "No sessions" nor a blank card.
     faults.push({ match: isTailOf(A), hold: true })
     await holdHost(bridge, A, 'a0001')
     await settleTable()
     expect(tableRowCount()).toBe(0)
     expect(held, 'a tail of the held agent in flight').toHaveLength(1)
-    expect(emptyShown()).toBe(false)
+    expect({ empty: emptyShown(), loading: loadingShown() }).toEqual({
+      empty: false,
+      loading: true,
+    })
     act(() => held[0]!.release())
     await settleTable()
     expect(tableRowCount()).toBe(0)
