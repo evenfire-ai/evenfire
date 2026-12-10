@@ -1238,6 +1238,10 @@ describe('TeamsAdapter authentication', () => {
 })
 
 describe('ChannelReader cron result delivery', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   function cronResult(overrides: Record<string, unknown> = {}) {
     return {
       id: 'cron-result-1',
@@ -1282,6 +1286,8 @@ describe('ChannelReader cron result delivery', () => {
   })
 
   it('skips delivery when no adapter is registered for the origin channel', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rpc = rpcClient()
     rpc.getCronResults = vi.fn(async () => [cronResult()])
 
@@ -1293,6 +1299,18 @@ describe('ChannelReader cron result delivery', () => {
 
     await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
+    // Liveness witness: the result was read and the no-adapter branch was
+    // entered for it. Only that branch emits this exact line;
+    // adapterForRuntimeSource warns first with a different line.
+    expect(rpc.getCronResults).toHaveBeenCalledTimes(1)
+    expect(
+      warn.mock.calls.filter(
+        ([line]) =>
+          line === '[Main] No adapter for telegram, cannot deliver cron result cron-result-1'
+      )
+    ).toHaveLength(1)
+    // The branch stops there: nothing reached the outer catch of the poll.
+    expect(error).not.toHaveBeenCalled()
     expect(rpc.acknowledgeCronResult).not.toHaveBeenCalled()
   })
 })
