@@ -1,5 +1,5 @@
-import { lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
-import { join, resolve } from 'node:path'
+import { existsSync, lstatSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { dirname, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 // Test source owns these references. Several references can select the same
@@ -11,10 +11,15 @@ const references = [
   ['rpc-proxy/node_modules/.bin/tsx', 'rpc-proxy'],
   ['workflow-recipes/src/', 'workflow-recipes'],
   ['gfs-controller/src/', 'gfs-controller'],
-  // This helper dynamically loads the GFS producer modules used by Desktop tests.
-  ['createEditorMainProducerFixture', 'gfs-controller'],
 ]
-const producerOrder = ['control-api', 'profile-ui', 'rpc-proxy', 'workflow-recipes', 'gfs-controller']
+const producerOrder = [
+  'control-api',
+  'external-rest-api',
+  'profile-ui',
+  'rpc-proxy',
+  'workflow-recipes',
+  'gfs-controller',
+]
 const commentLine = /^[\t\v\f\r ]*(?:\/\/|\/\*|\*)/
 
 /** Discover the installer's declared producer references without following links. */
@@ -31,6 +36,54 @@ export function discoverTestProducers(root, service) {
   }
   if (!hasPackage) throw new Error(`unknown repository service directory: ${service}`)
   const found = new Set()
+  const visitedSources = new Set()
+
+  function sourceImports(source) {
+    const imports = new Set()
+    for (const line of source.split('\n')) {
+      if (commentLine.test(line)) continue
+      const patterns = [
+        /\bfrom\s*['"]([^'"]+)['"]/g,
+        /\bimport\s*\(\s*['"]([^'"]+)['"]/g,
+        /\brequire\s*\(\s*['"]([^'"]+)['"]/g,
+        /^\s*import\s*['"]([^'"]+)['"]/g,
+      ]
+      for (const pattern of patterns) {
+        for (const match of line.matchAll(pattern)) imports.add(match[1])
+      }
+    }
+    return imports
+  }
+
+  function resolveLocalImport(sourceFile, specifier) {
+    if (!specifier.startsWith('.')) return null
+    const base = resolve(dirname(sourceFile), specifier)
+    const extensionless = base.replace(/\.(?:mjs|cjs|jsx|js)$/, '')
+    const candidates = [
+      base,
+      ...['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.cjs'].map(ext => `${base}${ext}`),
+      ...['.ts', '.tsx', '.mts'].map(ext => `${extensionless}${ext}`),
+      ...['.ts', '.tsx', '.mts', '.js', '.jsx', '.mjs', '.cjs'].map(ext =>
+        join(base, `index${ext}`)
+      ),
+    ]
+    return candidates.find(candidate => existsSync(candidate) && statSync(candidate).isFile()) ?? null
+  }
+
+  function visitImports(sourceFile) {
+    if (visitedSources.has(sourceFile)) return
+    visitedSources.add(sourceFile)
+    const source = readFileSync(sourceFile, 'utf8')
+    for (const specifier of sourceImports(source)) {
+      const imported = resolveLocalImport(sourceFile, specifier)
+      if (!imported) continue
+      const first = relative(root, imported).split(sep)[0]
+      if (producerOrder.includes(first) && first !== service) found.add(first)
+      const insideRepository = !relative(root, imported).startsWith(`..${sep}`)
+      if (insideRepository && !relative(root, imported).split(sep).includes('node_modules'))
+        visitImports(imported)
+    }
+  }
 
   function visit(directory) {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -40,6 +93,7 @@ export function discoverTestProducers(root, service) {
         if (entry.name !== 'node_modules' && entry.name !== 'dist') visit(path)
       } else if (entry.isFile() && /\.test\.tsx?$/.test(entry.name)) {
         const source = readFileSync(path, 'utf8')
+        visitImports(path)
         for (const line of source.split('\n')) {
           if (commentLine.test(line)) continue
           for (const [needle, producer] of references) {

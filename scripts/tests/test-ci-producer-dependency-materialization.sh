@@ -52,6 +52,9 @@ assert_packages() {
 [[ -f "${WORKFLOW}" ]] || fail "workflow not found: ${WORKFLOW}"
 [[ -f "${SCHEDULER_WORKFLOW}" ]] || fail "workflow not found: ${SCHEDULER_WORKFLOW}"
 
+node "${ROOT_DIR}/scripts/tests/run-node-test-files.mjs" \
+  "${ROOT_DIR}/scripts/ci/discover-test-producers.test.mjs"
+
 grep -Fq \
   'bash scripts/ci/install-test-producer-dependencies.sh "${{ matrix.service }}"' \
   "${WORKFLOW}" || fail 'ordinary service CI does not install discovered producer dependencies'
@@ -71,10 +74,10 @@ assert_packages rpc-proxy control-api
 assert_packages workflow-recipes control-api rpc-proxy gfs-controller
 assert_packages external-rest-api control-api profile-ui
 assert_packages mcp-host control-api rpc-proxy
-assert_packages control-api profile-ui workflow-recipes gfs-controller
+assert_packages control-api external-rest-api profile-ui rpc-proxy workflow-recipes gfs-controller
 assert_packages host-context-controller gfs-controller
 assert_packages packages/action-context-contracts
-assert_packages control-ui
-assert_packages desktop-app control-api gfs-controller
+assert_packages control-ui control-api
+assert_packages desktop-app control-api external-rest-api gfs-controller
 
 echo 'PASS: CI materializes producer dependencies derived from producer-backed tests'
