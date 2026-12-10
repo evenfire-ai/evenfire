@@ -475,6 +475,70 @@ describe('looseningItems against the oracle, single path', () => {
     expect(agreed).toBe(32)
   })
 
+  it("followers at every own override and the other leader's state: listed exactly where they loosen", () => {
+    // The single-path sweep leaves the follower at Default. Here it holds
+    // each own override, and the other leader each state, while one leader
+    // changes; the follower's path must have an item exactly where its
+    // effective change loosens. git_read at Skip under a Manual ceiling,
+    // losing shell_exec's Required, is the case no other path covers.
+    const missing: string[] = []
+    const extra: string[] = []
+    let agreed = 0
+    let onlyThisPath = 0
+    for (const follower of Object.keys(TABLE.follows)) {
+      const leaders = TABLE.follows[follower]
+      for (const leader of leaders) {
+        const others = leaders.filter(other => other !== leader)
+        for (const own of OVERRIDES) {
+          for (const otherState of OVERRIDES) {
+            for (const from of OVERRIDES) {
+              for (const to of OVERRIDES) {
+                if (from === to) continue
+                const fixed: Record<string, Override> = { [follower]: own }
+                for (const other of others) fixed[other] = otherState
+                const beforeOverrides = { ...fixed, [leader]: from }
+                const afterOverrides = { ...fixed, [leader]: to }
+                const toBlock = (overrides: Record<string, Override>) => ({
+                  tools: Object.fromEntries(
+                    Object.entries(overrides)
+                      .filter(([, value]) => value !== 'absent')
+                      .map(([name, value]) => [name, value === 'true'])
+                  ),
+                })
+                const effFrom = effective(follower, beforeOverrides)
+                const effTo = effective(follower, afterOverrides)
+                for (const host of HOSTS) {
+                  const items = looseningItems({
+                    before: toBlock(beforeOverrides),
+                    after: toBlock(afterOverrides),
+                    ceiling: host.ceiling,
+                    firstSave: false,
+                  })
+                  const listed = items.some(item => item.path === `tools.${follower}`)
+                  const witness =
+                    effFrom === effTo ? null : oracleWitness(follower, effFrom, effTo, host)
+                  const c = `${follower} (${own}, ${others.join(',')} ${otherState}) as ${leader} ${from} → ${to} under ${host.ceiling} (stateless ${host.stateless}, allowStatelessCron ${host.allowStatelessCron})`
+                  if (witness !== null && listed) agreed += 1
+                  if (witness !== null && items.length === 1) onlyThisPath += 1
+                  if (witness !== null && !listed) {
+                    missing.push(`${c} asks at ${witness}; items ${JSON.stringify(items)}`)
+                  }
+                  if (witness === null && listed) extra.push(c)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    expect(missing).toEqual([])
+    expect(extra).toEqual([])
+    // Partners: the sweep finds follower loosening, and some of it is the
+    // save's only item, so without the follower rule no dialog would show.
+    expect(agreed).toBeGreaterThan(0)
+    expect(onlyThisPath).toBeGreaterThan(0)
+  })
+
   it('each clause of each named exception excuses at least one case, and each exception has a reason', () => {
     expect([...new Set(EXCEPTION_CLAUSES.map(entry => entry.exception))].sort()).toEqual(
       TOOL_LOOSENING_EXCEPTIONS.map(exception => exception.id).sort()
