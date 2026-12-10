@@ -459,6 +459,34 @@ describe('blank composer attachment preservation oracle', () => {
     expect(revoke).toHaveBeenCalledWith('blob:late-after-close')
   })
 
+  it('releases an unused annotation preview when its owner retires', () => {
+    let live = true
+    const hook = renderHook(() =>
+      useComposerAttachments({
+        ownerId: 'blank-birth-1',
+        isComposerOwnerLive: () => live,
+        liveComposerOwnerIds: ['blank-birth-1'],
+        acceptedDestinationAgent: 'agent-a',
+        selectedAgent: 'agent-a',
+        clearSendError: vi.fn(),
+      })
+    )
+    const original = image('annotation-original')
+    original.previewDataUrl = 'blob:annotation-original'
+    act(() => hook.result.current.handleAddComposerImageAttachments([original]))
+    const replacement = { ...original, previewDataUrl: 'blob:unused-annotation-replacement' }
+    const revoke = vi.spyOn(URL, 'revokeObjectURL')
+
+    live = false
+    hook.rerender()
+    act(() => hook.result.current.handleUpdateComposerImageAttachment(replacement))
+
+    expect(revoke.mock.calls.filter(([url]) => url === replacement.previewDataUrl)).toHaveLength(1)
+    expect(revoke).toHaveBeenCalledWith('blob:unused-annotation-replacement')
+    expect(hook.result.current.composerImageAttachments).toEqual([])
+    hook.unmount()
+  })
+
   it('captures the current admission agent for an image read after retargeting', async () => {
     const hook = renderHook(
       ({ selectedAgent }: { selectedAgent: string }) =>
