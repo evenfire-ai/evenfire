@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { DropdownSelect, StatusBanner } from '@components/Common'
+import { Alert, Select, Tooltip } from 'antd'
 import {
   IconAgents,
   IconContexts,
@@ -26,7 +26,9 @@ function subjectKey(subject: { type: string; id?: string }): string {
 
 function subjectKind(
   subject:
-    GfsGrantListItem['subject'] | GfsShareListItem['subject'] | GfsInheritedAccessItem['subject']
+    | GfsGrantListItem['subject']
+    | GfsShareListItem['subject']
+    | GfsInheritedAccessItem['subject']
 ): AccessSubjectKind {
   if (subject.type === 'team') return 'team'
   if (subject.type === 'host') return subject.id?.startsWith('3rd:') ? 'workflow' : 'agent'
@@ -66,7 +68,9 @@ const ONLY_HIDDEN_ACCESS_NOTICE = 'Only members outside your teams have access h
  *  the surface cannot name it, so the row is filtered out. */
 function isHiddenSubject(
   subject:
-    GfsGrantListItem['subject'] | GfsShareListItem['subject'] | GfsInheritedAccessItem['subject'],
+    | GfsGrantListItem['subject']
+    | GfsShareListItem['subject']
+    | GfsInheritedAccessItem['subject'],
   subjects: GfsDelegationSubjectOption[]
 ): boolean {
   if ((subject.type === 'user' || subject.type === 'team') && subject.id) {
@@ -79,7 +83,9 @@ function isHiddenSubject(
 
 function subjectLabel(
   subject:
-    GfsGrantListItem['subject'] | GfsShareListItem['subject'] | GfsInheritedAccessItem['subject'],
+    | GfsGrantListItem['subject']
+    | GfsShareListItem['subject']
+    | GfsInheritedAccessItem['subject'],
   agents: GfsAgentSubjectOption[],
   subjects: GfsDelegationSubjectOption[]
 ): string {
@@ -212,26 +218,28 @@ export function GfsGrantList({
   return (
     <>
       {stableNotice ? (
-        <StatusBanner
-          tone="info"
-          text={stableNotice}
+        <Tooltip
           title={
             stableNotice === derivationNotice ? (derivationNoticeHint ?? undefined) : undefined
           }
-        />
+        >
+          <Alert title={stableNotice} showIcon type="info" />
+        </Tooltip>
       ) : null}
       {hasAnyError ? (
         <div className="da-gfs-grant-list__errors" data-testid="gfs-access-list-error">
           {error ? (
-            <StatusBanner
-              tone={error.severity === 'quiet' ? 'info' : 'error'}
-              text={error.message}
+            <Alert
+              title={error.message}
+              showIcon
+              type={error.severity === 'quiet' ? 'info' : 'error'}
             />
           ) : null}
           {shareError ? (
-            <StatusBanner
-              tone={shareError.severity === 'quiet' ? 'info' : 'error'}
-              text={shareError.message}
+            <Alert
+              title={shareError.message}
+              showIcon
+              type={shareError.severity === 'quiet' ? 'info' : 'error'}
             />
           ) : null}
         </div>
@@ -264,15 +272,18 @@ export function GfsGrantList({
                       <span className="da-gfs-grant-list__label">{label}</span>
                     </span>
                     <span className="da-gfs-grant-list__meta">
-                      <DropdownSelect
-                        ariaLabel={`Access role for ${label}`}
+                      <Select
+                        aria-label={`Access role for ${label}`}
                         className="da-gfs-grant-list__role"
                         disabled={updatingRole || !onChangeRole}
                         onChange={value => void onChangeRole?.(item, label, value as GfsAccessRole)}
                         options={ROLE_OPTIONS}
                         placeholder="Role"
-                        portal
-                        portalContainer={menuPortalContainer}
+                        getPopupContainer={trigger =>
+                          menuPortalContainer ?? trigger.ownerDocument.body
+                        }
+                        size="small"
+                        virtual={false}
                         value={roleForPermissions(item.permissions)}
                       />
                     </span>
@@ -310,8 +321,8 @@ export function GfsGrantList({
                     <span className="da-gfs-grant-list__meta">
                       {/* Normal toggleable row: any edit opens the
                           parent-folder confirmation in the page. */}
-                      <DropdownSelect
-                        ariaLabel={`Access role for ${label}`}
+                      <Select
+                        aria-label={`Access role for ${label}`}
                         className="da-gfs-grant-list__role"
                         disabled={updatingRole || !onChangeInheritedRole}
                         onChange={value =>
@@ -319,8 +330,11 @@ export function GfsGrantList({
                         }
                         options={ROLE_OPTIONS}
                         placeholder="Role"
-                        portal
-                        portalContainer={menuPortalContainer}
+                        getPopupContainer={trigger =>
+                          menuPortalContainer ?? trigger.ownerDocument.body
+                        }
+                        size="small"
+                        virtual={false}
                         value={roleForPermissions(row.permissions)}
                       />
                     </span>

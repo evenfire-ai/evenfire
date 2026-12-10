@@ -862,7 +862,11 @@ describe('FilesPage stale permission action oracle', () => {
       })
       fireEvent.focus(picker)
       fireEvent.click(await screen.findByRole('option', { name: /chatllm/ }))
-      fireEvent.click(screen.getByRole('button', { name: 'Access role for selected recipients' }))
+      fireEvent.mouseDown(
+        screen
+          .getByRole('combobox', { name: 'Access role for selected recipients' })
+          .closest('.ant-select')!
+      )
       fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
       await waitFor(() => expect(listGrants).toHaveBeenCalledTimes(1))
 
@@ -1632,7 +1636,7 @@ it.each([true, false])(
       const currentEditor = await within(breadcrumb).findByRole('textbox', { name: 'New name' })
       expect((currentEditor as HTMLInputElement).value).toBe('Quarterly')
       expect(screen.queryByRole('button', { name: 'Options for Quarterly' })).toBeNull()
-      expect(breadcrumb.nextElementSibling?.matches('.da-permission-status-slot')).toBe(true)
+      expect(breadcrumb.parentElement?.querySelector('.da-permission-status-slot')).toBeTruthy()
       expect(renameResource).not.toHaveBeenCalled()
       expect(listChildren.mock.calls.map(([id]) => id)).toEqual([
         'folder-active',

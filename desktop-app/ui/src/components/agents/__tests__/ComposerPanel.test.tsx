@@ -294,8 +294,8 @@ describe.each([
   it('keeps send as the primary filled composer action', () => {
     render(<ComposerPanel inline={inline} />)
     const send = screen.getByTestId('send-button')
-    expect(send.className).toContain('ui-icon-button--primary')
-    expect(send.className).toContain('ui-icon-button--solid')
+    expect(send.className).toContain('ant-btn-primary')
+    expect(send.className).toContain('ant-btn-variant-solid')
     expect(send.hasAttribute('disabled')).toBe(true)
   })
 

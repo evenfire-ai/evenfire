@@ -1,5 +1,5 @@
 import type { RefObject } from 'react'
-import { EmptyState } from '@components/Common'
+import { Empty, Flex, Spin, Typography } from 'antd'
 import { AgentWorkspace } from '../components/agents/AgentWorkspace'
 import { FleetBoard } from '../components/agents/FleetBoard'
 import { useNavigationContext } from '../contexts/NavigationContext'
@@ -25,15 +25,22 @@ export function AgentsPage({ scrollContainerRef }: AgentsPageProps) {
       </div>
       <section className="page-card">
         {loading ? (
-          <EmptyState title="Loading" body="Fetching authorized agents..." />
+          <Flex align="center" gap="small" role="status">
+            <Spin size="small" />
+            <Typography.Text type="secondary">Fetching authorized agents...</Typography.Text>
+          </Flex>
         ) : error ? (
           <div className="composer-error">
             <p className="error-text">{error}</p>
           </div>
         ) : (
-          <EmptyState
-            title="No agents available"
-            body="You do not currently have authorized agents."
+          <Empty
+            description={
+              <Flex vertical>
+                <Typography.Title level={4}>No agents available</Typography.Title>
+                <Typography.Text>You do not currently have authorized agents.</Typography.Text>
+              </Flex>
+            }
           />
         )}
       </section>

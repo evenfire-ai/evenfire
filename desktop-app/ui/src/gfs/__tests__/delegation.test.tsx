@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { GfsDelegationPanel } from '../delegation'
 
 /**
@@ -13,6 +14,18 @@ import { GfsDelegationPanel } from '../delegation'
  */
 
 const PICKER_LABEL = 'Add people, teams, or agents'
+const ACCESS_ROLE_LABEL = 'Access role for selected recipients'
+
+async function chooseAccessRole(user: ReturnType<typeof userEvent.setup>, label: string) {
+  const select = screen.getByRole('combobox', { name: ACCESS_ROLE_LABEL })
+  await user.click(select.closest('.ant-select')!)
+  const option = await screen.findByRole('option', { name: label })
+  fireEvent.mouseDown(option)
+  fireEvent.click(option)
+  await waitFor(() =>
+    expect(document.querySelector('.ant-select-content')?.textContent).toContain(label)
+  )
+}
 
 afterEach(cleanup)
 
@@ -54,6 +67,7 @@ describe('GfsDelegationPanel', () => {
   })
 
   it('a folder owner offers ONLY the bits it holds (no escalation) and grants them', async () => {
+    const user = userEvent.setup()
     const onGrant = vi.fn().mockResolvedValue(undefined)
     render(
       <GfsDelegationPanel
@@ -70,12 +84,11 @@ describe('GfsDelegationPanel', () => {
       />
     )
     expect(screen.queryByRole('button', { name: 'Share' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Access role for selected recipients' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: ACCESS_ROLE_LABEL })).toBeNull()
 
     fireEvent.focus(screen.getByRole('combobox', { name: PICKER_LABEL }))
     fireEvent.click(screen.getByRole('option', { name: /Delegate User/ }))
-    fireEvent.click(screen.getByRole('button', { name: 'Access role for selected recipients' }))
-    fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
+    await chooseAccessRole(user, 'Editor')
     fireEvent.click(screen.getByRole('button', { name: 'Share' }))
 
     // Files never send inherit.
@@ -122,7 +135,7 @@ describe('GfsDelegationPanel', () => {
 
     expect(screen.getByRole('combobox', { name: PICKER_LABEL })).toHaveProperty('tagName', 'INPUT')
     expect(screen.queryByRole('button', { name: 'Share' })).toBeNull()
-    expect(screen.queryByRole('button', { name: 'Access role for selected recipients' })).toBeNull()
+    expect(screen.queryByRole('combobox', { name: ACCESS_ROLE_LABEL })).toBeNull()
     expect(screen.queryByPlaceholderText(/uuid/i)).toBeNull()
   })
 
@@ -217,6 +230,7 @@ describe('GfsDelegationPanel', () => {
   })
 
   it('caps the whole grant to read/write when an agent is selected and strips incompatible bits', async () => {
+    const user = userEvent.setup()
     const onGrant = vi.fn().mockResolvedValue(undefined)
     render(
       <GfsDelegationPanel
@@ -237,9 +251,9 @@ describe('GfsDelegationPanel', () => {
     fireEvent.click(screen.getByRole('option', { name: /chatllm/ }))
 
     expect(screen.getByText(/use read\/write access only/i)).toBeTruthy()
-    fireEvent.click(screen.getByRole('button', { name: 'Access role for selected recipients' }))
+    await user.click(screen.getByRole('combobox', { name: ACCESS_ROLE_LABEL }))
     expect(screen.getByRole('option', { name: 'Read' })).toBeTruthy()
-    fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
+    await user.click(screen.getByRole('option', { name: 'Editor' }))
 
     fireEvent.click(screen.getByRole('button', { name: 'Share' }))
     await waitFor(() =>

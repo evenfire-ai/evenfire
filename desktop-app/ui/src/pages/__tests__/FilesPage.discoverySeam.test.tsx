@@ -1050,12 +1050,12 @@ describe('FilesPage against the real GFS browser controller', () => {
     }
 
     const selectedAgain = await selectAgent()
-    const roleSelect = within(dialog).getByRole('button', {
-      name: 'Access role for selected recipients',
-    })
+    const roleSelect = within(dialog)
+      .getByRole('combobox', { name: 'Access role for selected recipients' })
+      .closest('.ant-select')!
     const user = userEvent.setup()
-    await user.click(roleSelect)
-    await user.click(await within(dialog).findByRole('option', { name: 'Editor' }))
+    fireEvent.mouseDown(roleSelect)
+    await user.click(await screen.findByRole('option', { name: 'Editor' }))
     await waitFor(() => expect(roleSelect.textContent).toContain('Editor'))
     const inheritanceCheckbox = within(dialog).getByRole('checkbox', {
       name: 'Include contents of this folder',
@@ -1171,9 +1171,9 @@ describe('FilesPage against the real GFS browser controller', () => {
     expect(within(dialog).queryByText(/share attempt failed/)).toBeNull()
     expect(await within(dialog).findByText('People with access')).toBeTruthy()
     await selectAgent(restoredInput)
-    const restoredRole = within(dialog).getByRole('button', {
-      name: 'Access role for selected recipients',
-    })
+    const restoredRole = within(dialog)
+      .getByRole('combobox', { name: 'Access role for selected recipients' })
+      .closest('.ant-select')!
     expect(restoredRole.textContent).toContain('Read')
     expect(
       (

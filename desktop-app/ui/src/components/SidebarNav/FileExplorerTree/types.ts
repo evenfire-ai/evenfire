@@ -62,8 +62,6 @@ export interface VisibleExpandedFolder {
 
 export interface FileExplorerNodeProps {
   node: GfsBrowserChild
-  /** 1-based ARIA depth (`aria-level`). */
-  level: number
   /** Sibling index of this node and of each ancestor, root first: its on-screen order. */
   visibleOrder: readonly number[]
   /**
@@ -97,6 +95,8 @@ export interface FileExplorerNodeProps {
   dropState?: GfsDropVerdict
   /** Verdict map shared with descendant nodes (render feedback only). */
   dropStatesByResourceId: Readonly<Record<string, GfsDropVerdict>>
+  /** Child rows publish their loaded query data so AntD Tree can render a real treeData hierarchy. */
+  onChildrenChange: (resourceId: string, children: GfsBrowserChild[]) => void
   /** Display name of the active drag's source, for reason copy that names it. */
   dragSourceName?: string | null
   onToggle: (resourceId: string) => void

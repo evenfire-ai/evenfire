@@ -9,10 +9,10 @@
 // http(s):/mailto:/# fragments; code blocks render as plain `pre` > `code`.
 // Covered by the GfsMarkdownPreview and GfsMarkdownPreviewBody suites.
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Alert } from 'antd'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
-import { StatusBanner } from '@components/Common'
 import { GFS_MARKDOWN_PREVIEW_MAX_BYTES } from '@constants/gfsMarkdownPreview'
 import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
 import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
@@ -205,12 +205,13 @@ export function GfsMarkdownPreviewBody({
         <div className="da-gfs-markdown-preview-dialog__header-actions">{headerActions}</div>
       </header>
       <div className="da-gfs-markdown-preview-dialog__body">
-        {previewError ? <StatusBanner tone="error" text={previewError} /> : null}
+        {previewError ? <Alert title={previewError} showIcon type="error" /> : null}
         {updateError && source !== null && !previewError ? (
           <div role="status">
-            <StatusBanner
-              tone="warn"
-              text={`${GFS_PREVIEW_UPDATE_FAILED_MESSAGE} ${updateError}`}
+            <Alert
+              title={`${GFS_PREVIEW_UPDATE_FAILED_MESSAGE} ${updateError}`}
+              showIcon
+              type="warning"
             />
           </div>
         ) : null}

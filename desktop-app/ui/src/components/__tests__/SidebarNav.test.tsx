@@ -223,7 +223,7 @@ describe('SidebarNav logo', () => {
   it('mounts the hard-drive SVG inside the EvenDrive nav item so the icon is visible', () => {
     const { container } = render(<SidebarNav {...baseProps()} />)
     const filesLink = container.querySelector('[data-testid="nav-files"]')
-    const icon = filesLink?.querySelector('.ui-nav-item__icon svg')
+    const icon = filesLink?.querySelector('.ant-btn-icon svg')
     expect(icon).toBeTruthy()
     expect(icon?.getAttribute('viewBox')).toBe('0 0 24 24')
     // Lucide hard-drive outline plus the separator line and two activity dots.

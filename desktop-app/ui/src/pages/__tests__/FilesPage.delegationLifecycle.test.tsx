@@ -176,9 +176,11 @@ async function selectAgent(dialog: HTMLElement) {
 }
 
 async function setEditorRole(dialog: HTMLElement) {
-  const role = within(dialog).getByRole('button', { name: 'Access role for selected recipients' })
-  fireEvent.click(role)
-  fireEvent.click(await within(dialog).findByRole('option', { name: 'Editor' }))
+  const role = within(dialog)
+    .getByRole('combobox', { name: 'Access role for selected recipients' })
+    .closest('.ant-select')!
+  fireEvent.mouseDown(role)
+  fireEvent.click(await screen.findByRole('option', { name: 'Editor' }))
   return role
 }
 
@@ -228,8 +230,8 @@ describe('FilesPage delegation request lifecycle', () => {
       within(dialog).getByRole('checkbox', { name: 'Include contents of this folder' })
     ).toHaveProperty('checked', true)
 
-    fireEvent.click(role)
-    fireEvent.click(await within(dialog).findByRole('option', { name: 'Read' }))
+    fireEvent.mouseDown(role)
+    fireEvent.click(await screen.findByRole('option', { name: 'Read' }))
     expect(role.textContent).toContain('Read')
     expect(within(dialog).queryByText('Choose an available role before sharing.')).toBeNull()
     expect(share.disabled).toBe(false)
@@ -292,8 +294,8 @@ describe('FilesPage delegation request lifecycle', () => {
     fireEvent.click(share)
     expect(grant).not.toHaveBeenCalled()
 
-    fireEvent.click(role)
-    fireEvent.click(await within(dialog).findByRole('option', { name: 'Read' }))
+    fireEvent.mouseDown(role)
+    fireEvent.click(await screen.findByRole('option', { name: 'Read' }))
     fireEvent.click(share)
     await waitFor(() => expect(grant).toHaveBeenCalledOnce())
     expect(grant).toHaveBeenCalledWith(
@@ -623,14 +625,22 @@ describe('FilesPage delegation request lifecycle', () => {
     const { getSessionGeneration } = await createPage(grant, { grants: agentGrant })
     getSessionGeneration.mockResolvedValue(SESSION_GENERATION + 1)
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+    fireEvent.mouseDown(
+      await screen
+        .findByRole('combobox', { name: 'Access role for chatllm' })
+        .then(select => select.closest('.ant-select')!)
+    )
     fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
     await waitFor(() => expect(getSessionGeneration).toHaveBeenCalled())
     await act(async () => {})
     expect(grant).not.toHaveBeenCalled()
 
     getSessionGeneration.mockResolvedValue(SESSION_GENERATION)
-    fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+    fireEvent.mouseDown(
+      await screen
+        .findByRole('combobox', { name: 'Access role for chatllm' })
+        .then(select => select.closest('.ant-select')!)
+    )
     fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
     await waitFor(() =>
       expect(grant).toHaveBeenCalledWith(
@@ -849,7 +859,11 @@ describe('FilesPage delegation request lifecycle', () => {
         success: 'chatllm is now an Editor',
         mount: async write => createPage(write, { grants: await grantsListPage([agentGrantRow]) }),
         start: async () => {
-          fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+          fireEvent.mouseDown(
+            await screen
+              .findByRole('combobox', { name: 'Access role for chatllm' })
+              .then(select => select.closest('.ant-select')!)
+          )
           fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
         },
       },
@@ -929,8 +943,11 @@ describe('FilesPage delegation request lifecycle', () => {
         if (testCase.name === 'role change') {
           await waitFor(() =>
             expect(
-              (screen.getByRole('button', { name: 'Access role for chatllm' }) as HTMLButtonElement)
-                .disabled
+              (
+                screen.getByRole('combobox', {
+                  name: 'Access role for chatllm',
+                }) as HTMLInputElement
+              ).disabled
             ).toBe(false)
           )
         }

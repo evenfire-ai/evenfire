@@ -50,7 +50,9 @@ describe('GfsNameDialog', () => {
     expect(input.disabled).toBe(true)
     expect(cancel.disabled).toBe(true)
     fireEvent.keyDown(window, { key: 'Escape' })
-    fireEvent.mouseDown(screen.getByRole('presentation'))
+    fireEvent.mouseDown(
+      document.querySelector('.da-gfs-new-folder-modal .ant-modal-mask') as HTMLElement
+    )
     expect(onCancel).not.toHaveBeenCalled()
 
     rerender(

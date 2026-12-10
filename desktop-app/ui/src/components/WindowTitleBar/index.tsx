@@ -1,5 +1,6 @@
 import React from 'react'
 import { createPortal } from 'react-dom'
+import { Button } from 'antd'
 import { joinClasses } from '@lib/classNames'
 import type {
   TitlebarActionsPortalProps,
@@ -119,12 +120,13 @@ export function WindowTitleBar({ actions, actionsRef, leadingRef }: WindowTitleB
     >
       <div className="window-titlebar__controls" role="group" aria-label="Window controls">
         {controlOrder.map(action => (
-          <button
+          <Button
             key={action}
-            type="button"
+            htmlType="button"
             aria-label={controlLabel(action, controlsState)}
             className={controlClassName(action)}
             onClick={() => runControl(action)}
+            type="text"
           >
             <span
               aria-hidden="true"
@@ -136,7 +138,7 @@ export function WindowTitleBar({ actions, actionsRef, leadingRef }: WindowTitleB
                   'window-control-icon--restore'
               )}
             />
-          </button>
+          </Button>
         ))}
       </div>
       <div className="window-titlebar__actions" ref={actionsRef}>

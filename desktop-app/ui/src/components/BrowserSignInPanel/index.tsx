@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button } from '@components/Common'
+import { Button, Flex, Spin, Typography } from 'antd'
 import { BROWSER_SIGN_IN_COPY } from '@constants/browserSignIn'
 import googleLogo from './brand/google.png'
 import microsoftLogo from './brand/microsoft.svg'
@@ -54,9 +54,9 @@ export function BrowserSignInPanel({
   if (!showStart && view.phase === 'idle') return null
   const logo = providerLogo(label)
   return (
-    <div className="auth-form-stack">
+    <Flex vertical gap="middle">
       {showStart ? (
-        <Button block disabled={startDisabled || redeeming} onClick={onStart}>
+        <Button block disabled={startDisabled || redeeming} htmlType="button" onClick={onStart}>
           {logo ? (
             <span className="auth-provider-logo-frame">
               <img className="auth-provider-logo" src={logo} alt="" width={18} height={18} />
@@ -67,29 +67,20 @@ export function BrowserSignInPanel({
       ) : null}
       {view.phase === 'waiting' ? (
         <>
-          <p className="auth-flow-card__copy" role="status">
-            {BROWSER_SIGN_IN_COPY.waiting}
-          </p>
-          <Button
-            block
-            size="sm"
-            variant="soft"
-            color="neutral"
-            disabled={cancelling}
-            onClick={handleCancel}
-          >
+          <Typography.Paragraph role="status">{BROWSER_SIGN_IN_COPY.waiting}</Typography.Paragraph>
+          <Button block size="small" htmlType="button" disabled={cancelling} onClick={handleCancel}>
             {BROWSER_SIGN_IN_COPY.cancel}
           </Button>
         </>
       ) : null}
       {redeeming ? (
-        <p className="auth-flow-card__copy" role="status">
-          <span className="auth-button-loading">
-            <span className="auth-button-spinner" aria-hidden="true" />
+        <Typography.Paragraph role="status">
+          <Flex align="center" gap="small">
+            <Spin aria-hidden="true" size="small" />
             {BROWSER_SIGN_IN_COPY.redeeming}
-          </span>
-        </p>
+          </Flex>
+        </Typography.Paragraph>
       ) : null}
-    </div>
+    </Flex>
   )
 }

@@ -1295,7 +1295,7 @@ h3 {
   gap: var(--space-1);
 }
 
-.notification-menu-footer > .ui-pill {
+.notification-menu-footer > .ant-tag {
   grid-area: category;
   white-space: nowrap;
 }
@@ -1958,18 +1958,51 @@ body.sidebar-resizing {
   line-height: var(--line-height-normal);
 }
 
-.da-file-explorer__tree,
-.da-file-explorer__group {
+.da-file-explorer__tree-shell {
   display: grid;
   align-content: start;
   gap: 0;
   min-width: 0;
 }
 
-.da-file-explorer__group {
+.da-file-explorer__tree.ant-tree {
+  background: transparent;
+}
+
+.da-file-explorer__tree .ant-tree-treenode {
+  width: 100%;
+  padding-block: 0;
+}
+
+.da-file-explorer__tree .ant-tree-indent,
+.da-file-explorer__tree .ant-tree-switcher {
+  display: none;
+}
+
+.da-file-explorer__tree .ant-tree-node-content-wrapper {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 !important;
+  background: transparent !important;
+}
+
+.da-file-explorer__tree .ant-tree-title {
+  display: block;
+  width: 100%;
+}
+
+.da-file-explorer__tree .ant-tree-child-tree {
   margin-left: var(--space-2);
   padding-left: var(--space-1);
   border-left: 1px solid rgba(var(--edge-rgb), 0.24);
+}
+
+.da-file-explorer__item-title,
+.da-file-explorer__tree-status {
+  display: grid;
+  align-content: start;
+  gap: 0;
+  min-width: 0;
 }
 
 .da-file-explorer__item {
@@ -2292,42 +2325,39 @@ body.sidebar-resizing {
   color: var(--text-dim);
 }
 
-.nav-latest-session__menu {
+.nav-latest-session__menu.ant-menu {
   position: absolute;
   top: calc(100% + var(--space-1));
   right: 0;
   z-index: calc(var(--layer-dropdown) + 10);
-  display: grid;
+  display: block;
   min-width: 120px;
   padding: var(--space-1);
   border: 1px solid rgba(var(--edge-rgb), 0.4);
   border-radius: var(--radius-sm);
   background: var(--surface-strong);
   box-shadow: 0 12px 24px rgba(var(--overlay-rgb), 0.34);
+  border-inline-end: 1px solid rgba(var(--edge-rgb), 0.4);
 }
 
-.nav-latest-session__menu button {
+.nav-latest-session__menu.ant-menu .ant-menu-item {
   min-height: 30px;
-  padding: 0 var(--space-2);
-  border: 1px solid transparent;
+  height: 30px;
+  margin: 0;
+  padding-inline: var(--space-2);
   border-radius: var(--radius-sm);
-  background: transparent;
   color: var(--text-muted);
   font-size: var(--font-size-sm);
-  text-align: left;
+  line-height: 30px;
 }
 
-.nav-latest-session__menu button:hover:enabled {
+.nav-latest-session__menu.ant-menu .ant-menu-item:hover,
+.nav-latest-session__menu.ant-menu .ant-menu-item-selected {
   background: var(--list-item-hover-bg);
   color: var(--text);
 }
 
-.nav-latest-session__menu button:focus-visible {
-  border-color: rgba(var(--focus-rgb), 0.6);
-  box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.24);
-}
-
-.nav-latest-session__menu button.danger {
+.nav-latest-session__menu.ant-menu .ant-menu-item-danger {
   color: var(--danger);
 }
 
@@ -2430,6 +2460,35 @@ body.sidebar-resizing {
   box-shadow: 0 16px 28px rgba(var(--overlay-rgb), 0.4);
   padding: var(--space-1-5);
   z-index: calc(var(--sidebar-flyout-layer) + 20);
+}
+
+.sidebar-settings-menu-list.ant-menu {
+  min-width: 0;
+  padding: 0;
+  border-inline-end: 0;
+  background: transparent;
+}
+
+.sidebar-settings-menu-list.ant-menu .ant-menu-item {
+  min-height: calc(var(--space-5) + var(--space-2));
+  height: auto;
+  margin: 0;
+  padding-inline: var(--space-2);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: var(--font-size-md);
+  font-weight: var(--font-weight-medium);
+  line-height: normal;
+}
+
+.sidebar-settings-menu-list.ant-menu .ant-menu-item:hover,
+.sidebar-settings-menu-list.ant-menu .ant-menu-item-selected {
+  background: var(--list-item-hover-bg);
+  color: var(--text);
+}
+
+.sidebar-settings-menu-list.ant-menu .ant-menu-item-danger {
+  color: var(--danger);
 }
 
 .sidebar-settings-profile {
@@ -4438,6 +4497,7 @@ body.sidebar-resizing {
   max-width: 160px;
   padding-inline: var(--space-2);
   gap: var(--space-1-5);
+  border: 1px solid rgba(var(--edge-rgb), 0.32);
   /* Square control radius (F1 §5): the base Pill is fully rounded, but in the
      composer footer this chip is a control, not a status pill. */
   border-radius: var(--radius-control);
@@ -4450,14 +4510,14 @@ body.sidebar-resizing {
 /* Interactive hover/focus mirrors the ghost trigger's affordance — background,
  * border, text-color and shadow only, never transform/scale/filter (control
  * rules, docs/agents/frontend-style-rules.md). */
-.composer-actions-right .model-selector-chip.ui-pill--interactive:hover,
-.composer-actions-right .model-selector-chip.ui-pill--interactive:focus-visible {
+.composer-actions-right .model-selector-chip.model-selector-chip--interactive:hover,
+.composer-actions-right .model-selector-chip.model-selector-chip--interactive:focus-visible {
   background: var(--surface-hover);
   border-color: rgba(var(--accent-rgb), 0.42);
   color: var(--text);
 }
 
-.composer-actions-right .model-selector-chip.ui-pill--interactive:focus-visible {
+.composer-actions-right .model-selector-chip.model-selector-chip--interactive:focus-visible {
   border-color: rgba(var(--focus-rgb), 0.68);
   box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.24);
   outline: none;
@@ -4465,7 +4525,7 @@ body.sidebar-resizing {
 
 /* Preserve the blocked-model warning (sessionModelBlocked) at rest so the tint
  * survives the neutral composer treatment above (higher specificity). */
-.composer-actions-right .model-selector-chip.ui-pill--warning {
+.composer-actions-right .model-selector-chip.model-selector-chip--warning {
   border-color: rgba(var(--warning-rgb), 0.34);
   background: rgba(var(--warning-rgb), 0.16);
   color: color-mix(in srgb, var(--warning) 42%, var(--text) 58%);
@@ -4474,8 +4534,10 @@ body.sidebar-resizing {
 /* Keep the warning tint through hover/focus — a blocked chip stays warning-toned
  * (deeper, not neutral) exactly when the user interacts with it. Higher
  * specificity than the neutral interactive rule so it wins on hover/focus. */
-.composer-actions-right .model-selector-chip.ui-pill--warning.ui-pill--interactive:hover,
-.composer-actions-right .model-selector-chip.ui-pill--warning.ui-pill--interactive:focus-visible {
+.composer-actions-right
+  .model-selector-chip.model-selector-chip--warning.model-selector-chip--interactive:hover,
+.composer-actions-right
+  .model-selector-chip.model-selector-chip--warning.model-selector-chip--interactive:focus-visible {
   border-color: rgba(var(--warning-rgb), 0.5);
   background: rgba(var(--warning-rgb), 0.24);
   color: color-mix(in srgb, var(--warning) 52%, var(--text) 48%);
@@ -4491,7 +4553,7 @@ body.sidebar-resizing {
  * pick hands focus back to it), so it keeps the interactive class and its
  * focus ring, but hover no longer suggests it opens. */
 .composer-actions-right
-  .model-selector-chip.model-selector-chip--disabled.ui-pill--interactive:hover {
+  .model-selector-chip.model-selector-chip--disabled.model-selector-chip--interactive:hover {
   background: var(--surface-soft);
   border-color: rgba(var(--edge-rgb), 0.32);
   color: var(--text-dim);
@@ -6901,29 +6963,16 @@ body.sidebar-resizing {
   background: var(--danger);
 }
 
-.desktop-update-dialog-backdrop {
-  position: fixed;
-  inset: 0;
+.desktop-update-dialog-root.ant-modal-root {
   z-index: 2400;
-  display: grid;
-  place-items: center;
-  padding: var(--space-4);
-  background: rgba(var(--overlay-rgb), 0.58);
 }
 
 .desktop-update-dialog {
-  width: min(560px, 100%);
   display: grid;
   gap: var(--space-4);
-  border-radius: var(--radius-md);
-  border: 1px solid rgba(var(--edge-rgb), 0.48);
-  background: var(--surface-strong);
-  box-shadow: var(--shadow-hard);
-  padding: var(--space-5);
 }
 
-.desktop-update-dialog h3 {
-  margin: 0;
+.desktop-update-dialog .ant-modal-title {
   color: var(--text-primary);
   font-size: var(--font-size-xl);
   line-height: var(--line-height-tight);
@@ -6947,17 +6996,15 @@ body.sidebar-resizing {
   align-items: center;
   justify-content: flex-start;
   padding: 0;
-  border: 0;
-  background: transparent;
   color: var(--accent);
   font: inherit;
   font-size: var(--font-size-sm);
   font-weight: var(--font-weight-semibold);
-  cursor: pointer;
 }
 
-.desktop-update-dialog__more-info:hover {
+.desktop-update-dialog__more-info.ant-btn-text:hover {
   color: var(--accent-strong);
+  background: transparent;
 }
 
 .desktop-update-dialog__more-info:focus-visible {
@@ -7003,7 +7050,7 @@ body.sidebar-resizing {
   display: block;
 }
 
-.desktop-update-dialog__actions .ui-button {
+.desktop-update-dialog__actions .ant-btn {
   width: 100%;
 }
 
@@ -15964,6 +16011,28 @@ pre {
   overflow: visible;
 }
 
+.da-gfs-drive__table,
+.da-gfs-drive__table .ant-table,
+.da-gfs-drive__table .ant-table-container,
+.da-gfs-drive__table .ant-table-content {
+  width: 100%;
+  background: transparent;
+}
+
+.da-gfs-drive__table .ant-table-container {
+  border: 0;
+}
+
+.da-gfs-drive__table .ant-table-tbody > tr > td {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.da-gfs-drive__table .ant-table-tbody > tr:hover > td {
+  background: transparent;
+}
+
 .da-gfs-drive__grid .da-grid__head {
   padding-inline: calc(var(--table-cell-padding-x) + var(--grid-row-gap));
   border-radius: 0;
@@ -16410,13 +16479,11 @@ pre {
   background: rgba(var(--edge-rgb), 0.32);
 }
 
-.da-gfs-link-modal {
-  position: fixed;
-  inset: 0;
+.da-gfs-link-modal.ant-modal-root {
   z-index: calc(var(--layer-chat-overlay) + 2);
-  display: grid;
-  place-items: center;
-  padding: var(--space-4);
+}
+
+.da-gfs-link-modal .ant-modal-mask {
   background: rgba(var(--overlay-rgb), 0.18);
   backdrop-filter: blur(10px);
 }
@@ -16833,14 +16900,11 @@ pre {
   color: var(--text-muted);
 }
 
-.da-gfs-manage-modal {
-  position: fixed;
-  inset: 0;
+.da-gfs-manage-modal.ant-modal-root {
   z-index: calc(var(--layer-chat-overlay) + 2);
-  display: grid;
-  place-items: center;
-  overflow-y: auto;
-  padding: var(--space-4);
+}
+
+.da-gfs-manage-modal .ant-modal-mask {
   background: rgba(var(--overlay-rgb), 0.18);
   backdrop-filter: blur(12px) saturate(0.86);
 }
@@ -17126,8 +17190,13 @@ pre {
   box-shadow: inset 3px 0 0 rgba(var(--danger-rgb), 0.6);
 }
 
-.da-gfs-new-folder-modal {
+.da-gfs-new-folder-modal.ant-modal-root {
   z-index: calc(var(--layer-chat-overlay) + 3);
+}
+
+.da-gfs-new-folder-modal .ant-modal-mask {
+  background: rgba(var(--overlay-rgb), 0.18);
+  backdrop-filter: blur(12px) saturate(0.86);
 }
 
 .da-gfs-new-folder-dialog {
@@ -17141,12 +17210,12 @@ pre {
   box-shadow: var(--shadow-hard);
 }
 
-.da-gfs-new-folder-dialog__header h3,
+.da-gfs-new-folder-dialog__title,
 .da-gfs-new-folder-dialog__copy {
   margin: 0;
 }
 
-.da-gfs-new-folder-dialog__header h3 {
+.da-gfs-new-folder-dialog__title {
   color: var(--text);
   font-size: var(--font-size-xl);
   font-weight: var(--font-weight-semibold);
@@ -17268,7 +17337,7 @@ pre {
   line-height: var(--line-height-tight);
 }
 
-.da-gfs-move-dialog__tree {
+.da-gfs-move-dialog__tree-shell {
   min-height: 180px;
   max-height: min(360px, 48vh);
   overflow-y: auto;
@@ -17277,20 +17346,36 @@ pre {
   scrollbar-width: thin;
 }
 
-.da-gfs-move-dialog__tree-root,
-.da-gfs-move-dialog__tree-group {
-  display: grid;
-  align-content: start;
-  gap: 0;
+.da-gfs-move-dialog__tree.ant-tree {
+  background: var(--bg-elev);
 }
 
-.da-gfs-move-dialog__tree-group {
-  margin-left: 28px;
-  padding-left: var(--space-1);
-  border-left: 1px solid rgba(var(--edge-rgb), 0.24);
+.da-gfs-move-dialog__tree .ant-tree-treenode {
+  width: 100%;
+  padding-block: 0;
 }
 
-.da-gfs-move-dialog__tree-item {
+.da-gfs-move-dialog__tree .ant-tree-node-content-wrapper {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0 !important;
+  background: transparent !important;
+}
+
+.da-gfs-move-dialog__tree .ant-tree-title {
+  display: block;
+  width: 100%;
+}
+
+.da-gfs-move-dialog__tree .ant-tree-switcher {
+  display: none;
+}
+
+.da-gfs-move-dialog__tree .ant-tree-switcher svg {
+  transition: transform var(--motion-fast);
+}
+
+.da-gfs-move-dialog__tree-item-title {
   min-width: 0;
 }
 
@@ -17302,7 +17387,7 @@ pre {
   gap: var(--space-1);
 }
 
-.da-gfs-move-dialog__tree-toggle.ui-icon-button {
+.da-gfs-move-dialog__tree-toggle.ant-btn {
   width: 28px;
   min-width: 28px;
   height: 34px;
@@ -17313,8 +17398,8 @@ pre {
   color: var(--text-dim);
 }
 
-.da-gfs-move-dialog__tree-toggle.ui-icon-button:hover:enabled,
-.da-gfs-move-dialog__tree-toggle.ui-icon-button:focus-visible {
+.da-gfs-move-dialog__tree-toggle.ant-btn:hover:enabled,
+.da-gfs-move-dialog__tree-toggle.ant-btn:focus-visible {
   border-color: rgba(var(--accent-rgb), 0.28);
   background: rgba(var(--accent-rgb), 0.1);
   color: var(--accent-strong);
@@ -17335,7 +17420,7 @@ pre {
   height: 34px;
 }
 
-.da-gfs-move-dialog__tree-select.ui-button {
+.da-gfs-move-dialog__tree-select.ant-btn {
   min-width: 0;
   min-height: 34px;
   display: flex;
@@ -17353,14 +17438,14 @@ pre {
     box-shadow var(--motion-fast);
 }
 
-.da-gfs-move-dialog__tree-select.ui-button:hover:enabled,
+.da-gfs-move-dialog__tree-select.ant-btn:hover:enabled,
 .da-gfs-move-dialog__tree-select.ui-button:focus-visible {
   border-color: rgba(var(--accent-rgb), 0.38);
   background: rgba(var(--accent-rgb), 0.1);
   box-shadow: none;
 }
 
-.da-gfs-move-dialog__tree-select.ui-button[aria-selected='true'] {
+.da-gfs-move-dialog__tree-select.ant-btn[aria-selected='true'] {
   border-color: rgba(var(--accent-rgb), 0.52);
   background: rgba(var(--accent-rgb), 0.14);
   box-shadow: none;
@@ -17729,6 +17814,25 @@ pre {
 .da-gfs-access-row-menu {
   display: inline-flex;
   flex: 0 0 auto;
+}
+
+.da-gfs-access-row-menu__panel {
+  min-width: 200px;
+  max-width: min(280px, calc(100vw - (var(--space-4) * 2)));
+  max-height: calc(100vh - (var(--space-4) * 2));
+  overflow-y: auto;
+  padding: var(--space-1);
+  border: 1px solid rgba(var(--edge-rgb), 0.46);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev-2);
+  box-shadow: var(--shadow-hard);
+  scrollbar-width: thin;
+}
+
+.da-gfs-access-row-menu__panel .ant-dropdown-menu {
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
 }
 
 @media (max-width: 940px) {

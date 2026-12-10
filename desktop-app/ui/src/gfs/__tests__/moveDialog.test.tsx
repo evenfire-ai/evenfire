@@ -192,7 +192,7 @@ describe('GfsMoveDialog pagination', () => {
       return { items: [folder('folder-3', 'Reports')], nextCursor: null }
     })
 
-    renderDialog({ listAccessible, listChildren }, { onMove })
+    const { queryClient } = renderDialog({ listAccessible, listChildren }, { onMove })
 
     const dialog = await screen.findByRole('dialog', { name: 'Move file notes.txt' })
     const tree = within(dialog).getByRole('tree', { name: 'EvenDrive destination folders' })
@@ -205,6 +205,14 @@ describe('GfsMoveDialog pagination', () => {
     // Selecting a folder also opens it, so the next level is available without
     // leaving the current tree view.
     await fireEvent.click(within(tree).getByRole('button', { name: 'Assets' }))
+    await waitFor(() => expect(listChildren).toHaveBeenCalledWith('folder-2', 'main', undefined))
+    await waitFor(() =>
+      expect(
+        queryClient.getQueryData(
+          desktopQueryKeys.gfsChildren('anonymous', 'folder-2', 'main', SESSION_GENERATION)
+        )
+      ).toBeDefined()
+    )
     expect(await within(tree).findByRole('button', { name: 'Reports' })).toBeTruthy()
 
     await fireEvent.click(within(tree).getByRole('button', { name: 'Reports' }))
@@ -364,7 +372,9 @@ describe('GfsMoveDialog close lock', () => {
     expect(cancel.disabled).toBe(false)
     fireEvent.click(close)
     fireEvent.click(cancel)
-    fireEvent.mouseDown(dialog.parentElement!)
+    const modalWrap = document.querySelector('.da-gfs-manage-modal .ant-modal-wrap')!
+    fireEvent.mouseDown(modalWrap)
+    fireEvent.click(modalWrap)
     expect(onClose).toHaveBeenCalledTimes(3)
   })
 

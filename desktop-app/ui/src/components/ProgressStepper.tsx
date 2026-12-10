@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from 'react'
-import { Button, IconButton } from '@components/Common'
+import { Button } from 'antd'
 import { extractArtifactNames } from '@lib/artifacts'
 import { formatTokenBreakdown, formatTokenCount } from '@lib/format'
 import { formatToolApprovalLabel, formatToolDisplayName } from '@lib/toolLabels'
@@ -338,12 +338,12 @@ export function ProgressStepper({
     return (
       <div data-testid="progress-stepper" className="progress-stepper status-completed">
         <Button
-          type="button"
+          htmlType="button"
           data-testid="progress-expand-btn"
           className="stepper-details-toggle"
           onClick={() => setExpanded(prev => !prev)}
           aria-expanded={expanded}
-          variant="text"
+          type="text"
         >
           <span className="stepper-completed-icon stepper-details-toggle-icon">
             {errorCount > 0 ? '\u26A0' : '\u2713'}
@@ -380,11 +380,11 @@ export function ProgressStepper({
         {steps.length > 0 && (
           <>
             <Button
-              type="button"
+              htmlType="button"
               className="stepper-details-toggle"
               onClick={() => setExpanded(prev => !prev)}
               aria-expanded={expanded}
-              variant="text"
+              type="text"
             >
               <span>{expanded ? 'Hide details' : 'More details'}</span>
               <span
@@ -407,20 +407,20 @@ export function ProgressStepper({
         <div className="stepper-connecting-row">
           <ThinkingIndicator label="Connecting" />
           {onCancel && (
-            <IconButton
+            <Button
               data-testid="progress-cancel-btn"
               className="stepper-btn progress-cancel-btn"
               onClick={handleCancelClick}
               disabled={isCancelling}
-              label={stopAgentAriaLabel}
-              size="sm"
+              aria-label={stopAgentAriaLabel}
+              shape="circle"
+              size="small"
               title={stopAgentAriaLabel}
-              variant="soft"
             >
               <span className="stepper-stop-symbol" aria-hidden="true">
                 ■
               </span>
-            </IconButton>
+            </Button>
           )}
         </div>
       </div>
@@ -499,20 +499,20 @@ export function ProgressStepper({
                   : 'Waiting for approval...'}
           </span>
           {onCancel && (
-            <IconButton
+            <Button
               data-testid="progress-cancel-btn"
               className="stepper-btn progress-cancel-btn"
               onClick={handleCancelClick}
               disabled={isCancelling}
-              label={stopAgentAriaLabel}
-              size="sm"
+              aria-label={stopAgentAriaLabel}
+              shape="circle"
+              size="small"
               title={stopAgentAriaLabel}
-              variant="soft"
             >
               <span className="stepper-stop-symbol" aria-hidden="true">
                 ■
               </span>
-            </IconButton>
+            </Button>
           )}
         </div>
         {info?.inputPreview && !isConnect && (
@@ -528,14 +528,13 @@ export function ProgressStepper({
             <Button
               data-testid="connect-mcp-btn"
               className="stepper-btn stepper-btn-approve"
-              color="success"
+              type="primary"
               disabled={connectPending}
               onClick={() => {
                 setConnectPending(true)
                 onConnect()
               }}
-              size="sm"
-              variant="soft"
+              size="small"
             >
               {connectPending ? 'Connecting...' : `Connect ${connectServer}`}
             </Button>
@@ -546,11 +545,10 @@ export function ProgressStepper({
             <Button
               data-testid="approval-shell-once-btn"
               className="stepper-btn stepper-btn-approve"
-              color="success"
+              type="primary"
               disabled={approvalPending}
               onClick={() => decide('once', () => onShellAction!('once'))}
-              size="sm"
-              variant="soft"
+              size="small"
             >
               {pendingAction === 'once' ? 'Allowing...' : 'Allow once'}
             </Button>
@@ -558,11 +556,10 @@ export function ProgressStepper({
               <Button
                 data-testid="approval-shell-command-btn"
                 className="stepper-btn stepper-btn-approve"
-                color="success"
+                type="primary"
                 disabled={approvalPending}
                 onClick={() => decide('command', () => onShellAction!('command'))}
-                size="sm"
-                variant="soft"
+                size="small"
               >
                 {pendingAction === 'command' ? 'Allowing...' : 'Allow this command'}
               </Button>
@@ -570,12 +567,11 @@ export function ProgressStepper({
             <Button
               data-testid="approval-shell-always-btn"
               className="stepper-btn stepper-btn-always-approve"
-              color="success"
+              type="primary"
               disabled={approvalPending}
               onClick={() => decide('shell', () => onShellAction!('shell'))}
-              size="sm"
+              size="small"
               title="Allow later shell commands in this chat until the mode changes or the Host restarts."
-              variant="soft"
             >
               {pendingAction === 'shell' ? 'Allowing...' : 'Always allow shell'}
             </Button>
@@ -583,11 +579,10 @@ export function ProgressStepper({
               <Button
                 data-testid="approval-deny-btn"
                 className="stepper-btn stepper-btn-deny"
-                color="danger"
+                danger
                 disabled={approvalPending}
                 onClick={() => decide('deny', onDeny)}
-                size="sm"
-                variant="soft"
+                size="small"
               >
                 {pendingAction === 'deny' ? 'Denying...' : 'Deny'}
               </Button>
@@ -604,11 +599,10 @@ export function ProgressStepper({
                 <Button
                   data-testid="approval-approve-btn"
                   className="stepper-btn stepper-btn-approve"
-                  color="success"
+                  type="primary"
                   disabled={approvalPending}
                   onClick={() => decide('approve', onApprove)}
-                  size="sm"
-                  variant="soft"
+                  size="small"
                 >
                   {pendingAction === 'approve' ? 'Approving...' : 'Approve'}
                 </Button>
@@ -618,13 +612,12 @@ export function ProgressStepper({
                   <Button
                     data-testid="approval-always-approve-btn"
                     className="stepper-btn stepper-btn-always-approve"
-                    color="success"
+                    type="primary"
                     disabled={approvalPending}
                     onClick={() => decide('always', onAlwaysApprove!)}
-                    size="sm"
+                    size="small"
                     title={alwaysApproveScope}
                     aria-describedby={alwaysApproveScopeId}
-                    variant="soft"
                   >
                     {pendingAction === 'always' ? 'Approving...' : 'Always approve'}
                   </Button>
@@ -637,11 +630,10 @@ export function ProgressStepper({
                 <Button
                   data-testid="approval-deny-btn"
                   className="stepper-btn stepper-btn-deny"
-                  color="danger"
+                  danger
                   disabled={approvalPending}
                   onClick={() => decide('deny', onDeny)}
-                  size="sm"
-                  variant="soft"
+                  size="small"
                 >
                   {pendingAction === 'deny' ? 'Denying...' : 'Deny'}
                 </Button>
@@ -651,11 +643,11 @@ export function ProgressStepper({
         {steps.length > 0 && (
           <>
             <Button
-              type="button"
+              htmlType="button"
               className="stepper-details-toggle"
               onClick={() => setExpanded(prev => !prev)}
               aria-expanded={expanded}
-              variant="text"
+              type="text"
             >
               <span>{expanded ? 'Hide details' : 'More details'}</span>
               <span
@@ -679,30 +671,30 @@ export function ProgressStepper({
       <div className="stepper-running-row">
         <ThinkingIndicator label={activeProgressLabel(progress)} />
         {onCancel && (
-          <IconButton
+          <Button
             data-testid="progress-cancel-btn"
             className="stepper-btn progress-cancel-btn"
             onClick={handleCancelClick}
             disabled={isCancelling}
-            label={stopAgentAriaLabel}
-            size="sm"
+            aria-label={stopAgentAriaLabel}
+            shape="circle"
+            size="small"
             title={stopAgentAriaLabel}
-            variant="soft"
           >
             <span className="stepper-stop-symbol" aria-hidden="true">
               ■
             </span>
-          </IconButton>
+          </Button>
         )}
       </div>
       {hasActiveSteps && (
         <>
           <Button
-            type="button"
+            htmlType="button"
             className="stepper-details-toggle"
             onClick={() => setExpanded(prev => !prev)}
             aria-expanded={expanded}
-            variant="text"
+            type="text"
           >
             <span>{expanded ? 'Hide details' : 'More details'}</span>
             <span

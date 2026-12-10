@@ -1,8 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Button as AntButton } from 'antd'
+import { Alert, Button as AntButton, Modal } from 'antd'
 import { isEditorGfsPermissions, planGfsInheritedRoleChange } from '@clerum/gfs-interaction-policy'
-import { StatusBanner } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { IconClose, IconContexts } from '@components/SidebarNav/icons'
 import { GFS_DRIVE_MAIN } from '@constants/gfsBrowser'
@@ -788,19 +787,28 @@ export function GfsManageAccessDialog({
 
   return (
     <>
-      <div
-        className="da-gfs-manage-modal"
-        role="presentation"
-        onMouseDown={event => {
-          if (event.target === event.currentTarget && !confirmRunningRef.current) onClose()
+      <Modal
+        open
+        aria-label={`Share ${isFolder ? 'folder' : 'file'} ${target.name}`}
+        centered
+        classNames={{ root: 'da-gfs-manage-modal' }}
+        closable={false}
+        footer={null}
+        keyboard={!confirmRunning}
+        mask={{ closable: !confirmRunning }}
+        onCancel={onClose}
+        styles={{
+          container: { padding: 0, background: 'transparent', boxShadow: 'none' },
+          body: { padding: 0 },
         }}
+        title={
+          <span className="visually-hidden">
+            Share {isFolder ? 'folder' : 'file'} {target.name}
+          </span>
+        }
+        width={720}
       >
-        <section
-          className="da-gfs-manage-dialog"
-          role="dialog"
-          aria-modal="true"
-          aria-label={`Share ${isFolder ? 'folder' : 'file'} ${target.name}`}
-        >
+        <section className="da-gfs-manage-dialog">
           <header className="da-gfs-manage-dialog__header">
             <span
               className={`da-gfs-manage-dialog__icon${isFolder ? ' da-gfs-manage-dialog__icon--folder' : ''}`}
@@ -834,7 +842,7 @@ export function GfsManageAccessDialog({
                   <h4>Add people, teams, agents, or workflows</h4>
                 </div>
               </div>
-              {affordancesError ? <StatusBanner tone="error" text={affordancesError} /> : null}
+              {affordancesError ? <Alert title={affordancesError} showIcon type="error" /> : null}
               {affordances ? (
                 <GfsDelegationPanel
                   affordances={affordances}
@@ -905,7 +913,7 @@ export function GfsManageAccessDialog({
             ) : null}
           </div>
         </section>
-      </div>
+      </Modal>
 
       <GfsInheritedAccessDialog
         busy={updatingAccessRole || confirmRunning}

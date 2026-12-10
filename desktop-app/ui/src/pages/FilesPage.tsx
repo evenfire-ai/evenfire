@@ -1,5 +1,6 @@
 import {
   type DragEvent as ReactDragEvent,
+  type ReactNode,
   useCallback,
   useEffect,
   useMemo,
@@ -7,18 +8,10 @@ import {
   useState,
 } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
+import { Alert, Button as AntButton, Empty, Input, Modal, Spin, Table, Tag, Typography } from 'antd'
 import { normalizeGfsResourceUri } from '@clerum/desktop-app-links'
 import { createGfsUploadNameReservationBook } from '@clerum/gfs-interaction-policy'
-import {
-  Badge,
-  Button,
-  EmptyState,
-  IconButton,
-  PermissionStatusIndicator,
-  StatusBanner,
-  TextInput,
-  ToastStack,
-} from '@components/Common'
+import { ToastStack } from '@components/Common'
 import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsReadFailureCard } from '@components/GfsReadFailureCard'
@@ -173,41 +166,65 @@ function GfsInlineRename({
         onSubmit()
       }}
     >
-      <TextInput
+      <Input
         aria-label="New name"
         autoFocus
         className="da-gfs-inline-rename__input"
-        dense
         value={value}
         onChange={event => onChange(event.currentTarget.value)}
         onFocus={event => event.currentTarget.select()}
       />
       <span className="da-gfs-inline-rename__actions">
-        <IconButton
-          color="success"
+        <AntButton
+          type="primary"
           className="da-gfs-inline-rename__confirm"
           disabled={!value.trim()}
-          label="Save name"
+          aria-label="Save name"
           loading={busy}
-          size="xs"
-          type="submit"
-          variant="soft"
+          size="small"
+          htmlType="submit"
+          shape="circle"
         >
           <IconCheck />
-        </IconButton>
-        <IconButton
+        </AntButton>
+        <AntButton
           className="da-gfs-inline-rename__cancel"
           disabled={busy}
-          label="Cancel rename"
-          size="xs"
-          type="button"
-          variant="ghost"
+          aria-label="Cancel rename"
+          size="small"
+          htmlType="button"
+          type="text"
+          shape="circle"
           onClick={onCancel}
         >
           <IconClose />
-        </IconButton>
+        </AntButton>
       </span>
     </form>
+  )
+}
+
+function GfsStatusAlert({
+  tone,
+  text,
+  children,
+}: {
+  tone: 'error' | 'info' | 'warn'
+  text?: string
+  children?: ReactNode
+}) {
+  return <Alert type={tone === 'warn' ? 'warning' : tone} title={text ?? children} showIcon />
+}
+
+function GfsPermissionStatus({ active, label }: { active: boolean; label: string }) {
+  return (
+    <span className="da-permission-status-slot">
+      {active ? (
+        <span className="da-permission-status-indicator" role="status" aria-label={label}>
+          <Spin size="small" />
+        </span>
+      ) : null}
+    </span>
   )
 }
 
@@ -2463,9 +2480,9 @@ export function FilesPage({
           <div className="page-card__header da-gfs-drive__header">
             <div className="da-gfs-drive__title-row">
               <nav className="da-gfs-drive__breadcrumbs" aria-label="File location">
-                <Button
+                <AntButton
                   className="da-gfs-drive__breadcrumb"
-                  color="neutral"
+                  type="text"
                   disabled={!current}
                   onClick={() => {
                     beginExplicitFilesNavigation()
@@ -2473,10 +2490,9 @@ export function FilesPage({
                     setManageTarget(null)
                     ctrl.reset()
                   }}
-                  variant="text"
                 >
                   Shared with me
-                </Button>
+                </AntButton>
                 {crumbs.map((crumb, index) => (
                   <span className="da-gfs-drive__crumb-group" key={crumb.resourceId}>
                     <IconChevronRight aria-hidden="true" />
@@ -2490,13 +2506,13 @@ export function FilesPage({
                         busy={ctrl.mutating}
                       />
                     ) : (
-                      <Button
+                      <AntButton
                         className={`da-gfs-drive__breadcrumb${
                           dragOverFolderId === crumb.resourceId
                             ? ' da-gfs-drive__breadcrumb--allowed'
                             : ''
                         }`}
-                        color="neutral"
+                        type="text"
                         // The active crumb stays a live drop target; only its click is inert.
                         aria-current={index === crumbs.length - 1 ? 'page' : undefined}
                         title={
@@ -2528,10 +2544,9 @@ export function FilesPage({
                             kind: 'directory',
                           })
                         }
-                        variant="text"
                       >
                         {crumb.name}
-                      </Button>
+                      </AntButton>
                     )}
                   </span>
                 ))}
@@ -2553,7 +2568,7 @@ export function FilesPage({
                 />
               ) : null}
               {current && !currentIsFile ? (
-                <PermissionStatusIndicator
+                <GfsPermissionStatus
                   active={loadingAffordances}
                   label={`Checking permissions for ${current.name}`}
                 />
@@ -2596,7 +2611,7 @@ export function FilesPage({
           {dropSessionLost ? (
             // Persistent (A11): the refusal outlives the dead gesture and the
             // revoked surface below — it is not a one-shot toast.
-            <StatusBanner tone="error" text={GFS_DROP_SESSION_LOST_MESSAGE} />
+            <GfsStatusAlert tone="error" text={GFS_DROP_SESSION_LOST_MESSAGE} />
           ) : null}
           {zipJob ? (
             <ToastStack
@@ -2621,14 +2636,14 @@ export function FilesPage({
             />
           ) : null}
 
-          {accessibleNotice ? <StatusBanner tone="info" text={accessibleNotice} /> : null}
+          {accessibleNotice ? <GfsStatusAlert tone="info" text={accessibleNotice} /> : null}
           {current &&
           affordancesError &&
           (ctrl.affordancesHttpStatus === 429 ||
             ctrl.affordancesHttpStatus === 403 ||
             ctrl.affordancesHttpStatus === 404) ? (
-            <div role="alert">
-              <StatusBanner
+            <div>
+              <GfsStatusAlert
                 tone="error"
                 text={
                   ctrl.affordancesHttpStatus === 429
@@ -2639,14 +2654,15 @@ export function FilesPage({
                 }
               />
               {ctrl.affordancesHttpStatus === 429 ? (
-                <Button
-                  color="secondary"
+                <AntButton
+                  type="default"
+                  size="small"
                   onClick={() =>
                     void fetchRowAuthority(current.resourceId, current.name, GFS_DRIVE_MAIN)
                   }
                 >
                   Retry permission check
-                </Button>
+                </AntButton>
               ) : null}
             </div>
           ) : null}
@@ -2654,27 +2670,28 @@ export function FilesPage({
             if (!status.error || resourceId === current?.resourceId) return null
             const rateLimited = status.rateLimited && status.httpStatus === 429
             return (
-              <div key={resourceId} role="alert">
-                <StatusBanner tone={rateLimited ? 'warn' : 'error'}>
+              <div key={resourceId}>
+                <GfsStatusAlert tone={rateLimited ? 'warn' : 'error'}>
                   <span>Could not verify Move permissions: {status.error}</span>
-                </StatusBanner>
-                <Button
-                  color="secondary"
+                </GfsStatusAlert>
+                <AntButton
+                  type="default"
+                  size="small"
                   onClick={() =>
                     void fetchRowAuthority(resourceId, 'the source folder', GFS_DRIVE_MAIN)
                   }
                 >
                   Retry permission check
-                </Button>
+                </AntButton>
               </div>
             )
           })}
           {pendingGfsDeepLinkFailure ? (
-            <div role="alert">
-              <StatusBanner tone="error" text={pendingGfsDeepLinkFailure.message} />
+            <div>
+              <GfsStatusAlert tone="error" text={pendingGfsDeepLinkFailure.message} />
               {pendingGfsDeepLinkFailure.retryable ? (
-                <Button
-                  color="secondary"
+                <AntButton
+                  type="default"
                   onClick={() => {
                     setPendingGfsDeepLinkFailure(null)
                     setGfsDeepLinkRetry(current => ({
@@ -2683,16 +2700,15 @@ export function FilesPage({
                         current?.id === pendingGfsDeepLinkFailure.id ? current.request + 1 : 1,
                     }))
                   }}
-                  size="sm"
-                  variant="outline"
+                  size="small"
                 >
                   Retry opening link
-                </Button>
+                </AntButton>
               ) : null}
             </div>
           ) : null}
           {unavailableLocation ? (
-            <StatusBanner tone="error" text={GFS_UNAVAILABLE_LOCATION_MESSAGE} />
+            <GfsStatusAlert tone="error" text={GFS_UNAVAILABLE_LOCATION_MESSAGE} />
           ) : null}
           {visibleError && !accessRevoked && !blockingFailure ? (
             // Presented, not raw. The banner is the non-blocking half of the
@@ -2700,7 +2716,7 @@ export function FilesPage({
             // surface left leaking `Error invoking remote method '…'` at the
             // user — which is what it did for every failure the card declines
             // to take over, a rate-limited `Load more` among them.
-            <StatusBanner tone="error" text={describeGfsReadError(visibleError).message} />
+            <GfsStatusAlert tone="error" text={describeGfsReadError(visibleError).message} />
           ) : null}
 
           {accessRevoked ? (
@@ -2708,15 +2724,22 @@ export function FilesPage({
               {/* The revoked surface owns the session-ended sentence (A11): it
                   outlives any gesture's ownership, so a drag whose probe died
                   stays explained even after the revocation invalidated it. */}
-              <StatusBanner tone="error" text={GFS_DROP_SESSION_LOST_MESSAGE} />
-              <EmptyState
-                title="File access is not authorized"
-                body="Your current Desktop session cannot access this location. Sign in again or contact an administrator."
+              <GfsStatusAlert tone="error" text={GFS_DROP_SESSION_LOST_MESSAGE} />
+              <Empty
+                description={
+                  <div>
+                    <Typography.Title level={5}>File access is not authorized</Typography.Title>
+                    <Typography.Text>
+                      Your current Desktop session cannot access this location. Sign in again or
+                      contact an administrator.
+                    </Typography.Text>
+                  </div>
+                }
               />
               <div className="da-gfs-footer-actions">
-                <Button onClick={() => ctrl.retryAccess()} size="sm" variant="outline">
+                <AntButton onClick={() => ctrl.retryAccess()} size="small">
                   Retry file access
-                </Button>
+                </AntButton>
               </div>
             </>
           ) : blockingFailure ? (
@@ -2765,7 +2788,7 @@ export function FilesPage({
                       />
                     </>
                   )}
-                  <PermissionStatusIndicator
+                  <GfsPermissionStatus
                     active={loadingAffordances}
                     label={`Checking permissions for ${current.name}`}
                   />
@@ -2786,20 +2809,24 @@ export function FilesPage({
             // appear because the user pressed a button. The banner above already
             // points at opening a link, so this states the one thing it does
             // not: the list is missing, the files may not be.
-            <EmptyState
-              title={
-                rootListingUnsupported
-                  ? 'Files cannot be listed here'
-                  : currentIsFolder
-                    ? 'This folder is empty'
-                    : 'No shared files yet'
-              }
-              body={
-                rootListingUnsupported
-                  ? 'This server cannot list shared resources, so Evenfire has no way to tell what you have access to. That does not mean you have none.'
-                  : currentIsFolder
-                    ? 'Files and folders added here will appear in this list.'
-                    : 'Resources shared directly with you or your teams will appear here.'
+            <Empty
+              description={
+                <div>
+                  <Typography.Title level={5}>
+                    {rootListingUnsupported
+                      ? 'Files cannot be listed here'
+                      : currentIsFolder
+                        ? 'This folder is empty'
+                        : 'No shared files yet'}
+                  </Typography.Title>
+                  <Typography.Text>
+                    {rootListingUnsupported
+                      ? 'This server cannot list shared resources, so Evenfire has no way to tell what you have access to. That does not mean you have none.'
+                      : currentIsFolder
+                        ? 'Files and folders added here will appear in this list.'
+                        : 'Resources shared directly with you or your teams will appear here.'}
+                  </Typography.Text>
+                </div>
               }
             />
           ) : (
@@ -2810,246 +2837,283 @@ export function FilesPage({
                   'calc(var(--space-5) + var(--space-1)) minmax(0, 1fr) minmax(4.5rem, auto) 9.5rem',
               }}
             >
-              <div className="da-grid__head">
-                <span className="da-grid__col-header" aria-hidden="true" />
-                <span className="da-grid__col-header">Name</span>
-                <span className="da-grid__col-header da-gfs-drive__size-column da-grid__col-header--right">
-                  Size
-                </span>
-                <span className="da-grid__col-header da-grid__col-header--right">Actions</span>
-              </div>
-              <div className="da-grid__body">
-                {visibleResources.map(resource => {
-                  const resourceName = resource.name || resource.drive
-                  const availability = rowActionAvailability(resource)
-                  const rowActions = resourceMenuActionsFor(resource, availability)
-                  const rowAction = (id: GfsResourceActionId) =>
-                    rowActions.find(action => action.id === id)
-                  // The inline icons are views of the row menu's own actions, so an
-                  // icon can never be enabled while its menu item is not.
-                  const shareAction = rowAction('share')
-                  const downloadAction = rowAction('download')
-                  const renameAction = rowAction('rename')
-                  const permissionNotice = rowPermissionNoticeFor(resource.resourceId, resourceName)
-                  const isDragging =
-                    draggingResourceId === resource.resourceId ||
-                    movingResourceId === resource.resourceId
-                  const isDropTarget = dragOverFolderId === resource.resourceId
-                  const dropState =
-                    resource.kind === 'directory' ? dropStatesById[resource.resourceId] : undefined
-                  const dropReason = gfsDropVerdictReason(dropState)
-                  // The deny/no-op/unknown tint carries no reason of its own;
-                  // the tooltip speaks the full sentence (one wording per
-                  // reason, every surface).
-                  const dropReasonTooltip =
-                    dropState && dropReason !== undefined
-                      ? gfsDropVerdictLiveAnnouncement(
-                          dropState,
-                          resource.name,
-                          dragSourceName ?? undefined
-                        )
-                      : undefined
-                  const canDragResource =
-                    resource.readable !== false && movingResourceId === null && !ctrl.mutating
-                  return (
-                    <div
-                      className="da-grid__row da-grid__row--clickable da-grid__row--compact"
-                      key={resource.resourceId}
-                      draggable={canDragResource}
-                      title={
-                        dropReasonTooltip ??
-                        (canDragResource
-                          ? `Drag ${resource.name} into a folder to move it`
-                          : undefined)
-                      }
-                      data-dragging={isDragging ? 'true' : undefined}
-                      data-drop-target={isDropTarget ? 'true' : undefined}
-                      data-drop-state={dropState?.state}
-                      data-drop-reason={dropReason}
-                      role="button"
-                      tabIndex={0}
-                      aria-label={
-                        resource.readable === false
-                          ? `${resource.name || resource.drive} (no read access)`
-                          : `Open ${resource.name || resource.drive}`
-                      }
-                      onClick={event => {
-                        if (isEventFromNestedInteractive(event)) return
-                        openResource(resource)
-                      }}
-                      onKeyDown={event => {
-                        if (event.key !== 'Enter' && event.key !== ' ') return
-                        if (isEventFromNestedInteractive(event)) return
-                        event.preventDefault()
-                        openResource(resource)
-                      }}
-                      onDragStart={
-                        canDragResource
-                          ? event => handleResourceDragStart(event, resource)
-                          : undefined
-                      }
-                      onDragEnd={canDragResource ? handleResourceDragEnd : undefined}
-                      onDragEnter={
-                        resource.kind === 'directory'
-                          ? event => handleFolderDragOver(event, resource)
-                          : undefined
-                      }
-                      onDragOver={
-                        resource.kind === 'directory'
-                          ? event => handleFolderDragOver(event, resource)
-                          : undefined
-                      }
-                      onDragLeave={
-                        resource.kind === 'directory' ? handleFolderDragLeave : undefined
-                      }
-                      onDrop={
-                        resource.kind === 'directory'
-                          ? event =>
-                              void handleFolderDrop(event, {
-                                resourceId: resource.resourceId,
-                                name: resource.name,
-                                kind: 'directory',
-                              })
-                          : undefined
-                      }
-                    >
-                      <span className="da-gfs-list__icon da-grid__cell" aria-hidden="true">
-                        {resource.kind === 'directory' ? (
-                          <IconContexts />
-                        ) : (
-                          <GfsFileIcon name={resource.name} />
-                        )}
-                      </span>
-                      <span className="da-gfs-list__identity da-grid__cell">
-                        <span className="da-gfs-list__name">
-                          {renameTarget?.resourceId === resource.resourceId ? (
-                            <GfsInlineRename
-                              onCancel={() => setRenameTarget(null)}
-                              onChange={setRenameDraft}
-                              onSubmit={() => void handleRenameTarget()}
-                              value={renameDraft}
-                              busy={ctrl.mutating}
-                            />
-                          ) : (
-                            <Button
-                              align="start"
-                              block
-                              onClick={() => openResource(resource)}
-                              variant="text"
-                            >
-                              {resource.name || resource.drive}
-                            </Button>
-                          )}
-                          {resource.readable === false ? (
-                            <Badge tone="neutral">No access</Badge>
-                          ) : null}
+              <Table
+                className="da-gfs-drive__table"
+                dataSource={visibleResources}
+                pagination={false}
+                rowKey="resourceId"
+                columns={[
+                  {
+                    key: 'resource',
+                    title: (
+                      <div
+                        className="da-grid__head"
+                        style={{
+                          '--da-grid-cols':
+                            'calc(var(--space-5) + var(--space-1)) minmax(0, 1fr) minmax(4.5rem, auto) 9.5rem',
+                        }}
+                      >
+                        <span className="da-grid__col-header" aria-hidden="true" />
+                        <span className="da-grid__col-header">Name</span>
+                        <span className="da-grid__col-header da-gfs-drive__size-column da-grid__col-header--right">
+                          Size
                         </span>
-                        {permissionNotice ? (
-                          <span className="muted" role="alert">
-                            {permissionNotice}
+                        <span className="da-grid__col-header da-grid__col-header--right">
+                          Actions
+                        </span>
+                      </div>
+                    ),
+                    render: (_value, resource) => {
+                      const resourceName = resource.name || resource.drive
+                      const availability = rowActionAvailability(resource)
+                      const rowActions = resourceMenuActionsFor(resource, availability)
+                      const rowAction = (id: GfsResourceActionId) =>
+                        rowActions.find(action => action.id === id)
+                      // The inline icons are views of the row menu's own actions, so an
+                      // icon can never be enabled while its menu item is not.
+                      const shareAction = rowAction('share')
+                      const downloadAction = rowAction('download')
+                      const renameAction = rowAction('rename')
+                      const permissionNotice = rowPermissionNoticeFor(
+                        resource.resourceId,
+                        resourceName
+                      )
+                      const isDragging =
+                        draggingResourceId === resource.resourceId ||
+                        movingResourceId === resource.resourceId
+                      const isDropTarget = dragOverFolderId === resource.resourceId
+                      const dropState =
+                        resource.kind === 'directory'
+                          ? dropStatesById[resource.resourceId]
+                          : undefined
+                      const dropReason = gfsDropVerdictReason(dropState)
+                      // The deny/no-op/unknown tint carries no reason of its own;
+                      // the tooltip speaks the full sentence (one wording per
+                      // reason, every surface).
+                      const dropReasonTooltip =
+                        dropState && dropReason !== undefined
+                          ? gfsDropVerdictLiveAnnouncement(
+                              dropState,
+                              resource.name,
+                              dragSourceName ?? undefined
+                            )
+                          : undefined
+                      const canDragResource =
+                        resource.readable !== false && movingResourceId === null && !ctrl.mutating
+                      return (
+                        <div
+                          className="da-grid__row da-grid__row--clickable da-grid__row--compact"
+                          key={resource.resourceId}
+                          draggable={canDragResource}
+                          title={
+                            dropReasonTooltip ??
+                            (canDragResource
+                              ? `Drag ${resource.name} into a folder to move it`
+                              : undefined)
+                          }
+                          data-dragging={isDragging ? 'true' : undefined}
+                          data-drop-target={isDropTarget ? 'true' : undefined}
+                          data-drop-state={dropState?.state}
+                          data-drop-reason={dropReason}
+                          role="button"
+                          tabIndex={0}
+                          aria-label={
+                            resource.readable === false
+                              ? `${resource.name || resource.drive} (no read access)`
+                              : `Open ${resource.name || resource.drive}`
+                          }
+                          onClick={event => {
+                            if (isEventFromNestedInteractive(event)) return
+                            openResource(resource)
+                          }}
+                          onKeyDown={event => {
+                            if (event.key !== 'Enter' && event.key !== ' ') return
+                            if (isEventFromNestedInteractive(event)) return
+                            event.preventDefault()
+                            openResource(resource)
+                          }}
+                          onDragStart={
+                            canDragResource
+                              ? event => handleResourceDragStart(event, resource)
+                              : undefined
+                          }
+                          onDragEnd={canDragResource ? handleResourceDragEnd : undefined}
+                          onDragEnter={
+                            resource.kind === 'directory'
+                              ? event => handleFolderDragOver(event, resource)
+                              : undefined
+                          }
+                          onDragOver={
+                            resource.kind === 'directory'
+                              ? event => handleFolderDragOver(event, resource)
+                              : undefined
+                          }
+                          onDragLeave={
+                            resource.kind === 'directory' ? handleFolderDragLeave : undefined
+                          }
+                          onDrop={
+                            resource.kind === 'directory'
+                              ? event =>
+                                  void handleFolderDrop(event, {
+                                    resourceId: resource.resourceId,
+                                    name: resource.name,
+                                    kind: 'directory',
+                                  })
+                              : undefined
+                          }
+                        >
+                          <span className="da-gfs-list__icon da-grid__cell" aria-hidden="true">
+                            {resource.kind === 'directory' ? (
+                              <IconContexts />
+                            ) : (
+                              <GfsFileIcon name={resource.name} />
+                            )}
                           </span>
-                        ) : null}
-                      </span>
-                      <span className="da-gfs-drive__size da-grid__cell da-grid__cell--right">
-                        {formatSharedFileSize(resource.bytes)}
-                      </span>
-                      <span className="da-gfs-list__actions da-grid__cell da-grid__cell--right">
-                        {shareAction ? (
-                          <IconButton
-                            label={`Share ${resource.name || resource.drive}`}
-                            onClick={() => shareAction.run()}
-                            disabled={shareAction.disabled}
-                            title={shareAction.disabledReason}
-                            size="sm"
-                            variant="ghost"
-                          >
-                            <IconShare width={16} height={16} />
-                          </IconButton>
-                        ) : null}
-                        {downloadAction ? (
-                          <IconButton
-                            label={`Download ${resource.name}`}
-                            onClick={() => downloadAction.run()}
-                            disabled={downloadAction.disabled}
-                            title={downloadAction.disabledReason}
-                            size="sm"
-                            variant="ghost"
-                          >
-                            <IconDownload width={16} height={16} />
-                          </IconButton>
-                        ) : null}
-                        {renameAction ? (
-                          <IconButton
-                            label={`Rename ${resource.name || resource.drive}`}
-                            onClick={() => renameAction.run()}
-                            disabled={renameAction.disabled}
-                            title={renameAction.disabledReason}
-                            size="sm"
-                            variant="ghost"
-                          >
-                            <IconEdit width={16} height={16} />
-                          </IconButton>
-                        ) : null}
-                        {resource.kind === 'directory' ? (
-                          <GfsResourceMenu
-                            actions={rowActions}
-                            resourceName={resource.name}
-                            onOpenChange={open => {
-                              ctrl.setRowAffordancesResourceId(open ? resource.resourceId : null)
-                              ctrl.setMoveSourceParentResourceId?.(
-                                open ? resource.parentResourceId : null
-                              )
-                            }}
-                          />
-                        ) : (
-                          <GfsResourceMenu
-                            actions={rowActions}
-                            resourceName={resource.name}
-                            onOpenChange={open => {
-                              ctrl.setRowAffordancesResourceId(open ? resource.resourceId : null)
-                              ctrl.setMoveSourceParentResourceId?.(
-                                open ? resource.parentResourceId : null
-                              )
-                            }}
-                          />
-                        )}
-                      </span>
-                    </div>
-                  )
-                })}
-              </div>
+                          <span className="da-gfs-list__identity da-grid__cell">
+                            <span className="da-gfs-list__name">
+                              {renameTarget?.resourceId === resource.resourceId ? (
+                                <GfsInlineRename
+                                  onCancel={() => setRenameTarget(null)}
+                                  onChange={setRenameDraft}
+                                  onSubmit={() => void handleRenameTarget()}
+                                  value={renameDraft}
+                                  busy={ctrl.mutating}
+                                />
+                              ) : (
+                                <AntButton
+                                  type="text"
+                                  className="da-gfs-resource-name-action"
+                                  block
+                                  onClick={() => openResource(resource)}
+                                >
+                                  {resource.name || resource.drive}
+                                </AntButton>
+                              )}
+                              {resource.readable === false ? <Tag>No access</Tag> : null}
+                            </span>
+                            {permissionNotice ? (
+                              <span className="muted" role="alert">
+                                {permissionNotice}
+                              </span>
+                            ) : null}
+                          </span>
+                          <span className="da-gfs-drive__size da-grid__cell da-grid__cell--right">
+                            {formatSharedFileSize(resource.bytes)}
+                          </span>
+                          <span className="da-gfs-list__actions da-grid__cell da-grid__cell--right">
+                            {shareAction ? (
+                              <AntButton
+                                aria-label={`Share ${resource.name || resource.drive}`}
+                                onClick={() => shareAction.run()}
+                                disabled={shareAction.disabled}
+                                title={
+                                  shareAction.disabledReason ??
+                                  `Share ${resource.name || resource.drive}`
+                                }
+                                size="small"
+                                type="text"
+                              >
+                                <IconShare width={16} height={16} />
+                              </AntButton>
+                            ) : null}
+                            {downloadAction ? (
+                              <AntButton
+                                aria-label={`Download ${resource.name}`}
+                                onClick={() => downloadAction.run()}
+                                disabled={downloadAction.disabled}
+                                title={downloadAction.disabledReason ?? `Download ${resource.name}`}
+                                size="small"
+                                type="text"
+                              >
+                                <IconDownload width={16} height={16} />
+                              </AntButton>
+                            ) : null}
+                            {renameAction ? (
+                              <AntButton
+                                aria-label={`Rename ${resource.name || resource.drive}`}
+                                onClick={() => renameAction.run()}
+                                disabled={renameAction.disabled}
+                                title={
+                                  renameAction.disabledReason ??
+                                  `Rename ${resource.name || resource.drive}`
+                                }
+                                size="small"
+                                type="text"
+                              >
+                                <IconEdit width={16} height={16} />
+                              </AntButton>
+                            ) : null}
+                            {resource.kind === 'directory' ? (
+                              <GfsResourceMenu
+                                actions={rowActions}
+                                resourceName={resource.name}
+                                onOpenChange={open => {
+                                  ctrl.setRowAffordancesResourceId(
+                                    open ? resource.resourceId : null
+                                  )
+                                  ctrl.setMoveSourceParentResourceId?.(
+                                    open ? resource.parentResourceId : null
+                                  )
+                                }}
+                              />
+                            ) : (
+                              <GfsResourceMenu
+                                actions={rowActions}
+                                resourceName={resource.name}
+                                onOpenChange={open => {
+                                  ctrl.setRowAffordancesResourceId(
+                                    open ? resource.resourceId : null
+                                  )
+                                  ctrl.setMoveSourceParentResourceId?.(
+                                    open ? resource.parentResourceId : null
+                                  )
+                                }}
+                              />
+                            )}
+                          </span>
+                        </div>
+                      )
+                    },
+                  },
+                ]}
+              />
             </div>
           )}
 
           {hasMoreVisible ? (
             <div className="da-gfs-footer-actions">
-              <Button
+              <AntButton
+                aria-busy={loadingMoreVisible ? true : undefined}
                 loading={loadingMoreVisible}
+                disabled={loadingMoreVisible}
+                type="default"
                 onClick={currentIsFolder ? ctrl.loadMore : ctrl.loadMoreAccessible}
-                size="sm"
-                variant="outline"
+                size="small"
               >
                 Load more
-              </Button>
+              </AntButton>
             </div>
           ) : null}
         </section>
       </div>
 
       {openLinkOpen ? (
-        <div
-          className="da-gfs-link-modal"
-          role="presentation"
-          onMouseDown={event => {
-            if (event.target === event.currentTarget) setOpenLinkOpen(false)
+        <Modal
+          open
+          aria-labelledby="gfs-link-dialog-title"
+          centered
+          classNames={{ root: 'da-gfs-link-modal' }}
+          closable={false}
+          footer={null}
+          onCancel={() => setOpenLinkOpen(false)}
+          styles={{
+            container: { padding: 0, background: 'transparent', boxShadow: 'none' },
+            body: { padding: 0 },
           }}
+          title={<span className="visually-hidden">Open from link</span>}
+          width={520}
         >
-          <section
-            className="da-gfs-link-dialog"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="gfs-link-dialog-title"
-          >
+          <section className="da-gfs-link-dialog">
             <header className="da-gfs-link-dialog__header">
               <span className="da-gfs-link-dialog__icon" aria-hidden="true">
                 <IconOpenRoute />
@@ -3058,14 +3122,15 @@ export function FilesPage({
                 <span className="da-gfs-eyebrow">Direct access</span>
                 <h3 id="gfs-link-dialog-title">Open from link</h3>
               </span>
-              <IconButton
-                label="Close EvenDrive link dialog"
+              <AntButton
+                aria-label="Close EvenDrive link dialog"
                 onClick={() => setOpenLinkOpen(false)}
-                size="sm"
-                variant="ghost"
+                size="small"
+                type="text"
+                shape="circle"
               >
                 <IconClose />
-              </IconButton>
+              </AntButton>
             </header>
             <div className="da-gfs-link-dialog__body">
               <GfsFilePicker
@@ -3079,7 +3144,7 @@ export function FilesPage({
               />
             </div>
           </section>
-        </div>
+        </Modal>
       ) : null}
 
       {manageDialogTarget ? (

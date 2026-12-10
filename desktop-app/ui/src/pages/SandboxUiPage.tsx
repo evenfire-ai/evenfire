@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
-import { Button, StatusBanner } from '@components/Common'
+import { Alert, Button } from 'antd'
 import { SandboxUiTitlebarLeadingActions } from '@components/SandboxUiTitlebarLeadingActions'
 import { useEmbedOwnership } from '@hooks/useEmbedOwnership'
 import { embedFailureMessage, embedViewState, httpStatusOf } from '@lib/embedOwnershipView'
@@ -451,17 +451,20 @@ export function SandboxUiPage({
             titlebarLeadingContainer
           )}
         {showRefreshBanner && (
-          <StatusBanner tone="error">
-            <span>{`Session refresh failed: ${refreshError.message}.`}</span>
-            <Button
-              className="sandbox-ui-status-action"
-              size="xs"
-              variant="outline"
-              onClick={() => onRelaunch?.()}
-            >
-              Retry
-            </Button>
-          </StatusBanner>
+          <Alert
+            action={
+              <Button
+                className="sandbox-ui-status-action"
+                size="small"
+                onClick={() => onRelaunch?.()}
+              >
+                Retry
+              </Button>
+            }
+            title={`Session refresh failed: ${refreshError.message}.`}
+            showIcon
+            type="error"
+          />
         )}
         {localSearchOpen ? (
           <SandboxCurrentContentSearch
@@ -505,21 +508,21 @@ export function SandboxUiPage({
   const failure = view.kind === 'failed' ? view.failure : null
   const failureBanner =
     failure === null ? null : failure.kind === 'crashed' ? (
-      <StatusBanner tone="error">
-        <span>{embedFailureMessage(failure)}</span>
-        <Button
-          className="sandbox-ui-status-action"
-          size="xs"
-          variant="outline"
-          onClick={() => onRelaunch?.()}
-        >
-          Reopen
-        </Button>
-      </StatusBanner>
+      <Alert
+        action={
+          <Button className="sandbox-ui-status-action" size="small" onClick={() => onRelaunch?.()}>
+            Reopen
+          </Button>
+        }
+        title={embedFailureMessage(failure)}
+        showIcon
+        type="error"
+      />
     ) : (
-      <StatusBanner
-        tone="error"
-        text={`${activeAppRef ?? 'App'}: ${embedFailureMessage(failure)}`}
+      <Alert
+        title={`${activeAppRef ?? 'App'}: ${embedFailureMessage(failure)}`}
+        showIcon
+        type="error"
       />
     )
 
@@ -559,7 +562,7 @@ export function SandboxUiPage({
   if (apps.length === 0) {
     return (
       <section className="page apps-page">
-        {error && <StatusBanner tone="error" text={error} />}
+        {error && <Alert title={error} showIcon type="error" />}
         {failureBanner}
 
         <div className="apps-page-header">
@@ -604,7 +607,7 @@ export function SandboxUiPage({
 
   return (
     <section className="page apps-page">
-      {error && <StatusBanner tone="error" text={error} />}
+      {error && <Alert title={error} showIcon type="error" />}
       {failureBanner}
 
       <div className="apps-page-header">
@@ -655,31 +658,33 @@ export function SandboxUiPage({
 
         {showAppPagination && (
           <div className="apps-pagination" aria-label="App pages">
-            <button
-              type="button"
+            <Button
+              htmlType="button"
               className="apps-pagination__btn apps-pagination__btn--prev"
               aria-label="Previous apps page"
               disabled={visibleAppsPage === 0}
+              type="text"
               onClick={() => setAppsPage(page => Math.max(0, page - 1))}
             >
               <span className="apps-pagination__chevron" aria-hidden="true">
                 &lsaquo;
               </span>
-            </button>
+            </Button>
             <span className="apps-pagination__label">
               {visibleAppsPage + 1} / {totalAppPages}
             </span>
-            <button
-              type="button"
+            <Button
+              htmlType="button"
               className="apps-pagination__btn"
               aria-label="Next apps page"
               disabled={visibleAppsPage >= totalAppPages - 1}
+              type="text"
               onClick={() => setAppsPage(page => Math.min(totalAppPages - 1, page + 1))}
             >
               <span className="apps-pagination__chevron" aria-hidden="true">
                 &rsaquo;
               </span>
-            </button>
+            </Button>
           </div>
         )}
       </div>

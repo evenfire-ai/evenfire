@@ -16,9 +16,8 @@ import { useChatThreadStateContext } from '@contexts/ChatThreadStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useNotificationsContext } from '@contexts/NotificationsContext'
-import { Button as AntButton } from 'antd'
+import { Button as AntButton, Input as AntInput } from 'antd'
 import { ChatDeleteConfirmation } from '@components/ChatDeleteConfirmation'
-import { Button, IconButton, MenuItem } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import { GfsImagePreview } from '@components/GfsImagePreview'
 import { MessageArtifactActions } from '@components/MessageArtifactActions'
@@ -233,27 +232,27 @@ function MessageAttachmentList({ attachments }: { attachments: ChatMessageAttach
             title={typeLabel}
           >
             {previewable ? (
-              <button
-                type="button"
+              <AntButton
+                htmlType="button"
                 className="message-attachment-preview-trigger"
                 onClick={() => setPreviewAttachmentId(attachment.id)}
                 title={typeLabel}
+                type="text"
               >
                 {chipBody}
-              </button>
+              </AntButton>
             ) : (
               chipBody
             )}
             {downloadable ? (
-              <Button
+              <AntButton
                 className="message-attachment-download-button"
-                color="neutral"
                 onClick={() => downloadResponseFileAttachment(attachment)}
-                size="xs"
-                variant="text"
+                size="small"
+                type="text"
               >
                 Download
-              </Button>
+              </AntButton>
             ) : null}
           </span>
         )
@@ -735,15 +734,15 @@ export function ChatThread({
     >
       {activeChatId && hasOlderMessages && (
         <div className="chat-history-page-control">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
+          <AntButton
+            htmlType="button"
+            type="default"
+            size="small"
             disabled={olderMessagesLoading}
             onClick={() => void handleLoadOlderMessages()}
           >
             {olderMessagesLoading ? 'Loading older messages…' : 'Load older messages'}
-          </Button>
+          </AntButton>
         </div>
       )}
       {activeChatId &&
@@ -934,25 +933,23 @@ export function ChatThread({
                                 )}
                               </div>
                               {resendSource ? (
-                                <IconButton
+                                <AntButton
                                   className="message-resend-button message-copy-button message-copy-button--inline"
                                   onClick={() => handleResendMessage(resendSource)}
                                   aria-label={
                                     message.role === 'user' ? 'Resend message' : 'Resend prompt'
                                   }
-                                  label={
-                                    message.role === 'user' ? 'Resend message' : 'Resend prompt'
-                                  }
-                                  size="xs"
-                                  variant="ghost"
+                                  shape="circle"
+                                  size="small"
+                                  type="text"
                                 >
                                   <svg viewBox="0 0 24 24" aria-hidden="true">
                                     <path fill="none" d="M0 0h24v24H0V0z" />
                                     <path d="M2.01 21 23 12 2.01 3 2 10l15 2-15 2z" />
                                   </svg>
-                                </IconButton>
+                                </AntButton>
                               ) : null}
-                              <IconButton
+                              <AntButton
                                 className={`message-copy-button message-copy-button--inline${
                                   copiedMessageKey === message.messageKey ? ' copied' : ''
                                 }`}
@@ -962,11 +959,9 @@ export function ChatThread({
                                 aria-label={
                                   copiedMessageKey === message.messageKey ? 'Copied' : 'Copy text'
                                 }
-                                label={
-                                  copiedMessageKey === message.messageKey ? 'Copied' : 'Copy text'
-                                }
-                                size="xs"
-                                variant="ghost"
+                                shape="circle"
+                                size="small"
+                                type="text"
                               >
                                 <svg viewBox="0 0 24 24" aria-hidden="true">
                                   <path fill="none" d="M0 0h24v24H0V0z" />
@@ -975,7 +970,7 @@ export function ChatThread({
                                 {copiedMessageKey === message.messageKey && (
                                   <span className="copy-tooltip">Copied!</span>
                                 )}
-                              </IconButton>
+                              </AntButton>
                             </footer>
                           )}
                         </article>
@@ -1072,8 +1067,10 @@ export function ChatThread({
                         )}
                       </span>
                       {isRenaming ? (
-                        <input
-                          ref={rename.inputRef}
+                        <AntInput
+                          ref={input => {
+                            rename.inputRef.current = input?.input ?? null
+                          }}
                           className="agent-dedicated-session-rename-input"
                           aria-label="Rename session"
                           value={rename.value}
@@ -1083,18 +1080,16 @@ export function ChatThread({
                           maxLength={100}
                         />
                       ) : (
-                        <Button
-                          align="start"
+                        <AntButton
                           block
                           className="agent-dedicated-session-title-btn"
-                          color="transparent"
                           onClick={() => onSelectChat(chat.id)}
-                          size="sm"
+                          size="small"
                           title={chat.title}
-                          variant="text"
+                          type="text"
                         >
                           <span className="agent-dedicated-session-title">{chat.title}</span>
-                        </Button>
+                        </AntButton>
                       )}
                     </span>
                     <span className="agent-dedicated-session-side">
@@ -1174,37 +1169,26 @@ export function ChatThread({
                   {sortedChats.length} {sortedChats.length === 1 ? 'session' : 'sessions'}
                 </span>
                 {hasMoreSessions && !showAllSessions && (
-                  <Button
-                    color="neutral"
-                    onClick={() => setShowAllSessions(true)}
-                    size="xs"
-                    variant="text"
-                  >
+                  <AntButton onClick={() => setShowAllSessions(true)} size="small" type="text">
                     Show more
-                  </Button>
+                  </AntButton>
                 )}
                 {showAllSessions && sortedChats.length > SESSION_PREVIEW_LIMIT && (
-                  <Button
-                    color="neutral"
-                    onClick={() => setShowAllSessions(false)}
-                    size="xs"
-                    variant="text"
-                  >
+                  <AntButton onClick={() => setShowAllSessions(false)} size="small" type="text">
                     Show less
-                  </Button>
+                  </AntButton>
                 )}
                 {showAllSessions && chatListHasMoreRemoteSessions && loadMoreChatSessions && (
-                  <Button
-                    color="neutral"
+                  <AntButton
                     disabled={chatListMoreLoading}
                     onClick={() => {
                       void loadMoreChatSessions()
                     }}
-                    size="xs"
-                    variant="text"
+                    size="small"
+                    type="text"
                   >
                     {chatListMoreLoading ? 'Loading…' : 'Load more'}
-                  </Button>
+                  </AntButton>
                 )}
               </div>
             </div>

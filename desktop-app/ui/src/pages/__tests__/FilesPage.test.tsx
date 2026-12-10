@@ -504,7 +504,7 @@ describe('FilesPage', () => {
     renderFilesPage()
 
     const notice = screen.getByText(/Automatic EvenDrive discovery is not available/i)
-    expect(notice.closest('.status-banner')?.className).toContain('tone-info')
+    expect(notice.closest('.ant-alert')?.className).toContain('ant-alert-info')
     expect(screen.queryByText(/window\.clerum/i)).toBeNull()
     expect(screen.queryByText(/listAccessible is not a function/i)).toBeNull()
     expect(screen.getByText('No shared files yet')).toBeTruthy()
@@ -1445,7 +1445,7 @@ describe('FilesPage', () => {
     const newFolderDialog = screen.getByRole('dialog', { name: 'New folder' })
     const createFolderForm = screen.getByRole('form', { name: 'Create folder' })
     expect(within(newFolderDialog).getByRole('heading', { name: 'New folder' })).toBeTruthy()
-    expect(newFolderDialog.classList.contains('da-gfs-new-folder-dialog')).toBe(true)
+    expect(newFolderDialog.querySelector('.da-gfs-new-folder-dialog')).not.toBeNull()
     expect(within(newFolderDialog).queryByText('People with access')).toBeNull()
     expect(createFolderForm.querySelector('.da-gfs-new-folder-dialog__actions')).not.toBeNull()
     fireEvent.click(within(createFolderForm).getByRole('button', { name: 'Cancel' }))
@@ -2881,7 +2881,9 @@ describe('FilesPage', () => {
     expect(within(row).queryByText(/Inherited from/)).toBeNull()
     // Effective role is the strongest across direct and inherited sources.
     expect(
-      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(row)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
   })
 
@@ -2932,7 +2934,9 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
     expect(within(row).getByText('Test Two')).toBeTruthy()
     expect(
-      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(row)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
   })
 
@@ -2959,15 +2963,18 @@ describe('FilesPage', () => {
     // Hovering the banner (info icon or text) explains the notice in plain language.
     const boundaryBanner = within(manageDialog)
       .getByText('There may be access from parent folders you cannot see.')
-      .closest('.status-banner')
-    expect(boundaryBanner?.getAttribute('title')).toBe(
+      .closest('.ant-alert')
+    await userEvent.setup().hover(boundaryBanner!)
+    expect((await screen.findByRole('tooltip')).textContent).toContain(
       'Some folders above this one are not visible to you. People may still have access through them, but we cannot show who.'
     )
     // A boundary is not a load failure — the failure copy must not appear.
     expect(within(manageDialog).queryByText(/could not be loaded/)).toBeNull()
     // Known authorized sources stay editable (no blanket partial read-only).
     expect(
-      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(row)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
   })
 
@@ -3052,7 +3059,11 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3083,7 +3094,11 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3101,12 +3116,18 @@ describe('FilesPage', () => {
     expect(screen.queryByRole('alertdialog')).toBeNull()
     expect(parentGrant).not.toHaveBeenCalled()
     expect(
-      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(row)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
 
     // Confirm applies the new role to the parent folder grant first…
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3214,11 +3235,17 @@ describe('FilesPage', () => {
     expect(within(manageDialog).queryByTestId('gfs-access-row-share-file-share-1')).toBeNull()
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
     expect(
-      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(row)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
 
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3247,9 +3274,9 @@ describe('FilesPage', () => {
     // The merged row truthfully stays Editor: the surviving direct share
     // still grants it.
     expect(
-      within(screen.getByTestId('gfs-access-row-inherited-user:user-2')).getByRole('button', {
-        name: 'Access role for Test Two',
-      }).textContent
+      within(screen.getByTestId('gfs-access-row-inherited-user:user-2'))
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
     expect(pushToast).toHaveBeenCalledWith(
       'Changed grant access to Read-only on Team folder. Sharing entries on report.txt still grant Editor access.',
@@ -3302,7 +3329,11 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3326,9 +3357,9 @@ describe('FilesPage', () => {
     expect(revokeShare).not.toHaveBeenCalled()
     // The merged row truthfully stays Editor.
     expect(
-      within(screen.getByTestId('gfs-access-row-inherited-user:user-2')).getByRole('button', {
-        name: 'Access role for Test Two',
-      }).textContent
+      within(screen.getByTestId('gfs-access-row-inherited-user:user-2'))
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
   })
 
@@ -3364,7 +3395,11 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3438,7 +3473,11 @@ describe('FilesPage', () => {
     const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3498,7 +3537,11 @@ describe('FilesPage', () => {
 
     // Editor needs write on the parent; this folder cannot grant it.
     await act(async () => {
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
     })
     await act(async () => {
       fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
@@ -3514,7 +3557,9 @@ describe('FilesPage', () => {
     expect(parentGrant).not.toHaveBeenCalled()
     // The dropdown reverts to the server-backed role.
     expect(
-      within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(row)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Read')
   })
 
@@ -3695,7 +3740,11 @@ describe('FilesPage', () => {
 
       const row = await openMultiSourceRow([CAMPAIGNS, MARKETING], pushToast)
       await act(async () => {
-        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+        fireEvent.mouseDown(
+          within(row)
+            .getByRole('combobox', { name: 'Access role for Test Two' })
+            .closest('.ant-select')!
+        )
       })
       await act(async () => {
         fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3736,7 +3785,11 @@ describe('FilesPage', () => {
 
       const row = await openMultiSourceRow([readCampaigns, readMarketing])
       await act(async () => {
-        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+        fireEvent.mouseDown(
+          within(row)
+            .getByRole('combobox', { name: 'Access role for Test Two' })
+            .closest('.ant-select')!
+        )
       })
       await act(async () => {
         fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
@@ -3813,11 +3866,17 @@ describe('FilesPage', () => {
       const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
       // The merged row displays the strongest role across sources.
       expect(
-        within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!.textContent
       ).toContain('Editor')
 
       await act(async () => {
-        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+        fireEvent.mouseDown(
+          within(row)
+            .getByRole('combobox', { name: 'Access role for Test Two' })
+            .closest('.ant-select')!
+        )
       })
       await act(async () => {
         fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
@@ -3830,7 +3889,9 @@ describe('FilesPage', () => {
       expect(parentGrant).not.toHaveBeenCalled()
       await waitFor(() =>
         expect(
-          within(row).getByRole('button', { name: 'Access role for Test Two' }).textContent
+          within(row)
+            .getByRole('combobox', { name: 'Access role for Test Two' })
+            .closest('.ant-select')!.textContent
         ).toContain('Editor')
       )
     })
@@ -3916,7 +3977,11 @@ describe('FilesPage', () => {
       const row = await within(manageDialog).findByTestId('gfs-access-row-inherited-user:user-2')
 
       await act(async () => {
-        fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+        fireEvent.mouseDown(
+          within(row)
+            .getByRole('combobox', { name: 'Access role for Test Two' })
+            .closest('.ant-select')!
+        )
       })
       await act(async () => {
         fireEvent.click(screen.getByRole('option', { name: 'Read' }))
@@ -3945,9 +4010,9 @@ describe('FilesPage', () => {
       // The observable merged row truthfully stays Editor: the kept direct
       // grant still grants it.
       expect(
-        within(screen.getByTestId('gfs-access-row-inherited-user:user-2')).getByRole('button', {
-          name: 'Access role for Test Two',
-        }).textContent
+        within(screen.getByTestId('gfs-access-row-inherited-user:user-2'))
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!.textContent
       ).toContain('Editor')
       await waitFor(() =>
         expect(pushToast).toHaveBeenCalledWith(
@@ -4269,7 +4334,12 @@ describe('FilesPage', () => {
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
-    fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+    fireEvent.mouseDown(
+      await screen
+        .findByRole('combobox', { name: 'Access role for chatllm' })
+        .then(select => select.closest('.ant-select')!)
+    )
+    fireEvent.mouseDown(screen.getByRole('option', { name: 'Editor' }))
     fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
 
     await waitFor(() =>
@@ -4342,7 +4412,11 @@ describe('FilesPage', () => {
 
     renderFilesPage(pushToast)
     await openManageDialog('Team folder')
-    fireEvent.click(await screen.findByRole('button', { name: 'Access role for chatllm' }))
+    fireEvent.mouseDown(
+      await screen
+        .findByRole('combobox', { name: 'Access role for chatllm' })
+        .then(select => select.closest('.ant-select')!)
+    )
     fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
 
     await waitFor(() =>
@@ -6546,9 +6620,7 @@ describe('FilesPage', () => {
     const sessionLostSurfaces = await screen.findAllByText(
       'Your session ended. Sign in again to continue moving files.'
     )
-    expect(sessionLostSurfaces.some(element => element.closest('.status-banner') !== null)).toBe(
-      true
-    )
+    expect(sessionLostSurfaces.some(element => element.closest('.ant-alert') !== null)).toBe(true)
     expect(pushToast).not.toHaveBeenCalled()
     expect(moveResource).not.toHaveBeenCalled()
   })

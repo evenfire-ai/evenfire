@@ -4,8 +4,7 @@ import type {
   MouseEvent as ReactMouseEvent,
   ReactNode,
 } from 'react'
-import { createPortal } from 'react-dom'
-import { Button as AntButton } from 'antd'
+import { Button as AntButton, Dropdown as AntDropdown } from 'antd'
 import {
   IconChevronRight,
   IconContexts,
@@ -159,7 +158,7 @@ export function GfsResourceMenu({
   const panelRef = useRef<HTMLDivElement | null>(null)
   const submenuRef = useRef<HTMLDivElement | null>(null)
   const shareTriggerRef = useRef<HTMLButtonElement | null>(null)
-  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const triggerRef = useRef<HTMLElement | null>(null)
   const replaceInputRef = useRef<HTMLInputElement | null>(null)
   const returnFocusRef = useRef<HTMLElement | null>(null)
   // Whether a pointer move over Share may open its submenu. It starts disarmed
@@ -183,6 +182,14 @@ export function GfsResourceMenu({
   const onOpenChangeRef = useRef(onOpenChange)
   const onDismissRef = useRef(onDismiss)
   const prevOpenRef = useRef(false)
+  const dismissalReportedRef = useRef(!anchorMode)
+  const focusAfterCloseRef = useRef(false)
+  const wasOpenForFocusRef = useRef(open)
+  const [panelNode, setPanelNode] = useState<HTMLDivElement | null>(null)
+  const setPanelElement = useCallback((node: HTMLDivElement | null) => {
+    panelRef.current = node
+    setPanelNode(node)
+  }, [])
 
   useEffect(() => {
     onOpenChangeRef.current = onOpenChange
@@ -195,12 +202,15 @@ export function GfsResourceMenu({
   // user-driven dismissal instead.
   const dismissMenu = useCallback(() => {
     closeMenu()
+    if (dismissalReportedRef.current) return
+    dismissalReportedRef.current = true
     onDismissRef.current?.()
   }, [closeMenu])
 
   useEffect(() => {
     if (prevOpenRef.current === open) return
     prevOpenRef.current = open
+    if (open) dismissalReportedRef.current = false
     onOpenChangeRef.current?.(open)
   }, [open])
 
@@ -267,13 +277,13 @@ export function GfsResourceMenu({
     const drive = trigger?.closest<HTMLElement>('.da-gfs-drive')
     if (trigger) resizeObserver?.observe(trigger)
     if (drive) resizeObserver?.observe(drive)
-    if (panelRef.current) resizeObserver?.observe(panelRef.current)
+    if (panelNode) resizeObserver?.observe(panelNode)
     return () => {
       window.removeEventListener('resize', positionPanel)
       window.removeEventListener('scroll', positionPanel, true)
       resizeObserver?.disconnect()
     }
-  }, [open, positionPanel])
+  }, [open, panelNode, positionPanel])
 
   const positionSubmenu = useCallback(() => {
     const trigger = shareTriggerRef.current
@@ -306,7 +316,7 @@ export function GfsResourceMenu({
     const drive = trigger?.closest<HTMLElement>('.da-gfs-drive')
     if (trigger) resizeObserver?.observe(trigger)
     if (drive) resizeObserver?.observe(drive)
-    if (panelRef.current) resizeObserver?.observe(panelRef.current)
+    if (panelNode) resizeObserver?.observe(panelNode)
     if (shareTriggerRef.current) resizeObserver?.observe(shareTriggerRef.current)
     if (submenuRef.current) resizeObserver?.observe(submenuRef.current)
     return () => {
@@ -314,7 +324,7 @@ export function GfsResourceMenu({
       window.removeEventListener('scroll', positionSubmenu, true)
       resizeObserver?.disconnect()
     }
-  }, [panelPosition, positionSubmenu, shareOpen])
+  }, [panelNode, panelPosition, positionSubmenu, shareOpen])
 
   useEffect(() => {
     if (!open || !anchorMode) return
@@ -325,18 +335,36 @@ export function GfsResourceMenu({
     returnFocusRef.current = focused instanceof HTMLElement ? focused : null
   }, [anchorMode, open])
 
+  useLayoutEffect(() => {
+    if (!open && wasOpenForFocusRef.current && focusAfterCloseRef.current) {
+      focusAfterCloseRef.current = false
+      if (anchorMode) returnFocusRef.current?.focus()
+      else {
+        const trigger = Array.from(
+          document.querySelectorAll<HTMLButtonElement>('button[aria-haspopup="menu"]')
+        ).find(button => button.getAttribute('aria-label') === `Options for ${resourceName}`)
+        ;(trigger ?? triggerRef.current)?.focus()
+      }
+    }
+    wasOpenForFocusRef.current = open
+  }, [anchorMode, open, resourceName])
+
   /** One Escape closes one level: the Share flyout first, then the menu. */
   const dismissOneLevel = useCallback(
     (event: KeyboardEvent) => {
       if (shareOpen) {
         event.preventDefault()
+        event.stopPropagation()
         shareHoverArmedRef.current = false
         setShareOpen(false)
-        shareTriggerRef.current?.focus()
+        const shareTrigger = shareTriggerRef.current
+        window.setTimeout(() => shareTrigger?.focus(), 0)
         return
       }
+      focusAfterCloseRef.current = true
       dismissMenu()
-      ;(triggerRef.current ?? returnFocusRef.current)?.focus()
+      const returnTarget = anchorMode ? returnFocusRef.current : triggerRef.current
+      window.setTimeout(() => returnTarget?.focus(), 0)
     },
     [dismissMenu, shareOpen]
   )
@@ -405,6 +433,12 @@ export function GfsResourceMenu({
 
   const handleMenuKeyDown = (event: ReactKeyboardEvent<HTMLElement>) => {
     if (!open) return
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      event.stopPropagation()
+      dismissOneLevel(event.nativeEvent)
+      return
+    }
     if (event.key === 'ArrowRight' && event.target === shareTriggerRef.current) {
       event.preventDefault()
       setShareOpen(true)
@@ -560,40 +594,33 @@ export function GfsResourceMenu({
       ref={menuRef}
       onKeyDown={handleMenuKeyDown}
     >
-      {anchorMode ? null : (
-        <AntButton
-          className="da-gfs-resource-menu__trigger"
-          aria-label={`Options for ${resourceName}`}
-          aria-haspopup="menu"
-          aria-expanded={open}
-          htmlType="button"
-          icon={<IconMoreVertical />}
-          onClick={event => {
-            event.stopPropagation()
-            if (open) {
-              dismissMenu()
-            } else {
-              shareHoverArmedRef.current = false
-              setOpen(true)
-            }
-          }}
-          ref={triggerRef}
-          size="small"
-          type="text"
-        />
-      )}
-      {open
-        ? createPortal(
+      <AntDropdown
+        open={open}
+        trigger={anchorMode ? [] : ['click']}
+        placement={anchorMode ? 'bottomLeft' : 'bottomRight'}
+        getPopupContainer={() => document.body}
+        destroyOnHidden
+        transitionName=""
+        onOpenChange={nextOpen => {
+          if (nextOpen) {
+            shareHoverArmedRef.current = false
+            setOpen(true)
+          } else if (open) {
+            dismissMenu()
+          }
+        }}
+        popupRender={() =>
+          open ? (
             <Fragment>
               <div
                 className="da-gfs-resource-menu__panel"
-                ref={panelRef}
+                ref={setPanelElement}
                 role="menu"
                 aria-label={`Actions for ${resourceName}`}
                 style={
                   panelPosition
                     ? { left: panelPosition.left, top: panelPosition.top }
-                    : { left: 0, top: 0, visibility: 'hidden' }
+                    : { left: anchorX ?? 0, top: anchorY ?? 0 }
                 }
                 onKeyDown={handleMenuKeyDown}
                 onContextMenu={preventNativeContextMenu}
@@ -676,10 +703,41 @@ export function GfsResourceMenu({
                   ))}
                 </div>
               ) : null}
-            </Fragment>,
-            document.body
-          )
-        : null}
+            </Fragment>
+          ) : null
+        }
+      >
+        {anchorMode ? (
+          <span
+            aria-hidden="true"
+            ref={node => {
+              triggerRef.current = node
+            }}
+            style={{
+              position: 'fixed',
+              left: anchorX,
+              top: anchorY,
+              width: 1,
+              height: 1,
+            }}
+          />
+        ) : (
+          <AntButton
+            className="da-gfs-resource-menu__trigger"
+            aria-label={`Options for ${resourceName}`}
+            aria-haspopup="menu"
+            aria-expanded={open}
+            htmlType="button"
+            icon={<IconMoreVertical />}
+            onClick={event => event.stopPropagation()}
+            ref={node => {
+              triggerRef.current = node
+            }}
+            size="small"
+            type="text"
+          />
+        )}
+      </AntDropdown>
       {menuActions?.some(action => action.id === 'replace') ||
       (actions === undefined && onReplace) ? (
         <input

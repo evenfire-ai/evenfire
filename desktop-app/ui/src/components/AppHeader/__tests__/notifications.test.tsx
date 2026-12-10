@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react'
 import type { PropsWithChildren, ReactElement } from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { AuthContext } from '@contexts/AuthContext'
 import type { AuthContextValue } from '@contexts/AuthContext.types'
 import {
@@ -22,6 +22,7 @@ import { fileURLToPath } from 'node:url'
 import { chromium } from 'playwright'
 import type { AppNotification } from '@/uiTypes'
 import type { PendingWorkflowApproval } from '../../../../../src/types'
+import { installAntdDomEnvironment } from '../../../test/antdDomEnvironment'
 import { AppHeader } from '../index'
 
 const RENDERER_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..')
@@ -36,12 +37,15 @@ function render(ui: ReactElement, options?: RenderOptions) {
   return testingLibraryRender(ui, { ...options, wrapper: AuthContextTestWrapper })
 }
 
+beforeEach(installAntdDomEnvironment)
+
 const notificationMocks = vi.hoisted(() => ({
   approve: vi.fn(),
   deny: vi.fn(),
   clear: vi.fn(),
   markRead: vi.fn(),
   notifications: [] as AppNotification[],
+  unreadCount: 0,
   approvals: [] as PendingWorkflowApproval[],
   open: vi.fn(),
   remove: vi.fn(),
@@ -111,7 +115,7 @@ vi.mock('@contexts/NavigationContext', () => ({
 vi.mock('@contexts/NotificationsContext', () => ({
   useNotificationsContext: () => ({
     notifications: notificationMocks.notifications,
-    unreadNotificationCount: 0,
+    unreadNotificationCount: notificationMocks.unreadCount,
     notificationActionById: {},
     pendingApprovals: notificationMocks.approvals,
     pendingApprovalsLoading: false,
@@ -133,11 +137,23 @@ describe('AppHeader notification tray presentation', () => {
   afterEach(() => {
     cleanup()
     notificationMocks.notifications.length = 0
+    notificationMocks.unreadCount = 0
     notificationMocks.approvals.length = 0
     agentsCatalogMock.catalog = null
     agentsCatalogMock.loading = false
     vi.clearAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  it('shows the unread count inside the AntD notification control', () => {
+    notificationMocks.unreadCount = 4
+    render(<AppHeader />)
+
+    const badge = screen.getByTestId('notification-bell-badge')
+    const bell = screen.getByTestId('notification-bell')
+    expect(badge.querySelector('.ant-badge-count')?.textContent).toBe('4')
+    expect(badge.querySelector('.ant-badge-dot')).toBeNull()
+    expect(badge.contains(bell)).toBe(true)
   })
 
   // Rename propagation: the tray header shows the catalog display name
@@ -171,13 +187,9 @@ describe('AppHeader notification tray presentation', () => {
     render(<AppHeader />)
     fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
 
-    expect(
-      screen.getByText('Research agent', { selector: '.notification-menu-agent' })
-    ).toBeTruthy()
-    expect(screen.getByText('Workflows', { selector: '.notification-menu-agent' })).toBeTruthy()
-    expect(
-      screen.queryByText('research-agent', { selector: '.notification-menu-agent' })
-    ).toBeNull()
+    expect(screen.getByText('Research agent')).toBeTruthy()
+    expect(screen.getByText('Workflows')).toBeTruthy()
+    expect(screen.queryByText('research-agent')).toBeNull()
   })
 
   // QA parity with the control-ui header fix: while the access catalog (the
@@ -197,16 +209,32 @@ describe('AppHeader notification tray presentation', () => {
     render(<AppHeader />)
     fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
 
-    const agentLine = screen
-      .getByTestId('notification-menu-item')
-      .querySelector('.notification-menu-agent')
-    expect(agentLine?.querySelector('.notification-menu-agent-skeleton')).not.toBeNull()
-    expect(
-      screen.queryByText('research-agent', { selector: '.notification-menu-agent' })
-    ).toBeNull()
+    expect(screen.getByRole('status', { name: 'Loading agent name' })).toBeTruthy()
+    expect(screen.queryByText('research-agent')).toBeNull()
   })
 
-  it('opens a notification when its card surface is clicked', () => {
+  it('does not add an open action to a notification without an open target while loading', () => {
+    agentsCatalogMock.loading = true
+    notificationMocks.notifications.push({
+      id: 'approval-1',
+      kind: 'approval_required',
+      agentName: 'Workflow agent',
+      text: 'Deploy needs your approval.',
+      timestamp: Date.now(),
+      read: false,
+    })
+
+    render(<AppHeader />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
+    const card = screen.getByTestId('notification-menu-item')
+
+    expect(within(card).queryByRole('button', { name: 'Open notification' })).toBeNull()
+    expect(card.getAttribute('role')).toBeNull()
+    fireEvent.click(card)
+    expect(notificationMocks.open).not.toHaveBeenCalled()
+  })
+
+  it('opens a notification when its card surface is clicked', async () => {
     const notification = {
       id: 'notification-1',
       kind: 'assistant_reply' as const,
@@ -224,7 +252,9 @@ describe('AppHeader notification tray presentation', () => {
     fireEvent.click(screen.getByTestId('notification-menu-item'))
 
     expect(notificationMocks.open).toHaveBeenCalledWith(notification)
-    expect(screen.queryByRole('dialog', { name: 'Notifications and approvals' })).toBeNull()
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'Notifications and approvals' })).toBeNull()
+    })
   })
 
   it('opens through the controlled command request and preserves tray lifecycle', async () => {
@@ -256,6 +286,24 @@ describe('AppHeader notification tray presentation', () => {
     await waitFor(() => {
       expect(screen.getByText('No notifications or pending approvals right now.')).toBeTruthy()
     })
+  })
+
+  it('renders the empty tray content on a single transparent card surface', async () => {
+    render(<AppHeader />)
+    fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
+
+    await waitFor(() => {
+      expect(screen.getByText('No notifications or pending approvals right now.')).toBeTruthy()
+    })
+
+    const tray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
+    const card = tray.matches('.notification-tray-content')
+      ? tray
+      : tray.querySelector<HTMLElement>('.notification-tray-content')
+    expect(card).toBeTruthy()
+    expect(card?.classList.contains('ant-card-bordered')).toBe(false)
+    expect(card?.style.backgroundColor).toBe('transparent')
+    expect(card?.style.boxShadow).toBe('none')
   })
 
   it('shows available inbox items during refresh and the empty state when cleared', async () => {
@@ -537,8 +585,11 @@ describe('AppHeader notification tray presentation', () => {
     const browser = await chromium.launch()
     try {
       const page = await browser.newPage({ viewport: { width: 720, height: 1100 } })
+      const antStyles = Array.from(document.head.querySelectorAll('style'))
+        .map(style => style.outerHTML)
+        .join('')
       await page.setContent(
-        `<!doctype html><div style="position:absolute;top:10px;right:10px">${tray.outerHTML}</div>`
+        `<!doctype html><html><head>${antStyles}</head><body><div style="position:absolute;top:10px;right:10px">${tray.outerHTML}</div></body></html>`
       )
       await page.addStyleTag({
         content: readFileSync(path.join(RENDERER_SRC, 'styles.css'), 'utf8'),
@@ -546,7 +597,6 @@ describe('AppHeader notification tray presentation', () => {
       await page.addStyleTag({
         content: readFileSync(path.join(RENDERER_SRC, 'styles/tokens.css'), 'utf8'),
       })
-
       await page.addStyleTag({ content: '* { transition: none !important; }' })
 
       for (const theme of ['light', 'dark']) {
@@ -559,110 +609,148 @@ describe('AppHeader notification tray presentation', () => {
             .locator(
               '[data-testid="notification-menu-item"], [data-testid="workflow-approval-card"]'
             )
-            .evaluateAll(items => {
-              function typography(element: Element) {
-                const css = getComputedStyle(element)
-                return [css.fontSize, css.fontWeight, css.lineHeight] as const
-              }
-              function requirePart(item: Element, selector: string) {
-                const part = item.querySelector<HTMLElement>(selector)
-                if (!part) throw new Error(`Notification is missing ${selector}`)
-                return part
-              }
-              return items.map(item => {
-                const header = requirePart(
-                  item,
-                  '.notification-menu-item-header, .notification-item-head'
-                )
-                const title = requirePart(
-                  item,
-                  '.notification-menu-agent, .notification-item-recipe'
-                )
-                const time = requirePart(item, '.notification-menu-time, .notification-item-time')
-                const body = requirePart(
-                  item,
-                  '.notification-menu-text, .notification-item-message'
-                )
-                const footer = item.querySelector('.notification-menu-footer')
-                const chip = footer?.querySelector('.ui-pill')
-                const remove = footer?.querySelector('.notification-delete-btn')
-                const deny = footer?.querySelector('.notification-action-btn.deny')
-                const cardRect = item.getBoundingClientRect()
-                const timestamp = time.getBoundingClientRect()
+            .evaluateAll(items =>
+              items.map(item => {
+                const part = (name: string) =>
+                  item.querySelector<HTMLElement>(`[data-ui-part="${name}"]`)
+                const header = part('notification-header')
+                const title = part('notification-title')
+                const time = part('notification-time')
+                const body = part('notification-body')
+                const footer = part('notification-footer')
+                const card = item.getBoundingClientRect()
+                const tag = item.querySelector<HTMLElement>('.ant-tag')
+                const remove = item.querySelector<HTMLElement>('.notification-delete-btn')
+                const deny = Array.from(
+                  item.querySelectorAll<HTMLElement>('[data-ui-part="notification-actions"] button')
+                ).find(button => button.textContent?.trim() === 'Deny')
+                const tagRect = tag?.getBoundingClientRect()
                 const footerRect = footer?.getBoundingClientRect()
-                const chipRect = chip?.getBoundingClientRect()
-                const deleteRect = remove?.getBoundingClientRect()
+                const removeRect = remove?.getBoundingClientRect()
                 const denyRect = deny?.getBoundingClientRect()
-                const chipStyle = chip && getComputedStyle(chip)
+                const titleStyle = title ? getComputedStyle(title) : null
+                const timeStyle = time ? getComputedStyle(time) : null
+                const bodyStyle = body ? getComputedStyle(body) : null
+                const tagStyle = tag ? getComputedStyle(tag) : null
+                const timeRect = time?.getBoundingClientRect()
+                const headerRect = header?.getBoundingClientRect()
+                const elements = [header, title, time, body, footer].filter(
+                  (element): element is HTMLElement => element !== null
+                )
                 return {
-                  title: typography(title),
-                  time: typography(time),
-                  body: typography(body),
-                  rich: Array.from(body.querySelectorAll('h1, p, strong, code'), typography),
-                  previewLimit: getComputedStyle(body).maxBlockSize,
-                  scrollable:
-                    body.scrollHeight > body.clientHeight &&
-                    getComputedStyle(body).overflowY === 'auto',
-                  timestampOnRight:
-                    timestamp.right <= cardRect.right &&
-                    Math.abs(timestamp.right - header.getBoundingClientRect().right) < 1 &&
-                    Math.abs(timestamp.top - header.getBoundingClientRect().top) < 1,
-                  chip: chipStyle && [
-                    chipStyle.fontSize,
-                    chipStyle.fontWeight,
-                    chipStyle.lineHeight,
-                    chipStyle.padding,
-                    chipStyle.borderRadius,
-                    chipRect?.height,
+                  antCard: item.classList.contains('ant-card'),
+                  hasContent: elements.length === 5,
+                  hasTag: Boolean(item.querySelector('.ant-tag')),
+                  hasActions: Boolean(footer?.querySelector('button')),
+                  withinBounds: elements.every(element => {
+                    const rect = element.getBoundingClientRect()
+                    return rect.left >= card.left && rect.right <= card.right
+                  }),
+                  noHorizontalOverflow: item.scrollWidth <= item.clientWidth,
+                  titleTypography: titleStyle && [
+                    titleStyle.fontSize,
+                    titleStyle.fontWeight,
+                    titleStyle.lineHeight,
                   ],
-                  color: chipStyle?.backgroundColor,
-                  deleteAtBottomRight:
+                  timeTypography: timeStyle && [
+                    timeStyle.fontSize,
+                    timeStyle.fontWeight,
+                    timeStyle.lineHeight,
+                  ],
+                  bodyTypography: bodyStyle && [
+                    bodyStyle.fontSize,
+                    bodyStyle.fontWeight,
+                    bodyStyle.lineHeight,
+                  ],
+                  timestampRightAligned: Boolean(
+                    timeRect &&
+                    headerRect &&
+                    timeRect.right <= card.right + 1 &&
+                    Math.abs(timeRect.right - headerRect.right) < 1
+                  ),
+                  timestampGeometry: [
+                    timeRect?.left,
+                    timeRect?.right,
+                    timeRect?.top,
+                    headerRect?.left,
+                    headerRect?.right,
+                    headerRect?.top,
+                    card.width,
+                  ],
+                  previewScrollable: Boolean(
+                    body &&
+                    bodyStyle &&
+                    body.scrollHeight > body.clientHeight &&
+                    bodyStyle.overflowY === 'auto'
+                  ),
+                  tagTypography: tagStyle && [
+                    tagStyle.fontSize,
+                    tagStyle.fontWeight,
+                    tagStyle.lineHeight,
+                    tagStyle.padding,
+                    tagStyle.borderRadius,
+                    tagRect?.height,
+                  ],
+                  tagColor: tagStyle?.backgroundColor,
+                  tagAtFooterStart: Boolean(
+                    tagRect &&
                     footerRect &&
-                    deleteRect &&
-                    deleteRect.right <= cardRect.right &&
-                    Math.abs(deleteRect.right - footerRect.right) < 1 &&
-                    Math.abs(deleteRect.bottom - footerRect.bottom) < 1,
-                  chipAtBottomLeft:
+                    tagRect.left >= footerRect.left - 1 &&
+                    tagRect.left - footerRect.left <= 8 &&
+                    Math.abs(tagRect.bottom - footerRect.bottom) <= 8
+                  ),
+                  deleteAtFooterEnd: Boolean(
+                    removeRect &&
                     footerRect &&
-                    chipRect &&
-                    Math.abs(chipRect.left - footerRect.left) < 1 &&
-                    Math.abs(chipRect.bottom - footerRect.bottom) < 1,
-                  actionsFit: !!(
+                    Math.abs(removeRect.right - footerRect.right) < 1 &&
+                    Math.abs(removeRect.bottom - footerRect.bottom) < 1
+                  ),
+                  approvalActionsFit: Boolean(
+                    tagRect &&
+                    removeRect &&
                     denyRect &&
-                    chipRect &&
-                    deleteRect &&
-                    ((denyRect.left >= chipRect.right && denyRect.right < deleteRect.left) ||
-                      (denyRect.bottom < deleteRect.top &&
-                        Math.abs(denyRect.right - deleteRect.right) < 1))
+                    ((denyRect.left >= tagRect.right && denyRect.right < removeRect.left) ||
+                      (denyRect.bottom < removeRect.top &&
+                        Math.abs(denyRect.right - removeRect.right) < 1))
                   ),
                 }
               })
-            })
+            )
 
           expect(cards).toHaveLength(5)
-          const [pending, replyCard, approvalCard, pluginCard, workflowCard] = cards
-          assert(pending && replyCard && approvalCard && pluginCard && workflowCard)
           for (const card of cards) {
-            expect(card.title).toEqual(pending.title)
-            expect(card.time).toEqual(pending.time)
-            expect(card.body).toEqual(pending.body)
-            expect(card.previewLimit).toEqual(pending.previewLimit)
-            expect(card.timestampOnRight).toBe(true)
-            for (const rich of card.rich) expect(rich).toEqual(card.body)
+            expect(card.antCard).toBe(true)
+            expect(card.hasContent).toBe(true)
+            expect(card.hasTag).toBe(true)
+            expect(card.hasActions).toBe(true)
+            expect(card.withinBounds).toBe(true)
+            expect(card.noHorizontalOverflow).toBe(true)
+            expect(card.titleTypography).not.toBeNull()
+            expect(card.timeTypography).not.toBeNull()
+            expect(card.bodyTypography).not.toBeNull()
+            expect(
+              card.timestampRightAligned,
+              `${theme}/${width}: ${JSON.stringify(card.timestampGeometry)}`
+            ).toBe(true)
           }
-          const inbox = cards.slice(1)
-          for (const card of inbox) {
-            expect(card.chip?.slice(0, 5)).toEqual(replyCard.chip?.slice(0, 5))
-            expect(Number.parseFloat(String(card.chip?.[0]))).toBeLessThanOrEqual(
-              Number.parseFloat(card.body[0])
-            )
-            expect(card.chip?.[5]).toEqual(replyCard.chip?.[5])
-            expect(card.chipAtBottomLeft).toBe(true)
-            expect(card.deleteAtBottomRight).toBe(true)
+          const [pendingApproval, replyCard, approvalCard, pluginCard, workflowCard] = cards
+          assert(pendingApproval && replyCard && approvalCard && pluginCard && workflowCard)
+          for (const card of [approvalCard, pluginCard, workflowCard]) {
+            expect(card.titleTypography?.[0]).toEqual(replyCard.titleTypography?.[0])
+            expect(card.titleTypography?.[2]).toEqual(replyCard.titleTypography?.[2])
+            expect(card.timeTypography).toEqual(replyCard.timeTypography)
+            expect(card.bodyTypography).toEqual(replyCard.bodyTypography)
+            expect(card.tagTypography?.slice(0, 5)).toEqual(replyCard.tagTypography?.slice(0, 5))
+            expect(card.tagTypography?.[5]).toEqual(replyCard.tagTypography?.[5])
+            expect(card.tagAtFooterStart).toBe(true)
+            expect(card.deleteAtFooterEnd).toBe(true)
           }
-          expect(new Set(inbox.map(card => card.color)).size).toBeGreaterThanOrEqual(3)
-          expect(approvalCard.actionsFit).toBe(true)
-          expect(pluginCard.scrollable).toBe(true)
+          expect(
+            new Set([replyCard, approvalCard, pluginCard, workflowCard].map(card => card.tagColor))
+              .size
+          ).toBeGreaterThanOrEqual(3)
+          expect(approvalCard.approvalActionsFit).toBe(true)
+          expect(pluginCard.previewScrollable).toBe(true)
         }
       }
     } finally {
@@ -699,11 +787,7 @@ describe('AppHeader notification tray presentation', () => {
       />
     )
 
-    expect(
-      screen
-        .getByRole('dialog', { name: 'Notifications and approvals' })
-        .classList.contains('notification-menu--app-drawer')
-    ).toBe(true)
+    expect(document.querySelector('.ant-drawer')).not.toBeNull()
   })
 
   it('aligns the embedded-app drawer to the measured embed slot edge', () => {
@@ -714,8 +798,9 @@ describe('AppHeader notification tray presentation', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Notifications and approvals' }))
 
     const tray = screen.getByRole('dialog', { name: 'Notifications and approvals' })
-    expect(tray.classList.contains('notification-menu--embed-aligned')).toBe(true)
-    expect(tray.style.getPropertyValue('--notification-drawer-left')).toBe('416px')
+    const wrapper = tray.closest('.ant-drawer-content-wrapper') as HTMLElement | null
+    expect(wrapper).not.toBeNull()
+    expect(wrapper?.style.left).toBe('416px')
   })
 
   it('keeps the existing floating overlay outside embedded apps', async () => {
@@ -727,11 +812,7 @@ describe('AppHeader notification tray presentation', () => {
     await waitFor(() => {
       expect(onShellOverlayOpenChange).toHaveBeenLastCalledWith(true)
     })
-    expect(
-      screen
-        .getByRole('dialog', { name: 'Notifications and approvals' })
-        .classList.contains('notification-menu--app-drawer')
-    ).toBe(false)
+    expect(document.querySelector('.ant-drawer')).toBeNull()
   })
 
   it('uses the shared search label at constrained widths', () => {

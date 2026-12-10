@@ -5,12 +5,11 @@ import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
 import { useMcpRuntimeContext } from '@contexts/McpRuntimeContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
 import { useTabReferenceSuggestionContext } from '@contexts/TabReferenceSuggestionContext'
-import { Button as AntButton, Flex, Menu, Tag, theme as antdTheme } from 'antd'
+import { Button as AntButton, Input as AntInput, Flex, Menu, Tag, theme as antdTheme } from 'antd'
 import {
   FILE_REFERENCE_MAX_COUNT,
   LOCATION_REFERENCE_MAX_COUNT,
 } from '@clerum/gfs-interaction-policy'
-import { Button, IconButton } from '@components/Common'
 import { GfsFileIcon } from '@components/GfsFileIcon'
 import {
   IconAttachFile,
@@ -1009,9 +1008,11 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
         onDrop={handleComposerDrop}
       >
         <div className="composer-textarea-viewport">
-          <textarea
+          <AntInput.TextArea
             key={activeChatId ?? 'no-chat'}
-            ref={composerInputRef}
+            ref={input => {
+              composerInputRef.current = input?.resizableTextArea?.textArea ?? null
+            }}
             data-testid="chat-input"
             aria-label="Agent message composer"
             value={draft}
@@ -1277,16 +1278,16 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                         <span className="composer-attachment-chip-body">
                           <strong>{attachment.label}</strong>
                         </span>
-                        <IconButton
+                        <AntButton
                           className="composer-attachment-remove"
                           onClick={() => onRemoveComposerReferenceAttachment(attachment.id)}
                           aria-label={`Remove ${attachment.label}`}
-                          label={`Remove ${attachment.label}`}
-                          size="xs"
-                          variant="ghost"
+                          size="small"
+                          type="text"
+                          shape="circle"
                         >
                           <IconClose />
-                        </IconButton>
+                        </AntButton>
                       </span>
                     )
                   }
@@ -1313,16 +1314,16 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                             <strong>{attachment.filename}</strong>
                             <span className="composer-attachment-chip-meta">{meta}</span>
                           </span>
-                          <IconButton
+                          <AntButton
                             className="composer-attachment-remove"
                             onClick={() => onRemoveComposerFileAttachment(attachment.id)}
                             aria-label={`Remove ${attachment.filename}`}
-                            label={`Remove ${attachment.filename}`}
-                            size="xs"
-                            variant="ghost"
+                            size="small"
+                            type="text"
+                            shape="circle"
                           >
                             <IconClose />
-                          </IconButton>
+                          </AntButton>
                         </Flex>
                       </Tag>
                     )
@@ -1331,11 +1332,12 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                   const tooltip = getComposerImageTooltip(attachment)
                   return (
                     <span key={item.id} className="composer-attachment-chip" title={tooltip}>
-                      <button
-                        type="button"
+                      <AntButton
+                        htmlType="button"
                         className="composer-attachment-preview-trigger"
                         onClick={() => setPreviewAttachmentId(attachment.id)}
                         title={tooltip}
+                        type="text"
                       >
                         <span
                           className="composer-reference-icon composer-reference-icon--uploaded-image"
@@ -1346,39 +1348,41 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                         <span className="composer-attachment-chip-body">
                           <strong>{attachment.name}</strong>
                         </span>
-                      </button>
-                      <IconButton
+                      </AntButton>
+                      <AntButton
                         className="composer-attachment-remove"
                         onClick={() => onRemoveComposerImageAttachment(attachment.id)}
                         aria-label={`Remove ${attachment.name}`}
-                        label={`Remove ${attachment.name}`}
-                        size="xs"
-                        variant="ghost"
+                        size="small"
+                        type="text"
+                        shape="circle"
                       >
                         <IconClose />
-                      </IconButton>
+                      </AntButton>
                     </span>
                   )
                 })}
-                <button
-                  type="button"
+                <AntButton
+                  htmlType="button"
                   className="composer-attachments-clear"
                   onClick={onClearComposerAttachments}
                   aria-label="Clear all attachments"
+                  type="text"
                 >
                   Clear all
-                </button>
+                </AntButton>
               </span>
             ) : null}
             {shownSuggestion ? (
               <span className="composer-suggested-reference">
-                <button
-                  type="button"
+                <AntButton
+                  htmlType="button"
                   className="composer-suggested-reference-chip"
                   aria-label={`Reference ${shownSuggestion.label} in this message`}
                   aria-describedby={suggestionBlockedReason ? suggestionReasonId : undefined}
                   title={suggestionBlockedReason ?? shownSuggestion.label}
                   disabled={suggestionBlockedReason !== null}
+                  type="text"
                   onClick={() => {
                     // The chip unmounts once the file is attached; focus moves
                     // first so it does not fall back to the document body.
@@ -1393,7 +1397,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                   <span className="composer-suggested-reference-label">
                     {shownSuggestion.label}
                   </span>
-                </button>
+                </AntButton>
                 {suggestionBlockedReason ? (
                   <span
                     id={suggestionReasonId}
@@ -1423,7 +1427,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                 <ApprovalModePicker agentRef={selectedAgent} chatId={activeChatId ?? ''} />
               </>
             )}
-            <IconButton
+            <AntButton
               data-testid="send-button"
               className="composer-send-button composer-send-button-compact composer-send-icon-btn"
               onClick={handleSend}
@@ -1439,11 +1443,10 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
               }
               aria-label={agentSending ? 'Sending message' : 'Send message'}
               aria-describedby={imagesBlockedForSend ? imageNoticeId : undefined}
-              label={agentSending ? 'Sending message' : 'Send message'}
-              color="primary"
-              size="sm"
+              type="primary"
+              size="small"
+              shape="circle"
               title={agentSending ? 'Sending...' : 'Send message'}
-              variant="solid"
             >
               {agentSending ? (
                 <span className="composer-send-spinner" aria-hidden="true" />
@@ -1453,7 +1456,7 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                   <path d="M6.7 8.3 10 5l3.3 3.3" />
                 </svg>
               )}
-            </IconButton>
+            </AntButton>
           </span>
         </div>
       </div>
@@ -1496,15 +1499,14 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
                 delivered yet.
               </p>
               <div className="action-row">
-                <Button
-                  color="neutral"
+                <AntButton
                   onClick={onRetryFailedSend}
                   disabled={agentSending}
-                  size="xs"
-                  variant="ghost"
+                  size="small"
+                  type="text"
                 >
                   Retry last send
-                </Button>
+                </AntButton>
               </div>
             </div>
           ) : (
@@ -1519,15 +1521,14 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
               <div className="action-row">
                 {/* A message answered without its documents is never resent. */}
                 {failedAgentSend && !failedAgentSend.answeredWithoutFiles && (
-                  <Button
-                    color="neutral"
+                  <AntButton
                     onClick={onRetryFailedSend}
                     disabled={agentSending}
-                    size="xs"
-                    variant="ghost"
+                    size="small"
+                    type="text"
                   >
                     Retry last send
-                  </Button>
+                  </AntButton>
                 )}
               </div>
             </div>
@@ -1537,17 +1538,22 @@ export function ComposerPanel({ inline = false, agentSelector }: ComposerPanelPr
       {failedAgentSend ? (
         <div className="composer-footer">
           <div className="action-row">
-            <Button
+            <AntButton
               onClick={() => onRecoverFailedSend(workspaceChatTabId)}
               disabled={agentSending}
-              size="xs"
-              variant="ghost"
+              size="small"
+              type="text"
             >
               {failedAgentSend.answeredWithoutFiles ? 'Recover files' : 'Recover input'}
-            </Button>
-            <Button onClick={onDiscardFailedSend} disabled={agentSending} size="xs" variant="ghost">
+            </AntButton>
+            <AntButton
+              onClick={onDiscardFailedSend}
+              disabled={agentSending}
+              size="small"
+              type="text"
+            >
               Discard failed input
-            </Button>
+            </AntButton>
           </div>
         </div>
       ) : null}

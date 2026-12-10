@@ -1,8 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
-import { Button as AntButton, Card as AntCard } from 'antd'
+import { Button as AntButton, Dropdown, type MenuProps } from 'antd'
 import { IconMoreVertical } from '@components/SidebarNav/icons'
-import { fixedContainingBlockOrigin } from '@lib/fixedContainingBlockOrigin'
 
 type AccessRowMenuProps = {
   disabled?: boolean
@@ -23,7 +21,6 @@ export function AccessRowMenu({
   portalContainer = null,
 }: AccessRowMenuProps) {
   const [open, setOpen] = useState(false)
-  const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const menuRef = useRef<HTMLDivElement | null>(null)
   const close = useCallback((restoreFocus = false) => {
@@ -52,98 +49,61 @@ export function AccessRowMenu({
     if (disabled && open) close()
   }, [close, disabled, open])
 
-  const placeMenu = useCallback(() => {
-    const trigger = triggerRef.current
-    const menu = menuRef.current
-    if (!trigger || !menu) return
-    const triggerRect = trigger.getBoundingClientRect()
-    const menuRect = menu.getBoundingClientRect()
-    const inset = 8
-    const gap = 6
-    const menuWidth = menuRect.width || 200
-    const menuHeight = menuRect.height || 46
-    const left = Math.max(
-      inset,
-      Math.min(triggerRect.right - menuWidth, window.innerWidth - menuWidth - inset)
-    )
-    const opensAbove =
-      triggerRect.bottom + gap + menuHeight > window.innerHeight - inset &&
-      triggerRect.top > menuHeight
-    const top = opensAbove
-      ? Math.max(inset, triggerRect.top - menuHeight - gap)
-      : Math.min(triggerRect.bottom + gap, window.innerHeight - menuHeight - inset)
-    // Inside a backdrop-filtered dialog, that dialog is the panel's fixed
-    // containing block; document.body has no such ancestor.
-    const origin = portalContainer ? fixedContainingBlockOrigin(menu) : { left: 0, top: 0 }
-    setPosition({ left: left - origin.left, top: Math.max(inset, top) - origin.top })
-  }, [portalContainer])
+  useEffect(() => {
+    if (!open || disabled) return
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') close(true)
+    }
+    document.addEventListener('keydown', handleKeyDown)
+    return () => document.removeEventListener('keydown', handleKeyDown)
+  }, [close, disabled, open])
 
   useLayoutEffect(() => {
-    if (!open) {
-      setPosition(null)
-      return
-    }
-    placeMenu()
+    if (!open || disabled) return
     menuRef.current?.querySelector<HTMLButtonElement>('[role="menuitem"]')?.focus()
-    window.addEventListener('resize', placeMenu)
-    window.addEventListener('scroll', placeMenu, true)
-    return () => {
-      window.removeEventListener('resize', placeMenu)
-      window.removeEventListener('scroll', placeMenu, true)
-    }
-  }, [open, placeMenu])
+  }, [disabled, open])
+
+  const items: MenuProps['items'] = [
+    {
+      key: 'remove-access',
+      label: 'Remove access',
+      danger: true,
+      onClick: () => {
+        close(true)
+        void onRemove()
+      },
+    },
+  ]
 
   return (
     <span className="da-gfs-access-row-menu">
-      <AntButton
-        aria-expanded={open}
-        aria-haspopup="menu"
-        aria-label={`Actions for ${label}`}
-        className="da-gfs-resource-menu__trigger"
-        disabled={disabled}
-        htmlType="button"
-        icon={<IconMoreVertical />}
-        onClick={() => setOpen(value => !value)}
-        ref={triggerRef}
-        size="small"
-        type="text"
-      />
-      {open
-        ? createPortal(
-            <AntCard
-              aria-label={`Actions for ${label}`}
-              className="da-gfs-resource-menu__panel"
-              ref={menuRef}
-              role="menu"
-              size="small"
-              styles={{
-                body: {
-                  display: 'grid',
-                  gap: 0,
-                  maxHeight: 'calc(100vh - (var(--space-4) * 2))',
-                  overflowY: 'auto',
-                },
-              }}
-              style={position ?? { left: 0, top: 0, visibility: 'hidden' }}
-            >
-              <AntButton
-                className="da-gfs-access-row-menu__remove"
-                htmlType="button"
-                onClick={() => {
-                  close(true)
-                  void onRemove()
-                }}
-                role="menuitem"
-                size="small"
-                danger
-                type="text"
-              >
-                Remove access
-              </AntButton>
-            </AntCard>,
-            portalContainer ?? document.body
-          )
-        : null}
+      <Dropdown
+        destroyOnHidden
+        open={open && !disabled}
+        onOpenChange={nextOpen => setOpen(!disabled && nextOpen)}
+        menu={{ items, 'aria-label': `Actions for ${label}` }}
+        placement="bottomRight"
+        trigger={['click']}
+        getPopupContainer={() => portalContainer ?? document.body}
+        popupRender={menu => (
+          <div className="da-gfs-access-row-menu__panel" ref={menuRef}>
+            {menu}
+          </div>
+        )}
+      >
+        <AntButton
+          aria-expanded={open}
+          aria-haspopup="menu"
+          aria-label={`Actions for ${label}`}
+          className="da-gfs-resource-menu__trigger"
+          disabled={disabled}
+          htmlType="button"
+          icon={<IconMoreVertical />}
+          ref={triggerRef}
+          size="small"
+          type="text"
+        />
+      </Dropdown>
     </span>
   )
 }

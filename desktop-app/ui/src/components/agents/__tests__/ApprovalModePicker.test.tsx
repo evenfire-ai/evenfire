@@ -76,7 +76,7 @@ describe('ApprovalModePicker — model selector look', () => {
     fireEvent.click(getByTestId('approval-mode-picker'))
 
     const popover = container.querySelector('.model-selector-popover')
-    expect(popover?.getAttribute('role')).toBe('menu')
+    expect(popover?.querySelector('.ant-menu')?.getAttribute('role')).toBe('menu')
     const rows = Array.from(popover?.querySelectorAll('[role="menuitemradio"]') ?? [])
     expect(rows.map(row => row.textContent)).toEqual(['Manual', 'Auto-approve', 'Allow all'])
     const auto = getByTestId('approval-mode-option-auto')
@@ -181,7 +181,7 @@ describe('ApprovalModePicker — model selector look', () => {
     expect(note.classList.contains('visually-hidden')).toBe(true)
     expect(chip.getAttribute('aria-describedby')).toBe(note.id)
     expect(chip.getAttribute('title')).toBe('Auto-approve: shell always asks on this model')
-    expect(chip.classList.contains('ui-pill--warning')).toBe(true)
+    expect(chip.classList.contains('model-selector-chip--warning')).toBe(true)
 
     fireEvent.click(chip)
     const menuNote = getByTestId('approval-mode-classifier-menu-note')

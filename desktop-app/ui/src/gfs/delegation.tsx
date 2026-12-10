@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { Alert, Button, Checkbox } from 'antd'
-import { DropdownSelect } from '@components/Common'
+import { Alert, Button, Checkbox, Select } from 'antd'
 import { describeGfsGrantError } from '@lib/gfsGrantErrors'
 import { GfsSubjectPicker } from '@/gfs/GfsSubjectPicker'
 import type { GfsDelegationPanelProps } from './delegation.types'
@@ -45,8 +44,8 @@ function permissionsForRole(
  * when a host is part of the selection the whole grant is capped to the host
  * permission set (read/write) and stripped of anything else.
  *
- * Composes the shared Common primitives through the GFS picker controls per the
- * desktop-app/ui frontend rules — no raw inputs/buttons.
+ * Composes Ant Design controls through the GFS picker controls while leaving
+ * the permission and request state in this panel.
  */
 
 export function GfsDelegationPanel({
@@ -194,8 +193,8 @@ export function GfsDelegationPanel({
           value={subjectKeys}
         />
         {subjectKeys.length > 0 ? (
-          <DropdownSelect
-            ariaLabel="Access role for selected recipients"
+          <Select
+            aria-label="Access role for selected recipients"
             disabled={busy}
             onChange={value => {
               setRole(value as AccessRole)
@@ -203,6 +202,8 @@ export function GfsDelegationPanel({
             }}
             options={roleOptions}
             placeholder="Role"
+            size="small"
+            virtual={false}
             value={role ?? ''}
           />
         ) : null}
@@ -217,13 +218,13 @@ export function GfsDelegationPanel({
           Agents, workflows, and plugins use read/write access only.
         </p>
       ) : null}
-      {subjectOptionsError ? <Alert title={subjectOptionsError} type="error" /> : null}
+      {subjectOptionsError ? <Alert title={subjectOptionsError} type="error" showIcon /> : null}
       {checkPending ? (
         <p className="muted" role="status">
           {permissionMessage}
         </p>
       ) : permissionMessage ? (
-        <Alert title={permissionMessage} type="error" />
+        <Alert title={permissionMessage} type="error" showIcon />
       ) : null}
       {subjectKeys.length > 0 ? (
         <div className="da-gfs-delegation__scope-actions">

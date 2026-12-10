@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { Button, EmptyState, PermissionStatusIndicator, StatusBanner } from '@components/Common'
+import { Alert, Button, Empty, Flex, Spin, Typography } from 'antd'
 import { GfsImagePreviewBody } from '@components/GfsImagePreview'
 import { GfsMarkdownPreviewBody } from '@components/GfsMarkdownPreview'
 import { GfsResourceMenu } from '@components/GfsResourceMenu'
@@ -345,9 +345,11 @@ export function FilePreviewPage({
   // only changes `contentVersion`, which the body re-downloads in place.
   const bodyKey = `${gfsUri}:${reloadToken}`
   const permissionLabel = previewResourceActions.pendingPermissionLabel
-  const permissionProgress = (
-    <PermissionStatusIndicator active={permissionLabel !== null} label={permissionLabel ?? ''} />
-  )
+  const permissionProgress = permissionLabel ? (
+    <span aria-label={permissionLabel} role="status">
+      <Spin size="small" />
+    </span>
+  ) : null
 
   return (
     <section className="page">
@@ -366,15 +368,14 @@ export function FilePreviewPage({
           .filter(notice => !notice.pending)
           .map(notice => (
             <div key={notice.id} role="alert">
-              <StatusBanner tone="error" text={notice.message} />
+              <Alert title={notice.message} showIcon type="error" />
               <Button
                 onClick={() =>
                   void Promise.resolve()
                     .then(notice.retry)
                     .catch(() => undefined)
                 }
-                size="sm"
-                variant="outline"
+                size="small"
               >
                 Retry permission check
               </Button>
@@ -384,7 +385,14 @@ export function FilePreviewPage({
           {denied || unavailable || accessRevoked ? (
             <>
               <div className="da-gfs-preview-unavailable-actions">{fileActionsMenu}</div>
-              <EmptyState title="File unavailable" body="This item is no longer available." />
+              <Empty
+                description={
+                  <Flex vertical>
+                    <Typography.Title level={3}>File unavailable</Typography.Title>
+                    <Typography.Text>This item is no longer available.</Typography.Text>
+                  </Flex>
+                }
+              />
             </>
           ) : (
             <>

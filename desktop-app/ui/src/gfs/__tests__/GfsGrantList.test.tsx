@@ -83,7 +83,9 @@ describe('GfsGrantList', () => {
     expect(agentRow.querySelector('[data-subject-kind="agent"] svg')).not.toBeNull()
     expect(within(agentRow).queryByText(/direct grant|\bhost\b/i)).toBeNull()
     expect(
-      within(agentRow).getByRole('button', { name: 'Access role for Chat LLM' }).textContent
+      within(agentRow)
+        .getByRole('combobox', { name: 'Access role for Chat LLM' })
+        .closest('.ant-select')!.textContent
     ).toContain('Editor')
     expect(within(agentRow).queryByText('Includes contents')).toBeNull()
     expect(within(agentRow).queryByText('X')).toBeNull()
@@ -95,7 +97,9 @@ describe('GfsGrantList', () => {
     expect(userRow.querySelector('[data-subject-kind="user"] svg')).not.toBeNull()
     expect(within(userRow).queryByText(/direct grant|\buser\b/i)).toBeNull()
     expect(
-      within(userRow).getByRole('button', { name: 'Access role for Test Two' }).textContent
+      within(userRow)
+        .getByRole('combobox', { name: 'Access role for Test Two' })
+        .closest('.ant-select')!.textContent
     ).toContain('Read')
     expect(within(userRow).queryByText('Includes contents')).toBeNull()
 
@@ -215,7 +219,7 @@ describe('GfsGrantList', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Actions for Chat LLM' }))
     const menu = screen.getByRole('menu', { name: 'Actions for Chat LLM' })
-    expect(menu.parentElement).toBe(document.body)
+    expect(document.body.contains(menu)).toBe(true)
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Remove access' }))
 
     expect(onRevoke).toHaveBeenCalledWith(item, 'Chat LLM')
@@ -234,8 +238,12 @@ describe('GfsGrantList', () => {
       />
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Access role for Test Two' }))
-    expect(screen.getByRole('listbox').parentElement).toBe(document.body)
+    fireEvent.mouseDown(
+      screen.getByRole('combobox', { name: 'Access role for Test Two' }).closest('.ant-select')!
+    )
+    expect(
+      document.body.contains(screen.getByRole('listbox').closest('.ant-select-dropdown'))
+    ).toBe(true)
     fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
     expect(onChangeRole).toHaveBeenCalledWith(item, 'Test Two', 'editor')
   })
@@ -282,7 +290,7 @@ describe('GfsGrantList', () => {
     )
 
     const banner = screen.getByText('Only people with manage access can view who has access here.')
-    expect(banner.closest('.status-banner')?.className).toContain('tone-info')
+    expect(banner.closest('.ant-alert')?.className).toContain('ant-alert-info')
     expect(screen.queryByRole('list')).toBeNull()
     expect(screen.queryByRole('button', { name: /Actions for/ })).toBeNull()
   })
@@ -299,7 +307,7 @@ describe('GfsGrantList', () => {
     )
 
     const banner = screen.getByText('listGrants exploded')
-    expect(banner.closest('.status-banner')?.className).toContain('tone-error')
+    expect(banner.closest('.ant-alert')?.className).toContain('ant-alert-error')
   })
 
   it('renders an empty notice when nothing has been granted', () => {
@@ -348,7 +356,9 @@ describe('GfsGrantList', () => {
       const userRow = screen.getByTestId(userInheritedRowTestId)
       expect(within(userRow).getByText('Test Two')).toBeTruthy()
       expect(
-        within(userRow).getByRole('button', { name: 'Access role for Test Two' }).textContent
+        within(userRow)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!.textContent
       ).toContain('Editor')
       expect(within(userRow).getByRole('button', { name: 'Actions for Test Two' })).toBeTruthy()
       // Normal-looking row: no inherited label, no muted duplicate.
@@ -359,7 +369,9 @@ describe('GfsGrantList', () => {
 
       const teamRow = screen.getByTestId(teamInheritedRowTestId)
       expect(
-        within(teamRow).getByRole('button', { name: 'Access role for Core Team' }).textContent
+        within(teamRow)
+          .getByRole('combobox', { name: 'Access role for Core Team' })
+          .closest('.ant-select')!.textContent
       ).toContain('Read')
     })
 
@@ -382,7 +394,9 @@ describe('GfsGrantList', () => {
       const mergedRow = screen.getByTestId(userInheritedRowTestId)
       // Effective role is the strongest across direct and inherited sources.
       expect(
-        within(mergedRow).getByRole('button', { name: 'Access role for Test Two' }).textContent
+        within(mergedRow)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!.textContent
       ).toContain('Editor')
     })
 
@@ -428,7 +442,11 @@ describe('GfsGrantList', () => {
       )
 
       const row = screen.getByTestId(userInheritedRowTestId)
-      fireEvent.click(within(row).getByRole('button', { name: 'Access role for Test Two' }))
+      fireEvent.mouseDown(
+        within(row)
+          .getByRole('combobox', { name: 'Access role for Test Two' })
+          .closest('.ant-select')!
+      )
       fireEvent.click(screen.getByRole('option', { name: 'Read' }))
       expect(onChangeInheritedRole).toHaveBeenCalledTimes(1)
       const [changedRow, label, role] = onChangeInheritedRole.mock.calls[0]!
@@ -499,7 +517,7 @@ describe('GfsGrantList', () => {
       )
 
       const banner = screen.getByText(/Inherited access could not be loaded/)
-      expect(banner.closest('.status-banner')?.className).toContain('tone-info')
+      expect(banner.closest('.ant-alert')?.className).toContain('ant-alert-info')
       expect(screen.queryByText('No one has access yet.')).toBeNull()
     })
 
@@ -521,7 +539,9 @@ describe('GfsGrantList', () => {
       )
 
       expect(screen.queryByText('No one has access yet.')).toBeNull()
-      fireEvent.click(screen.getByRole('button', { name: 'Access role for Chat LLM' }))
+      fireEvent.mouseDown(
+        screen.getByRole('combobox', { name: 'Access role for Chat LLM' }).closest('.ant-select')!
+      )
       fireEvent.click(screen.getByRole('option', { name: 'Editor' }))
       fireEvent.click(screen.getByRole('button', { name: 'Actions for Chat LLM' }))
       fireEvent.click(screen.getByRole('menuitem', { name: 'Remove access' }))
@@ -550,7 +570,7 @@ describe('GfsGrantList', () => {
 
     // The share failure is visible…
     const banner = screen.getByText('listShares exploded')
-    expect(banner.closest('.status-banner')?.className).toContain('tone-error')
+    expect(banner.closest('.ant-alert')?.className).toContain('ant-alert-error')
     // …but the grant row and its revoke action stay available and work.
     const grantRow = screen.getByTestId('gfs-access-row-grant-grant-1')
     expect(within(grantRow).getByText('Chat LLM')).toBeTruthy()

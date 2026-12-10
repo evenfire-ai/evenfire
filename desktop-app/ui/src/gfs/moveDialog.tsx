@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
-import { Button } from 'antd'
-import { StatusBanner } from '@components/Common'
+import { Alert, Button, Modal, Tree } from 'antd'
 import { IconCheck, IconChevronRight, IconClose, IconContexts } from '@components/SidebarNav/icons'
 import { GFS_DRIVE_MAIN } from '@constants/gfsBrowser'
 import {
@@ -15,7 +15,23 @@ import { isGfsChildrenDenied, purgeDeniedGfsChildren } from './deniedChildren'
 import type { GfsMoveDialogProps, GfsNumberedNameConsent } from './moveDialog.types'
 
 type SelectedDestination = Pick<GfsBrowserChild, 'resourceId' | 'name'>
-
+type GfsMoveFolderSnapshot = {
+  children: GfsBrowserChild[]
+  error: string | null
+  hasLoaded: boolean
+  hasMore: boolean
+  isFetching: boolean
+  isFetchingNextPage: boolean
+  fetchNextPage: () => Promise<unknown>
+}
+type GfsMoveTreeDataNode = {
+  key: string
+  resourceId: string
+  title: ReactNode
+  isLeaf: boolean
+  selectable: boolean
+  children?: GfsMoveTreeDataNode[]
+}
 /**
  * Both banners in this dialog show server verdicts that crossed Electron IPC,
  * so the raw message opens with `Error invoking remote method 'gfs:…'` — our
@@ -35,33 +51,27 @@ function folderItems(items: GfsBrowserChild[], excludedIds: ReadonlySet<string>)
     .sort((left, right) => left.name.localeCompare(right.name))
 }
 
-type GfsMoveTreeFolderProps = {
+type GfsMoveFolderQueryLoaderProps = {
   folder: GfsBrowserChild
-  level: number
   ancestors: ReadonlySet<string>
   targetResourceId: string
   scope: string
   sessionGeneration: number | null
   expandedFolderIds: ReadonlySet<string>
-  selectedDestination: SelectedDestination | null
-  onToggle: (resourceId: string) => void
-  onSelect: (folder: GfsBrowserChild) => void
+  onSnapshotChange: (key: string, snapshot: GfsMoveFolderSnapshot) => void
   onAuthorityFailure?: (message: string, scope: string, sessionGeneration: number) => boolean
 }
 
-function GfsMoveTreeFolder({
+function GfsMoveFolderQueryLoader({
   folder,
-  level,
   ancestors,
   targetResourceId,
   scope,
   sessionGeneration,
   expandedFolderIds,
-  selectedDestination,
-  onToggle,
-  onSelect,
+  onSnapshotChange,
   onAuthorityFailure,
-}: GfsMoveTreeFolderProps) {
+}: GfsMoveFolderQueryLoaderProps) {
   const queryClient = useQueryClient()
   const isExpanded = expandedFolderIds.has(folder.resourceId)
   const childQueryKey = desktopQueryKeys.gfsChildren(
@@ -92,7 +102,30 @@ function GfsMoveTreeFolder({
           ),
     [ancestors, childDenied, childQuery.data, targetResourceId]
   )
-
+  const fetchNextPage = useCallback(() => childQuery.fetchNextPage(), [childQuery.fetchNextPage])
+  const registryKey = `${scope}:${sessionGeneration ?? 'none'}:${targetResourceId}:${folder.resourceId}`
+  const snapshot: GfsMoveFolderSnapshot = {
+    children: childFolders,
+    error: childError,
+    hasLoaded: Boolean(childQuery.data),
+    hasMore: Boolean(childQuery.hasNextPage),
+    isFetching: childQuery.isFetching,
+    isFetchingNextPage: childQuery.isFetchingNextPage,
+    fetchNextPage,
+  }
+  useEffect(() => {
+    onSnapshotChange(registryKey, snapshot)
+  }, [
+    onSnapshotChange,
+    registryKey,
+    snapshot.children,
+    snapshot.error,
+    snapshot.hasLoaded,
+    snapshot.hasMore,
+    snapshot.isFetching,
+    snapshot.isFetchingNextPage,
+    fetchNextPage,
+  ])
   const authorityRef = useRef({ scope, generation: sessionGeneration })
   authorityRef.current = { scope, generation: sessionGeneration }
   const isAuthorityCurrent = () =>
@@ -120,96 +153,21 @@ function GfsMoveTreeFolder({
     sessionGeneration,
   ])
 
-  const loadingChildren = Boolean(isExpanded && childQuery.isFetching && !childQuery.data)
-  const hasMoreChildren = Boolean(childQuery.hasNextPage)
-  const hasLoadedChildren = Boolean(childQuery.data)
-  const canExpand =
-    !hasLoadedChildren || loadingChildren || hasMoreChildren || childFolders.length > 0
-  const nextAncestors = new Set(ancestors)
-  nextAncestors.add(folder.resourceId)
-
   return (
-    <div
-      aria-expanded={canExpand ? isExpanded : undefined}
-      aria-level={level}
-      aria-selected={selectedDestination?.resourceId === folder.resourceId}
-      className="da-gfs-move-dialog__tree-item"
-      role="treeitem"
-    >
-      <div className="da-gfs-move-dialog__tree-row">
-        {canExpand ? (
-          <Button
-            aria-expanded={isExpanded}
-            className={`da-gfs-move-dialog__tree-toggle${isExpanded ? ' is-expanded' : ''}`}
-            aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${folder.name}`}
-            htmlType="button"
-            icon={<IconChevronRight />}
-            onClick={() => onToggle(folder.resourceId)}
-            size="small"
-            type="text"
-          />
-        ) : (
-          <span className="da-gfs-move-dialog__tree-toggle-placeholder" aria-hidden="true" />
-        )}
-        <Button
-          aria-selected={selectedDestination?.resourceId === folder.resourceId}
-          block
-          className="da-gfs-move-dialog__tree-select"
-          htmlType="button"
-          onClick={() => onSelect(folder)}
-          size="small"
-          type="text"
-        >
-          <span className="da-gfs-move-dialog__tree-folder-icon" aria-hidden="true">
-            <IconContexts />
-          </span>
-          <span className="da-gfs-move-dialog__tree-folder-name">{folder.name}</span>
-          <span className="da-gfs-move-dialog__tree-selected-icon" aria-hidden="true">
-            {selectedDestination?.resourceId === folder.resourceId ? <IconCheck /> : null}
-          </span>
-        </Button>
-      </div>
-      {isExpanded ? (
-        <div className="da-gfs-move-dialog__tree-group" role="group">
-          {loadingChildren ? (
-            <p className="muted" role="status">
-              Loading subfolders…
-            </p>
-          ) : null}
-          {childError ? <StatusBanner tone="error" text={childError} /> : null}
-          {childFolders.map(child => (
-            <GfsMoveTreeFolder
-              ancestors={nextAncestors}
-              expandedFolderIds={expandedFolderIds}
-              folder={child}
-              key={child.resourceId}
-              level={level + 1}
-              onAuthorityFailure={onAuthorityFailure}
-              onSelect={onSelect}
-              onToggle={onToggle}
-              scope={scope}
-              sessionGeneration={sessionGeneration}
-              selectedDestination={selectedDestination}
-              targetResourceId={targetResourceId}
-            />
-          ))}
-          {hasMoreChildren ? (
-            <div className="da-gfs-move-dialog__tree-more">
-              <Button
-                loading={childQuery.isFetchingNextPage}
-                onClick={() => void childQuery.fetchNextPage()}
-                size="small"
-                type="default"
-              >
-                Load more
-              </Button>
-            </div>
-          ) : null}
-          {!loadingChildren && !childError && !childFolders.length && !hasMoreChildren ? (
-            <p className="muted">No subfolders.</p>
-          ) : null}
-        </div>
-      ) : null}
+    <div aria-hidden="true" hidden>
+      {childFolders.map(child => (
+        <GfsMoveFolderQueryLoader
+          ancestors={new Set([...ancestors, folder.resourceId])}
+          expandedFolderIds={expandedFolderIds}
+          folder={child}
+          key={child.resourceId}
+          onAuthorityFailure={onAuthorityFailure}
+          onSnapshotChange={onSnapshotChange}
+          scope={scope}
+          sessionGeneration={sessionGeneration}
+          targetResourceId={targetResourceId}
+        />
+      ))}
     </div>
   )
 }
@@ -270,6 +228,26 @@ export function GfsMoveDialog({
   const [expandedFolderIds, setExpandedFolderIds] = useState<Set<string>>(
     () => new Set(initialCrumbs.map(crumb => crumb.resourceId))
   )
+  const [folderSnapshots, setFolderSnapshots] = useState<Record<string, GfsMoveFolderSnapshot>>({})
+  const onSnapshotChange = useCallback((key: string, snapshot: GfsMoveFolderSnapshot) => {
+    setFolderSnapshots(previous => {
+      const current = previous[key]
+      if (
+        current &&
+        current.children.length === snapshot.children.length &&
+        current.children.every((child, index) => child === snapshot.children[index]) &&
+        current.error === snapshot.error &&
+        current.hasLoaded === snapshot.hasLoaded &&
+        current.hasMore === snapshot.hasMore &&
+        current.isFetching === snapshot.isFetching &&
+        current.isFetchingNextPage === snapshot.isFetchingNextPage &&
+        current.fetchNextPage === snapshot.fetchNextPage
+      ) {
+        return previous
+      }
+      return { ...previous, [key]: snapshot }
+    })
+  }, [])
   const [selectedDestination, setSelectedDestination] = useState<SelectedDestination | null>(
     // Never preselect the target's own folder — in every entry path the last
     // crumb IS the current parent, so the old preselect only ever armed the
@@ -319,15 +297,6 @@ export function GfsMoveDialog({
   }
   // On window, like the other GFS dialogs: the dialog takes no initial focus,
   // so a listener on its panel would miss an Escape pressed from the page.
-  const closeDialogRef = useRef(closeDialog)
-  closeDialogRef.current = closeDialog
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') closeDialogRef.current()
-    }
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [])
   useEffect(() => {
     const previousIdentity = previousDialogIdentityRef.current
     const currentIdentity = dialogIdentityRef.current
@@ -506,20 +475,167 @@ export function GfsMoveDialog({
     }
   }
 
+  const snapshotKey = (resourceId: string) =>
+    `${scope}:${sessionGeneration ?? 'none'}:${target.resourceId}:${resourceId}`
+  const folderById = new Map<string, GfsBrowserChild>()
+  const makeTreeData = (
+    folders: GfsBrowserChild[],
+    ancestors: ReadonlySet<string>,
+    path: readonly string[]
+  ): GfsMoveTreeDataNode[] =>
+    folders.map(folder => {
+      folderById.set(folder.resourceId, folder)
+      const snapshot = folderSnapshots[snapshotKey(folder.resourceId)]
+      const children = snapshot?.children ?? []
+      const nextAncestors = new Set(ancestors)
+      nextAncestors.add(folder.resourceId)
+      const nodeKey = JSON.stringify([...path, folder.resourceId])
+      const childNodes = makeTreeData(children, nextAncestors, [...path, folder.resourceId])
+      if (snapshot?.error) {
+        childNodes.push({
+          key: `error:${nodeKey}`,
+          resourceId: `error:${folder.resourceId}`,
+          title: <Alert title={snapshot.error} showIcon type="error" />,
+          isLeaf: true,
+          selectable: false,
+        })
+      }
+      if (snapshot?.isFetching && !snapshot.hasLoaded) {
+        childNodes.push({
+          key: `loading:${nodeKey}`,
+          resourceId: `loading:${folder.resourceId}`,
+          title: (
+            <span className="muted" role="status">
+              Loading subfolders…
+            </span>
+          ),
+          isLeaf: true,
+          selectable: false,
+        })
+      }
+      if (snapshot?.hasMore) {
+        childNodes.push({
+          key: `more:${nodeKey}`,
+          resourceId: `more:${folder.resourceId}`,
+          title: (
+            <Button
+              loading={snapshot.isFetchingNextPage}
+              onClick={event => {
+                event.stopPropagation()
+                void snapshot.fetchNextPage()
+              }}
+              size="small"
+              type="default"
+            >
+              Load more
+            </Button>
+          ),
+          isLeaf: true,
+          selectable: false,
+        })
+      }
+      if (snapshot?.hasLoaded && !snapshot.error && children.length === 0 && !snapshot.hasMore) {
+        childNodes.push({
+          key: `empty:${nodeKey}`,
+          resourceId: `empty:${folder.resourceId}`,
+          title: <span className="muted">No subfolders.</span>,
+          isLeaf: true,
+          selectable: false,
+        })
+      }
+      const isLeaf = Boolean(
+        snapshot?.hasLoaded && !snapshot.error && !snapshot.hasMore && childNodes.length === 0
+      )
+      return {
+        key: nodeKey,
+        resourceId: folder.resourceId,
+        isLeaf,
+        selectable: true,
+        title: (
+          <div className="da-gfs-move-dialog__tree-item-title">
+            <div className="da-gfs-move-dialog__tree-row">
+              {!isLeaf ? (
+                <Button
+                  aria-expanded={expandedFolderIds.has(folder.resourceId)}
+                  className={`da-gfs-move-dialog__tree-toggle${expandedFolderIds.has(folder.resourceId) ? ' is-expanded' : ''}`}
+                  aria-label={`${expandedFolderIds.has(folder.resourceId) ? 'Collapse' : 'Expand'} ${folder.name}`}
+                  htmlType="button"
+                  icon={<IconChevronRight />}
+                  onClick={event => {
+                    event.stopPropagation()
+                    toggleFolder(folder.resourceId)
+                  }}
+                  size="small"
+                  type="text"
+                />
+              ) : (
+                <span className="da-gfs-move-dialog__tree-toggle-placeholder" aria-hidden="true" />
+              )}
+              <Button
+                aria-selected={selectedDestination?.resourceId === folder.resourceId}
+                block
+                className="da-gfs-move-dialog__tree-select"
+                htmlType="button"
+                onClick={event => {
+                  event.stopPropagation()
+                  selectFolder(folder)
+                }}
+                size="small"
+                type="text"
+              >
+                <span className="da-gfs-move-dialog__tree-folder-icon" aria-hidden="true">
+                  <IconContexts />
+                </span>
+                <span className="da-gfs-move-dialog__tree-folder-name">{folder.name}</span>
+                <span className="da-gfs-move-dialog__tree-selected-icon" aria-hidden="true">
+                  {selectedDestination?.resourceId === folder.resourceId ? <IconCheck /> : null}
+                </span>
+              </Button>
+            </div>
+          </div>
+        ),
+        ...(childNodes.length ? { children: childNodes } : {}),
+      }
+    })
+  const treeData = makeTreeData(rootFolders, new Set(), [])
+  const treeKeys = new Map<string, string>()
+  const collectTreeKeys = (nodes: GfsMoveTreeDataNode[]) => {
+    for (const node of nodes) {
+      if (
+        !node.key.startsWith('more:') &&
+        !node.key.startsWith('error:') &&
+        !node.key.startsWith('loading:') &&
+        !node.key.startsWith('empty:')
+      )
+        treeKeys.set(node.key, node.resourceId)
+      if (node.children) collectTreeKeys(node.children)
+    }
+  }
+  collectTreeKeys(treeData)
+
   return (
-    <div
-      className="da-gfs-manage-modal"
-      role="presentation"
-      onMouseDown={event => {
-        if (event.target === event.currentTarget) closeDialog()
+    <Modal
+      open
+      aria-label={`Move ${target.kind === 'directory' ? 'folder' : 'file'} ${target.name}`}
+      centered
+      classNames={{ root: 'da-gfs-manage-modal' }}
+      closable={false}
+      footer={null}
+      keyboard={!closeLocked}
+      mask={{ closable: !closeLocked }}
+      onCancel={closeDialog}
+      styles={{
+        container: { padding: 0, background: 'transparent', boxShadow: 'none' },
+        body: { padding: 0 },
       }}
+      title={
+        <span className="visually-hidden">
+          Move {target.kind === 'directory' ? 'folder' : 'file'} {target.name}
+        </span>
+      }
+      width={680}
     >
-      <section
-        className="da-gfs-manage-dialog da-gfs-move-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label={`Move ${target.kind === 'directory' ? 'folder' : 'file'} ${target.name}`}
-      >
+      <section className="da-gfs-manage-dialog da-gfs-move-dialog">
         <header className="da-gfs-manage-dialog__header">
           <span className="da-gfs-manage-dialog__icon" aria-hidden="true">
             <IconContexts />
@@ -545,7 +661,7 @@ export function GfsMoveDialog({
               Checking permissions…
             </p>
           ) : null}
-          {error ? <StatusBanner tone="error" text={error} /> : null}
+          {error ? <Alert title={error} showIcon type="error" /> : null}
           {permissionCheckSucceeded ? (
             <p className="muted" role="status">
               Permissions verified. Select Move to confirm.
@@ -585,7 +701,7 @@ export function GfsMoveDialog({
               </div>
             </div>
           ) : null}
-          {listError ? <StatusBanner tone="error" text={listError} /> : null}
+          {listError ? <Alert title={listError} showIcon type="error" /> : null}
           <div className="da-gfs-move-dialog__current-location">
             <span>Current location:</span>
             <span className="da-gfs-move-dialog__location-pill">
@@ -601,16 +717,13 @@ export function GfsMoveDialog({
               <strong>Shared with me</strong>
             </span>
           </div>
-          <div
-            className="da-gfs-move-dialog__tree"
-            role="tree"
-            aria-label="EvenDrive destination folders"
-          >
+          <div className="da-gfs-move-dialog__tree-shell">
             {loadingRoots ? (
               <p className="muted" role="status">
                 Loading folders…
               </p>
-            ) : rootFolders.length === 0 && !accessibleQuery.hasNextPage ? (
+            ) : null}
+            {!loadingRoots && rootFolders.length === 0 && !accessibleQuery.hasNextPage ? (
               // A refused listing is not an absence of folders. The banner
               // above already states the failure, so this only has to stop
               // contradicting it — asserting "no folders" next to an error the
@@ -619,38 +732,67 @@ export function GfsMoveDialog({
               <p className="muted">
                 {listError ? 'Destinations could not be listed.' : 'No folders here.'}
               </p>
-            ) : (
-              <div className="da-gfs-move-dialog__tree-root">
-                {rootFolders.map(folder => (
-                  <GfsMoveTreeFolder
-                    ancestors={new Set()}
-                    expandedFolderIds={expandedFolderIds}
-                    folder={folder}
-                    key={folder.resourceId}
-                    level={1}
-                    onAuthorityFailure={onAuthorityFailure}
-                    onSelect={selectFolder}
-                    onToggle={toggleFolder}
-                    scope={scope}
-                    sessionGeneration={sessionGeneration}
-                    selectedDestination={selectedDestination}
-                    targetResourceId={target.resourceId}
-                  />
-                ))}
-                {accessibleQuery.hasNextPage ? (
-                  <div className="da-gfs-move-dialog__tree-more">
-                    <Button
-                      loading={accessibleQuery.isFetchingNextPage}
-                      onClick={() => void accessibleQuery.fetchNextPage()}
-                      size="small"
-                      type="default"
-                    >
-                      Load more
-                    </Button>
-                  </div>
-                ) : null}
+            ) : null}
+            <Tree
+              aria-label="EvenDrive destination folders"
+              blockNode
+              className="da-gfs-move-dialog__tree"
+              expandedKeys={[...treeKeys.entries()]
+                .filter(([, resourceId]) => expandedFolderIds.has(resourceId))
+                .map(([key]) => key)}
+              selectable
+              selectedKeys={
+                selectedDestination
+                  ? [...treeKeys.entries()]
+                      .filter(([, resourceId]) => resourceId === selectedDestination.resourceId)
+                      .map(([key]) => key)
+                  : []
+              }
+              showIcon={false}
+              treeData={treeData}
+              onExpand={keys =>
+                setExpandedFolderIds(
+                  new Set(
+                    keys
+                      .map(key => treeKeys.get(String(key)))
+                      .filter((resourceId): resourceId is string => Boolean(resourceId))
+                  )
+                )
+              }
+              onSelect={(_keys, info) => {
+                const resourceId = treeKeys.get(String(info.node.key))
+                const folder = resourceId ? folderById.get(resourceId) : undefined
+                if (folder) selectFolder(folder)
+              }}
+              switcherIcon={<IconChevronRight />}
+            />
+            <div aria-hidden="true" hidden>
+              {rootFolders.map(folder => (
+                <GfsMoveFolderQueryLoader
+                  ancestors={new Set()}
+                  expandedFolderIds={expandedFolderIds}
+                  folder={folder}
+                  key={folder.resourceId}
+                  onAuthorityFailure={onAuthorityFailure}
+                  onSnapshotChange={onSnapshotChange}
+                  scope={scope}
+                  sessionGeneration={sessionGeneration}
+                  targetResourceId={target.resourceId}
+                />
+              ))}
+            </div>
+            {accessibleQuery.hasNextPage ? (
+              <div className="da-gfs-move-dialog__tree-more">
+                <Button
+                  loading={accessibleQuery.isFetchingNextPage}
+                  onClick={() => void accessibleQuery.fetchNextPage()}
+                  size="small"
+                  type="default"
+                >
+                  Load more
+                </Button>
               </div>
-            )}
+            ) : null}
           </div>
           <div className="da-gfs-move-dialog__actions">
             <span className="da-gfs-move-dialog__selection" aria-live="polite">
@@ -698,6 +840,6 @@ export function GfsMoveDialog({
           ) : null}
         </div>
       </section>
-    </div>
+    </Modal>
   )
 }

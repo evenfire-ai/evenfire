@@ -1,7 +1,14 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query'
-import { Button as AntButton } from 'antd'
-import { Badge, StatusBanner } from '@components/Common'
+import { Alert, Button as AntButton, Tag, Tree } from 'antd'
 import { useGfsActionHost } from '@components/GfsActionHost/context'
 import type { GfsHostActionId, GfsHostActionTarget } from '@components/GfsActionHost/types'
 import { GfsFileIcon } from '@components/GfsFileIcon'
@@ -61,6 +68,19 @@ import type {
 // activates them immediately — so this delay applies to folders only.
 const DOUBLE_CLICK_DELAY_MS = 250
 
+type FileExplorerTreeDataNode = {
+  key: string
+  resourceId: string
+  title: React.ReactNode
+  isLeaf: boolean
+  selectable: boolean
+  children?: FileExplorerTreeDataNode[]
+}
+const FileExplorerTreeViewContext = createContext<{
+  expandedIds: ReadonlySet<string>
+  selectedId: string | null
+} | null>(null)
+
 function errorMessage(error: unknown): string | null {
   if (!error) return null
   return error instanceof Error ? error.message : String(error)
@@ -111,7 +131,6 @@ function sortTreeItems(items: GfsBrowserChild[]): GfsBrowserChild[] {
  */
 function FileExplorerNode({
   node,
-  level,
   visibleOrder,
   onExpandedFolderVisibility,
   scope,
@@ -125,6 +144,7 @@ function FileExplorerNode({
   ancestorCrumbs,
   dropState,
   dropStatesByResourceId,
+  onChildrenChange,
   dragSourceName,
   onToggle,
   onActivateFolder,
@@ -138,9 +158,12 @@ function FileExplorerNode({
   onRequestMenu,
 }: FileExplorerNodeProps) {
   const queryClient = useQueryClient()
+  const treeView = useContext(FileExplorerTreeViewContext)
+  const currentExpandedIds = treeView?.expandedIds ?? expandedIds
+  const currentSelectedId = treeView?.selectedId ?? selectedId
   const isDirectory = node.kind === 'directory'
-  const isExpanded = isDirectory && expandedIds.has(node.resourceId)
-  const isSelected = selectedId === node.resourceId
+  const isExpanded = isDirectory && currentExpandedIds.has(node.resourceId)
+  const isSelected = currentSelectedId === node.resourceId
   const visibleOrderKey = visibleOrder.join('.')
   useEffect(() => {
     if (!isExpanded) return
@@ -197,6 +220,9 @@ function FileExplorerNode({
       childDenied ? [] : sortTreeItems((childQuery.data?.pages ?? []).flatMap(page => page.items)),
     [childDenied, childQuery.data]
   )
+  useEffect(() => {
+    onChildrenChange(node.resourceId, childItems)
+  }, [childItems, node.resourceId, onChildrenChange])
 
   useEffect(() => {
     if (!childQuery.error || !isGfsSessionGeneration(sessionGeneration)) return
@@ -424,25 +450,6 @@ function FileExplorerNode({
 
   const loadingChildren = Boolean(isExpanded && childQuery.isFetching && !childQuery.data)
   const hasMoreChildren = Boolean(childQuery.hasNextPage)
-  const nextAncestorIds = useMemo(
-    () => [node.resourceId, ...ancestorIds],
-    [ancestorIds, node.resourceId]
-  )
-  const nextAncestorCrumbs = useMemo<GfsCrumb[]>(
-    () => [
-      ...ancestorCrumbs,
-      {
-        resourceId: node.resourceId,
-        gfsUri: node.gfsUri,
-        name: node.name,
-        kind: 'directory',
-        version: node.version,
-        bytes: node.bytes,
-      },
-    ],
-    [ancestorCrumbs, node]
-  )
-
   const dropStateName = isDirectory ? dropState?.state : undefined
   const dropReason = isDirectory ? gfsDropVerdictReason(dropState) : undefined
   // The deny/no-op/unknown tint carries no reason of its own; the tooltip
@@ -453,17 +460,12 @@ function FileExplorerNode({
       : undefined
 
   return (
-    <div
-      aria-expanded={isDirectory ? isExpanded : undefined}
-      aria-level={level}
-      aria-selected={isSelected}
-      className="da-file-explorer__item"
-      role="treeitem"
-    >
+    <div className="da-file-explorer__item-title">
       <div
         className={`da-file-explorer__row${dropStateName ? ` is-drop-${dropStateName}` : ''}`}
         data-drop-state={dropStateName}
         data-drop-reason={dropReason}
+        aria-selected={isSelected}
         title={dropReasonTooltip}
         onDragEnter={isDirectory ? handleRowDragEnterOrOver : undefined}
         onDragOver={isDirectory ? handleRowDragEnterOrOver : undefined}
@@ -477,7 +479,10 @@ function FileExplorerNode({
             aria-label={`${isExpanded ? 'Collapse' : 'Expand'} ${label}`}
             htmlType="button"
             icon={<IconChevronRight />}
-            onClick={() => onToggle(node.resourceId)}
+            onClick={event => {
+              event.stopPropagation()
+              onToggle(node.resourceId)
+            }}
             onContextMenu={handleRowContextMenu}
             onMouseDown={disarmKeyboardOpen}
             size="small"
@@ -507,55 +512,20 @@ function FileExplorerNode({
           <span className="da-file-explorer__name">{label}</span>
           {/* Rendered inside the label so "No access" joins the row's accessible
               name, matching the Files page's row affordance. */}
-          {isUnreadable ? (
-            <Badge tone="neutral" className="da-file-explorer__no-access-badge">
-              No access
-            </Badge>
-          ) : null}
+          {isUnreadable ? <Tag className="da-file-explorer__no-access-badge">No access</Tag> : null}
           <span className="da-file-explorer__selected-icon" aria-hidden="true">
             {isSelected ? <IconCheck /> : null}
           </span>
         </AntButton>
       </div>
       {isExpanded ? (
-        <div className="da-file-explorer__group" role="group">
+        <div className="da-file-explorer__status">
           {loadingChildren ? (
             <p className="da-file-explorer__message muted" role="status">
               Loading…
             </p>
           ) : null}
-          {childError ? <StatusBanner tone="error" text={childError} compact /> : null}
-          {childItems.map((child, index) => (
-            <FileExplorerNode
-              visibleOrder={[...visibleOrder, index]}
-              onExpandedFolderVisibility={onExpandedFolderVisibility}
-              accessActive={accessActive}
-              ancestorCrumbs={nextAncestorCrumbs}
-              ancestorIds={nextAncestorIds}
-              dragSourceName={dragSourceName}
-              dropState={dropStatesByResourceId[child.resourceId]}
-              dropStatesByResourceId={dropStatesByResourceId}
-              expandedIds={expandedIds}
-              key={child.resourceId}
-              level={level + 1}
-              movingResourceId={movingResourceId}
-              hostMovingResourceId={hostMovingResourceId}
-              node={child}
-              onActivateFile={onActivateFile}
-              onActivateFolder={onActivateFolder}
-              onAuthorityFailure={onAuthorityFailure}
-              onNodeDragEnd={onNodeDragEnd}
-              onNodeDragLeave={onNodeDragLeave}
-              onNodeDragOver={onNodeDragOver}
-              onNodeDragStart={onNodeDragStart}
-              onNodeDrop={onNodeDrop}
-              onRequestMenu={onRequestMenu}
-              onToggle={onToggle}
-              scope={scope}
-              sessionGeneration={sessionGeneration}
-              selectedId={selectedId}
-            />
-          ))}
+          {childError ? <Alert title={childError} showIcon type="error" /> : null}
           {hasMoreChildren ? (
             <div className="da-file-explorer__more">
               <AntButton
@@ -618,6 +588,25 @@ export function FileExplorerTree({
       ctrl.handleAuthorityFailure(message, 'operation', scope, sessionGeneration),
   })
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
+  const [childrenByResourceId, setChildrenByResourceId] = useState<
+    Record<string, GfsBrowserChild[]>
+  >({})
+  const onChildrenChange = useCallback(
+    (resourceId: string, children: GfsBrowserChild[]) => {
+      const key = `${ctrl.sessionScope ?? 'anonymous'}:${ctrl.sessionGeneration ?? 'none'}:${resourceId}`
+      setChildrenByResourceId(previous => {
+        const current = previous[key]
+        if (
+          current?.length === children.length &&
+          current.every((child, index) => child === children[index])
+        ) {
+          return previous
+        }
+        return { ...previous, [key]: children }
+      })
+    },
+    [ctrl.sessionGeneration, ctrl.sessionScope]
+  )
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [visibleExpandedFolders, setVisibleExpandedFolders] = useState<
     ReadonlyMap<string, VisibleExpandedFolder>
@@ -1309,6 +1298,92 @@ export function FileExplorerTree({
     )
   }
 
+  const makeTreeData = (
+    items: GfsBrowserChild[],
+    visibleOrderPrefix: readonly number[],
+    ancestorIds: readonly (string | null)[],
+    ancestorCrumbs: readonly GfsCrumb[]
+  ): FileExplorerTreeDataNode[] =>
+    items.map((node, index) => {
+      const order = [...visibleOrderPrefix, index]
+      const nodeAncestorIds =
+        ancestorIds.length > 0
+          ? ancestorIds
+          : node.parentResourceId != null
+            ? [node.parentResourceId]
+            : []
+      const pathKey = [...nodeAncestorIds].filter((id): id is string => id !== null).reverse()
+      pathKey.push(node.resourceId)
+      const treeKey = `${pathKey.join('/') || 'root'}@${order.join('.')}`
+      const childrenKey = `${ctrl.sessionScope ?? 'anonymous'}:${ctrl.sessionGeneration ?? 'none'}:${node.resourceId}`
+      const loadedChildren = childrenByResourceId[childrenKey] ?? []
+      const nextAncestorIds = [node.resourceId, ...nodeAncestorIds]
+      const nextAncestorCrumbs: GfsCrumb[] = [
+        ...ancestorCrumbs,
+        {
+          resourceId: node.resourceId,
+          gfsUri: node.gfsUri,
+          name: node.name,
+          kind: 'directory',
+          version: node.version,
+          bytes: node.bytes,
+        },
+      ]
+      return {
+        key: treeKey,
+        resourceId: node.resourceId,
+        isLeaf: node.kind !== 'directory',
+        selectable: true,
+        title: (
+          <FileExplorerNode
+            visibleOrder={order}
+            onExpandedFolderVisibility={handleExpandedFolderVisibility}
+            accessActive={ctrl.accessState === 'active'}
+            ancestorCrumbs={ancestorCrumbs}
+            ancestorIds={nodeAncestorIds}
+            dragSourceName={dragSourceName}
+            dropState={dropStatesByResourceId[node.resourceId]}
+            dropStatesByResourceId={dropStatesByResourceId}
+            onChildrenChange={onChildrenChange}
+            expandedIds={expandedIds}
+            movingResourceId={movingResourceId}
+            hostMovingResourceId={hostMovingResourceId}
+            node={node}
+            onActivateFile={handleActivateFile}
+            onActivateFolder={handleActivateFolder}
+            onAuthorityFailure={handleAuthorityFailure}
+            onNodeDragEnd={clearDragState}
+            onNodeDragLeave={handleNodeDragLeave}
+            onNodeDragOver={handleNodeDragOver}
+            onNodeDragStart={handleNodeDragStart}
+            onNodeDrop={handleNodeDrop}
+            onRequestMenu={handleRequestMenu}
+            onToggle={handleToggle}
+            scope={ctrl.sessionScope ?? 'anonymous'}
+            sessionGeneration={ctrl.sessionGeneration}
+            selectedId={selectedId}
+          />
+        ),
+        ...(loadedChildren.length > 0
+          ? { children: makeTreeData(loadedChildren, order, nextAncestorIds, nextAncestorCrumbs) }
+          : {}),
+      }
+    })
+  const treeData = makeTreeData(roots, [], [], [])
+  const resourceIdByTreeKey = new Map<string, string>()
+  const collectExpandedKeys = (items: FileExplorerTreeDataNode[]): string[] =>
+    items.flatMap(item => {
+      resourceIdByTreeKey.set(item.key, item.resourceId)
+      return [
+        ...(expandedIds.has(item.resourceId) ? [item.key] : []),
+        ...(item.children ? collectExpandedKeys(item.children) : []),
+      ]
+    })
+  const expandedTreeKeys = collectExpandedKeys(treeData)
+  const selectedTreeKeys = [...resourceIdByTreeKey.entries()]
+    .filter(([, resourceId]) => resourceId === selectedId)
+    .map(([treeKey]) => treeKey)
+
   return (
     <div className="da-file-explorer">
       {/* The drop verdict is painted on the target row; this live region is
@@ -1320,7 +1395,7 @@ export function FileExplorerTree({
       {dropSessionLost ? (
         // Persistent (A11): the refusal outlives the dead gesture and the
         // revoked tree surface below — it is not a one-shot toast.
-        <StatusBanner tone="error" text={GFS_DROP_SESSION_LOST_MESSAGE} compact />
+        <Alert title={GFS_DROP_SESSION_LOST_MESSAGE} showIcon type="error" />
       ) : null}
       {ctrl.accessState === 'revoked' ? (
         // Mirror the Files page's revoked surface, adapted to the sidebar's
@@ -1344,7 +1419,7 @@ export function FileExplorerTree({
       ) : ctrl.accessibleNotice ? (
         <p className="da-file-explorer__message muted">{ctrl.accessibleNotice}</p>
       ) : ctrl.accessibleError ? (
-        <StatusBanner tone="error" text={ctrl.accessibleError} compact />
+        <Alert title={ctrl.accessibleError} showIcon type="error" />
       ) : ctrl.loadingAccessible && roots.length === 0 ? (
         <p className="da-file-explorer__message muted" role="status">
           Loading files…
@@ -1352,41 +1427,31 @@ export function FileExplorerTree({
       ) : roots.length === 0 && !ctrl.hasMoreAccessible ? (
         <p className="da-file-explorer__message muted">No shared files yet.</p>
       ) : (
-        <div className="da-file-explorer__tree" role="tree" aria-label="Shared files">
-          {roots.map((node, index) => (
-            <FileExplorerNode
-              visibleOrder={[index]}
-              onExpandedFolderVisibility={handleExpandedFolderVisibility}
-              accessActive={ctrl.accessState === 'active'}
-              ancestorCrumbs={[]}
-              ancestorIds={node.parentResourceId != null ? [node.parentResourceId] : []}
-              dragSourceName={dragSourceName}
-              // The forest roots are drop targets like any other row: their
-              // verdict belongs to them, so the root row receives its own
-              // state instead of only the map its children read (RP-019).
-              dropState={dropStatesByResourceId[node.resourceId]}
-              dropStatesByResourceId={dropStatesByResourceId}
-              expandedIds={expandedIds}
-              key={node.resourceId}
-              level={1}
-              movingResourceId={movingResourceId}
-              hostMovingResourceId={hostMovingResourceId}
-              node={node}
-              onActivateFile={handleActivateFile}
-              onActivateFolder={handleActivateFolder}
-              onAuthorityFailure={handleAuthorityFailure}
-              onNodeDragEnd={clearDragState}
-              onNodeDragLeave={handleNodeDragLeave}
-              onNodeDragOver={handleNodeDragOver}
-              onNodeDragStart={handleNodeDragStart}
-              onNodeDrop={handleNodeDrop}
-              onRequestMenu={handleRequestMenu}
-              onToggle={handleToggle}
-              scope={ctrl.sessionScope ?? 'anonymous'}
-              sessionGeneration={ctrl.sessionGeneration}
-              selectedId={selectedId}
+        <div className="da-file-explorer__tree-shell">
+          <FileExplorerTreeViewContext.Provider value={{ expandedIds, selectedId }}>
+            <Tree
+              className="da-file-explorer__tree"
+              aria-label="Shared files"
+              blockNode
+              expandAction={false}
+              expandedKeys={expandedTreeKeys}
+              selectable
+              selectedKeys={selectedTreeKeys}
+              showIcon={false}
+              switcherIcon={null}
+              treeData={treeData}
+              onExpand={(_keys, info) => {
+                const resourceId = resourceIdByTreeKey.get(String(info.node.key))
+                if (!resourceId) return
+                setExpandedIds(previous => {
+                  const next = new Set(previous)
+                  if (info.expanded) next.add(resourceId)
+                  else next.delete(resourceId)
+                  return next
+                })
+              }}
             />
-          ))}
+          </FileExplorerTreeViewContext.Provider>
           {ctrl.hasMoreAccessible ? (
             <div className="da-file-explorer__more">
               <AntButton

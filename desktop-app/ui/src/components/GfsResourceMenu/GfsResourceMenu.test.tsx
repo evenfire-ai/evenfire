@@ -100,10 +100,10 @@ describe('GfsResourceMenu', () => {
     await screen.findByRole('menu', { name: 'Actions for report.txt' })
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(true))
 
-    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.keyDown(screen.getByRole('menuitem', { name: 'Rename' }), { key: 'Escape' })
 
     expect(screen.queryByRole('menu', { name: 'Actions for report.txt' })).toBeNull()
-    expect(document.activeElement).toBe(trigger)
+    await waitFor(() => expect(document.activeElement).toBe(trigger))
     await waitFor(() => expect(onOpenChange.mock.calls).toEqual([[true], [false]]))
   })
 
@@ -144,7 +144,7 @@ describe('GfsResourceMenu', () => {
     expect(copyLink).not.toHaveBeenCalled()
   })
 
-  it('toggles the Share submenu closed and returns focus after Escape', () => {
+  it('toggles the Share submenu closed and returns focus after Escape', async () => {
     const actions = buildGfsResourceActions({
       kind: 'file',
       uri: 'gfs://main/0123456789abcdef0123456789abcdef',
@@ -163,9 +163,9 @@ describe('GfsResourceMenu', () => {
     fireEvent.click(share)
     expect(screen.getByRole('menu', { name: 'Share options for report.txt' })).toBeTruthy()
 
-    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.keyDown(share, { key: 'Escape' })
     expect(screen.queryByRole('menu', { name: 'Share options for report.txt' })).toBeNull()
-    expect(document.activeElement).toBe(share)
+    await waitFor(() => expect(document.activeElement).toBe(share))
 
     fireEvent.click(share)
     expect(screen.getByRole('menu', { name: 'Share options for report.txt' })).toBeTruthy()

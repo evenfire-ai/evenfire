@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import { StatusBanner } from '@components/Common'
+import { Alert } from 'antd'
 import { GFS_IMAGE_PREVIEW_MAX_BYTES } from '@constants/gfsImagePreview'
 import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
 import { useInPlaceObjectUrl } from '@hooks/useInPlaceObjectUrl'
@@ -159,12 +159,13 @@ export function GfsImagePreviewBody({
         <div className="da-gfs-image-preview-dialog__header-actions">{headerActions}</div>
       </header>
       <div className="da-gfs-image-preview-dialog__body">
-        {previewError ? <StatusBanner tone="error" text={previewError} /> : null}
+        {previewError ? <Alert title={previewError} showIcon type="error" /> : null}
         {updateError && previewUrl && !previewError ? (
           <div role="status">
-            <StatusBanner
-              tone="warn"
-              text={`${GFS_PREVIEW_UPDATE_FAILED_MESSAGE} ${updateError}`}
+            <Alert
+              title={`${GFS_PREVIEW_UPDATE_FAILED_MESSAGE} ${updateError}`}
+              showIcon
+              type="warning"
             />
           </div>
         ) : null}

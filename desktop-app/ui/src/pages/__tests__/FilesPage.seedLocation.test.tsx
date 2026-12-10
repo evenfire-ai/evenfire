@@ -1726,10 +1726,21 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     })
     fireEvent.focus(picker)
     fireEvent.click(await within(dialog).findByRole('option', { name: /Team Two/ }))
-    fireEvent.click(
-      within(dialog).getByRole('button', { name: 'Access role for selected recipients' })
+    fireEvent.mouseDown(
+      within(dialog)
+        .getByRole('combobox', { name: 'Access role for selected recipients' })
+        .closest('.ant-select')!
     )
-    fireEvent.click(within(dialog).getByRole('option', { name: 'Editor' }))
+    const editorOption = screen.getByRole('option', { name: 'Editor' })
+    fireEvent.mouseDown(editorOption)
+    fireEvent.click(editorOption)
+    await waitFor(() =>
+      expect(
+        within(dialog)
+          .getByRole('combobox', { name: 'Access role for selected recipients' })
+          .closest('.ant-select')!.textContent
+      ).toContain('Editor')
+    )
 
     deferNextFileCheck = true
     void client.invalidateQueries({
@@ -1741,7 +1752,8 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     const recipientRetained = Boolean(within(dialog).queryByText('Team Two'))
     const roleRetained =
       within(dialog)
-        .queryByRole('button', { name: 'Access role for selected recipients' })
+        .queryByRole('combobox', { name: 'Access role for selected recipients' })
+        ?.closest('.ant-select')
         ?.textContent?.includes('Editor') ?? false
     const checkingVisible = Boolean(within(dialog).queryByRole('status'))
     const shareDisabled = within(dialog)
@@ -1761,7 +1773,8 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     expect(within(dialog).getByText('Team Two')).toBeTruthy()
     expect(
       within(dialog)
-        .getByRole('button', { name: 'Access role for selected recipients' })
+        .getByRole('combobox', { name: 'Access role for selected recipients' })
+        .closest('.ant-select')!
         .textContent?.includes('Editor')
     ).toBe(true)
 
@@ -1782,7 +1795,7 @@ describe('FilesPage seed → onLocationChange round-trip (mini-spec 06 §3)', ()
     )
     expect(within(dialog).queryByText('Team Two')).toBeNull()
     expect(
-      within(dialog).queryByRole('button', { name: 'Access role for selected recipients' })
+      within(dialog).queryByRole('combobox', { name: 'Access role for selected recipients' })
     ).toBeNull()
     expect(within(dialog).getByText('Read-only access')).toBeTruthy()
   })

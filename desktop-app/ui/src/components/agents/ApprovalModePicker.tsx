@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react'
-import { Button, Pill } from '@components/Common'
+import { Button, Menu } from 'antd'
+import type { MenuProps } from 'antd'
 import { useClickOutside } from '@hooks/useClickOutside'
 import { useHostApprovalMode } from '@hooks/useHostApprovalMode'
 import { type ApprovalMode, type HostApprovalModeView, MODE_RANK } from '@lib/hostApprovalModeStore'
@@ -118,7 +119,6 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
   const containerRef = useRef<HTMLDivElement | null>(null)
   const cancelRef = useRef<HTMLButtonElement | null>(null)
   const confirmRef = useRef<HTMLButtonElement | null>(null)
-  const allowAllRowRef = useRef<HTMLButtonElement | null>(null)
   const classifierNoteId = useId()
   const confirmTextId = useId()
   const limitNoteId = useId()
@@ -156,11 +156,54 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
   const showClassifierNote = effectiveMode === 'auto' && shellClassifierAvailable === false
   const menuOpen = open && !locked
   const limitNoteText = limitNote(approval)
+  const modeItems = MODE_OPTIONS.map(option => {
+    const isActive = option.mode === effectiveMode
+    const aboveLimit = modeLimit !== null && MODE_RANK[option.mode] > MODE_RANK[modeLimit]
+    return { option, isActive, aboveLimit }
+  })
+  const antMenuItems = modeItems.map(({ option, isActive, aboveLimit }) => ({
+    key: option.mode,
+    role: 'menuitemradio',
+    'aria-checked': isActive,
+    'aria-describedby': aboveLimit && limitNoteText ? limitNoteId : undefined,
+    'data-testid': option.testId,
+    className: `model-selector-item${isActive ? ' model-selector-item--active' : ''}`,
+    label: (
+      <>
+        <span className="model-selector-item-label">{option.label}</span>
+        {isActive ? (
+          <svg
+            className="model-selector-item-check"
+            viewBox="0 0 16 16"
+            aria-hidden="true"
+            focusable="false"
+          >
+            <path d="m3.5 8.5 3 3 6-6" />
+          </svg>
+        ) : null}
+      </>
+    ),
+  })) as NonNullable<MenuProps['items']>
 
   const close = useCallback(() => {
     setOpen(false)
     setConfirming(false)
   }, [])
+
+  // Ant Design Menu.Item does not forward this ARIA attribute to its row.
+  // Keep above-limit choices focusable, and expose their unavailable state on
+  // the actual menuitem after Ant Design has committed the row.
+  useLayoutEffect(() => {
+    if (!menuOpen || confirming) return
+    for (const { option, aboveLimit } of modeItems) {
+      const row = containerRef.current?.querySelector<HTMLElement>(
+        `[data-testid="${option.testId}"]`
+      )
+      if (!row) continue
+      if (aboveLimit) row.setAttribute('aria-disabled', 'true')
+      else row.removeAttribute('aria-disabled')
+    }
+  }, [confirming, menuOpen, modeItems])
 
   const focusChip = useCallback(() => {
     containerRef.current?.querySelector<HTMLElement>('.model-selector-chip')?.focus()
@@ -186,7 +229,9 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
   useLayoutEffect(() => {
     if (!refocusAllowAll) return
     setRefocusAllowAll(false)
-    allowAllRowRef.current?.focus()
+    containerRef.current
+      ?.querySelector<HTMLElement>('[data-testid="approval-mode-option-allow-all"]')
+      ?.focus()
   }, [refocusAllowAll])
 
   const choose = (mode: ApprovalMode) => {
@@ -218,12 +263,14 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
 
   return (
     <div className="model-selector model-selector--up" ref={containerRef}>
-      <Pill
-        tone={showClassifierNote ? 'warning' : 'neutral'}
-        size="sm"
-        interactive={!firstSendInFlight}
-        role="button"
-        className={`model-selector-chip${locked ? ' model-selector-chip--disabled' : ''}`}
+      <Button
+        type="text"
+        shape="round"
+        size="small"
+        tabIndex={0}
+        className={`model-selector-chip${locked ? ' model-selector-chip--disabled' : ''}${
+          showClassifierNote ? ' model-selector-chip--warning' : ''
+        }${!firstSendInFlight ? ' model-selector-chip--interactive' : ''}`}
         aria-haspopup="menu"
         aria-expanded={menuOpen}
         aria-disabled={locked || undefined}
@@ -265,7 +312,7 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
         >
           <path d={menuOpen ? 'm4.5 6 3.5 3.5L11.5 6' : 'm4.5 10 3.5-3.5L11.5 10'} />
         </svg>
-      </Pill>
+      </Button>
       {showClassifierNote ? (
         <span
           id={classifierNoteId}
@@ -312,9 +359,9 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
             <Button
               ref={cancelRef}
               autoFocus
-              size="xs"
-              variant="ghost"
-              color="neutral"
+              htmlType="button"
+              size="small"
+              type="text"
               data-testid="approval-mode-cancel-allow-all"
               onClick={() => {
                 close()
@@ -325,9 +372,9 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
             </Button>
             <Button
               ref={confirmRef}
-              size="xs"
-              variant="solid"
-              color="primary"
+              htmlType="button"
+              size="small"
+              type="primary"
               data-testid="approval-mode-confirm-allow-all"
               onClick={event => {
                 // The confirmation opens where the menu was, and this button
@@ -348,7 +395,7 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
       ) : null}
 
       {menuOpen && !confirming ? (
-        <div className="model-selector-popover" role="menu" aria-label="Select approval mode">
+        <div className="model-selector-popover">
           {shellClassifierAvailable === false ? (
             <p
               className="model-selector-notice model-selector-notice--warning"
@@ -366,44 +413,22 @@ export function ApprovalModePicker({ agentRef, chatId }: ApprovalModePickerProps
               {limitNoteText}
             </p>
           ) : null}
-          <ul className="model-selector-list">
-            {MODE_OPTIONS.map(option => {
-              const isActive = option.mode === effectiveMode
-              // Above the Host's limit: shown, not offered. Unknown limit offers all.
+          <Menu
+            className="model-selector-list"
+            mode="vertical"
+            selectable
+            selectedKeys={[effectiveMode]}
+            aria-label="Select approval mode"
+            items={antMenuItems}
+            onClick={({ key }) => {
+              const option = MODE_OPTIONS.find(item => item.mode === key)
+              if (!option) return
               const aboveLimit = modeLimit !== null && MODE_RANK[option.mode] > MODE_RANK[modeLimit]
-              return (
-                <li key={option.mode}>
-                  <button
-                    ref={option.mode === 'allow_all' ? allowAllRowRef : undefined}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isActive}
-                    aria-disabled={aboveLimit || undefined}
-                    aria-describedby={aboveLimit && limitNoteText ? limitNoteId : undefined}
-                    data-testid={option.testId}
-                    className={`model-selector-item${isActive ? ' model-selector-item--active' : ''}`}
-                    onClick={() => {
-                      if (aboveLimit) return
-                      if (option.mode === 'allow_all') setConfirming(true)
-                      else choose(option.mode)
-                    }}
-                  >
-                    <span className="model-selector-item-label">{option.label}</span>
-                    {isActive ? (
-                      <svg
-                        className="model-selector-item-check"
-                        viewBox="0 0 16 16"
-                        aria-hidden="true"
-                        focusable="false"
-                      >
-                        <path d="m3.5 8.5 3 3 6-6" />
-                      </svg>
-                    ) : null}
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
+              if (aboveLimit) return
+              if (option.mode === 'allow_all') setConfirming(true)
+              else choose(option.mode)
+            }}
+          />
         </div>
       ) : null}
     </div>

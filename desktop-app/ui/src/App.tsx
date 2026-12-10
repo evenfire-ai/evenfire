@@ -14,6 +14,7 @@ import {
   NotificationsContext,
   WorkspaceActionsProvider,
 } from '@contexts/index'
+import { Alert, Button, Modal } from 'antd'
 import { AppHeader } from '@components/AppHeader'
 import { BootSplash } from '@components/BootSplash'
 import { ChatDrawer } from '@components/ChatDrawer'
@@ -21,7 +22,7 @@ import { ChatLocalSearch } from '@components/ChatLocalSearch'
 import { ChatSwitcher } from '@components/ChatSwitcher'
 import { ChatViewWorkspace } from '@components/ChatViewWorkspace'
 import { CommandPalette } from '@components/CommandPalette'
-import { Button, StatusBanner, ToastStack } from '@components/Common'
+import { ToastStack } from '@components/Common'
 import { CompactNavigationToggle } from '@components/CompactNavigationToggle'
 import { ConfirmDialog } from '@components/ConfirmDialog'
 import { GfsActionHost } from '@components/GfsActionHost'
@@ -238,54 +239,66 @@ function DesktopUpdateRequiredDialog({
   latestVersion: string
   onDownload: () => void
 }) {
-  const titleId = React.useId()
   const descriptionId = React.useId()
   const detailsId = React.useId()
   const [detailsOpen, setDetailsOpen] = React.useState(false)
 
   return (
-    <div className="desktop-update-dialog-backdrop" role="presentation">
-      <section
-        aria-describedby={descriptionId}
-        aria-labelledby={titleId}
-        aria-modal="true"
-        className="desktop-update-dialog"
-        role="dialog"
+    <Modal
+      open
+      aria-describedby={descriptionId}
+      centered
+      classNames={{ container: 'desktop-update-dialog', root: 'desktop-update-dialog-root' }}
+      closable={false}
+      footer={null}
+      keyboard={false}
+      mask={{ closable: false }}
+      styles={{
+        container: {
+          border: '1px solid rgba(var(--edge-rgb), 0.48)',
+          borderRadius: 'var(--radius-md)',
+          background: 'var(--surface-strong)',
+          boxShadow: 'var(--shadow-hard)',
+          padding: 'var(--space-5)',
+        },
+        body: { padding: 0 },
+        mask: { background: 'rgba(var(--overlay-rgb), 0.58)' },
+      }}
+      title="Desktop update required"
+      width={560}
+    >
+      <div className="desktop-update-dialog__body" id={descriptionId}>
+        <p>
+          This workspace requires the latest version of Evenfire Desktop before you can continue.
+        </p>
+      </div>
+      <div className="desktop-update-dialog__actions">
+        <Button block onClick={onDownload} type="primary">
+          Download update
+        </Button>
+      </div>
+      <Button
+        htmlType="button"
+        className="desktop-update-dialog__more-info"
+        aria-controls={detailsId}
+        aria-expanded={detailsOpen}
+        onClick={() => setDetailsOpen(open => !open)}
       >
-        <h3 id={titleId}>Desktop update required</h3>
-        <div className="desktop-update-dialog__body" id={descriptionId}>
-          <p>
-            This workspace requires the latest version of Evenfire Desktop before you can continue.
-          </p>
-        </div>
-        <div className="desktop-update-dialog__actions">
-          <Button block onClick={onDownload}>
-            Download update
-          </Button>
-        </div>
-        <button
-          type="button"
-          className="desktop-update-dialog__more-info"
-          aria-controls={detailsId}
-          aria-expanded={detailsOpen}
-          onClick={() => setDetailsOpen(open => !open)}
-        >
-          {detailsOpen ? 'Hide info' : 'More info'}
-        </button>
-        {detailsOpen ? (
-          <dl className="desktop-update-dialog__versions" id={detailsId}>
-            <div>
-              <dt>Installed</dt>
-              <dd>{currentVersion}</dd>
-            </div>
-            <div>
-              <dt>Latest</dt>
-              <dd>{latestVersion}</dd>
-            </div>
-          </dl>
-        ) : null}
-      </section>
-    </div>
+        {detailsOpen ? 'Hide info' : 'More info'}
+      </Button>
+      {detailsOpen ? (
+        <dl className="desktop-update-dialog__versions" id={detailsId}>
+          <div>
+            <dt>Installed</dt>
+            <dd>{currentVersion}</dd>
+          </div>
+          <div>
+            <dt>Latest</dt>
+            <dd>{latestVersion}</dd>
+          </div>
+        </dl>
+      ) : null}
+    </Modal>
   )
 }
 
@@ -4116,25 +4129,24 @@ export function App() {
                                             role="status"
                                             aria-live="polite"
                                           >
-                                            <StatusBanner tone="warn">
-                                              <span>
-                                                Could not verify pending links. Retry to check this
-                                                session.
-                                              </span>
-                                              <Button
-                                                color="neutral"
-                                                onClick={() => {
-                                                  setSessionInvalidationReadFailed(false)
-                                                  setSessionInvalidationRetryTick(
-                                                    value => value + 1
-                                                  )
-                                                }}
-                                                size="xs"
-                                                variant="outline"
-                                              >
-                                                Retry verification
-                                              </Button>
-                                            </StatusBanner>
+                                            <Alert
+                                              action={
+                                                <Button
+                                                  onClick={() => {
+                                                    setSessionInvalidationReadFailed(false)
+                                                    setSessionInvalidationRetryTick(
+                                                      value => value + 1
+                                                    )
+                                                  }}
+                                                  size="small"
+                                                >
+                                                  Retry verification
+                                                </Button>
+                                              }
+                                              title="Could not verify pending links. Retry to check this session."
+                                              showIcon
+                                              type="warning"
+                                            />
                                           </div>
                                         ) : null}
                                         {pendingSandboxUiDeepLinkRollback ? (
@@ -4144,9 +4156,10 @@ export function App() {
                                             role="status"
                                             aria-live="polite"
                                           >
-                                            <StatusBanner
-                                              tone="info"
-                                              text="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                            <Alert
+                                              title="This app link is waiting for the previous team restore to finish. It remains queued and cannot be retried yet."
+                                              showIcon
+                                              type="info"
                                             />
                                           </div>
                                         ) : null}
@@ -4179,7 +4192,10 @@ export function App() {
                                               <div className="chat-view-surface">
                                                 <div className="workspace-home-empty">
                                                   <h2>Nothing open</h2>
-                                                  <Button onClick={handleNewWorkspaceChatTab}>
+                                                  <Button
+                                                    onClick={handleNewWorkspaceChatTab}
+                                                    type="primary"
+                                                  >
                                                     New chat
                                                   </Button>
                                                   <p className="muted">
