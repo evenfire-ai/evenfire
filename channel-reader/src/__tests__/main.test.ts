@@ -359,6 +359,10 @@ describe('ChannelReader Telegram polling', () => {
 })
 
 describe('ChannelReader Slack polling', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
   function slackAdapter() {
     const adapter: ChannelAdapter = {
       channelType: 'slack' as const,
@@ -372,6 +376,7 @@ describe('ChannelReader Slack polling', () => {
   }
 
   it('does not poll Slack CRDs because Slack app messages arrive through webhooks', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const rpc = rpcClient()
     const adapter = slackAdapter()
     const reader = new ChannelReader({
@@ -403,6 +408,17 @@ describe('ChannelReader Slack polling', () => {
 
     await reader.pollCycle()
 
+    // Liveness witnesses: the channel loop reached the Slack branch for this
+    // channel (only that branch logs this line), and the cycle ran past the
+    // channel loop to the cron poll.
+    expect(
+      log.mock.calls.filter(
+        ([line]) =>
+          line ===
+          '[Main] Skipping Slack polling for CommunicationChannel channels/agent-a-slack; Slack app messages are handled by workflow-approval-request-reader webhooks'
+      )
+    ).toHaveLength(1)
+    expect(rpc.getCronResults).toHaveBeenCalledTimes(1)
     expect(adapter.fetchMessages).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
