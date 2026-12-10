@@ -31,6 +31,7 @@ import { createProgressStream } from './progressClient'
 import { formatFinalMessage, formatProgressUpdate } from './progressFormatter'
 import {
   type ChannelReaderRuntimeSource,
+  type CronResultOrigin,
   type MessageResponse,
   RPCClient,
   type ShellAction,
@@ -1390,6 +1391,22 @@ export class ChannelReader {
       )
     }
     return this.adapterForChannelType(source.channelType)
+  }
+
+  /**
+   * The adapter that delivers a cron result: the origin's CommunicationChannel
+   * adapter when the origin names one (no default, as adapterForMessage), else
+   * the runtime-channel lookup.
+   */
+  private adapterForCronOrigin(origin: CronResultOrigin): ChannelAdapter | undefined {
+    const target = origin.providerTarget
+    if (target?.communicationChannelNamespace && target.communicationChannelName) {
+      return this.adapterForCommunicationChannelRef(origin.channelType, {
+        namespace: target.communicationChannelNamespace,
+        name: target.communicationChannelName,
+      })
+    }
+    return this.adapterForRuntimeSource(origin)
   }
 
   private slackReplyInThreads(
@@ -3829,12 +3846,15 @@ export class ChannelReader {
   /**
    * Poll mcp-host for pending cron task results and deliver them to channels.
    * Cron tasks bypass the approval gate, so mcp-host only emits completed results.
+   * A result whose origin names its CommunicationChannel goes out only through
+   * that channel's adapter; any other result through the adapter of its runtime
+   * channel or the medium's default.
    */
   private async pollCronResults(): Promise<void> {
     try {
       const results = await this.rpcClient.getCronResults()
       for (const result of results) {
-        const adapter = this.adapterForRuntimeSource(result.origin)
+        const adapter = this.adapterForCronOrigin(result.origin)
         if (!adapter) {
           console.warn(
             `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`

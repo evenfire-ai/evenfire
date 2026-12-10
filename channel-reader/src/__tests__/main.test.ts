@@ -74,6 +74,24 @@ function bindCommunicationChannelAdapter(
   ).adapterKeysByCommunicationChannel.set(`${medium}:${channelRef}`, adapterKey)
 }
 
+/**
+ * Binds an adapter key to a runtime channel id the way
+ * bindAdapterToCommunicationChannel does for each `spec.<medium>[].channelId`
+ * (key `${medium}:${channelId}`; the last channel that lists an id wins).
+ */
+function bindRuntimeChannelAdapter(
+  reader: ChannelReader,
+  medium: 'telegram' | 'slack' | 'teams' | 'email',
+  channelId: string,
+  adapterKey: string
+): void {
+  ;(
+    reader as unknown as {
+      adapterKeysByRuntimeChannel: Map<string, string>
+    }
+  ).adapterKeysByRuntimeChannel.set(`${medium}:${channelId}`, adapterKey)
+}
+
 function telegramMessage(overrides: Partial<Message> = {}): Message {
   return {
     channelType: 'telegram',
@@ -1329,6 +1347,134 @@ describe('ChannelReader cron result delivery', () => {
     expect(error).not.toHaveBeenCalled()
     expect(rpc.acknowledgeCronResult).not.toHaveBeenCalled()
   })
+
+  // The origin shape of mcp-host's CronManageTool.handleCreate, with the
+  // producer's CommunicationChannel target (mcp-host cronSessionKey test CC_A).
+  function originWithTarget(communicationChannelName: string) {
+    return {
+      channelType: 'telegram' as const,
+      channelId: '424242',
+      sender: '123456',
+      providerTarget: {
+        hostRef: 'ns/host-a',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName,
+      },
+    }
+  }
+
+  it.each([
+    {
+      route: 'default',
+      setup: (rpc: ReturnType<typeof rpcClient>) => {
+        const a = telegramAdapter()
+        const b = telegramAdapter()
+        const reader = new ChannelReader({
+          rpcClient: rpc,
+          notificationDeliveryClient: null,
+          adapters: new Map([
+            ['telegram', b as never],
+            ['telegram:cc-a', a as never],
+          ]),
+        })
+        bindCommunicationChannelAdapter(reader, 'telegram', 'channels/cc-a', 'telegram:cc-a')
+        return { reader, a, b }
+      },
+    },
+    {
+      route: 'runtime',
+      setup: (rpc: ReturnType<typeof rpcClient>) => {
+        const a = telegramAdapter()
+        const b = telegramAdapter()
+        const reader = new ChannelReader({
+          rpcClient: rpc,
+          notificationDeliveryClient: null,
+          adapters: new Map([
+            ['telegram:cc-a', a as never],
+            ['telegram:cc-b', b as never],
+          ]),
+        })
+        bindCommunicationChannelAdapter(reader, 'telegram', 'channels/cc-a', 'telegram:cc-a')
+        bindCommunicationChannelAdapter(reader, 'telegram', 'channels/cc-b', 'telegram:cc-b')
+        // cc-b listed the conversation id last, so the runtime map points at it.
+        bindRuntimeChannelAdapter(reader, 'telegram', '424242', 'telegram:cc-b')
+        return { reader, a, b }
+      },
+    },
+  ])(
+    "delivers a result whose origin names its channel through that channel's adapter, not the $route adapter",
+    async ({ setup }) => {
+      vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const rpc = rpcClient()
+      const { reader, a, b } = setup(rpc)
+      const origin = originWithTarget('cc-a')
+      rpc.getCronResults = vi.fn(async () => [cronResult({ origin })])
+
+      await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
+
+      expect(a.sendMessage).toHaveBeenCalledTimes(1)
+      expect(a.sendMessage).toHaveBeenCalledWith('424242', 'cron output', undefined, undefined)
+      expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+      expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', origin)
+      expect(b.sendMessage).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    {
+      miss: 'has no binding',
+      channelName: 'cc-missing',
+      bind: () => undefined,
+    },
+    {
+      miss: 'is bound to an adapter that is not initialized',
+      channelName: 'cc-x',
+      bind: (reader: ChannelReader) =>
+        bindCommunicationChannelAdapter(reader, 'telegram', 'channels/cc-x', 'telegram:cc-x'),
+    },
+  ])(
+    'does not send or acknowledge a result whose origin channel $miss, and still delivers the next result',
+    async ({ channelName, bind }) => {
+      vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const rpc = rpcClient()
+      const a = telegramAdapter()
+      const b = telegramAdapter()
+      const reader = new ChannelReader({
+        rpcClient: rpc,
+        notificationDeliveryClient: null,
+        adapters: new Map([
+          ['telegram', b as never],
+          ['telegram:cc-a', a as never],
+        ]),
+      })
+      bindCommunicationChannelAdapter(reader, 'telegram', 'channels/cc-a', 'telegram:cc-a')
+      bind(reader)
+      rpc.getCronResults = vi.fn(async () => [
+        cronResult({ origin: originWithTarget(channelName) }),
+        cronResult({ id: 'cron-result-2', response: 'cron output 2' }),
+      ])
+
+      await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
+
+      expect(a.sendMessage).not.toHaveBeenCalled()
+      // Witness that the loop went past the miss and B is live: one send, with
+      // result-2's text. The exact counts rule out a send or ack of result-1.
+      expect(b.sendMessage).toHaveBeenCalledTimes(1)
+      expect(b.sendMessage).toHaveBeenCalledWith('424242', 'cron output 2', undefined, undefined)
+      expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+      expect(vi.mocked(rpc.acknowledgeCronResult).mock.calls[0]?.[0]).toBe('cron-result-2')
+      expect(
+        warn.mock.calls.filter(
+          ([line]) =>
+            line === '[Main] No adapter for telegram, cannot deliver cron result cron-result-1'
+        )
+      ).toHaveLength(1)
+      expect(error).not.toHaveBeenCalled()
+    }
+  )
 })
 
 describe('ChannelReader pollCycle provider guards', () => {
