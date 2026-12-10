@@ -10,7 +10,6 @@
   "threadTs": null,
   "slackEventKind": "event_callback",
   "mentionedTargetBot": true,
-  "slackRetryNum": 0,
   "providerTarget": {
     "hostRef": "agent-a",
     "communicationChannelNamespace": "channels",

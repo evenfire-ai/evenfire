@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs'
 import type http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+// channel-reader's real hand-off server; the module imports only Node built-ins and
+// channel-reader's own logger.
+import { createChannelReaderHandoffServer } from '../../channel-reader/src/handoffServer.js'
 import type { ReaderConfig } from '../src/config.js'
 import { resolveTeamsTarget, verifySlackTargetSignature } from '../src/controlApiClient.js'
 import {
@@ -53,6 +56,12 @@ const verifyRequest = {
 // this file to its hand-off handler.
 const SLACK_MESSAGE_HANDOFF_BODY = new URL(
   './fixtures/slack-message-handoff-body.json',
+  import.meta.url
+)
+// The Slack hand-off bodies shared with channel-reader, whose tests feed them to its
+// real hand-off handler.
+const SLACK_MESSAGE_HANDOFF_VECTORS = new URL(
+  '../../tests/contracts/slack-message-handoff-vectors.json',
   import.meta.url
 )
 
@@ -193,8 +202,8 @@ describe('bodies exchanged with the real producers and consumers', () => {
       }
       expect(fixturePayload.event.text).toBe(eventText)
 
-      // Each row gets its own server module: both rows carry the same event id, and the
-      // module-level dedupe would otherwise ignore the second delivery.
+      // Each row gets its own server module, so no module-level state of one row reaches
+      // the other.
       vi.resetModules()
       const { createServer } = await import('../src/server.js')
       const controlApi = await startFakeControlApi({
@@ -283,4 +292,222 @@ describe('bodies exchanged with the real producers and consumers', () => {
       }
     }
   )
+
+  // S12 (X7): the real reader posts each Slack message hand-off kind to channel-reader's
+  // real hand-off server, which answers 200. The two message bodies equal the shared
+  // vectors, which channel-reader's own tests feed to its real handler; the click bodies
+  // carry the same keys as the plain message vector, and the download click adds its run
+  // id. No body carries the retry number.
+  it('the Slack hand-off bodies equal the shared vectors', async () => {
+    const vectors = JSON.parse(readFileSync(SLACK_MESSAGE_HANDOFF_VECTORS, 'utf8')) as Record<
+      string,
+      Record<string, unknown>
+    >
+    const plainVector = vectors.plainMessage!
+    const fileVector = vectors.messageWithFilesStrippedMention!
+    // The vector's other keys, asserted present on every captured body as the witness.
+    const plainKeys = [
+      'kind',
+      'content',
+      'providerUserId',
+      'providerWorkspaceId',
+      'providerChannelId',
+      'providerEventId',
+      'providerMessageTs',
+      'threadTs',
+      'responseThreadTs',
+      'mentionedTargetBot',
+      'slackEventKind',
+      'providerTarget',
+    ]
+    expect(Object.keys(plainVector).sort()).toEqual([...plainKeys].sort())
+    expect(Object.keys(fileVector).sort()).toEqual([...plainKeys, 'attachments'].sort())
+
+    const received: Array<{ path: string; body: Record<string, unknown> }> = []
+    const handoffServer = createChannelReaderHandoffServer(
+      {
+        handleSlackHandoff: async request => {
+          received.push({ path: '/internal/slack/handoff', body: { ...request } })
+          return { ok: true }
+        },
+      },
+      'test-token'
+    )
+    await new Promise<void>(resolve => handoffServer.listen(0, '127.0.0.1', resolve))
+    const handoffUrl = new URL('http://127.0.0.1')
+    handoffUrl.port = String((handoffServer.address() as AddressInfo).port)
+
+    vi.resetModules()
+    const { createServer } = await import('../src/server.js')
+    const target = {
+      targetId: 'slack:vector-target',
+      hostRef: 'test-host',
+      namespace: 'channels',
+      name: 'slack-cc',
+      botUserId: 'U0BOT',
+      providerWorkspaceId: 'T123',
+      replyOnlyWhenMentioned: true,
+      replyInThreads: false,
+    }
+    const controlApi = await startFakeControlApi({ slackTargets: [target] })
+    const reader: http.Server = createServer({
+      port: 0,
+      mcpHostBaseUrl: '',
+      mcpHostRef: '',
+      mcpHostTargets: [],
+      enabledMedia: new Set(['slack']),
+      mcpHostTimeoutMs: 5000,
+      mcpHostMessageTimeoutMs: 120_000,
+      rateLimitWindowMs: 60_000,
+      rateLimitMaxRequests: 120,
+      controlApiBaseUrl: controlApi.baseUrl,
+      controlApiToken: 'test-token',
+      controlApiTimeoutMs: 4000,
+      channelReaderUrlTemplate: handoffUrl.origin,
+      channelReaderHandoffToken: 'test-token',
+      channelReaderHandoffTimeoutMs: 4000,
+    })
+    try {
+      await new Promise<void>(resolve => reader.listen(0, '127.0.0.1', resolve))
+      const readerUrl = new URL('http://127.0.0.1')
+      readerUrl.port = String((reader.address() as AddressInfo).port)
+      readerUrl.pathname = `/webhooks/slack/${encodeURIComponent(target.targetId)}`
+      const post = async (contentType: string, body: string) => {
+        const response = await fetch(readerUrl, {
+          method: 'POST',
+          headers: {
+            'content-type': contentType,
+            'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+            'x-slack-signature': 'v0=fake-signature',
+            // A retry number on every delivery: none of the bodies may carry it.
+            'x-slack-retry-num': '1',
+          },
+          body,
+        })
+        return { status: response.status, body: await response.json() }
+      }
+      const postEvent = (event: Record<string, unknown>, eventId: string) =>
+        post(
+          'application/json',
+          JSON.stringify({
+            type: 'event_callback',
+            team_id: 'T123',
+            api_app_id: 'A0FIXTURE01',
+            event_id: eventId,
+            event_time: 1710005000,
+            authorizations: [{ team_id: 'T123', user_id: target.botUserId, is_bot: true }],
+            event,
+          })
+        )
+      const postClick = (value: string, triggerId: string) =>
+        post(
+          'application/x-www-form-urlencoded',
+          new URLSearchParams({
+            payload: JSON.stringify({
+              type: 'block_actions',
+              trigger_id: triggerId,
+              user: { id: 'U123' },
+              team: { id: 'T123' },
+              channel: { id: 'C123' },
+              message: { ts: '1710009000.000003' },
+              actions: [{ value }],
+            }),
+          }).toString()
+        )
+      const slackFile = (id: string, name: string, size: number) => ({
+        id,
+        name,
+        title: name,
+        mimetype: 'text/plain',
+        size,
+        file_access: 'visible',
+        is_external: false,
+        url_private: `https://files.slack.com/files-pri/T123-${id}/${name}`,
+        url_private_download: `https://files.slack.com/files-pri/T123-${id}/download/${name}`,
+      })
+      const messageEvent = (text: string, ts: string, clientMsgId: string) => ({
+        type: 'message',
+        channel: 'C123',
+        channel_type: 'channel',
+        team: 'T123',
+        user: 'U123',
+        text,
+        ts,
+        event_ts: ts,
+        client_msg_id: clientMsgId,
+      })
+
+      const ok = { status: 200, body: { ok: true } }
+      expect(
+        await postEvent(
+          messageEvent(
+            `<@${target.botUserId}> hello`,
+            '1710009000.000001',
+            '00000000-0000-4000-8000-0000000000a1'
+          ),
+          'Ev0VECTOR0001'
+        )
+      ).toEqual(ok)
+      expect(
+        await postEvent(
+          {
+            ...messageEvent(
+              `<@${target.botUserId}>`,
+              '1710009000.000002',
+              '00000000-0000-4000-8000-0000000000a2'
+            ),
+            subtype: 'file_share',
+            files: [
+              slackFile('F0FIXTURE01', 'notes.txt', 12),
+              slackFile('F0FIXTURE02', 'summary.txt', 18),
+            ],
+          },
+          'Ev0VECTOR0002'
+        )
+      ).toEqual(ok)
+      const toolValue = 'tool:a:vectorClick00001'
+      const runId = '00000000-0000-4000-8000-0000000000c2'
+      expect(await postClick(toolValue, 'trigger-vector-1')).toEqual(ok)
+      expect(await postClick(`workflow_result_run:${runId}`, 'trigger-vector-2')).toEqual(ok)
+
+      // Every hand-off reached channel-reader's server, which answered 200 to each: the
+      // reader answers Slack `{ ok: true }` only for a 200.
+      expect(received).toHaveLength(4)
+      const [plainBody, fileBody, toolBody, downloadBody] = received.map(item => item.body)
+      expect(plainBody).toEqual(plainVector)
+      expect(fileBody).toEqual(fileVector)
+      const clickBody = {
+        kind: 'slack.message',
+        providerUserId: 'U123',
+        providerWorkspaceId: 'T123',
+        providerChannelId: 'C123',
+        providerMessageTs: '1710009000.000003',
+        threadTs: null,
+        responseThreadTs: null,
+        mentionedTargetBot: false,
+        slackEventKind: 'block_actions',
+        providerTarget: plainVector.providerTarget,
+      }
+      expect(toolBody).toEqual({
+        ...clickBody,
+        content: toolValue,
+        providerEventId: 'slack:T123:C123:trigger-vector-1',
+      })
+      expect(downloadBody).toEqual({
+        ...clickBody,
+        content: 'Download the completed workflow result',
+        workflowRunId: runId,
+        providerEventId: 'slack:T123:C123:trigger-vector-2',
+      })
+      for (const body of [plainBody, fileBody, toolBody, downloadBody]) {
+        for (const key of plainKeys) expect(body).toHaveProperty(key)
+        expect(body).not.toHaveProperty('slackRetryNum')
+      }
+    } finally {
+      reader.closeAllConnections()
+      await new Promise<void>(resolve => reader.close(() => resolve()))
+      await controlApi.close()
+      await new Promise<void>(resolve => handoffServer.close(() => resolve()))
+    }
+  })
 })

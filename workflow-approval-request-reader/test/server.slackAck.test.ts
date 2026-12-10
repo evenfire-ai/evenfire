@@ -1,5 +1,6 @@
 // PR01 X2-X4: the reader answers a Slack delivery once its channel-reader handoff has
-// ended, and that answer settles the delivery's dedupe entry. These tests run the real
+// ended. The reader keeps no Slack dedupe state: every usable delivery is handed off,
+// and channel-reader decides whether its event was already accepted. These tests run the real
 // reader, the real control-api and channel-reader clients, and fake control-api and
 // channel-reader servers on loopback ports chosen at run time.
 import {
@@ -65,7 +66,7 @@ const TARGET_BAD_HOST: FakeSlackTarget = {
   name: 'slack-ack-bad-host',
 }
 // Bot A of the BUG-344 share fixtures, on a channel that answers only its
-// mentions. Both envelopes of capture #4 reach the dedupe there: the app_mention and the
+// mentions. Both envelopes of capture #4 are handed off there: the app_mention and the
 // message whose text starts with the mention.
 const TARGET_CAPTURE_MENTION: FakeSlackTarget = {
   targetId: 'slack:ack-capture-mention',
@@ -76,7 +77,7 @@ const TARGET_CAPTURE_MENTION: FakeSlackTarget = {
   providerWorkspaceId: SHARE_CAPTURE_TEAM_ID,
   replyOnlyWhenMentioned: true,
 }
-// Another channel of the same bot, so the twin test has its own dedupe keys.
+// Another channel of the same bot, so the twin test has its own hand-offs.
 const TARGET_CAPTURE_TWINS: FakeSlackTarget = {
   ...TARGET_CAPTURE_MENTION,
   targetId: 'slack:ack-capture-twins',
@@ -115,7 +116,6 @@ const QUEUE_SATURATED = channelReaderAnswer(
 const OK: FakeResponse = { status: 200, body: { ok: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
-const IGNORED: WebhookAnswer = { status: 200, body: { ok: true, ignored: true } }
 
 const baseConfig: ReaderConfig = {
   port: 0,
@@ -358,38 +358,47 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 200 })
     expect(answeredAt).toBeGreaterThanOrEqual(channelReader.endings[0]!.at)
 
-    // A second delivery of the same envelope without the retry header is a duplicate.
-    expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
-    expect(channelReader.handoffs).toHaveLength(1)
+    // R6 (pr01-slack-accept-mark X5): a second delivery of the same envelope without the
+    // retry header is handed off too; channel-reader's accept mark decides the duplicate.
+    expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+    expect(await handoffCount(2)).toHaveLength(2)
 
-    // A Slack retry of it is forwarded; channel-reader queues it and answers 200 (R207).
+    // A Slack retry of it is handed off like any delivery, and answered 200.
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
-    const handoffs = await handoffCount(2)
-    expect(handoffs).toHaveLength(2)
-    expect(handoffs[0]!.body.slackRetryNum).toBe(0)
-    expect(handoffs[1]!.body).toMatchObject({
-      providerEventId: handoffs[0]!.body.providerEventId,
-      slackRetryNum: 1,
-    })
+    const handoffs = await handoffCount(3)
+    expect(handoffs).toHaveLength(3)
+    expect(handoffs.map(handoff => handoff.body.providerEventId)).toEqual([
+      handoffs[0]!.body.providerEventId,
+      handoffs[0]!.body.providerEventId,
+      handoffs[0]!.body.providerEventId,
+    ])
+    // X7: no hand-off carries the retry number.
+    expect(handoffs.every(handoff => !('slackRetryNum' in handoff.body))).toBe(true)
   })
 
   // S2 (R2, R3), reader half.
   it('definitive handoff failures acknowledge 200', async () => {
     const statuses = [400, 401, 404, 413, 500, 501]
-    channelReader.setResponder((_handoff, index) => ({
-      status: statuses[index]!,
-      body: { ok: false, error: 'definitive_refusal' },
-    }))
+    channelReader.setResponder((_handoff, index) =>
+      index < statuses.length
+        ? { status: statuses[index]!, body: { ok: false, error: 'definitive_refusal' } }
+        : OK
+    )
     const events = statuses.map(() => humanMessage())
     for (const event of events) {
       expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
     }
     expect(channelReader.endings.map(ending => ending.ending)).toEqual(statuses)
-    // Each entry was kept: a duplicate of every event is ignored and not handed off.
+    // R9 (X5): the reader keeps no entry, so a duplicate of every event is handed off
+    // again and channel-reader answers it.
     for (const event of events) {
-      expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
     }
-    expect(channelReader.handoffs).toHaveLength(statuses.length)
+    expect(channelReader.handoffs).toHaveLength(2 * statuses.length)
+    expect(channelReader.endings.map(ending => ending.ending)).toEqual([
+      ...statuses,
+      ...statuses.map(() => 200),
+    ])
 
     // Reader-local refusals: no handoff token, and a host ref that is not a host name.
     const notConfigured = humanMessage()
@@ -399,32 +408,35 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
         channelReaderHandoffToken: '',
       })
     ).toEqual(ACCEPTED)
-    expect(await deliver(TARGET_OPEN, notConfigured)).toEqual(IGNORED)
+    // The same event with the token configured again is handed off.
+    expect(await deliver(TARGET_OPEN, notConfigured)).toEqual(ACCEPTED)
+    expect(channelReader.handoffs).toHaveLength(2 * statuses.length + 1)
     const badHost = humanMessage()
     expect(await deliver(TARGET_BAD_HOST, badHost)).toEqual(ACCEPTED)
-    expect(await deliver(TARGET_BAD_HOST, badHost)).toEqual(IGNORED)
-    expect(channelReader.handoffs).toHaveLength(statuses.length)
+    // The duplicate meets the same reader-local refusal: no hand-off request.
+    expect(await deliver(TARGET_BAD_HOST, badHost)).toEqual(ACCEPTED)
+    expect(channelReader.handoffs).toHaveLength(2 * statuses.length + 1)
 
     const failed = warnEntries('slack message handoff failed')
-    expect(failed.map(entry => entry.status)).toEqual([...statuses, 503, 400])
-    expect(failed.map(entry => entry.error).slice(-2)).toEqual([
+    expect(failed.map(entry => entry.status)).toEqual([...statuses, 503, 400, 400])
+    expect(failed.map(entry => entry.error).slice(-3)).toEqual([
       'channel_reader_handoff_not_configured',
+      'invalid_channel_reader_host_ref',
       'invalid_channel_reader_host_ref',
     ])
     expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
   })
 
-  // S203 reader half (R202). A refusal by a full conversation queue is not retryable at
-  // the reader: Slack gets 200 and the delivery keeps its entry, so a later delivery of
-  // the event without a retry header is ignored. A delivery of the same envelope with
-  // `x-slack-retry-num` is forwarded whatever the first answer was (server.ts
-  // `decideSlackDelivery`), and channel-reader answers it from its queue state at that
-  // moment: still full (429 again) or with room (an enqueue). Slack gets 200 either way.
+  // S203 reader half (R202; pr01-slack-accept-mark R7, R9). A refusal by a full
+  // conversation queue is not retryable at the reader: Slack gets 200. The reader keeps no
+  // entry, so a later delivery of the event, with or without a retry header, is handed
+  // off, and channel-reader answers it from its queue state at that moment: still full
+  // (429 again) or with room (an enqueue). Slack gets 200 either way.
   it.each([
     ['still full', QUEUE_SATURATED],
     ['with room again', OK],
   ])(
-    'a full conversation queue acknowledges 200 and keeps the entry; the Slack retry is forwarded (queue %s)',
+    'a full conversation queue acknowledges 200; a re-delivery and the Slack retry are handed off (queue %s)',
     async (_queueState, retryAnswer) => {
       channelReader.setResponder((_handoff, index) => (index === 0 ? QUEUE_SATURATED : retryAnswer))
       const event = humanMessage()
@@ -435,19 +447,18 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
         expect.objectContaining({ status: 429, error: 'conversation_queue_saturated' }),
       ])
 
-      // The kept entry: the re-delivery is answered 200 ignored, and not handed off.
-      expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
-      expect(channelReader.handoffs).toHaveLength(1)
-
-      // Slack's retry of the envelope is forwarded with its retry number.
-      expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
-      const handoffs = await handoffCount(2)
-      expect(handoffs).toHaveLength(2)
-      expect(handoffs[1]!.body).toMatchObject({
-        providerEventId: handoffs[0]!.body.providerEventId,
-        slackRetryNum: 1,
-      })
+      // The re-delivery is handed off and answered 200.
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+      expect(await handoffCount(2)).toHaveLength(2)
       expect(channelReader.endings[1]).toMatchObject({ index: 1, ending: retryAnswer.status })
+
+      // Slack's retry of the envelope is handed off, without its retry number (X7).
+      expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
+      const handoffs = await handoffCount(3)
+      expect(handoffs).toHaveLength(3)
+      expect(handoffs[2]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
+      expect(handoffs[2]!.body).not.toHaveProperty('slackRetryNum')
+      expect(channelReader.endings[2]).toMatchObject({ index: 2, ending: retryAnswer.status })
       expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
     }
   )
@@ -462,13 +473,14 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
     const handoffs = await handoffCount(2)
     expect(handoffs).toHaveLength(2)
-    expect(handoffs.map(handoff => handoff.body.slackRetryNum)).toEqual([0, 1])
+    // X7: neither hand-off carries the retry number.
+    expect(handoffs.every(handoff => !('slackRetryNum' in handoff.body))).toBe(true)
     expect(warnEntries('slack_handoff_transient')).toEqual([
       expect.objectContaining({ status: 503, error: 'slack_adapter_unavailable' }),
     ])
 
-    // R6: channel-reader drops the connection. The attempt's entry is deleted, so the
-    // next delivery of the event owns a new entry and is handed off.
+    // R6: channel-reader drops the connection. The reader keeps no entry, so the next
+    // delivery of the event is handed off.
     channelReader.handoffs.length = 0
     channelReader.endings.length = 0
     channelReader.setResponder((_handoff, index) => (index === 0 ? 'destroy' : OK))
@@ -482,7 +494,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       error: 'channel_reader_unavailable',
     })
 
-    // R38: a transient enrollment handoff answers 503 and its entry is deleted.
+    // R38: a transient enrollment handoff answers 503, and its retry is handed off.
     // The answer is the one channel-reader gives an enrollment whose channel has
     // no Slack adapter.
     channelReader.handoffs.length = 0
@@ -508,9 +520,10 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     })
   })
 
-  // S4 reader half (R12 reader half, R79; r8 R207). channel-reader queues a forwarded
-  // retry and answers 200; its mark decides the duplicate inside the job.
-  it('a retry of an in-flight event is forwarded and answers 200', async () => {
+  // S4 reader half (R12 reader half, R79; r8 R207; pr01-slack-accept-mark R2, R6). A retry
+  // of an event whose first hand-off is still pending is handed off and answered from
+  // channel-reader's answer; channel-reader's accept mark decides the duplicate.
+  it('a retry of an in-flight event is handed off and answers 200', async () => {
     // R12: the retry arrives while the first handoff is pending.
     const release = deferred<FakeResponse>()
     channelReader.setResponder((_handoff, index) => (index === 0 ? release.promise : OK))
@@ -519,19 +532,17 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     await handoffCount(1)
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
     const handoffs = await handoffCount(2)
-    expect(handoffs[1]!.body).toMatchObject({
-      providerEventId: handoffs[0]!.body.providerEventId,
-      slackRetryNum: 1,
-    })
+    expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
+    expect(handoffs[1]!.body).not.toHaveProperty('slackRetryNum')
     expect(first.settled()).toBe(false)
     release.resolve(OK)
     expect(await first.done).toEqual(ACCEPTED)
-    // The forwarded retry left the first attempt's entry in place.
-    expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
-    expect(channelReader.handoffs).toHaveLength(2)
+    // A later delivery of the event is handed off again: the reader keeps no entry.
+    expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+    expect(await handoffCount(3)).toHaveLength(3)
 
-    // R79: the forwarded retry meets a refused connection; the first attempt's entry
-    // stays as it was.
+    // R79: the retry meets a refused connection and answers 503; a later delivery of
+    // the event is still handed off.
     channelReader.handoffs.length = 0
     const pending = deferred<FakeResponse>()
     channelReader.setResponder((_handoff, index) => (index === 0 ? pending.promise : OK))
@@ -547,8 +558,8 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     const holder = track(deliver(TARGET_OPEN, refused))
     await handoffCount(1)
     expect(await deliver(TARGET_OPEN, refused, '1', refusedCfg)).toEqual(RETRY_ANSWER)
-    expect(await deliver(TARGET_OPEN, refused)).toEqual(IGNORED)
-    expect(channelReader.handoffs).toHaveLength(1)
+    expect(await deliver(TARGET_OPEN, refused)).toEqual(ACCEPTED)
+    expect(await handoffCount(2)).toHaveLength(2)
     pending.resolve(OK)
     expect(await holder.done).toEqual(ACCEPTED)
     expect(warnEntries('slack_handoff_transient').at(-1)).toMatchObject({
@@ -586,7 +597,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 'aborted' })
     vi.useRealTimers()
 
-    // The attempt's entry was deleted: the next delivery is handed off.
+    // The reader keeps no entry: the next delivery is handed off.
     channelReader.setResponder(null)
     expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
     expect(await handoffCount(2)).toHaveLength(2)
@@ -653,7 +664,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
   })
 
   // S5 (R8): the verification answers after the budget is spent, so the handoff has no
-  // wait left. The reader answers 503 without a handoff request and keeps no entry.
+  // wait left. The reader answers 503 without a handoff request.
   it('a verification that spends the budget answers 503 without a handoff', async () => {
     // Only the clock is fake: the verification's own timer runs in real time, and the
     // fake control-api moves the clock past the deadline before it answers.
@@ -671,8 +682,8 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     // Liveness witness: the request was verified, once.
     expect(controlApi.slackVerifyCalls).toEqual([TARGET_OPEN.targetId])
     expect(channelReader.handoffs).toHaveLength(0)
-    // The attempt's entry was deleted: the next delivery of the event is handed off, and
-    // it is the only handoff the fake channel-reader received.
+    // The next delivery of the event is handed off, and it is the only handoff the fake
+    // channel-reader received.
     expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
     const handoffs = await handoffCount(1)
     expect(handoffs).toHaveLength(1)
@@ -754,29 +765,35 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     expect(await deliver(TARGET_CAPTURE_TWINS, CAPTURE_A_SHARE_COMMENT_APP_MENTION)).toEqual(
       RETRY_ANSWER
     )
-    // After the first's 503 rollback the twin owns the key and is handed off.
+    // The twin is handed off.
     const twin = await deliver(TARGET_CAPTURE_TWINS, CAPTURE_A_SHARE_COMMENT_MESSAGE)
     expect(twin).toEqual(ACCEPTED)
-    // The first's Slack retry is the twin of a live entry: ignored, not handed off.
+    // R11 (X5): the first's Slack retry is handed off too; channel-reader's accept mark
+    // decides that it is the twin of an accepted post.
     expect(await deliver(TARGET_CAPTURE_TWINS, CAPTURE_A_SHARE_COMMENT_APP_MENTION, '1')).toEqual(
-      IGNORED
+      ACCEPTED
     )
-    const handoffs = handoffsTo(TARGET_CAPTURE_TWINS)
-    expect(handoffs).toHaveLength(2)
-    expect(channelReader.endings.map(ending => ending.ending)).toEqual([503, 200])
+    const handoffs = await handoffCount(3)
+    expect(handoffsTo(TARGET_CAPTURE_TWINS)).toHaveLength(3)
+    expect(channelReader.endings.map(ending => ending.ending)).toEqual([503, 200, 200])
     expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
+    expect(handoffs[2]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
 
-    // R74: a Slack retry of an enrollment event whose entry is live is not forwarded.
+    // R22 (X5): a Slack retry of an enrollment event is handed off; channel-reader's
+    // enrollment mark stops a second confirm.
     const enrollment = slackHumanEvent({
       eventType: 'message',
       text: `${mention(BOT_A_USER_ID)} verify 975310`,
       ts: nextTs(),
     })
     expect(await deliver(TARGET_OPEN, enrollment)).toEqual(ACCEPTED)
-    expect(await deliver(TARGET_OPEN, enrollment, '1')).toEqual(IGNORED)
+    expect(await deliver(TARGET_OPEN, enrollment, '1')).toEqual(ACCEPTED)
+    await handoffCount(5)
     const enrollments = handoffsTo(TARGET_OPEN)
-    expect(enrollments).toHaveLength(1)
-    expect(enrollments[0]!.body.kind).toBe('slack.enrollment')
+    expect(enrollments.map(handoff => handoff.body.kind)).toEqual([
+      'slack.enrollment',
+      'slack.enrollment',
+    ])
   })
 
   // r3 S10 reader half (r8 C6:65; L-1, L-203). A click is a message hand-off, so
@@ -793,15 +810,19 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
   })
 
   // S13 (R30, R65-R67), server half.
-  it('a mention share is handed off once with the forwarded block', async () => {
+  // pr01-slack-accept-mark R11 (X5): the twin message envelope is handed off too, with the
+  // same provider event id; channel-reader's accept mark runs one job for the post.
+  it('a mention share and its twin are handed off with the forwarded block', async () => {
     expect(await deliver(TARGET_CAPTURE_MENTION, CAPTURE_A_SHARE_COMMENT_APP_MENTION)).toEqual(
       ACCEPTED
     )
     expect(await deliver(TARGET_CAPTURE_MENTION, CAPTURE_A_SHARE_COMMENT_MESSAGE)).toEqual(
-      IGNORED
+      ACCEPTED
     )
+    await handoffCount(2)
     const handoffs = handoffsTo(TARGET_CAPTURE_MENTION)
-    expect(handoffs).toHaveLength(1)
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
     expect(handoffs[0]!.body).toMatchObject({
       kind: 'slack.message',
       content: `revisa esto\n\nForwarded message from Fixture Person (${SHARE_CAPTURE_HUMAN_USER_ID}):\nBUG-344 original`,
@@ -819,20 +840,21 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       const event = humanMessage()
       expect(await deliver(TARGET_OPEN, event, '3')).toEqual(ACCEPTED)
       const handoffs = await handoffCount(1)
-      expect(handoffs[0]!.body.slackRetryNum).toBe(3)
+      expect(handoffs).toHaveLength(1)
+      expect(handoffs[0]!.body).not.toHaveProperty('slackRetryNum')
       const dropped = errorEntries('slack_handoff_dropped')
       expect(dropped).toEqual([
         expect.objectContaining({
           level: 'error',
           status: 503,
           error: 'slack_adapter_unavailable',
-          ownedEntry: true,
           providerEventId: handoffs[0]!.body.providerEventId,
         }),
       ])
-      expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerEventId', 'status'])
+      // X6: the record has no `ownedEntry` field.
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'providerEventId', 'status'])
       expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
-      // The owned entry was deleted: the event delivered again is handed off.
+      // The reader keeps no entry: the event delivered again is handed off.
       expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
       expect(await handoffCount(2)).toHaveLength(2)
     })
@@ -862,11 +884,10 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
         expect.objectContaining({
           status: 503,
           error: 'slack_adapter_unavailable',
-          ownedEntry: true,
           providerChannelId: SLACK_CHANNEL_ID,
         }),
       ])
-      expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerChannelId', 'status'])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'providerChannelId', 'status'])
       expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
       expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
       const both = await handoffCount(2)
@@ -899,32 +920,33 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       channelReader.setResponder(() => 'destroy')
       expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
       expect(channelReader.endings[0]).toMatchObject({ index: 0, ending: 'destroyed' })
-      expect(errorEntries('slack_handoff_dropped')).toEqual([
-        expect.objectContaining({ error: 'channel_reader_unavailable', ownedEntry: true }),
-      ])
+      const dropped = errorEntries('slack_handoff_dropped')
+      expect(dropped).toEqual([expect.objectContaining({ error: 'channel_reader_unavailable' })])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'providerEventId', 'status'])
       expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
     })
 
-    // S6 (C3 R6, R14): the last retry of an event whose first delivery is still in flight
-    // is forwarded; its drop leaves the owner's entry alone.
-    it("a forwarded last retry is dropped without touching the owner's entry", async () => {
+    // S6 (C3 R6, R14; pr01-slack-accept-mark R4, R6): the last retry of an event whose
+    // first delivery is still in flight is handed off; its drop leaves no state at the
+    // reader, so a later delivery of the event is handed off too.
+    it('a last retry of an in-flight event is handed off and dropped; the reader keeps no entry', async () => {
       const release = deferred<FakeResponse>()
       channelReader.setResponder((_handoff, index) =>
-        index === 0 ? release.promise : MESSAGE_ADAPTER_UNAVAILABLE
+        index === 0 ? release.promise : index === 1 ? MESSAGE_ADAPTER_UNAVAILABLE : OK
       )
       const event = humanMessage()
       const owner = track(deliver(TARGET_OPEN, event))
       await handoffCount(1)
       expect(await deliver(TARGET_OPEN, event, '3')).toEqual(ACCEPTED)
       expect(await handoffCount(2)).toHaveLength(2)
-      expect(errorEntries('slack_handoff_dropped')).toEqual([
-        expect.objectContaining({ status: 503, ownedEntry: false }),
-      ])
+      const dropped = errorEntries('slack_handoff_dropped')
+      expect(dropped).toEqual([expect.objectContaining({ status: 503 })])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'providerEventId', 'status'])
       release.resolve(OK)
       expect(await owner.done).toEqual(ACCEPTED)
-      // The owner's entry survived: a probe of the event is ignored.
-      expect(await deliver(TARGET_OPEN, event)).toEqual(IGNORED)
-      expect(channelReader.handoffs).toHaveLength(2)
+      // A probe of the event is handed off: channel-reader decides.
+      expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
+      expect(await handoffCount(3)).toHaveLength(3)
     })
 
     // S7 (C3 R2): a definitive failure keeps its answer and its log at the last retry.
@@ -947,9 +969,9 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       const event = humanMessage()
       expect(await deliver(TARGET_OPEN, event, '7')).toEqual(ACCEPTED)
       expect(await handoffCount(1)).toHaveLength(1)
-      expect(errorEntries('slack_handoff_dropped')).toEqual([
-        expect.objectContaining({ status: 503, ownedEntry: true }),
-      ])
+      const dropped = errorEntries('slack_handoff_dropped')
+      expect(dropped).toEqual([expect.objectContaining({ status: 503 })])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'providerEventId', 'status'])
       expect(warnEntries('slack_handoff_transient')).toHaveLength(0)
       expect(await deliver(TARGET_OPEN, event)).toEqual(ACCEPTED)
       expect(await handoffCount(2)).toHaveLength(2)
@@ -983,9 +1005,9 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       expect(channelReader.handoffs).toHaveLength(0)
       const dropped = errorEntries('slack_handoff_dropped')
       expect(dropped).toEqual([
-        expect.objectContaining({ error: 'slack_ack_deadline', ownedEntry: true }),
+        expect.objectContaining({ error: 'slack_ack_deadline' }),
       ])
-      expect(recordKeys(dropped[0]!)).toEqual(['error', 'ownedEntry', 'providerEventId'])
+      expect(recordKeys(dropped[0]!)).toEqual(['error', 'providerEventId'])
     })
   })
 
