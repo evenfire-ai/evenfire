@@ -506,8 +506,15 @@ conversation of that workspace that the app serves.
    the conversation type and title, and who confirmed it, and fills in
    `slackSettings.workspaceId` if it was empty.
 
-The `userIds` plus `workspaceId` pair recorded here is the only identity form
-valid for workflow approval decisions. Legacy `userNames` groups are a chat-only
+Approval decisions in Slack do not read the `userIds` and `workspaceId` recorded
+in `spec.slack[]`; control-api matches the person who decides against its own
+records. When a Slack button names the bot by its alias only and the approval
+request is bound to a CommunicationChannel, control-api matches the clicker's
+Slack link for that workspace. It then requires that the alias names that
+CommunicationChannel, that the CommunicationChannel exists, that its Host is one
+of the Hosts the deciding caller acts for, and that the linked user can use it.
+Every other Slack decision matches the clicker's verified Slack account, which
+the confirmation above also records. Legacy `userNames` groups are a chat-only
 allowlist and are rejected as approval identity.
 
 ## Talk to the agent
