@@ -295,22 +295,26 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
     }
     return NOT_FOUND
   }
+  // The matched user's access read comes before the link transaction: a
+  // denied match writes nothing.
+  const matched = matches[0]!
+  if (!channelGrants(m, bot, matched.id) || !matched.active) return ACCESS_DENIED
   const active = activeIdentity(m, key)
-  let userId: string
-  if (active) {
-    userId = active.userId
-  } else if (
+  if (active) return yield* finishModel(m, key, bot, active.userId, false, false)
+  if (
     m.identities.some(
       row => row.key === key && (row.reason === 'user_unlink' || row.reason === 'admin_removal')
     )
   ) {
     return NOT_FOUND
-  } else {
-    deleteUnmatchedOfKey(m, key)
-    m.identities.push({ key, userId: matches[0]!.id, origin: 'email', active: true, reason: null })
-    userId = matches[0]!.id
   }
-  return yield* finishModel(m, key, bot, userId, false, false)
+  // One transaction writes the identity and the projected row of the channel.
+  deleteUnmatchedOfKey(m, key)
+  m.identities.push({ key, userId: matched.id, origin: 'email', active: true, reason: null })
+  if (!m.accounts.some(row => row.active && row.key === key && row.bot === bot)) {
+    m.accounts.push({ key, bot, userId: matched.id, active: true, projected: true })
+  }
+  return { ok: true, userId: matched.id }
 }
 
 function* finishModel(

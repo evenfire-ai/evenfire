@@ -821,8 +821,8 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('an identity whose user cannot access the receiving channel answers 403 and writes no row', async () => {
-    const ana = await insertUser('ana@example.test')
+  it('an email match whose user cannot access the receiving channel answers 403 and writes neither identity nor row', async () => {
+    await insertUser('ana@example.test')
     addChannel('slack-a', [])
     slack.email = 'ana@example.test'
 
@@ -832,10 +832,45 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       error: 'communication_channel_access_denied',
     })
 
-    expect(await identities()).toEqual([
-      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
-    ])
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
+    expect(gatewayReads.getResource).toBeGreaterThanOrEqual(1)
+  })
+
+  it('a Postgres error on the account row insert of an email link rolls back the identity too', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    // The hook: a trigger that fails the sender's account row insert. Its
+    // counter is a sequence, which a rollback does not reset.
+    await pool.query(`CREATE SEQUENCE s17_insert_hook_fired`)
+    await pool.query(
+      `CREATE FUNCTION s17_fail_account_insert() RETURNS trigger LANGUAGE plpgsql AS $$
+       BEGIN
+         PERFORM nextval('s17_insert_hook_fired');
+         RAISE EXCEPTION 's17 injected account insert failure';
+       END $$`
+    )
+    await pool.query(
+      `CREATE TRIGGER s17_fail_account_insert BEFORE INSERT ON workflow_approval_medium_accounts
+         FOR EACH ROW WHEN (NEW.provider_user_id = '${SENDER}')
+         EXECUTE FUNCTION s17_fail_account_insert()`
+    )
+    try {
+      await expect(resolve('slack-a')).rejects.toThrow('s17 injected account insert failure')
+      const fired = await pool.query<{ last_value: string; is_called: boolean }>(
+        `SELECT last_value, is_called FROM s17_insert_hook_fired`
+      )
+      expect(fired.rows[0]).toEqual({ last_value: '1', is_called: true })
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(await identities()).toEqual([])
+      expect(await accounts()).toEqual([])
+    } finally {
+      await pool.query(`DROP TRIGGER s17_fail_account_insert ON workflow_approval_medium_accounts`)
+      await pool.query(`DROP FUNCTION s17_fail_account_insert()`)
+      await pool.query(`DROP SEQUENCE s17_insert_hook_fired`)
+    }
     expect(gatewayReads.getResource).toBeGreaterThanOrEqual(1)
   })
 

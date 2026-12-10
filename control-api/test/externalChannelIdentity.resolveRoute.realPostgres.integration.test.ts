@@ -156,9 +156,17 @@ describeRealPostgres(
       usersInfoCalls: 0,
     }
     const channels = new Map<string, ChannelFixture>()
+    // When set, every channel read after the first `users.info` call throws an
+    // error with no HTTP status (the route answers 500) and is recorded.
+    let failChannelReadsAfterLookup = false
+    const failedChannelReads: string[] = []
 
     const gateway = {
       async getResource(plural: string, name: string, namespace: string) {
+        if (failChannelReadsAfterLookup && slack.usersInfoCalls > 0) {
+          failedChannelReads.push(`${namespace}/${name}`)
+          throw new Error('apiserver unavailable')
+        }
         const channel = channels.get(`${namespace}/${name}`)
         if (plural !== 'communicationchannels' || !channel) throw notFound()
         return {
@@ -291,6 +299,8 @@ describeRealPostgres(
       })
       channels.clear()
       channels.set(`${NS}/slack-a`, { users: [MEMBER_U, MEMBER_V], hostRef: HOST })
+      failChannelReadsAfterLookup = false
+      failedChannelReads.length = 0
     })
 
     async function insertUser(id: string, email: string): Promise<void> {
@@ -999,9 +1009,17 @@ describeRealPostgres(
       record('slack lookup provider failure', answer)
     })
 
-    it('answers 403 when the matched user cannot access the receiving channel', async () => {
+    it('answers 403 when the matched user cannot access the receiving channel, with nothing written', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       channels.set(`${NS}/slack-a`, { users: [], hostRef: HOST })
+      // An unmatched row of the key on another channel: a denied match leaves it.
+      await pool.query(
+        `INSERT INTO external_channel_unmatched_senders
+           (communication_channel_ref, medium, provider_scope_id, provider_account_id,
+            attempt_count, first_seen_at, last_seen_at, looked_up_at)
+         VALUES ('channels/slack-z', 'slack', $1, $2, 1, now(), now(), now())`,
+        [WORKSPACE, SENDER]
+      )
 
       const answer = await resolveThroughRoute([HOST], {
         providerIdentity: slackIdentity('slack-a'),
@@ -1012,8 +1030,52 @@ describeRealPostgres(
         body: { error: 'communication_channel_access_denied' },
       })
       expect(slack.usersInfoCalls).toBe(1)
+      expect(await identities()).toEqual([])
       expect(await accounts()).toEqual([])
+      expect(await unmatched()).toEqual([
+        { communication_channel_ref: 'channels/slack-z', attempt_count: 1 },
+      ])
       record('matched user without access to the receiving channel', answer)
+
+      // No identity holds the key, so the next message looks the sender up again.
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual(answer)
+      expect(slack.usersInfoCalls).toBe(2)
+      expect(await identities()).toEqual([])
+      expect(await accounts()).toEqual([])
+
+      // Access granted: the lookup links the identity and the row together.
+      channels.set(`${NS}/slack-a`, { users: [MEMBER_U], hostRef: HOST })
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
+      expect(slack.usersInfoCalls).toBe(3)
+      expect(await identities()).toEqual([
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: null, active: true },
+      ])
+      expect((await accounts()).map(row => [row.communication_channel_ref, row.projected])).toEqual(
+        [['channels/slack-a', true]]
+      )
+      expect(await unmatched()).toEqual([])
+    })
+
+    it('answers 500 with nothing written when the access read of the matched user throws', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      failChannelReadsAfterLookup = true
+
+      const answer = await resolveThroughRoute([HOST], {
+        providerIdentity: slackIdentity('slack-a'),
+      })
+
+      expect(answer.status).toBe(500)
+      // Witness: the lookup matched the user, then the access read of the
+      // receiving channel was attempted once and threw.
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(failedChannelReads).toEqual([`${NS}/slack-a`])
+      expect(await identities()).toEqual([])
+      expect(await accounts()).toEqual([])
+      expect(await unmatched()).toEqual([])
     })
 
     it('matches every answer of this run with the shared fixture file', async () => {

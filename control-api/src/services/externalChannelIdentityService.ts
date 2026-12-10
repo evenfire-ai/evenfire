@@ -95,8 +95,11 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * (4) the Slack email lookup and match: a sender with no email, with an email
  * that matches no single active user, or of a Slack team other than the bot's
  * is recorded as unmatched; a message workspace other than the bot's team, a
- * missing scope or a failed lookup writes nothing, (5) the access check for
- * the receiving channel and the projection of an account row for it.
+ * missing scope or a failed lookup writes nothing, (5) for an email match, the
+ * matched user's access check for the receiving channel (denied or thrown:
+ * nothing written), then one transaction that writes the identity and the
+ * projected account row together; after steps (1) and (2), the access check
+ * and the projection of an account row for the receiving channel.
  */
 export async function resolveExternalChannelSender(
   input: ResolveExternalChannelSenderInput,
@@ -162,9 +165,37 @@ export async function resolveExternalChannelSender(
         await upsertUnmatchedSender(channel.ref, key)
         return NOT_FOUND
       }
-      const linkedUserId = await linkIdentityByEmail(key, matchedUserId)
-      if (!linkedUserId) return NOT_FOUND
-      return finishResolve(input, deps, linkedUserId, null)
+      // The access read comes before any write: a matched user who cannot
+      // access the receiving channel, or a read that throws, leaves nothing.
+      if (
+        !(await userCanAccessSlackCommunicationChannel({
+          gateway: deps.gateway,
+          userId: matchedUserId,
+          hostRef: channel.hostRef,
+          channelName: channel.name,
+          channelNamespace: channel.namespace,
+        }))
+      ) {
+        return ACCESS_DENIED
+      }
+      const link = await linkIdentityAndAccountByEmail({
+        key,
+        userId: matchedUserId,
+        providerChannelId: input.providerChannelId,
+        communicationChannelRef: channel.ref,
+      })
+      switch (link.kind) {
+        case 'linked':
+          return { ok: true, userId: matchedUserId }
+        case 'held':
+          return finishResolve(input, deps, link.userId, null)
+        case 'refused':
+          return NOT_FOUND
+        default: {
+          const unhandled: never = link
+          throw new Error(`Unhandled email link outcome: ${(unhandled as { kind: string }).kind}`)
+        }
+      }
     }
     default: {
       const unhandled: never = lookup
@@ -413,32 +444,65 @@ export async function readSlackChannelBotToken(
   return Buffer.from(encoded, 'base64').toString('utf8').trim() || null
 }
 
+type EmailLinkResult = { kind: 'linked' } | { kind: 'held'; userId: string } | { kind: 'refused' }
+
 /**
- * The match transaction: the matched user is still active, the key has no
- * active identity of another user and is not blocked, then the identity is
- * written with `origin = 'email'` and the key's unmatched rows are deleted.
- * Returns the key's active user, or null (no write) when the user is no longer
- * active or an unlink blocked the key during the lookup.
+ * The match transaction, run after the access read passed: the matched user is
+ * still active, the key has no active identity and is not blocked, then the
+ * key's unmatched rows are deleted, the identity is written with
+ * `origin = 'email'` and, in the same transaction, the projected account row of
+ * the receiving channel. `held` names the user of an active identity the
+ * transaction found or lost the insert to (no row is written for it here);
+ * `refused` means no write: the user is no longer active, an unlink blocked
+ * the key, or no active identity could be read after the insert.
  */
-async function linkIdentityByEmail(key: SlackIdentityKey, userId: string): Promise<string | null> {
+async function linkIdentityAndAccountByEmail(params: {
+  key: SlackIdentityKey
+  userId: string
+  providerChannelId: string
+  communicationChannelRef: string
+}): Promise<EmailLinkResult> {
+  const { key, userId } = params
   return withTransaction(async db => {
     const user = await db.query(
       `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
       [userId]
     )
-    if ((user.rowCount ?? 0) === 0) return null
+    if ((user.rowCount ?? 0) === 0) return { kind: 'refused' }
     const rows = await selectIdentitiesOfKeyForUpdate(db, key)
     const active = rows.find(row => row.disabledAt === null)
-    if (active) return active.userId
+    if (active) return { kind: 'held', userId: active.userId }
     if (
       rows.some(
         row => row.disabledReason === 'user_unlink' || row.disabledReason === 'admin_removal'
       )
     ) {
-      return null
+      return { kind: 'refused' }
     }
     await deleteUnmatchedSendersOfKey(db, key)
-    return insertIdentity(db, key, userId, 'email')
+    const holder = await insertIdentity(db, key, userId, 'email')
+    if (holder === null) return { kind: 'refused' }
+    if (holder !== userId) return { kind: 'held', userId: holder }
+    await insertProjectedSlackAccountRow(db, {
+      userId,
+      key,
+      providerChannelId: params.providerChannelId,
+      communicationChannelRef: params.communicationChannelRef,
+    })
+    const row = await db.query(
+      `SELECT 1
+         FROM workflow_approval_medium_accounts
+        WHERE medium = 'slack' AND provider_workspace_id = $1 AND provider_user_id = $2
+          AND user_id = $3 AND disabled_at IS NULL
+        LIMIT 1`,
+      [key.providerScopeId, key.providerAccountId, userId]
+    )
+    if ((row.rowCount ?? 0) === 0) {
+      // The conflict index only skips the insert over an identical active row,
+      // so this state means the invariant broke: roll back the identity too.
+      throw new Error('slack_email_link_account_row_missing')
+    }
+    return { kind: 'linked' }
   })
 }
 
@@ -515,22 +579,35 @@ async function projectSlackAccountRow(params: {
       [params.key.providerScopeId, params.key.providerAccountId, params.userId]
     )
     if ((identity.rowCount ?? 0) === 0) return false
-    await db.query(
-      `INSERT INTO workflow_approval_medium_accounts
-         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
-          communication_channel_ref, verified_at, projected)
-       VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)
-       ON CONFLICT DO NOTHING`,
-      [
-        params.userId,
-        params.key.providerAccountId,
-        params.key.providerScopeId,
-        params.providerChannelId,
-        params.communicationChannelRef,
-      ]
-    )
+    await insertProjectedSlackAccountRow(db, params)
     return true
   })
+}
+
+/** The projected account row of (conversation, receiving channel), inside the caller's transaction. */
+async function insertProjectedSlackAccountRow(
+  db: DbClient,
+  params: {
+    userId: string
+    key: SlackIdentityKey
+    providerChannelId: string
+    communicationChannelRef: string
+  }
+): Promise<void> {
+  await db.query(
+    `INSERT INTO workflow_approval_medium_accounts
+       (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+        communication_channel_ref, verified_at, projected)
+     VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)
+     ON CONFLICT DO NOTHING`,
+    [
+      params.userId,
+      params.key.providerAccountId,
+      params.key.providerScopeId,
+      params.providerChannelId,
+      params.communicationChannelRef,
+    ]
+  )
 }
 
 /**

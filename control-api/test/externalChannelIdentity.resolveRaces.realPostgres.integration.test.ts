@@ -10,6 +10,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
+import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   confirmMediumLinkSessionFromReader,
   createMediumLinkSession,
@@ -374,7 +375,14 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     })
   }
 
-  async function lockTable(table: string): Promise<TableLock> {
+  /**
+   * Locks `table` on a separate client. SHARE ROW EXCLUSIVE parks writers
+   * only; ACCESS EXCLUSIVE also parks plain reads of the table.
+   */
+  async function lockTable(
+    table: string,
+    mode: 'SHARE ROW EXCLUSIVE' | 'ACCESS EXCLUSIVE' = 'SHARE ROW EXCLUSIVE'
+  ): Promise<TableLock> {
     const client: PoolClient = await pool.connect()
     let open = true
     const end = async (statement: 'COMMIT' | 'ROLLBACK') => {
@@ -388,7 +396,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     }
     try {
       await client.query('BEGIN')
-      await client.query(`LOCK TABLE ${table} IN SHARE ROW EXCLUSIVE MODE`)
+      await client.query(`LOCK TABLE ${table} IN ${mode} MODE`)
     } catch (err) {
       await end('ROLLBACK')
       throw err
@@ -630,5 +638,105 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       [CONV, false],
       [CONV2, true],
     ])
+  })
+
+  it('an email match whose key is code-linked and admin-unlinked while users.info waits answers 403 when the matched user cannot access the receiving channel, with nothing written', async () => {
+    await insertUser('ana@example.test')
+    const bob = await insertUser('bob@example.test')
+    addChannel('slack-a', [])
+    addChannel('slack-b', [bob])
+    slack.email = 'ana@example.test'
+
+    holdUsersInfo()
+    const pending = resolve('slack-a')
+    const settled = Promise.allSettled([pending])
+    try {
+      await waitFor(() => heldUsersInfo.length === 1, 'users.info arrival')
+      expect(await codeLink(bob, 'slack-b')).toMatchObject({ ok: true })
+      const { rows } = await pool.query<{ id: string }>(
+        `SELECT id FROM workflow_approval_medium_accounts WHERE user_id = $1 AND disabled_at IS NULL`,
+        [bob]
+      )
+      expect(rows).toHaveLength(1)
+      await expect(
+        disableVerifiedMediumAccount({ userId: bob, accountId: rows[0]!.id })
+      ).resolves.toBe(true)
+      expect(await identities()).toEqual([
+        { user_id: bob, origin: 'code', disabled_reason: 'admin_removal', active: false },
+      ])
+      releaseUsersInfo()
+      // The access read runs before the link transaction, so the matched
+      // user's missing access answers 403 before the unlink reason is read.
+      await expect(pending).resolves.toEqual({
+        status: 403,
+        body: { error: 'communication_channel_access_denied' },
+      })
+    } finally {
+      releaseUsersInfo()
+      await settled
+    }
+
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: bob, origin: 'code', disabled_reason: 'admin_removal', active: false },
+    ])
+    expect(
+      (await accounts()).map(row => [row.user_id, row.communication_channel_ref, row.active])
+    ).toEqual([[bob, 'channels/slack-b', false]])
+  })
+
+  it('an email match whose user is made non-active while its access read waits answers 403 with no identity and no row', async () => {
+    const ana = await insertUser('ana@example.test')
+    const retirer = await insertUser('retirer@example.test')
+    const operation = await pool.query<{ id: string }>(
+      `INSERT INTO desktop_user_retirement_operations(
+         actor_type, actor_desktop_user_id, target_user_id, idempotency_key_hash,
+         request_fingerprint, reason
+       ) VALUES ('platform_user', $1, $2, repeat('a', 64), repeat('b', 64), 'fixture retirement')
+       RETURNING id`,
+      [retirer, ana]
+    )
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+
+    holdUsersInfo()
+    const pending = resolve('slack-a')
+    const settled = Promise.allSettled([pending])
+    let lock: TableLock | null = null
+    try {
+      await waitFor(() => heldUsersInfo.length === 1, 'users.info arrival')
+      // The access read lists the user's agents from user_agents
+      // (getUserAgents); ACCESS EXCLUSIVE parks that read.
+      lock = await lockTable('user_agents', 'ACCESS EXCLUSIVE')
+      releaseUsersInfo()
+      await waitFor(
+        async () => (await lockWaiters('user_agents')).length > 0,
+        'access read waiting on user_agents'
+      )
+      // Parked in the access read after the email match: nothing written yet.
+      expect(await identities()).toEqual([])
+      expect(await accounts()).toEqual([])
+      await pool.query(
+        `UPDATE users
+            SET lifecycle_state = 'retired', retired_at = now(),
+                retirement_reason = 'fixture retirement', retired_by_type = 'platform_user',
+                retired_by_desktop_user_id = $2, retirement_operation_id = $3
+          WHERE id = $1`,
+        [ana, retirer, operation.rows[0]!.id]
+      )
+      await lock.commit()
+      await expect(pending).resolves.toEqual({
+        status: 403,
+        body: { error: 'communication_channel_access_denied' },
+      })
+    } finally {
+      releaseUsersInfo()
+      await lock?.rollback()
+      await settled
+    }
+
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
   })
 })
