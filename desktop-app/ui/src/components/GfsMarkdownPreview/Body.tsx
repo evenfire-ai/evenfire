@@ -9,9 +9,12 @@
 // http(s):/mailto:/# fragments; every code block renders as plain
 // `pre` > `code` except a `mermaid` fence. That fence is shown as an inert
 // `<img src="data:image/svg+xml;charset=utf-8,…">` diagram; Mermaid draws it in
-// a temporary `document.body` node that it removes afterwards, contained by the
-// renderer CSP, a locked Mermaid configuration and a gate that never renders a
-// fence carrying its own settings (`%%{…}%%` or front matter). A fence that is
+// a temporary `document.body` node that it removes afterwards. Requests made
+// during that live render are bounded by the renderer CSP and, for `file:`
+// URLs that name a host (UNC/SMB on Windows), by the main-process file-host
+// request guard (`src/fileHostRequestGuard.ts`), which is the control. A locked
+// Mermaid configuration and a gate that never renders a fence carrying its own
+// settings (`%%{…}%%` or front matter) are defence in depth. A fence that is
 // gated or fails to render stays `pre` > `code` with a note. Covered by the
 // GfsMarkdownPreview, GfsMarkdownPreviewBody and GfsMermaid suites.
 import { Children, isValidElement, useCallback, useEffect, useId, useRef, useState } from 'react'

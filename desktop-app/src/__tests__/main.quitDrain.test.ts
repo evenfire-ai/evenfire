@@ -141,6 +141,8 @@ vi.mock('electron', () => ({
   },
   safeStorage: { isEncryptionAvailable: () => false },
   nativeTheme: { shouldUseDarkColors: false, on: vi.fn() },
+  // main.ts installs the file-host request guard on the default session.
+  session: { defaultSession: { webRequest: { onBeforeRequest: vi.fn() } } },
   powerMonitor: { on: vi.fn() },
   Notification: vi.fn(),
   clipboard: { writeText: vi.fn() },

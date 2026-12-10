@@ -16,8 +16,13 @@ import { build } from 'vite'
  *
  * Under `file://`, CSP `'self'` admits `file://<any-host>/…`, which on Windows
  * is a UNC/SMB fetch. Mermaid renders into a temporary node in
- * `document.body`, so a diagram that could set `htmlLabels` or `themeCSS`
- * could make the page request such a URL. T-SEC asserts that it cannot.
+ * `document.body`, so a diagram can make the page request such a URL. In the
+ * app the control is the main-process file-host request guard, proven in real
+ * Electron by `npm run test:native:file-host-request-guard`; plain Chromium
+ * here has no such guard. T-SEC asserts the defence in depth: a fence that sets
+ * `htmlLabels` or `themeCSS` is refused, and the locked configuration ignores
+ * those settings even when called directly. R15 documents the settings-free
+ * payloads that only the guard can stop.
  */
 
 const uiRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
@@ -42,6 +47,27 @@ const JOURNEY_FENCE = [
   '  title My working day',
   '  section Go to work',
   '    Make tea: 5: Me',
+].join('\n')
+
+// Settings-free statements that make Mermaid itself request a URL during its
+// live render (spec 140 r3, R15). They are valid diagrams, so the directive
+// gate must not block them; stopping their `file://<host>` requests is the
+// main-process guard's job (test/native/file-host-request-guard.fixture.ts).
+const R15_IMAGE_SHAPE_FENCE = [
+  'flowchart LR',
+  `  A@{ img: "file://${PROBE_HOST}/share/x.png" }`,
+].join('\n')
+const R15_STATE_CLASSDEF_FENCE = [
+  'stateDiagram-v2',
+  `  classDef bad background-image:url(//${PROBE_HOST}/a.png)`,
+  '  [*] --> A',
+  '  class A bad',
+].join('\n')
+const R15_BLOCK_CLASSDEF_FENCE = [
+  'block-beta',
+  '  a b',
+  `  classDef c mask-image:url(file://${PROBE_HOST}/b.png)`,
+  '  class b c',
 ].join('\n')
 
 const fence = (source: string) => ['```mermaid', source, '```', ''].join('\n')
@@ -220,6 +246,52 @@ describe('GFS Markdown preview Mermaid diagrams under file:// (spec 140 r2)', ()
         )
       ).toEqual([])
       expect(pageErrors).toEqual([])
+    } finally {
+      await page.close()
+    }
+  }, 120_000)
+  it('R15: settings-free fences that reference file: hosts are valid diagrams the gate does not block', async () => {
+    // Renderer-only (plain Chromium): nothing here can stop Mermaid's own
+    // request to the host, so this test deliberately asserts no request
+    // outcome. The gate for R15 is the main-process guard, proven in real
+    // Electron by `npm run test:native:file-host-request-guard`.
+    const markdown = [
+      '# R15',
+      '',
+      fence(R15_IMAGE_SHAPE_FENCE),
+      fence(R15_STATE_CLASSDEF_FENCE),
+      fence(R15_BLOCK_CLASSDEF_FENCE),
+    ].join('\n')
+    const { page } = await openPreview(markdown)
+    try {
+      await page.getByRole('article', { name: 'Markdown preview of diagram.md' }).waitFor()
+      await expect
+        .poll(
+          async () => {
+            const state = await articleState(page)
+            return state.images + state.notes.length
+          },
+          { timeout: 30_000 }
+        )
+        .toBe(3)
+      const perFence = await page
+        .getByRole('article', { name: 'Markdown preview of diagram.md' })
+        .evaluate(article =>
+          Array.from(article.children)
+            .filter(el => el.matches('pre, .da-gfs-markdown-mermaid'))
+            .map(el =>
+              el.matches('.da-gfs-markdown-mermaid')
+                ? 'image'
+                : el.nextElementSibling?.matches('.da-gfs-markdown-mermaid__note')
+                  ? el.nextElementSibling.textContent
+                  : 'code'
+            )
+        )
+      // None is mistaken for a fence with its own settings.
+      expect(perFence).not.toContain('Diagram uses settings the preview does not support.')
+      // The state and block diagrams render; the image-shape flowchart fails in
+      // Mermaid itself (after its image request) and falls back.
+      expect(perFence).toEqual(['Diagram could not be rendered.', 'image', 'image'])
     } finally {
       await page.close()
     }

@@ -20,6 +20,7 @@
     "test:native:sandbox-find": "npm run build:main --silent && node ./scripts/run-native-sandbox-find.mjs",
     "typecheck:native": "tsc -p tsconfig.native-tests.json --noEmit",
     "test:native:gfs-watch-ipc": "npm run build:main --silent && node ./scripts/run-native-gfs-watch-ipc.mjs",
+    "test:native:file-host-request-guard": "node ./scripts/run-native-file-host-request-guard.mjs",
     "test:native:sandbox-shortcut-focus": "npm run build:main --silent && node ./scripts/run-native-sandbox-shortcut-focus.mjs",
     "test:native:chat-workspace-geometry": "node ./scripts/run-native-chat-workspace-geometry.mjs",
     "test:native:sidebar-navigation-geometry": "node ./scripts/run-native-sidebar-navigation-geometry.mjs",

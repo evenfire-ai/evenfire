@@ -13,7 +13,10 @@ import type { MermaidConfig } from 'mermaid'
  * matter may not override. It repeats Mermaid 12.3.0's defaults (`secure`,
  * `securityLevel`, `startOnLoad`, `maxTextSize`, `suppressErrorRendering`,
  * `maxEdges`) and adds the label, theme, CSS and font keys, so the settings
- * above stay locked even if the preview's directive gate were bypassed.
+ * above stay locked even if the preview's directive gate were bypassed. This
+ * and the gate are defence in depth: diagram syntax without settings (CSS
+ * `classDef`, image shapes) can still make the live render request a URL, and
+ * the control for `file:` hosts is the main-process file-host request guard.
  */
 export const GFS_MERMAID_CONFIG: MermaidConfig = {
   startOnLoad: false,

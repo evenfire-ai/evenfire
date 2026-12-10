@@ -16,9 +16,11 @@ const UNSUPPORTED_SETTINGS_NOTE = 'Diagram uses settings the preview does not su
  * always has (`pre > code`), so the content is never blank. The finished
  * diagram is shown as an inert `<img>` with a
  * `data:image/svg+xml;charset=utf-8,` source; Mermaid's own temporary render
- * node in `document.body` is removed once it finishes. A fence that carries its
- * own Mermaid settings (`%%{…}%%` or front matter) is never loaded or rendered.
- * On failure the fence stays as code with a one-line note.
+ * node in `document.body` is removed once it finishes. Requests that render
+ * makes to a `file:` host are cancelled by the main-process file-host request
+ * guard, which is the control; refusing a fence that carries its own Mermaid
+ * settings (`%%{…}%%` or front matter: never loaded or rendered) is defence in
+ * depth. On failure the fence stays as code with a one-line note.
  */
 export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
   const [result, setResult] = useState<GfsMermaidDiagramResult | null>(null)

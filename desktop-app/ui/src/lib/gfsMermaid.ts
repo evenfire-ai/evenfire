@@ -89,9 +89,12 @@ function sizeSvgFromViewBox(svg: string): string {
 /**
  * Renders Mermaid source to a `data:image/svg+xml;charset=utf-8,` URI for an
  * inert `<img>`. Mermaid itself draws into a temporary node in `document.body`
- * and removes it afterwards; containment of that step comes from the renderer
- * CSP, the locked configuration (`GFS_MERMAID_CONFIG.secure`) and the
- * preview's directive gate (`usesUnsupportedMermaidSettings`).
+ * and removes it afterwards. Requests made during that live render are bounded
+ * by the renderer CSP and, for `file:` URLs that name a host, by the
+ * main-process file-host request guard (`src/fileHostRequestGuard.ts`), which
+ * is the control; the locked configuration (`GFS_MERMAID_CONFIG.secure`) and
+ * the preview's directive gate (`usesUnsupportedMermaidSettings`) are defence
+ * in depth.
  *
  * Rejects with a `GfsMermaidStageError` when Mermaid cannot load, the source
  * cannot be rendered, or the output cannot be sized. Resolves `null` without

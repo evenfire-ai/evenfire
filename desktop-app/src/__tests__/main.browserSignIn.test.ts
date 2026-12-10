@@ -159,6 +159,8 @@ vi.mock('electron', () => ({
   },
   safeStorage: { isEncryptionAvailable: () => false },
   nativeTheme: { shouldUseDarkColors: false, on: vi.fn() },
+  // main.ts installs the file-host request guard on the default session.
+  session: { defaultSession: { webRequest: { onBeforeRequest: vi.fn() } } },
   // Every listener is kept: `main.ts` registers several for each power event.
   powerMonitor: {
     on: vi.fn((event: string, listener: () => void) => {
