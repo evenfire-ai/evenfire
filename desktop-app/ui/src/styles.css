@@ -11393,11 +11393,18 @@ button.page-breadcrumb-link:hover:enabled {
   color: var(--warning);
 }
 
-.auth-provider-logo {
+.auth-provider-logo-frame {
+  display: grid;
   flex: none;
-  object-fit: contain;
+  place-items: center;
+  width: 30px;
+  height: 30px;
   background: var(--accent-contrast);
-  border-radius: var(--radius-xs);
+  border-radius: 50%;
+}
+
+.auth-provider-logo {
+  object-fit: contain;
 }
 
 .auth-button-loading {

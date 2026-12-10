@@ -135,25 +135,27 @@ export function DesktopLoginPanel(_props: DesktopLoginPanelProps) {
               <h1 className="cu-sidebar__title">Evenfire</h1>
             </div>
           </div>
-          <h2 className="page-title">{DESKTOP_SIGN_IN_COPY.pageTitle}</h2>
+          <h2 className="page-title cu-desktop-login__title">{DESKTOP_SIGN_IN_COPY.pageTitle}</h2>
           {errorCopy ? (
             <div className="message message--error-plain" role="alert">
               {errorCopy}
             </div>
           ) : null}
           {view.kind === 'ready' ? (
-            <>
-              <p className="cu-code-hint">{DESKTOP_SIGN_IN_COPY.pageDescription}</p>
+            <form
+              className="cu-auth-oidc-form"
+              method="post"
+              action={PROFILE_ROUTES.oidcDesktopStart}
+              onSubmit={handleSubmit}
+            >
+              <input type="hidden" name="desktopChallenge" value={view.challenge} />
+              <input type="hidden" name="desktopState" value={view.state} />
               {/* No name or value on the button: /api/oidc/desktop-start refuses any field but
                   these two. */}
-              <form method="post" action={PROFILE_ROUTES.oidcDesktopStart} onSubmit={handleSubmit}>
-                <input type="hidden" name="desktopChallenge" value={view.challenge} />
-                <input type="hidden" name="desktopState" value={view.state} />
-                <Button type="submit" className="cu-btn--block cu-oidc-button" disabled={submitted}>
-                  <OidcButtonContent label={view.label} />
-                </Button>
-              </form>
-            </>
+              <Button type="submit" className="cu-btn--block cu-oidc-button" disabled={submitted}>
+                <OidcButtonContent label={view.label} />
+              </Button>
+            </form>
           ) : null}
         </div>
       </div>
