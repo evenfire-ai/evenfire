@@ -66,9 +66,11 @@ rules:
   - apiGroups: [""]
     resources: ["services"]
     verbs: ["get", "list", "create", "update", "delete"]
-  # CommunicationChannel watch (#281): HCC counts CCs per host to drive
-  # per-Host channel-reader Deployment replicas. Read-only — CC CRUD is
-  # owned by control-api's /admin/communication-channels routes elsewhere.
+  # CommunicationChannel watch (#281): HCC reads each Host's
+  # CommunicationChannels for the per-Host reader snapshot (reader RBAC,
+  # credentials revision, replicas and the SecretResolved conditions) and for
+  # the channel-ingress and stateless checks. Read-only — CC CRUD is owned by
+  # control-api's /admin/communication-channels routes elsewhere.
   - apiGroups: ["clerum.io"]
     resources: ["communicationchannels"]
     verbs: ["get", "list", "watch"]
