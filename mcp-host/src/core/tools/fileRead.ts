@@ -4,8 +4,9 @@ import {
   protectedWorkspacePathMessage,
 } from '../../workspace/protectedPaths'
 import { Tool } from '../interfaces'
-import { ToolOutput } from '../types'
+import { ToolOutput, ValidationResult } from '../types'
 import { validatePath } from './pathValidation'
+import { requiredArgumentsValidator } from './requiredArguments'
 
 const MAX_READ_SIZE = 10 * 1024 * 1024 // 10MB
 
@@ -40,6 +41,10 @@ export class FileReadTool implements Tool {
   }
   requiresSanitization() {
     return true
+  }
+  private readonly checkParams = requiredArgumentsValidator(this.parametersSchema())
+  validateParams(params: Record<string, unknown>): ValidationResult {
+    return this.checkParams(params)
   }
   requiresApproval() {
     return false
