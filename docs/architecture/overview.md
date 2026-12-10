@@ -508,14 +508,15 @@ no `CommunicationChannel` CRDs reference its Host, and back to `replicas: 1`
 when the first CC is created. HCC drives this by watching CommunicationChannel
 CRDs in the `channels` namespace; on every event it re-reconciles the matching
 Host, which recomputes the Deployment template with `spec.replicas` set from
-the live CC count (`countCommunicationChannels(host.name)` in
-`McpServerWatcher`).
+the CommunicationChannel count of the pass's reader snapshot
+(`takeReaderSnapshot` in `HostReconciler`), taken only while the
+CommunicationChannel cache is authoritative.
 
 **Sequencing (R6-bis):** the CC watch's initial LIST runs before
-`fullReconcile(initialHosts)` (see `k8sClient.ts:start()`). Without this
-ordering, the first per-Host Deployment build would see an empty CC cache and
-scale every Host to 0 — including those with live CCs — until the watch event
-catches up. Same ordering principle as `sweepLegacyStaticChannelReader` (PR #282 / issue #273).
+`fullReconcile(initialHosts)` (see `k8sClient.ts:start()`). The ordering lets
+the first per-Host pass see the CommunicationChannels that already exist. While
+the cache is not authoritative, HCC takes no reader snapshot and leaves the
+reader RBAC and Deployment as they are. Same ordering principle as `sweepLegacyStaticChannelReader` (PR #282 / issue #273).
 
 **Cold-start latency:** when admin adds the first CC for a Host, the
 Deployment scales 0→1 and the pod takes ~10–30s to schedule + (cached) image
@@ -526,7 +527,9 @@ Host.
 Host cache is silently no-op'd (`reconcileHostsReferencingCC` returns
 without action). The Host watch will populate the cache later; the periodic
 `fullReconcile` recovers within `CONTEXT_MAPPER_HOST_RESYNC_SEC` (default 300s).
-`countCommunicationChannels` also returns 0 for unknown hosts.
+A Host with no CommunicationChannel in an authoritative cache gets a snapshot
+with count 0. While the cache is not authoritative there is no snapshot, and
+the reader RBAC and Deployment are left as they are.
 
 **MODIFIED with hostRef change:** the CC watch handler tracks the previous
 hostRef and reconciles BOTH the old and new Hosts on a `MODIFIED` event
@@ -1308,7 +1311,7 @@ This ensures that:
 | --------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only the Secrets its CommunicationChannels name                                                                                                       |
 | **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                                                                                          | `get` Secrets                                                                                                                                                                                      |
-| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `update`, `delete` ServiceAccounts, Roles, RoleBindings |
+| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `list`, `watch` CommunicationChannels and `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `update`, `delete` ServiceAccounts, Roles, RoleBindings |
 
 ### Secret Management
 

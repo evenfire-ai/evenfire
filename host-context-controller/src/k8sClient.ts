@@ -676,7 +676,10 @@ export async function listAllGlobalFileSystems(): Promise<GlobalFileSystemCRD[]>
 /**
  * List all CommunicationChannel CRDs in the channels namespace.
  *
- * HCC reads only spec.hostRef to count CCs per Host (#281).
+ * HCC reads only `spec.hostRef` and `spec.credentialsSecretRef.name`: the first
+ * groups CommunicationChannels per Host (#281), the second names the Secret
+ * behind the per-Host reader's Role, credentials revision and SecretResolved
+ * condition.
  * The per-Host channel-reader pod's own watch handles full CC config
  * (telegram[], email[], slack[]).
  */
@@ -1115,9 +1118,10 @@ export class McpServerWatcher implements McpServerProvider {
     // B2: Wire the CC cache-sync flag. While it is false HostReconciler
     // creates or updates no reader RBAC or Deployment, patches no revision and
     // writes no SecretResolved condition (runtime teardown still deletes them;
-    // the reader Service and egress NetworkPolicy are reconciled regardless),
-    // and the channel-ingress and stateless lifecycle checks do not trust the
-    // CC count.
+    // the egress NetworkPolicy is still reconciled, and the reader Service is
+    // reconciled on every pass that reaches the reader block, which a pass
+    // that did not apply the Host Deployment does not), and the channel-ingress
+    // and stateless lifecycle checks do not trust the CC count.
     this.hostReconciler.setIsCommunicationChannelCacheSynced(() =>
       this.isCommunicationChannelCacheSynced()
     )
