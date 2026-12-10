@@ -93,8 +93,15 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
   let adminPool: Pool
   let pool: Pool
   const database = `ndq_claim_round_trip_${randomBytes(6).toString('hex')}`
+  let previousDesktopFirst: boolean
 
   beforeAll(async () => {
+    // Desktop-first holds a plugin notification for the desktop grace window
+    // (notificationEmitter.ts next_attempt_at); with it off the delivery is
+    // claimable at once, as after the grace window ends. Only the plugin SDK
+    // block below enqueues plugin notifications.
+    previousDesktopFirst = config.notificationsDesktopFirstEnabled
+    config.notificationsDesktopFirstEnabled = false
     adminPool = new Pool({ connectionString: adminUrl })
     await adminPool.query(`CREATE DATABASE "${database}"`)
     pool = new Pool({ connectionString: databaseUrl(adminUrl!, database) })
@@ -104,6 +111,7 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
 
   afterAll(async () => {
     try {
+      config.notificationsDesktopFirstEnabled = previousDesktopFirst
       if (pool) await endPoolAndWaitForClients(pool)
       await adminPool.query(`DROP DATABASE IF EXISTS "${database}"`)
     } finally {
@@ -447,19 +455,6 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
   describe('plugin SDK deliveries: ack and fail follow the claim', () => {
     const PLUGIN_HOST = 'plugin-host'
     const WORKSPACE = 'T123'
-    let previousDesktopFirst: boolean
-
-    beforeAll(() => {
-      // Desktop-first holds a plugin notification for the desktop grace window
-      // (notificationEmitter.ts next_attempt_at); with it off the delivery is
-      // claimable at once, as after the grace window ends.
-      previousDesktopFirst = config.notificationsDesktopFirstEnabled
-      config.notificationsDesktopFirstEnabled = false
-    })
-
-    afterAll(() => {
-      config.notificationsDesktopFirstEnabled = previousDesktopFirst
-    })
 
     type Account = {
       medium: 'slack' | 'telegram' | 'teams'
