@@ -66,8 +66,9 @@ interface World {
   inFlight: Map<string, number>
   /**
    * Chats with a write in flight across a scope change, and no write since
-   * that main queues behind it: the new scope's first read may sample the
-   * disk before that write lands, and nothing reads it again. Accepted.
+   * that main queues behind it nor a read begun once it settled: the new
+   * scope's first read may sample the disk before that write lands. Accepted
+   * until the next such write or read, which must bring the disk's flag back.
    */
   excused: Set<string>
 }
@@ -79,6 +80,18 @@ const writeOutcome = fc.constantFrom<UnreadWriteOutcome>('ok', 'ok', 'before-wri
 /** The disk after a write main received: only a rejection before writing leaves it. */
 function applyWrite(world: World, chat: ChatRef, value: boolean, outcome: UnreadWriteOutcome) {
   if (outcome !== 'before-write') world.disk.set(keyOf(chat), value)
+}
+
+/**
+ * A local index read of the agent begins: it samples the disk after every
+ * write already answered, so it lifts the excuse of a chat with none in flight.
+ */
+function readBegins(world: World, agent: string) {
+  for (const key of [...world.excused]) {
+    if (key.startsWith(`${agent}:`) && (world.inFlight.get(key) ?? 0) === 0) {
+      world.excused.delete(key)
+    }
+  }
 }
 
 function scheduledWrite(
@@ -151,6 +164,7 @@ class FacadeRead implements fc.AsyncCommand<Model, World> {
   async run(_model: Model, world: World) {
     const { h, scheduler } = world
     const token = h.feeds.beginLocalRead()
+    readBegins(world, this.agent)
     void scheduler
       .schedule(Promise.resolve(), `facade ${this.agent}`)
       .then(() => h.store.getIndex(this.agent))
@@ -343,6 +357,64 @@ afterEach(() => {
 const seeds = (process.env.CATALOG_UNREAD_ORACLE_SEEDS ?? '3411,3412,3413').split(',').map(Number)
 const numRuns = Number(process.env.CATALOG_UNREAD_ORACLE_RUNS ?? 40)
 
+/** One run of the oracle: a world on a fresh store, the commands, rest, the check. */
+async function runOracle(
+  scheduler: fc.Scheduler,
+  initial: readonly boolean[],
+  commands: Iterable<fc.AsyncCommand<Model, World>>,
+  fillerCount: number
+) {
+  const disk = new Map(CHATS.map((chat, i) => [keyOf(chat), initial[i]!]))
+  // The engine's own index reads begin through the gate.
+  let onReadBegin: (agent: string) => void = () => undefined
+  const h = await createFeedsHarness({
+    agents: [X, Y],
+    local: async store => {
+      for (const chat of CHATS) {
+        await store.createChat(chat.agent, chat.chatId, {
+          updatedAt: new Date(T0 - 3_600_000).toISOString(),
+        })
+        if (disk.get(keyOf(chat))) await store.markUnreadTerminal(chat.agent, chat.chatId)
+      }
+    },
+    readGate: agent => {
+      onReadBegin(agent)
+      return scheduler.schedule(Promise.resolve(), `read ${agent}`)
+    },
+  })
+  h.server.setRows([
+    ...fillers(fillerCount),
+    ...CHATS.map(chat => dbRow(chat.agent, chat.chatId, T0 - 3_600_000)),
+  ])
+  const world: World = {
+    h,
+    scheduler,
+    disk,
+    blocked: new Set(),
+    mounted: new Set(),
+    generation: 1,
+    triggeredReads: 2,
+    rejectedWrites: 0,
+    inFlight: new Map(),
+    excused: new Set(),
+  }
+  onReadBegin = agent => readBegins(world, agent)
+  try {
+    await h.start(['all'])
+    const model: Model = { blocked: world.blocked, mounted: world.mounted }
+    for (const command of commands) {
+      if (!command.check(model)) continue
+      await command.run(model, world)
+      await h.settle()
+    }
+    await toRest(world)
+    await checkAtRest(world)
+  } finally {
+    h.feeds.dispose()
+    vi.unstubAllGlobals()
+  }
+}
+
 for (const seed of seeds) {
   it(`at rest every listed chat shows the disk's unread flag (seed ${seed})`, async () => {
     await fc.assert(
@@ -351,53 +423,27 @@ for (const seed of seeds) {
         fc.array(fc.boolean(), { minLength: CHATS.length, maxLength: CHATS.length }),
         commandsArb,
         fillersArb,
-        async (scheduler, initial, commands, fillerCount) => {
-          const disk = new Map(CHATS.map((chat, i) => [keyOf(chat), initial[i]!]))
-          const h = await createFeedsHarness({
-            agents: [X, Y],
-            local: async store => {
-              for (const chat of CHATS) {
-                await store.createChat(chat.agent, chat.chatId, {
-                  updatedAt: new Date(T0 - 3_600_000).toISOString(),
-                })
-                if (disk.get(keyOf(chat))) await store.markUnreadTerminal(chat.agent, chat.chatId)
-              }
-            },
-            readGate: agent => scheduler.schedule(Promise.resolve(), `read ${agent}`),
-          })
-          h.server.setRows([
-            ...fillers(fillerCount),
-            ...CHATS.map(chat => dbRow(chat.agent, chat.chatId, T0 - 3_600_000)),
-          ])
-          const world: World = {
-            h,
-            scheduler,
-            disk,
-            blocked: new Set(),
-            mounted: new Set(),
-            generation: 1,
-            triggeredReads: 2,
-            rejectedWrites: 0,
-            inFlight: new Map(),
-            excused: new Set(),
-          }
-          try {
-            await h.start(['all'])
-            const model: Model = { blocked: world.blocked, mounted: world.mounted }
-            for (const command of commands) {
-              if (!command.check(model)) continue
-              await command.run(model, world)
-              await h.settle()
-            }
-            await toRest(world)
-            await checkAtRest(world)
-          } finally {
-            h.feeds.dispose()
-            vi.unstubAllGlobals()
-          }
-        }
+        runOracle
       ),
       { seed, numRuns, endOnFailure: true }
     )
   }, 120_000)
 }
+
+it("a read begun once the previous session's refused mark settled brings the disk's flag back", async () => {
+  // The mark main refuses is still unanswered across the sign-in, so the new
+  // session's first read is excused; the facade read after it settled is not.
+  const scheduler = fc.sample(fc.scheduler(), { seed: 3414, numRuns: 1 })[0]!
+  await runOracle(
+    scheduler,
+    [false, false, false],
+    [
+      new Terminal(CHATS[0], 'before-write'),
+      new Scope(),
+      new Step(20),
+      new FacadeRead(X),
+      new Step(20),
+    ],
+    0
+  )
+})
