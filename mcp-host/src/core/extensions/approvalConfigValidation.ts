@@ -1,14 +1,15 @@
+import { logger } from '../../logger'
 import type { ApprovalConfig } from './approvalTypes'
 
 /**
  * Validate and audit-log the `tools` overrides in an ApprovalConfig.
  *
- * Emits console warnings for:
+ * Logs warnings for:
  *   1. Override key references a tool name not in `knownToolNames`.
  *   2. `http_request: false` is set while `httpAllowlist` is empty
  *      (operator skipped approval but didn't constrain outbound HTTP).
  *
- * Always emits a positive `console.log` audit summary listing every active
+ * Always logs a positive audit summary (info) listing every active
  * override, so operators tailing logs can confirm the CRD took effect and spot
  * risky configurations (any `tools.X: false` is a per-call approval bypass).
  *
@@ -28,12 +29,15 @@ export function validateApprovalConfig(
 
   for (const name of Object.keys(tools)) {
     if (!knownToolNames.has(name)) {
-      // The known set covers the always-on registry only. Conditionally
-      // registered tools (memory_*, cron_*, desktop_*, workspace) are NOT
+      // The known set covers the always-on registry, plus git_read, which
+      // knownNativeToolNames always adds although a task registers it only
+      // when the git probe passes. Other conditionally registered tools
+      // (memory_*, cron_*, desktop_*, workspace) are NOT
       // listed here but their overrides ARE honored at runtime if/when those
       // tools register. So the message points at typo detection without
       // claiming the override was ignored.
-      console.warn(
+      logger.warn(
+        { event: 'approval_config_unknown_tool', tool: name },
         `[approval-config] Override for native tool "${name}" — not in the ` +
           `always-on set. Verify this is the correct tool name. If "${name}" ` +
           `is a conditional tool (memory/cron/desktop/workspace), the override ` +
@@ -44,7 +48,8 @@ export function validateApprovalConfig(
   }
 
   if (tools.http_request === false && httpAllowlist.length === 0) {
-    console.warn(
+    logger.warn(
+      { event: 'approval_config_http_unrestricted' },
       `[approval-config] tools.http_request: false is set without CLERUM_HTTP_ALLOWLIST. ` +
         `Outbound HTTP is unrestricted; review your network egress policy or set an allowlist.`
     )
@@ -55,7 +60,8 @@ export function validateApprovalConfig(
   const summary = Object.entries(tools)
     .map(([name, value]) => `${name}=${value}`)
     .join(', ')
-  console.log(
+  logger.info(
+    { event: 'approval_config_overrides' },
     `[approval-config] Per-tool approval overrides in effect: ${summary}. ` +
       `Verify your trust boundaries.`
   )
