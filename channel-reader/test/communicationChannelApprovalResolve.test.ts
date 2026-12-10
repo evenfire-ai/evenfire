@@ -231,17 +231,38 @@ describe('CommunicationChannel approval resolution path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = new ChannelReader({
-      rpcClient,
-      notificationDeliveryClient,
-      adapters: new Map([['telegram', telegramAdapter(replies)]]),
-      channels: [makeChannel()],
-      sleep: async () => undefined,
-    })
+    // The poll targets are built by initializeAdapters; without it the poll
+    // fetches nothing and the ambiguity branch is never reached.
+    const reader = readerWithCredentials(
+      {
+        rpcClient,
+        notificationDeliveryClient,
+        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), telegramAdapter(replies)]]),
+        channels: [makeChannel()],
+      },
+      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
+    )
+    await reader.initializeAdapters()
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
 
+    // Both approvals were tracked: each ack follows its track call, and no
+    // send failure diverted a delivery to fail.
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(2)
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenNthCalledWith(
+      1,
+      'delivery-1',
+      expect.objectContaining({ medium: 'telegram' })
+    )
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenNthCalledWith(
+      2,
+      'delivery-2',
+      expect.objectContaining({ medium: 'telegram' })
+    )
+    expect(notificationDeliveryClient.fail).not.toHaveBeenCalled()
+    expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledTimes(1)
     expect(rpcClient.resolveWorkflowApproval).toHaveBeenCalledWith({
       recipeName: 'due-diligence',
       providerIdentity: {
