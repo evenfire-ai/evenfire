@@ -2116,7 +2116,7 @@ describe('workflow approval request reader server', () => {
 
 // These tests run the real control-api and channel-reader clients against fake
 // servers, so they see the verify-signature answer and the hand-off body on the wire.
-describe('Slack bot identity, mentions and per-channel dedupe', () => {
+describe('Slack bot identity, mentions and per-channel admission', () => {
   const TARGET_A: FakeSlackTarget = {
     targetId: 'slack:bot-a',
     hostRef: 'host-a',

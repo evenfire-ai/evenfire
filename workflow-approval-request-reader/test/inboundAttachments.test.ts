@@ -1550,7 +1550,8 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
       })
 
       // #1699: an app_mention gives a command; it shares its post's provider event id with
-      // the message copy, and the reader's dedupe keeps one.
+      // the message copy. The reader hands off both copies, and channel-reader decides
+      // whether the event was already accepted.
       expect(appMentionCmd).toMatchObject({ content: 'check this' })
       expect('slackEventType' in appMentionCmd!).toBe(false)
       expect(plainMessageCmd).not.toBeNull()
