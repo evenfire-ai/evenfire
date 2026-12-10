@@ -1539,6 +1539,9 @@ jobs:
       - name: Test HCC rollout readiness guards (executable, cluster-free)
         run: bash scripts/tests/test-hcc-rollout-readiness-guards.sh
 
+      - name: Test channel-reader RBAC isolation gate waits (stubbed kubectl, cluster-free)
+        run: bash scripts/tests/test-channel-reader-rbac-isolation-waits.sh
+
       - name: Test HCC netpol orphan-census guards (executable, cluster-free)
         run: bash scripts/tests/test-hcc-netpol-orphan-census-guards.sh
 
