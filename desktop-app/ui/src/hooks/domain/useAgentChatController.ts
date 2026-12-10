@@ -4023,24 +4023,6 @@ export function useAgentChatController({
       setFailedAgentSend(null)
       setAgentSending(true)
 
-      const retainUndeliveredFailure = (detail: string, kind: FailedAgentSend['kind']) => {
-        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
-        setFailedAgentSend({
-          content: trimmedContent,
-          attachments: effectiveAttachments,
-          files: effectiveFiles,
-          references: effectiveReferences,
-          message: detail,
-          kind,
-          timestamp: Date.now(),
-          agentRef: sendAgent,
-          chatId: sendChatId,
-          workspaceTabId: originWorkspaceTabId ?? null,
-          userMessageId,
-          model: requestModelForRetention,
-        })
-      }
-
       // Ends a send the server never accepted, all or nothing: the payload goes
       // back to the composer when the draft of the send's chat is free and the
       // composer can take its attachments, and the retained snapshot is
@@ -4088,7 +4070,7 @@ export function useAgentChatController({
                   payload.content
                 ))
             ) {
-              retainUndeliveredFailure(detail, kind)
+              failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
               return
             }
             keepAttachmentHandoff = Boolean(originWorkspaceTabId && movedBlankDraft)
@@ -4114,7 +4096,10 @@ export function useAgentChatController({
               JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
               hasPendingComposerAttachments(composerAttachmentOwnerKey)))
         )
-        retainUndeliveredFailure(detail, kind)
+        // Store-only: this send may belong to a chat that is not the visible one,
+        // so it must not take over the failed-send slot that the visible chat's
+        // banner uses. The retained snapshot shows it when its chat is opened.
+        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
       }
       // Ends this send's activity entry and closes the agent's activity stream
       // when no other send or task of the agent uses it.
