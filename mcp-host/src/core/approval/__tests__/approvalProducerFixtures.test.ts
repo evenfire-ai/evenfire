@@ -278,9 +278,23 @@ describe('approval producer fixtures for Control UI', () => {
     expect(asksAt('http_request', { effectiveMode: 'auto' })).toBe(false)
     expect(asksAt('http_request', { effectiveMode: 'auto', override: 'true' })).toBe(true)
 
-    // cron_manage always takes the manual column.
+    // Outside Telegram, Slack and Teams, cron_manage takes the manual column in every mode.
     expect(asksAt('cron_manage', { effectiveMode: 'allow_all' })).toBe(true)
     expect(asksAt('cron_manage', { effectiveMode: 'allow_all', override: 'false' })).toBe(false)
+    // Telegram, Slack and Teams at allow_all have no approval step: nothing asks there,
+    // an explicit Required included, while below allow_all they ask as rpc does.
+    for (const channelType of ['telegram', 'slack', 'teams']) {
+      for (const tool of ['cron_manage', 'shell_exec', MCP_TOOL_PROBE]) {
+        expect(asksAt(tool, { channelType, effectiveMode: 'allow_all', override: 'true' })).toBe(
+          false
+        )
+      }
+      expect(asksAt('cron_manage', { channelType, effectiveMode: 'allow_all' })).toBe(false)
+      expect(asksAt('cron_manage', { channelType })).toBe(true)
+      expect(asksAt('shell_exec', { channelType, override: 'true' })).toBe(true)
+    }
+    // Email is not one of them: there cron_manage still asks at allow_all.
+    expect(asksAt('cron_manage', { channelType: 'email', effectiveMode: 'allow_all' })).toBe(true)
     // Stateless, cron allowed: create and enable always ask, but Skip lets list,
     // delete and trigger run, so not every call asks.
     const statelessAllowed = { stateless: 'true', allowStatelessCron: 'true' }

@@ -63,7 +63,10 @@ import { makeFakeConversation } from '../../conversation/__testing__/makeFakeCon
 import type { PersistQueue } from '../../conversation/persistence/persistQueue'
 import { ApprovalController } from '../../extensions/approvalController'
 import type { ApprovalConfig } from '../../extensions/approvalTypes'
-import { UnifiedApprovalGateController } from '../../extensions/mcpApprovalGateController'
+import {
+  STATELESS_CRON_GATED_ACTIONS,
+  UnifiedApprovalGateController,
+} from '../../extensions/mcpApprovalGateController'
 import type { LoopController, NativeToolConfig } from '../../interfaces'
 import { DefaultLoopController } from '../../orchestration/loopConfig'
 import { SessionSearchService } from '../../sessionSearch'
@@ -167,7 +170,7 @@ const APPROVAL_ASKS_NOTES = [
   'asks[tool][key] is true when every call of the tool shows a card in that context. Grants are empty.',
   'Key fields are in `keys` order. "*" means the answer is the same for every value of that field.',
   'effectiveMode is effectiveApprovalMode(stored, ceiling, cap) over every combination. override is true, false or absent (no tools.<name> entry).',
-  'Interactive tasks (cronFired false): the controller TaskExecutor builds, then decideApproval. Only a card asks, so a classify result (the shell judge decides) does not.',
+  'Interactive tasks (cronFired false): the controller TaskExecutor builds, then decideApproval with the session channel and, for cron_manage create and enable on a stateless Host, statelessCronSchedule, as toolCallPolicy.ts passes them. Only a card asks, so a classify result (the shell judge decides) does not, and neither does a refusal: at allow_all, Telegram, Slack and Teams have no approval step, so there a guardrail ask and a stateless schedule are refused and every other call runs.',
   'Cron-fired tasks: on a stateless Host, the cron_manage-only gate, whose suspension is the card; on other Hosts no gate runs.',
   'cron_manage is called with every action its schema lists, because the stateless gate reads the action.',
   'Answers come from a registry with the GFS download store. Without the store, under designated approvers, and for a sender who is not a listed approver, every answer of a name registered alike is the same (checked). Whether the sender is a listed approver changes only the channel cap, which effectiveMode carries.',
@@ -719,19 +722,35 @@ function callArguments(registry: NativeToolRegistry, toolName: string): Record<s
   return actions.map(action => ({ action }))
 }
 
-/** Whether one controller answer ends in a card, as admitToolCall reads it. */
+/**
+ * Whether one controller answer ends in a card, as admitToolCall reads it. A
+ * refusal (`deny`, a Telegram, Slack or Teams session at allow_all) is no card.
+ */
 function answerAsks(
   answer: ReturnType<LoopController['beforeTool']>,
   call: { toolName: string; args: Record<string, unknown> },
-  task: { cronFired: boolean; mode: ApprovalMode; judge: boolean }
+  task: {
+    cronFired: boolean
+    mode: ApprovalMode
+    judge: boolean
+    channelType: ChannelType
+    statelessLifecycle: boolean
+  }
 ): boolean {
   if (answer === 'skip') throw new Error(`${call.toolName}: the controller skipped the call`)
   if (task.cronFired) return answer !== 'proceed'
   const command = typeof call.args.command === 'string' ? call.args.command : undefined
+  // The action as the stateless cron gate reads it (toolCallPolicy.ts readDecision).
+  const action = typeof call.args.action === 'string' ? call.args.action : ''
   const decision = decideApproval({
     mode: task.mode,
+    channelType: task.channelType,
     toolName: call.toolName,
     cause: answer === 'proceed' ? 'none' : answer.cause,
+    statelessCronSchedule:
+      task.statelessLifecycle &&
+      call.toolName === 'cron_manage' &&
+      STATELESS_CRON_GATED_ACTIONS.has(action),
     grants: NO_GRANTS,
     ...(command !== undefined ? { command } : {}),
     classifierAvailable: task.judge,
@@ -819,7 +838,17 @@ function registryAnswers(
               const mode = effectiveApprovalMode(stored, ceiling, cap)
               for (const judge of BOOLEANS) {
                 const perCall = results.map(({ args, answer }) =>
-                  answerAsks(answer, { toolName, args }, { cronFired, mode, judge })
+                  answerAsks(
+                    answer,
+                    { toolName, args },
+                    {
+                      cronFired,
+                      mode,
+                      judge,
+                      channelType: inputs.channelType,
+                      statelessLifecycle: inputs.statelessLifecycle,
+                    }
+                  )
                 )
                 const key = [
                   mode,
@@ -980,7 +1009,7 @@ async function buildApprovalAsks(
 /** The cap telegram gives each sender under the designated-approvers policy. */
 function senderCaps(): ApprovalProducerFixtures['senderCaps'] {
   const designated: ApprovalConfig = { ...DESIGNATED_POLICY }
-  const snapshot = { effective: designated, hostSpec: designated }
+  const snapshot = { effective: designated, hostSpec: designated, hostLoaded: true }
   return {
     listed: readChannelCap(snapshot, 'telegram', SENDER),
     unlisted: readChannelCap(snapshot, 'telegram', OTHER_SENDER),

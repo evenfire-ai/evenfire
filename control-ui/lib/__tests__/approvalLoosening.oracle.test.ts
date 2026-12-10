@@ -20,7 +20,7 @@
  *   - manual allows manual;
  *   - auto allows manual and auto;
  *   - allow_all allows all three.
- *   A key whose effectiveMode is "*" (cron_manage) applies under each ceiling.
+ *   A key whose effectiveMode is "*" applies under each ceiling.
  * - Per-call fields are unioned: effectiveMode (within the ceiling),
  *   channelType, cronFired and judge.
  * - A change of tools.<name> loosens for a Host when some counted context asks
