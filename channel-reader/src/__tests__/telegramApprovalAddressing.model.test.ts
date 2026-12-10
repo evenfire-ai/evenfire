@@ -743,6 +743,49 @@ class SettleCommand implements fc.AsyncCommand<Model, Real> {
 
 const receiversArbitrary = fc.constantFrom<BotName[]>(['A'], ['B'], ['A', 'B'])
 
+function newModel(): Model {
+  return {
+    waitingRequestId: null,
+    resolved: [],
+    entries: [],
+    copies: [],
+    decided: [],
+    slackHandoffs: [],
+    expiriesThatClearedAnApproval: 0,
+    noticesForReplyTo: { thisBot: 0, otherBot: 0, outsideBot: 0 },
+  }
+}
+
+/**
+ * Run one fixed command sequence once against the real reader, check the
+ * invariants at rest, and return the model it ends with.
+ */
+async function runFixedSequence(commands: Array<fc.AsyncCommand<Model, Real>>): Promise<Model> {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  const models: Model[] = []
+  try {
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async s => {
+        const model = newModel()
+        const real = new Real(s)
+        await fc.asyncModelRun(() => ({ model, real }), commands)
+        await settle(real)
+        expect(violationsAtRest(model, real)).toEqual([])
+        models.push(model)
+      }),
+      { numRuns: 1, seed: 1 }
+    )
+  } finally {
+    log.mockRestore()
+    warn.mockRestore()
+    error.mockRestore()
+  }
+  expect(models).toHaveLength(1)
+  return models[0]!
+}
+
 describe('Telegram group approval addressing model', () => {
   it('decides only the addressed bot, across the channels of one bot, under any order of provider answers', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
@@ -757,9 +800,10 @@ describe('Telegram group approval addressing model', () => {
     // entry of the same request through the other: a prime through both bots
     // decided through each, or bot B deciding, a later prime that does not
     // reach A's tag, and a command then sent to A. The ambiguous notice needs
-    // A's slot to hold entries delivered through both of its tags. The refused
-    // decision is pinned deterministically by the shared-request tests of
-    // pendingApprovalStore.test.ts (S33) and pendingApprovalScope.test.ts.
+    // A's slot to hold entries delivered through both of its tags. They are
+    // pinned deterministically by the P1-P3 cases below, and by the
+    // shared-request tests of pendingApprovalStore.test.ts (S33) and
+    // pendingApprovalScope.test.ts.
     const coverage = {
       decides: 0,
       decidesAcrossChannelsOfBotA: 0,
@@ -805,16 +849,7 @@ describe('Telegram group approval addressing model', () => {
             { maxCommands: 30, size: 'max' }
           ),
           async (s, commands) => {
-            const model: Model = {
-              waitingRequestId: null,
-              resolved: [],
-              entries: [],
-              copies: [],
-              decided: [],
-              slackHandoffs: [],
-              expiriesThatClearedAnApproval: 0,
-              noticesForReplyTo: { thisBot: 0, otherBot: 0, outsideBot: 0 },
-            }
+            const model = newModel()
             const real = new Real(s)
             await fc.asyncModelRun(() => ({ model, real }), commands)
             await settle(real)
@@ -870,6 +905,58 @@ describe('Telegram group approval addressing model', () => {
     for (const [name, value] of Object.entries(coverage)) {
       expect(value, name).toBeGreaterThan(0)
     }
+  })
+
+  // Message ids advance by 2 per command from 100, so the fourth command's
+  // copy through telegram-a is `telegram-a|108`. Its presence also shows that
+  // every command of the sequence ran (asyncModelRun skips a command whose
+  // check fails).
+  it('P1: a command to bot A while its slot holds entries delivered through both of its channels gets the ambiguous notice and decides nothing', async () => {
+    const model = await runFixedSequence([
+      new PrimeCommand(['A', 'B'], 'telegram-a'),
+      new UpdateCommand('suffixB', 'none', ['A', 'B'], 'telegram-a', 'oneCall'),
+      new PrimeCommand(['A'], 'telegram-a2'),
+      new UpdateCommand('leadingMentionA', 'none', ['A'], 'telegram-a', 'oneCall'),
+      new SettleCommand(),
+    ])
+    expect(model.copies.find(copy => copy.key === 'telegram-a|108')).toMatchObject({
+      bot: 'A',
+      outcome: 'ambiguous',
+      requestId: null,
+    })
+    expect(model.decided).toEqual(['approval-102'])
+  })
+
+  it("P2: bot B's decision keeps bot A's entry of the same request; a command to A is refused by mcp-host and the entry goes", async () => {
+    const model = await runFixedSequence([
+      new PrimeCommand(['A', 'B'], 'telegram-a'),
+      new UpdateCommand('suffixB', 'none', ['A', 'B'], 'telegram-a', 'oneCall'),
+      new PrimeCommand(['B'], 'telegram-a'),
+      new UpdateCommand('suffixA', 'none', ['A'], 'telegram-a', 'oneCall'),
+      new SettleCommand(),
+    ])
+    expect(model.copies.find(copy => copy.key === 'telegram-a|108')).toMatchObject({
+      bot: 'A',
+      outcome: 'refused',
+      requestId: 'approval-102',
+    })
+    expect(model.decided).toEqual(['approval-102', 'approval-102'])
+  })
+
+  it("P3: bot A's second prompt through the same channel retires A's first entry, and the command decides the new request", async () => {
+    const model = await runFixedSequence([
+      new PrimeCommand(['A', 'B'], 'telegram-a'),
+      new UpdateCommand('suffixB', 'none', ['A', 'B'], 'telegram-a', 'oneCall'),
+      new PrimeCommand(['A'], 'telegram-a'),
+      new UpdateCommand('leadingMentionA', 'none', ['A'], 'telegram-a', 'oneCall'),
+      new SettleCommand(),
+    ])
+    expect(model.copies.find(copy => copy.key === 'telegram-a|108')).toMatchObject({
+      bot: 'A',
+      outcome: 'decide',
+      requestId: 'approval-106',
+    })
+    expect(model.decided).toEqual(['approval-102', 'approval-106'])
   })
 })
 
