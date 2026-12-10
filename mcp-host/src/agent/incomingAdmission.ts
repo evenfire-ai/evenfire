@@ -12,6 +12,7 @@
 import {
   type ApprovalConfigSnapshot,
   type ApprovalMode,
+  FIXED_MODE_CHANNEL_TYPES,
   effectiveApprovalMode,
   normalizeApprovalMode,
   parseApprovalModeCommand,
@@ -19,6 +20,7 @@ import {
   readChannelCap,
   readChannelSwitch,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import { type ApproverPolicyRefusal, approverPolicyRefusal } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
@@ -32,7 +34,7 @@ import {
 import { logger } from '../logger'
 import type { TaskError } from '../queue/types'
 import type { IncomingMessage, MessageResponse, SetModelResult } from '../server/types'
-import { serializeSessionKey } from '../session/types.js'
+import { normalizeSessionChannelId, resolveCanonicalSessionKey } from '../session/types.js'
 import type { FileReferenceGfsAccess } from './fileReferenceGfsGate'
 import {
   type FileReferenceCheckFailure,
@@ -106,8 +108,6 @@ export interface IncomingAdmissionDeps {
   approvalSnapshot: () => ApprovalConfigSnapshot
 }
 
-const MESSAGING_CHANNELS = new Set(['telegram', 'email', 'slack', 'teams'])
-
 function emailCommandText(message: IncomingMessage): string {
   const metadata = message.metadata
   if (metadata && (typeof metadata.subject === 'string' || typeof metadata.body === 'string')) {
@@ -118,11 +118,27 @@ function emailCommandText(message: IncomingMessage): string {
   return message.content
 }
 
-/** rpc is never a command. Email matches the subject and body joined by a newline. */
+/**
+ * rpc is never a command. Telegram, Slack and Teams store nothing: their
+ * command text is answered by the fixed reply before this function runs, and
+ * this function returns null for them. Email matches the subject and body
+ * joined by a newline.
+ */
 function approvalCommand(message: IncomingMessage): ApprovalMode | null {
-  if (message.channelType === 'rpc') return null
+  if (message.channelType === 'rpc' || FIXED_MODE_CHANNEL_TYPES.has(message.channelType)) {
+    return null
+  }
   const text = message.channelType === 'email' ? emailCommandText(message) : message.content
   return parseApprovalModeCommand(text)
+}
+
+/**
+ * The mode a Telegram, Slack or Teams message asks for when its whole text is
+ * an approval-mode command, or null. Every other channel type returns null.
+ */
+function fixedChannelApprovalCommand(message: IncomingMessage): ApprovalMode | null {
+  if (!FIXED_MODE_CHANNEL_TYPES.has(message.channelType)) return null
+  return parseApprovalModeCommand(message.content)
 }
 
 function carriedApprovalMode(message: IncomingMessage): ApprovalMode | undefined {
@@ -148,6 +164,11 @@ function approvalModeReply(
 ): string {
   const base = `Approval mode is ${stored}. Effective mode is ${effective}.`
   return refusal ? `${base} ${APPROVAL_MODE_REFUSAL_TEXT[refusal]}` : base
+}
+
+/** The answer to an approval-mode command text in Telegram, Slack or Teams. */
+function fixedApprovalModeReply(effective: ApprovalMode): string {
+  return `Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is ${effective}.`
 }
 
 /**
@@ -224,10 +245,13 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
       return { success: false, error: validated.error }
     }
 
-    // Only images engage the image-capability gate, the revision check and the
-    // visual model selection write. A file-only message runs on any model: the
-    // model reads it through a tool, not as image input (issue #666).
-    const hasImageAttachments = Boolean(validated.attachments?.some(a => a.kind === 'image'))
+    // Only Desktop (`rpc`) inline images engage the `#654/#669` hard-refusal
+    // gate, the revision check, and the visual model selection write. Channel
+    // attachments (`channelAttachmentIds`) and non-rpc turns without Desktop
+    // inline images degrade gracefully per-attempt in `LlmPortAdapter` (`X12`),
+    // and file-only messages run on any model (issue #666).
+    const hasImageAttachments =
+      message.channelType === 'rpc' && Boolean(validated.attachments?.some(a => a.kind === 'image'))
     const acceptedAttachmentIds = validated.attachments?.map(a => a.id) ?? []
 
     /** One structured line per refusal, so an operator can tell WHY a turn was
@@ -324,12 +348,34 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
       }
     }
 
+    // Telegram, Slack and Teams run at allow_all whatever is stored, so their
+    // approval-mode command text changes nothing. The Host answers it with
+    // the fixed reply and the effective mode this sender's sessions on this
+    // channel type run at, computed as the decision paths compute it. No
+    // session is read or written and no task is dispatched.
+    const fixedCommand = fixedChannelApprovalCommand(normalizedMessage)
+    if (fixedCommand) {
+      const live = deps.approvalSnapshot()
+      const effective = effectiveApprovalMode(
+        requestedApprovalMode(normalizedMessage.channelType, undefined),
+        readModeCeiling(live, normalizedMessage.channelType),
+        readChannelCap(live, normalizedMessage.channelType, normalizedMessage.sender)
+      )
+      logger.info(
+        {
+          event: 'approval_mode_command_fixed',
+          channel: normalizedMessage.channelType,
+          requested: fixedCommand,
+          effective,
+        },
+        'Approval mode command answered with the fixed reply'
+      )
+      return { success: true, status: 'completed', response: fixedApprovalModeReply(effective) }
+    }
+
     const command = approvalCommand(normalizedMessage)
     if (command) {
-      if (
-        !normalizedMessage.channelId.trim() ||
-        !MESSAGING_CHANNELS.has(normalizedMessage.channelType)
-      ) {
+      if (!normalizedMessage.channelId.trim() || normalizedMessage.channelType !== 'email') {
         return {
           success: false,
           error: {
@@ -345,16 +391,14 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
         let sessionLogId: string | undefined
         try {
           const manager = deps.getConversationManager!()
-          const key = serializeSessionKey({
-            userId: normalizedMessage.sender,
-            channelType: normalizedMessage.channelType,
-            channelId: normalizedMessage.channelId,
-            threadId: normalizedMessage.threadId,
-          })
+          const key = resolveCanonicalSessionKey(normalizedMessage)
           const { conversation } = await manager.getOrCreateDetailed(key, {
             userId: normalizedMessage.sender,
             channelType: normalizedMessage.channelType,
-            channelId: normalizedMessage.channelId,
+            channelId: normalizeSessionChannelId(
+              normalizedMessage.channelType,
+              normalizedMessage.channelId
+            ),
             threadId: normalizedMessage.threadId,
             source: normalizedMessage.channelType,
           })
@@ -365,7 +409,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
           // this session's owner, decides the effective mode.
           const channelSwitch = readChannelSwitch(live, conversation.channel_type)
           const channelCap = readChannelCap(live, conversation.channel_type, conversation.user_id)
-          const ceiling = readModeCeiling(live)
+          const ceiling = readModeCeiling(live, conversation.channel_type)
           const current = normalizeApprovalMode(conversation.approval_mode)
           const logCommandRefusal = (reason: ApprovalModeRefusal, outcome: string): void => {
             logger.info(
@@ -544,12 +588,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
     const runHandler = (): MessageResponse | Promise<MessageResponse> => {
       if (!hasImageAttachments) return dispatchMessage()
       return (async () => {
-        const key = serializeSessionKey({
-          userId: normalizedMessage.sender,
-          channelType: normalizedMessage.channelType,
-          channelId: normalizedMessage.channelId || 'default',
-          threadId: normalizedMessage.threadId,
-        })
+        const key = resolveCanonicalSessionKey(normalizedMessage)
         const conversation = await deps.getConversationByKey(key, normalizedMessage.sender)
         // Checked again here even after the pre-write check below: this is the
         // pair the task will actually run on, on every path into the handler.
@@ -576,8 +615,8 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
       let sessionLogId: string | undefined
       try {
         const manager = deps.getConversationManager()
-        const key = serializeSessionKey({
-          userId: normalizedMessage.sender,
+        const key = resolveCanonicalSessionKey({
+          sender: normalizedMessage.sender,
           channelType: 'rpc',
           channelId: normalizedMessage.channelId,
           threadId: normalizedMessage.threadId,
@@ -593,7 +632,7 @@ export function createIncomingAdmission(deps: IncomingAdmissionDeps): IncomingAd
         sessionLogId = approvalLogId(conversation.id)
         if (!created) return undefined
         const live = deps.approvalSnapshot()
-        const ceiling = readModeCeiling(live)
+        const ceiling = readModeCeiling(live, conversation.channel_type)
         const cap = readChannelCap(live, conversation.channel_type, conversation.user_id)
         const effective = effectiveApprovalMode(requested, ceiling, cap)
         logger.info(

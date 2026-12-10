@@ -15,6 +15,7 @@ import { type Conversation, FinishReason } from '../core/types'
 import type { Task } from '../queue'
 import type { RPCServer } from '../server'
 import type { HostCRD } from '../types'
+import { withRpcProxyEdgeTestAuthentication } from './rpcProxyEdgeTestHeaders'
 
 const HOST = 'host-a'
 const USER = 'user-1'
@@ -112,13 +113,18 @@ async function startServer(loaded: Pick<Harness, 'main' | 'agent'>): Promise<Har
   return current
 }
 
-function edgeHeaders(): Record<string, string> {
-  return {
-    'x-clerum-edge-caller': 'rpc-proxy',
-    'x-clerum-edge-host-ref': HOST,
-    'x-clerum-edge-user-id': USER,
-    'content-type': 'application/json',
-  }
+// What rpc-proxy forwards: the clear edge headers plus the edge assertion
+// control-api signs for them. The Host refuses caller rpc-proxy without it.
+function edgeHeaders(options: { scopes?: readonly string[] } = {}): Record<string, string> {
+  return withRpcProxyEdgeTestAuthentication(
+    {
+      'x-clerum-edge-caller': 'rpc-proxy',
+      'x-clerum-edge-host-ref': HOST,
+      'x-clerum-edge-user-id': USER,
+      'content-type': 'application/json',
+    },
+    options
+  )
 }
 
 async function rpcKey(): Promise<string> {
@@ -399,10 +405,12 @@ describe('main session reads: failover and the published approval spec', () => {
     const loaded = await loadMain()
     const { config } = await import('../config')
     config.devMode = false
+    // The env ceiling is auto, so a reader that took it would answer auto. With
+    // no spec.approval, an rpc session reads the absent ceiling as manual.
     config.approvalConfig = {
       defaultPolicy: 'channel_users',
       channels: {},
-      modeCeiling: 'allow_all',
+      modeCeiling: 'auto',
     }
     await loaded.main.onHostChange(host({ approval: undefined }))
     const harness = await startServer(loaded)
@@ -411,7 +419,9 @@ describe('main session reads: failover and the published approval spec', () => {
     expect(loaded.agent.approvalSnapshot()).toEqual({
       effective: config.approvalConfig,
       hostSpec: undefined,
+      hostLoaded: true,
     })
+    // The seeded session stores manual, so the effective mode stays manual.
     expect(await listedSession(harness)).toMatchObject({
       modeCeiling: 'manual',
       effectiveApprovalMode: 'manual',
@@ -459,11 +469,71 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(stored?.approval_mode).toBe('auto')
   })
 
-  it('a messaging approval-mode command stores the mode through main admission', async () => {
+  it('PATCH approval-mode refuses an edge assertion without host:approval:write', async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    await loaded.main.onHostChange(host({}))
+    const harness = await startServer(loaded)
+    await seedRpcSession(loaded.agent)
+    const url = `${harness.baseUrl}/v1/runtime/sessions/${HOST}/${CHAT}/approval-mode`
+
+    // The rename scope is not enough: the mode answers later cards in advance.
+    const refused = await fetch(url, {
+      method: 'PATCH',
+      headers: edgeHeaders({ scopes: ['host:session:write'] }),
+      body: JSON.stringify({ mode: 'auto' }),
+    })
+    expect(refused.status).toBe(401)
+    expect(await refused.json()).toEqual({ error: 'Invalid runtime edge assertion' })
+    const afterRefusal = loaded.agent.getConversationManager().getSessionByKey(await rpcKey())
+    expect(afterRefusal).toBeDefined()
+    expect(afterRefusal?.approval_mode).not.toBe('auto')
+
+    // Witness: the same request with the approval scope reaches the writer.
+    const accepted = await fetch(url, {
+      method: 'PATCH',
+      headers: edgeHeaders({ scopes: ['host:approval:write'] }),
+      body: JSON.stringify({ mode: 'auto' }),
+    })
+    expect(accepted.status).toBe(200)
+    const stored = loaded.agent.getConversationManager().getSessionByKey(await rpcKey())
+    expect(stored?.approval_mode).toBe('auto')
+  })
+
+  /** Posts one channel message through main's runtime route. */
+  async function postChannelMessage(
+    baseUrl: string,
+    channel: { type: 'slack' | 'email'; id: string; sender: string },
+    body: Record<string, unknown>,
+    query = ''
+  ) {
+    return fetch(`${baseUrl}/v1/runtime/messages${query}`, {
+      method: 'POST',
+      headers: {
+        'x-clerum-edge-caller': 'channel-reader',
+        'x-clerum-edge-host-ref': HOST,
+        'x-clerum-edge-channel-type': channel.type,
+        'x-clerum-edge-channel-id': channel.id,
+        'x-clerum-edge-sender': channel.sender,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        channelType: channel.type,
+        channelId: channel.id,
+        threadId: 'thread-1',
+        sender: channel.sender,
+        timestamp: new Date().toISOString(),
+        ...body,
+      }),
+    })
+  }
+
+  it('a Slack approval-mode text gets the fixed reply through main admission and stores nothing', async () => {
     fake.primaryKeySlot = 'claude-api-key'
     const loaded = await loadMain()
     const { MessageQueue } = await import('../queue')
-    loaded.main.mainRpcTestSeams.setMessageQueue(new MessageQueue())
+    const queue = new MessageQueue()
+    loaded.main.mainRpcTestSeams.setMessageQueue(queue)
     await loaded.main.onHostChange(
       host({
         approval: {
@@ -474,27 +544,59 @@ describe('main approval-mode writers and approvals over HTTP', () => {
       })
     )
     const harness = await startServer(loaded)
+    const manager = loaded.agent.getConversationManager()
+    const setApprovalMode = vi.spyOn(manager, 'setApprovalMode')
+    const admitTask = vi.spyOn(queue, 'admit')
 
-    const res = await fetch(`${harness.baseUrl}/v1/runtime/messages`, {
-      method: 'POST',
-      headers: {
-        'x-clerum-edge-caller': 'channel-reader',
-        'x-clerum-edge-host-ref': HOST,
-        'x-clerum-edge-channel-type': 'slack',
-        'x-clerum-edge-channel-id': 'C1',
-        'x-clerum-edge-sender': 'slack-user',
-        'content-type': 'application/json',
-      },
-      body: JSON.stringify({
-        content: 'approval-mode auto',
-        channelType: 'slack',
-        channelId: 'C1',
-        threadId: 'thread-1',
-        sender: 'slack-user',
-        messageId: 'msg-mode-1',
-        timestamp: new Date().toISOString(),
-      }),
+    const res = await postChannelMessage(
+      harness.baseUrl,
+      { type: 'slack', id: 'C1', sender: 'slack-user' },
+      { content: 'approval-mode auto', messageId: 'msg-mode-1' },
+      '?async=true'
+    )
+
+    // The ceiling is auto and the Slack switch is on for a channel_users
+    // policy, so the effective mode is auto.
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as Record<string, unknown>
+    expect(body).toEqual({
+      success: true,
+      status: 'completed',
+      response:
+        'Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is auto.',
     })
+    expect(body.taskId).toBeUndefined()
+    expect(admitTask).not.toHaveBeenCalled()
+    expect(queue.isEmpty()).toBe(true)
+    expect(setApprovalMode).not.toHaveBeenCalled()
+    expect(manager.getStore().listByPrefix('')).toHaveLength(0)
+  })
+
+  it('an email approval-mode command stores the mode through main admission', async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    const { MessageQueue } = await import('../queue')
+    loaded.main.mainRpcTestSeams.setMessageQueue(new MessageQueue())
+    await loaded.main.onHostChange(
+      host({
+        approval: {
+          defaultPolicy: 'channel_users',
+          channels: { email: { enabled: true, allowModeChange: true } },
+          modeCeiling: 'auto',
+        },
+      })
+    )
+    const harness = await startServer(loaded)
+
+    const res = await postChannelMessage(
+      harness.baseUrl,
+      { type: 'email', id: 'inbox-1', sender: 'mail-user@example.test' },
+      {
+        content: 'approval-mode auto\n',
+        messageId: 'msg-mode-1',
+        metadata: { subject: 'approval-mode auto', body: '' },
+      }
+    )
 
     expect(res.status).toBe(200)
     expect(await res.json()).toMatchObject({
@@ -505,13 +607,39 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     const { serializeSessionKey } = await import('../session')
     const stored = loaded.agent.getConversationManager().getSessionByKey(
       serializeSessionKey({
-        userId: 'slack-user',
-        channelType: 'slack',
-        channelId: 'C1',
+        userId: 'mail-user@example.test',
+        channelType: 'email',
+        channelId: 'inbox-1',
         threadId: 'thread-1',
       })
     )
     expect(stored?.approval_mode).toBe('auto')
+  })
+
+  it('GET status projects pending approvals through main to their start time only', async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    await loaded.main.onHostChange(host({}))
+    const harness = await startServer(loaded)
+    // Another user's approval on the same Host: status must not carry its owner,
+    // tool, parameters or request id.
+    const getPendingApprovals = vi.spyOn(loaded.agent, 'getPendingApprovals').mockReturnValue([
+      {
+        requestId: 'req-other-user',
+        userId: 'other-user-uuid',
+        toolName: 'shell_exec',
+        parameters: { command: 'cat /workspace/secret.txt' },
+        description: 'Run a shell command',
+        since: '2026-11-25T10:00:00.000Z',
+      },
+    ])
+
+    const res = await fetch(`${harness.baseUrl}/v1/runtime/status`, { headers: edgeHeaders() })
+
+    expect(res.status).toBe(200)
+    expect(getPendingApprovals).toHaveBeenCalled()
+    const body = (await res.json()) as { pendingApprovals?: unknown }
+    expect(body.pendingApprovals).toEqual([{ since: '2026-11-25T10:00:00.000Z' }])
   })
 
   it('passes the shell answer from an approval to the agent', async () => {
@@ -532,5 +660,51 @@ describe('main approval-mode writers and approvals over HTTP', () => {
     expect(res.status).toBe(200)
     expect(handleApproval).toHaveBeenCalledTimes(1)
     expect(handleApproval).toHaveBeenCalledWith(USER, 'req-shell', false, 'rpc', HOST, 'command')
+  })
+
+  it("TS-02 · answers 200 with the agent's { success: false, error } when the approval is not pending (approve and deny)", async () => {
+    fake.primaryKeySlot = 'claude-api-key'
+    const loaded = await loadMain()
+    await loaded.main.onHostChange(host({}))
+    const harness = await startServer(loaded)
+    const handleApproval = vi.spyOn(loaded.agent, 'handleApproval')
+    const handleDenial = vi.spyOn(loaded.agent, 'handleDenial')
+
+    const approveRes = await fetch(`${harness.baseUrl}/v1/runtime/approvals/approve`, {
+      method: 'POST',
+      headers: edgeHeaders(),
+      body: JSON.stringify({ requestId: 'req-ts02-missing' }),
+    })
+
+    expect(approveRes.status).toBe(200)
+    expect(await approveRes.json()).toEqual({
+      success: false,
+      error: 'No pending approval for request req-ts02-missing',
+      code: 'approval_not_pending',
+    })
+    expect(handleApproval).toHaveBeenCalledTimes(1)
+    expect(handleApproval).toHaveBeenCalledWith(
+      USER,
+      'req-ts02-missing',
+      false,
+      'rpc',
+      HOST,
+      undefined
+    )
+
+    const denyRes = await fetch(`${harness.baseUrl}/v1/runtime/approvals/deny`, {
+      method: 'POST',
+      headers: edgeHeaders(),
+      body: JSON.stringify({ requestId: 'req-ts02-missing' }),
+    })
+
+    expect(denyRes.status).toBe(200)
+    expect(await denyRes.json()).toEqual({
+      success: false,
+      error: 'No pending approval for request req-ts02-missing',
+      code: 'approval_not_pending',
+    })
+    expect(handleDenial).toHaveBeenCalledTimes(1)
+    expect(handleDenial).toHaveBeenCalledWith(USER, 'req-ts02-missing', 'rpc', HOST)
   })
 })

@@ -31,7 +31,7 @@ export function signV1SessionToken(claims: V1Claims): string {
     role: claims.role ?? 'member',
     authGeneration: claims.authGeneration,
     iat,
-    exp: iat + 7 * 24 * 60 * 60,
+    exp: iat + 30 * 24 * 60 * 60,
     aud: 'evenfire-external',
     iss: 'evenfire-control-api',
     jti: randomUUID(),

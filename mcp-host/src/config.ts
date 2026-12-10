@@ -1,7 +1,6 @@
 /**
  * Configuration settings loaded from environment variables.
  */
-import { RPC_PROXY_MCP_HOST_EDGE_TOKEN_DEV_DEFAULT } from '@clerum/action-context-contracts'
 import { FILE_REFERENCE_MAX_COUNT } from '@clerum/gfs-interaction-policy'
 import type { ApprovalConfig } from './core/extensions/approvalTypes'
 import type { GuardrailsConfig } from './core/guardrails/config'
@@ -15,6 +14,7 @@ import {
   parseNativeToolPresentation,
 } from './core/orchestration/toolPresentationPolicy'
 import { SHELL_TIMEOUT_CLEANUP_MS } from './core/tools/shellTimeouts'
+import { resolveProfileUiLinkBase } from './internalTools/gfsWebLinks'
 import { ALL_PROVIDERS, type LlmProvider, descriptorFor, isLlmProvider } from './llm/registryCore'
 import { logger } from './logger'
 import type { McpCatalogBootstrapConfig } from './mcp/grantProbe'
@@ -23,15 +23,6 @@ import { HostSpec, McpServerInfo, MemoryConfig, ModelConfig, PersonalizationConf
 /** Route families projected by WRC into a recipe-bound mcp-host. */
 export const PLUGIN_WORKLOAD_SDK_CAPABILITIES = ['promptBridge', 'clientNotifications'] as const
 export type PluginWorkloadSdkCapability = (typeof PLUGIN_WORKLOAD_SDK_CAPABILITIES)[number]
-
-export function parseRpcProxyEdgeToken(raw: string | undefined, required: boolean): string {
-  const supplied = raw?.trim() ?? ''
-  const token = supplied || (required ? '' : RPC_PROXY_MCP_HOST_EDGE_TOKEN_DEV_DEFAULT)
-  if (token && (token.length < 16 || token.length > 4096)) {
-    throw new Error('MCP_HOST_RPC_PROXY_EDGE_TOKEN is missing or invalid')
-  }
-  return token
-}
 
 /**
  * Parse the WRC capability projection without silently accepting typos. An
@@ -68,9 +59,6 @@ export interface Config {
 
   // Kubernetes namespace
   namespace: string
-
-  /** Dedicated service credential for RPC Proxy → MCP Host trusted runtime routes. */
-  rpcProxyEdgeToken: string
 
   // Namespace where installed LlmHook workloads/Services live (spec §8.2). The
   // guardrail hook resolver derives in-cluster endpoints against this namespace.
@@ -260,6 +248,14 @@ export interface Config {
   // Native tool configuration
   nativeTool: NativeToolConfig
 
+  /**
+   * profile-ui origin for EvenDrive web links (MCP_HOST_PROFILE_UI_BASE_URL).
+   * Null when unset, invalid, or local-only without
+   * MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI=true: then no tool result carries a
+   * webLink and the turn context has no link instruction.
+   */
+  profileUiBaseUrl: string | null
+
   // Attachment delivery configuration
   enableResponseAttachments: boolean
   attachmentMaxCount: number
@@ -270,6 +266,17 @@ export interface Config {
    * `server.ts` and rpc-proxy (issue #678).
    */
   attachmentFileMaxBytes: number
+  /**
+   * Issue #1640 — maximum raw bytes accepted on
+   * `POST /v1/runtime/channel-attachments/ingest`. Defaults to
+   * `attachmentFileMaxBytes` (11 MiB) and is configurable up to 20 MiB.
+   */
+  channelAttachmentMaxBytes: number
+  /**
+   * Issue #1640 — retention TTL in hours for PVC-backed channel attachments.
+   * Default 168h (7 days).
+   */
+  channelAttachmentTtlHours: number
   /** Bytes one `clerum__attachment_read` call may return (issue #666). */
   attachmentTextReadMaxBytes: number
   /**
@@ -619,6 +626,9 @@ function buildDevHostConfig(provider?: LlmProvider, modelName?: string): HostSpe
 }
 
 const devMode = getEnvBool('CLERUM_DEV_MODE', false)
+// Read once: the top-level field feeds the turn context, `nativeTool` carries
+// it to the GFS tools.
+const profileUiBaseUrl = resolveProfileUiLinkBase(process.env)
 // Read once: the top-level field documents the limit, `nativeTool` carries it
 // to `clerum__attachment_read` (#666). A page is shipped inline (the tool is
 // spillover-exempt). Its byte ceiling is separate from the measured page and
@@ -634,6 +644,18 @@ const attachmentFileMaxBytes = getExecutionLimit(
   11_534_336,
   false,
   11_534_336
+)
+const channelAttachmentMaxBytes = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_MAX_BYTES',
+  attachmentFileMaxBytes,
+  false,
+  20_971_520
+)
+const channelAttachmentTtlHours = getExecutionLimit(
+  'CLERUM_CHANNEL_ATTACHMENT_TTL_HOURS',
+  168,
+  false,
+  8_760
 )
 const configuredWorkflowEnabled = getEnvBool('CLERUM_WORKFLOW_ENABLED', false)
 const configuredRuntimeKind = resolveMcpHostRuntimeKind({
@@ -1003,11 +1025,6 @@ if (!devMode) {
   )
 }
 
-const rpcProxyEdgeToken = parseRpcProxyEdgeToken(
-  process.env.MCP_HOST_RPC_PROXY_EDGE_TOKEN,
-  !devMode
-)
-
 export const config: Config = {
   devMode,
   devHostConfig: getDevHostConfig(),
@@ -1023,7 +1040,6 @@ export const config: Config = {
 
   // Kubernetes namespace
   namespace: getEnv('CLERUM_NAMESPACE', 'default')!,
-  rpcProxyEdgeToken,
 
   // Namespace where installed LlmHook workloads/Services live (spec §8.2).
   llmHooksNamespace: getEnv('CLERUM_LLM_HOOKS_NAMESPACE', 'llm-hooks')!,
@@ -1110,7 +1126,9 @@ export const config: Config = {
   // suspended session only blocks its OWN session's next tasks (it frees the
   // global concurrency slot in SessionProcessor), and the durable pending row is
   // still bounded by `pendingApprovalTtlMs` (7d) + the boot-time reaper.
-  agentApprovalTimeout: parseInt(getEnv('CLERUM_APPROVAL_TIMEOUT', '0')!, 10),
+  // Whole ms from 0 to the Node.js timer range; anything else stops the Host at
+  // config load.
+  agentApprovalTimeout: getExecutionLimit('CLERUM_APPROVAL_TIMEOUT', 0, true),
   pendingApprovalTtlMs:
     parseInt(getEnv('CLERUM_PENDING_APPROVAL_TTL_HOURS', '168')!, 10) * 3600 * 1000, // 7d default
 
@@ -1326,13 +1344,17 @@ export const config: Config = {
     // the cron_manage stateless notice.
     statelessLifecycle: getEnvBool('CLERUM_STATELESS_LIFECYCLE', false),
     attachmentTextReadMaxBytes,
+    profileUiBaseUrl,
   },
+  profileUiBaseUrl,
 
   // Attachment delivery
   enableResponseAttachments: getEnvBool('CLERUM_ENABLE_RESPONSE_ATTACHMENTS', true),
   attachmentMaxCount: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_COUNT', '3')!, 10),
   attachmentMaxBytes: parseInt(getEnv('CLERUM_ATTACHMENT_MAX_BYTES', '52428800')!, 10),
   attachmentFileMaxBytes,
+  channelAttachmentMaxBytes,
+  channelAttachmentTtlHours,
   attachmentTextReadMaxBytes,
   fileReferenceMaxCount: FILE_REFERENCE_MAX_COUNT,
   activityBufferSize: parseInt(getEnv('MCP_HOST_ACTIVITY_BUFFER_SIZE', '1000')!, 10),

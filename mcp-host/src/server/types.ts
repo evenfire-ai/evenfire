@@ -41,6 +41,45 @@ export interface ProviderDecisionIdentity extends ProviderIdentity {
   providerEventId: string
 }
 
+export interface ChannelAttachmentIngestError {
+  filename: string | null
+  code: string
+  message: string
+}
+
+export interface ChannelAttachmentIngestMetadataV1 {
+  channelType: 'telegram' | 'slack' | 'teams'
+  channelId: string
+  sender: string
+  sessionThreadId?: string
+  messageId: string
+  providerIdentity: ProviderIdentity
+  providerAttachmentId: string
+  filename: string | null
+  declaredMediaType: string | null
+}
+
+export type ChannelAttachmentReceiptV1 =
+  | {
+      ok: true
+      attachmentId: string
+      fileReference: FileReferenceV1
+      expiresAt: string
+      width?: number
+      height?: number
+      visualValid?: boolean
+      documentReadOverLimit?: boolean
+      deduplicated?: boolean
+    }
+  | {
+      ok: false
+      error: {
+        code: string
+        message: string
+        retryable: boolean
+      }
+    }
+
 export interface IncomingMessage {
   content: string
   channelType: 'telegram' | 'email' | 'slack' | 'teams' | 'rpc'
@@ -50,7 +89,29 @@ export interface IncomingMessage {
   messageId: string
   hostRef: string
   threadId?: string
+  /**
+   * Issue #1640 R1-M3 — reply target of workflow notifications, sent by
+   * channel-reader apart from the session partition `threadId`. `null` means
+   * top-level; an absent key means the reply target is `threadId`.
+   */
+  replyThreadId?: string | null
   attachments?: Attachment[]
+  /**
+   * Issue #1640 — Host-issued opaque IDs of inbound channel attachments
+   * persisted via `POST /v1/runtime/channel-attachments/ingest`.
+   * Rejected/stripped on `channelType === 'rpc'`.
+   */
+  channelAttachmentIds?: string[]
+  /**
+   * Issue #1640 — Per-file ingest/download errors surfaced to the user on the
+   * same turn. Rejected/stripped on `channelType === 'rpc'`.
+   */
+  attachmentIngestErrors?: ChannelAttachmentIngestError[]
+  /**
+   * Server-owned: live verified linked user ID resolved on external channel
+   * admission BEFORE `MessageQueue.admit`. Client input is always discarded.
+   */
+  admittedLinkedUserId?: string
   metadata?: Record<string, unknown>
   providerIdentity?: ProviderIdentity
   traceContext?: TraceContextV1 | null
@@ -104,11 +165,16 @@ export interface RuntimeCallerContext {
   sender?: string
   /** Present only after strict parsing of rpc-proxy's v2 trusted-edge envelope. */
   actionContextV2?: TrustedEdgeActionContextV2
+  /**
+   * Scopes of the verified V1 edge assertion. Set by the runtime edge guard for caller
+   * rpc-proxy only.
+   */
+  edgeAssertionScopes?: readonly string[]
 }
 
 export interface MessageResponse {
   success: boolean
-  status?: 'completed' | 'waiting_approval' | 'pending'
+  status?: 'completed' | 'waiting_approval' | 'pending' | 'cancelled'
   response?: string
   attachments?: Attachment[]
   error?: TaskError
@@ -202,18 +268,11 @@ export interface StatusResponse {
     failed: number
   }
   cronJobs: number
-  pendingApprovals?: Array<{
-    requestId: string
-    userId: string
-    toolName: string
-    parameters: Record<string, unknown>
-    description: string
-    since: string
-    // U5 — connect_required discriminator, mirrored from the underlying
-    // PendingApproval. Absent reason ⇒ generic approval (back-compat).
-    reason?: 'approval_required' | 'connect_required'
-    mcpServerName?: string
-  }>
+  /**
+   * One entry per pending approval, with only its start time: this route
+   * serves every user of the Host, so it names no request, user or tool.
+   */
+  pendingApprovals?: Array<{ since: string }>
   /**
    * Per-MCP-server health snapshot (spec §4.2). Omitted by older mcp-host
    * builds; consumers MUST treat absence as "unknown for every server".
@@ -333,9 +392,11 @@ export type ActivityStreamHandler = (onEvent: (event: HostActivityEvent) => void
 export type ActivityStreamCheckpointHandler = (
   binding: AuthorityBindingV2
 ) => Promise<'allowed' | 'denied' | 'unavailable'>
-export type ApprovalHandler = (
-  decision: ApprovalDecision
-) => Promise<{ success: boolean; error?: string; code?: 'denial_not_saved' }>
+export type ApprovalHandler = (decision: ApprovalDecision) => Promise<{
+  success: boolean
+  error?: string
+  code?: 'denial_not_saved' | 'approval_not_pending'
+}>
 export interface ProviderWorkflowApprovalDecision {
   approvalRequestId: string
   decision: 'approve' | 'deny'
@@ -445,6 +506,16 @@ export type ProviderWorkflowResultRequestHandler = (
 export type ProviderMessageAuthorizationHandler = (
   input: ProviderMessageAuthorization
 ) => Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }>
+export interface ChannelAttachmentIngestResponse {
+  status: number
+  body: ChannelAttachmentReceiptV1
+}
+export type ChannelAttachmentIngestHandler = (input: {
+  metadata: ChannelAttachmentIngestMetadataV1
+  stream: NodeJS.ReadableStream
+  contentLength?: number
+  caller: RuntimeCallerContext
+}) => Promise<ChannelAttachmentIngestResponse>
 export type WorkflowApprovalNotificationClaimHandler = (
   input: WorkflowApprovalNotificationClaim
 ) => Promise<{ deliveries: WorkflowApprovalNotificationDelivery[] } | { error: string }>
@@ -536,10 +607,10 @@ export type CompactionHandler = (request: {
 
 /**
  * T3.1 — Handler for GET /v1/runtime/sessions/search.
- * `userSub` is the verified JWT identity; callers MUST derive it from the
- * request's `auth.sub`, never from query params. The handler reuses the same
- * `SessionSearchService` that drives the native tool, so the result shape is
- * identical across both surfaces.
+ * `userSub` is the user of the verified rpc-proxy edge caller context
+ * (`RuntimeCallerContext.userId`), never a query parameter. The handler reuses
+ * the same `SessionSearchService` that drives the native tool, so the result
+ * shape is identical across both surfaces.
  */
 export interface SessionSearchRequest {
   userSub: string
@@ -602,7 +673,13 @@ export interface SessionStateWire {
   tokens?: SessionTokensWire
   /** Stored mode. A choice above the ceiling is still this value. */
   approvalMode: ApprovalMode
-  /** Live Host-spec ceiling. An env-only policy is manual outside dev mode. */
+  /**
+   * Live Host-spec ceiling for this session's channel. Outside dev mode an
+   * env-only policy does not set it: a loaded Host with no `modeCeiling` reads
+   * allow_all for a Telegram, Slack or Teams session and manual for every
+   * other channel (an rpc session reads manual), and a Host not read yet
+   * reads manual.
+   */
   modeCeiling: ApprovalMode
   /**
    * Live cap from the stored channel type, not from the session key, and,

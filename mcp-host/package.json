@@ -1,6 +1,6 @@
 {
   "name": "clerum-mcp-host",
-  "version": "0.1.714",
+  "version": "0.1.755",
   "description": "MCP Host - reads Host CRD and provides LLM access via OpenAI/Claude",
   "main": "dist/main.js",
   "engines": {
@@ -29,6 +29,7 @@
     "@aws-sdk/client-bedrock-runtime": "^3.895.0",
     "@clerum/action-context-contracts": "file:../packages/action-context-contracts",
     "@clerum/codex-catalog-projection": "file:../packages/codex-catalog-projection",
+    "@clerum/desktop-app-links": "file:../packages/desktop-app-links",
     "@clerum/gfs-interaction-policy": "file:../packages/gfs-interaction-policy",
     "@clerum/grok-provider-attempt-contract": "file:../packages/grok-provider-attempt-contract",
     "@clerum/llm-provider-attempt-contract": "file:../packages/llm-provider-attempt-contract",
@@ -82,7 +83,8 @@
   "overrides": {
     "@hono/node-server": "2.0.11",
     "exceljs": {
-      "uuid": "11.1.1"
+      "uuid": "11.1.1",
+      "unzipper": "0.12.4"
     }
   }
 }

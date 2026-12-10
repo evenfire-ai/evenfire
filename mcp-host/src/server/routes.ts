@@ -1,5 +1,6 @@
 import type { Request, Response } from 'express'
 import {
+  HOST_EDGE_RPC_PROXY_ROUTE_SCOPES,
   validateHostActivityLimit,
   validateHostApprovalRequestId,
   validateHostModelSelectionRequest,
@@ -15,6 +16,7 @@ import type { ShellAction } from '../core/approval/shellCard'
 import { ConversationError, ConversationErrorCode } from '../core/errors'
 import type { ApprovalDecision } from '../core/extensions/approvalTypes'
 import { isTraceContextV1 } from '../core/types'
+import type { RuntimeLifecycleGate } from '../lifecycle/statelessHeartbeat'
 import { logger } from '../logger'
 import {
   RuntimeActionAuthorityError,
@@ -22,6 +24,7 @@ import {
   authorityBindingFromTrustedEdge,
 } from '../runtime/actionAuthority'
 import { serializeSessionKey } from '../session/types'
+import { parseChannelAttachmentMetaHeader } from './channelAttachmentIngest'
 import { getRuntimeCallerContext, runtimeActionTargetMatches } from './edgeRuntimeAuth'
 import { badRequest, json } from './httpUtils'
 import type {
@@ -29,6 +32,7 @@ import type {
   ActivityStreamCheckpointHandler,
   ActivityStreamHandler,
   ApprovalHandler,
+  ChannelAttachmentIngestHandler,
   CompactionHandler,
   ContextBreakdownHandler,
   CronResultAckHandler,
@@ -71,6 +75,7 @@ export type RouteHandlers = {
   providerWorkflowApprovalResolveHandler: ProviderWorkflowApprovalResolveHandler | null
   providerWorkflowResultRequestHandler: ProviderWorkflowResultRequestHandler | null
   providerMessageAuthorizationHandler: ProviderMessageAuthorizationHandler | null
+  channelAttachmentIngestHandler?: ChannelAttachmentIngestHandler | null
   workflowApprovalNotificationClaimHandler: WorkflowApprovalNotificationClaimHandler | null
   workflowApprovalNotificationTerminalHandler: WorkflowApprovalNotificationTerminalHandler | null
   workflowApprovalMediumEnrollmentHandler: WorkflowApprovalMediumEnrollmentHandler | null
@@ -176,10 +181,13 @@ export function runtimeApiInfo() {
       'GET /v1/runtime/health': 'Health check endpoint',
       'GET /v1/runtime/live': 'Liveness check endpoint',
       'GET /metrics': 'Prometheus metrics endpoint',
-      'GET /v1/runtime/status': 'Get agent and queue status (includes pendingApprovals)',
+      'GET /v1/runtime/status':
+        'Get agent and queue status (includes the start time of each pending approval)',
       'GET /v1/runtime/activity': 'Get host activity timeline snapshot',
       'GET /v1/runtime/activity/stream': 'Read-only host activity stream (SSE)',
       'POST /v1/runtime/messages': 'Submit a message for processing',
+      'POST /v1/runtime/channel-attachments/ingest':
+        'Stream and retain a raw inbound channel attachment in Host PVC storage',
       'POST /v1/runtime/provider-messages/authorize':
         'Authorize a provider message against current identity and channel access',
       'POST /v1/runtime/approvals/approve': 'Approve a pending tool execution',
@@ -218,6 +226,7 @@ export function runtimeApiInfo() {
       'GET /v1/runtime/activity': 'onActivitySnapshot(handler)',
       'GET /v1/runtime/activity/stream': 'onActivityStream(handler)',
       'POST /v1/runtime/messages': 'onMessage(handler)',
+      'POST /v1/runtime/channel-attachments/ingest': 'onChannelAttachmentIngest(handler)',
       'POST /v1/runtime/provider-messages/authorize': 'onProviderMessageAuthorization(handler)',
       'POST /v1/runtime/approvals/approve': 'onApproval(handler)',
       'POST /v1/runtime/approvals/deny': 'onApproval(handler)',
@@ -328,6 +337,150 @@ export async function handleStatusRoute(
   }
 }
 
+export async function handleChannelAttachmentIngestRoute(
+  req: Request,
+  res: Response,
+  handlers: RouteHandlers,
+  lifecycleGate?: RuntimeLifecycleGate | null
+): Promise<void> {
+  try {
+    if (lifecycleGate?.isIntakeFenced()) {
+      lifecycleGate.noteFencedIntake()
+      json(res, 503, {
+        ok: false,
+        error: {
+          code: 'host_draining',
+          message: 'Host is draining',
+          retryable: true,
+        },
+      })
+      return
+    }
+
+    const rawContentType = req.headers['content-type']
+    const essence =
+      typeof rawContentType === 'string'
+        ? rawContentType.split(';', 1)[0]?.trim().toLowerCase()
+        : ''
+    if (essence !== 'application/octet-stream') {
+      logger.warn(
+        { event: 'channel_attachment_ingest_rejected', reason: 'invalid_content_type' },
+        '[Server] Rejected channel attachment ingest'
+      )
+      json(res, 400, {
+        ok: false,
+        error: {
+          code: 'invalid_content_type',
+          message: 'Content-Type must be application/octet-stream',
+          retryable: false,
+        },
+      })
+      return
+    }
+
+    const parsedMeta = parseChannelAttachmentMetaHeader(req.headers['x-clerum-attachment-meta'])
+    if (!parsedMeta.ok) {
+      logger.warn(
+        { event: 'channel_attachment_ingest_rejected', reason: 'invalid_metadata' },
+        '[Server] Rejected channel attachment ingest'
+      )
+      json(res, 400, {
+        ok: false,
+        error: {
+          code: 'invalid_attachment_metadata',
+          message: parsedMeta.message,
+          retryable: false,
+        },
+      })
+      return
+    }
+
+    const caller = getRuntimeCallerContext(req)
+    const metadata = parsedMeta.metadata
+    if (
+      caller?.caller !== 'channel-reader' ||
+      channelRuntimeSourceMismatch(caller, {
+        channelType: metadata.channelType,
+        channelId: metadata.channelId,
+        sender: metadata.sender,
+      })
+    ) {
+      logger.warn(
+        { event: 'channel_attachment_ingest_rejected', reason: 'source_mismatch' },
+        '[Server] Rejected channel attachment ingest'
+      )
+      json(res, 403, {
+        ok: false,
+        error: {
+          code: 'runtime_edge_source_mismatch',
+          message: 'Runtime edge source mismatch',
+          retryable: false,
+        },
+      })
+      return
+    }
+
+    let contentLength: number | undefined
+    const rawContentLength = req.headers['content-length']
+    if (rawContentLength !== undefined) {
+      if (typeof rawContentLength !== 'string' || !/^\d+$/.test(rawContentLength.trim())) {
+        json(res, 400, {
+          ok: false,
+          error: {
+            code: 'invalid_content_length',
+            message: 'Content-Length must be a non-negative integer',
+            retryable: false,
+          },
+        })
+        return
+      }
+      const parsedLength = Number(rawContentLength.trim())
+      if (!Number.isSafeInteger(parsedLength) || parsedLength < 0) {
+        json(res, 400, {
+          ok: false,
+          error: {
+            code: 'invalid_content_length',
+            message: 'Content-Length must be a valid non-negative integer',
+            retryable: false,
+          },
+        })
+        return
+      }
+      contentLength = parsedLength
+    }
+
+    if (!handlers.channelAttachmentIngestHandler) {
+      json(res, 503, {
+        ok: false,
+        error: {
+          code: 'channel_attachment_store_unavailable',
+          message: 'Channel attachment ingest handler is not configured',
+          retryable: false,
+        },
+      })
+      return
+    }
+
+    const result = await handlers.channelAttachmentIngestHandler({
+      metadata,
+      stream: req,
+      ...(contentLength !== undefined ? { contentLength } : {}),
+      caller,
+    })
+    json(res, result.status, result.body)
+  } catch (error) {
+    logger.error({ err: error }, '[Server] Error ingesting channel attachment')
+    json(res, 500, {
+      ok: false,
+      error: {
+        code: 'internal_error',
+        message: 'Failed to ingest channel attachment',
+        retryable: true,
+      },
+    })
+  }
+}
+
 export async function handleMessageRoute(
   req: Request,
   res: Response,
@@ -346,12 +499,40 @@ export async function handleMessageRoute(
       return
     }
 
+    if (
+      message.replyThreadId !== undefined &&
+      message.replyThreadId !== null &&
+      typeof message.replyThreadId !== 'string'
+    ) {
+      badRequest(res, 'replyThreadId must be a string or null')
+      return
+    }
+
+    // Server-owned identity binding — never trust client-supplied value. The
+    // persisted-row spelling `linkedUserId` (`ResumeSourceMessage`) is not a
+    // request field either: only admission (`admittedLinkedUserId`) and the
+    // boot rehydration of a persisted approval bind a turn's identity.
+    delete message.admittedLinkedUserId
+    delete (message as IncomingMessage & { linkedUserId?: unknown }).linkedUserId
+
     // Identity invariant for the desktop / rpc channel: the sender MUST be the
     // trusted rpc-proxy edge user, regardless of what the body claims.
     // rpc-proxy already does this; re-enforcing here is defense-in-depth for
     // the direct rpc-proxy -> mcp-host hop after removing forwarded JWT.
     //
     if (message?.channelType === 'rpc') {
+      if (
+        message.channelAttachmentIds !== undefined ||
+        message.attachmentIngestErrors !== undefined
+      ) {
+        delete message.channelAttachmentIds
+        delete message.attachmentIngestErrors
+        badRequest(
+          res,
+          'channelAttachmentIds and attachmentIngestErrors are not allowed on rpc channel'
+        )
+        return
+      }
       const caller = getRuntimeCallerContext(req)
       if (caller?.caller === 'rpc-proxy' && caller.userId) {
         const metadata =
@@ -368,6 +549,20 @@ export async function handleMessageRoute(
           )
         if (!caller.actionContextV2 && declaresV2Authority) {
           badRequest(res, 'V2 authority requires authenticated V2 runtime context')
+          return
+        }
+        // A body that carries its own approval mode also needs the approval-mode scope, as
+        // rpc-proxy requires before forwarding it. The check is on the key, not on its value; a
+        // caller context without verified assertion scopes is refused.
+        if (
+          Object.prototype.hasOwnProperty.call(message, 'approvalMode') &&
+          !caller.edgeAssertionScopes?.includes(
+            HOST_EDGE_RPC_PROXY_ROUTE_SCOPES[
+              'PATCH /v1/runtime/sessions/:agent/:chatId/approval-mode'
+            ]
+          )
+        ) {
+          json(res, 403, { error: 'Forbidden: missing scope' })
           return
         }
         message.sender = caller.userId
@@ -405,9 +600,13 @@ export async function handleMessageRoute(
             }
             message.metadata = sanitized
           }
-        } else if (caller.teamId) {
-          // Explicit v1 compatibility adapter. V2 never copies team metadata.
-          message.metadata = { ...(message.metadata ?? {}), teamId: caller.teamId }
+        } else {
+          // V1: the verified caller is the only source of access scope. Body
+          // metadata is discarded and rebuilt as rpc-proxy sends it.
+          message.metadata =
+            typeof caller.teamId === 'string'
+              ? { accessScope: 'team', teamId: caller.teamId }
+              : { accessScope: 'user' }
         }
       } else {
         json(res, 401, { error: 'Missing rpc edge caller context' })
@@ -431,6 +630,43 @@ export async function handleMessageRoute(
       ) {
         json(res, 403, { error: 'Runtime edge source mismatch' })
         return
+      }
+      if (message.channelAttachmentIds !== undefined) {
+        if (
+          !Array.isArray(message.channelAttachmentIds) ||
+          message.channelAttachmentIds.length > config.fileReferenceMaxCount ||
+          message.channelAttachmentIds.some(
+            id => typeof id !== 'string' || id.trim().length === 0 || id.length > 128
+          )
+        ) {
+          json(res, 200, {
+            success: false,
+            error: {
+              code: 'FILE_REFERENCE_INVALID',
+              message: `channelAttachmentIds must contain at most ${config.fileReferenceMaxCount} non-empty attachment IDs`,
+              retryable: false,
+              provider: 'unknown',
+            },
+          })
+          return
+        }
+      }
+      if (message.attachmentIngestErrors !== undefined) {
+        if (
+          !Array.isArray(message.attachmentIngestErrors) ||
+          message.attachmentIngestErrors.length > config.fileReferenceMaxCount ||
+          message.attachmentIngestErrors.some(
+            entry =>
+              !entry ||
+              typeof entry !== 'object' ||
+              (entry.filename !== null && typeof entry.filename !== 'string') ||
+              typeof entry.code !== 'string' ||
+              typeof entry.message !== 'string'
+          )
+        ) {
+          badRequest(res, 'Invalid attachmentIngestErrors payload')
+          return
+        }
       }
     }
 
@@ -499,7 +735,9 @@ export async function handleMessageRoute(
     // async branch can return a Promise; without this await `json()` would
     // `JSON.stringify` a Promise to `{}` and drop `taskId`.
     const response = await handlers.messageHandler(message, isAsync ? { async: true } : undefined)
-    json(res, 200, response)
+    const statusCode =
+      !response.success && response.error?.code === 'CHANNEL_IDENTITY_CHECK_UNAVAILABLE' ? 503 : 200
+    json(res, statusCode, response)
   } catch (error) {
     logger.error({ err: error }, '[Server] Error processing message')
     if (isSessionOwnershipError(error)) {
@@ -1597,8 +1835,7 @@ export async function handleSessionsListRoute(
 /**
  * T3.1 — GET /v1/runtime/sessions/search. Authenticated full-text search over
  * the trusted-edge user's history. `userSub` comes from rpc-proxy's validated
- * action context (or its isolated v1 edge adapter); caller-supplied `?user=`
- * is silently ignored.
+ * action context; caller-supplied `?user=` is silently ignored.
  *
  * Status codes:
  *   - 200: results returned (possibly empty).
