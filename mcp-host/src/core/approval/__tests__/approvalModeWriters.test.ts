@@ -60,8 +60,10 @@ describe('approval mode writer surfaces', () => {
     expect(main!.text).toContain(
       'const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval'
     )
-    expect(main!.text).toContain(
-      'agent.setApprovalConfig(approvalCfg, config.devMode ? config.approvalConfig : undefined)'
+    // A read Host is loaded; before it, only dev mode counts as loaded.
+    expect(main!.text).toContain('agent.setApprovalConfig(effective, hostSpec, true)')
+    expect(main!.text).toMatch(
+      /agent\.setApprovalConfig\(\s*approvalCfg,\s*config\.devMode \? config\.approvalConfig : undefined,\s*config\.devMode\s*\)/
     )
     expect(main!.text).not.toMatch(/hostSpec\s*=\s*config\.approvalConfig\b/)
   })

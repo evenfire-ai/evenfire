@@ -18,6 +18,7 @@ import {
   TeamDirectoryResult,
   TeamMember,
   TeamSummary,
+  UpdateNotificationPreferencesInput,
   UserAgents,
   UserContexts,
   UserNotificationPreferences,
@@ -654,10 +655,7 @@ export class AuthClient {
 
   async updateNotificationPreferences(
     sessionToken: string,
-    body: {
-      preferredMedium: 'telegram' | 'slack' | null
-      channelFallbackEnabled: boolean
-    }
+    body: UpdateNotificationPreferencesInput
   ): Promise<UserNotificationPreferences> {
     return requestJson<UserNotificationPreferences>(
       'PUT',

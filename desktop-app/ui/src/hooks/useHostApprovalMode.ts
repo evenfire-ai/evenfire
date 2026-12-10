@@ -49,9 +49,11 @@ export function useHostApprovalMode(
         if (!snapshot) throw new Error('session approval mode missing')
         return snapshot
       },
-      // The ceiling is Host-wide, so any one session of the Host carries it. The
-      // session catalog behind the chat list does not, so this asks the Host's
-      // own session list, which also gives a fresh value.
+      // The Host's own session list returns only the caller's Desktop (rpc)
+      // sessions, which all read the same ceiling (the Host's modeCeiling, or
+      // manual when the Host sets none), so any one of them carries it. The
+      // session catalog behind the chat list does not carry it, so this asks the
+      // Host's list, which also gives a fresh value.
       readHostModeCeiling: async agent => {
         const catalog = await window.clerum.rpc.listSessions(agent, undefined, {
           agent,
