@@ -443,7 +443,7 @@ code {
   background: var(--cu-brand-dark-blue);
 }
 
-.cu-oidc-button:disabled {
+.cu-btn.cu-oidc-button:disabled {
   border-color: var(--cu-border-hover);
   background: var(--cu-bg-elevated);
   opacity: 1;

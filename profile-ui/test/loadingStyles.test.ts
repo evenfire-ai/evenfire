@@ -153,11 +153,11 @@ test('Google OIDC buttons keep compact branding and inverse text in disabled sta
   assert.match(selectorRule('.cu-oidc-provider-logo--google'), /width:\s*14px/)
   assert.match(selectorRule('.cu-oidc-provider-logo--google'), /height:\s*14px/)
   assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
-  assert.match(selectorRule('.cu-oidc-button:disabled'), /opacity:\s*1/)
+  assert.match(selectorRule('.cu-btn.cu-oidc-button:disabled'), /opacity:\s*1/)
 })
 
 test('disabled OIDC buttons use a distinct surface that keeps inverse text legible', () => {
-  const disabledRule = selectorRule('.cu-oidc-button:disabled')
+  const disabledRule = selectorRule('.cu-btn.cu-oidc-button:disabled')
   assert.match(disabledRule, /border-color:\s*var\(--cu-border-hover\)/)
   assert.match(disabledRule, /background:\s*var\(--cu-bg-elevated\)/)
   assert.match(disabledRule, /opacity:\s*1/)
