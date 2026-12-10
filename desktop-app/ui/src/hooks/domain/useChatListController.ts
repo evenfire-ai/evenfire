@@ -48,6 +48,14 @@ import { useMountedCatalogFeeds } from './useMountedCatalogFeeds'
 // optimistic local title is KEPT (no rollback, no more PATCH); an explicit
 // fresh user rename replaces the entry and starts a new budget.
 export const MAX_RENAME_SYNC_ATTEMPTS = 5
+// A 502/503 that no proof of life of the Host followed may be a sleeping Host,
+// so it does not spend the budget above. It still needs a cap of its own: the
+// retries of an 'offline' entry are fired right after a proof of life, so a Host
+// that is awake and answers every rename with a deterministic 503 never shows
+// a proof of life *during* the PATCH and would otherwise be retried forever.
+// Higher than the normal budget so a Host that takes many reconnects to wake
+// still gets its rename.
+export const MAX_RENAME_UNAVAILABLE_ATTEMPTS = 20
 
 const CATALOG_OFFLINE_TOAST = 'Chat list is offline. Showing saved chats.'
 
@@ -212,6 +220,9 @@ type PendingRenameEntry = {
   // does NOT increment it — that is a wait for materialization, not a
   // failure. Drives the retry budget above.
   failureCount: number
+  // 502/503 failures that did not spend `failureCount` (no proof of life of the
+  // Host after the PATCH left); capped by MAX_RENAME_UNAVAILABLE_ATTEMPTS.
+  unavailableCount: number
   // R1-M1: budget exhausted — keep the optimistic local title but stop
   // auto-retrying on host answers/online. Only 'offline' entries can reach this;
   // a fresh user rename makes a new entry.
@@ -1149,14 +1160,20 @@ export function useChatListController({
         // survive as long as that takes. A 502/503 or a waking host is the
         // host asleep, not the rename failing, unless the host had already
         // answered after this PATCH left: with the host alive the error is the
-        // rename's. On the budget's last failure the entry stops auto-retrying
-        // while keeping its optimistic title (case E/F).
+        // rename's. Those unspent 502/503s have their own, higher cap. On
+        // either budget's last failure the entry stops auto-retrying while
+        // keeping its optimistic title (case E/F).
         const aliveAfterSend = hostWakeStore?.lastAliveAt(entry.agentRef) ?? null
         const hostAnsweredSince =
           aliveAfterSend !== null && (aliveAtSend === null || aliveAfterSend > aliveAtSend)
         if (kind === 'network' || (kind === 'unavailable' && hostAnsweredSince)) {
           entry.failureCount += 1
           if (entry.failureCount >= MAX_RENAME_SYNC_ATTEMPTS) {
+            entry.retriesExhausted = true
+          }
+        } else if (kind === 'unavailable') {
+          entry.unavailableCount += 1
+          if (entry.unavailableCount >= MAX_RENAME_UNAVAILABLE_ATTEMPTS) {
             entry.retriesExhausted = true
           }
         }
@@ -1262,6 +1279,7 @@ export function useChatListController({
         state: 'in-flight',
         sending: true,
         failureCount: 0,
+        unavailableCount: 0,
         retriesExhausted: false,
         settled: false,
       }
