@@ -138,6 +138,11 @@ type S110Handoff = {
   expectedReason: 'accepted' | 'acceptMarked' | 'notDeliverable' | 'absent' | 'saturated'
   /** An `acceptMarked` repeat sent while its adapter could not deliver (D1). */
   refusedWhileUndeliverable?: boolean
+  /**
+   * An `acceptMarked` repeat sent during the same rebuild in which its Key was
+   * accepted (R35).
+   */
+  refusedInRebuildOfAcceptance?: boolean
   acceptedDuringRebuild: boolean
   /** Index of the restart in progress when it was accepted during a rebuild. */
   rebuildRestart: number | null
@@ -759,6 +764,15 @@ class S110Real {
         accepted && !model.rebuilding && depth === 0 && !model.acceptedMarkKeys.has(markKey),
       refusedWhileUndeliverable:
         expectedReason === 'acceptMarked' && !model.rebuilding && adapterState !== 'deliverable',
+      refusedInRebuildOfAcceptance:
+        expectedReason === 'acceptMarked' &&
+        model.rebuilding &&
+        model.handoffs.some(
+          earlier =>
+            earlier.markKey === markKey &&
+            earlier.acceptedDuringRebuild &&
+            earlier.rebuildRestart === model.restarts.length - 1
+        ),
     }
     model.handoffs.push(handoff)
     if (accepted) {
@@ -1242,6 +1256,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       // sent while the adapter could not deliver (D1).
       repeatsRefusedByAcceptMark: 0,
       repeatsRefusedByAcceptMarkWhileUndeliverable: 0,
+      repeatsRefusedByAcceptMarkInRebuildOfAcceptance: 0,
       runsWithConcurrentJobsOfDifferentKeys: 0,
       hungKeys: 0,
       idleKeyAnswersWithPendingAuthorize: 0,
@@ -1371,6 +1386,9 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.repeatsRefusedByAcceptMark += acceptDuplicateLines
             coverage.repeatsRefusedByAcceptMarkWhileUndeliverable += refusedRepeats.filter(
               h => h.refusedWhileUndeliverable
+            ).length
+            coverage.repeatsRefusedByAcceptMarkInRebuildOfAcceptance += refusedRepeats.filter(
+              h => h.refusedInRebuildOfAcceptance
             ).length
             if (real.maxConcurrentKeys >= 2) coverage.runsWithConcurrentJobsOfDifferentKeys += 1
             coverage.hungKeys += model.hungKeys.size

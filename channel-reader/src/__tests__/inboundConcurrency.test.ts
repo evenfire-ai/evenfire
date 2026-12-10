@@ -2235,6 +2235,10 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
         0
       )
       expect(queued).toBe(1)
+      // Witness: the queue was full when the twin came; a fresh Key is refused
+      // with the notice.
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(1)
 
       h.gate.release(first.providerEventId)
       await h.reader.flushConversationQueues()
