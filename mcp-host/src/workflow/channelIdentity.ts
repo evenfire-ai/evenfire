@@ -99,9 +99,8 @@ const LOOKUP_PERMISSION_MISSING = 'lookup_permission_missing'
  * single-channel), and reports `403 lookup_permission_missing` (the Slack app
  * lacks the `users:read.email` scope) as `configuration`, a failure that lasts
  * until the app is reinstalled. Everything else (5xx, timeouts, unrecognized
- * codes) is `'error'`. Callers treat `configuration` as they treat `'error'`:
- * they fail closed without a notice to the sender, without a reconcile and
- * without caching anything; only the log line differs (`logResolveFailure`).
+ * codes) is `'error'`. Callers treat `configuration` exactly as they treat
+ * `'error'`; only the log line differs (`logResolveFailure`).
  */
 export function classifyAuthorizationFailureDetailed(error: unknown): DetailedAuthorizationFailure {
   if (error instanceof WorkflowBrokerRequestError && error.code) {

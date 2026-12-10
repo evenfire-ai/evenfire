@@ -3,7 +3,7 @@
  * resolve with `403 lookup_permission_missing`; mcp-host classifies that answer
  * as a configuration failure. Every site that logs a resolve failure then logs
  * one error-level line naming the scope, in place of its own warn, and goes on
- * as it does for any other broker error: no notice, no reconcile.
+ * exactly as it does for any other broker error.
  *
  * Every answer is read from tests/contracts/control-api-resolve-response-bodies.json
  * and served unchanged by a local HTTP server at the resolve client's base URL,
@@ -281,7 +281,7 @@ describe('resolve failures of a Slack app without the email scope', () => {
     ])
   })
 
-  describe('each of the five log sites logs a configuration failure at error level', () => {
+  describe('each of the seven log sites logs a configuration failure at error level', () => {
     async function startRpc(): Promise<{ baseUrl: string; stop(): Promise<void> }> {
       config.serverPort = 0
       const queue = new MessageQueue()
@@ -436,7 +436,13 @@ describe('resolve failures of a Slack app without the email scope', () => {
       ).toEqual([])
     })
 
-    it('pre-session check of a channel task', async () => {
+    function buildChannelTaskRun(): {
+      task: Task
+      deps: TaskExecutorDeps
+      onFail: ReturnType<typeof vi.fn>
+      onComplete: ReturnType<typeof vi.fn>
+      llmCalls: unknown[]
+    } {
       const llmCalls: unknown[] = []
       const provider = {
         getProviderType: () => 'openai',
@@ -511,6 +517,11 @@ describe('resolve failures of a Slack app without the email scope', () => {
         onFail,
         dynamicEnvProvider: () => ({}),
       }
+      return { task, deps, onFail, onComplete, llmCalls }
+    }
+
+    it('pre-session check of a channel task', async () => {
+      const { task, deps, onFail, onComplete, llmCalls } = buildChannelTaskRun()
       answer = recordedAnswer(MISSING_SCOPE)
 
       await new TaskExecutor(task, deps).run()
@@ -527,6 +538,86 @@ describe('resolve failures of a Slack app without the email scope', () => {
       expect(
         warnLines('Transient error resolving external channel identity before session load')
       ).toEqual([])
+    })
+
+    it('workflow result request', async () => {
+      const rpc = await startRpc()
+      const requestLatestResult = async (): Promise<unknown> => {
+        const res = await fetch(`${rpc.baseUrl}/v1/runtime/workflow-results/latest`, {
+          method: 'POST',
+          headers: edgeHeaders(),
+          body: JSON.stringify({
+            workflowName: 'weekly-report',
+            providerIdentity: identity,
+            source: {
+              channelType: 'slack',
+              channelId: 'C_IDENTITY',
+              sender: 'U_IDENTITY',
+              messageId: 'msg-identity-workflow-result',
+              timestamp: new Date().toISOString(),
+            },
+          }),
+        })
+        return res.json()
+      }
+      const siteWarn = '[Main] Provider workflow result access failed closed:'
+      try {
+        answer = recordedAnswer(MISSING_SCOPE)
+
+        expect(await requestLatestResult()).toMatchObject({
+          success: false,
+          error: { code: 'WORKFLOW_RESULT_UNAUTHORIZED' },
+        })
+        expectOneResolveRequestForTheSender()
+        expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
+        expect(warnLines(siteWarn)).toEqual([])
+
+        // Any other class keeps the site's own warn.
+        resolveRequests.length = 0
+        answer = recordedAnswer('slack lookup provider failure')
+        expect(await requestLatestResult()).toMatchObject({
+          success: false,
+          error: { code: 'WORKFLOW_RESULT_UNAUTHORIZED' },
+        })
+        expectOneResolveRequestForTheSender()
+        expect(warnLines(siteWarn)).toEqual([{ err: expect.any(WorkflowBrokerRequestError) }])
+        expect(scopeLines()).toHaveLength(1)
+      } finally {
+        await rpc.stop()
+      }
+    })
+
+    it('tool-time caller context of a channel task', async () => {
+      type CallerContextView = {
+        prepareChannelWorkflowCallerContext(): Promise<unknown>
+        workflowAccessDeniedReason: string | null
+      }
+      const siteWarn = 'Provider workflow identity resolution failed'
+      const first = buildChannelTaskRun()
+      const view = new TaskExecutor(first.task, first.deps) as unknown as CallerContextView
+      answer = recordedAnswer(MISSING_SCOPE)
+
+      await expect(view.prepareChannelWorkflowCallerContext()).resolves.toBeNull()
+
+      expectOneResolveRequestForTheSender()
+      expect(view.workflowAccessDeniedReason).toBe('unverified_provider_identity')
+      expect(scopeLines()).toEqual([SCOPE_LINE_FIELDS])
+      expect(warnLines(siteWarn)).toEqual([])
+
+      // Any other class keeps the site's own warn.
+      resolveRequests.length = 0
+      const second = buildChannelTaskRun()
+      const secondView = new TaskExecutor(second.task, second.deps) as unknown as CallerContextView
+      answer = recordedAnswer('slack lookup provider failure')
+
+      await expect(secondView.prepareChannelWorkflowCallerContext()).resolves.toBeNull()
+
+      expectOneResolveRequestForTheSender()
+      expect(secondView.workflowAccessDeniedReason).toBe('unverified_provider_identity')
+      expect(warnLines(siteWarn)).toEqual([
+        { taskId: second.task.id, err: expect.any(WorkflowBrokerRequestError) },
+      ])
+      expect(scopeLines()).toHaveLength(1)
     })
   })
 })

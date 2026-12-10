@@ -3242,10 +3242,10 @@ export class TaskExecutor {
         return context
       }
     } catch (error) {
-      logger.warn(
-        { taskId: this.taskId, err: error },
-        'Provider workflow identity resolution failed'
-      )
+      logResolveFailure(classifyAuthorizationFailureDetailed(error), message.providerIdentity, {
+        fields: { taskId: this.taskId, err: error },
+        message: 'Provider workflow identity resolution failed',
+      })
     }
     this.setProviderWorkflowAccessDenied(message, 'unverified_provider_identity')
     return null

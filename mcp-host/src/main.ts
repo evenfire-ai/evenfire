@@ -3001,7 +3001,10 @@ async function handleProviderWorkflowResultRequest(
   try {
     context = await resolveProviderWorkflowCallerContext(message, key => process.env[key])
   } catch (error) {
-    logger.warn({ err: error }, '[Main] Provider workflow result access failed closed:')
+    logResolveFailure(classifyAuthorizationFailureDetailed(error), input.providerIdentity, {
+      fields: { err: error },
+      message: '[Main] Provider workflow result access failed closed:',
+    })
     context = null
   }
   if (!context?.targetUserId && !context?.targetTeamId) {
