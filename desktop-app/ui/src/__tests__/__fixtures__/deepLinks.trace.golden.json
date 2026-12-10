@@ -2490,7 +2490,7 @@
     "sync gfs.getUserNavigationGeneration#3 -> 1",
     "rest confirmed {\"banner\":null,\"dialogs\":[],\"files\":[{\"pendingGfsDeepLink\":{\"id\":1,\"uri\":\"gfs://main/00000000000000000000000000000001\"},\"pendingGfsDeepLinkOwnerTabId\":\"ws-tab-2\"}],\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"ws-tab-2\",\"navItem\":\"files\",\"tabs\":[\"chat-tab-1:chat\",\"ws-tab-2:files\"]}}"
   ],
-  "S-M1 H-R × plain": [
+  "S-M1 H-R — runtime-config reads interleaved with session publication and listener replacement × plain": [
     "call auth.getRuntimeConfigState#1 []",
     "call auth.getSessionState#1 []",
     "sub sandboxUi:sessionInvalidated#1",
@@ -2515,7 +2515,7 @@
     "resp auth.getRuntimeConfigState#2 {\"activeOptionId\":null,\"configured\":true,\"currentConfig\":\"<undefined>\",\"envKey\":\"harness-environment\",\"isLocalhost\":false,\"options\":[],\"selectorVisible\":true,\"storagePath\":\"/harness/runtime-configs\"}",
     "rest mount {\"banner\":null,\"dialogs\":[],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"chat-tab-1\",\"navItem\":\"chat\",\"tabs\":[\"chat-tab-1:chat\"]}}"
   ],
-  "S-M1 H-R × strict": [
+  "S-M1 H-R — runtime-config reads interleaved with session publication and listener replacement × strict": [
     "call auth.getRuntimeConfigState#1 []",
     "call auth.getSessionState#1 []",
     "sub sandboxUi:sessionInvalidated#1",
@@ -4058,7 +4058,7 @@
     "resp gfs.acknowledgeDeepLink#2 \"<undefined>\"",
     "rest dismissed {\"banner\":null,\"dialogs\":[],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"chat-tab-1\",\"navItem\":\"chat\",\"tabs\":[\"chat-tab-1:chat\"]}}"
   ],
-  "S-R2R × plain": [
+  "S-R2R — runtime-config reads interleaved with generation and backlog revalidation × plain": [
     "call auth.getRuntimeConfigState#1 []",
     "call auth.getSessionState#1 []",
     "sub sandboxUi:sessionInvalidated#1",
@@ -4171,7 +4171,7 @@
     "resp gfs.acknowledgeDeepLink#2 \"<undefined>\"",
     "rest dismissed {\"banner\":null,\"dialogs\":[],\"files\":null,\"held\":[],\"listeners\":{\"gfs:deepLink\":1,\"sandboxUi:deepLink\":1,\"sandboxUi:sessionInvalidated\":1},\"workspace\":{\"activeTabId\":\"chat-tab-1\",\"navItem\":\"chat\",\"tabs\":[\"chat-tab-1:chat\"]}}"
   ],
-  "S-R2R × strict": [
+  "S-R2R — runtime-config reads interleaved with generation and backlog revalidation × strict": [
     "call auth.getRuntimeConfigState#1 []",
     "call auth.getSessionState#1 []",
     "sub sandboxUi:sessionInvalidated#1",

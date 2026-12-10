@@ -1291,7 +1291,7 @@ describe('App deep-link scenario oracle', () => {
   }
 
   scenario(
-    'S-M1 H-R',
+    'S-M1 H-R — runtime-config reads interleaved with session publication and listener replacement',
     () => ({ realController: realUseAppController }),
     async h => {
       expectRealSessionAdopted(h)
@@ -1306,7 +1306,7 @@ describe('App deep-link scenario oracle', () => {
   )
 
   scenario(
-    'S-R2R',
+    'S-R2R — runtime-config reads interleaved with generation and backlog revalidation',
     () => ({ realController: realUseAppController, apps: READY_APPS }),
     async h => {
       expectRealSessionAdopted(h)
