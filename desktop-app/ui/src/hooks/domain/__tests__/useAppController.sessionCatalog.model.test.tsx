@@ -2286,6 +2286,38 @@ class RejoinOnCatalogChat extends Step {
 }
 
 /**
+ * A send (with or without its terminal) the outbox has not brought to the
+ * catalog, a head past the grace (the row waits for the catch-up), then the
+ * catch-up and a head that shows the write again from the catalog (L1).
+ */
+class SendPastGraceThenCatchUp extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    readonly terminal: boolean
+  ) {
+    super('rest')
+  }
+  label() {
+    return `sendPastGraceThenCatchUp(${this.agent}#${this.pick}${this.terminal ? ',terminal' : ''})`
+  }
+  async apply(real: Real) {
+    if (!(await sendOnCatalogChat(real, this.agent, this.pick, this.terminal))) return
+    await drain(real)
+    real.clock.offset += CATALOG_LAG_GRACE_MS + 1_000
+    // Each head is a sub-step of its own: it judges only what it issued.
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+    catchUpOutbox(real, 'command')
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+  }
+}
+
+/**
  * A rejoined task's end, then a head past the grace before the outbox catches
  * up: the catalog still lists the task, and only the reply the index keeps
  * holds the row's activity (L1).
@@ -2825,6 +2857,11 @@ const raceCommandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   ),
   ...[1, 2].map(() =>
     fc.tuple(agentArb, pickArb).map(([agent, pick]) => new RejoinPastGrace(agent, pick))
+  ),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(agentArb, pickArb, fc.boolean())
+      .map(([agent, pick, terminal]) => new SendPastGraceThenCatchUp(agent, pick, terminal))
   ),
   // Weighted: it needs an opened catalog chat, which many runs do not have.
   ...[1, 2, 3].map(() =>
