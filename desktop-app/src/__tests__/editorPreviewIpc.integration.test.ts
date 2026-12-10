@@ -21,12 +21,30 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
   state.sessionToken = 'fixture-token'
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
+  let ipcEvent: unknown
+  let exposed: Record<string, any> | undefined
   vi.doMock('electron', () => ({
     BrowserWindow: { fromWebContents: vi.fn(), getAllWindows: vi.fn(() => []) },
     Notification: vi.fn(),
     app: { on: vi.fn(), getPath: vi.fn(), getVersion: vi.fn() },
     clipboard: { writeText: vi.fn() },
     dialog: { showSaveDialog: vi.fn() },
+    contextBridge: {
+      exposeInMainWorld: (_name: string, value: Record<string, any>) => {
+        exposed = value
+      },
+    },
+    ipcRenderer: {
+      invoke: (channel: string, payload: unknown) => {
+        const handler = handlers.get(channel)
+        if (!handler) throw new Error(`unexpected IPC channel ${channel}`)
+        return handler(ipcEvent, payload)
+      },
+      on: vi.fn(),
+      off: vi.fn(),
+      removeListener: vi.fn(),
+    },
+    webUtils: { getPathForFile: vi.fn() },
     ipcMain: {
       handle: (channel: string, handler: (event: unknown, payload: unknown) => Promise<unknown>) =>
         handlers.set(channel, handler),
@@ -48,7 +66,10 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
     sender,
     senderFrame: { url: 'file:///fixture/index.html', frameToken: 'fixture-frame' },
   }
+  ipcEvent = event
   const handler = handlers.get('gfs:resolve')!
+  await import('../preload.js')
+  if (!exposed) throw new Error('the preload did not expose the desktop bridge')
   const uri = `gfs://main/${'a'.repeat(32)}`
   const workspace = {
     rendererDocumentId: 'fixture-document',
@@ -94,7 +115,7 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
     response(String(url), 200, { ok: true, data: resource })
   )
   const ordinary = await handler(event, { uri })
-  await expect(handler(event, { uri, editorWorkspace: workspace })).resolves.toEqual({
+  await expect(exposed.gfs.resolveWithEditorEvidence(uri, workspace)).resolves.toEqual({
     legacy: { kind: 'resolved', resource: ordinary },
     editorEvidence: null,
   })
@@ -106,7 +127,7 @@ it('projects scoped editor evidence through the existing resolve IPC while prese
     legacyMessage = (error as Error).message
   }
   expect(legacyMessage).toContain('httpStatus=401')
-  await expect(handler(event, { uri, editorWorkspace: workspace })).resolves.toEqual({
+  await expect(exposed.gfs.resolveWithEditorEvidence(uri, workspace)).resolves.toEqual({
     legacy: { kind: 'error', message: legacyMessage },
     editorEvidence: 'session_expired',
   })

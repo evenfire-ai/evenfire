@@ -1,5 +1,16 @@
+// @vitest-environment jsdom
+import React from 'react'
 import { afterEach, expect, it, vi } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
+import {
+  act,
+  cleanup as cleanupDom,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import { createHash } from 'node:crypto'
 import { type Server, createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
@@ -18,8 +29,10 @@ import {
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
 import { desktopQueryKeys } from '../../ui/src/hooks/domain/queryKeys.js'
 import { EditorDocumentOwner } from '../../ui/src/lib/editor/documentOwner.js'
+import { EditorWorkspacePage } from '../../ui/src/pages/EditorWorkspacePage.js'
 
 afterEach(async () => {
+  cleanupDom()
   vi.unstubAllGlobals()
   await Promise.all([...loopbackServers].map(server => closeLoopback(server)))
   await cleanupNativeCommitTestHarness()
@@ -717,6 +730,34 @@ it('runs explicit editor Saves through the real server permission and conditiona
       },
     ])
     expect(updates).toBe(1)
+    render(
+      React.createElement(EditorWorkspacePage, {
+        entry: admitted.entry as never,
+        name: 'note.txt',
+        isCurrent: () => true,
+        subscribe: documentOwner.subscribe,
+        snapshot: documentOwner.getSnapshot,
+        eligibilityRevision: () => 0,
+        save: () => owner.startSave(options),
+        retry: () => owner.startReload(),
+        resolveConflict: receipt => {
+          owner.continueObserved(receipt, () => true)
+        },
+      })
+    )
+    const conflictDialog = await screen.findByRole('dialog', { name: 'Resolve file change' })
+    expect(
+      within(conflictDialog).getByText('Loading the current server version before you choose.')
+    ).toBeTruthy()
+    fireEvent.click(within(conflictDialog).getByRole('button', { name: 'Fetch current version' }))
+    await waitFor(() =>
+      expect(owner.conflictObservation()).toEqual({ text: 'concurrent server draft', version: 2 })
+    )
+    expect(within(conflictDialog).getByText('concurrent server draft')).toBeTruthy()
+    expect(owner.view()).toMatchObject({ text: 'private later draft', revision: 2 })
+    fireEvent.click(within(conflictDialog).getByRole('button', { name: 'Continue editing' }))
+    expect(owner.hasConflictChoice()).toBe(true)
+    expect(owner.view()).toMatchObject({ text: 'private later draft', revision: 2 })
     holdNextRead = true
     expect(owner.start()).toBe('started')
     await vi.waitFor(() => expect(heldReadReady).toBe(true))
@@ -732,7 +773,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
     grantRead = true
     expect((await observer.refetch()).data?.held).toEqual(['read', 'write'])
     expect(owner.view()).toEqual({ kind: 'concealed' })
-    expect(read).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledTimes(3)
     expect({ persistedText, version }).toEqual({
       persistedText: 'concurrent server draft',
       version: 2,
@@ -745,7 +786,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
         verifiedFloor: 2,
       })
     )
-    expect(read).toHaveBeenCalledTimes(3)
+    expect(read).toHaveBeenCalledTimes(4)
   } finally {
     stopDeliveryCount()
     documentOwner.destroy()
