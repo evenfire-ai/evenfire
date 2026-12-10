@@ -979,9 +979,10 @@ export async function claimNotificationDeliveries(params: {
             -- Preference precedence: a preferred instance (account id) wins and
             -- is STRICT — only that account matches; if it is disabled the
             -- disabled_at filter above drops every row (no fallback). Otherwise
-            -- the preferred medium, when the user has an active account of that
-            -- medium (a stored medium with no active account is skipped), then
-            -- the medium of the most-recently-verified active account.
+            -- the preferred medium, when the user has an active, code-confirmed
+            -- (not projected) account of that medium (a stored medium with no
+            -- such account is skipped), then the medium of the
+            -- most-recently-verified active, code-confirmed account.
             AND (
               CASE
                 WHEN unp.preferred_account_id IS NOT NULL
@@ -993,6 +994,7 @@ export async function claimNotificationDeliveries(params: {
                      WHERE wama3.user_id = wama.user_id
                        AND wama3.medium = unp.preferred_medium
                        AND wama3.disabled_at IS NULL
+                       AND NOT wama3.projected
                      LIMIT 1
                   ),
                   (

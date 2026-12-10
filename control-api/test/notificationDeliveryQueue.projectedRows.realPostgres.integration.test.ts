@@ -736,6 +736,97 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
       expect(rows).toHaveLength(3)
     })
 
+    it('the plugin claim skips a stored Slack medium whose only active Slack row is projected', async () => {
+      // Loaded here for the same reason as resolve: these modules do not exist
+      // on the base SHA the Telegram block runs against.
+      const { disableCommunicationChannelAccounts } =
+        await import('../src/services/externalChannelIdentityService.js')
+      const { upsertUserNotificationPreferences } =
+        await import('../src/services/userNotificationPreferencesService.js')
+      const u = await insertUser('u-stored-slack@example.test')
+      const w = await insertUser('w-stored-control@example.test')
+      addChannel('slack-b', [u])
+      await insertCodeIdentity(u, 'U0STORED1', 3)
+      await insertAccount({
+        userId: u,
+        medium: 'slack',
+        providerUserId: 'U0STORED1',
+        providerWorkspaceId: WORKSPACE,
+        providerChannelId: 'D0STORED1',
+        communicationChannelRef: `${NS}/slack-a`,
+        hoursAgo: 2,
+      })
+      await insertAccount({
+        userId: u,
+        medium: 'telegram',
+        providerUserId: '700301',
+        providerChannelId: '700301',
+        hoursAgo: 3,
+      })
+      // The real writer accepts 'slack' only while a code-confirmed Slack row is active.
+      expect(
+        await upsertUserNotificationPreferences(u, {
+          preferredMedium: 'slack',
+          channelFallbackEnabled: true,
+          channelFallbackOptIn: true,
+        })
+      ).toMatchObject({ preferredMedium: 'slack', channelFallbackEnabled: true })
+      await insertCodeIdentity(w, 'U0WSTORE1', 2)
+      await insertAccount({
+        userId: w,
+        medium: 'slack',
+        providerUserId: 'U0WSTORE1',
+        providerWorkspaceId: WORKSPACE,
+        providerChannelId: 'D0WSTORE1',
+        communicationChannelRef: `${NS}/slack-b`,
+        hoursAgo: 2,
+      })
+      await optInChannelFallback(w)
+      await expect(resolve('U0STORED1', 'slack-b', 'C0STORED1')).resolves.toEqual({
+        ok: true,
+        userId: u,
+      })
+      await expectNewestProjectedRow(u, 'C0STORED1')
+
+      // With the code-confirmed row active, the stored Slack medium wins.
+      const d1 = await pluginDelivery(u)
+      expect(claimed(await claimSlack(`${NS}/slack-a`))).toEqual([
+        { id: d1, medium: 'slack', providerUserId: 'U0STORED1', providerChannelId: 'D0STORED1' },
+      ])
+
+      // CommunicationChannel slack-a is deleted through the real producer. The
+      // projected row of slack-b stays, and so does the stored medium.
+      await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
+      expect(await slackRows(u)).toEqual([
+        {
+          provider_channel_id: 'C0STORED1',
+          communication_channel_ref: `${NS}/slack-b`,
+          projected: true,
+        },
+      ])
+      const prefs = await pool.query<{
+        preferred_medium: string | null
+        preferred_account_id: string | null
+      }>(
+        `SELECT preferred_medium, preferred_account_id
+           FROM user_notification_preferences WHERE user_id = $1`,
+        [u]
+      )
+      expect(prefs.rows).toEqual([{ preferred_medium: 'slack', preferred_account_id: null }])
+
+      const d2 = await pluginDelivery(u)
+      const dw = await pluginDelivery(w)
+      // The Slack poll claims w's delivery (the poll ran) and never u's projected row.
+      expect(claimed(await claimSlack(`${NS}/slack-b`))).toEqual([
+        { id: dw, medium: 'slack', providerUserId: 'U0WSTORE1', providerChannelId: 'D0WSTORE1' },
+      ])
+      // A stored medium whose only active row is projected is skipped, so the
+      // delivery goes to the user's code-confirmed Telegram account.
+      expect(claimed(await claimTelegram(['700301']))).toEqual([
+        { id: d2, medium: 'telegram', providerUserId: '700301', providerChannelId: '700301' },
+      ])
+    })
+
     it('the user-bound claim neither targets nor prefers a projected row', async () => {
       const u = await insertUser('u-bound@example.test')
       const v = await insertUser('v-email@example.test')

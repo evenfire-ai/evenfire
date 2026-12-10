@@ -1816,9 +1816,10 @@ Delivery is dual-path:
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
    rows only for users who opted in, and delivers to the user's preferred account when
    one is stored; otherwise to an account of the preferred medium when the user has an
-   active account of that medium, or else of the medium of the most recently verified
-   active account. A stored preferred medium with no active account of the user (left
-   behind when its last account is disconnected) is skipped this way. Its consequences:
+   active, code-confirmed account of that medium (a Slack row projected by resolve does
+   not count), or else of the medium of the most recently verified active, code-confirmed
+   account. A stored preferred medium with no active, code-confirmed account of the user
+   (left behind when its last account is disconnected) is skipped this way. Its consequences:
    the stored medium is not rewritten and the preferences GET keeps returning it; the
    approval claim does not apply the skip, so for such a user without a preferred account
    it keeps matching no account, as before; and approval and plugin notification deliveries share one claim
