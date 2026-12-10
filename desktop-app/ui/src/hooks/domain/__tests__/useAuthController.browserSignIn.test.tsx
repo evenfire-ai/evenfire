@@ -803,6 +803,8 @@ describe('useAuthController: the auth gates and a browser sign-in (D14)', () => 
       ).not.toBeNull()
     )
 
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with a password' }))
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy()
     const email = screen.getByLabelText('Email') as HTMLInputElement
     const password = screen.getByLabelText('Password') as HTMLInputElement
     fireEvent.change(email, { target: { value: 'member@example.test' } })
@@ -1197,6 +1199,8 @@ describe('useAuthController: the auth gates and a browser sign-in (D14)', () => 
     )
     if (!switchRow?.prepare) throw new Error('the switch row sets no offer')
     await switchRow.prepare(page, harness)
+    const passwordOption = await screen.findByRole('button', { name: 'Sign in with a password' })
+    act(() => passwordOption.click())
     expect(page.controller().backendSwitchHint, 'the page offers the switch').not.toBeNull()
     expect(screen.queryByText(/A local Evenfire/), 'the offer is on the page').not.toBeNull()
 

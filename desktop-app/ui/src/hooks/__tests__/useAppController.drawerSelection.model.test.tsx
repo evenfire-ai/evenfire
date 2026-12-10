@@ -262,24 +262,26 @@ const concretePickThenTeamSwitchArb = fc
     releasesArb,
     releasesArb
   )
-  .map(([kind, changeTab, pickReleases, switchReleases]): Cmd => ({
-    check: model => !isChat(model) && !model.teamSwitchInFlight,
-    async run(model, real) {
-      await drawerPickCommand(model.selectedAgent, kind, false, pickReleases).run(model, real)
-      if (changeTab) {
-        const calls = chatIpcCalls(real.clerum)
-        act(() => real.app.result.current.openPreviewSection(gfsPreview()))
-        expect(chatIpcCalls(real.clerum), 'open Preview must not touch chat IPC').toBe(calls)
-        transition(model, real, m => {
-          m.tab = 'other'
-          m.picker = false
-        })
-      }
-      await teamSwitchCommand(switchReleases).run(model, real)
-    },
-    toString: () =>
-      `same-agent drawer pick ${kind}${changeTab ? ', open Preview' : ''}, switch team`,
-  }))
+  .map(
+    ([kind, changeTab, pickReleases, switchReleases]): Cmd => ({
+      check: model => !isChat(model) && !model.teamSwitchInFlight,
+      async run(model, real) {
+        await drawerPickCommand(model.selectedAgent, kind, false, pickReleases).run(model, real)
+        if (changeTab) {
+          const calls = chatIpcCalls(real.clerum)
+          act(() => real.app.result.current.openPreviewSection(gfsPreview()))
+          expect(chatIpcCalls(real.clerum), 'open Preview must not touch chat IPC').toBe(calls)
+          transition(model, real, m => {
+            m.tab = 'other'
+            m.picker = false
+          })
+        }
+        await teamSwitchCommand(switchReleases).run(model, real)
+      },
+      toString: () =>
+        `same-agent drawer pick ${kind}${changeTab ? ', open Preview' : ''}, switch team`,
+    })
+  )
 
 const commandArbs = [
   releasesArb.map(releases =>
@@ -329,23 +331,24 @@ const commandArbs = [
     )
   ),
   // Leaving chat for Files.
-  releasesArb.map((releases): Cmd => ({
-    check: model => isChat(model) && !model.teamSwitchInFlight,
-    async run(model, real) {
-      await drain(real)
-      act(() => real.app.result.current.openFilesSection(null))
-      transition(model, real, m => {
-        m.tab = 'other'
-        m.picker = false
-      })
-      await release(real, releases)
-    },
-    toString: () => `leave chat for Files (release ${releases})`,
-  })),
+  releasesArb.map(
+    (releases): Cmd => ({
+      check: model => isChat(model) && !model.teamSwitchInFlight,
+      async run(model, real) {
+        await drain(real)
+        act(() => real.app.result.current.openFilesSection(null))
+        transition(model, real, m => {
+          m.tab = 'other'
+          m.picker = false
+        })
+        await release(real, releases)
+      },
+      toString: () => `leave chat for Files (release ${releases})`,
+    })
+  ),
   // Opening a conversation full screen (or a same-route pick while on chat).
-  fc
-    .tuple(fc.constantFrom(...AGENTS), fc.integer({ min: 0, max: 1 }), releasesArb)
-    .map(([agent, index, releases]): Cmd => ({
+  fc.tuple(fc.constantFrom(...AGENTS), fc.integer({ min: 0, max: 1 }), releasesArb).map(
+    ([agent, index, releases]): Cmd => ({
       check: model => !model.teamSwitchInFlight,
       async run(model, real) {
         await drain(real)
@@ -376,50 +379,56 @@ const commandArbs = [
         await release(real, releases)
       },
       toString: () => `open ${agent}/${CHATS[agent][index]} full screen (release ${releases})`,
-    })),
+    })
+  ),
   // Drawer pick of a chat, the latest chat or a new chat, for the same or another agent,
-  // optionally batched with closing the Apps picker as the NudgeArea "new chat" does.
+  // optionally batched with closing the Apps picker.
   fc
     .tuple(fc.constantFrom(...AGENTS), drawerPickKindArb, fc.boolean(), releasesArb)
     .map(([agent, kind, nudgeBatch, releases]) =>
       drawerPickCommand(agent, kind, nudgeBatch, releases)
     ),
   // Sidebar / list pick of a chat of the selected agent.
-  fc.tuple(fc.integer({ min: 0, max: 1 }), releasesArb).map(([index, releases]): Cmd => ({
-    check: model => !model.teamSwitchInFlight,
-    async run(model, real) {
-      await drain(real)
-      const agent = model.selectedAgent
-      const chatId = CHATS[agent][index]!
-      act(() => {
-        void real.app.result.current.handleSelectChat(chatId)
-      })
-      const request = model.pending[agent]
-      if (!(request?.mode === 'specific' && request.chatId === chatId)) delete model.pending[agent]
-      model.visible = chatId
-      await release(real, releases)
-    },
-    toString: () => `sidebar pick chat #${index} (release ${releases})`,
-  })),
+  fc.tuple(fc.integer({ min: 0, max: 1 }), releasesArb).map(
+    ([index, releases]): Cmd => ({
+      check: model => !model.teamSwitchInFlight,
+      async run(model, real) {
+        await drain(real)
+        const agent = model.selectedAgent
+        const chatId = CHATS[agent][index]!
+        act(() => {
+          void real.app.result.current.handleSelectChat(chatId)
+        })
+        const request = model.pending[agent]
+        if (!(request?.mode === 'specific' && request.chatId === chatId))
+          delete model.pending[agent]
+        model.visible = chatId
+        await release(real, releases)
+      },
+      toString: () => `sidebar pick chat #${index} (release ${releases})`,
+    })
+  ),
   // Opening an agent workspace: records `none`, blanks, moves to the agents route.
-  fc.tuple(fc.constantFrom(...AGENTS), releasesArb).map(([agent, releases]): Cmd => ({
-    check: model => !model.teamSwitchInFlight,
-    async run(model, real) {
-      await drain(real)
-      act(() =>
-        real.app.result.current.handleOpenAgentWorkspace(agent, AGENT_WORKSPACE_ROUTES.members)
-      )
-      transition(model, real, m => {
-        m.pending[agent] = { mode: 'none' }
-        m.visible = null
-        m.selectedAgent = agent
-        m.tab = 'other'
-        m.picker = false
-      })
-      await release(real, releases)
-    },
-    toString: () => `open the ${agent} workspace (release ${releases})`,
-  })),
+  fc.tuple(fc.constantFrom(...AGENTS), releasesArb).map(
+    ([agent, releases]): Cmd => ({
+      check: model => !model.teamSwitchInFlight,
+      async run(model, real) {
+        await drain(real)
+        act(() =>
+          real.app.result.current.handleOpenAgentWorkspace(agent, AGENT_WORKSPACE_ROUTES.members)
+        )
+        transition(model, real, m => {
+          m.pending[agent] = { mode: 'none' }
+          m.visible = null
+          m.selectedAgent = agent
+          m.tab = 'other'
+          m.picker = false
+        })
+        await release(real, releases)
+      },
+      toString: () => `open the ${agent} workspace (release ${releases})`,
+    })
+  ),
   // Make the next last-active write fail.
   fc.constant<Cmd>({
     check: () => true,

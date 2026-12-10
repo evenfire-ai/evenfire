@@ -1,12 +1,10 @@
 import type { FormEvent } from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useAuthContext } from '@contexts/AuthContext'
-import { Alert, Button, Card, Flex, Input, Spin, Typography } from 'antd'
-import type { InputRef } from 'antd'
 import { AuthBrand } from '@components/AuthBrand'
 import { BrowserSignInPanel } from '@components/BrowserSignInPanel'
+import { Button, Field, StatusBanner, TextInput } from '@components/Common'
 import { RuntimeConfigDock } from '@components/RuntimeConfigDock'
-import { authCardBodyPadding, authCardWidth, authPageMinHeight } from '@constants/authLayout'
 import { BROWSER_SIGN_IN_COPY } from '@constants/browserSignIn'
 
 /**
@@ -29,7 +27,7 @@ export function AuthPage() {
     busy,
     email,
     password,
-    isAuthenticated,
+    runtimeConfigState,
     runtimeConfigSetupName,
     runtimeConfigSetupExternalRestApiBaseUrl,
     authTransitioning,
@@ -61,38 +59,25 @@ export function AuthPage() {
   const redeeming = browserSignIn.phase === 'redeeming'
   const hasPasswordLoginCredentials = Boolean(email.trim()) && Boolean(password)
   const [runtimeSetupVisible, setRuntimeSetupVisible] = useState(false)
+  const environmentKey = runtimeConfigState?.envKey
+  const [passwordView, setPasswordView] = useState<{
+    environmentKey: string | undefined
+    selected?: boolean
+  }>({ environmentKey })
+  // Start each environment at its own available methods.
+  if (passwordView.environmentKey !== environmentKey) setPasswordView({ environmentKey })
   const hasRuntimeSetupValues =
     Boolean(runtimeConfigSetupName.trim()) &&
     Boolean(runtimeConfigSetupExternalRestApiBaseUrl.trim())
   const [forgotPasswordBusy, setForgotPasswordBusy] = useState(false)
-  const passwordInputRef = useRef<InputRef>(null)
-  const loginStatusRef = useRef<HTMLSpanElement>(null)
-  const loginAttemptRef = useRef(false)
-  const loginTransitionStartedRef = useRef(false)
   // `authTransitioning` also holds while a browser sign-in redeems (decision 8), which is not a
   // password sign-in, so the submit says "Signing in..." only for the flows that set the flag
   // themselves (R-15).
   const passwordSigningIn = authTransitioning && !redeeming
 
-  useEffect(() => {
-    if (!loginAttemptRef.current) return
-    if (busy && authTransitioning) {
-      loginTransitionStartedRef.current = true
-      loginStatusRef.current?.focus()
-      return
-    }
-    if (busy || authTransitioning || !loginTransitionStartedRef.current) return
-
-    loginAttemptRef.current = false
-    loginTransitionStartedRef.current = false
-    if (!isAuthenticated) passwordInputRef.current?.focus()
-  }, [authTransitioning, busy, isAuthenticated])
-
   const handlePasswordSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
     if (!busy && !redeeming && hasPasswordLoginCredentials) {
-      loginAttemptRef.current = true
-      loginTransitionStartedRef.current = false
       handlePasswordLogin()
     }
   }
@@ -128,93 +113,78 @@ export function AuthPage() {
     setRuntimeSetupVisible(false)
   }
 
-  /** The password form. Below a provider it is the secondary action, under its own heading. */
-  const renderPasswordForm = (belowProvider: boolean) => (
-    <form onSubmit={handlePasswordSubmit}>
-      <Flex vertical gap="middle">
-        {belowProvider ? (
-          <Typography.Paragraph type="secondary">
-            {BROWSER_SIGN_IN_COPY.passwordHeading}
-          </Typography.Paragraph>
-        ) : null}
-        <Flex vertical gap="small">
-          <label htmlFor="email-input">Email</label>
-          <Input
-            id="email-input"
-            type="email"
-            placeholder="you@evenfire.com"
-            value={email}
-            disabled={busy || redeeming}
-            onChange={event => setEmail(event.target.value)}
-          />
-        </Flex>
-        <Flex vertical gap="small">
-          <label htmlFor="password-input">Password</label>
-          <Input
-            id="password-input"
-            ref={passwordInputRef}
-            type="password"
-            placeholder="Your password"
-            value={password}
-            disabled={busy || redeeming}
-            onChange={event => setPassword(event.target.value)}
-          />
-        </Flex>
-        <Button
-          block
-          disabled={!hasPasswordLoginCredentials || busy || redeeming}
-          htmlType="submit"
-          type={belowProvider ? 'default' : 'primary'}
-        >
-          {passwordSigningIn ? (
-            <Flex align="center" gap="small" justify="center">
-              <Spin aria-hidden="true" size="small" />
-              <span>Signing in...</span>
-            </Flex>
-          ) : (
-            'Sign in'
-          )}
-        </Button>
+  const renderPasswordForm = (canGoBack: boolean) => (
+    <form className="auth-form-stack" onSubmit={handlePasswordSubmit}>
+      <Field label="Email" htmlFor="email-input" wrapperClassName="auth-form-row">
+        <TextInput
+          id="email-input"
+          autoFocus={canGoBack}
+          type="email"
+          placeholder="you@evenfire.com"
+          value={email}
+          disabled={redeeming}
+          onChange={event => setEmail(event.target.value)}
+        />
+      </Field>
+      <Field label="Password" htmlFor="password-input" wrapperClassName="auth-form-row">
+        <TextInput
+          id="password-input"
+          type="password"
+          placeholder="Your password"
+          value={password}
+          disabled={redeeming}
+          onChange={event => setPassword(event.target.value)}
+        />
+      </Field>
+      <Button block disabled={!hasPasswordLoginCredentials || busy || redeeming} type="submit">
         {passwordSigningIn ? (
-          <span
-            ref={loginStatusRef}
-            aria-live="polite"
-            className="visually-hidden"
-            role="status"
-            tabIndex={-1}
-          >
+          <span className="auth-button-loading">
+            <span className="auth-button-spinner" aria-hidden="true" />
             Signing in...
           </span>
-        ) : null}
+        ) : (
+          'Sign in'
+        )}
+      </Button>
+      <button
+        type="button"
+        className="auth-inline-link"
+        onClick={() => void handleForgotPasswordClick()}
+        disabled={busy || forgotPasswordBusy}
+      >
+        Forgot password
+      </button>
+      {canGoBack ? (
         <Button
-          type="link"
-          htmlType="button"
-          onClick={() => void handleForgotPasswordClick()}
-          disabled={busy || forgotPasswordBusy}
+          block
+          variant="ghost"
+          disabled={busy}
+          onClick={() => setPasswordView({ environmentKey, selected: false })}
         >
-          <Typography.Text type="secondary">Forgot password</Typography.Text>
+          Back
         </Button>
-        {backendSwitchHint ? (
-          <Alert
-            type="warning"
-            description={
-              <Flex vertical gap="small">
-                Couldn’t reach <strong>{backendSwitchHint.activeLabel}</strong>. A local Evenfire
-                looks like it’s running — switch to <strong>{backendSwitchHint.targetLabel}</strong>{' '}
-                and retry?
-                <Button
-                  htmlType="button"
-                  block
-                  disabled={environmentChangeBlocked}
-                  onClick={() => void handleSwitchLoginBackend()}
-                >
-                  {`Switch to ${backendSwitchHint.targetLabel} & retry`}
-                </Button>
-              </Flex>
-            }
-          />
-        ) : null}
-      </Flex>
+      ) : null}
+      {backendSwitchHint ? (
+        <StatusBanner tone="warn">
+          <span className="auth-backend-hint">
+            <span>
+              Couldn’t reach <strong>{backendSwitchHint.activeLabel}</strong>. A local Evenfire
+              looks like it’s running — switch to <strong>{backendSwitchHint.targetLabel}</strong>{' '}
+              and retry?
+            </span>
+            <Button
+              type="button"
+              size="sm"
+              variant="soft"
+              block
+              disabled={environmentChangeBlocked}
+              onClick={() => void handleSwitchLoginBackend()}
+            >
+              {`Switch to ${backendSwitchHint.targetLabel} & retry`}
+            </Button>
+          </span>
+        </StatusBanner>
+      ) : null}
     </form>
   )
 
@@ -223,12 +193,12 @@ export function AuthPage() {
     switch (loginScreen.kind) {
       case 'loading':
         return (
-          <Typography.Paragraph role="status">
-            <Flex align="center" gap="small">
-              <Spin aria-hidden="true" size="small" />
+          <p className="auth-flow-card__copy" role="status">
+            <span className="auth-button-loading">
+              <span className="auth-button-spinner" aria-hidden="true" />
               {BROWSER_SIGN_IN_COPY.loadingMethods}
-            </Flex>
-          </Typography.Paragraph>
+            </span>
+          </p>
         )
       case 'misconfigured':
       case 'unreachable':
@@ -237,42 +207,48 @@ export function AuthPage() {
         // sent then could apply the binding being left until the change's own read lands
         // (Task 13 review).
         return (
-          <Flex vertical gap="middle">
-            <Alert
-              type={loginScreen.kind === 'misconfigured' ? 'error' : 'warning'}
-              message={
-                loginScreen.kind === 'misconfigured'
-                  ? BROWSER_SIGN_IN_COPY.misconfigured
-                  : BROWSER_SIGN_IN_COPY.unreachable
-              }
-            />
+          <div className="auth-form-stack">
+            {loginScreen.kind === 'misconfigured' ? (
+              <StatusBanner tone="error" text={BROWSER_SIGN_IN_COPY.misconfigured} />
+            ) : (
+              <StatusBanner tone="warn" text={BROWSER_SIGN_IN_COPY.unreachable} />
+            )}
             <Button
               block
               disabled={busy || authTransitioning}
-              onClick={() => void refreshLoginMethods()}
-              type="default"
+              onClick={() => refreshLoginMethods()}
             >
               {BROWSER_SIGN_IN_COPY.retry}
             </Button>
-          </Flex>
+          </div>
         )
       case 'methods': {
-        const { provider } = loginScreen
+        const { provider, password: passwordAllowed } = loginScreen
+        const showPasswordForm = passwordAllowed && (!provider || passwordView.selected === true)
         return (
           <>
             {provider ? (
               <BrowserSignInPanel
                 label={provider.label}
+                showStart={!showPasswordForm}
                 view={browserSignIn}
                 startDisabled={booting || busy || authTransitioning}
                 onStart={() => void handleStartBrowserSignIn()}
                 onCancel={handleCancelBrowserSignIn}
               />
             ) : null}
-            {provider && loginScreen.password ? (
-              <div className="auth-card__divider" role="presentation" />
+            {showPasswordForm ? renderPasswordForm(provider !== null) : null}
+            {provider && passwordAllowed && !showPasswordForm ? (
+              <Button
+                block
+                variant="soft"
+                color="neutral"
+                autoFocus={passwordView.selected === false}
+                onClick={() => setPasswordView({ environmentKey, selected: true })}
+              >
+                {BROWSER_SIGN_IN_COPY.passwordOption}
+              </Button>
             ) : null}
-            {loginScreen.password ? renderPasswordForm(provider !== null) : null}
           </>
         )
       }
@@ -280,76 +256,63 @@ export function AuthPage() {
   }
 
   return (
-    <main tabIndex={-1}>
-      <Flex align="center" justify="center" style={{ minHeight: authPageMinHeight }}>
-        <Card
-          style={{ width: authCardWidth }}
-          styles={{
-            body: {
-              paddingBlock: authCardBodyPadding,
-              paddingInline: authCardBodyPadding / 2,
-            },
-          }}
-        >
-          <Flex vertical gap="large">
-            <AuthBrand />
+    <main className="auth-page">
+      <section className="auth-card glass-card">
+        <header className="auth-card__header">
+          <AuthBrand />
+        </header>
 
-            {/* Sign-in stays content-sized. The fixed height belongs to the
+        {/* Sign-in stays content-sized. The fixed height belongs to the
             onboarding wizard, which needs it because its steps differ wildly
             in length; sign-in has one short form and reads better snug. */}
-            {runtimeSetupVisible ? (
-              <form onSubmit={handleRuntimeSetupSubmit}>
-                <Flex vertical gap="large">
-                  <Flex vertical gap="small">
-                    <label htmlFor="runtime-config-name-input">Environment name</label>
-                    <Input
-                      id="runtime-config-name-input"
-                      type="text"
-                      placeholder="Production"
-                      value={runtimeConfigSetupName}
-                      disabled={environmentChangeBlocked}
-                      onChange={event => setRuntimeConfigSetupName(event.target.value)}
-                    />
-                  </Flex>
-                  <Flex vertical gap="small">
-                    <label htmlFor="runtime-config-external-rest-api-input">
-                      External REST API
-                    </label>
-                    <Input
-                      id="runtime-config-external-rest-api-input"
-                      type="url"
-                      placeholder="https://example.com"
-                      value={runtimeConfigSetupExternalRestApiBaseUrl}
-                      disabled={environmentChangeBlocked}
-                      onChange={event =>
-                        setRuntimeConfigSetupExternalRestApiBaseUrl(event.target.value)
-                      }
-                    />
-                  </Flex>
-                  <Button
-                    block
-                    disabled={!hasRuntimeSetupValues || environmentChangeBlocked}
-                    htmlType="submit"
-                  >
-                    Save environment
-                  </Button>
-                  <Button
-                    block
-                    disabled={environmentChangeBlocked}
-                    htmlType="button"
-                    onClick={handleRuntimeSetupCancel}
-                    type="link"
-                  >
-                    Go back to login
-                  </Button>
-                </Flex>
-              </form>
-            ) : (
-              renderLoginScreen()
-            )}
-          </Flex>
-        </Card>
-      </Flex>
+        {runtimeSetupVisible ? (
+          <form className="auth-form-stack" onSubmit={handleRuntimeSetupSubmit}>
+            <Field
+              label="Environment name"
+              htmlFor="runtime-config-name-input"
+              wrapperClassName="auth-form-row"
+            >
+              <TextInput
+                id="runtime-config-name-input"
+                type="text"
+                placeholder="Production"
+                value={runtimeConfigSetupName}
+                onChange={event => setRuntimeConfigSetupName(event.target.value)}
+              />
+            </Field>
+            <Field
+              label="External REST API"
+              htmlFor="runtime-config-external-rest-api-input"
+              wrapperClassName="auth-form-row"
+            >
+              <TextInput
+                id="runtime-config-external-rest-api-input"
+                type="url"
+                placeholder="https://example.com"
+                value={runtimeConfigSetupExternalRestApiBaseUrl}
+                onChange={event => setRuntimeConfigSetupExternalRestApiBaseUrl(event.target.value)}
+              />
+            </Field>
+            <Button
+              block
+              disabled={!hasRuntimeSetupValues || environmentChangeBlocked}
+              type="submit"
+            >
+              Save environment
+            </Button>
+            <button
+              type="button"
+              className="auth-inline-link"
+              onClick={handleRuntimeSetupCancel}
+              disabled={busy}
+            >
+              Go back to login
+            </button>
+          </form>
+        ) : (
+          renderLoginScreen()
+        )}
+      </section>
       <RuntimeConfigDock onAddEnvironment={() => setRuntimeSetupVisible(true)} />
     </main>
   )
