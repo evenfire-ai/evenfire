@@ -73,12 +73,13 @@ describe('db.initDb', () => {
     // validations, and receipts. The two retention versions,
     // 0159_oidc_member_links, 0160_oidc_desktop_sign_in,
     // 0161_notification_channel_fallback_default_off,
-    // 0162_notification_preferred_medium_allows_teams and
-    // 0163_external_channel_identities use one each.
+    // 0162_notification_preferred_medium_allows_teams,
+    // 0163_external_channel_identities and 0164_delivery_claimed_medium use
+    // one each.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
-    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 25)
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 26)
     expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(
-      2 + PR1_MIGRATION_VERSIONS.length + 25
+      2 + PR1_MIGRATION_VERSIONS.length + 26
     )
     expect(sqls.filter(sql => /^ALTER TABLE \w+ VALIDATE CONSTRAINT \w+$/.test(sql))).toHaveLength(
       8

@@ -998,6 +998,38 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect((await accounts()).every(row => !row.active)).toBe(true)
   })
 
+  it('a channel_deleted identity does not block the email match; a user_unlink one does', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    const seeded = await pool.query<{ id: string }>(
+      `INSERT INTO external_channel_identities
+         (user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
+          disabled_reason)
+       VALUES ($1, 'slack', $2, $3, 'code', now(), 'user_unlink')
+       RETURNING id`,
+      [ana, WORKSPACE, SENDER]
+    )
+
+    // Control: a user_unlink row blocks the key, with no lookup.
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.authCalls).toBe(0)
+    expect(slack.usersInfoCalls).toBe(0)
+
+    // The same row with the reason 0164 adds is not an unlink: the lookup runs
+    // and the email link writes a new identity.
+    await pool.query(
+      `UPDATE external_channel_identities SET disabled_reason = 'channel_deleted' WHERE id = $1`,
+      [seeded.rows[0]!.id]
+    )
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: 'channel_deleted', active: false },
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+  })
+
   it('deleting channel A disables its rows, clears pointers and its unmatched rows; B and identities stay', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])

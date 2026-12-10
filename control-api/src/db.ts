@@ -7,6 +7,10 @@ import {
 import { config } from './config.js'
 import { SEEDED_ALLOWED_MODELS_LISTED_BY_CATALOG } from './data/llmCatalogLegacySeeds.js'
 import {
+  DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+  applyDeliveryClaimedMedium,
+} from './migrations/deliveryClaimedMedium.js'
+import {
   GOVERNED_TRACE_RETENTION_MIGRATION,
   applyGovernedTraceRetention,
 } from './migrations/governedTraceRetention.js'
@@ -7034,6 +7038,14 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // users_lower_email_idx needs a lock on users, as 0159's and 0160's do.
     version: EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
     apply: applyExternalChannelIdentitiesSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its two ALTER TABLE statements need exclusive locks on notification_deliveries,
+    // which every channel claim poll reads and updates, and on
+    // external_channel_identities, which every Slack resolve reads.
+    version: DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+    apply: applyDeliveryClaimedMedium,
     lockRetries: 2,
   },
 ]

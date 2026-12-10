@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Pool } from 'pg'
 import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
+import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from '../src/migrations/deliveryClaimedMedium.js'
 import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrationRunner.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
@@ -51,6 +52,14 @@ const migration0161 = () => {
   return migration
 }
 
+const migration0164 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === DELIVERY_CLAIMED_MEDIUM_MIGRATION
+  )
+  if (!migration) throw new Error('0164 is not registered')
+  return migration
+}
+
 describeRealPostgres('migration 0163 external channel identities (real PostgreSQL)', () => {
   let adminPool: Pool
   const pools: Pool[] = []
@@ -70,20 +79,23 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
   }
 
   // A database whose schema is exactly the one 0160 leaves: initDb runs every
-  // registered migration, with 0163's body replaced by nothing, and 0163's
-  // receipt is then removed so the next initDb applies the real 0163.
+  // registered migration, with the bodies of 0163 and of 0164 (which alters
+  // the table 0163 creates) replaced by nothing, and both receipts are then
+  // removed so the next initDb applies the real 0163 and 0164.
   async function databaseAt0160(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
-    const migration = migration0161()
-    const realApply = migration.apply
-    migration.apply = async () => {}
+    const skipped = [migration0161(), migration0164()]
+    const realApplies = skipped.map(migration => migration.apply)
+    for (const migration of skipped) migration.apply = async () => {}
     try {
       await runInitDb(pool)
     } finally {
-      migration.apply = realApply
+      skipped.forEach((migration, index) => {
+        migration.apply = realApplies[index]!
+      })
     }
-    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
-      EXTERNAL_CHANNEL_IDENTITIES_MIGRATION,
+    await pool.query('DELETE FROM schema_migrations WHERE version = ANY($1::text[])', [
+      [EXTERNAL_CHANNEL_IDENTITIES_MIGRATION, DELIVERY_CLAIMED_MEDIUM_MIGRATION],
     ])
     const state = await schemaState(pool)
     expect(state).toEqual({
@@ -251,6 +263,76 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
       receipt: true,
     })
     expect(await identities(pool)).toEqual([])
+  }, 120_000)
+
+  it('0164 adds the nullable claimed medium and channel columns and the channel_deleted reason', async () => {
+    const pool = await createDatabase('mig0164_fresh')
+    await runInitDb(pool)
+
+    const receipt = await pool.query('SELECT 1 FROM schema_migrations WHERE version = $1', [
+      DELIVERY_CLAIMED_MEDIUM_MIGRATION,
+    ])
+    expect(receipt.rowCount).toBe(1)
+
+    const columns = await pool.query<{
+      column_name: string
+      data_type: string
+      is_nullable: string
+      column_default: string | null
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default
+         FROM information_schema.columns
+        WHERE table_schema = 'public' AND table_name = 'notification_deliveries'
+          AND column_name IN ('claimed_medium', 'claimed_communication_channel_ref')
+        ORDER BY column_name`
+    )
+    expect(columns.rows).toEqual([
+      {
+        column_name: 'claimed_communication_channel_ref',
+        data_type: 'text',
+        is_nullable: 'YES',
+        column_default: null,
+      },
+      {
+        column_name: 'claimed_medium',
+        data_type: 'text',
+        is_nullable: 'YES',
+        column_default: null,
+      },
+    ])
+
+    const checks = await pool.query<{ conname: string }>(
+      `SELECT conname FROM pg_constraint
+        WHERE conrelid = 'public.external_channel_identities'::regclass
+          AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%disabled_reason%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%disabled_at%'`
+    )
+    expect(checks.rows).toEqual([{ conname: 'external_channel_identities_disabled_reason_check' }])
+
+    const userId = randomUUID()
+    await insertUser(pool, userId)
+    const inserted = await pool.query<{ disabled_reason: string }>(
+      `INSERT INTO external_channel_identities(
+         user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
+         disabled_reason
+       ) VALUES ($1, 'slack', 'T0164', 'U0164', 'code', now(), 'channel_deleted')
+       RETURNING disabled_reason`,
+      [userId]
+    )
+    expect(inserted.rows).toEqual([{ disabled_reason: 'channel_deleted' }])
+    await expect(
+      pool.query(
+        `INSERT INTO external_channel_identities(
+           user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
+           disabled_reason
+         ) VALUES ($1, 'slack', 'T0164', 'U0164B', 'code', now(), 'bogus')`,
+        [userId]
+      )
+    ).rejects.toMatchObject({
+      code: '23514',
+      constraint: 'external_channel_identities_disabled_reason_check',
+    })
   }, 120_000)
 
   it('the unmatched sender table has no email column', async () => {

@@ -932,8 +932,9 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 ### Slack email linking rollout order
 
 This release links a Slack sender to the Evenfire user with the same email,
-adds migration `0163_external_channel_identities`, and gives each communication
-channel in a conversation its own agent session. Follow this order.
+adds migrations `0163_external_channel_identities` and
+`0164_delivery_claimed_medium`, and gives each communication channel in a
+conversation its own agent session. Follow this order.
 
 Before you upgrade:
 
@@ -976,9 +977,14 @@ Before you upgrade:
 
 Roll the images in this order:
 
-1. control-api. It applies migration `0163_external_channel_identities` before it serves. It runs one replica
+1. control-api. It applies migrations `0163_external_channel_identities` and
+   `0164_delivery_claimed_medium` before it serves. It runs one replica
    with the `Recreate` strategy, so no old control-api pod serves the migrated
-   schema.
+   schema. A plugin notification that a channel claimed in the 30 seconds
+   before the new control-api serves, or across a rollback, can be sent twice:
+   the new control-api accepts the acknowledgement only for the medium and the
+   channel it recorded when it claimed the delivery, so the channel claims it
+   again.
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
    Deployment has rolled.

@@ -123,6 +123,7 @@ describe('CONTROL_API_MIGRATIONS ordering invariant', () => {
       '0161_notification_channel_fallback_default_off',
       '0162_notification_preferred_medium_allows_teams',
       '0163_external_channel_identities',
+      '0164_delivery_claimed_medium',
     ])
   })
 

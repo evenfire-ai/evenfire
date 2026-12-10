@@ -22,7 +22,11 @@ const log = rootLogger.child({ module: 'external-channel-identity' })
 const SLACK_EMAIL_SCOPE = 'users:read.email'
 const UNMATCHED_LOOKUP_INTERVAL = "interval '1 day'"
 
-export type ExternalChannelDisableReason = 'user_unlink' | 'admin_removal' | 'retire'
+export type ExternalChannelDisableReason =
+  | 'user_unlink'
+  | 'admin_removal'
+  | 'retire'
+  | 'channel_deleted'
 
 export type SlackIdentityKey = { providerScopeId: string; providerAccountId: string }
 
