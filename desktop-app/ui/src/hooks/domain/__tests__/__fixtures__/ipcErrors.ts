@@ -23,6 +23,14 @@ import {
 
 const RPC_TOKEN = 'rpc-token'
 
+/**
+ * The producers get their base URL here, not from `config`: this module builds
+ * an answer at load, and importers that mock `src/config.js` with only the
+ * fields they use would otherwise crash it on import. `fetch` is stubbed and no
+ * producer message carries the URL, so its value never reaches a fixture.
+ */
+const newRpcProxyClient = (): RpcProxyClient => new RpcProxyClient(() => 'http://rpc-proxy.test')
+
 /** rpc-proxy's own Host-access denial body (cross-layer contract, R1-M6). */
 const HOST_ACCESS_DENIAL_ERROR = 'Forbidden: user cannot access this host'
 
@@ -65,7 +73,7 @@ async function rejectionOf(
     return response.clone()
   }) as typeof fetch
   try {
-    await call(new RpcProxyClient())
+    await call(newRpcProxyClient())
   } catch (error) {
     if (fetchCalls === 0) {
       throw new Error(`producer rejected before calling fetch: ${String(error)}`)
@@ -219,7 +227,7 @@ export async function ipcWakeAnswer(
   const originalFetch = globalThis.fetch
   globalThis.fetch = (async () => jsonResponse(reply.status, 'OK', reply.body)) as typeof fetch
   try {
-    const answer = await new RpcProxyClient().wakeHost(RPC_TOKEN, 'agent-x')
+    const answer = await newRpcProxyClient().wakeHost(RPC_TOKEN, 'agent-x')
     return { ...answer, ageMs } as WakeHostResult
   } finally {
     globalThis.fetch = originalFetch

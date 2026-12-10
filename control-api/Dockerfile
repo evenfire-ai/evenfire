@@ -17,6 +17,8 @@ COPY packages/llm-provider-attempt-contract ./packages/llm-provider-attempt-cont
 COPY packages/action-context-contracts ./packages/action-context-contracts
 COPY packages/grok-provider-attempt-contract ./packages/grok-provider-attempt-contract
 COPY packages/session-catalog-contract ./packages/session-catalog-contract
+# Prebuilt CJS share-link helpers (no build step): only the runtime module and its types.
+COPY packages/desktop-app-links/package.json packages/desktop-app-links/index.cjs packages/desktop-app-links/index.d.ts ./packages/desktop-app-links/
 
 # Build the shared @clerum/workflow-runtime-core package (TS → dist) BEFORE
 # control-api's npm ci, so its file: dependency on it resolves with the compiled

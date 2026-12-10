@@ -19,9 +19,9 @@ import {
   type ApprovalConfigSnapshot,
   approvalModeConfigWarnings,
   effectiveApprovalMode,
-  normalizeApprovalMode,
   readChannelCap,
   readModeCeiling,
+  requestedApprovalMode,
 } from '../core/approval/approvalMode'
 import { approverPolicyIsInvalid } from '../core/approval/approverPolicy'
 import { approvalLogId, syncEffectiveMode } from '../core/approval/grantMemory'
@@ -274,9 +274,11 @@ export class AgentStateMachine extends EventEmitter {
   // Phase 6: Approval. `approvalConfig` is the effective policy (tools,
   // live-set, and the approver policy the channel cap reads).
   // `approvalHostSpec` is the Host spec alone, or the dev env config, and is
-  // what the ceiling and the channel switch read.
+  // what the ceiling and the channel switch read. `approvalHostLoaded` is true
+  // once the Host CR was read, or in dev mode; until then the ceiling is manual.
   private approvalConfig: ApprovalConfig | undefined
   private approvalHostSpec: ApprovalConfig | undefined
+  private approvalHostLoaded = false
   private guardrailsConfig: GuardrailsConfig | undefined
 
   // Phase 7–8: Workspace memory & personalization
@@ -714,9 +716,14 @@ export class AgentStateMachine extends EventEmitter {
     logger.info({ rules: config?.rules?.length ?? 0 }, 'Guardrails configured')
   }
 
-  setApprovalConfig(config: ApprovalConfig | undefined, hostSpec?: ApprovalConfig): void {
+  setApprovalConfig(
+    config: ApprovalConfig | undefined,
+    hostSpec: ApprovalConfig | undefined,
+    hostLoaded: boolean
+  ): void {
     this.approvalConfig = config
     this.approvalHostSpec = hostSpec
+    this.approvalHostLoaded = hostLoaded
     logger.info({ defaultPolicy: config?.defaultPolicy || 'none' }, 'Approval policy configured')
     for (const warning of approvalModeConfigWarnings(hostSpec)) {
       logger.warn({ event: 'approval_config_invalid', field: warning.field }, warning.message)
@@ -731,7 +738,11 @@ export class AgentStateMachine extends EventEmitter {
   }
 
   approvalSnapshot(): ApprovalConfigSnapshot {
-    return { effective: this.approvalConfig, hostSpec: this.approvalHostSpec }
+    return {
+      effective: this.approvalConfig,
+      hostSpec: this.approvalHostSpec,
+      hostLoaded: this.approvalHostLoaded,
+    }
   }
 
   /**
@@ -743,11 +754,14 @@ export class AgentStateMachine extends EventEmitter {
    */
   private sweepEffectiveApprovalModes(): void {
     const snapshot = this.approvalSnapshot()
-    const ceiling = readModeCeiling(snapshot)
     for (const { conversation } of this.conversationManager.getStore().listByPrefix('')) {
-      const stored = normalizeApprovalMode(conversation.approval_mode)
+      const ceiling = readModeCeiling(snapshot, conversation.channel_type ?? undefined)
+      const requested = requestedApprovalMode(
+        conversation.channel_type ?? undefined,
+        conversation.approval_mode
+      )
       const effective = effectiveApprovalMode(
-        stored,
+        requested,
         ceiling,
         readChannelCap(snapshot, conversation.channel_type ?? undefined, conversation.user_id)
       )
@@ -757,7 +771,7 @@ export class AgentStateMachine extends EventEmitter {
         {
           event: 'L2',
           session: approvalLogId(conversation.id),
-          storedMode: stored,
+          requestedMode: requested,
           previousEffectiveMode: synced.previous,
           effectiveApprovalMode: effective,
         },
@@ -1514,8 +1528,8 @@ export class AgentStateMachine extends EventEmitter {
       : undefined
     const live = this.approvalSnapshot()
     const effectiveMode = effectiveApprovalMode(
-      normalizeApprovalMode(conversation?.approval_mode),
-      readModeCeiling(live),
+      requestedApprovalMode(conversation?.channel_type, conversation?.approval_mode),
+      readModeCeiling(live, conversation?.channel_type),
       readChannelCap(live, conversation?.channel_type, conversation?.user_id)
     )
     executor

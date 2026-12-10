@@ -1,6 +1,6 @@
 import type { DbClient } from '../../db.js'
 
-export const SESSION_CATALOG_MIGRATION = '0161_session_catalog'
+export const SESSION_CATALOG_MIGRATION = '0163_session_catalog'
 
 /**
  * Cross-agent session catalog: a versioned cache of desktop session metadata

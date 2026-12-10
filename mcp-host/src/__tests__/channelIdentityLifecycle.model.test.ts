@@ -213,7 +213,11 @@ function buildRuntime(
   })
   agent.setConversationStore(store)
   agent.setPendingTaskResults(pendingTaskResults)
-  agent.setApprovalConfig({ defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never)
+  agent.setApprovalConfig(
+    { defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never,
+    undefined,
+    false
+  )
   const llm = vi.fn(async (messages: ChatMessage[]) => {
     let marker: RegExpMatchArray | null = null
     for (let i = messages.length - 1; i >= 0 && !marker; i--) {
