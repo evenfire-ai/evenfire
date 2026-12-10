@@ -69,6 +69,9 @@ export class EditorDocumentOwner {
   private readonly listeners = new Set<() => void>()
   private notificationBatch: { readers: Array<() => void>; revision: number | null } | null = null
   private readonly readOwners = new Map<EditorEntry<DocumentEditorEntry>, () => void>()
+  private readonly readOwnerOrder = new WeakMap<EditorEntry<DocumentEditorEntry>, number>()
+  private nextReadOwnerOrder = 0
+  private hiddenCloseCursor = 0
   private readonly closeDecisions = new Map<symbol, { workspaceId?: string; entryId?: string }>()
   private compositionReceipts = new WeakMap<
     EditorEntry<DocumentEditorEntry>,
@@ -473,6 +476,7 @@ export class EditorDocumentOwner {
         throw error
       }
       this.readOwners.set(admitted.entry, releaseGate)
+      this.readOwnerOrder.set(admitted.entry, ++this.nextReadOwnerOrder)
       this.ensureReadRestrictionIngress()
       installedEntry = admitted.entry
       installed = true
@@ -601,10 +605,13 @@ export class EditorDocumentOwner {
     )
       return false
     const fence = entry.value.reader.captureConcealmentFence()
-    const noRetainedWork = entry.value.reader.canRetireWithoutRetainedWork()
-    const visible = noRetainedWork ? false : entry.value.reader.view().kind === 'visible'
+    const noDraft = entry.value.reader.canRetireWithoutRetainedWork()
+    const initiallyEligible = slot.current || slot.recoveryEligible
+    const noRetainedWork = noDraft || (slot.current && !entry.value.reader.hasUnresolvedText())
+    const visible = entry.value.reader.view().kind === 'visible'
     if (
-      (!noRetainedWork && (!(slot.current || slot.recoveryEligible) || !visible)) ||
+      (!noRetainedWork && (!initiallyEligible || !visible)) ||
+      (!noDraft && !visible && !slot.current) ||
       this.slot !== slot ||
       this.purgingReads ||
       entry.value.reader.captureConcealmentFence() !== fence ||
@@ -674,19 +681,43 @@ export class EditorDocumentOwner {
     return null
   }
 
-  countHiddenCloseTargets(): number {
+  hasOffscreenUnresolvedWork(
+    activeWorkspaceId: string | null,
+    activeEntryId: string | null
+  ): boolean {
     const slot = this.slot
-    if (!slot || !(slot.current || slot.recoveryEligible)) return 0
-    let count = 0
+    if (!slot || !(slot.current || slot.recoveryEligible)) return false
     for (const entry of this.readOwners.keys()) {
       if (
         slot.registry.isLive(entry) &&
         entry.value.reader.hasUnresolvedText() &&
-        entry.value.reader.presentation().kind === 'concealed'
+        (entry.workspaceId !== activeWorkspaceId || entry.id !== activeEntryId)
       )
-        count += 1
+        return true
     }
-    return count
+    return false
+  }
+
+  captureNextOffscreenCloseTarget(
+    activeWorkspaceId: string | null,
+    activeEntryId: string | null
+  ): { workspaceId: string; entryId: string } | null {
+    const slot = this.slot
+    if (!slot || !(slot.current || slot.recoveryEligible)) return null
+    const hidden = [...this.readOwners.keys()].filter(
+      entry =>
+        slot.registry.isLive(entry) &&
+        entry.value.reader.hasUnresolvedText() &&
+        (entry.workspaceId !== activeWorkspaceId || entry.id !== activeEntryId)
+    )
+    if (hidden.length === 0) return null
+    const ordered = hidden.sort(
+      (left, right) => this.readOwnerOrder.get(left)! - this.readOwnerOrder.get(right)!
+    )
+    const next =
+      ordered.find(entry => this.readOwnerOrder.get(entry)! > this.hiddenCloseCursor) ?? ordered[0]!
+    this.hiddenCloseCursor = this.readOwnerOrder.get(next)!
+    return { workspaceId: next.workspaceId, entryId: next.id }
   }
 
   /** Keep a displayed editor resolution inside the document-level native close guard. */

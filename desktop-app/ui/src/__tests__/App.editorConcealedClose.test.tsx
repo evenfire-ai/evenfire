@@ -6,7 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-libra
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
 import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/documentOwner'
-import { openEditorTab } from '@lib/workspaceTabs'
+import { openEditorTab, selectWorkspaceTab } from '@lib/workspaceTabs'
 import { App } from '@/App'
 import type { GfsWatchEvent } from '../../../src/types'
 
@@ -63,7 +63,25 @@ it('offers only a text-free close decision for concealed retained work', async (
   )
   Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() })
   bridge.app = { rendererReady: vi.fn().mockResolvedValue(undefined) }
-  bridge.shortcuts = { onCommand: vi.fn(() => vi.fn()) }
+  let sendCommand: ((commandId: string, source: 'host' | 'sandbox') => void) | undefined
+  bridge.shortcuts = {
+    onCommand: vi.fn((callback: typeof sendCommand) => {
+      sendCommand = callback
+      return vi.fn()
+    }),
+  }
+  bridge.window = {
+    ...(bridge.window ?? {}),
+    getVisibility: vi.fn().mockResolvedValue({ visible: true, focused: true }),
+    onVisibilityChange: vi.fn(() => vi.fn()),
+    getControlsState: vi.fn().mockResolvedValue({ fullscreen: false, maximized: false }),
+    onControlsStateChange: vi.fn(() => vi.fn()),
+    close: vi.fn().mockResolvedValue(undefined),
+    minimize: vi.fn().mockResolvedValue(undefined),
+    toggleMaximize: vi.fn().mockResolvedValue(undefined),
+    showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+    cancelEditorClosePrompt: vi.fn(async () => true),
+  }
   bridge.pluginSdk = { onOpenGfsResource: vi.fn(() => vi.fn()) }
   bridge.sandboxUi = {
     listApps: vi.fn().mockResolvedValue({ apps: [] }),
@@ -122,7 +140,7 @@ it('offers only a text-free close decision for concealed retained work', async (
     workspace.workspace.identity.workspaceIncarnation
   )
   const workspaceId = workspace.workspace.identity.workspaceIncarnation
-  const entries = ['first', 'second'].map(id => {
+  const entries = ['first', 'second', 'third'].map(id => {
     const result = owner.admitReadEntry(
       workspaceId,
       workspace.registry.begin()!,
@@ -160,6 +178,18 @@ it('offers only a text-free close decision for concealed retained work', async (
   if (!input) throw new Error('expected input owner')
   input.accept(firstView.revision, 'private retained draft')
   expect(input.beginComposition()).not.toBeNull()
+  const otherInputs = entries.slice(1).map(entry => {
+    const view = entry.value.reader.view()
+    if (view.kind !== 'visible') throw new Error('expected visible detached entry')
+    entry.value.reader.attach()
+    const entryInput = entry.value.reader.attachInput(
+      () => true,
+      () => 0
+    )
+    if (!entryInput) throw new Error('expected detached input owner')
+    expect(entryInput.accept(view.revision, `draft-${entry.id}`)).toBe(true)
+    return entryInput
+  })
   act(() =>
     capture.current!.setWorkspaceTabs(state =>
       openEditorTab(state, {
@@ -172,6 +202,27 @@ it('offers only a text-free close decision for concealed retained work', async (
   act(() => owner.purgeReadEntries(workspaceId))
   expect(entries[0]!.value.reader.view()).toEqual({ kind: 'concealed' })
   expect(entries[0]!.value.reader.hasUnresolvedText()).toBe(true)
+  expect(owner.hasOffscreenUnresolvedWork(workspaceId, entries[0]!.id)).toBe(true)
+  expect(sendCommand).toBeTypeOf('function')
+  expect(capture.current?.isAuthenticated).toBe(true)
+  const captureTarget = vi.spyOn(owner, 'captureNextOffscreenCloseTarget')
+  for (const expected of entries.slice(1).concat(entries.slice(1, 2))) {
+    act(() => sendCommand?.('commands.open', 'host'))
+    expect(await screen.findByRole('dialog', { name: 'Command palette' })).toBeTruthy()
+    fireEvent.click(await screen.findByRole('option', { name: /Unsaved edits…/ }))
+    await waitFor(() =>
+      expect(bridge.window.showEditorClosePrompt).toHaveBeenCalledTimes(
+        captureTarget.mock.calls.length
+      )
+    )
+    await screen.findByRole('dialog', { name: 'Editor unavailable' })
+    expect(captureTarget.mock.results.at(-1)?.value).toEqual({
+      workspaceId,
+      entryId: expected!.id,
+    })
+    expect(document.body.textContent).not.toContain(`draft-${expected!.id}`)
+    fireEvent.click(screen.getByRole('button', { name: 'Keep editor work' }))
+  }
   expect(owner.getLiveEntryForLifecycle(workspaceId, entries[0]!.id)).toBe(entries[0])
   expect(capture.current!.getEditorWorkspace()?.workspace.identity.workspaceIncarnation).toBe(
     workspaceId
@@ -194,6 +245,72 @@ it('offers only a text-free close decision for concealed retained work', async (
   )
   expect(owner.getLiveEntryForLifecycle(workspaceId, entries[0]!.id)).toBeNull()
   expect(document.body.textContent).not.toContain('private retained draft')
+
+  const revealAdmission = owner.admitReadEntry(
+    workspaceId,
+    workspace.registry.begin()!,
+    { drive: 'main', resourceId: 'reveal-target' },
+    () => true,
+    {
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+      read: async () => ({
+        kind: 'content',
+        text: 'revealed work',
+        bytes: new TextEncoder().encode('revealed work'),
+        version: 1,
+        codec: { bom: false, newline: 'lf' },
+        resource: { drive: 'main', resourceId: 'reveal-target', name: 'reveal.md' } as never,
+      }),
+    }
+  )
+  if (revealAdmission.kind !== 'admitted') throw new Error('expected reveal target admission')
+  revealAdmission.entry.value.reader.start()
+  await waitFor(() =>
+    expect(revealAdmission.entry.value.reader.view()).toMatchObject({ kind: 'visible' })
+  )
+  const revealInput = revealAdmission.entry.value.reader.attachInput(
+    () => true,
+    () => 0
+  )
+  expect(revealInput?.accept(0, 'revealed draft')).toBe(true)
+  act(() =>
+    capture.current!.setWorkspaceTabs(state =>
+      openEditorTab(state, {
+        id: 'remaining-hidden-editor',
+        workspaceIncarnation: workspaceId,
+        entryIncarnation: entries[1]!.id,
+      })
+    )
+  )
+  act(() =>
+    capture.current!.setWorkspaceTabs(state =>
+      openEditorTab(state, {
+        id: 'exact-reveal-editor',
+        workspaceIncarnation: workspaceId,
+        entryIncarnation: revealAdmission.entry.id,
+      })
+    )
+  )
+  act(() =>
+    capture.current!.setWorkspaceTabs(state => selectWorkspaceTab(state, 'remaining-hidden-editor'))
+  )
+  act(() => sendCommand?.('commands.open', 'host'))
+  fireEvent.click(await screen.findByRole('option', { name: /Unsaved edits…/ }))
+  await screen.findByRole('dialog', { name: 'Editor unavailable' })
+  fireEvent.click(screen.getByRole('button', { name: 'Keep editor work' }))
+  act(() => sendCommand?.('commands.open', 'host'))
+  fireEvent.click(await screen.findByRole('option', { name: /Unsaved edits…/ }))
+  await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
+  fireEvent.click(screen.getByRole('button', { name: 'Reveal' }))
+  await waitFor(() =>
+    expect(capture.current!.workspaceTabs.activeTabId).toBe('exact-reveal-editor')
+  )
+  revealInput?.dispose()
+  otherInputs.forEach(entryInput => entryInput.dispose())
   input.dispose()
   queryClient.clear()
 })

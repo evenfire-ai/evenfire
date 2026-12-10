@@ -438,6 +438,7 @@ export function App() {
     workspaceId: string
     entryId: string
     source: 'tab' | 'document'
+    presentationIntent?: number
     closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
   } | null>(null)
   const [editorCloseRiskAcknowledged, setEditorCloseRiskAcknowledged] = React.useState<{
@@ -451,6 +452,7 @@ export function App() {
     entryId: string
     entry: NonNullable<ReturnType<typeof editorOwner.getLiveEntryForLifecycle>>
     closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
+    navigationIntent: number
   } | null>(null)
   React.useEffect(() => {
     if (
@@ -472,7 +474,7 @@ export function App() {
     [editorCloseTarget, editorOwner]
   )
   React.useEffect(() => {
-    const request = () => {
+    const request = (event: Event) => {
       if (
         editorCloseTarget ||
         editorClosePromptRef.current ||
@@ -486,13 +488,33 @@ export function App() {
         currentTabs.tabs.find(tab => tab.id === currentTabs.activeTabId) ?? null
       const selectedEditorEntry =
         activeWorkspaceTab?.kind === 'editor' ? activeWorkspaceTab.editor?.entryIncarnation : null
-      const target = editorOwner.captureCloseTarget(selectedEditorEntry)
+      const requested = (event as CustomEvent<unknown>).detail
+      const detailTarget =
+        requested && typeof requested === 'object' && 'target' in requested
+          ? (requested as { target?: unknown }).target
+          : requested
+      const requestedTarget =
+        detailTarget &&
+        typeof detailTarget === 'object' &&
+        typeof (detailTarget as { workspaceId?: unknown }).workspaceId === 'string' &&
+        typeof (detailTarget as { entryId?: unknown }).entryId === 'string'
+          ? (detailTarget as { workspaceId: string; entryId: string })
+          : null
+      const requestedIntent =
+        requested &&
+        typeof requested === 'object' &&
+        typeof (requested as { navigationIntent?: unknown }).navigationIntent === 'number'
+          ? (requested as { navigationIntent: number }).navigationIntent
+          : null
+      if (requestedIntent !== null && !live.vm.isNavigationIntentCurrent(requestedIntent)) return
+      const target = requestedTarget ?? editorOwner.captureCloseTarget(selectedEditorEntry)
       if (!target) return
       const entry = editorOwner.getLiveEntryForLifecycle(target.workspaceId, target.entryId)
       if (!entry) return
       const promptId = crypto.randomUUID()
       const closeHold = editorOwner.holdCloseDecision(target.workspaceId, target.entryId)
-      editorClosePromptRef.current = { promptId, ...target, entry, closeHold }
+      const navigationIntent = requestedIntent ?? live.vm.navigationIntentSequence
+      editorClosePromptRef.current = { promptId, ...target, entry, closeHold, navigationIntent }
       void window.clerum.window.showEditorClosePrompt(promptId).then(
         result => {
           const pending = editorClosePromptRef.current
@@ -500,6 +522,7 @@ export function App() {
           editorClosePromptRef.current = null
           if (
             result.kind !== 'resolve' ||
+            !live.vm.isNavigationIntentCurrent(pending.navigationIntent) ||
             editorOwner.getLiveEntryForLifecycle(pending.workspaceId, pending.entryId) !==
               pending.entry
           ) {
@@ -513,6 +536,7 @@ export function App() {
             tabId: null,
             source: 'document',
             closeHold: pending.closeHold,
+            presentationIntent: pending.navigationIntent,
           })
         },
         error => {
@@ -2507,7 +2531,6 @@ export function App() {
     const compositionPending = reader.captureComposition() !== null
     const unresolved = reader.hasUnresolvedText()
     const writeRestricted = reader.writeRestrictionState().active
-    const hiddenCloseCount = editorOwner.countHiddenCloseTargets()
     const saveRisk = reader.captureSaveRisk()
     const remoteRisk = saveRisk.requiresWarning
     const riskAcknowledged =
@@ -2532,6 +2555,15 @@ export function App() {
           ))
       )
     }
+    const revealTab =
+      editorCloseTarget.source === 'document' && visible
+        ? workspaceTabsRef.current.tabs.find(
+            candidate =>
+              candidate.kind === 'editor' &&
+              candidate.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+              candidate.editor.entryIncarnation === editorCloseTarget.entryId
+          )
+        : undefined
     const closeResolvedTab = () => {
       if (!closeCurrent() || reader.hasUnresolvedText()) return
       setEditorCloseTarget(null)
@@ -2585,11 +2617,7 @@ export function App() {
           }
           cancelLabel="Keep editor work"
           confirmLabel={
-            compositionPending
-              ? 'Abandon unfinished composition'
-              : editorCloseTarget.source === 'document' && hiddenCloseCount > 1
-                ? 'Abandon oldest hidden editor work'
-                : 'Abandon hidden editor work'
+            compositionPending ? 'Abandon unfinished composition' : 'Abandon hidden editor work'
           }
           onCancel={() => {
             setEditorCloseTarget(null)
@@ -2610,17 +2638,6 @@ export function App() {
               return
             }
             if (!closeCurrent() || (remoteRisk && !riskAcknowledged)) return
-            if (
-              editorCloseTarget.source === 'document' &&
-              editorOwner.countHiddenCloseTargets() > 1
-            ) {
-              const oldest = editorOwner.captureCloseTarget()
-              if (
-                oldest?.workspaceId !== editorCloseTarget.workspaceId ||
-                oldest.entryId !== editorCloseTarget.entryId
-              )
-                return
-            }
             const receipt = editorOwner.captureHiddenAbandonment(
               editorCloseTarget.workspaceId,
               editorCloseTarget.entryId,
@@ -2697,6 +2714,29 @@ export function App() {
                   I understand the earlier Save may still change the file.
                 </label>
               </>
+            )}
+            {revealTab && (
+              <Button
+                onClick={() => {
+                  const intent = editorCloseTarget.presentationIntent
+                  if (
+                    intent === undefined ||
+                    !vm.isNavigationIntentCurrent(intent) ||
+                    !closeCurrent() ||
+                    editorOwner.getLiveEntryForLifecycle(
+                      editorCloseTarget.workspaceId,
+                      editorCloseTarget.entryId
+                    ) !== entry
+                  )
+                    return
+                  vm.beginUserNavigationIntent()
+                  setEditorCloseTarget(null)
+                  setEditorCloseRiskAcknowledged(null)
+                  activateAndLaunch(state => selectWorkspaceTab(state, revealTab.id))
+                }}
+              >
+                Reveal
+              </Button>
             )}
             {unresolved && !compositionPending && (
               <Button
@@ -4104,6 +4144,7 @@ export function App() {
     setChatSwitcherFocusRequestId(0)
   }, [vm.authenticatedPrincipalIdentity])
 
+  const commandActiveTab = workspaceTabs.tabs.find(tab => tab.id === workspaceTabs.activeTabId)
   const desktopCommandContext = React.useMemo(
     () => ({
       tabCount: workspaceTabs.tabs.length,
@@ -4126,11 +4167,21 @@ export function App() {
       appMounted:
         vm.navItem === DESKTOP_ROUTES.apps && Boolean(activeSandboxUiApp) && sandboxUiMounted,
       applicationBusy: vm.busy,
+      editorWorkAvailable: editorOwner.hasOffscreenUnresolvedWork(
+        commandActiveTab?.kind === 'editor'
+          ? (commandActiveTab.editor?.workspaceIncarnation ?? null)
+          : null,
+        commandActiveTab?.kind === 'editor'
+          ? (commandActiveTab.editor?.entryIncarnation ?? null)
+          : null
+      ),
     }),
     [
       activeSandboxUiApp,
       chatDrawerVisible,
+      commandActiveTab,
       editorOwner,
+      editorOwnerRevision,
       sandboxUiMounted,
       vm.activeChatId,
       vm.busy,
@@ -4198,6 +4249,26 @@ export function App() {
           setCommandPaletteReturnToSandbox(origin === 'shortcut-sandbox')
           setCommandPaletteOpen(true)
         }
+        return
+      }
+      if (commandId === 'editor.unsavedEdits') {
+        const current = workspaceTabsRef.current
+        const active = current.tabs.find(tab => tab.id === current.activeTabId)
+        const target = editorOwner.captureNextOffscreenCloseTarget(
+          active?.kind === 'editor' ? (active.editor?.workspaceIncarnation ?? null) : null,
+          active?.kind === 'editor' ? (active.editor?.entryIncarnation ?? null) : null
+        )
+        if (!target) return
+        const navigationIntent = vm.navigationIntentSequence
+        setCommandPaletteOpen(false)
+        setCommandPaletteReturnToSandbox(false)
+        requestAnimationFrame(() => {
+          window.dispatchEvent(
+            new CustomEvent('editor:close-resolution-requested', {
+              detail: { target, navigationIntent },
+            })
+          )
+        })
         return
       }
       if (origin === 'palette') {

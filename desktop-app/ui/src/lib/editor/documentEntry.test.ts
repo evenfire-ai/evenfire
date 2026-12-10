@@ -1736,6 +1736,32 @@ it('only retires an exact concealed incarnation after a current deliberate text-
   owner.destroy()
 })
 
+it('retires a loaded concealed-clean entry after its exact committed removal', async () => {
+  const owner = setup()
+  const current = owner.getWorkspace()!
+  const workspaceId = current.workspace.identity.workspaceIncarnation
+  const admitted = owner.admitReadEntry(
+    workspaceId,
+    current.registry.begin()!,
+    key,
+    () => true,
+    deps()
+  )
+  if (admitted.kind !== 'admitted') throw new Error('expected admission')
+  admitted.entry.value.reader.start()
+  await flush()
+  expect(admitted.entry.value.reader.view().kind).toBe('visible')
+  expect(admitted.entry.value.reader.hasUnresolvedText()).toBe(false)
+
+  owner.purgeReadEntries(workspaceId)
+
+  expect(admitted.entry.value.reader.view()).toEqual({ kind: 'concealed' })
+  expect(admitted.entry.value.reader.hasUnresolvedText()).toBe(false)
+  expect(owner.retireReadEntry(workspaceId, admitted.entry)).toBe(true)
+  expect(current.registry.isLive(admitted.entry)).toBe(false)
+  owner.destroy()
+})
+
 it('does not accept a matching publication captured before a later binding loss as recovery authority', async () => {
   const owner = setup()
   const current = owner.getWorkspace()!

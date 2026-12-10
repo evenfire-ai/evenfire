@@ -75,6 +75,7 @@ const DESKTOP_COMMAND_IDS = new Set<DesktopCommandId>([
   'search.current',
   'composer.focus',
   'commands.open',
+  'editor.unsavedEdits',
   'settings.shortcuts',
   'settings.open',
   'auth.logout',
