@@ -98,8 +98,10 @@ function normalizedLetsRaise(
 describe('effectiveApproval parity with mcp-host readers', () => {
   it.each(TABLE)('ceiling: %s', (_name, block) => {
     const cfg = (block ?? undefined) as ApprovalConfig | undefined
+    // The Host the tab shows was read, and its modeCeiling is the one a Desktop
+    // (rpc) session runs under.
     expect(effectiveApproval(block).modeCeiling).toBe(
-      readModeCeiling({ effective: cfg, hostSpec: cfg })
+      readModeCeiling({ effective: cfg, hostSpec: cfg, hostLoaded: true }, 'rpc')
     )
   })
 
@@ -107,7 +109,7 @@ describe('effectiveApproval parity with mcp-host readers', () => {
     const cfg = (block ?? undefined) as ApprovalConfig | undefined
     const eff = effectiveApproval(block)
     for (const channel of CHANNELS) {
-      const oracle = readChannelSwitch({ effective: cfg, hostSpec: cfg }, channel)
+      const oracle = readChannelSwitch({ effective: cfg, hostSpec: cfg, hostLoaded: true }, channel)
       expect(eff.channels[channel].allowModeChange, channel).toBe(oracle === 'allow_all')
     }
   })
@@ -121,7 +123,8 @@ describe('effectiveApproval parity with mcp-host readers', () => {
       for (const owner of OWNERS) {
         const refusal = approverPolicyRefusal(cfg, { userId: owner, channelType: channel })
         const switchOn =
-          readChannelSwitch({ effective: cfg, hostSpec: cfg }, channel) === 'allow_all'
+          readChannelSwitch({ effective: cfg, hostSpec: cfg, hostLoaded: true }, channel) ===
+          'allow_all'
         expect(normalizedLetsRaise(eff, channel, owner), `${channel} owner "${owner}"`).toBe(
           refusal === null && switchOn
         )
@@ -134,7 +137,7 @@ describe('effectiveApproval parity with mcp-host readers', () => {
     for (const channel of CHANNELS) {
       expect(eff.channels[channel].allowModeChange).toBe(
         readChannelSwitch(
-          { effective: {} as ApprovalConfig, hostSpec: {} as ApprovalConfig },
+          { effective: {} as ApprovalConfig, hostSpec: {} as ApprovalConfig, hostLoaded: true },
           channel
         ) === 'allow_all'
       )

@@ -503,19 +503,22 @@ function blockOf(host: unknown): Record<string, unknown> | undefined {
   return isRecord(block) ? block : undefined
 }
 
-/** mcp-host reads the ceiling and the switches from the Host's own block only. */
+/**
+ * mcp-host reads the ceiling and the switches from the Host's own block only.
+ * Every block here is one mcp-host has read (`hostLoaded`).
+ */
 function snapshotOf(block: Record<string, unknown> | undefined) {
   // The stored block, as it is: `ApprovalConfig` declares fields a stored
   // block may lack, and the two readers read every field as unknown.
   const config = block as unknown as ApprovalConfig | undefined
-  return { effective: config, hostSpec: config }
+  return { effective: config, hostSpec: config, hostLoaded: true }
 }
 
-/** The ceiling as mcp-host runs it (approvalMode.ts readModeCeiling). */
+/** The ceiling a Desktop (rpc) session runs under (approvalMode.ts readModeCeiling). */
 function ceilingOfBlock(
   block: Record<string, unknown> | undefined
 ): 'manual' | 'auto' | 'allow_all' {
-  return readModeCeiling(snapshotOf(block))
+  return readModeCeiling(snapshotOf(block), 'rpc')
 }
 
 function ceilingOf(host: unknown): 'manual' | 'auto' | 'allow_all' {
