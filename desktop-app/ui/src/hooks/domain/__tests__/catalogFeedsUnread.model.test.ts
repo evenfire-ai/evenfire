@@ -39,10 +39,16 @@ const CHATS = [
 type ChatRef = (typeof CHATS)[number]
 const keyOf = (chat: { agent: string; chatId: string }) => `${chat.agent}:${chat.chatId}`
 
-/** Newer sessions of X that fill the first page, so the tracked chats come in by tail. */
-const FILLERS = Array.from({ length: 50 }, (_, i) =>
-  dbRow(X, `filler-${String(i).padStart(3, '0')}`, T0 - i * 1000)
-)
+/**
+ * Newer sessions of X, drawn per run: none puts every tracked chat on the
+ * first page (a head brings it), a full page (50) puts all of them on a tail,
+ * and counts in between split them.
+ */
+const fillersArb = fc.integer({ min: 0, max: 50 })
+const fillers = (count: number) =>
+  Array.from({ length: count }, (_, i) =>
+    dbRow(X, `filler-${String(i).padStart(3, '0')}`, T0 - i * 1000)
+  )
 
 interface World {
   h: FeedsHarness
@@ -344,7 +350,8 @@ for (const seed of seeds) {
         fc.scheduler(),
         fc.array(fc.boolean(), { minLength: CHATS.length, maxLength: CHATS.length }),
         commandsArb,
-        async (scheduler, initial, commands) => {
+        fillersArb,
+        async (scheduler, initial, commands, fillerCount) => {
           const disk = new Map(CHATS.map((chat, i) => [keyOf(chat), initial[i]!]))
           const h = await createFeedsHarness({
             agents: [X, Y],
@@ -359,7 +366,7 @@ for (const seed of seeds) {
             readGate: agent => scheduler.schedule(Promise.resolve(), `read ${agent}`),
           })
           h.server.setRows([
-            ...FILLERS,
+            ...fillers(fillerCount),
             ...CHATS.map(chat => dbRow(chat.agent, chat.chatId, T0 - 3_600_000)),
           ])
           const world: World = {
