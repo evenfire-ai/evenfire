@@ -104,6 +104,9 @@ export function Sidebar({ currentTab, isOpen = false, onNavigate, onLogout }: Si
               key={tabKey}
               href={item.href}
               className="cu-sidebar__item"
+              data-section-start={
+                tabKey === 'registry-catalog' || tabKey === 'llm-models' ? 'true' : undefined
+              }
               data-active={active ? 'true' : 'false'}
               aria-current={active ? 'page' : undefined}
               onClick={onNavigate}
