@@ -423,7 +423,8 @@ code {
 }
 
 .cu-oidc-button {
-  color: var(--cu-brand-dark-blue);
+  background: var(--cu-accent);
+  color: var(--cu-text-inverse);
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -435,6 +436,10 @@ code {
 .cu-btn--primary:hover:not(:disabled) {
   border-color: rgba(var(--cu-accent-rgb), 0.44);
   background: linear-gradient(180deg, var(--cu-accent) 0%, var(--cu-accent-hover) 100%);
+}
+
+.cu-btn--primary.cu-oidc-button:hover:not(:disabled) {
+  background: var(--cu-accent-hover);
 }
 
 .cu-btn--ghost {
