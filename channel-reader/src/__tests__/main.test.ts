@@ -440,6 +440,59 @@ describe('ChannelReader Slack polling', () => {
     expect(adapter.fetchMessages).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
+
+  it("warns once and keeps polling the channel's other providers when the email adapter is missing", async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map(),
+      channels: [
+        {
+          name: 'agent-a',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'agent-a',
+            email: [{ channelId: 'inbox', emails: ['a@b.c'] }],
+            slackSettings: {
+              workspaceId: 'T123',
+              replyOnlyWhenMentioned: false,
+              replyInThreads: false,
+            },
+            slack: [
+              {
+                channelId: 'C123',
+                workspaceId: 'T123',
+                userIds: ['U123'],
+              },
+            ],
+          },
+        },
+      ],
+    })
+
+    await reader.pollCycle()
+
+    expect(
+      warn.mock.calls.filter(
+        ([line]) =>
+          line ===
+          '[Main] Skipping Email groups for channels/agent-a: no email adapter; other providers on this channel still poll'
+      )
+    ).toHaveLength(1)
+    // Witness: the loop went past the email block, in the same channel, to the
+    // next provider.
+    expect(
+      log.mock.calls.filter(
+        ([line]) =>
+          line ===
+          '[Main] Skipping Slack polling for CommunicationChannel channels/agent-a; Slack app messages are handled by workflow-approval-request-reader webhooks'
+      )
+    ).toHaveLength(1)
+    expect(rpc.sendMessage).not.toHaveBeenCalled()
+  })
 })
 
 describe('ChannelReader Teams handoff', () => {

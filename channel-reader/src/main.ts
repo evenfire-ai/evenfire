@@ -2218,7 +2218,16 @@ export class ChannelReader {
       // the channel its remaining providers.
       emailGroups: if (spec.email?.length) {
         const adapter = this.adapterForChannel('email', channelCRD)
-        if (!adapter) break emailGroups
+        if (!adapter) {
+          console.warn(
+            '[Main] Skipping Email groups for ' +
+              channelCRD.namespace +
+              '/' +
+              channelCRD.name +
+              ': no email adapter; other providers on this channel still poll'
+          )
+          break emailGroups
+        }
         for (const group of spec.email) {
           const allowedSenders = new Set(group.emails)
           const messages = await adapter.fetchMessages(group.channelId, allowedSenders)
