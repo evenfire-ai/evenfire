@@ -14,6 +14,7 @@ import {
   getComposerDraftOwnerRevision,
   getComposerDraftRevision,
   hasComposerAttachmentOwnerContent,
+  isComposerDraftOwnerAttachmentLive,
   isComposerDraftOwnerRetired,
   isSavedComposerDraftRevisionCurrent,
   moveComposerDraftOwnerToSaved,
@@ -803,6 +804,26 @@ describe('composerDraftStore', () => {
     expect(getComposerDraft(null, 'agent-a')).toBe('')
     expect(getComposerDraft(null, 'agent-b')).toBe('agent-b draft')
     expect(getComposerDraft(null)).toBe('legacy draft')
+  })
+
+  it('keeps a finished promoted blank retired and its saved binding while its saved chat stays bound', () => {
+    const ownerId = 'promoted-blank'
+    const owners = new Map([[ownerId, 'agent-a']])
+    syncComposerDraftOwners([ownerId], [], owners)
+    expect(setComposerDraft(null, 'first message', 'agent-a', ownerId)).toBe(true)
+    const revision = getComposerDraftRevision(null, 'agent-a', ownerId)
+    expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'chat-a', revision)).toBe(true)
+    finishComposerDraftSend('chat-a', 'agent-a', ownerId)
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+    // While promoted, the old blank's local attachments are not live.
+    expect(isComposerDraftOwnerAttachmentLive(ownerId)).toBe(false)
+
+    // The blank tab is gone from the live owners but the saved chat still carries
+    // the binding: the owner must not be released and turn attachment-live again.
+    syncComposerDraftOwners([], [{ ownerId, chatId: 'chat-a' }], new Map())
+
+    expect(isComposerDraftOwnerRetired(ownerId)).toBe(true)
+    expect(isComposerDraftOwnerAttachmentLive(ownerId)).toBe(false)
   })
 
   it('resetComposerDraftStore wipes all drafts and listeners', () => {
