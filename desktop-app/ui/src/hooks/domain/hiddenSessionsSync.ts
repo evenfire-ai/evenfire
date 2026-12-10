@@ -154,7 +154,6 @@ export function createHiddenSessionsSync(deps: HiddenSessionsSyncDeps): HiddenSe
       if (!live()) return 'stopped'
       return retryLater('list', error)
     }
-    let limited = 0
     for (let start = 0; start < keys.length; start += CATALOG_HIDE_BATCH_SIZE) {
       if (start > 0) await pause(CATALOG_HIDE_BATCH_PAUSE_MS)
       if (!live()) return 'stopped'
@@ -190,11 +189,14 @@ export function createHiddenSessionsSync(deps: HiddenSessionsSyncDeps): HiddenSe
         return retryLater('ack', error)
       }
       backoffAttempt = 0
-      for (const code of codes.values()) if (code === 'hidden_limit') limited += 1
+      // `hidden_limit` is settled by its ack: resending would meet the same cap
+      // and spend the user's budget. Reported per batch, right after the ack,
+      // because a later batch may end the pass and nothing would resend these.
+      // Counted only, never the keys.
+      const limited = [...codes.values()].filter(code => code === 'hidden_limit').length
+      if (limited > 0)
+        deps.warn('[session-catalog] hides over the hidden limit', { count: limited })
     }
-    // `hidden_limit` is settled by its ack: resending would meet the same cap
-    // and spend the user's budget. Counted only, never the keys.
-    if (limited > 0) deps.warn('[session-catalog] hides over the hidden limit', { count: limited })
     return 'done'
   }
 

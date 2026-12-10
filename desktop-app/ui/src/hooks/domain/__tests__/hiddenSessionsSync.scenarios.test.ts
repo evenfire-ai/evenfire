@@ -403,4 +403,35 @@ describe('migration', () => {
     )
     await vi.waitFor(() => expect(clerum.catalogServer.hiddenKeys()).toHaveLength(150))
   })
+
+  it('1900-R1-L5: hides over the hidden limit are reported once their batch is acknowledged, even when a later batch fails', async () => {
+    clerum.bindIdentity(USER_A)
+    for (let n = 0; n < 150; n += 1) await deleteLocally(USER_A, `c-${n}`)
+    clerum.catalogServer.setHiddenLimit(90)
+    const time = manualTime()
+    const { sync, warn } = syncOver(time)
+    const limitWarnings = () =>
+      warn.mock.calls.filter(
+        ([message]) => message === '[session-catalog] hides over the hidden limit'
+      )
+
+    sync.enterScope({ generation: 1, scope: USER_A, sameUser: false })
+    await flush()
+    // The first batch hides 90 and settles 10 over the limit; the second fails.
+    await vi.waitFor(async () => expect(await ackedCount()).toBe(100))
+    await vi.waitFor(() => expect(time.pending()).toBe(1))
+    clerum.catalogServer.failNextHides(await hideServerError(503))
+    await time.advance(1_000)
+    await vi.waitFor(() =>
+      expect(warn).toHaveBeenCalledWith('[session-catalog] hide sync failed; retrying later', {
+        stage: 'hide',
+        status: 503,
+      })
+    )
+
+    expect(clerum.catalogServer.hideCalls.map(call => call.items.length)).toEqual([100, 50])
+    expect(limitWarnings()).toEqual([
+      ['[session-catalog] hides over the hidden limit', { count: 10 }],
+    ])
+  })
 })
