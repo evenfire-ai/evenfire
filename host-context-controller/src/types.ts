@@ -601,8 +601,10 @@ export interface HostCRD {
 
 // ─── CommunicationChannel CRD ──────────────────────────────────────────────
 //
-// HCC only inspects `spec.hostRef` to count CCs per Host (see #281). The full
-// CC schema (telegram[], email[], slack[] adapter configs) is owned by the
+// HCC reads only `spec.hostRef` and `spec.credentialsSecretRef.name`: the first
+// groups CommunicationChannels per Host (#281), the second names the Secret
+// behind the per-Host reader's Role, credentials revision and SecretResolved
+// condition. The full CC schema (telegram[], email[], slack[] adapter configs) is owned by the
 // per-Host channel-reader pod's own CC watch and never enters HCC's model.
 
 export interface CommunicationChannelSpec {
