@@ -7701,27 +7701,29 @@ describe('App deep-link orchestration', () => {
   })
 
   it.each([
-    ['edit', 'edit', 'typed after the saved workspace handoff', false],
+    ['edit', 'edit', 'typed after the saved workspace handoff', false, false, false, false],
     [
       'edit after Host drops sent files',
       'edit',
       'typed after the saved workspace handoff',
       false,
       true,
+      false,
+      false,
     ],
-    ['clear', 'clear', '', false],
-    ['clear after a rejected send', 'clear', '', true],
-    ['unchanged draft after a rejected send', 'clear', null, true],
+    ['clear', 'clear', '', false, false, false, false],
+    ['clear after a rejected send', 'clear', '', true, false, false, false],
+    ['unchanged draft after a rejected send', 'clear', null, true, false, false, false],
   ])(
     'routes follow-up input during handoff and preserves a later saved %s',
     async (
-      _caseLabel,
-      _action,
-      savedFollowUpText,
-      rejectSend,
-      dropSubmittedFiles = false,
-      navigateAway = false,
-      rejectSecondSend = false
+      _caseLabel: string,
+      _action: string,
+      savedFollowUpText: string | null,
+      rejectSend: boolean,
+      dropSubmittedFiles: boolean,
+      navigateAway: boolean,
+      rejectSecondSend: boolean
     ) => {
       composerPanelHarness.useRealComposerPanel = true
       composerPanelHarness.renderSendButton = true

@@ -264,7 +264,7 @@ describe('blank composer attachment preservation oracle', () => {
           selectedAgent: 'agent-a',
           clearSendError: vi.fn(),
         }),
-      { initialProps: { ownerId: null } }
+      { initialProps: { ownerId: null as string | null } }
     )
 
     act(() => {
