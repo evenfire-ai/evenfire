@@ -891,13 +891,14 @@ export function createServer(cfg = config): http.Server {
           return
         }
       }
-      // A Slack request consumes its target's bucket after authentication, once, and only
-      // where the reader acts on it: right before a handoff or a decision submission. A
-      // repeated delivery of one event is acted on, so it consumes the bucket too. Answers
-      // 429 when the bucket is spent.
+      // A Slack request consumes its channel's bucket after authentication, once, and only
+      // where the reader acts on it: right before a handoff or a decision submission. The
+      // bucket is keyed by the channel control-api resolved, so every target id that
+      // resolves to one channel shares it. A repeated delivery of one event is acted on, so
+      // it consumes the bucket too. Answers 429 when the bucket is spent.
       const slackRateLimited = (): boolean => {
         if (!auth.slackTarget) throw new Error('slack_rate_limit_without_authenticated_target')
-        if (rateLimitAllowed(cfg, `slack:${auth.slackTarget.targetId}`)) return false
+        if (rateLimitAllowed(cfg, `slack:${auth.slackTarget.communicationChannelRef}`)) return false
         writeJson(res, 429, { error: 'rate_limited' })
         return true
       }

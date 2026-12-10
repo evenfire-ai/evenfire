@@ -27,9 +27,10 @@ target's bucket (`teams:<target id>`) once, whatever the reader then does with
 it; an authenticated Telegram request consumes the one bucket of the medium
 (`telegram`), because the Telegram webhook secret names no target. A Slack
 request goes through 1 MB body cap → provider auth → parse → normalize, and
-consumes its target's bucket (`slack:<target id>`) only when the reader acts on
-it (a hand-off or a decision), so the bot's own posts and unauthenticated
-requests never spend it. A repeated delivery of one event is acted on, so it
+consumes its channel's bucket (`slack:<channel ref>`, the communication channel
+control-api resolved, so every target id of one channel shares it) only when the
+reader acts on it (a hand-off or a decision), so the bot's own posts and
+unauthenticated requests never spend it. A repeated delivery of one event is acted on, so it
 spends the bucket too.
 Normalized payloads become one of:
 
@@ -129,7 +130,7 @@ Neither record carries a token, a signature, a body or a Slack user or channel i
 | `WORKFLOW_APPROVAL_READER_CONTROL_API_TOKEN`                 | Static bearer token for control-api internal endpoints.                                                                                                                   | —                                   |
 | `WORKFLOW_APPROVAL_READER_CONTROL_API_TIMEOUT_MS`            | Timeout for control-api calls; Slack signature verification is bounded by the Slack answer budget instead.                                                                                                                                            | `4000`                              |
 | `WORKFLOW_APPROVAL_READER_RATE_LIMIT_WINDOW_MS`              | Fixed rate-limit window.                                                                                                                                                  | `60000`                             |
-| `WORKFLOW_APPROVAL_READER_RATE_LIMIT_MAX_REQUESTS`           | Max authenticated requests per window per key (`slack:<target id>`, `teams:<target id>`, `telegram`).                                                                    | `120`                               |
+| `WORKFLOW_APPROVAL_READER_RATE_LIMIT_MAX_REQUESTS`           | Max authenticated requests per window per key (`slack:<channel ref>`, `teams:<target id>`, `telegram`).                                                                   | `120`                               |
 | `WORKFLOW_APPROVAL_READER_CHANNEL_READER_URL_TEMPLATE`       | Per-host channel-reader URL template (`{host}` is replaced with the host ref).                                                                                            | `http://channel-reader-{host}:8099` |
 | `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TOKEN`      | Bearer token for channel-reader handoff; unset disables Slack handoff (the reader logs `channel_reader_handoff_not_configured` and answers Slack 200, since a retry cannot succeed). | —                                   |
 | `WORKFLOW_APPROVAL_READER_CHANNEL_READER_HANDOFF_TIMEOUT_MS` | Timeout for Teams channel-reader handoff calls; Slack handoffs are bounded by the Slack answer budget instead.                                                                                                                                 | `5000`                              |
@@ -154,7 +155,7 @@ Neither record carries a token, a signature, a body or a Slack user or channel i
   check is skipped when control-api is not configured — the authoritative
   binding is enforced again by control-api at transmission time.
 - **Abuse controls**: fixed-window in-memory rate limit (`429`) on authenticated
-  requests only, keyed per Slack target (consumed only by Slack requests the
+  requests only, keyed per Slack channel (consumed only by Slack requests the
   reader acts on), per Teams target, or once for Telegram; buckets whose window
   has ended are deleted at the next consumption. The reader has no request-rate
   bound before authentication: a bound on unauthenticated traffic belongs at the

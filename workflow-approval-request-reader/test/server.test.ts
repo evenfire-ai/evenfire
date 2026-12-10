@@ -819,7 +819,22 @@ describe('workflow approval request reader server', () => {
     }
   })
 
-  it('rate limits Slack callbacks independently per target id, after verification', async () => {
+  // pr01-slack-accept-mark X8 (R21, R25): the Slack bucket is keyed by the channel
+  // control-api resolved, so two target ids of one channel share it, and a target id of
+  // another channel has its own.
+  it('rate limits Slack callbacks per verified channel, after verification', async () => {
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef:
+            params.targetId === 'slack:rate-target-c' ? 'channels/slack-other' : 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })(cfg, params)
+    )
     const slackBody = (triggerId: string) =>
       JSON.stringify({
         actions: [{ value: `approve:${APPROVAL_ID}` }],
@@ -856,17 +871,19 @@ describe('workflow approval request reader server', () => {
     const third = await postWebhook(
       cfg,
       'slack',
-      slackBody('slack-rate-event-a-2'),
+      slackBody('slack-rate-event-c-1'),
       headers,
-      'slack:rate-target-a'
+      'slack:rate-target-c'
     )
 
     expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    expect(third).toEqual({
+    // Target b resolves to target a's channel: the bucket is already spent.
+    expect(second).toEqual({
       status: 429,
       body: { error: 'rate_limited' },
     })
+    // Target c resolves to another channel, whose bucket is untouched.
+    expect(third.status).toBe(200)
     // PR01 X1: the Slack bucket is consumed after verification, so the refused callback
     // was verified, and only the two allowed ones were submitted.
     expect(verifySlackTargetSignature).toHaveBeenCalledTimes(3)

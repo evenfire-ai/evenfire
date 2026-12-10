@@ -978,9 +978,12 @@ function handoffTag(body: Record<string, unknown>): string {
   return String(String(body.content).split(' ').at(-1))
 }
 
-/** The rate-limit bucket a delivery spends: the reader keys it by target id. */
+/**
+ * The rate-limit bucket a delivery spends: the reader keys it by the channel control-api
+ * resolved (pr01-slack-accept-mark X8), so a target id and its alias share one bucket.
+ */
 function modelBucketKey(target: FakeSlackTarget): string {
-  return target.targetId
+  return channelRef(target)
 }
 
 function ackHeaders(retry: AckRetryHeader): Record<string, string> {
@@ -1216,6 +1219,8 @@ describe('slack answers from the hand-off result and the retry number', () => {
     let cappedClickRefusals = 0
     let repeatsHandedOff = 0
     let spellingsHandedOff = 0
+    let sharedBucketChecks = 0
+    let runsWithBuckets = 0
     const hangScheduler = fc.schedulerFor([1])
     await fc.assert(
       fc.asyncProperty(
@@ -1335,6 +1340,9 @@ describe('slack answers from the hand-off result and the retry number', () => {
             if (modelRetryNum(delivery.retry) === null) continue
             touched.set(modelBucketKey(delivery.target), delivery.target)
           }
+          // X8: one channel per run, so a run that reached the limiter touched one bucket.
+          expect(touched.size).toBeLessThanOrEqual(1)
+          if (touched.size > 0) runsWithBuckets += 1
           for (const [bucket, target] of touched) {
             const reached = model.deliveries.filter(
               delivery =>
@@ -1344,6 +1352,17 @@ describe('slack answers from the hand-off result and the retry number', () => {
             expect(spent).toBe(Math.min(reached, ACK_BUCKET_CAPACITY))
             expect(await bucketCount(target)).toBe(spent)
             bucketChecks += 1
+            // X8: both spellings of the channel reached this one bucket.
+            const spellings = new Set(
+              model.deliveries
+                .filter(
+                  delivery =>
+                    modelRetryNum(delivery.retry) !== null &&
+                    modelBucketKey(delivery.target) === bucket
+                )
+                .map(delivery => delivery.target.targetId)
+            )
+            if (spellings.size > 1) sharedBucketChecks += 1
           }
         }
       ),
@@ -1375,7 +1394,10 @@ describe('slack answers from the hand-off result and the retry number', () => {
     // clicks with a forged header 3 or 7 still got 503.
     expect(cappedAnswers).toBeGreaterThan(0)
     expect(cappedClickRefusals).toBeGreaterThan(0)
-    // C-c witness: every bucket a run touched was counted.
-    expect(bucketChecks).toBeGreaterThanOrEqual(runs)
+    // C-c witness: every bucket a run touched was counted, and some were reached through
+    // both spellings of their channel.
+    expect(runsWithBuckets).toBeGreaterThan(0)
+    expect(bucketChecks).toBe(runsWithBuckets)
+    expect(sharedBucketChecks).toBeGreaterThan(0)
   }, 180_000)
 })

@@ -1,14 +1,18 @@
-// PR01 X1: a Slack request consumes its target's rate-limit bucket after authentication,
-// once, and only where the reader acts on it. These tests run the real reader and clients
-// against fake control-api and channel-reader servers on loopback ports chosen at run time.
+// PR01 X1: a Slack request consumes its channel's rate-limit bucket after authentication,
+// once, and only where the reader acts on it (pr01-slack-accept-mark X8 keys the bucket by
+// the channel control-api resolved). These tests run the real reader and clients against
+// fake control-api, channel-reader and mcp-host servers on loopback ports chosen at run time.
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import type http from 'node:http'
+import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { ReaderConfig } from '../src/config.js'
 import { createServer } from '../src/server.js'
 import {
   BOT_A_USER_ID,
+  HUMAN_USER_ID,
+  SLACK_CHANNEL_ID,
   SLACK_TEAM_ID,
+  mention,
   slackBotPostEvent,
   slackHumanEvent,
 } from './fixtures/slackCapture.js'
@@ -23,7 +27,8 @@ import {
 
 type WebhookAnswer = { status: number; body: unknown }
 
-// Bot A's app on a channel that answers every message.
+// Bot A's app on a channel that answers messages that mention it, so a message and its
+// app_mention copy (twins) are both acted on.
 const TARGET: FakeSlackTarget = {
   targetId: 'slack:limiter-open',
   hostRef: 'host-limiter-open',
@@ -31,13 +36,15 @@ const TARGET: FakeSlackTarget = {
   name: 'slack-limiter-open',
   botUserId: BOT_A_USER_ID,
   providerWorkspaceId: SLACK_TEAM_ID,
-  replyOnlyWhenMentioned: false,
+  replyOnlyWhenMentioned: true,
 }
-// Another target id that control-api resolves to TARGET's channel: it has its own bucket.
+// Another target id that control-api resolves to TARGET's channel: it spends TARGET's
+// bucket (X8).
 const TARGET_ALIAS: FakeSlackTarget = { ...TARGET, targetId: 'slack:limiter-open-alias' }
 
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
 const IGNORED: WebhookAnswer = { status: 200, body: { ok: true, ignored: true } }
+const RATE_LIMITED: WebhookAnswer = { status: 429, body: { error: 'rate_limited' } }
 
 const baseConfig: ReaderConfig = {
   port: 0,
@@ -69,9 +76,46 @@ function loopbackUrl(port: number, path: string): string {
   return url.toString()
 }
 
+type FakeMcpHost = {
+  baseUrl: string
+  decisions: Record<string, unknown>[]
+  close(): Promise<void>
+}
+
+/** mcp-host's decision route, which records every decision and accepts it. */
+async function startFakeMcpHost(): Promise<FakeMcpHost> {
+  const decisions: Record<string, unknown>[] = []
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+    const path = new URL(req.url || '/', 'http://mcp-host.local').pathname
+    res.setHeader('content-type', 'application/json')
+    if (req.method === 'POST' && path === '/v1/runtime/workflow-approvals/decide') {
+      decisions.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>)
+      res.statusCode = 200
+      res.end(JSON.stringify({ success: true }))
+      return
+    }
+    res.statusCode = 404
+    res.end(JSON.stringify({ error: 'not_found' }))
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const url = new URL('http://127.0.0.1')
+  url.port = String((server.address() as AddressInfo).port)
+  return {
+    baseUrl: url.toString().replace(/\/+$/, ''),
+    decisions,
+    close: async () => {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    },
+  }
+}
+
 describe('Slack rate limit after authentication', () => {
   let controlApi: FakeControlApi
   let channelReader: FakeChannelReader
+  let mcpHost: FakeMcpHost
   let cfg: ReaderConfig
   let consoleWarn: ReturnType<typeof vi.spyOn>
   let tsSequence = 0
@@ -86,6 +130,27 @@ describe('Slack rate limit after authentication', () => {
     payload: Record<string, unknown>,
     retryNum?: string
   ): Promise<WebhookAnswer> {
+    return deliverBody(targetId, 'application/json', JSON.stringify(payload), retryNum)
+  }
+
+  /** A Slack interactivity delivery: the payload form-encoded, as Slack posts a click. */
+  async function deliverClick(
+    targetId: string,
+    payload: Record<string, unknown>
+  ): Promise<WebhookAnswer> {
+    return deliverBody(
+      targetId,
+      'application/x-www-form-urlencoded',
+      new URLSearchParams({ payload: JSON.stringify(payload) }).toString()
+    )
+  }
+
+  async function deliverBody(
+    targetId: string,
+    contentType: string,
+    body: string,
+    retryNum?: string
+  ): Promise<WebhookAnswer> {
     const server: http.Server = createServer(cfg)
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const { port } = server.address() as AddressInfo
@@ -95,12 +160,12 @@ describe('Slack rate limit after authentication', () => {
         {
           method: 'POST',
           headers: {
-            'content-type': 'application/json',
+            'content-type': contentType,
             'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
             'x-slack-signature': 'v0=fake-signature',
             ...(retryNum === undefined ? {} : { 'x-slack-retry-num': retryNum }),
           },
-          body: JSON.stringify(payload),
+          body,
         }
       )
       return { status: response.status, body: await response.json() }
@@ -111,7 +176,11 @@ describe('Slack rate limit after authentication', () => {
   }
 
   function humanMessage(): Record<string, unknown> {
-    return slackHumanEvent({ eventType: 'message', text: 'status of the deploy', ts: nextTs() })
+    return slackHumanEvent({
+      eventType: 'message',
+      text: `${mention(BOT_A_USER_ID)} status of the deploy`,
+      ts: nextTs(),
+    })
   }
 
   function verifyCallsFor(targetId: string): number {
@@ -121,8 +190,10 @@ describe('Slack rate limit after authentication', () => {
   beforeAll(async () => {
     controlApi = await startFakeControlApi({ slackTargets: [TARGET, TARGET_ALIAS] })
     channelReader = await startFakeChannelReader()
+    mcpHost = await startFakeMcpHost()
     cfg = {
       ...baseConfig,
+      mcpHostTargets: [{ hostRef: TARGET.hostRef, baseUrl: mcpHost.baseUrl }],
       controlApiBaseUrl: controlApi.baseUrl,
       controlApiToken: 'control-api-test-token',
       channelReaderUrlTemplate: channelReader.urlTemplate,
@@ -133,6 +204,7 @@ describe('Slack rate limit after authentication', () => {
   afterAll(async () => {
     await controlApi.close()
     await channelReader.close()
+    await mcpHost.close()
   })
 
   beforeEach(() => {
@@ -140,6 +212,7 @@ describe('Slack rate limit after authentication', () => {
     controlApi.slackVerifyRequests.length = 0
     channelReader.handoffs.length = 0
     channelReader.endings.length = 0
+    mcpHost.decisions.length = 0
     consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   })
 
@@ -147,29 +220,26 @@ describe('Slack rate limit after authentication', () => {
     consoleWarn.mockRestore()
   })
 
-  // S7 (R11, R19, R20, R22, R23, R36, R73, K-3).
-  it('only acted-on Slack requests consume the target bucket; a repeated delivery is acted on', async () => {
-    // An event handed off through the alias, so TARGET can receive it again.
-    const handedOff = humanMessage()
-    expect(await deliver(TARGET_ALIAS.targetId, handedOff)).toEqual(ACCEPTED)
-    const [first] = await waitForHandoffs(channelReader, 1)
-    channelReader.handoffs.length = 0
-
+  // S7 (R11, R19, R20, R22, R23, R36, R73, K-3); S10 (pr01-slack-accept-mark R8, R21, R25).
+  it("every acted-on Slack request spends the channel's bucket", async () => {
+    const spellings = [TARGET.targetId, TARGET_ALIAS.targetId]
     const rounds = 10
     for (let round = 0; round < rounds; round += 1) {
+      const targetId = spellings[round % 2]!
       // The bot's own post.
       const botPost = slackBotPostEvent({ ts: nextTs(), botUserId: BOT_A_USER_ID })
-      expect(await deliver(TARGET.targetId, botPost)).toEqual(IGNORED)
+      expect(await deliver(targetId, botPost)).toEqual(IGNORED)
       // A malformed retry header.
-      expect(await deliver(TARGET.targetId, humanMessage(), 'abc')).toEqual({
+      expect(await deliver(targetId, humanMessage(), 'abc')).toEqual({
         status: 400,
         body: { error: 'invalid_slack_retry_num' },
       })
       // Slack's URL verification.
       const challenge = `limiter-challenge-${round}`
-      expect(
-        await deliver(TARGET.targetId, { type: 'url_verification', challenge })
-      ).toEqual({ status: 200, body: { challenge } })
+      expect(await deliver(targetId, { type: 'url_verification', challenge })).toEqual({
+        status: 200,
+        body: { challenge },
+      })
     }
     // A signature control-api refuses.
     controlApi.setSlackVerifyResponse(TARGET.targetId, {
@@ -184,30 +254,62 @@ describe('Slack rate limit after authentication', () => {
     }
     controlApi.setSlackVerifyResponse(TARGET.targetId, null)
     // Every request was verified: none was refused before authentication.
-    expect(verifyCallsFor(TARGET.targetId)).toBe(4 * rounds)
+    expect(verifyCallsFor(TARGET.targetId)).toBe(2.5 * rounds)
+    expect(verifyCallsFor(TARGET_ALIAS.targetId)).toBe(1.5 * rounds)
     expect(channelReader.handoffs).toHaveLength(0)
+    expect(mcpHost.decisions).toHaveLength(0)
 
-    // The bucket is untouched: a repeated delivery of the handed-off event and a new
-    // message are handed off and spend it, so the third request is refused.
-    expect(await deliver(TARGET.targetId, handedOff)).toEqual(ACCEPTED)
-    expect(await deliver(TARGET.targetId, humanMessage())).toEqual(ACCEPTED)
-    const refused = humanMessage()
-    expect(await deliver(TARGET.targetId, refused)).toEqual({
-      status: 429,
-      body: { error: 'rate_limited' },
-    })
-    expect(verifyCallsFor(TARGET.targetId)).toBe(4 * rounds + 3)
-    const spent = await waitForHandoffs(channelReader, 2)
-    expect(spent).toHaveLength(2)
-    expect(spent[0]!.body.providerEventId).toBe(first!.body.providerEventId)
-    expect(spent[1]!.body.providerEventId).not.toBe(first!.body.providerEventId)
+    // Five acted-on requests across both spellings spend the channel's bucket of five: a
+    // message, its app_mention twin, a Slack retry of it, a decision click and a
+    // synchronous decision.
+    const limitedCfg = cfg
+    cfg = { ...cfg, rateLimitMaxRequests: 5 }
+    try {
+      const ts = nextTs()
+      const text = `${mention(BOT_A_USER_ID)} status of the deploy`
+      const message = slackHumanEvent({ eventType: 'message', text, ts })
+      const twin = slackHumanEvent({ eventType: 'app_mention', text, ts })
+      expect(await deliver(TARGET.targetId, message)).toEqual(ACCEPTED)
+      expect(await deliver(TARGET_ALIAS.targetId, twin)).toEqual(ACCEPTED)
+      expect(await deliver(TARGET.targetId, message, '1')).toEqual(ACCEPTED)
+      const decision = (verb: string, id: string) => ({
+        actions: [{ value: `${verb}:00000000-0000-4000-8000-0000000000${id}` }],
+        user: { id: HUMAN_USER_ID },
+        team: { id: SLACK_TEAM_ID },
+        channel: { id: SLACK_CHANNEL_ID },
+      })
+      expect(
+        await deliverClick(TARGET_ALIAS.targetId, {
+          ...decision('approve', 'd1'),
+          type: 'block_actions',
+          trigger_id: 'limiter-click-1',
+          message: { ts },
+        })
+      ).toEqual(ACCEPTED)
+      const synchronous = await deliver(TARGET.targetId, {
+        ...decision('deny', 'd2'),
+        trigger_id: 'limiter-decision-2',
+      })
+      expect(synchronous.status).toBe(200)
 
-    // The refused request was not handed off: the alias, with its own bucket, hands the
-    // same event off.
-    expect(await deliver(TARGET_ALIAS.targetId, refused)).toEqual(ACCEPTED)
+      // The bucket is spent for both spellings; the bot's own post still spends nothing.
+      expect(await deliver(TARGET_ALIAS.targetId, humanMessage())).toEqual(RATE_LIMITED)
+      expect(await deliver(TARGET.targetId, humanMessage())).toEqual(RATE_LIMITED)
+      expect(
+        await deliver(TARGET.targetId, slackBotPostEvent({ ts: nextTs(), botUserId: BOT_A_USER_ID }))
+      ).toEqual(IGNORED)
+    } finally {
+      cfg = limitedCfg
+    }
+
+    // Witnesses: the three message deliveries were handed off with one event id, and both
+    // decisions reached mcp-host; the refused requests reached neither.
     const handoffs = await waitForHandoffs(channelReader, 3)
     expect(handoffs).toHaveLength(3)
-    expect(handoffs[2]!.body.content).toBe('status of the deploy')
+    expect(new Set(handoffs.map(handoff => handoff.body.providerEventId)).size).toBe(1)
+    await vi.waitFor(() => expect(mcpHost.decisions).toHaveLength(2))
+    expect(verifyCallsFor(TARGET.targetId)).toBe(2.5 * rounds + 5)
+    expect(verifyCallsFor(TARGET_ALIAS.targetId)).toBe(1.5 * rounds + 3)
   })
 
   it('an unknown target id is verified on every request, with no bucket of its own', async () => {
