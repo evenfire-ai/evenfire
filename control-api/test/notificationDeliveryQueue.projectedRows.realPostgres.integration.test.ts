@@ -737,8 +737,8 @@ describeRealPostgres('Projected account rows in the notification claims (real Po
     })
 
     it('the plugin claim skips a stored Slack medium whose only active Slack row is projected', async () => {
-      // Loaded here for the same reason as resolve: these modules do not exist
-      // on the base SHA the Telegram block runs against.
+      // Loaded here for the same reason as resolve: externalChannelIdentityService
+      // does not exist on the base SHA the Telegram block runs against.
       const { disableCommunicationChannelAccounts } =
         await import('../src/services/externalChannelIdentityService.js')
       const { upsertUserNotificationPreferences } =

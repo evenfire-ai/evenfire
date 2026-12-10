@@ -247,8 +247,9 @@ describe('CommunicationChannel approval resolution path', () => {
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
 
-    // Both approvals were tracked: each ack follows its track call, and no
-    // send failure diverted a delivery to fail.
+    // Both deliveries were sent and acked, and no send failure diverted a
+    // delivery to fail. That tracking runs is pinned by the /approve
+    // <workflow-name> test above; here the ambiguity answer is the witness.
     expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalledTimes(1)
     expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(2)
     expect(notificationDeliveryClient.acknowledge).toHaveBeenNthCalledWith(

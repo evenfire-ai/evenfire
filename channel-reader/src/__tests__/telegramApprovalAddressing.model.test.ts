@@ -135,7 +135,7 @@ type Copy = {
  * (`telegram-a`, `telegram-a2`, `telegram-b`) is its own session. mcp-host
  * runs one task per session and locks it while its request waits. A chat
  * message forwarded by both bots is one task: the second delivery gets the
- * task of the first (messageHandler.ts:414-421). The model keeps one lock for
+ * task of the first (duplicateSuppressedResponse in messageHandler.ts). The model keeps one lock for
  * all tags, so it never holds two live requests at once.
  */
 type Model = {
@@ -927,7 +927,7 @@ describe('Telegram group approval addressing model', () => {
     expect(model.decided).toEqual(['approval-102'])
   })
 
-  it("P2: bot B's decision keeps bot A's entry of the same request; a command to A is refused by mcp-host and the entry goes", async () => {
+  it("P2: bot B's decision keeps bot A's entry of the same request; a command to A is refused by mcp-host", async () => {
     const model = await runFixedSequence([
       new PrimeCommand(['A', 'B'], 'telegram-a'),
       new UpdateCommand('suffixB', 'none', ['A', 'B'], 'telegram-a', 'oneCall'),
