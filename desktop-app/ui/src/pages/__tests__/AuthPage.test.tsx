@@ -1,7 +1,11 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import googleLogo from '@components/BrowserSignInPanel/brand/google.png'
+import microsoftLogo from '@components/BrowserSignInPanel/brand/microsoft.svg'
+import oktaLogo from '@components/BrowserSignInPanel/brand/okta.svg'
+import teamsLogo from '@components/BrowserSignInPanel/brand/teams.svg'
 import { BrowserSignInAttempts } from '../../../../src/browserSignIn'
 import { buildLoginMethodsModel } from '../../../../src/browserSignInModel'
 import type { BrowserSignInSnapshot, LoginMethodsModel } from '../../../../src/types'
@@ -419,6 +423,8 @@ describe('AuthPage: form submits while a browser sign-in redeems (#1668 R5-T4b)'
 
     // Positive control: a waiting attempt sets nothing (D14), so a submit signs in.
     const { rerender } = render(page({ browserSignIn: MAIN.waiting }))
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with a password' }))
+    expect(screen.getByRole('button', { name: 'Cancel' })).toBeTruthy()
     act(() => {
       formOf('Password').requestSubmit()
     })
@@ -507,18 +513,11 @@ describe('AuthPage: the login screen from main’s model (design §10.1)', () =>
               'no provider is offered'
             ).toBeNull()
           }
-          expect(passwordForm !== null, 'the password form shows exactly when offered').toBe(
-            model.password
-          )
           const both = provider !== null && model.password
-          expect(
-            screen.queryByText('Sign in with a password') !== null,
-            'the password form is headed as the secondary action below a provider'
-          ).toBe(both)
-          expect(
-            document.querySelector('.auth-card__divider') !== null,
-            'a divider separates the two methods'
-          ).toBe(both)
+          expect(Boolean(passwordForm)).toBe(model.password && !provider)
+          expect(Boolean(screen.queryByRole('button', { name: 'Sign in with a password' }))).toBe(
+            both
+          )
           expect(retry, 'a usable model has no Retry').toBeNull()
           break
         }
@@ -539,6 +538,78 @@ describe('AuthPage: the login screen from main’s model (design §10.1)', () =>
       }
     }
   )
+
+  it.each([
+    ['Google Workspace', googleLogo],
+    ['Microsoft Entra ID', microsoftLogo],
+    ['Microsoft Teams', teamsLogo],
+    ['Okta', oktaLogo],
+  ])('shows the bundled logo for %s', (label, expectedLogo) => {
+    const answer = deriveEdgeRecord(
+      'GET /api/v1/auth/methods password-and-oidc',
+      'password-and-oidc:branded-label',
+      recorded => {
+        const body = recorded as { oidc: Record<string, unknown> }
+        return { ...body, oidc: { ...body.oidc, label } }
+      }
+    )
+    renderAuthPage({
+      loginScreen: buildLoginMethodsModel(
+        { status: 200, body: answer.body },
+        { linksAvailable: true }
+      ),
+    })
+
+    const logo = requiredProviderButton(label).querySelector('img')
+    expect(logo?.getAttribute('src')).toBe(expectedLogo)
+    expect(logo?.getAttribute('alt')).toBe('')
+  })
+
+  it('opens a dedicated password form and returns to the provider selection', async () => {
+    const user = userEvent.setup()
+    renderAuthPage({ loginScreen: BOTH_METHODS })
+
+    expect(requiredProviderButton()).toBeTruthy()
+    expect(screen.queryByLabelText('Email')).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Sign in with a password' }))
+
+    expect(inputLabelled('Email')).toBeTruthy()
+    expect(inputLabelled('Password')).toBeTruthy()
+    expect(passwordSubmit().textContent).toBe('Sign in')
+    expect(screen.getByRole('button', { name: 'Forgot password' })).toBeTruthy()
+    expect(providerButton()).toBeNull()
+    await user.click(screen.getByRole('button', { name: 'Back' }))
+
+    expect(requiredProviderButton()).toBeTruthy()
+    expect(screen.queryByLabelText('Email')).toBeNull()
+    expect(document.activeElement).toBe(
+      screen.getByRole('button', { name: 'Sign in with a password' })
+    )
+  })
+
+  it('starts at provider selection after changing environments', () => {
+    const config = makeAuthValue().runtimeConfigState
+    if (!config) throw new Error('The test requires a configured environment')
+    const page = (envKey: string, loginScreen: LoginMethodsModel) => (
+      <AuthContext.Provider
+        value={makeAuthValue({ loginScreen, runtimeConfigState: { ...config, envKey } })}
+      >
+        <AuthPage />
+      </AuthContext.Provider>
+    )
+    const { rerender } = render(page('environment-a', BOTH_METHODS))
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with a password' }))
+    expect(inputLabelled('Email')).toBeTruthy()
+
+    rerender(page('environment-a', { kind: 'loading' }))
+    rerender(page('environment-a', BOTH_METHODS))
+    expect(inputLabelled('Email')).toBeTruthy()
+
+    rerender(page('environment-b', { kind: 'loading' }))
+    rerender(page('environment-b', BOTH_METHODS))
+    expect(requiredProviderButton()).toBeTruthy()
+    expect(screen.queryByLabelText('Email')).toBeNull()
+  })
 
   it('shows a status line and no form while the model loads', () => {
     renderAuthPage({ loginScreen: { kind: 'loading' } })
@@ -681,41 +752,30 @@ describe('AuthPage: the login screen from main’s model (design §10.1)', () =>
     expect(cancel().disabled, 'Cancel is usable again once main answered').toBe(false)
   })
 
-  it('G2-14c disables the password form and provider button and hides Cancel while redeeming', () => {
+  it('G2-14c disables whichever sign-in method is shown while redeeming', () => {
     const credentials = { email: 'member@example.test', password: 'fake-password' }
-    // Positive control: with these credentials and nothing running, the form is usable.
-    const { unmount } = renderAuthPage({ loginScreen: BOTH_METHODS, ...credentials })
-    expect(passwordSubmit().disabled, 'the password submit is usable before redeeming').toBe(false)
-    unmount()
-
-    // Main redeems: the view says so, and the controller returns the widened flag (decision 8).
-    // `busy` stays clear, as it does while an attempt redeems (D14).
-    renderAuthPage({
-      loginScreen: BOTH_METHODS,
-      browserSignIn: MAIN.redeeming,
-      authTransitioning: true,
-      busy: false,
-      ...credentials,
-    })
-
-    expect(inputLabelled('Email').disabled, 'the email input is disabled while redeeming').toBe(
-      true
+    const page = (auth: Partial<AuthContextValue>) => (
+      <AuthContext.Provider
+        value={makeAuthValue({ loginScreen: BOTH_METHODS, ...credentials, ...auth })}
+      >
+        <AuthPage />
+      </AuthContext.Provider>
     )
-    expect(
-      inputLabelled('Password').disabled,
-      'the password input is disabled while redeeming'
-    ).toBe(true)
-    expect(passwordSubmit().disabled, 'the password submit is disabled while redeeming').toBe(true)
-    expect(
-      requiredProviderButton().disabled,
-      'the provider button is disabled while redeeming'
-    ).toBe(true)
-    expect(
-      screen.queryByRole('button', { name: 'Cancel' }),
-      'Cancel is hidden while redeeming'
-    ).toBeNull()
-    expect(statusLine(), 'the panel says it is finishing').toBe('Finishing sign-in…')
-    expect(screen.queryByText('Signing in...'), 'one progress line at a time (R-15)').toBeNull()
+    const redeeming = { browserSignIn: MAIN.redeeming, authTransitioning: true, busy: false }
+    const { rerender } = render(page(redeeming))
+    expect(requiredProviderButton().disabled).toBe(true)
+    expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull()
+    expect(statusLine()).toBe('Finishing sign-in…')
+
+    rerender(page({}))
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with a password' }))
+    expect(passwordSubmit().disabled).toBe(false)
+    rerender(page(redeeming))
+    expect(inputLabelled('Email').disabled).toBe(true)
+    expect(inputLabelled('Password').disabled).toBe(true)
+    expect(passwordSubmit().disabled).toBe(true)
+    expect(statusLine()).toBe('Finishing sign-in…')
+    expect(screen.queryByText('Signing in...')).toBeNull()
   })
 
   it('G2-14d disables Continue while a handoff confirm runs', () => {
