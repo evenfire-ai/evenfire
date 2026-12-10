@@ -3401,22 +3401,30 @@ async function setup(
         )
       }
     }
-    const capped = real.hideCapFull
+    const capMetBefore = real.hideCapMet
     const answer = server.hideSessions(clerum.boundIdentity(), scope, items)
-    void answer.then(
-      result => {
-        if (result.status !== 'ok') return
-        for (const entry of result.rejected) {
-          if (entry.code === 'hidden_limit') real.hideLimitedKeys.add(keyOf(items[entry.index]))
-        }
-      },
-      () => undefined
-    )
-    // The fake answers at once: the cap met this POST, and lifts for the next.
-    if (capped) {
-      liftHideCap(real)
-      real.hideCapMet = true
-    } else if (real.hideCapMet && fault === null) {
+    const capUnmet = () => {
+      if (real.hideCapFull) count('hides that left the cap unmet')
+    }
+    void answer.then(result => {
+      if (result.status !== 'ok') {
+        capUnmet()
+        return
+      }
+      let limited = false
+      for (const entry of result.rejected) {
+        if (entry.code !== 'hidden_limit') continue
+        limited = true
+        real.hideLimitedKeys.add(keyOf(items[entry.index]))
+      }
+      // Only an answer that met the cap lifts it: a POST that failed, met
+      // another identity or sent nothing leaves it for the next one.
+      if (limited && real.hideCapFull) {
+        liftHideCap(real)
+        real.hideCapMet = true
+      } else capUnmet()
+    }, capUnmet)
+    if (capMetBefore && fault === null) {
       void answer.then(
         result => {
           if (result.status === 'ok' && result.hidden > 0) count('hides judged after a capped one')
