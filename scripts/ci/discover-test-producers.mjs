@@ -5,13 +5,16 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 // Test source owns these references. Several references can select the same
 // producer, which is installed once in the established order.
 const references = [
+  // A test that runs channel-reader source resolves that source's package imports
+  // (for example `@slack/web-api`) from channel-reader/node_modules.
+  ['channel-reader/src/', 'channel-reader'],
   ['control-api/test/fixtures/', 'control-api'],
   ['profile-ui/app/', 'profile-ui'],
   ['profile-ui/lib/', 'profile-ui'],
   ['rpc-proxy/node_modules/.bin/tsx', 'rpc-proxy'],
   ['workflow-recipes/src/', 'workflow-recipes'],
 ]
-const producerOrder = ['control-api', 'profile-ui', 'rpc-proxy', 'workflow-recipes']
+const producerOrder = ['channel-reader', 'control-api', 'profile-ui', 'rpc-proxy', 'workflow-recipes']
 const commentLine = /^[\t\v\f\r ]*(?:\/\/|\/\*|\*)/
 
 /** Discover the installer's declared producer references without following links. */
