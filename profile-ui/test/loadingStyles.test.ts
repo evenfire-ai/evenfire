@@ -147,11 +147,17 @@ test('profile sidebar loading placeholders have visible stable skeleton styling'
   assert.match(labelRule, /max-width:\s*7\.5rem/)
 })
 
-test('Google OIDC buttons keep compact branding and inverse text in disabled states', () => {
-  assert.match(selectorRule('.cu-oidc-provider-logo-frame--google'), /width:\s*24px/)
-  assert.match(selectorRule('.cu-oidc-provider-logo-frame--google'), /height:\s*24px/)
-  assert.match(selectorRule('.cu-oidc-provider-logo--google'), /width:\s*14px/)
-  assert.match(selectorRule('.cu-oidc-provider-logo--google'), /height:\s*14px/)
+test('recognized OIDC providers share the white frame and 18px logo bounds', () => {
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame'), /width:\s*24px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame'), /height:\s*24px/)
+  assert.match(
+    selectorRule('.cu-oidc-provider-logo-frame'),
+    /background:\s*var\(--cu-text-inverse\)/
+  )
+  assert.match(selectorRule('.cu-oidc-provider-logo-frame'), /border-radius:\s*50%/)
+  assert.match(selectorRule('.cu-oidc-provider-logo'), /width:\s*18px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo'), /height:\s*18px/)
+  assert.match(selectorRule('.cu-oidc-provider-logo'), /object-fit:\s*contain/)
   assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
   assert.match(selectorRule('.cu-btn.cu-oidc-button:disabled'), /opacity:\s*1/)
 })

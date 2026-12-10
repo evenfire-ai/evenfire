@@ -108,12 +108,10 @@ describe('LoginPanel OIDC sign-in button', () => {
     const logo = provider.querySelector('img')
     expect(logo?.getAttribute('src')).toMatch(new RegExp(filename + '$'))
     expect(logo).toHaveAttribute('alt', '')
-    if (filename === 'google.png') {
-      expect(logo).toHaveClass('cu-oidc-provider-logo--google')
-      expect(logo).toHaveAttribute('width', '14')
-      expect(logo).toHaveAttribute('height', '14')
-      expect(logo?.parentElement).toHaveClass('cu-oidc-provider-logo-frame--google')
-    }
+    expect(logo).toHaveClass('cu-oidc-provider-logo')
+    expect(logo).toHaveAttribute('width', '18')
+    expect(logo).toHaveAttribute('height', '18')
+    expect(logo?.parentElement).toHaveClass('cu-oidc-provider-logo-frame')
   })
 
   // The error statuses carry an enabled configuration with a label, so the status check

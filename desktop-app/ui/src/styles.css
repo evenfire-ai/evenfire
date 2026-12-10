@@ -11399,24 +11399,16 @@ button.page-breadcrumb-link:hover:enabled {
   display: grid;
   flex: none;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  width: 24px;
+  height: 24px;
   background: var(--accent-contrast);
   border-radius: 50%;
 }
 
-.auth-provider-logo-frame--google {
-  width: var(--control-height-sm);
-  height: var(--control-height-sm);
-}
-
 .auth-provider-logo {
+  width: 18px;
+  height: 18px;
   object-fit: contain;
-}
-
-.auth-provider-logo--google {
-  width: 14px;
-  height: 14px;
 }
 
 .auth-button-loading {

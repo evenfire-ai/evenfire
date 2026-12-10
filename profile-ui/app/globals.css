@@ -254,26 +254,18 @@ code {
   display: grid;
   flex: none;
   place-items: center;
-  width: 30px;
-  height: 30px;
-  /* Use 6px of the button's existing padding on each side to preserve its height. */
+  width: 24px;
+  height: 24px;
+  /* Keep the shared logo frame from increasing the existing button height. */
   margin-block: -6px;
   background: var(--cu-text-inverse);
   border-radius: 50%;
 }
 
-.cu-oidc-provider-logo-frame--google {
-  width: 24px;
-  height: 24px;
-}
-
 .cu-oidc-provider-logo {
+  width: 18px;
+  height: 18px;
   object-fit: contain;
-}
-
-.cu-oidc-provider-logo--google {
-  width: 14px;
-  height: 14px;
 }
 
 .cu-auth-password-actions {
