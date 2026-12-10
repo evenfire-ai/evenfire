@@ -14,8 +14,12 @@
  *
  * `__tests__/approvalLoosening.oracle.test.ts` pins the tool rules to
  * mcp-host's own answers (mcp-host/test/fixtures/wire/mcp-host-approval-asks.json).
- * The function misses no loosening, and it is stricter than mcp-host only
- * where `TOOL_LOOSENING_EXCEPTIONS` says why.
+ * The function misses no loosening. Over the tools mcp-host registers, it is
+ * stricter than mcp-host only where `TOOL_LOOSENING_EXCEPTIONS` says why. It
+ * does not see which tools a Host registers, so it also lists items for a
+ * tool the Host lacks: git_read without a safe git (a follower item too),
+ * desktop tools without a desktop. That is outside the exceptions, which the
+ * oracle checks against the recorded registry, where those tools exist.
  *
  * A tool can follow another's Required (`TOOL_FOLLOWS`): git_read asks
  * whenever shell_exec or file_read is Required, as its own Required would make
