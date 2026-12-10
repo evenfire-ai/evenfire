@@ -1,0 +1,46 @@
+import type { MermaidConfig } from 'mermaid'
+
+/**
+ * Mermaid configuration for diagrams rendered from untrusted GFS Markdown
+ * (spec 140). `strict` disables click handlers and sanitizes labels;
+ * `htmlLabels: false` keeps flowchart-style labels as SVG text instead of
+ * `foreignObject` HTML (some diagram types, such as journey, always draw their
+ * text in `foreignObject`; under `strict` that text is sanitized);
+ * `suppressErrorRendering` stops Mermaid from adding its own error graphic.
+ * The fixed `neutral` theme sits on a fixed light surface in both app themes.
+ *
+ * `secure` lists the keys a diagram's own `%%{init}%%` directive or front
+ * matter may not override. It repeats Mermaid 12.3.0's defaults (`secure`,
+ * `securityLevel`, `startOnLoad`, `maxTextSize`, `suppressErrorRendering`,
+ * `maxEdges`) and adds the label, theme, CSS and font keys, so the settings
+ * above stay locked even if the preview's directive gate were bypassed.
+ */
+export const GFS_MERMAID_CONFIG: MermaidConfig = {
+  startOnLoad: false,
+  securityLevel: 'strict',
+  theme: 'neutral',
+  htmlLabels: false,
+  suppressErrorRendering: true,
+  secure: [
+    'secure',
+    'securityLevel',
+    'startOnLoad',
+    'maxTextSize',
+    'suppressErrorRendering',
+    'maxEdges',
+    'htmlLabels',
+    'theme',
+    'themeCSS',
+    'themeVariables',
+    'fontFamily',
+    'altFontFamily',
+    'darkMode',
+    'look',
+  ],
+}
+
+/** Prefix of the element id passed to `mermaid.render`; a counter keeps it unique. */
+export const GFS_MERMAID_RENDER_ID_PREFIX = 'gfs-mermaid-'
+
+/** Info-string language (first word) that marks a fence as a Mermaid diagram. */
+export const GFS_MERMAID_LANGUAGE_CLASS = 'language-mermaid'

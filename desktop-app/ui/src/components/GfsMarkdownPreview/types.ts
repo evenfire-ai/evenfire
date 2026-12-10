@@ -22,3 +22,17 @@ export type GfsMarkdownPreviewBodyProps = {
   headerActions?: ReactNode
   headingLevel?: 2 | 3
 }
+
+/** One Mermaid fence of the Markdown preview (spec 140). */
+export type GfsMermaidDiagramProps = {
+  /** Text of the fence, exactly as it appears inside `pre > code`. */
+  source: string
+}
+
+/**
+ * Outcome of rendering one Mermaid source. It carries the source it was
+ * rendered from, so a result is only ever shown for that same source.
+ */
+export type GfsMermaidDiagramResult =
+  | { source: string; status: 'ready'; src: string }
+  | { source: string; status: 'failed' }

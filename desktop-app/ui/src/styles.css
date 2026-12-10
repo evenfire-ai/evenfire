@@ -16366,6 +16366,26 @@ pre {
   height: auto;
 }
 
+.da-gfs-markdown-preview__content .da-gfs-markdown-mermaid {
+  max-width: 100%;
+  margin: 0 0 var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid rgba(var(--edge-rgb), 0.3);
+  border-radius: var(--radius-sm);
+  background: var(--diagram-surface);
+}
+
+.da-gfs-markdown-preview__content .da-gfs-markdown-mermaid img {
+  display: block;
+  margin: 0 auto;
+}
+
+.da-gfs-markdown-preview__content .da-gfs-markdown-mermaid__note {
+  margin: 0 0 var(--space-3);
+  color: var(--text-muted);
+  font-size: var(--font-size-sm);
+}
+
 .da-gfs-markdown-preview__content .gfs-markdown-table-scroll {
   max-width: 100%;
   overflow-x: auto;

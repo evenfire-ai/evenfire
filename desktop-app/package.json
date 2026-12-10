@@ -92,6 +92,7 @@
     "esbuild": "0.28.1",
     "fast-check": "^4.9.0",
     "jsdom": "^29.0.2",
+    "mermaid": "12.3.0",
     "typescript": "^5.9.2",
     "vite": "^7.1.7",
     "vitest": "^4.1.11",

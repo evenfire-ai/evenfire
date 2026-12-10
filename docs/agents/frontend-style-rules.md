@@ -75,8 +75,17 @@ components; replacing this pipeline would require a separate migration that
 revalidates rendering, keyboard operation, and untrusted-content handling.
 Guarantees: no rehype-raw, so raw HTML stays inert; `urlTransform` restricts
 image `src` to inline `data:image` URIs and link hrefs to
-`http(s):`/`mailto:`/`#` fragments; code blocks render as plain `pre` > `code`.
-The behavior is covered by the GfsMarkdownPreview test suites in both
+`http(s):`/`mailto:`/`#` fragments; code blocks render as plain `pre` > `code`,
+except that the Desktop preview shows a `mermaid` fence as an inert
+`<img src="data:image/svg+xml;charset=utf-8,…">` diagram. Mermaid is loaded
+lazily, only for documents that contain such a fence, and draws each diagram in
+a temporary `document.body` node that it removes afterwards. That step is
+contained by the renderer CSP, a locked Mermaid configuration
+(`securityLevel: 'strict'`, `htmlLabels: false`, theme/CSS/font keys in
+`secure`), and a gate that never renders a fence carrying its own settings
+(`%%{…}%%` directive or front matter). A gated fence, or one that cannot
+render, stays the `pre` > `code` source with a note. The Control UI preview is
+unchanged. The behavior is covered by the GfsMarkdownPreview test suites in both
 applications. This exception is scoped to these preview components only.
 
 ## Types, constants, and imports

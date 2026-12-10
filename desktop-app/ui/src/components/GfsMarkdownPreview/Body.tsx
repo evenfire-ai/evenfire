@@ -6,17 +6,26 @@
 // separate migration that revalidates rendering, keyboard operation, and
 // untrusted-content handling. Guarantees: no rehype-raw, so raw HTML stays
 // inert; urlTransform restricts `src` to inline data:image URIs and links to
-// http(s):/mailto:/# fragments; code blocks render as plain `pre` > `code`.
-// Covered by the GfsMarkdownPreview and GfsMarkdownPreviewBody suites.
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+// http(s):/mailto:/# fragments; every code block renders as plain
+// `pre` > `code` except a `mermaid` fence. That fence is shown as an inert
+// `<img src="data:image/svg+xml;charset=utf-8,…">` diagram; Mermaid draws it in
+// a temporary `document.body` node that it removes afterwards, contained by the
+// renderer CSP, a locked Mermaid configuration and a gate that never renders a
+// fence carrying its own settings (`%%{…}%%` or front matter). A fence that is
+// gated or fails to render stays `pre` > `code` with a note. Covered by the
+// GfsMarkdownPreview, GfsMarkdownPreviewBody and GfsMermaid suites.
+import { Children, isValidElement, useCallback, useEffect, useId, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import type { Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { StatusBanner } from '@components/Common'
 import { GFS_MARKDOWN_PREVIEW_MAX_BYTES } from '@constants/gfsMarkdownPreview'
+import { GFS_MERMAID_LANGUAGE_CLASS } from '@constants/gfsMermaid'
 import { GFS_PREVIEW_UPDATE_FAILED_MESSAGE } from '@constants/gfsPreview'
 import { describeGfsReadError, isGfsSessionAuthorityFailure } from '@lib/gfsGrantErrors'
 import { assertGfsMarkdownPreviewSize } from '@lib/gfsMarkdownPreview'
+import { MermaidDiagram } from './MermaidDiagram'
 import type { GfsMarkdownPreviewBodyProps } from './types'
 
 function isPlainTextName(fileName: string): boolean {
@@ -29,6 +38,19 @@ function transformMarkdownUrl(url: string, key: string): string {
     return /^data:image\/(?:png|gif|jpe?g|webp);base64,/i.test(value) ? value : ''
   }
   return /^(?:https?:\/\/|mailto:|#)/i.test(value) ? value : ''
+}
+
+// The diagram source of a `pre` whose only child is `code.language-mermaid`
+// (info string's first word exactly `mermaid`); null for any other block.
+function mermaidFenceSource(children: ReactNode): string | null {
+  const nodes = Children.toArray(children)
+  const code = nodes[0]
+  if (nodes.length !== 1 || !isValidElement<{ className?: unknown; children?: unknown }>(code)) {
+    return null
+  }
+  const { className, children: text } = code.props
+  if (code.type !== 'code' || typeof className !== 'string' || typeof text !== 'string') return null
+  return className.split(/\s+/).includes(GFS_MERMAID_LANGUAGE_CLASS) ? text : null
 }
 
 const GFS_MARKDOWN_COMPONENTS: Components = {
@@ -49,6 +71,16 @@ const GFS_MARKDOWN_COMPONENTS: Components = {
     ) : alt ? (
       <span>{alt}</span>
     ) : null
+  },
+  // Overrides `pre`, not `code`, so the diagram image is never nested in `pre`.
+  pre: ({ children, node, ...props }) => {
+    void node
+    const mermaidSource = mermaidFenceSource(children)
+    return mermaidSource === null ? (
+      <pre {...props}>{children}</pre>
+    ) : (
+      <MermaidDiagram source={mermaidSource} />
+    )
   },
   table: ({ children, node, ...props }) => {
     void node
