@@ -479,7 +479,8 @@ describe('decisionHandler', () => {
 
     // Slack sends a post that mentions the app as `message` and as `app_mention`
     // with the same client_msg_id: both copies normalize to the same provider
-    // event id, so the reader's dedupe hands off one of them.
+    // event id. The reader hands off both; channel-reader's Slack accept mark runs
+    // one of them and answers the other as a duplicate.
     const mentionCommand = normalizeSlackEventMessage(appMention, { botUserId: 'UBOTID' })
     expect(mentionCommand).toMatchObject({
       content: 'hola',
