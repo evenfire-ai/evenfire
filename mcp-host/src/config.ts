@@ -14,6 +14,7 @@ import {
   parseNativeToolPresentation,
 } from './core/orchestration/toolPresentationPolicy'
 import { SHELL_TIMEOUT_CLEANUP_MS } from './core/tools/shellTimeouts'
+import { resolveProfileUiLinkBase } from './internalTools/gfsWebLinks'
 import { ALL_PROVIDERS, type LlmProvider, descriptorFor, isLlmProvider } from './llm/registryCore'
 import { logger } from './logger'
 import type { McpCatalogBootstrapConfig } from './mcp/grantProbe'
@@ -246,6 +247,14 @@ export interface Config {
 
   // Native tool configuration
   nativeTool: NativeToolConfig
+
+  /**
+   * profile-ui origin for EvenDrive web links (MCP_HOST_PROFILE_UI_BASE_URL).
+   * Null when unset, invalid, or local-only without
+   * MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI=true: then no tool result carries a
+   * webLink and the turn context has no link instruction.
+   */
+  profileUiBaseUrl: string | null
 
   // Attachment delivery configuration
   enableResponseAttachments: boolean
@@ -617,6 +626,9 @@ function buildDevHostConfig(provider?: LlmProvider, modelName?: string): HostSpe
 }
 
 const devMode = getEnvBool('CLERUM_DEV_MODE', false)
+// Read once: the top-level field feeds the turn context, `nativeTool` carries
+// it to the GFS tools.
+const profileUiBaseUrl = resolveProfileUiLinkBase(process.env)
 // Read once: the top-level field documents the limit, `nativeTool` carries it
 // to `clerum__attachment_read` (#666). A page is shipped inline (the tool is
 // spillover-exempt). Its byte ceiling is separate from the measured page and
@@ -1332,7 +1344,9 @@ export const config: Config = {
     // the cron_manage stateless notice.
     statelessLifecycle: getEnvBool('CLERUM_STATELESS_LIFECYCLE', false),
     attachmentTextReadMaxBytes,
+    profileUiBaseUrl,
   },
+  profileUiBaseUrl,
 
   // Attachment delivery
   enableResponseAttachments: getEnvBool('CLERUM_ENABLE_RESPONSE_ATTACHMENTS', true),

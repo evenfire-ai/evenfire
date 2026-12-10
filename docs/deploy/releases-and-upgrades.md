@@ -453,6 +453,7 @@ Read the notes for every release you skip over, not only the target release.
 | [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                                                                |
 | [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                                                                  |
 | [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower. |
 
 #### Snippet runner Node permissions
 
@@ -491,6 +492,17 @@ the runner exits.
 
 These defaults apply only where a variable is unset. Check the env of your
 Deployments against each item before you upgrade.
+
+- **Session lifetimes.** Shared V1 session tokens have a fixed 30-day issuance
+  lifetime (2592000 seconds), with no environment-variable override. Profile
+  session cookies also default to 30 days and their retention can be changed
+  with `EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS`; changing cookie
+  retention does not shorten the signed V1 token's authority. Both the V1
+  lifetime and Profile cookie retention were 12 hours in v0.12.1 and 7 days on
+  development after #1356. The Control API administrator session defaults to
+  7 days (previously 1 hour); `CONTROL_API_ADMIN_JWT_TTL_SECONDS` overrides
+  it, and both managed configuration maps now set 7 days. Existing signed
+  tokens keep their expiration.
 
 - **Host memory limit (HCC).** `CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY` now defaults to `2Gi` (was `512Mi` on v0.12.0 and v0.12.1). The request stays `128Mi`. An install that does not set the variable rolls every running non-Desktop Host once. Desktop Hosts use `desktopResources` and do not roll for this change. A suspended Host keeps its current template until it wakes, and a Host whose suspension is blocked takes the new limit when the hold ends. `512Mi` refused every document read, because admission needs about 568–598 MiB at an idle Host's working set. Set the variable to `512Mi` before the upgrade only if you intend to keep that refusal. HCC now also refuses to start when any of the eight Host or Desktop request and limit quantities is empty or not a Kubernetes quantity. A bad Desktop or CPU value used to fail only the Hosts that read it, at reconcile.
 - **Host and workspace-files-controller pull Secret (HCC).** `CONTEXT_MAPPER_HOST_IMAGE_PULL_SECRET` and `CONTEXT_MAPPER_WFC_IMAGE_PULL_SECRET` now default to empty (no `imagePullSecrets`) instead of `clerum`. If neither variable is set on your HCC Deployment, as in installs that use `deploy/base` without an overlay, the first reconcile after the upgrade removes `imagePullSecrets: [{name: clerum}]` from every Host and workspace-files-controller Deployment. Both use the `Recreate` strategy, so every running non-Desktop Host pod and every workspace-files-controller pod restarts once; suspended Hosts stay suspended, and a Host whose suspension is blocked changes when the hold ends. Upgrade HCC in a maintenance window. If you rely on a pull Secret named `clerum`, set both variables to `clerum` on HCC before the upgrade, and before the [Host PVC layout](host-pvc-layout-upgrade.md#before-the-upgrade) `inventory` if you run it: the pull-Secret change then leaves the pod templates identical; Hosts still roll once for the Host memory limit unless `CONTEXT_MAPPER_HOST_RESOURCES_LIMIT_MEMORY` is set (see above). Overlays that set both pull-Secret variables, including to `""` as the minikube overlay does, are unaffected by the pull-Secret change. They still roll for the Host memory limit when that variable is unset.
@@ -961,3 +973,32 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 `json_transform` calls that carry a `file` argument, or express the policy as
 `file_read` rules before you upgrade. See
 [`file_read` rules cover `json_transform` file reads](../how-to/configure-guardrails.md#file_read-rules-cover-json_transform-file-reads).
+
+### Approval mode in Telegram, Slack and Teams
+
+After the mcp-host upgrade, Telegram, Slack and Microsoft Teams sessions run at
+`allow_all`, whatever mode they stored, unless the Host's
+`spec.approval.modeCeiling` or that channel's cap is lower
+(`allowModeChange: false`, or an approver policy that does not allow the
+session's owner). At `allow_all` these sessions show no approval card: a
+guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host
+are refused, and every other gated call runs.
+
+Control UI never sets `modeCeiling`, so a Host managed only through Control UI
+has no ceiling (it may carry `spec.approval.tools`). Each such Host with an
+active Telegram, Slack or Teams channel moves to `allow_all` in those channels.
+Desktop and email sessions do not change: they read an absent ceiling as
+`manual`.
+
+To keep cards in those three channels:
+
+1. Apply the Host CRD first (see [General order](#general-order)); an older
+   CRD prunes `modeCeiling`.
+2. Set `modeCeiling` on the Host before upgrading control-api and mcp-host.
+   The earlier control-api accepts the field. Once the new control-api runs,
+   it refuses adding `modeCeiling: manual` or `auto` to a Host with an active
+   Telegram, Slack or Teams channel; write the Host CR directly (`kubectl`)
+   instead.
+
+See [Configure approvals](../how-to/configure-approvals.md#ceiling) and the
+[Kill switch](../how-to/configure-approvals.md#kill-switch).
