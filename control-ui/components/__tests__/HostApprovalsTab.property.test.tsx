@@ -247,7 +247,7 @@ const MODE_BY_LABEL: Readonly<Record<string, 'manual' | 'auto' | 'allow_all'>> =
 }
 /** The Highest mode value of an agent that stores no ceiling (#1828 M1). */
 const CEILING_NOT_SET_LABEL =
-  'Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams'
+  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
 const POLICY_TEXT: Readonly<Record<'open' | 'cli_only' | 'designated_approvers', string>> = {
   open: 'Any channel user',
   cli_only: 'Nobody (Desktop only)',

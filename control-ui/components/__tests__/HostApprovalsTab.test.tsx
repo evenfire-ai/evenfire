@@ -87,7 +87,7 @@ const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
 // New copy (#1828 M1, for the owner's sign-off): an agent that stores no
 // ceiling, which mcp-host reads per channel.
 const CEILING_NOT_SET =
-  'Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams'
+  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
 const CEILING_NOT_SET_NOTE =
   "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
 const FIXED_CHANNEL_ALLOW_ALL =

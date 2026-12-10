@@ -462,10 +462,11 @@ Open the agent in Control UI and choose the **Approvals** tab, between
 
 - **Reads every approval setting.** The highest mode and what it lets run
   (on an agent that stores none, per channel: Manual for Desktop and email,
-  Allow all for Telegram, Slack and Teams), the shell judge (shown in Auto and
-  Allow all), which channels may run above Manual (Telegram, Slack and Teams
-  do not change modes: they run at Allow all unless the highest mode or that
-  switch caps them; email may store a higher mode only with its switch on),
+  Allow all for Telegram, Slack and Teams up to each channel's cap), the shell
+  judge (shown in Auto and Allow all), which channels may run above Manual
+  (Telegram, Slack and Teams do not change modes: they run at Allow all unless
+  the highest mode or that switch caps them; email may store a higher mode
+  only with its switch on),
   who can approve, or run above Manual, from a channel (the policy and each
   channel's approvers), and the per-tool overrides. Approver IDs and email addresses
   show on this page, which any admin who can open the agent can read. The

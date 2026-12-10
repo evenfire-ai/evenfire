@@ -62,7 +62,7 @@ export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
  * approval settings): mcp-host reads it per channel.
  */
 export const CEILING_NOT_SET_TEXT =
-  'Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams'
+  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
 
 /** The first note under `CEILING_NOT_SET_TEXT`. */
 export const CEILING_NOT_SET_NOTE =
