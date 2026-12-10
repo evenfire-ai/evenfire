@@ -3557,6 +3557,200 @@ it('keeps an unknown-write warning until a strictly newer authorized coherent ob
   owner.dispose()
 })
 
+it('reconciles a current matching observation after the latest unknown Save settlement', async () => {
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(content('base', 1))
+    .mockResolvedValueOnce(content('dirty', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'dirty')
+  ).toBe(true)
+  const send = vi.fn(async () => ({ kind: 'unknown' as const }))
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 300_000,
+      send,
+    })
+  ).toBe('started')
+  await flush()
+  expect(send).toHaveBeenCalledOnce()
+
+  owner.start()
+  await flush()
+
+  expect(owner.view()).toMatchObject({ text: 'dirty', verifiedFloor: 2 })
+  expect(owner.conflictObservation()).toBeNull()
+  expect(owner.saveResult()).toEqual({ kind: 'unknown' })
+  expect(owner.hasConflictChoice()).toBe(false)
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 300_000,
+      send: vi.fn(),
+    })
+  ).toBe('unavailable')
+  owner.dispose()
+})
+
+it('does not reconcile a foreign observation after an unknown Save from version alone', async () => {
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(content('base', 1))
+    .mockResolvedValueOnce(content('foreign', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'dirty')
+  ).toBe(true)
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 300_000,
+      send: async () => ({ kind: 'unknown' }),
+    })
+  ).toBe('started')
+  await flush()
+  owner.start()
+  await flush()
+
+  expect(owner.view()).toMatchObject({ text: 'dirty', verifiedFloor: 2 })
+  expect(owner.conflictObservation()).toEqual({ text: 'foreign', version: 2 })
+  expect(owner.saveResult()).toEqual({ kind: 'unknown' })
+  expect(owner.hasConflictChoice()).toBe(false)
+  owner.dispose()
+})
+
+it('does not reconcile an unknown sent snapshot after the draft changes before settlement', async () => {
+  const pending = deferred<import('../../../../src/gfs/editorOutcome').EditorSaveResult>()
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(content('base', 1))
+    .mockResolvedValueOnce(content('sent', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  const input = owner.attachInput(
+    () => true,
+    () => 0
+  )!
+  expect(input.accept(0, 'sent')).toBe(true)
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 300_000,
+      send: () => pending.promise,
+    })
+  ).toBe('started')
+  expect(input.accept(1, 'later draft')).toBe(true)
+  pending.resolve({ kind: 'unknown' })
+  await flush()
+
+  owner.start()
+  await flush()
+
+  expect(owner.view()).toMatchObject({ text: 'later draft', revision: 2, verifiedFloor: 2 })
+  expect(owner.conflictObservation()).toEqual({ text: 'sent', version: 2 })
+  expect(owner.saveResult()).toEqual({ kind: 'unknown' })
+  expect(owner.hasConflictChoice()).toBe(false)
+  owner.dispose()
+})
+
+it('retires the previous unknown Save match when a newer attempt is launched', async () => {
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(content('base', 1))
+    .mockResolvedValueOnce(content('dirty', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'dirty')
+  ).toBe(true)
+  const options = (send: () => Promise<{ kind: 'unknown' | 'no_launch' }>) => ({
+    canSave: () => true,
+    eligibilityRevision: () => 0,
+    canAttribute: () => true,
+    attributionRevision: () => 0,
+    budgetMs: 300_000,
+    send,
+  })
+  expect(owner.startSave(options(async () => ({ kind: 'unknown' })))).toBe('started')
+  await flush()
+  expect(owner.saveResult()).toEqual({ kind: 'unknown' })
+  expect(owner.startSave(options(async () => ({ kind: 'no_launch' })))).toBe('started')
+  await flush()
+  expect(owner.saveResult()).toEqual({ kind: 'no_launch' })
+
+  owner.start()
+  await flush()
+
+  expect(owner.view()).toMatchObject({ text: 'dirty', verifiedFloor: 2 })
+  expect(owner.conflictObservation()).toEqual({ text: 'dirty', version: 2 })
+  expect(owner.saveResult()).toEqual({ kind: 'no_launch' })
+  expect(owner.hasConflictChoice()).toBe(false)
+  owner.dispose()
+})
+
 it('retires only the future-change warning when newer proof precedes an unknown outcome', async () => {
   const pending = deferred<import('../../../../src/gfs/editorOutcome').EditorSaveResult>()
   const read = vi

@@ -84,6 +84,11 @@ type SaveAttempt = {
   invoked: boolean
   acknowledged: boolean
 }
+type UnknownSaveSettlement = Readonly<{
+  attempt: symbol
+  revision: number
+  ifMatch: number
+}>
 type SaveVerification = {
   attempt: SaveAttempt
   deadline: number
@@ -151,6 +156,7 @@ export class EditorEntryReadOwner {
   } | null = null
   private activeSaveValue: SaveAttempt | null = null
   private saveRiskRevision = 0
+  private latestUnknownSave: UnknownSaveSettlement | null = null
   private get activeSave(): SaveAttempt | null {
     return this.activeSaveValue
   }
@@ -208,8 +214,10 @@ export class EditorEntryReadOwner {
   constructor(private readonly deps: EditorEntryReadDependencies) {}
 
   private setDraft(draft: Draft | null): void {
-    if (draft && this.draft && draft.revision !== this.draft.revision)
+    if (draft && this.draft && draft.revision !== this.draft.revision) {
       this.preview.acceptedRevision(draft.revision)
+      this.latestUnknownSave = null
+    }
     const previous = this.draftMetrics
     this.draftMetrics = !draft
       ? null
@@ -884,6 +892,14 @@ export class EditorEntryReadOwner {
     this.highestUncertainIfMatch = next
   }
 
+  private recordUnknownSaveSettlement(attempt: SaveAttempt, snapshot: SaveSnapshot): void {
+    const draft = this.draft
+    this.latestUnknownSave =
+      draft && draft.revision === snapshot.revision
+        ? { attempt: attempt.token, revision: snapshot.revision, ifMatch: snapshot.ifMatch }
+        : null
+  }
+
   private retireUncertainWarning(version: number): void {
     if (this.highestUncertainIfMatch !== null && version > this.highestUncertainIfMatch) {
       this.highestUncertainIfMatch = null
@@ -1123,6 +1139,7 @@ export class EditorEntryReadOwner {
       ifMatch: basis,
       revision: draft.revision,
     })
+    this.latestUnknownSave = null
     if (this.pendingReloadOwner && this.coordinator.isCurrent(this.pendingReloadOwner)) {
       this.supersededReloadOwners.add(this.pendingReloadOwner)
       this.pendingReloadOwner = null
@@ -1169,6 +1186,7 @@ export class EditorEntryReadOwner {
       }
       if (attempt.invoked && !attempt.acknowledged && attempt.snapshot)
         this.noteUncertain(attempt.snapshot.ifMatch)
+      const deadlineSnapshot = attempt.snapshot
       if (this.verification?.attempt === attempt) this.clearVerification(this.verification)
       attempt.snapshot = null
       attempt.delivery.finish = null
@@ -1178,6 +1196,8 @@ export class EditorEntryReadOwner {
         : attempt.invoked
           ? { kind: 'unknown' }
           : { kind: 'no_launch' }
+      if (this.lastSaveResult.kind === 'unknown' && deadlineSnapshot)
+        this.recordUnknownSaveSettlement(attempt, deadlineSnapshot)
       this.changed()
     }
     attempt.timer = setTimeout(
@@ -1324,7 +1344,10 @@ export class EditorEntryReadOwner {
           this.lastSaveResult = { kind: 'unknown' }
         } else this.lastSaveResult = result
       } else {
-        if (result.kind === 'unknown') this.noteUncertain(snapshot.ifMatch)
+        if (result.kind === 'unknown') {
+          this.noteUncertain(snapshot.ifMatch)
+          this.recordUnknownSaveSettlement(attempt, snapshot)
+        }
         if (result.kind === 'conflict') this.rejectedSaveBasis = snapshot.ifMatch
         this.lastSaveResult = result
       }
@@ -1644,6 +1667,31 @@ export class EditorEntryReadOwner {
         this.sourceRestriction = 'incompatible_source'
         this.revokeInput()
         this.preview.presentationLost()
+      }
+      const unknownSave = this.latestUnknownSave
+      if (
+        unknownSave &&
+        previousDraft &&
+        unknownSave.revision === previousDraft.revision &&
+        !this.activeSave &&
+        !this.choices.peek(previousDraft) &&
+        !this.sourceRestriction &&
+        canExpose &&
+        canExposeAfter
+      ) {
+        const reconciled = reconcileVerifiedSave(
+          next,
+          {
+            text: previousDraft.text,
+            codec: previousDraft.base.codec,
+            ifMatch: unknownSave.ifMatch,
+          },
+          observation
+        )
+        if (reconciled.kind === 'reconciled') {
+          next = reconciled.draft
+          this.latestUnknownSave = null
+        }
       }
       const previousObservation = this.draft?.observation
       if (
