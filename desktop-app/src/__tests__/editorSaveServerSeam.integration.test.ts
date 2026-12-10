@@ -1,7 +1,10 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { createHash } from 'node:crypto'
+import { type Server, createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { createRequire } from 'node:module'
+import { resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import { GfsServingHandler, type ServingDeps } from '../../../gfs-controller/src/api/serve.js'
 import { PermissionClient } from '../../../gfs-controller/src/authz/permissionClient.js'
@@ -18,8 +21,11 @@ import { EditorDocumentOwner } from '../../ui/src/lib/editor/documentOwner.js'
 
 afterEach(async () => {
   vi.unstubAllGlobals()
+  await Promise.all([...loopbackServers].map(server => closeLoopback(server)))
   await cleanupNativeCommitTestHarness()
 })
+
+const loopbackServers = new Set<Server>()
 
 class ResponseSink extends Writable {
   statusCode = 0
@@ -49,14 +55,267 @@ class ResponseSink extends Writable {
   }
 }
 
+async function listenOnLoopback(app: Parameters<typeof createServer>[0]): Promise<{
+  server: Server
+  origin: string
+}> {
+  const server = createServer(app)
+  server.listen(0, '127.0.0.1')
+  await new Promise<void>((resolve, reject) => {
+    server.once('listening', resolve)
+    server.once('error', reject)
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('expected loopback TCP server')
+  loopbackServers.add(server)
+  return { server, origin: `http://127.0.0.1:${address.port}` }
+}
+
+async function closeLoopback(server: Server | undefined): Promise<void> {
+  if (!server?.listening) return
+  server.closeAllConnections()
+  await new Promise<void>((resolve, reject) => {
+    server.close(error => {
+      loopbackServers.delete(server)
+      if (error) reject(error)
+      else resolve()
+    })
+  })
+}
+
+function allowRoute(_request: unknown, _response: unknown, next: () => void): void {
+  next()
+}
+
 it('runs explicit editor Saves through the real server permission and conditional-write code with controlled storage', async () => {
   const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
+  const nodeFetch = globalThis.fetch.bind(globalThis)
+  let controlApiOrigin = ''
+  let controlApiServer: Server | undefined
+  let externalRestServer: Server | undefined
+  const relayStatuses: number[] = []
+  const controlApiCalls: Array<{ method: string; path: string; ifMatch: unknown }> = []
+  vi.doMock('../../../external-rest-api/src/authToken.js', () => ({
+    verifyToken: (token: string) =>
+      token === 'fixture-session-token'
+        ? {
+            userId: 'user-1',
+            email: 'user@example.test',
+            teamId: null,
+            role: 'member',
+            exp: 9_999_999_999,
+          }
+        : null,
+  }))
+  vi.doMock('../../../external-rest-api/src/config.js', () => ({
+    config: new Proxy({}, { get: () => 1_000 }),
+  }))
+  vi.doMock('../../../external-rest-api/src/controlApiClient.js', () => {
+    class ControlApiError extends Error {
+      constructor(
+        message: string,
+        readonly status: number,
+        readonly body: unknown,
+        readonly headers: Record<string, string>
+      ) {
+        super(message)
+      }
+    }
+    const controlApiRequest = async (
+      method: string,
+      path: string,
+      options: {
+        userSessionToken?: string
+        query?: Record<string, string | undefined>
+        body?: unknown
+        extraHeaders?: Record<string, string>
+      }
+    ) => {
+      controlApiCalls.push({
+        method,
+        path,
+        ifMatch:
+          typeof options.body === 'object' && options.body !== null
+            ? (options.body as { ifMatch?: unknown }).ifMatch
+            : undefined,
+      })
+      const target = new URL(path, controlApiOrigin)
+      for (const [key, value] of Object.entries(options.query ?? {}))
+        if (value !== undefined) target.searchParams.set(key, value)
+      const body = options.body === undefined ? undefined : JSON.stringify(options.body)
+      const response = await nodeFetch(target, {
+        method,
+        headers: {
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
+          ...(options.userSessionToken ? { 'x-user-session-token': options.userSessionToken } : {}),
+          ...options.extraHeaders,
+        },
+        ...(body === undefined ? {} : { body }),
+      })
+      const text = await response.text()
+      let responseBody: unknown = text
+      try {
+        responseBody = JSON.parse(text)
+      } catch {
+        // Preserve the actual response text for non-JSON error bodies.
+      }
+      if (!response.ok)
+        throw new ControlApiError(
+          `Control API returned ${response.status}`,
+          response.status,
+          responseBody,
+          Object.fromEntries(response.headers.entries())
+        )
+      return responseBody
+    }
+    return {
+      ControlApiError,
+      ControlApiPathError: class ControlApiPathError extends ControlApiError {},
+      controlApiRequest,
+      controlApiStreamRequest: controlApiRequest,
+    }
+  })
+  vi.doMock('../../../control-api/src/config.js', () => ({
+    config: new Proxy(
+      { gfscWriteBaseUrl: 'http://gfsc-write.local', gfscProxyTimeoutMs: 300_000 },
+      { get: (target, key: string | symbol) => Reflect.get(target, key) ?? 1_000 }
+    ),
+  }))
+  vi.doMock('../../../control-api/src/db.js', () => ({
+    pool: { query: async () => ({ rows: [] }) },
+    rateLimitPool: { query: async () => ({ rows: [] }) },
+    withTransaction: async (run: (client: unknown) => unknown) =>
+      run({ query: async () => ({ rows: [] }) }),
+  }))
+  vi.doMock('../../../control-api/src/auth/gfsToken.js', () => ({
+    GFS_DELETE_SCOPE: 'gfs.delete',
+    GFS_READ_SCOPE: 'gfs.read',
+    GFS_WRITE_SCOPE: 'gfs.write',
+    signGfsToken: vi.fn(() => ({ token: 'fixture-gfs-token' })),
+  }))
+  vi.doMock('../../../control-api/src/gfs/externalAuthority.js', () => ({
+    ExternalGfsAuthorityError: class ExternalGfsAuthorityError extends Error {
+      constructor(
+        readonly status: number,
+        readonly code: string
+      ) {
+        super(code)
+      }
+    },
+    attachExternalGfsAuthority: async (request: any, _response: unknown, next: () => void) => {
+      request.gfsAuthority = {
+        kind: 'user-session',
+        desktopUserId: 'user-1',
+        tokenSubject: 'user-1',
+      }
+      next()
+    },
+    attachExternalGfsUserLifecycle: async (
+      _request: unknown,
+      _response: unknown,
+      next: () => void
+    ) => {
+      next()
+    },
+    signCurrentExternalGfsUserToken: async () => ({
+      token: 'fixture-gfs-token',
+      expiresInSeconds: 300,
+    }),
+  }))
+  vi.doMock('../../../control-api/src/middleware/externalSessionAuth.js', () => ({
+    requireValidExternalSessionToken: (request: any, response: any, next: () => void) => {
+      if (request.header('x-user-session-token') !== 'fixture-session-token') {
+        response.status(401).json({ error: 'Unauthorized' })
+        return
+      }
+      const claims = { userId: 'user-1', teamId: null, role: 'member' }
+      request.externalAuth = claims
+      request.externalSessionAuthentication = {
+        status: 'authenticated',
+        claims,
+        authorityContext: { contract: 'v1' },
+      }
+      next()
+    },
+  }))
+  vi.doMock('../../../control-api/src/middleware/externalGfsRateLimit.js', () => ({
+    externalGfsClassRlPerMin: () => 1_000,
+    externalGfsPreResolutionRateLimit: allowRoute,
+    externalGfsResolvedActorBucketKey: () => 'fixture-actor',
+    externalGfsResolvedOperationRateLimit: allowRoute,
+    externalGfsSourceIp: () => '127.0.0.1',
+    externalGfsTokenUserBucketKey: () => 'fixture-user',
+    reportEdgeBackstopDenial: vi.fn(),
+  }))
+  vi.doMock('../../../control-api/src/middleware/rateLimitMiddleware.js', () => ({
+    rateLimitMiddleware: () => allowRoute,
+  }))
+  vi.doMock('../../../control-api/src/middleware/gfsUploadAdmission.js', () => ({
+    createObservedGfsUploadPartBody: vi.fn(),
+    gfsUploadAdmission: allowRoute,
+  }))
+  vi.doMock('../../../control-api/src/gfs/externalGfsRead.js', () => ({
+    mintExternalGfsReadToken: vi.fn(),
+  }))
+  vi.doMock('../../../control-api/src/routes/gfs/grants.js', () => ({
+    GfsGrantError: class GfsGrantError extends Error {},
+    UUID_RE: /^[0-9a-f-]+$/i,
+    driveOf: (value: unknown) => (typeof value === 'string' ? value : 'main'),
+    handleGrantDelete: allowRoute,
+    handleGrantListForCaller: allowRoute,
+    handleGrantWrite: allowRoute,
+    heldPermissions: vi.fn(),
+    resolveCaller: vi.fn(),
+    sendGfsGrantError: vi.fn(),
+  }))
+  vi.doMock('../../../control-api/src/routes/gfs/resources.js', () => ({ handlePatch: allowRoute }))
+  vi.doMock('../../../control-api/src/routes/gfs/shares.js', () => ({
+    handleShareDelete: allowRoute,
+    handleShareListForCaller: allowRoute,
+    handleShareWrite: allowRoute,
+  }))
+  vi.doMock('../../../control-api/src/routes/gfs/token.js', () => ({
+    GFS_DEFAULT_DRIVE: 'main',
+    parseRequestedGfsScopes: () => ['gfs.read', 'gfs.write'],
+  }))
+  vi.doMock('../../../control-api/src/services/directory/index.js', () => ({
+    getUserAgents: async () => [],
+  }))
+  vi.doMock(
+    '../../../control-api/src/services/workflows/workflowAuthorityBindingService.js',
+    () => ({
+      WorkflowAuthorityError: class WorkflowAuthorityError extends Error {},
+      requireWorkflowActionAuthority: allowRoute,
+    })
+  )
+  vi.doMock('../../../control-api/src/middleware/controlUIAuth.js', () => ({
+    requireAuthForControlUI: allowRoute,
+  }))
+  const externalRestRequire = createRequire(
+    resolve(process.cwd(), '../external-rest-api/package.json')
+  )
+  const express: any = externalRestRequire('express')
+  const [{ createExternalGfsRouter }, { createGfsRouter }] = await Promise.all([
+    import('../../../control-api/src/routes/external/gfs.js'),
+    import('../../../external-rest-api/src/routes/gfs.js'),
+  ])
+  const controlApiApp = express()
+  controlApiApp.use(express.json())
+  controlApiApp.use(createExternalGfsRouter())
+  const controlApiListening = await listenOnLoopback(controlApiApp)
+  controlApiServer = controlApiListening.server
+  controlApiOrigin = controlApiListening.origin
+  const externalRestApp = express()
+  externalRestApp.use(express.json())
+  externalRestApp.use('/api/v1', createGfsRouter())
+  const externalRestListening = await listenOnLoopback(externalRestApp)
+  externalRestServer = externalRestListening.server
   const state = service as unknown as {
     sessionToken: string
     me: ReturnType<typeof testSessionMe>
     sandboxUiSessionEpoch: number
   }
-  state.sessionToken = 'fixture-token'
+  state.sessionToken = 'fixture-session-token'
   state.me = testSessionMe({ teamId: 'team-a' })
   const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
   vi.doMock('electron', () => ({
@@ -236,18 +495,28 @@ it('runs explicit editor Saves through the real server permission and conditiona
     'fetch',
     vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
       const actualUrl = new URL(String(url))
-      expect(init?.method).toBe('PUT')
-      expect(actualUrl.pathname).toBe(`/api/v1/me/gfs/resources/${resourceId}/content`)
-      expect(actualUrl.searchParams.get('drive')).toBe('main')
-      conditionalVersions.push(JSON.parse(String(init?.body)).ifMatch)
-      const request = Readable.from([Buffer.from(String(init?.body))]) as unknown as IncomingMessage
-      request.url = `/v1/resources/${resourceId.replaceAll('-', '')}/content`
-      request.method = init?.method ?? 'GET'
-      request.headers = Object.fromEntries(new Headers(init?.headers).entries())
-      const sink = new ResponseSink()
-      expect(await server.tryHandle(request, sink as unknown as ServerResponse)).toBe(true)
-      responses.push(sink.statusCode)
-      const response = new Response(sink.body(), { status: sink.statusCode, headers: sink.headers })
+      if (actualUrl.hostname === 'gfsc-write.local') {
+        expect(init?.method).toBe('PUT')
+        expect(actualUrl.pathname).toBe(`/v1/resources/${resourceId.replaceAll('-', '')}/content`)
+        conditionalVersions.push(JSON.parse(String(init?.body)).ifMatch)
+        const request = Readable.from([
+          Buffer.from(String(init?.body)),
+        ]) as unknown as IncomingMessage
+        request.url = actualUrl.pathname
+        request.method = init?.method ?? 'GET'
+        request.headers = Object.fromEntries(new Headers(init?.headers).entries())
+        const sink = new ResponseSink()
+        expect(await server.tryHandle(request, sink as unknown as ServerResponse)).toBe(true)
+        responses.push(sink.statusCode)
+        return new Response(sink.body(), { status: sink.statusCode, headers: sink.headers })
+      }
+      expect(actualUrl.origin).toBe(restA)
+      const target = new URL(
+        `${actualUrl.pathname}${actualUrl.search}`,
+        externalRestListening.origin
+      )
+      const response = await nodeFetch(target, init)
+      relayStatuses.push(response.status)
       Object.defineProperty(response, 'url', { value: String(url) })
       return response
     })
@@ -362,7 +631,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
       enabled: false,
     })
     expect((await observer.refetch()).data?.held).toEqual(['read', 'write'])
-    expect(affordances).toHaveBeenCalledWith(resourceId, 'fixture-token', 'main')
+    expect(affordances).toHaveBeenCalledWith(resourceId, 'fixture-session-token', 'main')
     expect(deliveries).toBe(1)
     expect(owner.view()).toMatchObject({ kind: 'visible', text: 'base' })
     const editor = owner.attachInput(
@@ -376,7 +645,15 @@ it('runs explicit editor Saves through the real server permission and conditiona
     expect(editor.accept(1, 'rejected replacement')).toBe(false)
     expect(send).not.toHaveBeenCalled()
     expect(owner.startSave({ ...options, intent: 'recovery' })).toBe('started')
-    await vi.waitFor(() => expect(owner.saveResult()).toEqual({ kind: 'refused' }))
+    await vi.waitFor(() => expect(owner.saveResult()).not.toBe('saving'))
+    expect({ result: owner.saveResult(), responses, relayStatuses, controlApiCalls }).toEqual({
+      result: { kind: 'refused' },
+      responses: [403],
+      relayStatuses: [403],
+      controlApiCalls: [
+        { method: 'PUT', path: `/external/gfs/resources/${resourceId}/content`, ifMatch: 0 },
+      ],
+    })
     expect(responses).toEqual([403])
     expect(updates).toBe(0)
     expect(staged).toHaveLength(0)
@@ -410,6 +687,36 @@ it('runs explicit editor Saves through the real server permission and conditiona
     expect(deleted).toHaveLength(1)
     expect(audits.length).toBeGreaterThan(0)
     expect(recoveredEditor.accept(1, 'private later draft')).toBe(true)
+    version = 2
+    persistedText = 'concurrent server draft'
+    expect(owner.startSave(options)).toBe('started')
+    await vi.waitFor(() => expect(owner.saveResult()).toEqual({ kind: 'conflict' }))
+    expect(responses).toEqual([403, 200, 412, 412])
+    expect(conditionalVersions).toEqual([0, 0, 0, 1])
+    expect(relayStatuses).toEqual([403, 200, 412, 412])
+    expect(controlApiCalls).toEqual([
+      {
+        method: 'PUT',
+        path: `/external/gfs/resources/${resourceId}/content`,
+        ifMatch: 0,
+      },
+      {
+        method: 'PUT',
+        path: `/external/gfs/resources/${resourceId}/content`,
+        ifMatch: 0,
+      },
+      {
+        method: 'PUT',
+        path: `/external/gfs/resources/${resourceId}/content`,
+        ifMatch: 0,
+      },
+      {
+        method: 'PUT',
+        path: `/external/gfs/resources/${resourceId}/content`,
+        ifMatch: 1,
+      },
+    ])
+    expect(updates).toBe(1)
     holdNextRead = true
     expect(owner.start()).toBe('started')
     await vi.waitFor(() => expect(heldReadReady).toBe(true))
@@ -426,13 +733,16 @@ it('runs explicit editor Saves through the real server permission and conditiona
     expect((await observer.refetch()).data?.held).toEqual(['read', 'write'])
     expect(owner.view()).toEqual({ kind: 'concealed' })
     expect(read).toHaveBeenCalledTimes(2)
-    expect({ persistedText, version }).toEqual({ persistedText: 'edited', version: 1 })
+    expect({ persistedText, version }).toEqual({
+      persistedText: 'concurrent server draft',
+      version: 2,
+    })
     expect(owner.start()).toBe('started')
     await vi.waitFor(() =>
       expect(owner.view()).toMatchObject({
         text: 'private later draft',
         revision: 2,
-        verifiedFloor: 1,
+        verifiedFloor: 2,
       })
     )
     expect(read).toHaveBeenCalledTimes(3)
@@ -440,5 +750,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
     stopDeliveryCount()
     documentOwner.destroy()
     queryClient.clear()
+    await closeLoopback(externalRestServer)
+    await closeLoopback(controlApiServer)
   }
 })
