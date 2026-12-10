@@ -12,6 +12,7 @@ import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
+import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
@@ -1076,6 +1077,90 @@ describeRealPostgres(
       expect(await identities()).toEqual([])
       expect(await accounts()).toEqual([])
       expect(await unmatched()).toEqual([])
+    })
+
+    it('after the delete of the last channel, a matching email links again and a non-matching one is recorded as unmatched', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await linkMemberUByEmail()
+      await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
+      expect(await identities()).toEqual([
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+      ])
+
+      // channel_deleted does not block the key: the lookup runs and links again.
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
+      expect(slack.usersInfoCalls).toBe(2)
+      expect(await identities()).toEqual([
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: null, active: true },
+      ])
+      expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+        ['channels/slack-a', false],
+        ['channels/slack-a', true],
+      ])
+
+      // Deleted again; the Slack email no longer matches anyone: 404 and an
+      // unmatched row.
+      await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
+      slack.email = 'nobody@example.test'
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+      ).resolves.toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      expect(slack.usersInfoCalls).toBe(3)
+      expect(await unmatched()).toEqual([
+        { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
+      ])
+      expect((await identities()).map(identity => identity.disabled_reason)).toEqual([
+        'channel_deleted',
+        'channel_deleted',
+      ])
+    })
+
+    it('after the delete of the last channel, a key whose history has a user unlink answers 404 without a lookup', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await insertUser(MEMBER_V, MEMBER_V_EMAIL)
+      await linkMemberUByEmail()
+      const [row] = await accounts()
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: MEMBER_U,
+          accountId: row!.id,
+        })
+      ).resolves.toBe(true)
+      const session = await createMediumLinkSession({
+        userId: MEMBER_V,
+        medium: 'slack',
+        providerWorkspaceId: WORKSPACE,
+        communicationChannelRef: `${NS}/slack-a`,
+      })
+      await expect(
+        confirmMediumLinkSessionFromReader({
+          nonce: session.nonce,
+          identity: {
+            medium: 'slack',
+            providerUserId: SENDER,
+            providerWorkspaceId: WORKSPACE,
+            providerChannelId: CONV,
+            communicationChannelRef: `${NS}/slack-a`,
+          },
+        })
+      ).resolves.toMatchObject({ ok: true })
+      await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
+
+      const answer = await resolveThroughRoute([HOST], {
+        providerIdentity: slackIdentity('slack-a'),
+      })
+
+      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      expect(slack.usersInfoCalls).toBe(1)
+      // Witness: the key's history rows read back.
+      expect(await identities()).toEqual([
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'user_unlink', active: false },
+        { user_id: MEMBER_V, origin: 'code', disabled_reason: 'channel_deleted', active: false },
+      ])
     })
 
     it('matches every answer of this run with the shared fixture file', async () => {

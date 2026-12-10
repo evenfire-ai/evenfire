@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import { createInternalWorkflowApprovalReaderRouter } from '../src/routes/internal/workflowApprovalReader.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
@@ -406,6 +407,9 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     return { result, eventResult: event.rows[0]?.result ?? null }
   }
 
+  // The seed is an identity with no account row of its key, a state that the
+  // resolve and the channel delete no longer produce (invariant I1); the test
+  // keeps pinning the matcher and the claim on that input.
   it('a Slack button whose binding has a ref is accepted through the identity, with no account row', async () => {
     const setup = await slackDecisionSetup()
     const { result, eventResult } = await decide({
@@ -477,6 +481,76 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
       expect(refusal.eventResult).toBe('unverified_medium')
     }
     expect(refusals).toHaveLength(4)
+  })
+
+  it("after the delete of the key's last channel, a Slack button on another channel is refused until the key is linked again", async () => {
+    const setup = await slackDecisionSetup()
+    // The key's only active row is on the other channel (A); the approvals
+    // are bound to the channel the user can access (B).
+    await createRow({
+      userId: setup.userId,
+      medium: 'slack',
+      workspaceId: setup.s.workspaceId,
+      accountId: 'U-CLICK',
+      channelId: setup.s.channelId,
+      ref: setup.s.otherRef,
+    })
+    const secondApproval = await createApproval({
+      hostRef: setup.s.hostRef,
+      audience: { userId: setup.userId },
+      binding: {
+        medium: 'slack',
+        providerChannelId: setup.s.channelId,
+        providerWorkspaceId: setup.s.workspaceId,
+        communicationChannelRef: setup.s.ref,
+      },
+    })
+
+    // Witness: the first approval is accepted through the identity.
+    await expect(
+      decide({ ...setup, alias: aliasFor(setup.s.ref), gateway: setup.cluster.gateway })
+    ).resolves.toMatchObject({ result: { ok: true } })
+
+    await expect(disableCommunicationChannelAccounts(setup.s.otherRef)).resolves.toBe(1)
+    const identity = await pool.query(
+      `SELECT disabled_reason FROM external_channel_identities WHERE id = $1`,
+      [setup.identityId]
+    )
+    expect(identity.rows).toEqual([{ disabled_reason: 'channel_deleted' }])
+
+    const refused = await decide({
+      ...setup,
+      approvalRequestId: secondApproval,
+      alias: aliasFor(setup.s.ref),
+      gateway: setup.cluster.gateway,
+    })
+    expect(refused).toEqual({
+      result: { ok: false, status: 403, error: 'medium_identity_not_verified' },
+      eventResult: 'unverified_medium',
+    })
+
+    // A new link of the key: an identity and an active row again.
+    await createIdentity({
+      userId: setup.userId,
+      workspaceId: setup.s.workspaceId,
+      accountId: 'U-CLICK',
+    })
+    await createRow({
+      userId: setup.userId,
+      medium: 'slack',
+      workspaceId: setup.s.workspaceId,
+      accountId: 'U-CLICK',
+      channelId: setup.s.channelId,
+      ref: setup.s.otherRef,
+    })
+    await expect(
+      decide({
+        ...setup,
+        approvalRequestId: secondApproval,
+        alias: aliasFor(setup.s.ref),
+        gateway: setup.cluster.gateway,
+      })
+    ).resolves.toMatchObject({ result: { ok: true } })
   })
 
   it('a Slack button whose binding has no ref keeps the base row check: refused without a row, accepted with one', async () => {
@@ -660,6 +734,9 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     return rows.map(row => row.ref)
   }
 
+  // The seed is an identity with no account row of its key, a state that the
+  // resolve and the channel delete no longer produce (invariant I1); the test
+  // keeps pinning the matcher and the claim on that input.
   it('a Slack button whose binding has a ref is approvable and accepted through the reader and decision routes, with no account row', async () => {
     const setup = await slackDecisionSetup()
     const app = decisionRoutesApp(setup.cluster.gateway)

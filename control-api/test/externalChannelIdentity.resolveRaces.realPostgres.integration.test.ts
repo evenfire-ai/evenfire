@@ -9,6 +9,7 @@ import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { disableVerifiedMediumAccount } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
@@ -418,6 +419,62 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return rows.map(row => row.pid)
   }
 
+  /** Backend pids of this database waiting for any lock (relation, row or transaction). */
+  async function lockWaitingBackends(): Promise<number[]> {
+    const { rows } = await pool.query<{ pid: number }>(
+      `SELECT pid FROM pg_stat_activity
+        WHERE datname = current_database() AND wait_event_type = 'Lock'
+        ORDER BY pid`
+    )
+    return rows.map(row => row.pid)
+  }
+
+  async function seedIdentity(userId: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO external_channel_identities
+         (user_id, medium, provider_scope_id, provider_account_id, origin)
+       VALUES ($1, 'slack', $2, $3, 'email')`,
+      [userId, WORKSPACE, SENDER]
+    )
+  }
+
+  async function seedRow(userId: string, ref: string, conv: string): Promise<void> {
+    await pool.query(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       VALUES ($1, 'slack', $2, $3, $4, $5, now())`,
+      [userId, SENDER, WORKSPACE, conv, ref]
+    )
+  }
+
+  /**
+   * I1: no active Slack identity without an active Slack row of its key. I2
+   * (part): no active Slack row without an active identity of its key.
+   */
+  async function identityRowViolations(): Promise<string[]> {
+    const violations: string[] = []
+    const i1 = await pool.query(
+      `SELECT eci.id FROM external_channel_identities eci
+        WHERE eci.medium = 'slack' AND eci.disabled_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM workflow_approval_medium_accounts w
+             WHERE w.medium = 'slack' AND w.provider_workspace_id = eci.provider_scope_id
+               AND w.provider_user_id = eci.provider_account_id AND w.disabled_at IS NULL)`
+    )
+    if ((i1.rowCount ?? 0) > 0) violations.push('I1: active identity without an active row')
+    const i2 = await pool.query(
+      `SELECT w.id FROM workflow_approval_medium_accounts w
+        WHERE w.medium = 'slack' AND w.disabled_at IS NULL
+          AND NOT EXISTS (
+            SELECT 1 FROM external_channel_identities eci
+             WHERE eci.medium = 'slack' AND eci.provider_scope_id = w.provider_workspace_id
+               AND eci.provider_account_id = w.provider_user_id AND eci.disabled_at IS NULL)`
+    )
+    if ((i2.rowCount ?? 0) > 0) violations.push('I2: active row without an active identity')
+    return violations
+  }
+
   /**
    * Starts every resolve at once, parks their `users.info` calls until all
    * arrived, then lets them write together: the written table is locked on a
@@ -738,5 +795,140 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(1)
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
+  })
+
+  it("two concurrent deletes of the channels holding the key's only rows disable the identity", async () => {
+    const ana = await insertUser('ana@example.test')
+    await seedIdentity(ana)
+    await seedRow(ana, `${NS}/slack-a`, CONV)
+    await seedRow(ana, `${NS}/slack-b`, CONV2)
+
+    // Both deletes park at the unmatched-row DELETE, after their row UPDATE
+    // and before the identity statements.
+    const lock = await lockTable('external_channel_unmatched_senders')
+    const deletes = [
+      disableCommunicationChannelAccounts(`${NS}/slack-a`),
+      disableCommunicationChannelAccounts(`${NS}/slack-b`),
+    ]
+    const settled = Promise.allSettled(deletes)
+    try {
+      await waitFor(
+        async () => (await lockWaiters('external_channel_unmatched_senders')).length === 2,
+        'both deletes past their row update'
+      )
+      await lock.commit()
+      await expect(Promise.all(deletes)).resolves.toEqual([1, 1])
+    } finally {
+      await lock.rollback()
+      await settled
+    }
+
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+    ])
+    expect((await accounts()).map(row => row.active)).toEqual([false, false])
+    expect(await identityRowViolations()).toEqual([])
+  })
+
+  it('a projection holding the identity while channel A is deleted commits its row and the identity stays', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    await seedIdentity(ana)
+    await seedRow(ana, `${NS}/slack-a`, CONV)
+
+    // An uncommitted copy of the row the projection writes makes its insert
+    // wait while it holds the identity FOR SHARE.
+    const blocker: PoolClient = await pool.connect()
+    let open = true
+    const endBlocker = async () => {
+      if (!open) return
+      open = false
+      try {
+        await blocker.query('ROLLBACK')
+      } finally {
+        blocker.release()
+      }
+    }
+    await blocker.query('BEGIN')
+    await blocker.query(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at, projected)
+       VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)`,
+      [ana, SENDER, WORKSPACE, CONV2, `${NS}/slack-b`]
+    )
+    const message = resolve('slack-b', { conv: CONV2 })
+    const deletion = (async () => {
+      await waitFor(
+        async () => (await lockWaitingBackends()).length === 1,
+        'projection insert waiting'
+      )
+      return disableCommunicationChannelAccounts(`${NS}/slack-a`)
+    })()
+    const settled = Promise.allSettled([message, deletion])
+    try {
+      await waitFor(
+        async () => (await lockWaitingBackends()).length === 2,
+        'delete waiting on the identity the projection holds'
+      )
+      await endBlocker()
+      await expect(message).resolves.toEqual(resolved(ana))
+      await expect(deletion).resolves.toBe(1)
+    } finally {
+      await endBlocker()
+      await settled
+    }
+
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect(
+      (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+    ).toEqual([
+      ['channels/slack-a', false, false],
+      ['channels/slack-b', true, true],
+    ])
+    expect(await identityRowViolations()).toEqual([])
+  })
+
+  it('a projection that waits on the identity a channel delete holds writes nothing and answers 404', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    await seedIdentity(ana)
+    await seedRow(ana, `${NS}/slack-a`, CONV)
+
+    // The delete parks at its identity UPDATE, holding the identity FOR UPDATE.
+    const lock = await lockTable('external_channel_identities')
+    const deletion = disableCommunicationChannelAccounts(`${NS}/slack-a`)
+    let message: Promise<RouteResult> | null = null
+    const settled = Promise.allSettled([deletion])
+    try {
+      await waitFor(
+        async () => (await lockWaiters('external_channel_identities')).length === 1,
+        'delete waiting at its identity update'
+      )
+      message = resolve('slack-b', { conv: CONV2 })
+      await waitFor(
+        async () => (await lockWaitingBackends()).length === 2,
+        'projection waiting on the identity'
+      )
+      await lock.commit()
+      await expect(deletion).resolves.toBe(1)
+      await expect(message).resolves.toEqual(NOT_FOUND)
+    } finally {
+      await lock.rollback()
+      await settled
+      if (message) await Promise.allSettled([message])
+    }
+
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+    ])
+    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+      ['channels/slack-a', false],
+    ])
+    expect(await identityRowViolations()).toEqual([])
   })
 })

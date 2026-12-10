@@ -414,6 +414,13 @@ the link for every conversation of that Slack workspace. Retiring the user
 ends their links as well. Email linking does not link a removed Slack account
 again; the person can link it again with a code.
 
+Deleting the last communication channel that holds a link's conversations
+ends the link. Until the person is linked again, approval buttons pressed from
+that Slack account are refused and Slack approval notifications for that link
+are not delivered. The next message from the account links it again by email,
+unless the link was removed before; then the person links it again with a
+code.
+
 For each Slack app:
 
 1. Add `users:read.email`: re-apply the manifest from the channel's edit page,

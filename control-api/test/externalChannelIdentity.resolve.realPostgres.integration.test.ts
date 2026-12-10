@@ -1061,7 +1061,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('deleting channel A disables its rows, clears pointers and its unmatched rows; B and identities stay', async () => {
+  it('deleting channel A disables its rows, clears pointers and its unmatched rows; B and the identity it keeps active stay', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -1102,6 +1102,70 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       { user_id: ana, origin: 'email', disabled_reason: null, active: true },
     ])
     await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(0)
+
+    // A channel holding only Telegram and Teams rows: its rows are disabled
+    // and no identity is written or disabled.
+    await pool.query(
+      `INSERT INTO workflow_approval_medium_accounts
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+          communication_channel_ref, verified_at)
+       VALUES ($1, 'telegram', 'tg-chat-fixture', NULL, 'tg-chat-fixture', 'channels/other-c', now()),
+              ($1, 'teams', 'aad-fixture', 'tenant-fixture', 'teams-conv-fixture', 'channels/other-c', now())`,
+      [ana]
+    )
+    await expect(disableCommunicationChannelAccounts('channels/other-c')).resolves.toBe(2)
+    expect(
+      (await accounts())
+        .filter(row => row.communication_channel_ref === 'channels/other-c')
+        .map(row => row.active)
+    ).toEqual([false, false])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+  })
+
+  it("deleting the channel that holds the key's only active rows disables the identity with channel_deleted", async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+
+    await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(1)
+
+    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+      ['channels/slack-a', false],
+    ])
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+    ])
+  })
+
+  it('a code confirm after channel_deleted inserts a new code identity; the channel_deleted row stays disabled', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+    ])
+
+    expect(await codeLink(ana, 'slack-b')).toMatchObject({ ok: true })
+
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
+    expect(
+      (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+    ).toEqual([
+      ['channels/slack-a', true, false],
+      ['channels/slack-b', false, true],
+    ])
   })
 
   it('retiring a user disables its identity and every row of the key', async () => {

@@ -7,6 +7,7 @@ import request from 'supertest'
 import { type DbClient, initDb } from '../src/db.js'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
+import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
 import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
 import {
   enqueueApprovalRequestedNotification,
@@ -393,6 +394,9 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     }
   }
 
+  // The seed is an identity with no account row of its key, a state that the
+  // resolve and the channel delete no longer produce (invariant I1); the test
+  // keeps pinning the matcher and the claim on that input.
   it('each event type is claimed once by the binding ref through an email identity with no account row in the origin', async () => {
     const s = scenario()
     const userId = await createUser()
@@ -765,6 +769,121 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     })
     // The acked delivery is not re-posted; the failed one is retried.
     expect(reclaimed.map(row => row.id)).toEqual([failed])
+  })
+
+  it("after the delete of the key's last channel, ack and fail answer 404 and the delivery is not claimed until the key is linked again", async () => {
+    const s = scenario()
+    const userId = await createUser()
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-S27' })
+    // The key's only active row is on the other channel.
+    await createAccountRow({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-S27',
+      channelId: s.channelId,
+      ref: s.otherRef,
+    })
+    const binding: Binding = {
+      medium: 'slack',
+      providerChannelId: s.channelId,
+      providerWorkspaceId: s.workspaceId,
+      communicationChannelRef: s.ref,
+    }
+    const acked = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const failed = await requestedDelivery({ hostRef: s.hostRef, audience: { userId }, binding })
+    const token = controlToken(s.hostRef)
+    const app = routeApp(await gatewayWithChannel(s.ref, s.hostRef))
+
+    const claimedResponse = await request(app)
+      .get('/workflow-approval-notifications/deliveries')
+      .query({
+        medium: 'slack',
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      })
+      .set('Authorization', `Bearer ${token}`)
+    expect(claimedResponse.status).toBe(200)
+    const claimed = claimedResponse.body.deliveries as Array<{
+      id: string
+      medium: string
+      providerUserId: string
+      providerChannelId: string
+      providerWorkspaceId: string
+    }>
+    expect(claimed.map(row => row.id).sort()).toEqual([acked, failed].sort())
+    const byId = new Map(claimed.map(row => [row.id, row]))
+    const fields = (id: string) => {
+      const row = byId.get(id)!
+      return {
+        medium: row.medium,
+        providerUserId: row.providerUserId,
+        providerChannelId: row.providerChannelId,
+        providerWorkspaceId: row.providerWorkspaceId,
+      }
+    }
+
+    await expect(disableCommunicationChannelAccounts(s.otherRef)).resolves.toBe(1)
+
+    const ack = await request(app)
+      .post(`/workflow-approval-notifications/deliveries/${acked}/ack`)
+      .send(fields(acked))
+      .set('Authorization', `Bearer ${token}`)
+    const fail = await request(app)
+      .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
+      .send({ ...fields(failed), error: 'slack_post_failed' })
+      .set('Authorization', `Bearer ${token}`)
+    expect(ack.status).toBe(404)
+    expect(fail.status).toBe(404)
+
+    // A control user with an active identity and row on the polled channel.
+    const controlUser = await createUser()
+    await createIdentity({
+      userId: controlUser,
+      workspaceId: s.workspaceId,
+      accountId: 'U-S27-CTRL',
+    })
+    await createAccountRow({
+      userId: controlUser,
+      workspaceId: s.workspaceId,
+      accountId: 'U-S27-CTRL',
+      channelId: `${s.channelId}-CTRL`,
+      ref: s.ref,
+    })
+    const control = await requestedDelivery({
+      hostRef: s.hostRef,
+      audience: { userId: controlUser },
+      binding,
+    })
+    await pool.query(
+      `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const whileUnlinked = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+    })
+    expect(whileUnlinked.map(row => row.id)).toEqual([control])
+
+    // A new link of the key: an identity and an active row again.
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-S27' })
+    await createAccountRow({
+      userId,
+      workspaceId: s.workspaceId,
+      accountId: 'U-S27',
+      channelId: s.channelId,
+      ref: s.otherRef,
+    })
+    await pool.query(
+      `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const relinked = await claimSlack({
+      ref: s.ref,
+      workspaceId: s.workspaceId,
+      hostRef: s.hostRef,
+    })
+    expect(relinked.map(row => row.id).sort()).toEqual([acked, failed].sort())
   })
 
   // The same test runs on the base SHA and on the change; Teams keeps the

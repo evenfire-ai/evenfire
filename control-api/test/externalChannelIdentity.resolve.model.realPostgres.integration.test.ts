@@ -111,7 +111,7 @@ const QUIESCE_TIMEOUT_MS = 20_000
 type Key = 's1' | 's2'
 type Bot = 'A' | 'B'
 type Gate = 'start' | 'G' | 'L' | 'P'
-type DisableReason = 'user_unlink' | 'admin_removal' | 'retire'
+type DisableReason = 'user_unlink' | 'admin_removal' | 'retire' | 'channel_deleted'
 type Outcome = { ok: true; userId: string } | { ok: false; status: number; error: string }
 
 const PROVIDER_USER: Record<Key, string> = { s1: 'U0MODELONE', s2: 'U0MODELTWO' }
@@ -430,8 +430,23 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
     case 'deleteChannel': {
       if (!m.channels.has(cmd.bot)) return { applies: false }
       m.channels.delete(cmd.bot)
-      for (const row of m.accounts) if (row.bot === cmd.bot && row.active) row.active = false
+      const keys = new Set<Key>()
+      for (const row of m.accounts) {
+        if (row.bot === cmd.bot && row.active) {
+          row.active = false
+          keys.add(row.key)
+        }
+      }
       m.unmatched = m.unmatched.filter(row => row.bot !== cmd.bot)
+      // A key left with no active row loses its active identity (I1).
+      for (const key of keys) {
+        if (m.accounts.some(row => row.key === key && row.active)) continue
+        const identity = activeIdentity(m, key)
+        if (identity) {
+          identity.active = false
+          identity.reason = 'channel_deleted'
+        }
+      }
       return { applies: true, expected: null }
     }
     case 'recreateChannel': {
@@ -951,7 +966,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   // Safety at rest: one active identity per key; no active row of a key bound
   // to another user than the key's active identity; no active row without an
   // active identity of its key; no active identity of a missing or non-active
-  // user.
+  // user (I2); no active Slack identity without an active Slack row of its key
+  // (I1).
   async function identityInvariantViolations(): Promise<string[]> {
     const checks: Array<[string, string]> = [
       [
@@ -981,6 +997,15 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         `SELECT eci.id FROM external_channel_identities eci
            LEFT JOIN users u ON u.id = eci.user_id
           WHERE eci.disabled_at IS NULL AND (u.id IS NULL OR u.lifecycle_state <> 'active')`,
+      ],
+      [
+        'active Slack identity without an active Slack row of its key',
+        `SELECT eci.id FROM external_channel_identities eci
+          WHERE eci.medium = 'slack' AND eci.disabled_at IS NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM workflow_approval_medium_accounts w
+               WHERE w.medium = 'slack' AND w.provider_workspace_id = eci.provider_scope_id
+                 AND w.provider_user_id = eci.provider_account_id AND w.disabled_at IS NULL)`,
       ],
     ]
     const violations: string[] = []

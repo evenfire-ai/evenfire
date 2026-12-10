@@ -936,6 +936,10 @@ adds migrations `0163_external_channel_identities` and
 `0164_delivery_claimed_medium`, and gives each communication channel in a
 conversation its own agent session. Follow this order.
 
+After the upgrade, deleting the last communication channel that holds a
+Slack link's conversations ends that link: see
+[Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking).
+
 Before you upgrade:
 
 1. Add the `users:read.email` bot scope to every Slack app that serves a
