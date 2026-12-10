@@ -178,11 +178,70 @@ wait_for_object() {
   done
 }
 
+# Prints the resourceNames of every rule of Role <reader> whose resources
+# include secrets, sorted by Python, one per line.
+role_secret_names() {
+  kc -n "$CHANNELS_NS" get role "$1" -o json | python3 -I -c '
+import json, sys
+names = []
+for rule in json.load(sys.stdin).get("rules") or []:
+    if "secrets" in (rule.get("resources") or []):
+        names.extend(rule.get("resourceNames") or [])
+print("\n".join(sorted(names)))
+'
+}
+
+# Waits until Role <reader> grants exactly the given Secret names. HCC can
+# create the Role from a snapshot taken before the CommunicationChannels
+# arrive (no secrets rule); the grant follows in a later reconcile.
+wait_role_grants() {
+  local reader="$1" deadline=$((SECONDS + TIMEOUT)) expected observed
+  shift
+  expected="$(python3 -I -c 'import sys; print("\n".join(sorted(sys.argv[1:])))' "$@")"
+  while :; do
+    observed="$(role_secret_names "$reader")"
+    [ "$observed" != "$expected" ] || return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "  FAIL - Role ${CHANNELS_NS}/${reader} secrets grant: want [$(printf '%s' "$expected" | tr '\n' ' ')], got [$(printf '%s' "$observed" | tr '\n' ' ')] after ${TIMEOUT}s" >&2
+      kc -n "$CHANNELS_NS" get role "$reader" -o yaml >&2
+      exit 1
+    fi
+    sleep 3
+  done
+}
+
+# Waits until Deployment <reader> asks for one replica. A Deployment HCC wrote
+# from a snapshot with no CommunicationChannels has replicas 0, and
+# `rollout status` reports a 0-replica Deployment as rolled out.
+wait_deployment_desired() {
+  local reader="$1" deadline=$((SECONDS + TIMEOUT)) replicas
+  while :; do
+    replicas="$(kc -n "$CHANNELS_NS" get deployment "$reader" -o jsonpath='{.spec.replicas}')"
+    [ "$replicas" != 1 ] || return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "  FAIL - Deployment ${CHANNELS_NS}/${reader} spec.replicas: want 1, got '${replicas}' after ${TIMEOUT}s" >&2
+      kc -n "$CHANNELS_NS" get deployment "$reader" -o wide >&2
+      exit 1
+    fi
+    sleep 3
+  done
+}
+
 for reader in "$READER_A" "$READER_B"; do
   wait_for_object serviceaccount "$reader"
   wait_for_object role "$reader"
   wait_for_object rolebinding "$reader"
   wait_for_object deployment "$reader"
+done
+
+# Existence is not enough: wait for the state HCC writes once it has seen the
+# CommunicationChannels. Exact equality is also the liveness witness for the
+# `no` verdicts below: the Role was written for the final channel inventory
+# before a denial is read.
+wait_role_grants "$READER_A" "$SECRET_A" "$SECRET_A_MISSING"
+wait_role_grants "$READER_B" "$SECRET_B"
+for reader in "$READER_A" "$READER_B"; do
+  wait_deployment_desired "$reader"
 done
 
 # Liveness witness: both reader Deployments run before any verdict is read.
