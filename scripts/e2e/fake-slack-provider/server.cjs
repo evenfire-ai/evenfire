@@ -251,6 +251,7 @@ async function replay(fixture, appsConfig, runEpoch, post = postSigned) {
     scenarios: fixture.scenarios.map(scenario => ({
       name: scenario.name,
       expectProviderEvents: scenario.expectProviderEvents,
+      expectAcceptDuplicates: scenario.expectAcceptDuplicates,
     })),
     deliveries,
   }

@@ -6,7 +6,10 @@
 # message reaches:
 #   - the reader's HTTP answer to every delivery (recorded by the fake pod);
 #   - channel-reader's `Provider Event:` and `Duplicate provider message
-#     ignored` lines for this run's event ids, read with the literal context.
+#     ignored` lines for this run's event ids, read with the literal context:
+#     each scenario's `accepted:` duplicate lines (a twin hand-off of a message
+#     channel-reader already accepted) match its expectAcceptDuplicates, and a
+#     `provider:` duplicate line is red.
 # The lane sets up no pending approval and asserts nothing about channel-reader's
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
