@@ -2144,7 +2144,11 @@ async function awaitOutbox(real: Real, agent: string, chatId: string) {
  * its local write, in every team's catalog that lists it. A session the
  * catalog no longer lists (hidden, deleted) has nothing to raise.
  */
-function catchUpOutbox(real: Real) {
+function catchUpOutbox(real: Real, by: 'command' | 'finalHead') {
+  // Only the command's catch-ups reach the hole: the final head's always run.
+  if (by === 'command' && real.outboxPending.size > 0) {
+    count('outbox catch-ups', real.outboxPending.size)
+  }
   for (const [key, at] of real.outboxPending) {
     const [agent, chatId] = key.split(':') as [string, string]
     const row = serverRow(real, agent, chatId)
@@ -2152,7 +2156,6 @@ function catchUpOutbox(real: Real) {
       replaceRow(real, row, { ...row, lastActivityAt: at })
     }
   }
-  if (real.outboxPending.size > 0) count('outbox catch-ups', real.outboxPending.size)
   real.outboxPending.clear()
 }
 
@@ -2161,7 +2164,7 @@ class OutboxCatchUp extends Step {
     return 'outboxCatchUp'
   }
   async apply(real: Real) {
-    catchUpOutbox(real)
+    catchUpOutbox(real, 'command')
   }
 }
 
@@ -2441,7 +2444,7 @@ class FinalHead extends Step {
 async function finalHead(real: Real) {
   clearFaults(real)
   // The outbox catches up in the end: no local write stays unjudged.
-  catchUpOutbox(real)
+  catchUpOutbox(real, 'finalHead')
   await drain(real)
   real.clock.offset += PAST_EVERY_WINDOW_MS
   const activeAtHead = activeKey(real)
