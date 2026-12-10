@@ -1304,14 +1304,7 @@ export function useChatListController({
       }
       await attemptRenameRpc(entry)
     },
-    [
-      authUserKey,
-      chatStore,
-      applyLocalTitleOnly,
-      attemptRenameRpc,
-      settlePendingRename,
-      catalogTitleRenameState,
-    ]
+    [chatStore, applyLocalTitleOnly, attemptRenameRpc, settlePendingRename, catalogTitleRenameState]
   )
 
   const handleRenameChat = useCallback(
