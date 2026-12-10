@@ -115,7 +115,7 @@ function manualMessage(parts: { already: boolean; skip: string }): string {
     `Manual is saved.${parts.already ? ' It was already Manual.' : ''} Running chats apply it at their next tool call. ` +
     `Still running without a card: tools set to Skip (${parts.skip}); ` +
     'tools that never ask (listed below); ' +
-    "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec and http_request, in chats that were already in Manual (a shell approval also covers git_read); cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule). " +
+    "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec, http_request and git_read, in chats that were already in Manual (a shell approval also covers git_read); cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule). " +
     'This has no effect if your platform team turned approvals off for the cluster.'
   )
 }

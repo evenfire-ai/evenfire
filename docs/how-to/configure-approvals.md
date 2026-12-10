@@ -532,8 +532,8 @@ without a card:
 - tools set to Skip, and tools that never ask (the page lists them);
 - approvals chats already gave: "Always allow" for every tool except shell, in
   every chat; "Always allow" for shell and approvals for the rest of a task on
-  `shell_exec` and `http_request`, in chats that were already in Manual (a
-  shell approval also covers `git_read`);
+  `shell_exec`, `http_request` and `git_read`, in chats that were already in
+  Manual (a shell approval also covers `git_read`);
   `cron_manage` approvals, in every chat;
 - scheduled tasks (on stateless agents they still ask before creating or
   enabling another schedule).
