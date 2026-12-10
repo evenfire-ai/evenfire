@@ -60,8 +60,16 @@ interface World {
   generation: number
   /** Index reads the engine must issue for scope entries and list changes. */
   triggeredReads: number
-  /** Writes main rejected; each can end at most one batch that reads the disk again. */
+  /**
+   * Writes main rejected that settled in the session that issued them; each
+   * can end at most one batch that reads the disk again.
+   */
   rejectedWrites: number
+  /**
+   * Rejected writes not answered yet. A scope change takes them out of the
+   * budget: they settle for a mask that is gone and must read nothing.
+   */
+  rejectedInFlight: Set<object>
   /** Writes of a chat not answered yet. */
   inFlight: Map<string, number>
   /**
@@ -103,7 +111,11 @@ function scheduledWrite(
   const key = keyOf(chat)
   // The model applies writes in emission order, which is main's order per agent.
   applyWrite(world, chat, kind === 'mark', outcome)
-  if (outcome !== 'ok') world.rejectedWrites += 1
+  const rejection = outcome === 'ok' ? null : {}
+  if (rejection) {
+    world.rejectedWrites += 1
+    world.rejectedInFlight.add(rejection)
+  }
   // A write rejected before writing does not wait in main's queue.
   if (outcome !== 'before-write') world.excused.delete(key)
   world.inFlight.set(key, (world.inFlight.get(key) ?? 0) + 1)
@@ -116,7 +128,10 @@ function scheduledWrite(
     outcome,
     world.scheduler.schedule(Promise.resolve(), `${kind} ${key} ${outcome}`)
   )
-  const settled = () => world.inFlight.set(key, world.inFlight.get(key)! - 1)
+  const settled = () => {
+    world.inFlight.set(key, world.inFlight.get(key)! - 1)
+    if (rejection) world.rejectedInFlight.delete(rejection)
+  }
   write.then(settled, settled)
   return write
 }
@@ -254,6 +269,8 @@ class Scope implements fc.AsyncCommand<Model, World> {
   async run(_model: Model, world: World) {
     const { h } = world
     for (const [key, count] of world.inFlight) if (count > 0) world.excused.add(key)
+    world.rejectedWrites -= world.rejectedInFlight.size
+    world.rejectedInFlight.clear()
     h.feeds.leaveScope()
     world.generation += 1
     h.feeds.enterScope({ generation: world.generation, scope: 'scope-a', sameUser: true })
@@ -395,6 +412,7 @@ async function runOracle(
     generation: 1,
     triggeredReads: 2,
     rejectedWrites: 0,
+    rejectedInFlight: new Set(),
     inFlight: new Map(),
     excused: new Set(),
   }
@@ -444,6 +462,16 @@ it("a read begun once the previous session's refused mark settled brings the dis
       new FacadeRead(X),
       new Step(20),
     ],
+    0
+  )
+})
+
+it('a mark of the previous session refused after the sign-in reads nothing in the new one', async () => {
+  const scheduler = fc.sample(fc.scheduler(), { seed: 3415, numRuns: 1 })[0]!
+  await runOracle(
+    scheduler,
+    [false, false, false],
+    [new Terminal(CHATS[0], 'before-write'), new Scope(), new Step(20)],
     0
   )
 })
