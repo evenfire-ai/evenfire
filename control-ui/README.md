@@ -60,7 +60,7 @@ Routes not in the sidebar: `/users-and-teams/admins/new` (invite a control admin
 
 ## Ports
 
-- `3000` — Next.js HTTP server (`npm run start` binds `-p 3000`; the in-cluster Service exposes the same port).
+- `3000` — Next.js HTTP server (the Docker `CMD` runs `next start -p 3000` with `node`; the in-cluster Service exposes the same port).
 
 ## Local Development
 

@@ -58,8 +58,11 @@ five steps live together.
    `shell_exec` or `http_request` to Skip). A manifest-managed agent shows a
    banner. How it saves and what the off switch does not stop:
    [Option C](../how-to/configure-approvals.md#option-c--the-control-ui).
-   MCP tools always require approval;
-   native tools carry per-tool overrides, and the safe default per native tool
+   MCP tools require approval in `manual` and `auto` sessions and run without a
+   card at `allow_all`. A native tool set to Required adds no approval step to a
+   Telegram, Slack or Teams session at `allow_all`, the mode those sessions run
+   at unless the Host ceiling or the channel cap is lower. Native tools carry
+   per-tool overrides, and the safe default per native tool
    is baked into `mcp-host`. Of the always-on native tools the
    editor lists, only `http_request` and `shell_exec` default to Required and
    the rest to Skip; conditionally-registered tools carry their own defaults

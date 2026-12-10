@@ -34,21 +34,48 @@ How a tool call is decided:
    `no_decision` and the call follows the normal path.
 4. The result is applied:
    - `deny` returns `Blocked by guardrail policy (<reason>)` to the model.
-   - `ask` suspends the call for approval.
+   - `ask` suspends the call for approval. In a Telegram, Slack or Teams
+     session at allow-all the call is refused instead (see below).
    - `allow` and `no_decision` go on to the normal [approval gate](configure-approvals.md).
 
 Because of step 3, adding a single `deny` rule turns **every other** tool
 call into an `ask`. Pair specific rules with a catch-all `allow` per
 provenance (see the example below).
 
+### `file_read` rules cover `json_transform` file reads
+
+`json_transform` can read a workspace JSON file through its `file` input.
+When it does, the call also gets the decision your rules give
+`file_read {path: <file>}`, and the stricter of the two decisions applies. A
+`deny` on `file_read` under `secrets` therefore also blocks
+`json_transform {file: "secrets/a.json"}`. On a Host whose rules allow only
+some `file_read` paths, a file outside them gets `ask` (`unmatched_ask`),
+exactly as `file_read` would. A `json_transform` call with `input` instead of
+`file` reads no file, so `file_read` rules do not apply to it.
+
+Hooks are not called for that extra check. A `preToolUse` hook receives the
+real call, named `json_transform`, so a hook that polices file reads must
+handle `json_transform` too.
+
+**Before you upgrade:** if a `preToolUse` hook enforces your file-read policy by
+matching `file_read`, it does not see `json_transform {file}` reads. Extend the
+hook to `json_transform` calls that carry a `file` argument, or express the
+policy as `file_read` rules, which cover those reads.
+
 ### How `ask` interacts with approvals
 
 - In an **interactive** run, a guardrail `ask` creates a pending approval
   scoped to that exact invocation. Its description reads
-  `Guardrail requires approval (<reason>)`. You approve it on the usual
-  surfaces. Once it is approved, the call runs without a second prompt from
-  `spec.approval`. The card shows in every approval mode, including auto and
-  allow-all, and offers no Always option.
+  `Guardrail requires approval (<reason>)`. When the ask comes from the
+  `file_read` rules for a file the call reads (`json_transform {file}`), it
+  adds `: file_read rules apply to the files this call reads`. You approve it
+  on the usual surfaces. Once it is approved, the call runs without a second
+  prompt from `spec.approval`. The card offers no Always option and shows in
+  auto and allow-all too, except in a Telegram, Slack or Teams session at
+  allow-all. Those sessions have no approval step, so there the call is
+  refused: the tool does not run, and the model gets `Blocked by guardrail
+  policy (<reason>): "<tool>" needs an approval and this channel has no
+  approval step.`
 - Tasks started by a person's message (Desktop App chat or a messaging
   channel; task source `channel`) are interactive. `cron` and `internal`
   tasks are **unattended**. In an unattended run an `ask` becomes
@@ -357,6 +384,7 @@ guardrail policy` result or a pending approval. The
 | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.guardrails` vanishes after apply                                            | The CRD is older than the field and pruned it. Apply `charts/clerum-crds` first, then re-apply the Host.                                                                                                                        |
 | Every tool call now asks for approval                                             | Rules exist and nothing matched (`unmatched_ask`). Add catch-all `allow` rules per provenance.                                                                                                                                  |
+| In a Telegram, Slack or Teams session at `allow_all`, every tool call that no rule matches is refused with `Blocked by guardrail policy (unmatched_ask): "<tool>" needs an approval and this channel has no approval step.` | Same cause: rules exist and nothing matched. These sessions show no approval card at `allow_all`, so a guardrail `ask` is refused instead of asking. Add catch-all `allow` rules per provenance. |
 | Cron or workflow tasks fail with "approval required but no approver is available" | A guardrail `ask` in an unattended run. Add a rule that resolves the call to `allow` or `deny`.                                                                                                                                 |
 | Tasks fail right after you edit rules                                             | The rule set is malformed and rejected as a whole. Check mcp-host logs for the rule id.                                                                                                                                         |
 | Refusal "a required safety check is unavailable"                                  | A `may_deny` hook with `failMode: closed` is unreachable, timing out, or quarantined. Check the hook's pod and the Host `digest` against `status.observedDigest`.                                                               |

@@ -129,15 +129,92 @@ port-forwards; set them in your overlay:
 | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
 | `CONTROL_API_CONTROL_UI_BASE_URL`                                                                                                     | `control-api-config` |
 | `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, `CONTROL_API_DESKTOP_EXTERNAL_REST_API_BASE_URL`, `CONTROL_API_DESKTOP_RPC_PROXY_BASE_URL` | `control-api-config` |
+| `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`                                                                                       | `external-rest-api`  |
 | `CONTROL_API_OAUTH_CALLBACK_BASE_URL`                                                                                                 | `control-api-config` |
 | `CONTROL_API_GOOGLE_CLIENT_ID` (placeholder in base)                                                                                  | `control-api-config` |
 | `RPC_PROXY_CORS_ORIGIN`, `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`                                                                          | `rpc-proxy-config`   |
+
+host-context-controller and workflow-recipes read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` from
+`control-api-config` and forward it, as the origin for EvenDrive web links, to the mcp-host pods they
+create. Alongside it they forward a loopback flag only from `HCC_MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI` /
+`WRC_ALLOW_LOOPBACK_PROFILE_UI`, which only the minikube overlays set. The controllers validate neither
+value: whatever consumes them in the pod must treat a local-only origin, one that only reaches the machine
+opening the link, as unconfigured unless that flag reaches it. That covers more than the obvious hosts: for
+example any `*.localhost` name, all of `127.0.0.0/8` and `0.0.0.0/8`, not just `127.0.0.1`, `::1` and
+`localhost`. Do not set
+those flags in your overlay; set the profile-ui URL instead. Because base ships a loopback value, the first
+rollout of a host-context-controller and workflow-recipes that forward it restarts every Host pod and
+recreates the eager Plugin Workload SDK mcp-host pods once.
+
+In the pod they arrive as `MCP_HOST_PROFILE_UI_BASE_URL` and `MCP_HOST_ALLOW_LOOPBACK_PROFILE_UI`.
+host-context-controller and workflow-recipes govern both: do not put either in `mcp-host-config`.
+host-context-controller loads that ConfigMap into every Host pod it creates, including those it sends no
+origin to, so a value there bypasses the controllers (workflow-recipes pods do not load it). With a usable
+origin, mcp-host adds a `webLink` next to each `gfsUri` in EvenDrive tool results (listings excepted). In
+agent turns it also tells the model to cite those links and only those.
+Workflow steps receive the same links in their tool results but not that instruction. An invalid value, or
+a local-only one without the flag, is ignored with a warning at startup, and the Host behaves as if none
+was set.
+
+Both controllers read `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` when their container starts, and nothing
+restarts them when `control-api-config` changes. After changing that key later (for example, a new
+domain), restart host-context-controller and workflow-recipes, or the mcp-host pods keep receiving the old
+value. That restart in turn restarts every Host pod and recreates the eager Plugin Workload SDK mcp-host
+pods, because the value is part of their pod spec.
 
 Set `CONTROL_API_OAUTH_CALLBACK_BASE_URL` and `RPC_PROXY_OAUTH_CALLBACK_BASE_URL`
 to the same public origin, with no path or trailing slash. If you use OAuth
 connectors, also set `MCP_OAUTH_BROKER_ENABLED: "true"` in `control-api-config`.
 Base leaves it off, and without it the agent asks for consent forever even after
 the user authorizes. See [OAuth connectors](../how-to/connect-oauth-connector.md).
+
+Do not set `CONTROL_API_ALLOW_LOOPBACK_PROFILE_UI` in production. Only the
+minikube overlays set it (`"true"`), because their Profile UI lives at
+`127.0.0.1`. Without it, a `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` that only
+the opening machine can reach (for example `127.0.0.0/8`, `localhost`,
+`*.localhost` or `0.0.0.0`) makes `GET /api/v1/gfs/links` answer
+`503 profile_ui_base_unconfigured`, so no share link is produced for it.
+Setting a public `CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL` is the fix.
+
+`EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL` is an `env` entry on the
+`external-rest-api` Deployment (namespace `profiles`), not a `control-api-config`
+key: that ConfigMap lives in `control-plane` and a Pod cannot read a ConfigMap
+from another namespace. It **must** be the same origin as
+`CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL`, and nothing in your overlay keeps
+the two in sync for you. If they diverge, the Desktop App opens share links on
+the Profile UI of `EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL`, while the
+links that control-api (invitations, EvenDrive links), the agents' mcp-host
+pods and workflow recipes build point at the one in `control-api-config`, so
+the same user lands on two different Profile UIs. If you also set
+`CLERUM_PROFILE_UI_URL` in `clerum-channel-reader-config` (namespace
+`channels`, optional: the link in the notice sent to an unverified Slack
+sender), use that same origin too. On a local Minikube branch profile the
+deploy scripts generate all three from the branch's own Profile UI port
+(`deploy/overlays/minikube/patches/profile-ui-origin.yaml` for control-api-config
+and the channel-reader config, and a rewrite of the external-rest-api
+Deployment right after each overlay apply, together with
+`EXTERNAL_REST_API_PUBLIC_BASE_URL` and `EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL`
+for the branch's forwarded ports). external-rest-api publishes it as
+`profileUiBaseUrl` in `GET /api/v1/desktop/environment`, and the Desktop App
+uses it to open EvenDrive share links. Base leaves it unset. Unset or blank,
+the response carries `profileUiBaseUrl: null` silently; any other value that is
+not an `http(s)` origin without credentials, path, query or fragment also
+publishes `null` and logs one warning at startup. With `null` the Desktop App
+keeps resolving Profile UI on its
+own.
+
+The server accepts any `http(s)` origin, but the Desktop App keeps only the
+ones it can safely put in a shared link, and treats any other value as `null`
+(it drops the origin it had stored, and nothing is logged on the server):
+
+- When it reaches external-rest-api on a loopback address (a port-forward),
+  it keeps only a loopback origin: `localhost`, `127.0.0.1` or `[::1]`.
+- Otherwise it keeps only an `https` origin whose host is not local to the
+  machine that opens the link: not `localhost` or `*.localhost`, not
+  `127.0.0.0/8` or `0.0.0.0/8` (also IPv4-mapped), not `[::1]` or `[::]`, and
+  not a hosts-file loopback alias such as `localhost.localdomain`.
+
+In production, set it to the public `https` origin of Profile UI.
 
 `RPC_PROXY_MCP_SERVER_NAMESPACE` (base Deployment `env`, default `mcp-server`
 when unset) names the namespace of the MCP servers for rpc-proxy. If you move the

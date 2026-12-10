@@ -211,4 +211,49 @@ describe('routes/notifications', () => {
       })
     )
   })
+
+  it('forwards the opt-in marker and relays the 409 from control-api', async () => {
+    const optInBody = {
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+      channelFallbackOptIn: true,
+    }
+
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+      verifiedMedia: ['telegram'],
+    })
+    await request(makeApp())
+      .put('/me/notification-preferences')
+      .set('authorization', 'Bearer user-session-token')
+      .send(optInBody)
+      .expect(200)
+
+    expect(controlApiClientMock.controlApiRequest).toHaveBeenCalledTimes(1)
+    const [method, path, options] = controlApiClientMock.controlApiRequest.mock.calls[0]!
+    expect(method).toBe('PUT')
+    expect(path).toBe('/external/me/notification-preferences')
+    expect(options.body).toStrictEqual(optInBody)
+
+    authTokenMock.verifyToken.mockReturnValueOnce(claims)
+    controlApiClientMock.controlApiRequest.mockRejectedValueOnce(
+      new controlApiClientMock.ControlApiError('channel_fallback_opt_in_required', 409, {
+        error: 'channel_fallback_opt_in_required',
+      })
+    )
+    const rejected = await request(makeApp())
+      .put('/me/notification-preferences')
+      .set('authorization', 'Bearer user-session-token')
+      .send({ preferredMedium: null, channelFallbackEnabled: true })
+      .expect(409)
+
+    expect(rejected.body).toEqual({ error: 'channel_fallback_opt_in_required' })
+    expect(controlApiClientMock.controlApiRequest).toHaveBeenCalledTimes(2)
+    expect(controlApiClientMock.controlApiRequest.mock.calls[1]![2].body).toStrictEqual({
+      preferredMedium: null,
+      channelFallbackEnabled: true,
+    })
+  })
 })

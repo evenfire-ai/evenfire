@@ -2,6 +2,8 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import type { DesktopCommandId, DesktopCommandSource } from './desktopCommands.js'
 import type { PluginConsentRequest } from './pluginSdkProtocol.js'
 import type {
+  BrowserSignInSnapshot,
+  BrowserSignInStartResult,
   DeepLinkAcknowledgmentAuthority,
   DesktopRuntimeConfigHandoffSelection,
   GfsResourceDeepLinkEnvelope,
@@ -9,9 +11,11 @@ import type {
   GfsWatchSubscriptionRequest,
   GfsWatchSubscriptionResult,
   HostMessageRequest,
+  LoginMethodsAnswer,
   ProfileSettingsOpenOptions,
   SandboxUiDeepLinkEnvelope,
   SandboxUiReleasedEvent,
+  UpdateNotificationPreferencesInput,
 } from './types.js'
 
 type SandboxUiQueuedDeepLinkEnvelope = SandboxUiDeepLinkEnvelope & {
@@ -87,21 +91,53 @@ const DESKTOP_COMMAND_IDS = new Set<DesktopCommandId>([
  * no invoke, no gfs:abort event (R2-L3). Kept INLINE: the sandboxed preload
  * must stay free of relative value imports (self-containment contract).
  */
+const GFS_ABORTED_BEFORE_INVOKE = 'GFS_ABORTED_BEFORE_INVOKE'
+
+type GfsAbortSubscription = (onAbort: () => void) => (() => void) | null
+
 function cancellableGfsInvoke<T>(
   channel: string,
   payload: Record<string, unknown>,
-  signal?: AbortSignal
+  subscribeAbort?: GfsAbortSubscription
 ): Promise<T> {
-  if (!signal) return ipcRenderer.invoke(channel, payload) as Promise<T>
-  if (signal.aborted) {
-    return Promise.reject(new DOMException('Request was stopped before it started.', 'AbortError'))
-  }
+  if (!subscribeAbort) return ipcRenderer.invoke(channel, payload) as Promise<T>
+
   const requestId = crypto.randomUUID()
-  const onAbort = () => ipcRenderer.send('gfs:abort', { requestId })
-  signal.addEventListener('abort', onAbort, { once: true })
-  return ipcRenderer
-    .invoke(channel, { ...payload, requestId })
-    .finally(() => signal.removeEventListener('abort', onAbort)) as Promise<T>
+  let invokeDispatched = false
+  let abortPending = false
+  let abortSent = false
+  let completed = false
+  const onAbort = () => {
+    if (completed || abortSent) return
+    if (!invokeDispatched) {
+      abortPending = true
+      return
+    }
+    abortSent = true
+    ipcRenderer.send('gfs:abort', { requestId })
+  }
+
+  const unsubscribe = subscribeAbort(onAbort)
+  if (!unsubscribe) return Promise.reject(new Error(GFS_ABORTED_BEFORE_INVOKE))
+
+  let invocation: Promise<T>
+  try {
+    invocation = ipcRenderer.invoke(channel, { ...payload, requestId }) as Promise<T>
+  } catch (error) {
+    completed = true
+    unsubscribe()
+    throw error
+  }
+  invokeDispatched = true
+  if (abortPending && !abortSent) {
+    abortSent = true
+    ipcRenderer.send('gfs:abort', { requestId })
+  }
+
+  return Promise.resolve(invocation).finally(() => {
+    completed = true
+    unsubscribe()
+  })
 }
 
 function isDesktopCommandId(value: unknown): value is DesktopCommandId {
@@ -156,6 +192,24 @@ const clerum = Object.freeze({
     googleLogin: (idToken: string) => ipcRenderer.invoke('auth:googleLogin', { idToken }),
     passwordLogin: (email: string, password: string) =>
       ipcRenderer.invoke('auth:passwordLogin', { email, password }),
+    getLoginMethods: () =>
+      ipcRenderer.invoke('auth:getLoginMethods') as Promise<LoginMethodsAnswer>,
+    startBrowserSignIn: () =>
+      ipcRenderer.invoke('auth:startBrowserSignIn') as Promise<BrowserSignInStartResult>,
+    cancelBrowserSignIn: () =>
+      ipcRenderer.invoke('auth:cancelBrowserSignIn') as Promise<BrowserSignInSnapshot>,
+    getBrowserSignInState: () =>
+      ipcRenderer.invoke('auth:getBrowserSignInState') as Promise<BrowserSignInSnapshot>,
+    acknowledgeBrowserSignInResult: (attemptId: number) =>
+      ipcRenderer.invoke('auth:acknowledgeBrowserSignInResult', {
+        attemptId,
+      }) as Promise<BrowserSignInSnapshot>,
+    onBrowserSignInChanged: (callback: (snapshot: BrowserSignInSnapshot) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, snapshot: BrowserSignInSnapshot) =>
+        callback(snapshot)
+      ipcRenderer.on('auth:browserSignInResult', listener)
+      return () => ipcRenderer.off('auth:browserSignInResult', listener)
+    },
     diagnoseLoginBackend: () => ipcRenderer.invoke('auth:diagnoseLoginBackend'),
     probeLocalhostReachable: () => ipcRenderer.invoke('auth:probeLocalhostReachable'),
     openDeploymentDocs: () => ipcRenderer.invoke('auth:openDeploymentDocs'),
@@ -233,8 +287,15 @@ const clerum = Object.freeze({
     copyDeepLink: (uri: string) => ipcRenderer.invoke('gfs:copyDeepLink', { uri }),
     resolve: (uri: string) => ipcRenderer.invoke('gfs:resolve', { uri }),
     resolveForNavigation: (uri: string) => ipcRenderer.invoke('gfs:resolveForNavigation', { uri }),
-    download: (uri: string, options?: { maxBytes?: number; signal?: AbortSignal }) =>
-      cancellableGfsInvoke('gfs:download', { uri, maxBytes: options?.maxBytes }, options?.signal),
+    download: (
+      uri: string,
+      options?: { maxBytes?: number; subscribeAbort?: GfsAbortSubscription }
+    ) =>
+      cancellableGfsInvoke(
+        'gfs:download',
+        { uri, maxBytes: options?.maxBytes },
+        options?.subscribeAbort
+      ),
     downloadPreview: (uri: string, maxBytes: number) =>
       ipcRenderer.invoke('gfs:downloadPreview', { uri, maxBytes }),
     listAccessible: (drive?: string, cursor?: string) =>
@@ -243,8 +304,13 @@ const clerum = Object.freeze({
       resourceId: string,
       drive?: string,
       cursor?: string,
-      options?: { signal?: AbortSignal }
-    ) => cancellableGfsInvoke('gfs:listChildren', { resourceId, drive, cursor }, options?.signal),
+      options?: { subscribeAbort?: GfsAbortSubscription }
+    ) =>
+      cancellableGfsInvoke(
+        'gfs:listChildren',
+        { resourceId, drive, cursor },
+        options?.subscribeAbort
+      ),
     affordances: (resourceId: string, drive?: string) =>
       ipcRenderer.invoke('gfs:affordances', { resourceId, drive }),
     zipStream: {
@@ -259,12 +325,12 @@ const clerum = Object.freeze({
         jobId: string,
         name: string,
         uri: string,
-        options?: { maxBytes?: number; signal?: AbortSignal }
+        options?: { maxBytes?: number; subscribeAbort?: GfsAbortSubscription }
       ) =>
         cancellableGfsInvoke(
           'gfs:zipStream:appendFromUri',
           { jobId, name, uri, maxBytes: options?.maxBytes },
-          options?.signal
+          options?.subscribeAbort
         ),
       finish: (jobId: string, suggestedName: string) =>
         ipcRenderer.invoke('gfs:zipStream:finish', { jobId, suggestedName }),
@@ -472,10 +538,8 @@ const clerum = Object.freeze({
   },
   notificationPreferences: {
     get: () => ipcRenderer.invoke('notificationPreferences:get'),
-    update: (payload: {
-      preferredMedium: 'telegram' | 'slack' | null
-      channelFallbackEnabled: boolean
-    }) => ipcRenderer.invoke('notificationPreferences:update', payload),
+    update: (payload: UpdateNotificationPreferencesInput) =>
+      ipcRenderer.invoke('notificationPreferences:update', payload),
   },
   socialChannels: {
     getSummary: () => ipcRenderer.invoke('socialChannels:getSummary'),

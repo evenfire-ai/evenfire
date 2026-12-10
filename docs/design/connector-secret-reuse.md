@@ -279,10 +279,11 @@ tsconfig.json` — clean.
 ## Repository version hook delta
 
 An earlier report sentence claimed "no lockfile changes"; that was wrong and
-is corrected here. The repository pre-commit hook
-(`scripts/precommit/bump-staged-package-versions.mjs`) increments
-`control-ui/package.json` and re-synchronizes the two version fields in
-`control-ui/package-lock.json` whenever a commit stages any file inside the
+is corrected here. The repository pre-commit hook of
+that time (since removed; service counters are now raised at release by
+`scripts/release/bump-service-counters.mjs`) incremented
+`control-ui/package.json` and re-synchronized the two version fields in
+`control-ui/package-lock.json` whenever a commit staged any file inside the
 package. Across `54a30f064..0e896d226` the hook produced exactly this
 delta, and nothing else outside `control-ui` and this document:
 
@@ -293,8 +294,8 @@ delta, and nothing else outside `control-ui` and this document:
   `0.1.753`; four changed lines in the range diff). The dependency graph is
   unchanged — no dependency entries, resolutions, or integrity values moved.
 
-The hook keys off staged file paths, so documentation-only commits (such as
-this correction) do not bump anything. The later Playwright test commit
+The hook keyed off staged file paths, so documentation-only commits (such as
+this correction) did not bump anything. The later Playwright test commit
 (`c9f217623`) triggered the same mechanism once more: `0.1.753` → `0.1.754`
 in `package.json` with the matching two lockfile version fields (4 lines).
 

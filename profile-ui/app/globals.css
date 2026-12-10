@@ -241,6 +241,38 @@ code {
   text-align: left;
 }
 
+.cu-login-brand--centered {
+  align-items: center;
+  justify-content: center;
+}
+
+.cu-desktop-login__title {
+  text-align: center;
+}
+
+.cu-oidc-provider-logo-frame {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  /* Use 6px of the button's existing padding on each side to preserve its height. */
+  margin-block: -6px;
+  background: var(--cu-text-inverse);
+  border-radius: 50%;
+}
+
+.cu-oidc-provider-logo {
+  object-fit: contain;
+}
+
+.cu-auth-password-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: var(--cu-space-3);
+}
+
 .cu-login-error {
   width: min(440px, calc(100vw - 2rem));
   margin-top: 0.75rem;
@@ -248,13 +280,6 @@ code {
 
 .cu-auth-oidc-form {
   margin-top: 0.75rem;
-}
-
-.cu-auth-secondary-link {
-  display: inline-flex;
-  margin-top: 0.65rem;
-  font-size: 0.8em;
-  color: var(--cu-text-muted);
 }
 
 .cu-field {
@@ -395,6 +420,16 @@ code {
   background: linear-gradient(180deg, var(--cu-accent-hover) 0%, var(--cu-accent) 100%);
   color: var(--cu-text-inverse);
   white-space: nowrap;
+}
+
+.cu-oidc-button {
+  color: var(--cu-brand-dark-blue);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.cu-oidc-button .cu-btn__content {
+  min-width: 0;
 }
 
 .cu-btn--primary:hover:not(:disabled) {
@@ -1032,7 +1067,6 @@ code {
 
 .invite-card,
 .form-card,
-.token-card,
 .member-details {
   display: grid;
   gap: 0.45rem;

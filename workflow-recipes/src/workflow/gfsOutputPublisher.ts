@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { WorkflowConfig } from '@clerum/workflow-runtime-core'
+import { type WorkflowConfig, emitLog } from '@clerum/workflow-runtime-core'
 
 export interface GfsPublishTarget {
   drive: string
@@ -11,6 +11,13 @@ export interface GfsPublishWorkflowSpec {
   gfs?: {
     publishTargets?: GfsPublishTarget[]
   }
+}
+
+/** Where gfsc says it stored one published output file. */
+export interface PublishedWorkflowOutput {
+  drive: string
+  gfsUri: string
+  name: string
 }
 
 export interface GfsOutputPublisherDeps {
@@ -39,6 +46,17 @@ interface AgentRetry {
   isCancelled: () => boolean
 }
 
+// Callers tell a cancel from a failure by the error's class and report its
+// message, so a failing publish rethrows the same error and keeps what an
+// earlier target already stored to the side, keyed by that error.
+const outputsPublishedBeforeError = new WeakMap<object, PublishedWorkflowOutput[]>()
+
+/** The outputs gfsc had already stored when this publish error was thrown; empty for any other error. */
+export function outputsPublishedBefore(err: unknown): PublishedWorkflowOutput[] {
+  if (typeof err !== 'object' || err === null) return []
+  return outputsPublishedBeforeError.get(err) ?? []
+}
+
 const DEFAULT_GFSC_READER_BASE_URL = 'http://gfsc.gfs.svc.cluster.local:8087'
 const DEFAULT_GFSC_WRITER_BASE_URL = 'http://gfsc-writer.gfs.svc.cluster.local:8087'
 const RESOURCE_ID_RE = /^[a-fA-F0-9][a-fA-F0-9-]{30,40}[a-fA-F0-9]$/
@@ -57,11 +75,11 @@ export async function publishWorkflowOutputsToGfs(
   config: Pick<WorkflowConfig, 'workflowName'>,
   outputs: Record<string, unknown>,
   deps: GfsOutputPublisherDeps = {}
-): Promise<void> {
+): Promise<PublishedWorkflowOutput[]> {
   const targets = (spec.gfs?.publishTargets ?? []).filter(target =>
     Boolean(target.drive?.trim() && target.target?.trim())
   )
-  if (targets.length === 0) return
+  if (targets.length === 0) return []
 
   const env = deps.env ?? process.env
   const fetchFn = deps.fetchFn ?? fetch
@@ -89,27 +107,67 @@ export async function publishWorkflowOutputsToGfs(
     2
   )
 
-  for (const target of targets) {
-    const parentId = await resolvePublishParent(target, accessValue, retry, env)
-    const url = `${baseUrl(env.CLERUM_GFSC_WRITER_BASE_URL, DEFAULT_GFSC_WRITER_BASE_URL)}/v1/resources/${encodeURIComponent(parentId)}/children`
-    const response = await fetchWithAgentRetry(
-      url,
-      {
-        method: 'POST',
-        headers: {
-          [HEADER_NAME]: `${HEADER_SCHEME} ${accessValue}`,
-          'content-type': 'application/json',
+  const published: PublishedWorkflowOutput[] = []
+  try {
+    for (const target of targets) {
+      const parentId = await resolvePublishParent(target, accessValue, retry, env)
+      const url = `${baseUrl(env.CLERUM_GFSC_WRITER_BASE_URL, DEFAULT_GFSC_WRITER_BASE_URL)}/v1/resources/${encodeURIComponent(parentId)}/children`
+      const response = await fetchWithAgentRetry(
+        url,
+        {
+          method: 'POST',
+          headers: {
+            [HEADER_NAME]: `${HEADER_SCHEME} ${accessValue}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({ name, kind: 'file', content }),
         },
-        body: JSON.stringify({ name, kind: 'file', content }),
-      },
-      retry
-    )
-    if (!response.ok) {
-      throw new Error(
-        `GFS output publish failed: HTTP ${response.status} ${await responseText(response)}`
+        retry
       )
+      if (!response.ok) {
+        throw new Error(
+          `GFS output publish failed: HTTP ${response.status} ${await responseText(response)}`
+        )
+      }
+      const output = await publishedOutput(response)
+      if (output) {
+        published.push(output)
+      } else {
+        // gfsc already stored the file, so failing the run here would report a
+        // publish that did happen as failed; the entry is only missing from the log.
+        emitLog('warn', 'GFS output published, but the response does not describe the file', {
+          drive: target.drive,
+          status: response.status,
+        })
+      }
     }
+  } catch (err) {
+    if (published.length > 0 && typeof err === 'object' && err !== null) {
+      outputsPublishedBeforeError.set(err, [...published])
+    }
+    throw err
   }
+  return published
+}
+
+async function publishedOutput(response: Response): Promise<PublishedWorkflowOutput | null> {
+  let payload: unknown
+  try {
+    payload = await response.json()
+  } catch {
+    return null
+  }
+  const data = (payload as { data?: unknown } | null)?.data
+  if (typeof data !== 'object' || data === null) return null
+  const { drive, gfsUri, name } = data as Record<string, unknown>
+  if (!isNonEmptyString(drive) || !isNonEmptyString(gfsUri) || !isNonEmptyString(name)) {
+    return null
+  }
+  return { drive, gfsUri, name }
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
 }
 
 async function resolvePublishParent(

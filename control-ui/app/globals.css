@@ -15534,3 +15534,58 @@ button.cu-gfs-tree__button:focus-visible,
     visibility: visible;
   }
 }
+
+.cu-settings-menu {
+  position: relative;
+  min-width: 0;
+}
+
+.cu-settings-menu__popover {
+  position: absolute;
+  bottom: calc(100% + var(--cu-space-2));
+  left: 0;
+  right: 0;
+  display: grid;
+  gap: var(--cu-space-05);
+  padding: var(--cu-space-1);
+  border: 1px solid var(--cu-border);
+  border-radius: var(--cu-radius);
+  background: var(--cu-surface);
+  box-shadow: var(--cu-shadow);
+  z-index: 1;
+}
+
+.cu-settings-menu__popover .cu-sidebar__item {
+  width: 100%;
+  font-size: var(--cu-font-size-md);
+}
+
+.cu-settings-menu__logout,
+.cu-settings-menu__logout .cu-sidebar__icon,
+.cu-settings-menu__logout:hover,
+.cu-settings-menu__logout:hover .cu-sidebar__icon {
+  color: var(--cu-danger);
+}
+
+.cu-settings-menu--compact .cu-settings-menu__popover {
+  top: calc(100% + var(--cu-space-2));
+  bottom: auto;
+  left: auto;
+  min-width: 230px;
+}
+
+.cu-settings-menu__chevron {
+  width: var(--cu-space-4);
+  height: var(--cu-space-4);
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cu-settings-menu .cu-sidebar__item:focus-visible {
+  outline: 2px solid var(--cu-accent);
+  outline-offset: var(--cu-space-0);
+}

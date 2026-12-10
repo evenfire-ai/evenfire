@@ -299,7 +299,9 @@ export function HostApprovalSection({
       </div>
       <p className="cu-muted cu-host-approval-section__description">
         Skip or require approval for individual tools when an agent calls them. Default keeps each
-        tool&apos;s own setting.
+        tool&apos;s own setting. Required adds no approval step to Telegram, Slack or Teams sessions
+        at allow_all, the mode they run at unless the Host&apos;s mode ceiling or the channel&apos;s
+        cap is lower.
       </p>
 
       {message ? (

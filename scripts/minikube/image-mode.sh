@@ -242,10 +242,11 @@ image_mode_override_render_dir() {
     return 1
   fi
   # overlays/minikube-ghcr renders `resources: ../minikube`, which patches with
-  # patches/k8s-api-ip.yaml -- a GENERATED, gitignored file (the overlay commits
-  # only the .template). Copying a tree that has never had one produces a render
-  # dir that fails inside kustomize with
-  #   evalsymlink failure on '<temp dir>/.../patches/k8s-api-ip.yaml'
+  # two GENERATED, gitignored files (the overlay commits only their .template):
+  # patches/k8s-api-ip.yaml and patches/profile-ui-origin.yaml. Copying a tree
+  # that has never had one produces a render dir that fails inside kustomize
+  # with
+  #   evalsymlink failure on '<temp dir>/.../patches/<file>'
   # which names a path in a temp directory and tells the operator nothing about
   # what to do. Fail here instead, naming the file in THEIR tree and the command
   # that writes it.
@@ -254,6 +255,20 @@ image_mode_override_render_dir() {
     printf 'image-mode: %s/deploy/overlays/minikube/patches/k8s-api-ip.yaml has not been generated, so the MINIKUBE_IMAGE_TAG=%s render copy would not render.\n' \
       "$project_dir" "$tag" >&2
     printf 'image-mode: generate it with: CONTEXT=<minikube-profile> deploy/scripts/minikube-detect-k8s-api-ip.sh (make minikube-setup and make minikube-deploy-all both do this)\n' >&2
+    return 1
+  fi
+  patch="${root}/deploy/overlays/minikube/patches/profile-ui-origin.yaml"
+  # Loaded here, not at the top: fixtures copy this file on its own (without
+  # lib/) to exercise the other modes, and only this path needs the helper.
+  # shellcheck source=scripts/minikube/lib/profile-ui-origin.sh
+  if ! source "${IMAGE_MODE_SCRIPT_DIR}/lib/profile-ui-origin.sh"; then
+    printf 'image-mode: cannot load %s/lib/profile-ui-origin.sh\n' "$IMAGE_MODE_SCRIPT_DIR" >&2
+    return 1
+  fi
+  if profile_ui_origin_overlay_lists_patch "${root}/deploy/overlays/minikube" && [ ! -f "$patch" ]; then
+    printf 'image-mode: %s/deploy/overlays/minikube/patches/profile-ui-origin.yaml has not been generated, so the MINIKUBE_IMAGE_TAG=%s render copy would not render.\n' \
+      "$project_dir" "$tag" >&2
+    printf 'image-mode: generate it with: scripts/minikube/render-profile-ui-origin-patch.sh ensure --context <minikube-profile> --overlay-dir deploy/overlays/minikube (make minikube-setup, make minikube-deploy-all and make minikube-pre-gate-sync all do this)\n' >&2
     return 1
   fi
   # -i.bak plus rm keeps this portable across BSD and GNU sed; `sed -i ''` is a

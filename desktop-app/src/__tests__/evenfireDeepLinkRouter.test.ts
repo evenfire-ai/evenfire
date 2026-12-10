@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { buildGfsResourceDeepLink } from '@clerum/desktop-app-links'
+import { buildDesktopLoginCodeLink } from '../browserSignInModel.js'
 import { createEvenfireDeepLinkRouter } from '../evenfireDeepLinkRouter.js'
 
 type SentMessage = {
@@ -31,7 +32,28 @@ function createWindow(id: string, sent: SentMessage[]): TestWindow {
   return window
 }
 
+// PR 2's builder writes the link the Profile UI sends to end a Desktop sign-in.
+const DESKTOP_LOGIN_LINK = buildDesktopLoginCodeLink({
+  state: 'fake-desktop-login-state-'.padEnd(43, 's'),
+  code: 'fake-desktop-login-code-'.padEnd(43, 'c'),
+  environment: 'https://api-link.example.test',
+})
+// PR 2's builder writes only the lower-case host, so these are raw strings. `URL` keeps an app
+// link's host in its letter case.
+const DESKTOP_LOGIN_QUERY = new URL(DESKTOP_LOGIN_LINK).search
+const MIXED_CASE_DESKTOP_LOGIN_LINK = `evenfire://Desktop-Login${DESKTOP_LOGIN_QUERY}`
+const UPPER_CASE_DESKTOP_LOGIN_LINK = `evenfire://DESKTOP-LOGIN${DESKTOP_LOGIN_QUERY}`
+const CONSOLE_METHODS = ['debug', 'error', 'info', 'log', 'warn'] as const
+const DESKTOP_SETUP_LINK =
+  'evenfire://desktop-setup?email=user%40example.test&authorizationToken=fake-setup-token'
+const DESKTOP_SETUP_MESSAGE = {
+  channel: 'auth:desktopSetupToken',
+  payload: { authorizationToken: 'fake-setup-token', email: 'user@example.test' },
+  window: 'initial',
+}
+
 type HarnessOptions = {
+  maxPendingUrls?: number
   onPendingUrlDropped?: (host: string) => void
 }
 
@@ -44,12 +66,15 @@ function createHarness(harnessOptions: HarnessOptions = {}) {
   const logout = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
   const handleSandboxUiDeepLink = vi.fn<(rawUrl: string) => boolean>().mockReturnValue(true)
   const handleGfsResourceDeepLink = vi.fn<(rawUrl: string) => boolean>().mockReturnValue(true)
+  const handleDesktopLoginLink = vi.fn<(rawUrl: string) => void>()
   const router = createEvenfireDeepLinkRouter<TestWindow>({
     appProtocol: 'evenfire',
     focusMainWindow: focusWindow,
     getWindow: () => currentWindow,
+    handleDesktopLoginLink,
     isRendererReady: () => rendererReady,
     logout,
+    maxPendingUrls: harnessOptions.maxPendingUrls,
     onPendingUrlDropped: harnessOptions.onPendingUrlDropped,
     requestMainWindow,
     routes: {
@@ -63,6 +88,7 @@ function createHarness(harnessOptions: HarnessOptions = {}) {
     focusWindow,
     handleSandboxUiDeepLink,
     handleGfsResourceDeepLink,
+    handleDesktopLoginLink,
     logout,
     requestMainWindow,
     router,
@@ -150,6 +176,7 @@ describe('evenfire deep-link router', () => {
       appProtocol: 'evenfire',
       focusMainWindow: vi.fn(),
       getWindow: () => null,
+      handleDesktopLoginLink: vi.fn(),
       isRendererReady: () => true,
       logout: vi.fn<() => Promise<void>>().mockResolvedValue(undefined),
       requestMainWindow: vi.fn(),
@@ -365,12 +392,14 @@ describe('evenfire deep-link router', () => {
     ['a caller route and a built-in route', { LOGOUT: () => {} }, 'logout'],
     ['a caller route and the setup route', { 'desktop-setup': () => {} }, 'desktop-setup'],
     ['two caller routes that differ only in case', { App: () => {}, app: () => {} }, 'app'],
+    ['a caller route and the desktop-login route', { 'Desktop-Login': () => {} }, 'desktop-login'],
   ])('throws at construction on a host collision between %s', (_label, routes, host) => {
     expect(() =>
       createEvenfireDeepLinkRouter({
         appProtocol: 'evenfire',
         focusMainWindow: () => {},
         getWindow: () => null,
+        handleDesktopLoginLink: () => {},
         isRendererReady: () => false,
         logout: () => Promise.resolve(),
         requestMainWindow: () => {},
@@ -393,5 +422,107 @@ describe('evenfire deep-link router', () => {
     expect(harness.sent).toEqual([])
     expect(harness.focusWindow).not.toHaveBeenCalled()
     expect(harness.requestMainWindow).not.toHaveBeenCalled()
+  })
+
+  describe('tier 0 baseline', () => {
+    it('T0-4 sends nothing and requests no window for a desktop-login link', () => {
+      const harness = createHarness()
+      expect(new URL(DESKTOP_LOGIN_LINK).hostname).toBe('desktop-login')
+
+      harness.router.handle(DESKTOP_LOGIN_LINK)
+      expect(harness.requestMainWindow).not.toHaveBeenCalled()
+      harness.setRendererReady(true)
+      harness.router.handle(DESKTOP_LOGIN_LINK)
+      expect(harness.sent).toEqual([])
+      expect(harness.focusWindow).not.toHaveBeenCalled()
+      expect(harness.requestMainWindow).not.toHaveBeenCalled()
+
+      // The same router sends a desktop-setup link to the ready window.
+      harness.router.handle(DESKTOP_SETUP_LINK)
+      expect(harness.sent).toEqual([DESKTOP_SETUP_MESSAGE])
+      expect(harness.focusWindow).toHaveBeenCalledOnce()
+      expect(harness.requestMainWindow).not.toHaveBeenCalled()
+    })
+  })
+
+  // D8: a desktop-login link carries a code. The router hands it to main and never sends, focuses,
+  // queues or logs it.
+  describe('desktop-login hand-off', () => {
+    it('G2-8a hands a desktop-login link to main and nothing else', () => {
+      const harness = createHarness()
+      const logs = CONSOLE_METHODS.map(method =>
+        vi.spyOn(console, method).mockImplementation(() => undefined)
+      )
+      try {
+        harness.router.handle(DESKTOP_LOGIN_LINK)
+        expect(harness.handleDesktopLoginLink.mock.calls).toEqual([[DESKTOP_LOGIN_LINK]])
+        // Not queued: a drain once the renderer is ready hands nothing over again.
+        harness.setRendererReady(true)
+        harness.router.drainPending()
+        expect(harness.handleDesktopLoginLink).toHaveBeenCalledOnce()
+
+        // The host is matched in any letter case, as every other host is.
+        harness.router.handle(MIXED_CASE_DESKTOP_LOGIN_LINK)
+        expect(harness.handleDesktopLoginLink.mock.calls).toEqual([
+          [DESKTOP_LOGIN_LINK],
+          [MIXED_CASE_DESKTOP_LOGIN_LINK],
+        ])
+
+        expect(harness.sent).toEqual([])
+        expect(harness.focusWindow).not.toHaveBeenCalled()
+        expect(harness.requestMainWindow).not.toHaveBeenCalled()
+        for (const log of logs) expect(log).not.toHaveBeenCalled()
+      } finally {
+        for (const log of logs) log.mockRestore()
+      }
+    })
+
+    // A3-31, observed through eviction (G1-m9): a desktop-login link given to `enqueuePending`
+    // must not take the slot of a queued setup link. At c479968f0 it did
+    // (`evenfireDeepLinkRouter.ts:47-53`); this was T0-3. The upper-case row needs
+    // `enqueuePending` to classify the host as `handle` does.
+    it.each([
+      ['the built link', DESKTOP_LOGIN_LINK],
+      ['an upper-case host', UPPER_CASE_DESKTOP_LOGIN_LINK],
+    ])(
+      'G2-8b keeps a queued desktop-setup link when a desktop-login link (%s) is enqueued after it',
+      (_label, desktopLoginLink) => {
+        const harness = createHarness({ maxPendingUrls: 1 })
+
+        harness.router.enqueuePending(DESKTOP_SETUP_LINK)
+        harness.router.enqueuePending(desktopLoginLink)
+        harness.setRendererReady(true)
+        harness.router.drainPending()
+
+        expect(harness.sent).toEqual([DESKTOP_SETUP_MESSAGE])
+        expect(harness.handleDesktopLoginLink).not.toHaveBeenCalled()
+      }
+    )
+
+    // The eviction reporter gets only a host, but a desktop-login link must not be in the queue to
+    // be evicted at all: queued first, it would be the link evicted and reported.
+    it.each([
+      ['the built link', DESKTOP_LOGIN_LINK],
+      ['an upper-case host', UPPER_CASE_DESKTOP_LOGIN_LINK],
+    ])(
+      'G2-8b never hands a desktop-login link (%s) to the eviction reporter',
+      (_label, desktopLoginLink) => {
+        const onPendingUrlDropped = vi.fn<(host: string) => void>()
+        const harness = createHarness({ maxPendingUrls: 1, onPendingUrlDropped })
+
+        harness.router.enqueuePending(desktopLoginLink)
+        harness.router.enqueuePending(DESKTOP_SETUP_LINK)
+        expect(onPendingUrlDropped).not.toHaveBeenCalled()
+
+        // The reporter is wired: a second setup link evicts the first and reports its host.
+        harness.router.enqueuePending(
+          'evenfire://desktop-setup?email=second%40example.test&authorizationToken=fake-setup-token-2'
+        )
+        expect(onPendingUrlDropped.mock.calls).toEqual([['desktop-setup']])
+        harness.setRendererReady(true)
+        harness.router.drainPending()
+        expect(harness.handleDesktopLoginLink).not.toHaveBeenCalled()
+      }
+    )
   })
 })
