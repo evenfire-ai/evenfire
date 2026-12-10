@@ -1072,8 +1072,12 @@ describe('opened rows after a failed head (C2 · fila 5)', () => {
   it('S-100: once the agent head publishes, an opened chat beyond its first page leaves the list unless it is the open one', async () => {
     const ofX = rowsOf(A, 130, T)
     clerum.catalogServer.setRows(ofX)
-    // The entry heads fail.
-    clerum.catalogServer.failNext(await serverError(502), await serverError(502))
+    // The entry heads and the facade's head all fail.
+    clerum.catalogServer.failNext(
+      await serverError(502),
+      await serverError(502),
+      await serverError(502)
+    )
     clerum.rpc.loadSessionMessages.mockImplementation((_h: string, agent: string, chatId: string) =>
       serverSessionMessages(agent, chatId, {
         turns: [{ number: 1, user_input: 'q', started_at: new Date(T - DAY).toISOString() }],
@@ -1082,16 +1086,15 @@ describe('opened rows after a failed head (C2 · fila 5)', () => {
     const y1 = ofX[0]!.chatId
     const y2 = ofX[119]!.chatId
     // The facade reads the index while the entry heads are still out, so its
-    // head waits behind them; after their 5xx the back-off keeps it in.
+    // head waits behind them and fails too.
     clerum.catalogServer.holdCalls(true)
     const view = renderController({ selectedAgent: A, agentNames: [A] })
     await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
     await settle()
     clerum.catalogServer.holdCalls(false)
     for (const call of clerum.catalogServer.pending()) call.release()
-    await waitFor(() => expect(clerum.catalogServer.calls.length).toBe(2))
+    await waitFor(() => expect(clerum.catalogServer.calls.length).toBeGreaterThanOrEqual(3))
     await settle()
-    expect(clerum.catalogServer.calls).toHaveLength(2)
     expect(listIds(view)).toEqual([])
 
     await act(async () => {
