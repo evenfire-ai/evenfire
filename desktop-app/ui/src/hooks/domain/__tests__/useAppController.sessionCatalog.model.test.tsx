@@ -41,9 +41,13 @@
  * - S2 per publication and at rest: a chat whose delete resolved is never
  *   visible again in either list;
  * - S5 per ack: the ack's identity is the one main is bound to;
- * - L3 after `FinalHead` (when no 400 back-off may still be open): every
- *   tombstone of the user is acknowledged, and every one the catalog did not
- *   reject is hidden there.
+ * - L3 after `FinalHead`: every tombstone of the user is acknowledged, or the
+ *   hide sync holds a timer to send it again (a back-off or window still open
+ *   past the final head); every one the catalog did not reject is hidden there.
+ *   The sync's timers are real and only `Date` moves with the commands, so a
+ *   probe records them and `FinalHead` fires the ones the clock has passed, in
+ *   place of the wall time that would have fired them; `online` comes after L3
+ *   is judged, so it never stands in for a timer.
  *
  * All sessions table (F6): a table hook renders alongside the controller, as
  * `AllSessionsPage` does, while the sessions tab is the active route: it mounts
@@ -248,6 +252,59 @@ vi.mock('../catalogFeeds', async importOriginal => {
       }
       probe.feeds = probed
       return probed
+    },
+  }
+})
+
+/**
+ * Timers the hide sync armed (retry, rate-limit window, back-off, batch
+ * pause), each owned by the sync that armed it: delegated, and recorded so
+ * `FinalHead` can fire the ones the moved clock has passed.
+ */
+type HideTimer = {
+  owner: number
+  dueAt: number
+  state: 'armed' | 'fired' | 'cleared'
+  handle: unknown
+  callback: () => void
+}
+const hideTimers = vi.hoisted(() => ({
+  list: [] as HideTimer[],
+  /** The sync of the mounted controller (the last one created). */
+  owner: 0,
+  clearTimer: null as null | ((handle: unknown) => void),
+}))
+vi.mock('../hiddenSessionsSync', async importOriginal => {
+  const mod = await importOriginal<typeof import('../hiddenSessionsSync')>()
+  return {
+    ...mod,
+    createHiddenSessionsSync: (deps: Parameters<typeof mod.createHiddenSessionsSync>[0]) => {
+      const owner = ++hideTimers.owner
+      hideTimers.clearTimer = deps.clearTimer
+      return mod.createHiddenSessionsSync({
+        ...deps,
+        setTimer: (callback, ms) => {
+          const timer: HideTimer = {
+            owner,
+            dueAt: deps.now() + ms,
+            state: 'armed',
+            handle: null,
+            callback,
+          }
+          timer.handle = deps.setTimer(() => {
+            if (timer.state !== 'armed') return
+            timer.state = 'fired'
+            callback()
+          }, ms)
+          hideTimers.list.push(timer)
+          return timer
+        },
+        clearTimer: handle => {
+          const timer = handle as HideTimer
+          if (timer.state === 'armed') timer.state = 'cleared'
+          deps.clearTimer(timer.handle)
+        },
+      })
     },
   }
 })
@@ -495,10 +552,6 @@ type Real = {
   deleted: Set<string>
   /** The next hide POST fails this way. */
   hideFault: null | 'rateLimit' | 'server' | 'badRequest'
-  /** A 400 was injected: its back-off (1 min… 1 h) may outlast `FinalHead` (L3 condition). */
-  hideBackoff: boolean
-  /** A hide failed: only a later trigger (`online`, a timer) may resend it. */
-  hideFaulted: boolean
   /** End of the Retry-After of a hide answered with 429: no hide POST before it. */
   hideRetryUntil: number
   /** `chat:getIndex` answers without the scheduler (a held gesture's own reads). */
@@ -2394,6 +2447,33 @@ class FailNextHide extends Step {
   }
 }
 
+/**
+ * A delete whose hide POST fails: 429 (Retry-After), 5xx, a 400 of the whole
+ * batch, or a catalog whose hidden cap is full (`hidden_limit`, acknowledged as
+ * rejected). The fault meets the POST the delete triggers, unless a window
+ * already open holds it for a later one.
+ */
+class DeleteWithFailingHide extends DeleteChat {
+  constructor(
+    readonly kind: 'rateLimit' | 'server' | 'badRequest' | 'hiddenLimit',
+    pick: number,
+    after: Settle
+  ) {
+    super(pick, after)
+  }
+  label() {
+    return `deleteWithFailingHide(${this.kind}#${this.pick})`
+  }
+  async apply(real: Real) {
+    if (this.kind === 'hiddenLimit') {
+      for (const server of Object.values(real.servers)) {
+        server.setHiddenLimit(server.hiddenKeys().length)
+      }
+    } else real.hideFault = this.kind
+    await super.apply(real)
+  }
+}
+
 class AdvanceClock extends Step {
   constructor(
     readonly ms: number,
@@ -2507,14 +2587,14 @@ async function finalHead(real: Real) {
   await drain(real)
   real.clock.offset += PAST_EVERY_WINDOW_MS
   const activeAtHead = activeKey(real)
-  // L3 holds from the triggers the run already had (deletes, scope entries,
-  // the final pass of a trigger that met a hide in flight); only a failed hide
-  // needs one more.
-  if (!real.hideFaulted) {
-    await checkL3(real)
-    assertClean(real)
-  }
-  // Connectivity is back: a hide that failed with a 5xx goes again (C8).
+  // L3 holds from the triggers the run had and the timers a failed hide
+  // armed: the ones the clock has passed fire as the wall time would have.
+  await checkL3(real)
+  assertClean(real)
+  await fireDueHideTimers(real)
+  await checkL3(real)
+  assertClean(real)
+  // Connectivity is back, after L3 is judged: no timer is left to `online`.
   act(() => {
     window.dispatchEvent(new Event('online'))
   })
@@ -2546,12 +2626,33 @@ async function finalHead(real: Real) {
   )
 }
 
+/** Fires the hide sync's timers the clock has passed, until none is due. */
+async function fireDueHideTimers(real: Real) {
+  for (let round = 0; round < 10; round += 1) {
+    const due = hideTimers.list.filter(
+      t => t.owner === hideTimers.owner && t.state === 'armed' && t.dueAt <= now()
+    )
+    if (due.length === 0) return
+    act(() => {
+      for (const timer of due) {
+        timer.state = 'fired'
+        hideTimers.clearTimer?.(timer.handle)
+        timer.callback()
+      }
+    })
+    count('hide timers fired', due.length)
+    await drain(real)
+  }
+  throw new Error('the hide sync kept arming timers already due')
+}
+
 /**
- * L3: with the catalog reachable and no 400 back-off open, every tombstone of
- * the user is acknowledged, and every one the catalog did not reject is hidden.
+ * L3: with the catalog reachable, every tombstone of the user is acknowledged,
+ * or the hide sync holds a timer that sends it again (a window or back-off the
+ * final head has not reached); every one the catalog did not reject is hidden.
  */
 async function checkL3(real: Real) {
-  if (real.hideBackoff) return
+  const armed = hideTimers.list.some(t => t.owner === hideTimers.owner && t.state === 'armed')
   const bound = real.clerum.boundIdentity()
   if (!bound) return
   const hidden = new Set(Object.values(real.servers).flatMap(server => server.hiddenKeys()))
@@ -2567,7 +2668,8 @@ async function checkL3(real: Real) {
       const key = `${agent}:${tombstone.chatId}`
       count('L3 tombstones')
       if (typeof tombstone.serverHiddenAt !== 'string') {
-        violation(real, 'L3', `${key} is not acknowledged after the final head`)
+        if (armed) count('L3 tombstones waiting on a timer')
+        else violation(real, 'L3', `${key} is neither acknowledged nor waiting on a timer`)
       } else if (tombstone.serverHideRejected === undefined && !hidden.has(key)) {
         violation(real, 'L3', `${key} is acknowledged but the catalog does not hide it`)
       }
@@ -2693,6 +2795,20 @@ const raceCommandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
     .tuple(agentArb, pickArb, settleArb)
     .map(([agent, pick, after]) => new RejoinOnCatalogChat(agent, pick, after)),
   fc.constant(new OutboxCatchUp('rest')),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(
+        fc.constantFrom<'rateLimit' | 'server' | 'badRequest' | 'hiddenLimit'>(
+          'rateLimit',
+          'server',
+          'badRequest',
+          'hiddenLimit'
+        ),
+        pickArb,
+        settleArb
+      )
+      .map(([kind, pick, after]) => new DeleteWithFailingHide(kind, pick, after))
+  ),
   ...[1, 2].map(() =>
     fc.tuple(agentArb, pickArb).map(([agent, pick]) => new RejoinPastGrace(agent, pick))
   ),
@@ -2834,6 +2950,7 @@ async function setup(
   failures: Real['failures']
 ): Promise<Real> {
   runId += 1
+  hideTimers.list = []
   probe.feeds = null
   probe.fsm = null
   // Only `Date` is faked (the store stamps with `new Date()`); timers stay real.
@@ -2912,8 +3029,6 @@ async function setup(
     k7: { loads: 0, wakes: 0, checked: true },
     deleted: new Set(),
     hideFault: null,
-    hideBackoff: false,
-    hideFaulted: false,
     hideRetryUntil: 0,
     indexUnscheduled: false,
     outboxPending: new Map(),
@@ -3166,8 +3281,6 @@ async function setup(
     // K3 for hides: nothing inside the user's Retry-After window.
     if (now() < real.hideRetryUntil) violation(real, 'K3', 'a hide POST inside its Retry-After')
     if (fault !== null) {
-      real.hideFaulted = true
-      if (fault === 'badRequest') real.hideBackoff = true
       if (fault === 'rateLimit') {
         real.hideRetryUntil = Math.max(real.hideRetryUntil, now() + RETRY_AFTER_S * 1000)
       }
@@ -3434,6 +3547,11 @@ describe('session lists — reference model (F4d2)', () => {
         'outbox catch-ups (send)',
         'pages of an ended task the outbox lags',
         'rejoined chats judged past the grace before the catch-up',
+        'hide posts (rateLimit)',
+        'hide posts (server)',
+        'hide posts (badRequest)',
+        'acks rejected',
+        'hide timers fired',
       ]) {
         expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
       }
