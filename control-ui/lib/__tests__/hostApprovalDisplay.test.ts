@@ -495,8 +495,9 @@ describe('approval tab display state', () => {
     const tab = createApprovalTabState('foo')
     expect(tab.snapshot()).toBeNull()
 
-    // "Set to Manual now" runs during the first load, on a cluster whose older
-    // CRD prunes modeCeiling: an absent ceiling is Manual, and counts as stored.
+    // A ceiling write settles during the first load with no modeCeiling in its
+    // stored block: the group keeps that absence. (The switch no longer reports
+    // such an answer as saved: an absent ceiling is not Manual, #1828 M1.)
     const first = tab.startLoad()
     expect(
       tab.applyWrite(
