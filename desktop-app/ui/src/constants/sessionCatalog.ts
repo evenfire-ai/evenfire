@@ -26,8 +26,12 @@ export const CATALOG_HIDE_BATCH_SIZE = 100
 
 /**
  * Spacing of the hide batches of one pass. The POST shares the per-session
- * rate limit of the edge (120/min) with the catalog heads, so a first sync
- * after an upgrade with many deletions must not spend it in a burst.
+ * rate limit of the edge (120/min by default) with the catalog heads, and it
+ * also spends a stricter per-user hide budget (60/min by default) shared by
+ * every session and device of the user, so a first sync after an upgrade with
+ * many deletions must not spend them in a burst. Two devices syncing a large
+ * backlog at once can still meet that per-user 429; it opens a wait window and
+ * the unacknowledged hides are resent after it.
  */
 export const CATALOG_HIDE_BATCH_PAUSE_MS = 1_000
 
