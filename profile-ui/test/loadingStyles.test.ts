@@ -16,6 +16,29 @@ function selectorRule(selector: string): string {
   return match?.[1] ?? ''
 }
 
+function colorToken(name: string): string {
+  const match = css.match(new RegExp(`${name}:\\s*(#[\\da-fA-F]{6})`))
+  assert.ok(match, `missing color token ${name}`)
+  return match[1]
+}
+
+function relativeLuminance(hex: string): number {
+  const channels = hex.slice(1).match(/[0-9a-fA-F]{2}/g)
+  assert.equal(channels?.length, 3)
+  const linear = channels!.map(channel => {
+    const value = Number.parseInt(channel, 16) / 255
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4
+  })
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+}
+
+function contrastRatio(foreground: string, background: string): number {
+  const luminances = [relativeLuminance(foreground), relativeLuminance(background)].sort(
+    (left, right) => right - left
+  )
+  return (luminances[0] + 0.05) / (luminances[1] + 0.05)
+}
+
 function extractBlocks(cssText: string, atRule: string): string[] {
   const blocks: string[] = []
   let cursor = 0
@@ -118,4 +141,21 @@ test('Google OIDC buttons keep compact branding and inverse text in disabled sta
   assert.match(selectorRule('.cu-oidc-provider-logo--google'), /height:\s*14px/)
   assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
   assert.match(selectorRule('.cu-oidc-button:disabled'), /opacity:\s*1/)
+})
+
+test('disabled OIDC buttons use a distinct surface that keeps inverse text legible', () => {
+  const disabledRule = selectorRule('.cu-oidc-button:disabled')
+  assert.match(disabledRule, /border-color:\s*var\(--cu-border-hover\)/)
+  assert.match(disabledRule, /background:\s*var\(--cu-bg-elevated\)/)
+  assert.match(disabledRule, /opacity:\s*1/)
+  assert.match(selectorRule('.cu-oidc-button'), /color:\s*var\(--cu-text-inverse\)/)
+
+  const inverseText = colorToken('--cu-text-inverse')
+  const enabledSurface = colorToken('--cu-brand-dark-blue')
+  const disabledSurface = colorToken('--cu-bg-elevated')
+  assert.notEqual(disabledSurface, enabledSurface)
+  assert.ok(
+    contrastRatio(inverseText, disabledSurface) >= 4.5,
+    'disabled OIDC foreground must meet 4.5:1 contrast'
+  )
 })
