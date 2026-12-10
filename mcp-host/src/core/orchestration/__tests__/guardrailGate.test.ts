@@ -503,6 +503,8 @@ describe('mode-set guardrail rewrite and redaction', () => {
       storedMode: () => mode,
       ceiling: () => 'allow_all',
       channelCap: () => 'allow_all',
+      channelType: () => 'rpc',
+      statelessLifecycle: () => false,
       classifierAvailable: () => false,
       classify: async () => 'ESCALATE',
     }

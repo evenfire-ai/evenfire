@@ -9,6 +9,12 @@ export default defineConfig({
       '@constants': path.resolve(__dirname, 'app/constants'),
       '@lib': path.resolve(__dirname, 'lib'),
       '@types': path.resolve(__dirname, 'app/types'),
+      // Some tests execute control-api source directly. Its bare import of this package would
+      // otherwise resolve from control-api/node_modules, which the control-ui CI job never installs.
+      '@clerum/desktop-app-links': path.resolve(
+        __dirname,
+        '../packages/desktop-app-links/index.cjs'
+      ),
       next: path.resolve(__dirname, 'node_modules/next'),
       react: path.resolve(__dirname, 'node_modules/react'),
       'react-dom': path.resolve(__dirname, 'node_modules/react-dom'),

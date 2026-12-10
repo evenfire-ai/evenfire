@@ -18,6 +18,7 @@
   },
   "dependencies": {
     "@clerum/action-context-contracts": "file:../packages/action-context-contracts",
+    "@clerum/desktop-app-links": "file:../packages/desktop-app-links",
     "@clerum/display-field": "file:../packages/display-field",
     "@clerum/grok-provider-attempt-contract": "file:../packages/grok-provider-attempt-contract",
     "@clerum/image-policy": "file:../packages/image-policy",
