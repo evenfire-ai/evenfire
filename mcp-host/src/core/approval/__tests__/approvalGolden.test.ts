@@ -190,6 +190,8 @@ const manualMode: ApprovalModeInputs = {
   storedMode: () => 'manual',
   ceiling: () => 'manual',
   channelCap: () => 'allow_all',
+  channelType: () => 'rpc',
+  statelessLifecycle: () => false,
   classifierAvailable: () => false,
   classify: async () => 'ESCALATE',
 }

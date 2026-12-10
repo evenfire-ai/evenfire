@@ -29,7 +29,7 @@ const TABLES = [
 ] as const
 const PRIVILEGES = ['SELECT', 'INSERT', 'UPDATE', 'DELETE', 'TRUNCATE', 'REFERENCES', 'TRIGGER']
 
-describeRealPostgres('session catalog schema (0161) on real PostgreSQL', () => {
+describeRealPostgres('session catalog schema (0163) on real PostgreSQL', () => {
   const database = `session_catalog_${randomBytes(6).toString('hex')}`
   let adminPool: Pool | undefined
   let pool: Pool | undefined
@@ -62,15 +62,13 @@ describeRealPostgres('session catalog schema (0161) on real PostgreSQL', () => {
     }
   })
 
-  it('records 0161_session_catalog after 0160 and creates the four tables', async () => {
+  it('records 0163_session_catalog as the latest migration and creates the four tables', async () => {
     const versions = CONTROL_API_MIGRATIONS.map(m => m.version)
-    expect(versions.indexOf('0161_session_catalog')).toBe(
-      versions.indexOf('0160_oidc_desktop_sign_in') + 1
-    )
+    expect(versions.indexOf('0163_session_catalog')).toBe(versions.length - 1)
     const receipt = await db.admin.query(
-      `SELECT version FROM schema_migrations WHERE version = '0161_session_catalog'`
+      `SELECT version FROM schema_migrations WHERE version = '0163_session_catalog'`
     )
-    expect(receipt.rows).toEqual([{ version: '0161_session_catalog' }])
+    expect(receipt.rows).toEqual([{ version: '0163_session_catalog' }])
     const tables = await db.admin.query(
       `SELECT table_name FROM information_schema.tables
         WHERE table_schema = 'public' AND table_name = ANY($1::text[]) ORDER BY table_name`,
@@ -205,7 +203,7 @@ describeRealPostgres('session catalog schema (0161) on real PostgreSQL', () => {
       await applySessionCatalogSchema(db.admin)
       expect(await catalogSchema()).toEqual(fresh)
 
-      // The table as an earlier 0161 left it: no pair, so no pair CHECKs.
+      // The table as an earlier 0163 left it: no pair, so no pair CHECKs.
       await db.admin.query(
         `ALTER TABLE session_catalog DROP COLUMN pending_connect_server,
                                      DROP COLUMN pending_connect_request_id`
