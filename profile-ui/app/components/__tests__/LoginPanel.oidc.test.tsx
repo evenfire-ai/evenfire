@@ -1,7 +1,8 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { LoginPanel } from '@components/LoginPanel'
+import { edgeRecord, edgeResponse } from '@/test/edgeFixtures'
 
 vi.mock('@components/AuthContext', () => ({
   useAuth: () => ({
@@ -78,7 +79,34 @@ describe('LoginPanel OIDC sign-in button', () => {
     expect(form).not.toBeNull()
     expect(form?.getAttribute('action')).toBe('/api/oidc/start')
     expect(form?.getAttribute('method')?.toLowerCase()).toBe('post')
+    expect(screen.queryByLabelText('Email')).toBeNull()
+    expect(button.querySelector('img')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with a password' }))
+    expect(screen.queryByRole('button', { name: 'Continue with Acme SSO' })).toBeNull()
+    expect(screen.getByLabelText('Email')).toBeInTheDocument()
+    expect(screen.getByLabelText('Password')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Forgot password' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Back' }))
+    expect(screen.getByRole('button', { name: 'Continue with Acme SSO' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('Email')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Sign in with a password' })).toHaveFocus()
+  })
+
+  it.each([
+    ['Google Workspace', 'google.png'],
+    ['Microsoft Entra ID', 'microsoft.svg'],
+    ['Microsoft Teams', 'teams.svg'],
+    ['Okta', 'okta.svg'],
+  ])('shows the bundled logo for %s', async (displayLabel, filename) => {
+    const configured = edgeRecord('GET /api/v1/oidc/profile-flow/configuration activated').body
+    fetchMock.mockResolvedValue(answer(200, { ...(configured as object), displayLabel }))
+
+    render(<LoginPanel />)
+
+    const provider = await screen.findByRole('button', { name: `Continue with ${displayLabel}` })
+    expect(provider.querySelector('img')?.getAttribute('src')).toMatch(new RegExp(filename + '$'))
+    expect(provider.querySelector('img')).toHaveAttribute('alt', '')
   })
 
   // The error statuses carry an enabled configuration with a label, so the status check
@@ -132,5 +160,31 @@ describe('LoginPanel OIDC sign-in button', () => {
     await expectConfigurationFetched()
     expect(screen.getByRole('button', { name: 'Sign in' })).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /Continue with/ })).toBeNull()
+  })
+
+  it('adds the hidden returnTo field only when given', async () => {
+    const configurationKey = 'GET /api/v1/oidc/profile-flow/configuration activated'
+    const label = (edgeRecord(configurationKey).body as { displayLabel: string }).displayLabel
+    fetchMock.mockImplementation(async () => edgeResponse(configurationKey))
+
+    render(<LoginPanel returnTo="desktop-setup" />)
+    const withReturn = (
+      await screen.findByRole('button', { name: `Continue with ${label}` })
+    ).closest('form')
+    await expectConfigurationFetched()
+    const fields = withReturn?.querySelectorAll<HTMLInputElement>('input[name="returnTo"]')
+    expect(fields).toHaveLength(1)
+    expect(fields?.[0]?.type).toBe('hidden')
+    expect(fields?.[0]?.value).toBe('desktop-setup')
+
+    cleanup()
+    fetchMock.mockClear()
+    render(<LoginPanel />)
+    const withoutReturn = (
+      await screen.findByRole('button', { name: `Continue with ${label}` })
+    ).closest('form')
+    await expectConfigurationFetched()
+    expect(withoutReturn?.getAttribute('action')).toBe('/api/oidc/start')
+    expect(withoutReturn?.querySelector('input[name="returnTo"]')).toBeNull()
   })
 })

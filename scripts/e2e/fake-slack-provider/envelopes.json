@@ -1,0 +1,1292 @@
+{
+  "description": "Slack Events API bodies the fake Slack provider replays, in replay order. Entries whose source is \"capture\" were recorded from two real agent apps in one private channel, with every id replaced. Entries whose source is \"synthetic\" are built from the captured message shape. The server shifts timestamps, client_msg_id and event_id per run. \"expect\" is the reader answer each delivery must get: \"handoff\" is 200 {ok:true}, \"ignored\" is 200 {ok:true, ignored:true}.",
+  "fixtureEpochSeconds": 1700000000,
+  "workspace": {
+    "teamId": "T00000001",
+    "teamName": "Fake Workspace",
+    "url": "https://fake-workspace.slack.com/",
+    "channelId": "C00000001",
+    "humanUserId": "U00000001"
+  },
+  "apps": {
+    "A": {
+      "appId": "A0000000A",
+      "botUserId": "U0000000A",
+      "botId": "B0000000A",
+      "userName": "fake_bot_a"
+    },
+    "B": {
+      "appId": "A0000000B",
+      "botUserId": "U0000000B",
+      "botId": "B0000000B",
+      "userName": "fake_bot_b"
+    }
+  },
+  "scenarios": [
+    {
+      "name": "a mention of bot A reaches both apps, B first",
+      "expectProviderEvents": 1,
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000010.000001",
+              "client_msg_id": "00000000-0000-4000-8000-000000000001",
+              "text": "<@U0000000A> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000010.000001",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000001",
+            "event_time": 1700000010,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000010.000001",
+              "client_msg_id": "00000000-0000-4000-8000-000000000001",
+              "text": "<@U0000000A> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000010.000001"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000002",
+            "event_time": 1700000010,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzAwMDAwMDAxIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000010.000001",
+              "client_msg_id": "00000000-0000-4000-8000-000000000001",
+              "text": "<@U0000000A> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000010.000001",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000003",
+            "event_time": 1700000010,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a human mention leads, then a mention of bot A",
+      "expectProviderEvents": 1,
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000020.000002",
+              "client_msg_id": "00000000-0000-4000-8000-000000000002",
+              "text": "<@U00000001> <@U0000000A> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U00000001"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000020.000002",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000004",
+            "event_time": 1700000020,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000020.000002",
+              "client_msg_id": "00000000-0000-4000-8000-000000000002",
+              "text": "<@U00000001> <@U0000000A> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U00000001"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000020.000002",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000005",
+            "event_time": 1700000020,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000020.000002",
+              "client_msg_id": "00000000-0000-4000-8000-000000000002",
+              "text": "<@U00000001> <@U0000000A> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U00000001"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000020.000002"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000006",
+            "event_time": 1700000020,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzAwMDAwMDAxIn0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a message that mentions both bots",
+      "expectProviderEvents": 2,
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000030.000003",
+              "client_msg_id": "00000000-0000-4000-8000-000000000003",
+              "text": "<@U0000000A> <@U0000000B> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000B"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000030.000003",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000007",
+            "event_time": 1700000030,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "B",
+          "source": "capture",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000030.000003",
+              "client_msg_id": "00000000-0000-4000-8000-000000000003",
+              "text": "<@U0000000A> <@U0000000B> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000B"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000030.000003"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000008",
+            "event_time": 1700000030,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBCIiwiY2lkIjoiQzAwMDAwMDAxIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000030.000003",
+              "client_msg_id": "00000000-0000-4000-8000-000000000003",
+              "text": "<@U0000000A> <@U0000000B> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000B"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000030.000003"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000009",
+            "event_time": 1700000030,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzAwMDAwMDAxIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000030.000003",
+              "client_msg_id": "00000000-0000-4000-8000-000000000003",
+              "text": "<@U0000000A> <@U0000000B> revisa esto",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk03",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " "
+                        },
+                        {
+                          "type": "user",
+                          "user_id": "U0000000B"
+                        },
+                        {
+                          "type": "text",
+                          "text": " revisa esto"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000030.000003",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000010",
+            "event_time": 1700000030,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a post by bot A comes back to both apps",
+      "expectProviderEvents": 0,
+      "deliveries": [
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U0000000A",
+              "ts": "1700000040.000004",
+              "bot_id": "B0000000A",
+              "app_id": "A0000000A",
+              "text": "Message posted by bot A",
+              "team": "T00000001",
+              "bot_profile": {
+                "id": "B0000000A",
+                "deleted": false,
+                "name": "Fake Bot A",
+                "updated": 1700000000,
+                "app_id": "A0000000A",
+                "user_id": "U0000000A",
+                "icons": {
+                  "image_36": "https://a.slack-edge.com/80588/img/plugins/app/bot_36.png",
+                  "image_48": "https://a.slack-edge.com/80588/img/plugins/app/bot_48.png",
+                  "image_72": "https://a.slack-edge.com/80588/img/plugins/app/service_72.png"
+                },
+                "team_id": "T00000001"
+              },
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk04",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "Message posted by bot A"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000040.000004",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000011",
+            "event_time": 1700000040,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "B",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U0000000A",
+              "ts": "1700000040.000004",
+              "bot_id": "B0000000A",
+              "app_id": "A0000000A",
+              "text": "Message posted by bot A",
+              "team": "T00000001",
+              "bot_profile": {
+                "id": "B0000000A",
+                "deleted": false,
+                "name": "Fake Bot B",
+                "updated": 1700000000,
+                "app_id": "A0000000A",
+                "user_id": "U0000000A",
+                "icons": {
+                  "image_36": "https://a.slack-edge.com/80588/img/plugins/app/bot_36.png",
+                  "image_48": "https://a.slack-edge.com/80588/img/plugins/app/bot_48.png",
+                  "image_72": "https://a.slack-edge.com/80588/img/plugins/app/service_72.png"
+                },
+                "team_id": "T00000001"
+              },
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "blk04",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "Message posted by bot A"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000040.000004",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000012",
+            "event_time": 1700000040,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "an edit reaches both apps",
+      "expectProviderEvents": 0,
+      "deliveries": [
+        {
+          "app": "A",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "subtype": "message_changed",
+              "message": {
+                "user": "U00000001",
+                "type": "message",
+                "edited": {
+                  "user": "U00000001",
+                  "ts": "1700000080.000008"
+                },
+                "client_msg_id": "00000000-0000-4000-8000-000000000004",
+                "text": "hola (editado)",
+                "team": "T00000001",
+                "blocks": [
+                  {
+                    "type": "rich_text",
+                    "block_id": "blk05",
+                    "elements": [
+                      {
+                        "type": "rich_text_section",
+                        "elements": [
+                          {
+                            "type": "text",
+                            "text": "hola (editado)"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "ts": "1700000060.000006",
+                "source_team": "T00000001",
+                "user_team": "T00000001"
+              },
+              "previous_message": {
+                "user": "U00000001",
+                "type": "message",
+                "ts": "1700000060.000006",
+                "client_msg_id": "00000000-0000-4000-8000-000000000004",
+                "text": "hola",
+                "team": "T00000001",
+                "blocks": [
+                  {
+                    "type": "rich_text",
+                    "block_id": "blk06",
+                    "elements": [
+                      {
+                        "type": "rich_text_section",
+                        "elements": [
+                          {
+                            "type": "text",
+                            "text": "hola"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "channel": "C00000001",
+              "hidden": true,
+              "ts": "1700000070.000007",
+              "event_ts": "1700000070.000007",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000013",
+            "event_time": 1700000070,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "B",
+          "source": "capture",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "subtype": "message_changed",
+              "message": {
+                "user": "U00000001",
+                "type": "message",
+                "edited": {
+                  "user": "U00000001",
+                  "ts": "1700000080.000008"
+                },
+                "client_msg_id": "00000000-0000-4000-8000-000000000004",
+                "text": "hola (editado)",
+                "team": "T00000001",
+                "blocks": [
+                  {
+                    "type": "rich_text",
+                    "block_id": "blk05",
+                    "elements": [
+                      {
+                        "type": "rich_text_section",
+                        "elements": [
+                          {
+                            "type": "text",
+                            "text": "hola (editado)"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ],
+                "ts": "1700000060.000006",
+                "source_team": "T00000001",
+                "user_team": "T00000001"
+              },
+              "previous_message": {
+                "user": "U00000001",
+                "type": "message",
+                "ts": "1700000060.000006",
+                "client_msg_id": "00000000-0000-4000-8000-000000000004",
+                "text": "hola",
+                "team": "T00000001",
+                "blocks": [
+                  {
+                    "type": "rich_text",
+                    "block_id": "blk06",
+                    "elements": [
+                      {
+                        "type": "rich_text_section",
+                        "elements": [
+                          {
+                            "type": "text",
+                            "text": "hola"
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              },
+              "channel": "C00000001",
+              "hidden": true,
+              "ts": "1700000070.000007",
+              "event_ts": "1700000070.000007",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000014",
+            "event_time": 1700000070,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "a bare /approve reaches both apps",
+      "expectProviderEvents": 2,
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000910.000901",
+              "client_msg_id": "00000000-0000-4000-8000-000000000091",
+              "text": "/approve",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "syn01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "/approve"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000910.000901",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000015",
+            "event_time": 1700000910,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000910.000901",
+              "client_msg_id": "00000000-0000-4000-8000-000000000091",
+              "text": "/approve",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "syn01",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "text",
+                          "text": "/approve"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000910.000901",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000016",
+            "event_time": 1700000910,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        }
+      ]
+    },
+    {
+      "name": "/approve with a mention of bot A",
+      "expectProviderEvents": 1,
+      "deliveries": [
+        {
+          "app": "B",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000B",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000920.000902",
+              "client_msg_id": "00000000-0000-4000-8000-000000000092",
+              "text": "<@U0000000A> /approve",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "syn02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " /approve"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000920.000902",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000017",
+            "event_time": 1700000920,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000B",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEIiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "handoff",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "app_mention",
+              "user": "U00000001",
+              "ts": "1700000920.000902",
+              "client_msg_id": "00000000-0000-4000-8000-000000000092",
+              "text": "<@U0000000A> /approve",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "syn02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " /approve"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000920.000902"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000018",
+            "event_time": 1700000920,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6ImFwcF9tZW50aW9uIiwidGlkIjoiVDAwMDAwMDAxIiwiYWlkIjoiQTAwMDAwMDBBIiwiY2lkIjoiQzAwMDAwMDAxIn0"
+          }
+        },
+        {
+          "app": "A",
+          "source": "synthetic",
+          "expect": "ignored",
+          "payload": {
+            "token": "fake-verification-token",
+            "team_id": "T00000001",
+            "context_team_id": "T00000001",
+            "context_enterprise_id": null,
+            "api_app_id": "A0000000A",
+            "event": {
+              "type": "message",
+              "user": "U00000001",
+              "ts": "1700000920.000902",
+              "client_msg_id": "00000000-0000-4000-8000-000000000092",
+              "text": "<@U0000000A> /approve",
+              "team": "T00000001",
+              "blocks": [
+                {
+                  "type": "rich_text",
+                  "block_id": "syn02",
+                  "elements": [
+                    {
+                      "type": "rich_text_section",
+                      "elements": [
+                        {
+                          "type": "user",
+                          "user_id": "U0000000A"
+                        },
+                        {
+                          "type": "text",
+                          "text": " /approve"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ],
+              "channel": "C00000001",
+              "event_ts": "1700000920.000902",
+              "channel_type": "group"
+            },
+            "type": "event_callback",
+            "event_id": "Ev00000019",
+            "event_time": 1700000920,
+            "authorizations": [
+              {
+                "enterprise_id": null,
+                "team_id": "T00000001",
+                "user_id": "U0000000A",
+                "is_bot": true,
+                "is_enterprise_install": false
+              }
+            ],
+            "is_ext_shared_channel": false,
+            "event_context": "4-eyJldCI6Im1lc3NhZ2UiLCJ0aWQiOiJUMDAwMDAwMDEiLCJhaWQiOiJBMDAwMDAwMEEiLCJjaWQiOiJDMDAwMDAwMDEifQ"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -264,7 +264,8 @@ or partial-selection failure. Run the local Node/package/Docker preflight
 before expensive T0 work. That preflight (`packages=2`) only checks host
 `vitest`+`pg` in `control-api` and `gfs-controller`. `pre-gate-sync` later
 runs host `npm test` in each changed package (`packages/workflow-runtime-core`,
-`packages/network-policy-core`, `control-api`, `external-rest-api`,
+`packages/network-policy-core`, `packages/external-channel-contracts`,
+`control-api`, `external-rest-api`,
 `rpc-proxy`, `mcp-host`, `host-context-controller`, `workflow-recipes`,
 `packages/workflow-sdk`, `workflow-approval-request-reader`, `control-ui`,
 and `desktop-app`; `gfs-controller` is not on that list, and the
@@ -419,9 +420,12 @@ bash scripts/ci/check-no-infra-identifiers.sh
   patterns or exemptions.
 - The `awk` line prints a path (12 agent PRs, e.g. #739, #1111, #1243, #1336):
   run `git update-index --chmod=+x <path>`.
-- `code changed but <pkg>/package.json stayed at <version>` (11 agent PRs,
-  e.g. #796, #932, #1231, #1450): bump that package above the version on
-  `dev`.
+- `<pkg>/package.json version changed … outside a release preparation`
+  (service counters are raised only by `prepare-release.mjs`, never by a
+  feature PR; a counter that goes down also fails): reset the version, do not
+  bump it. Run `(cd <pkg> && npm version --no-git-tag-version <version on dev>)`;
+  for `external-rest-api` and `rpc-proxy`, also restore
+  `external-rest-api/src/releaseManifest.ts` from `origin/dev`.
 - `PostgreSQL suite census differs from exact manifest` (12 agent PRs, e.g.
   #1193, #1231, #1285, #1498): every `control-api/test/**/*realPostgres*.test.ts`
   added, renamed or removed is listed in

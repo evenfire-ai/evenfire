@@ -19,7 +19,19 @@ import {
   LAST_DEV_MIGRATION_VERSION,
   applyPendingPr1Migrations,
 } from './migrations/migrationRunner.js'
+import {
+  NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+  applyNotificationChannelFallbackDefaultOff,
+} from './migrations/notificationChannelFallbackDefaultOff.js'
+import {
+  NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  applyNotificationPreferredMediumAllowsTeams,
+} from './migrations/notificationPreferredMediumAllowsTeams.js'
 import { rootLogger } from './observability/logger.js'
+import {
+  OIDC_DESKTOP_SIGN_IN_MIGRATION,
+  applyOidcDesktopSignInSchema,
+} from './oidc/desktopSignInSchema.js'
 import { OIDC_MEMBER_LINK_MIGRATION, applyOidcMemberLinkSchema } from './oidc/memberLinkSchema.js'
 import {
   applyOidcProtocolAttemptBrowserBindingSchema,
@@ -6791,6 +6803,24 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
   {
     version: OIDC_MEMBER_LINK_MIGRATION,
     apply: applyOidcMemberLinkSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its foreign key to users needs a lock on users, as 0159's does.
+    version: OIDC_DESKTOP_SIGN_IN_MIGRATION,
+    apply: applyOidcDesktopSignInSchema,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on a table every channel claim poll reads.
+    version: NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
+    apply: applyNotificationChannelFallbackDefaultOff,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on the same table, as 0161's does.
+    version: NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+    apply: applyNotificationPreferredMediumAllowsTeams,
     lockRetries: 2,
   },
 ]

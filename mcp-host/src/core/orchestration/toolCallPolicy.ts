@@ -10,32 +10,51 @@ import { shellCardDescriptor } from '../approval/shellCard'
 import type { ShellVerdict } from '../approval/shellClassifier'
 import { isDenied } from '../conversation/denialPolicy'
 import { oneShotMatches } from '../extensions/approvalMatch'
+import { STATELESS_CRON_GATED_ACTIONS } from '../extensions/mcpApprovalGateController'
 import {
+  type ToolGuardrailDecision,
   type ToolIdentity,
+  atLeastAsStrict,
   recordAndCheck,
   recordDecision,
   resolveToolIdentityFromRegistry,
 } from '../guardrails'
 import type { RequestImageUsage } from '../interfaces'
-import type { PendingApproval, ToolCall, ToolResult } from '../types'
+import type { PendingApproval, ToolCall, ToolResult, ValidationResult } from '../types'
 import type { LoopConfig } from './loopConfig'
+import { nonObjectArgumentsRefusal } from './toolArguments'
 import { executeSingleTool } from './toolUseLoopSingleTool'
 
 const CANCELLED_TEXT = 'Not executed: the task was cancelled.'
+const STATELESS_SCHEDULE_DENIED_TEXT =
+  'Blocked: "cron_manage" cannot create or enable a scheduled task on a stateless agent from this channel.'
+
+/** The guardrail `ask` a gate came from. Its metric is recorded once the outcome is known. */
+type GuardrailAsk = { source: string; reasonCode: string }
+
+type AdmissionGate =
+  | 'proceed'
+  | 'skip'
+  | { type: 'suspend'; approval: PendingApproval; cause?: GateCause; guardrail?: GuardrailAsk }
 
 export type ToolCallAdmission =
   | { kind: 'result'; toolResult: ToolResult; stopBatch?: boolean }
   | { kind: 'suspend'; approval: PendingApproval; cause?: GateCause }
   | { kind: 'execute'; call: ToolCall; toolIdentity?: ToolIdentity; cause?: GateCause }
 
+/** A tool-lane decision, marked when the `file_read` rules for the call's declared reads gave it. */
+type AdmissionGuardrailDecision = ToolGuardrailDecision & { fromFileReads?: true }
+
 /**
  * A guardrail `ask` card authorizes only the call it shows. For a tool the
  * user denied it is also a denial re-ask, so it never offers Always approve.
+ * When the ask came from the `file_read` rules for the files the call reads,
+ * the description says so: the reason alone names a rule on another tool.
  */
 function guardrailSuspension(
   call: ToolCall,
   config: LoopConfig,
-  reasonCode: string,
+  decision: AdmissionGuardrailDecision,
   denied: boolean
 ): { type: 'suspend'; approval: PendingApproval } {
   const descriptor = config.toolRegistry.get(call.name)?.traceDescriptor?.(call.arguments) ?? {
@@ -51,7 +70,9 @@ function guardrailSuspension(
       tool_kind: descriptor.kind,
       tool_source_ref: descriptor.sourceRef,
       parameters: call.arguments,
-      description: `Guardrail requires approval (${reasonCode})`,
+      description:
+        `Guardrail requires approval (${decision.reasonCode})` +
+        (decision.fromFileReads ? ': file_read rules apply to the files this call reads' : ''),
       tool_call_id: call.id,
       context_snapshot: [],
       ...(denied ? { reask: 'denied' as const } : {}),
@@ -70,7 +91,10 @@ export async function admitToolCall(
   iteration: number
 ): Promise<ToolCallAdmission> {
   let call = inputCall
-  let validation = config.toolOutputProcessor.beforeExecution(call.name, call.arguments)
+  // Non-object arguments are refused before any validator reads a field of them.
+  let validation: ValidationResult =
+    nonObjectArgumentsRefusal(call.arguments) ??
+    config.toolOutputProcessor.beforeExecution(call.name, call.arguments)
   if (validation.is_valid) {
     validation =
       (await config.toolRegistry.get(call.name)?.validateParams?.(call.arguments)) ?? validation
@@ -94,7 +118,7 @@ export async function admitToolCall(
   }
 
   let toolIdentity: ToolIdentity | undefined
-  let gate: 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
+  let gate: AdmissionGate
   if (config.guardrails) {
     toolIdentity = resolveToolIdentityFromRegistry(call.name, config.toolRegistry, call.arguments)
     const key = `${toolIdentity.provenance}:${toolIdentity.server ?? ''}:${toolIdentity.name}:${JSON.stringify(call.arguments)}`
@@ -125,7 +149,12 @@ export async function admitToolCall(
       }
     }
 
-    const decision = await config.guardrails.decide(toolIdentity, call.arguments)
+    const decision = withDerivedFileReads(
+      config,
+      call.name,
+      toolIdentity,
+      await config.guardrails.decide(toolIdentity, call.arguments)
+    )
     config.events.emit({
       type: 'guardrail:decision',
       data: {
@@ -179,10 +208,10 @@ export async function admitToolCall(
           },
         }
       } else {
-        recordDecision('tool', 'ask', decision.source, 'ask', decision.reasonCode, mode)
         gate = {
-          ...guardrailSuspension(call, config, decision.reasonCode, denied),
+          ...guardrailSuspension(call, config, decision, denied),
           cause: 'guardrail_ask',
+          guardrail: { source: decision.source, reasonCode: decision.reasonCode },
         }
       }
     } else {
@@ -203,6 +232,17 @@ export async function admitToolCall(
   if (!config.approvalMode) {
     if (gate === 'skip') return skipped(call)
     if (typeof gate === 'object' && gate.type === 'suspend') {
+      if (gate.guardrail) {
+        const { source, reasonCode } = gate.guardrail
+        recordDecision(
+          'tool',
+          'ask',
+          source,
+          'ask',
+          reasonCode,
+          config.executionMode ?? 'interactive'
+        )
+      }
       return {
         kind: 'suspend',
         approval: gate.approval,
@@ -212,6 +252,37 @@ export async function admitToolCall(
     return { kind: 'execute', call, toolIdentity }
   }
   return applyApprovalMode(call, config, gate, toolIdentity)
+}
+
+/**
+ * Applies the Host's `file_read` rules (rules only; hooks are not called) to
+ * the files a native tool call declares with `Tool.fileReads`. Today only
+ * `json_transform {file}` declares reads; a tool that reads files without
+ * declaring them is not covered. Only a strictly stricter result replaces the
+ * call's own decision, marked `fromFileReads`; the deny and ask branches then
+ * act on it as usual.
+ */
+function withDerivedFileReads(
+  config: LoopConfig,
+  name: string,
+  identity: ToolIdentity,
+  own: ToolGuardrailDecision
+): AdmissionGuardrailDecision {
+  if (identity.provenance !== 'native') return own
+  const reads = config.toolRegistry.get(name)?.fileReads?.(own.effectiveInput)
+  if (reads === undefined) return own
+  const derived = config.guardrails?.derivedFileReadDecision(reads)
+  if (derived === undefined) return own
+  if (derived.decision === own.decision || !atLeastAsStrict(derived.decision, own.decision)) {
+    return own
+  }
+  return {
+    ...own,
+    decision: derived.decision,
+    reasonCode: derived.reasonCode,
+    source: derived.source,
+    fromFileReads: true,
+  }
 }
 
 function skipped(call: ToolCall): ToolCallAdmission {
@@ -253,7 +324,7 @@ function noteEffectiveMode(config: LoopConfig): ApprovalMode | undefined {
       {
         event: 'L2',
         session: approvalLogId(config.conversation.id),
-        storedMode: stored,
+        requestedMode: stored,
         previousEffectiveMode: synced.previous,
         effectiveApprovalMode: effective,
       },
@@ -290,10 +361,17 @@ function readDecision(
   const mode = noteEffectiveMode(config) ?? 'manual'
   const inputs = config.approvalMode!
   const command = typeof call.arguments.command === 'string' ? call.arguments.command : undefined
+  // The action as the stateless cron gate reads it.
+  const action = typeof call.arguments.action === 'string' ? call.arguments.action : ''
   return decideApproval({
     mode,
+    channelType: inputs.channelType(),
     toolName: call.name,
     cause,
+    statelessCronSchedule:
+      inputs.statelessLifecycle() &&
+      call.name === 'cron_manage' &&
+      STATELESS_CRON_GATED_ACTIONS.has(action),
     grants: {
       task: config.conversation.task_approved_tools ?? new Set<string>(),
       always: config.conversation.auto_approved_tools ?? new Set<string>(),
@@ -314,9 +392,11 @@ function materialize(
   config: LoopConfig,
   cause: GateCause | undefined,
   approval: PendingApproval | undefined,
-  toolIdentity: ToolIdentity | undefined
+  toolIdentity: ToolIdentity | undefined,
+  guardrail: GuardrailAsk | undefined
 ): ToolCallAdmission {
   if (decision.kind === 'stop' || decision.kind === 'classify') return stopAdmission(call)
+  if (decision.kind === 'deny') return deniedAdmission(decision.cell, call, guardrail)
   if (decision.kind === 'run') {
     if (decision.cell === 'X1') {
       logger.info(
@@ -359,16 +439,57 @@ function materialize(
   return { kind: 'suspend', approval: card, ...(cause !== undefined ? { cause } : {}) }
 }
 
+/**
+ * A call Telegram, Slack or Teams in allow_all cannot ask about: a tool result,
+ * not a card, and the batch goes on. Neither text carries an argument value.
+ */
+function deniedAdmission(
+  cell: 'X3' | 'X4',
+  call: ToolCall,
+  guardrail: GuardrailAsk | undefined
+): ToolCallAdmission {
+  let content = STATELESS_SCHEDULE_DENIED_TEXT
+  if (cell === 'X3') {
+    // decideApproval returns X3 only for cause guardrail_ask, which only the
+    // guardrail ask arm of admitToolCall produces, with its decision attached.
+    if (!guardrail) throw new Error('X3 deny without the guardrail decision it refuses')
+    content =
+      `Blocked by guardrail policy (${guardrail.reasonCode}): "${call.name}" needs an ` +
+      'approval and this channel has no approval step.'
+  }
+  return {
+    kind: 'result',
+    toolResult: { tool_call_id: call.id, name: call.name, content, is_error: true },
+  }
+}
+
 async function applyApprovalMode(
   call: ToolCall,
   config: LoopConfig,
-  gate: 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause },
+  gate: AdmissionGate,
   toolIdentity: ToolIdentity | undefined
 ): Promise<ToolCallAdmission> {
   if (gate === 'skip') return skipped(call)
   let cause: GateCause | undefined = gate === 'proceed' ? 'none' : gate.cause
   let approval = gate === 'proceed' ? undefined : gate.approval
+  const guardrail = gate === 'proceed' ? undefined : gate.guardrail
   let decision = readDecision(config, call, cause)
+  if (guardrail) {
+    // The guardrail ask is recorded once, with the outcome the mode decided.
+    const executionMode = config.executionMode ?? 'interactive'
+    if (decision.kind === 'deny') {
+      recordDecision(
+        'tool',
+        'deny',
+        guardrail.source,
+        'denied',
+        'approval_unavailable',
+        executionMode
+      )
+    } else {
+      recordDecision('tool', 'ask', guardrail.source, 'ask', guardrail.reasonCode, executionMode)
+    }
+  }
   if (decision.kind === 'classify') {
     const verdict = await config.approvalMode!.classify(call, approval?.description ?? '')
     if (verdict === 'CANCELLED') return stopAdmission(call)
@@ -383,7 +504,7 @@ async function applyApprovalMode(
     }
     decision = readDecision(config, call, cause, verdict)
   }
-  return materialize(decision, call, config, cause, approval, toolIdentity)
+  return materialize(decision, call, config, cause, approval, toolIdentity, guardrail)
 }
 
 /**

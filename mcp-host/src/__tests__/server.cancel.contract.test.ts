@@ -175,6 +175,39 @@ describe('POST /v1/runtime/tasks/:taskId/cancel', () => {
     }
   })
 
+  it('refuses a channel-reader caller: only rpc-proxy cancels', async () => {
+    let handlerCalls = 0
+    const { server, baseUrl } = await startServerWithHandler(() => {
+      handlerCalls += 1
+      return 'cancelled'
+    })
+    try {
+      const res = await fetch(`${baseUrl}/v1/runtime/tasks/task-long/cancel`, {
+        method: 'POST',
+        headers: {
+          'x-clerum-edge-caller': 'channel-reader',
+          'x-clerum-edge-host-ref': 'chatllm',
+          'x-clerum-edge-channel-type': 'slack',
+          'x-clerum-edge-channel-id': 'D123',
+          'x-clerum-edge-sender': 'U123',
+        },
+      })
+      expect(res.status).toBe(401)
+      expect(await res.json()).toEqual({ error: 'Missing runtime edge caller context' })
+      expect(handlerCalls).toBe(0)
+
+      // Witness: the same route reaches the handler for rpc-proxy.
+      const allowed = await fetch(`${baseUrl}/v1/runtime/tasks/task-long/cancel`, {
+        method: 'POST',
+        headers: rpcEdgeHeaders(),
+      })
+      expect(allowed.status).toBe(204)
+      expect(handlerCalls).toBe(1)
+    } finally {
+      await server.stop()
+    }
+  })
+
   it('returns 404 (not 403) when handler returns not_found due to ownership mismatch', async () => {
     // Simulates the main.ts handler returning 'not_found' on mismatch.
     // The HTTP layer collapses both 'not_found' and ownership_mismatch to 404.

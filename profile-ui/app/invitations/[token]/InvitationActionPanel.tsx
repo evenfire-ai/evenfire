@@ -17,6 +17,7 @@ type InvitationActionPanelProps =
       isPasswordReset: boolean
       busy: boolean
       submitting: SubmittingAction
+      oidcAvailable?: boolean
       password: string
       confirmPassword: string
       onPasswordChange: (value: string) => void
@@ -46,6 +47,7 @@ type InvitationActionPanelProps =
       mode: 'accept'
       busy: boolean
       submitting: SubmittingAction
+      oidcAvailable?: boolean
       onAcceptAction: (
         event: MouseEvent<HTMLButtonElement> | PointerEvent<HTMLButtonElement>
       ) => void
@@ -190,9 +192,11 @@ export function InvitationActionPanel(props: InvitationActionPanelProps) {
       )
     case 'accept':
       return (
-        <div>
+        <div className={props.oidcAvailable ? 'stack' : undefined}>
           <Button
             type="button"
+            variant={props.oidcAvailable ? 'secondary' : 'primary'}
+            className={props.oidcAvailable ? 'cu-btn--block' : undefined}
             disabled={props.busy}
             onClick={props.onAcceptAction}
             onPointerDown={props.onAcceptAction}

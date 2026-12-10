@@ -131,6 +131,7 @@ describe('approval cause tags', () => {
     const call: ToolCall = { id: 'c1', name: 'shell_exec', arguments: { command: 'ls' } }
     const reg = registry([tool('shell_exec', true)])
     const ask = {
+      derivedFileReadDecision: () => undefined,
       async decide(_id: unknown, input: Record<string, unknown>) {
         return {
           decision: 'ask' as const,
@@ -301,7 +302,7 @@ describe('live approval config on an executor built earlier', () => {
     const previousApproval = appConfig.enableApproval
     const shellOff: ApprovalConfig = { ...baseApproval, tools: { shell_exec: false } }
     const holder: { current: ApprovalConfigSnapshot } = {
-      current: { effective: shellOff, hostSpec: shellOff },
+      current: { effective: shellOff, hostSpec: shellOff, hostLoaded: true },
     }
     try {
       appConfig.enableApproval = true
@@ -318,7 +319,7 @@ describe('live approval config on an executor built earlier', () => {
         tools: { shell_exec: true, clerum__gfs_download: true },
         modeCeiling: 'manual',
       }
-      holder.current = { effective: shellOn, hostSpec: shellOn }
+      holder.current = { effective: shellOn, hostSpec: shellOn, hostLoaded: true }
       expect(live.loop.approvalMode?.ceiling()).toBe('manual')
       expect(live.loop.loopController.beforeTool('shell_exec', { command: 'ls' })).toMatchObject({
         type: 'suspend',
@@ -378,7 +379,7 @@ describe('config-arrival sweep', () => {
     const info = vi.spyOn(logger, 'info').mockImplementation(() => undefined)
     try {
       const effective = policy('allow_all', true)
-      agent.setApprovalConfig(effective, policy('manual', true))
+      agent.setApprovalConfig(effective, policy('manual', true), true)
       expect(changed.auto_shell_grants.wholeTool).toBe(false)
       expect(changed.auto_shell_grants.commands).toEqual(new Set())
       expect(changed.task_approved_tools).toEqual(new Set(['cron_manage']))
@@ -411,18 +412,26 @@ describe('config-arrival sweep', () => {
     changed.task_approved_tools = new Set(['cron_manage'])
 
     const open = policy('allow_all', true)
-    agent.setApprovalConfig(open, policy('allow_all', false))
-    expect(readModeCeiling({ effective: open, hostSpec: policy('allow_all', false) })).toBe(
-      'allow_all'
-    )
+    agent.setApprovalConfig(open, policy('allow_all', false), true)
     expect(
-      readChannelCap({ effective: open, hostSpec: policy('allow_all', false) }, 'slack', 'user-1')
+      readModeCeiling(
+        { effective: open, hostSpec: policy('allow_all', false), hostLoaded: true },
+        'slack'
+      )
+    ).toBe('allow_all')
+    expect(
+      readChannelCap(
+        { effective: open, hostSpec: policy('allow_all', false), hostLoaded: true },
+        'slack',
+        'user-1'
+      )
     ).toBe('manual')
     expect(changed.auto_shell_grants.wholeTool).toBe(false)
     expect(changed.task_approved_tools).toEqual(new Set(['cron_manage']))
 
-    agent.setApprovalConfig(open, policy('allow_all', true))
+    agent.setApprovalConfig(open, policy('allow_all', true), true)
     expect(changed.auto_shell_grants.wholeTool).toBe(false)
-    expect(changed.last_effective_approval_mode).toBe('auto')
+    // A Slack session asks for allow_all whatever it stored.
+    expect(changed.last_effective_approval_mode).toBe('allow_all')
   })
 })

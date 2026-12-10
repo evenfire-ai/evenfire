@@ -65,22 +65,24 @@ function resolveNotificationActionText(
   return sanitized || raw
 }
 
-function notificationPillClass(kind: AppNotificationKind): string {
-  if (kind === 'approval_required') return 'approval'
-  if (kind === 'workflow_completed') return 'workflow'
-  if (kind === 'sdk_notification') return 'workflow'
-  return 'reply'
-}
-
 function notificationPillTone(kind: AppNotificationKind): 'warning' | 'accent' | 'success' {
   if (kind === 'approval_required') return 'warning'
-  if (kind === 'workflow_completed') return 'success'
-  if (kind === 'sdk_notification') return 'accent'
-  return 'accent'
+  return kind === 'sdk_notification' ? 'accent' : 'success'
 }
 
-function notificationPillLabel(kind: AppNotificationKind): string {
-  return notificationKindLabel(kind)
+function canOpenNotification(
+  notification: ReturnType<typeof useNotificationsContext>['notifications'][number]
+) {
+  switch (notification.kind) {
+    case 'assistant_reply':
+      return Boolean(notification.agentName.trim())
+    case 'workflow_completed':
+      return Boolean(notification.workflow)
+    case 'sdk_notification':
+      return Boolean(notification.sdk)
+    case 'approval_required':
+      return false
+  }
 }
 
 export const HeaderActions = React.memo(function HeaderActions({
@@ -235,33 +237,13 @@ export const HeaderActions = React.memo(function HeaderActions({
     void onOpenNotification(notification)
   }
 
-  const isNestedNotificationAction = (event: React.SyntheticEvent<HTMLDivElement>) => {
+  const isNestedNotificationAction = (event: React.SyntheticEvent<HTMLElement>) => {
     const target = event.target
     if (!(target instanceof Element)) return false
     const interactiveTarget = target.closest(
       'button, a, input, select, textarea, [role="button"], [role="link"]'
     )
     return interactiveTarget !== null && interactiveTarget !== event.currentTarget
-  }
-
-  const handleNotificationCardClick = (
-    event: React.MouseEvent<HTMLDivElement>,
-    notification: (typeof notifications)[number]
-  ) => {
-    if (notification.kind === 'approval_required') return
-    if (isNestedNotificationAction(event)) return
-    openNotification(notification)
-  }
-
-  const handleNotificationCardKeyDown = (
-    event: React.KeyboardEvent<HTMLDivElement>,
-    notification: (typeof notifications)[number]
-  ) => {
-    if (notification.kind === 'approval_required') return
-    if (event.key !== 'Enter' && event.key !== ' ') return
-    if (isNestedNotificationAction(event)) return
-    event.preventDefault()
-    openNotification(notification)
   }
 
   const aggregatedAgents = useMemo<SearchEntityResult[]>(() => {
@@ -429,11 +411,8 @@ export const HeaderActions = React.memo(function HeaderActions({
   const pendingApprovalsCount = pendingApprovals.length
   const inboxNotificationCount = notifications.length
   const totalAttentionCount = pendingApprovalsCount + unreadNotificationCount
-  const showNotificationTrayEmpty =
-    notificationTraySettled &&
-    !pendingApprovalsLoading &&
-    !pendingApprovalsCount &&
-    !notifications.length
+  const notificationTrayHasItems = pendingApprovalsCount > 0 || inboxNotificationCount > 0
+  const notificationTrayLoading = !notificationTraySettled || pendingApprovalsLoading
   const notificationButtonLabel =
     totalAttentionCount === 0
       ? 'Inbox'
@@ -756,40 +735,40 @@ export const HeaderActions = React.memo(function HeaderActions({
                           <article
                             key={approval.id}
                             data-testid="workflow-approval-card"
-                            className={`notification-item${isExpiringSoon ? ' expiring-soon' : ''}${
+                            className={`notification-menu-item${isExpiringSoon ? ' expiring-soon' : ''}${
                               isExpired ? ' expired' : ''
                             }`}
                           >
-                            <div className="notification-item-head">
+                            <div className="notification-menu-item-header">
                               <div className="notification-item-title-block">
-                                <strong className="notification-item-recipe">
+                                <strong className="notification-menu-agent">
                                   {approval.recipeName}
                                 </strong>
                                 <span className="notification-item-namespace">
                                   {approval.recipeNamespace}
                                 </span>
                               </div>
-                              <span className="notification-item-time">
+                              <span className="notification-menu-time">
                                 Requested{' '}
                                 {formatApprovalTimestamp(approval.requestedAt, 'relative')}
                               </span>
                             </div>
 
-                            <p className="notification-item-message">{approval.payload.message}</p>
+                            <p className="notification-menu-text">{approval.payload.message}</p>
 
                             <div className="notification-item-meta">
                               {approval.correlation?.stepId && (
-                                <Pill className="notification-item-chip" tone="neutral">
+                                <Pill size="sm" tone="neutral">
                                   Step: {approval.correlation.stepId}
                                 </Pill>
                               )}
                               {approval.target.teamName && (
-                                <Pill className="notification-item-chip" tone="neutral">
+                                <Pill size="sm" tone="neutral">
                                   Team: {approval.target.teamName}
                                 </Pill>
                               )}
                               <Pill
-                                className="notification-item-chip"
+                                size="sm"
                                 tone={isExpired ? 'danger' : isExpiringSoon ? 'warning' : 'neutral'}
                               >
                                 {isExpired
@@ -871,58 +850,116 @@ export const HeaderActions = React.memo(function HeaderActions({
                       </div>
                     </div>
                     <div className="notification-menu-list">
-                      {notifications.map(notification => (
-                        <div
-                          key={notification.id}
-                          data-testid="notification-menu-item"
-                          className={`notification-menu-item${
-                            notification.kind === 'approval_required' ? '' : ' is-clickable'
-                          }${notification.read ? '' : ' unread'}`}
-                          onClick={event => handleNotificationCardClick(event, notification)}
-                          onKeyDown={event => handleNotificationCardKeyDown(event, notification)}
-                          role={notification.kind === 'approval_required' ? undefined : 'button'}
-                          tabIndex={notification.kind === 'approval_required' ? undefined : 0}
-                        >
-                          <div className="notification-menu-item-header">
-                            <p className="notification-menu-agent">
-                              {/* While the access catalog is still loading the
-                               * display-name map is unknown — skeleton the line
-                               * instead of flashing the raw slug (QA parity with
-                               * the control-ui header fix). */}
-                              {agentsCatalogLoading ? (
-                                <span
-                                  className="notification-menu-agent-skeleton"
-                                  aria-label="Loading agent name"
-                                />
+                      {notifications.map(notification => {
+                        const canOpen = canOpenNotification(notification)
+                        // Wait for the access catalog before replacing the title placeholder.
+                        const title = agentsCatalogLoading ? (
+                          <span
+                            className="notification-menu-agent-skeleton"
+                            aria-label="Loading agent name"
+                          />
+                        ) : (
+                          notificationAgentDisplay(notification.agentName)
+                        )
+                        return (
+                          <article
+                            key={notification.id}
+                            data-testid="notification-menu-item"
+                            className={`notification-menu-item${canOpen ? ' is-clickable' : ''}${
+                              notification.read ? '' : ' unread'
+                            }`}
+                            onClick={
+                              canOpen
+                                ? event => {
+                                    if (!isNestedNotificationAction(event))
+                                      openNotification(notification)
+                                  }
+                                : undefined
+                            }
+                          >
+                            <div className="notification-menu-item-header">
+                              {canOpen ? (
+                                <Button
+                                  variant="ghost"
+                                  color="neutral"
+                                  className="notification-menu-agent notification-menu-agent--action"
+                                  aria-label={
+                                    agentsCatalogLoading ? 'Open notification' : undefined
+                                  }
+                                  onClick={() => openNotification(notification)}
+                                >
+                                  {title}
+                                </Button>
                               ) : (
-                                notificationAgentDisplay(notification.agentName)
+                                <p className="notification-menu-agent">{title}</p>
                               )}
-                            </p>
-                            <span className="notification-menu-time">
-                              {formatNotificationTime(notification.timestamp)}
-                            </span>
-                          </div>
-                          {notification.kind === 'approval_required' ? (
-                            <p className="notification-menu-text">
-                              {resolveNotificationActionText(notification)}
-                            </p>
-                          ) : (
-                            <div className="notification-menu-text notification-menu-text--markdown">
-                              <ReactMarkdown remarkPlugins={[remarkGfm]}>
-                                {notificationPreviewText(notification.kind, notification.text)}
-                              </ReactMarkdown>
+                              <span className="notification-menu-time">
+                                {formatNotificationTime(notification.timestamp)}
+                              </span>
                             </div>
-                          )}
-                          <div className="notification-menu-footer">
-                            <Pill
-                              className={`notification-pill notification-pill-footer ${notificationPillClass(
-                                notification.kind
-                              )}`}
-                              tone={notificationPillTone(notification.kind)}
-                            >
-                              {notificationPillLabel(notification.kind)}
-                            </Pill>
-                            <div className="notification-menu-actions">
+                            {notification.kind === 'approval_required' ? (
+                              <p className="notification-menu-text">
+                                {resolveNotificationActionText(notification)}
+                              </p>
+                            ) : (
+                              <div className="notification-menu-text notification-menu-text--markdown">
+                                <ReactMarkdown remarkPlugins={[remarkGfm]}>
+                                  {notificationPreviewText(notification.kind, notification.text)}
+                                </ReactMarkdown>
+                              </div>
+                            )}
+                            <div className="notification-menu-footer">
+                              <Pill size="sm" tone={notificationPillTone(notification.kind)}>
+                                {notificationKindLabel(notification.kind)}
+                              </Pill>
+                              <div className="notification-menu-actions">
+                                {notification.kind === 'approval_required' &&
+                                  !notification.approvalState && (
+                                    <>
+                                      <Button
+                                        className="notification-action-btn approve"
+                                        color="success"
+                                        disabled={
+                                          Boolean(notificationActionById[notification.id]) ||
+                                          !notification.approval
+                                        }
+                                        onClick={() => {
+                                          if (!notification.approval) return
+                                          void onApproveNotification(notification)
+                                        }}
+                                        size="xs"
+                                        variant="soft"
+                                      >
+                                        {notificationActionById[notification.id] === 'approving'
+                                          ? 'Approving...'
+                                          : 'Approve'}
+                                      </Button>
+                                      <Button
+                                        className="notification-action-btn deny"
+                                        color="danger"
+                                        disabled={
+                                          Boolean(notificationActionById[notification.id]) ||
+                                          !notification.approval
+                                        }
+                                        onClick={() => {
+                                          if (!notification.approval) return
+                                          void onDenyNotification(notification)
+                                        }}
+                                        size="xs"
+                                        variant="soft"
+                                      >
+                                        {notificationActionById[notification.id] === 'denying'
+                                          ? 'Denying...'
+                                          : 'Deny'}
+                                      </Button>
+                                    </>
+                                  )}
+                                {notification.approvalState === 'denied' && (
+                                  <Pill size="sm" tone="danger">
+                                    Denied
+                                  </Pill>
+                                )}
+                              </div>
                               <IconButton
                                 className="notification-delete-btn"
                                 color="danger"
@@ -940,81 +977,28 @@ export const HeaderActions = React.memo(function HeaderActions({
                                   <path d="M9 7v4.5" />
                                 </svg>
                               </IconButton>
-                              {notification.kind !== 'approval_required' && (
-                                <Button
-                                  className="notification-open-btn"
-                                  color="primary"
-                                  onClick={() => openNotification(notification)}
-                                  size="xs"
-                                  variant="soft"
-                                >
-                                  Open
-                                </Button>
-                              )}
-                              {notification.kind === 'approval_required' &&
-                                !notification.approvalState && (
-                                  <>
-                                    <Button
-                                      className="notification-action-btn approve"
-                                      color="success"
-                                      disabled={
-                                        Boolean(notificationActionById[notification.id]) ||
-                                        !notification.approval
-                                      }
-                                      onClick={() => {
-                                        if (!notification.approval) return
-                                        void onApproveNotification(notification)
-                                      }}
-                                      size="xs"
-                                      variant="soft"
-                                    >
-                                      {notificationActionById[notification.id] === 'approving'
-                                        ? 'Approving...'
-                                        : 'Approve'}
-                                    </Button>
-                                    <Button
-                                      className="notification-action-btn deny"
-                                      color="danger"
-                                      disabled={
-                                        Boolean(notificationActionById[notification.id]) ||
-                                        !notification.approval
-                                      }
-                                      onClick={() => {
-                                        if (!notification.approval) return
-                                        void onDenyNotification(notification)
-                                      }}
-                                      size="xs"
-                                      variant="soft"
-                                    >
-                                      {notificationActionById[notification.id] === 'denying'
-                                        ? 'Denying...'
-                                        : 'Deny'}
-                                    </Button>
-                                  </>
-                                )}
-                              {notification.kind === 'approval_required' &&
-                                notification.approvalState && (
-                                  <span
-                                    className={`notification-action-state ${notification.approvalState}`}
-                                  >
-                                    {notification.approvalState === 'approved'
-                                      ? 'Approved'
-                                      : 'Denied'}
-                                  </span>
-                                )}
                             </div>
-                          </div>
-                        </div>
-                      ))}
+                          </article>
+                        )
+                      })}
                     </div>
                   </section>
                 )}
 
-                {showNotificationTrayEmpty && (
-                  <p className="notification-menu-empty">
-                    No notifications or pending approvals right now.
-                  </p>
-                )}
+                {!notificationTrayHasItems &&
+                  (notificationTrayLoading ? (
+                    <div
+                      className="notification-menu-loading"
+                      role="status"
+                      aria-label="Loading notifications and approvals"
+                    >
+                      <span className="notification-inline-spinner" aria-hidden="true" />
+                    </div>
+                  ) : (
+                    <p className="notification-menu-empty">
+                      No notifications or pending approvals right now.
+                    </p>
+                  ))}
               </div>
             </div>
           )}
