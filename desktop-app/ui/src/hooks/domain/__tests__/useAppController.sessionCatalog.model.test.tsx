@@ -735,13 +735,14 @@ function onDispatch(real: Real, d: Dispatch) {
     }
     entry.lastAppliedSeq = event.issueSeq
     // S3: a page of another team's scope changes no entry of the current one.
-    // The team that asked for the page decides; a shared session's key cannot.
+    // The team that asked for the page decides, since a shared session's key
+    // cannot; a key only the other team's catalog lists is another scope too,
+    // whoever asked (a page answered from the catalog of a team since left).
     const team = currentServerTeam(real)
     const issuedTeam = real.issuedTeamBySeq.get(event.issueSeq)
     const otherScope =
-      issuedTeam !== undefined
-        ? issuedTeam !== team
-        : !d.key.includes(`::${teamPrefix(team)}`) && !d.key.includes(`::${sharedPrefix()}`)
+      (issuedTeam !== undefined && issuedTeam !== team) ||
+      (!d.key.includes(`::${teamPrefix(team)}`) && !d.key.includes(`::${sharedPrefix()}`))
     if (d.after !== d.before && otherScope) {
       violation(real, 'S3', `${d.key}: a page of another scope changed it (now ${team})`)
     }
