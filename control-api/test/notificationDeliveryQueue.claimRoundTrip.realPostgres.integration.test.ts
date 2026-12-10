@@ -893,6 +893,26 @@ describeRealPostgres('Slack delivery claim round trip: control-api replay', () =
       const failed = await leaseState(delivery)
       expect(failed).toMatchObject({ status: 'retrying', attempts: 1 })
       expect(failed.next).toBeGreaterThan(claimed.next)
+
+      // The `failed` outcome: a delivery claimed through the same channel whose
+      // attempts reached the terminal limit (the fail SET turns attempts >= 5
+      // into `failed`). Another Host is refused and leaves it unchanged; the
+      // owner's fail ends it.
+      const lastAttempt = await pluginDelivery(userId)
+      expect(await claimedIds(app, PLUGIN_HOST, onA)).toEqual([lastAttempt])
+      await pool.query(`UPDATE notification_deliveries SET attempts = 5 WHERE id = $1`, [
+        lastAttempt,
+      ])
+      const atLimit = await leaseState(lastAttempt)
+      expect(atLimit).toMatchObject({ status: 'retrying', attempts: 5 })
+      const readsBefore = channelReads(reads, 'plugin-s7')
+      expect((await terminal(app, 'fail', lastAttempt, 'plugin-s7-other-host', onA)).status).toBe(
+        404
+      )
+      expect(await leaseState(lastAttempt)).toEqual(atLimit)
+      expect(channelReads(reads, 'plugin-s7')).toBe(readsBefore + 1)
+      expect((await terminal(app, 'fail', lastAttempt, PLUGIN_HOST, onA)).status).toBe(204)
+      expect(await leaseState(lastAttempt)).toMatchObject({ status: 'failed', attempts: 5 })
     })
 
     it('a re-claim through another channel binds the delivery to it; the first claimant is refused', async () => {
