@@ -243,6 +243,24 @@ describe('MermaidDiagram (spec 140 A3 rows)', () => {
     expect(logged).not.toContain('A -->')
   })
 
+  it('a rendered SVG without a usable viewBox falls back and logs the size stage', async () => {
+    // Mermaid output whose root has no viewBox cannot be given an intrinsic size.
+    fakeMermaid.render.mockImplementationOnce(async id => ({
+      svg: `<svg id="${id}" width="100%" xmlns="http://www.w3.org/2000/svg"><g></g></svg>`,
+      diagramType: 'flowchart-v2',
+    }))
+    const { container } = render(<MermaidDiagram source={A} />)
+    await flush()
+
+    expect(fakeMermaid.render).toHaveBeenCalledTimes(1)
+    expect(diagrams(container)).toEqual([])
+    expect(codeTexts(container)).toEqual([A])
+    expect(container.querySelector('p.da-gfs-markdown-mermaid__note')?.textContent).toBe(NOTE)
+    expect(warn.mock.calls).toEqual([
+      ['[GfsPreview] Mermaid diagram could not be rendered (stage: size): Error'],
+    ])
+  })
+
   it('T-R8: the same text again does not render again and keeps the image', async () => {
     fakeMermaid.mode = 'manual'
     const view = render(<MermaidDiagram source={A} />)
