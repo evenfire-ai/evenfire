@@ -1358,14 +1358,6 @@ function switchInInstance(w: World, record: SwitchRecord): boolean {
 }
 
 /**
- * Whether a PUT of the switch run may have stored Manual, as far as the run
- * can know: one whose answer it never received (hung, dropped or timed out),
- * or a 5xx. Read from the fake's log, not from the outcome. This suite's PUT
- * answers that are 2xx always hold a Host, and no PUT here stores less than it
- * sends (see "What is out of the model"), so a 2xx answer never leaves the
- * ceiling in doubt.
- */
-/**
  * Whether the run's last read or answer showed the ceiling is not Manual now,
  * after which no earlier PUT of the run can store it: a read with no approval
  * block (the switch writes nothing then), or a 2xx PUT answer holding a Host
@@ -1390,6 +1382,15 @@ function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
   })
 }
 
+/**
+ * Whether a PUT of the switch run may have stored Manual, as far as the run
+ * can know: one whose answer it never received (hung, dropped or timed out),
+ * or a 5xx. Read from the fake's log, not from the outcome. This suite's PUT
+ * answers that are 2xx always hold a Host, so a 2xx answer never leaves the
+ * ceiling in doubt: it shows what was stored. Under the v0.12.1 CRD that can
+ * be less than the switch sent (see "What is out of the model"); then
+ * `switchSettledNotManual` says the run ended on a Host that is not Manual.
+ */
 function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
   return w.fake.log.some(entry => {
     const tag = w.owners.get(entry.seq)
