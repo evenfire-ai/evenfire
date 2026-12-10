@@ -565,6 +565,8 @@ type Real = {
   hideCapFull: boolean
   /** A capped hide was answered in this run: later hides are judged hidden (L3). */
   hideCapMet: boolean
+  /** Keys the catalog answered `hidden_limit`: settled by their ack, never sent again (L3). */
+  hideLimitedKeys: Set<string>
   /** `chat:getIndex` answers without the scheduler (a held gesture's own reads). */
   indexUnscheduled: boolean
   /**
@@ -3121,6 +3123,7 @@ async function setup(
     hideRetryUntil: 0,
     hideCapFull: false,
     hideCapMet: false,
+    hideLimitedKeys: new Set(),
     indexUnscheduled: false,
     outboxPending: new Map(),
     outboxEndsTask: new Map(),
@@ -3383,8 +3386,32 @@ async function setup(
             : failures.hideBadRequest
       )
     }
+    // L3: a `hidden_limit` is settled by its ack; resending it would meet the
+    // same cap. Judged on the POST, whether or not the cap has lifted since.
+    const keyOf = (item: unknown) => {
+      const { agent, chatId } = item as { agent: string; chatId: string }
+      return `${agent}:${chatId}`
+    }
+    for (const item of items) {
+      if (real.hideLimitedKeys.has(keyOf(item))) {
+        violation(
+          real,
+          'L3',
+          `${keyOf(item)} was sent again after the catalog answered hidden_limit`
+        )
+      }
+    }
     const capped = real.hideCapFull
     const answer = server.hideSessions(clerum.boundIdentity(), scope, items)
+    void answer.then(
+      result => {
+        if (result.status !== 'ok') return
+        for (const entry of result.rejected) {
+          if (entry.code === 'hidden_limit') real.hideLimitedKeys.add(keyOf(items[entry.index]))
+        }
+      },
+      () => undefined
+    )
     // The fake answers at once: the cap met this POST, and lifts for the next.
     if (capped) {
       liftHideCap(real)
