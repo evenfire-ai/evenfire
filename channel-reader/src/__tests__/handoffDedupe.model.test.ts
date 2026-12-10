@@ -523,8 +523,14 @@ type S110Handoff = {
   conversationKey: string
   markKey: string
   expected: SlackHandoffResponse
-  /** Why the model expects that answer, for the coverage witnesses. */
-  expectedReason: 'accepted' | 'notDeliverable' | 'absent' | 'saturated'
+  /**
+   * Why the model expects that answer, for the coverage witnesses.
+   * `acceptMarked`: a Slack repeat of a Key channel-reader already accepted,
+   * answered ok by the accept mark before any adapter or queue check (X1).
+   */
+  expectedReason: 'accepted' | 'acceptMarked' | 'notDeliverable' | 'absent' | 'saturated'
+  /** An `acceptMarked` repeat sent while its adapter could not deliver (D1). */
+  refusedWhileUndeliverable?: boolean
   acceptedDuringRebuild: boolean
   /** Index of the restart in progress when it was accepted during a rebuild. */
   rebuildRestart: number | null
@@ -567,7 +573,11 @@ type S110Model = {
   handoffs: S110Handoff[]
   /** Per conversation key: accepted hand-offs whose job has not ended. */
   queued: Map<string, number[]>
-  /** Mark keys of every accepted hand-off. */
+  /**
+   * Mark keys of every accepted hand-off. For a Slack hand-off this is also
+   * channel-reader's accept mark: no command removes one (no sweep runs, and
+   * restart() keeps processedProviderEvents).
+   */
   acceptedMarkKeys: Set<string>
   /** Set from the start of the restart's teardown until restart() settles. */
   rebuilding: boolean
@@ -694,10 +704,6 @@ class S110Real {
   readonly unkeyedConfirmNonces: string[] = []
   /** The mark entry each keyed confirm saw, to check that X102 never replaced it (S-104). */
   readonly markAtConfirm = new Map<string, unknown>()
-  /** Jobs that ended without an authorize: skipped as processed or in flight. */
-  skippedRepeats = 0
-  /** Of those, the jobs whose mark was already written when they started. */
-  skippedAsProcessed = 0
   private restartOutcome: S110RestartOutcome = 'ok'
   readonly internals: {
     adapterRebuild: Promise<void> | null
@@ -772,18 +778,10 @@ class S110Real {
       const busyKeys = [...this.running.values()].filter(value => value > 0).length
       this.maxConcurrentKeys = Math.max(this.maxConcurrentKeys, busyKeys)
       this.jobsStarted.push(seq)
-      const authorizesBefore = this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0
-      const markedAtStart = (
-        this.reader as unknown as { processedProviderEvents: Map<string, unknown> }
-      ).processedProviderEvents.has(handoff.markKey)
       try {
         await handleMessages(messages)
       } finally {
         this.running.set(key, (this.running.get(key) ?? 1) - 1)
-        if ((this.authorizeCallsByMarkKey.get(handoff.markKey) ?? 0) === authorizesBefore) {
-          this.skippedRepeats += 1
-          if (markedAtStart) this.skippedAsProcessed += 1
-        }
         this.jobsEnded.push(seq)
         const queue = this.model.queued.get(key) ?? []
         const index = queue.indexOf(seq)
@@ -1117,7 +1115,12 @@ class S110Real {
     const total = [...model.queued.values()].reduce((sum, queue) => sum + queue.length, 0)
     let expected: SlackHandoffResponse
     let expectedReason: S110Handoff['expectedReason']
-    if (!model.rebuilding && adapterState !== 'deliverable') {
+    if (model.acceptedMarkKeys.has(markKey)) {
+      // X1, D1: the accept mark is checked first, in every adapter state and
+      // during a rebuild; the repeat takes no queue slot.
+      expected = { ok: true }
+      expectedReason = 'acceptMarked'
+    } else if (!model.rebuilding && adapterState !== 'deliverable') {
       expected = { ok: false, status: 503, error: 'slack_adapter_unavailable' }
       expectedReason = adapterState
     } else if (
@@ -1147,6 +1150,8 @@ class S110Real {
       rebuildRestart: accepted && model.rebuilding ? model.restarts.length - 1 : null,
       idleFresh:
         accepted && !model.rebuilding && depth === 0 && !model.acceptedMarkKeys.has(markKey),
+      refusedWhileUndeliverable:
+        expectedReason === 'acceptMarked' && !model.rebuilding && adapterState !== 'deliverable',
     }
     model.handoffs.push(handoff)
     if (accepted) {
@@ -1269,6 +1274,15 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
       // S-203: no 503 while the rebuild flag was set or for a deliverable adapter.
       if (handoff.acceptedDuringRebuild || handoff.expectedReason === 'accepted') {
         violations.push(`S-203: hand-off ${seq} answered 503 during a rebuild or when deliverable`)
+      }
+    }
+    // X1: a repeat refused by the accept mark takes no queue slot, so it runs
+    // no job, creates no task and reaches no approve route.
+    if (handoff.expectedReason === 'acceptMarked') {
+      if (real.jobsStarted.includes(seq)) violations.push(`X1: refused repeat ${seq} ran a job`)
+      if (real.createSeqs.includes(seq)) violations.push(`X1: refused repeat ${seq} created a task`)
+      if (real.approveSeqs.includes(seq)) {
+        violations.push(`X1: refused click ${seq} reached the approve route`)
       }
     }
     // L-201, observed during the run: an idle key's answer arrives while its
@@ -1616,7 +1630,11 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       runsWithHandoffDuringRebuild: 0,
       notDeliverable503: 0,
       absentAdapter503: 0,
-      repeatsSkippedAsProcessed: 0,
+      // Slack repeats channel-reader refused by its accept mark, counted from
+      // its own duplicate lines (liveness witness of X1; Addendum 3), and those
+      // sent while the adapter could not deliver (D1).
+      repeatsRefusedByAcceptMark: 0,
+      repeatsRefusedByAcceptMarkWhileUndeliverable: 0,
       runsWithConcurrentJobsOfDifferentKeys: 0,
       hungKeys: 0,
       idleKeyAnswersWithPendingAuthorize: 0,
@@ -1713,6 +1731,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
               s.schedule(Promise.resolve(), 'conversations.info')
             const model = s110EmptyModel()
             const real = new S110Real(s, model)
+            const warnsBefore = warn.mock.calls.length
             try {
               await real.initialize()
               await fc.asyncModelRun(() => ({ model, real }), commands)
@@ -1734,7 +1753,18 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
             coverage.absentAdapter503 += model.handoffs.filter(
               h => h.expectedReason === 'absent'
             ).length
-            coverage.repeatsSkippedAsProcessed += real.skippedAsProcessed
+            const acceptDuplicateLines = warn.mock.calls
+              .slice(warnsBefore)
+              .filter(call =>
+                String(call[0]).startsWith('[Main] Duplicate provider message ignored: accepted:')
+              ).length
+            const refusedRepeats = model.handoffs.filter(h => h.expectedReason === 'acceptMarked')
+            // Every repeat the model refuses is one refusal logged by channel-reader.
+            expect(acceptDuplicateLines).toBe(refusedRepeats.length)
+            coverage.repeatsRefusedByAcceptMark += acceptDuplicateLines
+            coverage.repeatsRefusedByAcceptMarkWhileUndeliverable += refusedRepeats.filter(
+              h => h.refusedWhileUndeliverable
+            ).length
             if (real.maxConcurrentKeys >= 2) coverage.runsWithConcurrentJobsOfDifferentKeys += 1
             coverage.hungKeys += model.hungKeys.size
             coverage.idleKeyAnswersWithPendingAuthorize += model.handoffs.filter(

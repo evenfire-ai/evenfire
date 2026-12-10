@@ -171,7 +171,11 @@ const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
-/** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
+/**
+ * Telegram and Slack can redeliver the same provider event while poll offsets
+ * settle. Also the life of a Slack accept mark (`accepted:` keys): Slack's last
+ * retry of an event comes about 6 minutes after the first delivery.
+ */
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /** One "you are not linked" notice per Slack user per conversation per day. */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
@@ -276,11 +280,13 @@ export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
 /**
  * The one reply sent when a conversation queue refuses a message or a button
  * click (per-conversation depth or total bound). It is conditional because the
- * refused copy can be the twin of a Slack post that was accepted: a Slack retry
- * served by two workflow-approval-request-reader replicas, or the second copy
- * that a pre-upgrade workflow-approval-request-reader forwards during a rolling
- * upgrade. The provider-event dedupe runs inside the queued job, after the
- * enqueue, and the queue key has no message `ts`.
+ * refused copy can be a copy of a post that is accepted anyway: a Slack copy
+ * refused before its twin was accepted (a refused enqueue writes no accept
+ * mark), a Slack copy that reaches another channel-reader pod during a rollout,
+ * or a Teams or Telegram redelivery, whose provider-event dedupe runs inside the
+ * queued job, after the enqueue. The queue key has no message `ts`. A Slack copy
+ * of a Key this process already accepted is answered ok by the accept mark in
+ * `handleSlackHandoff`, before the queue, and gets no notice.
  */
 export const CONVERSATION_QUEUE_FULL_NOTICE =
   'Too many messages are waiting in this chat. If you get no reply to this message once the current replies arrive, resend it or click the button again.'
@@ -797,7 +803,11 @@ export class ChannelReader {
   /**
    * Recently processed provider events keyed by the stable provider event id
    * (scoped to the receiving CommunicationChannel when the message names one),
-   * or by channel message identity.
+   * or by channel message identity (`provider:` and `message:` keys, written by
+   * the job). Also the Slack accept marks (`accepted:` keys, written when a
+   * Slack message or click hand-off is accepted) and the Slack enrollment marks
+   * (`enrollment:` keys). The poll cycle's sweep removes every kind after
+   * PROVIDER_EVENT_DEDUPE_TTL_MS.
    */
   private processedProviderEvents: Map<string, ProcessedProviderEvent> = new Map()
   /**
@@ -1758,6 +1768,16 @@ export class ChannelReader {
     if (request.kind === 'slack.message' || request.kind === 'slack.attachment-message.v1') {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
+      // The reader keeps no Slack dedupe state: it hands off every delivery of
+      // an event (twins, retries after a lost answer, a click sent twice).
+      // channel-reader accepts a Key once per mark life. The check runs before
+      // the adapter checks, so a repeat of an accepted Key is answered ok even
+      // while the adapter is down, and is never reported as dropped.
+      const acceptKey = this.slackAcceptKey(request)
+      if (this.processedProviderEvents.has(acceptKey)) {
+        console.warn(`[Main] Duplicate provider message ignored: ${acceptKey}`)
+        return { ok: true }
+      }
       if (request.workflowRunId) {
         // Without the Slack adapter the result could not be posted: refuse the
         // hand-off as retryable instead of answering ok for a delivery that
@@ -1766,7 +1786,10 @@ export class ChannelReader {
           return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
         }
         // The delivery posts its own failure text to the user, so the hand-off
-        // is answered at once and the delivery runs detached.
+        // is answered at once and the delivery runs detached. The click is
+        // accepted here, so the mark is set before the delivery starts and is
+        // kept whatever the delivery's outcome.
+        this.processedProviderEvents.set(acceptKey, { seenAt: Date.now() })
         void this.deliverProviderWorkflowResult(message, request.workflowRunId).catch(err =>
           logCaughtError('error', 'slack_workflow_result_delivery_failed', err)
         )
@@ -1775,7 +1798,14 @@ export class ChannelReader {
       if (!this.canEnqueueHandoff(message)) {
         return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
       }
-      return this.enqueueConversationMessage(message)
+      // The enqueue is synchronous, so nothing runs between the check above and
+      // the mark. A refused enqueue (429) writes no mark: a later hand-off of
+      // the Key can still be accepted.
+      const response = this.enqueueConversationMessage(message)
+      if (response.ok) {
+        this.processedProviderEvents.set(acceptKey, { seenAt: Date.now() })
+      }
+      return response
     }
 
     if (request.kind === 'slack.enrollment') {
@@ -2711,6 +2741,18 @@ export class ChannelReader {
         }
       }
     }
+  }
+
+  /**
+   * The accept mark of one Slack message or click hand-off: the receiving
+   * CommunicationChannel and the provider event id, as in the job's
+   * `provider:` key, under its own prefix (the job drops a Key whose
+   * `provider:` entry exists). Called only after `slackMessageFromHandoff`
+   * accepted the body, which guarantees all three values are non-empty.
+   */
+  private slackAcceptKey(handoff: SlackMessageHandoff): string {
+    const target = handoff.providerTarget
+    return `accepted:${target.communicationChannelNamespace}/${target.communicationChannelName}:${handoff.providerEventId.trim()}`
   }
 
   private providerEventDedupeKey(msg: Message): string | null {
