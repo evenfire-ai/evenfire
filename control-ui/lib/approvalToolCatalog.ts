@@ -93,6 +93,7 @@ export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'desktop_type', asks: 'never' },
   { name: 'file_read', asks: 'never' },
   { name: 'file_write', asks: 'never' },
+  { name: 'git_read', asks: 'always' },
   { name: 'http_request', asks: 'always' },
   { name: 'json_transform', asks: 'never' },
   { name: 'memory_read', asks: 'never' },

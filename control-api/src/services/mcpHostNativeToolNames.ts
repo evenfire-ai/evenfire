@@ -55,6 +55,7 @@ export const MCP_HOST_NATIVE_TOOL_NAMES: readonly string[] = [
   'desktop_type',
   'file_read',
   'file_write',
+  'git_read',
   'http_request',
   'json_transform',
   'memory_read',

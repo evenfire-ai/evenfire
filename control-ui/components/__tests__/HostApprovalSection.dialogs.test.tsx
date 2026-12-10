@@ -169,7 +169,12 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     await clickSave()
     const dialog = await screen.findByRole('alertdialog', { name: LOOSENING_DIALOG_TITLE })
 
+    // git_read follows shell_exec's Required (new copy, for the owner's sign-off).
     expect(listedItems(dialog)).toEqual([
+      [
+        'git_read',
+        'git_read asks whenever file_read or shell_exec is Required. This save leaves none of them Required, so git_read calls can run without an approval card.',
+      ],
       [
         'shell_exec',
         'Back to Default: in Auto, shell commands can run after a model check instead of asking every time.',
@@ -219,6 +224,10 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       ],
       ['custom_lookup', `Required removed. ${unknownDefault}`],
       ['file_write', 'Back to Default, which never asks: calls can run without an approval card.'],
+      [
+        'git_read',
+        'git_read asks whenever file_read or shell_exec is Required. This save leaves none of them Required, so git_read calls can run without an approval card.',
+      ],
       ['http_request', 'Set to Skip: calls can run without an approval card.'],
       [
         'shell_exec',
@@ -419,7 +428,10 @@ describe('HostApprovalSection: a reconfirm the dialog cannot ask again (review I
   // save's own read finds an item no dialog confirmed.
   const RECONFIRM = {
     kind: 'reconfirm',
-    items: [{ path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' }],
+    items: [
+      { path: 'tools.git_read', rule: 'leader_required_removed' },
+      { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
+    ],
   }
   const NOT_SENT =
     "The save was not sent: this agent's approval settings changed while it was saving, so its changes need confirming again. Make the changes again and save."

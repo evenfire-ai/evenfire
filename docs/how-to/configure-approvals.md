@@ -473,7 +473,9 @@ Open the agent in Control UI and choose the **Approvals** tab, between
   Skip**. A change that loosens approval (a tool set to Skip, or Required put
   back to Default on a tool whose default is Skip, among others) lists each
   loosening item in a confirmation dialog, and the save is sent only after
-  you confirm. Saving writes `spec.approval.tools` and nothing else on the
+  you confirm. Removing the last Required on `shell_exec` or `file_read` also
+  lists `git_read`, which follows them, wherever it would then run without a
+  card. Saving writes `spec.approval.tools` and nothing else on the
   Host, except on a first save (below). Nothing set here changes MCP tools:
   they ask in `manual` and `auto` sessions and run with no card at
   `allow_all`.
@@ -521,7 +523,8 @@ without a card:
 - tools set to Skip, and tools that never ask (the page lists them);
 - approvals chats already gave: "Always allow" for every tool except shell, in
   every chat; "Always allow" for shell and approvals for the rest of a task on
-  `shell_exec` and `http_request`, in chats that were already in Manual;
+  `shell_exec` and `http_request`, in chats that were already in Manual (a
+  shell approval also covers `git_read`);
   `cron_manage` approvals, in every chat;
 - scheduled tasks (on stateless agents they still ask before creating or
   enabling another schedule).

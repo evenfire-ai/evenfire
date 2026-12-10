@@ -1,6 +1,6 @@
 {
   "_source": {
-    "commit": "a39d614bbc821785748e37d426c45ff2a0c715ff",
+    "commit": "d360bd68578f45e070537f3277982ee2ddd8e115",
     "producer": "mcp-host/src/core/approval/__tests__/approvalProducerFixtures.test.ts",
     "notes": [
       "asks[tool][key] is true when every call of the tool shows a card in that context. Grants are empty.",
@@ -8,7 +8,8 @@
       "effectiveMode is effectiveApprovalMode(stored, ceiling, cap) over every combination. override is true, false or absent (no tools.<name> entry).",
       "Interactive tasks (cronFired false): the controller TaskExecutor builds, then decideApproval with the session channel and, for cron_manage create and enable on a stateless Host, statelessCronSchedule, as toolCallPolicy.ts passes them. Only a card asks, so a classify result (the shell judge decides) does not, and neither does a refusal: at allow_all, Telegram, Slack and Teams have no approval step, so there a guardrail ask and a stateless schedule are refused and every other call runs.",
       "Cron-fired tasks: on a stateless Host, the cron_manage-only gate, whose suspension is the card; on other Hosts no gate runs.",
-      "cron_manage is called with every action its schema lists, because the stateless gate reads the action.",
+      "cron_manage is called with every action its schema lists, because the stateless gate reads the action. git_read is called twice, a names-only call (status) and a content call (show), because in auto only a content call shows a card (contentRead).",
+      "follows names, for a tool, the tools whose Required override also makes it ask (its approvalAlso for the calls made here). A true on one of them gives exactly the answers of the tool's own true, and a false or absent one changes nothing (checked). json_transform follows file_read only for a call with a file, which is not among the calls made here.",
       "Answers come from a registry with the GFS download store. Without the store, under designated approvers, and for a sender who is not a listed approver, every answer of a name registered alike is the same (checked). Whether the sender is a listed approver changes only the channel cap, which effectiveMode carries.",
       "custom_tool and server__tool stand for a custom row and an MCP tool. Where chat does not register a tool (mcp-host-tool-approval.json), its row is the gate's answer for that name.",
       "channelType rpc is the Desktop channel."
@@ -1246,6 +1247,26 @@
       "manual|true|*|false|*|*|*": true,
       "manual|true|*|true|*|*|*": false
     },
+    "git_read": {
+      "allow_all|absent|*|false|*|*|*": false,
+      "allow_all|absent|*|true|*|*|*": false,
+      "allow_all|false|*|false|*|*|*": false,
+      "allow_all|false|*|true|*|*|*": false,
+      "allow_all|true|*|false|*|*|*": false,
+      "allow_all|true|*|true|*|*|*": false,
+      "auto|absent|*|false|*|*|*": false,
+      "auto|absent|*|true|*|*|*": false,
+      "auto|false|*|false|*|*|*": false,
+      "auto|false|*|true|*|*|*": false,
+      "auto|true|*|false|*|*|*": true,
+      "auto|true|*|true|*|*|*": false,
+      "manual|absent|*|false|*|*|*": true,
+      "manual|absent|*|true|*|*|*": false,
+      "manual|false|*|false|*|*|*": false,
+      "manual|false|*|true|*|*|*": false,
+      "manual|true|*|false|*|*|*": true,
+      "manual|true|*|true|*|*|*": false
+    },
     "http_request": {
       "allow_all|absent|*|false|*|*|*": false,
       "allow_all|absent|*|true|*|*|*": false,
@@ -1624,5 +1645,8 @@
       "manual|*|*|false|*|*|*": true,
       "manual|*|*|true|*|*|*": false
     }
+  },
+  "follows": {
+    "git_read": ["file_read", "shell_exec"]
   }
 }

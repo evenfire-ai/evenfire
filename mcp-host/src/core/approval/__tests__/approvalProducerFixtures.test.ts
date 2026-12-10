@@ -136,6 +136,23 @@ describe('approval producer fixtures for Control UI', () => {
     })
   }
 
+  function baseContext(overrides: AsksContext = {}): AsksContext {
+    return {
+      effectiveMode: 'manual',
+      override: 'absent',
+      channelType: 'rpc',
+      cronFired: 'false',
+      stateless: 'false',
+      allowStatelessCron: 'false',
+      judge: 'true',
+      ...overrides,
+    }
+  }
+
+  function keyOfContext(context: AsksContext): string {
+    return KEY_VALUES.map(([field]) => context[field]).join('|')
+  }
+
   it('pins the tools chat registers and their requiresApproval()', () => {
     pin(TOOL_FILE, fixtures.toolApproval)
   })
@@ -205,6 +222,14 @@ describe('approval producer fixtures for Control UI', () => {
       contexts.map(context => (context.desktopTools ? true : null))
     )
     expect(tools.shell_exec).toEqual(contexts.map(() => true))
+    // The probe passed in every context, and the shell and file tools share one root.
+    expect(tools.git_read).toEqual(contexts.map(() => true))
+  })
+
+  it('records that the git probe adds git_read alone, and whom git_read follows', () => {
+    expect(fixtures.gitProbeEffect).toEqual({ added: ['git_read'], removed: [], changed: [] })
+    // approvalAlso: a Required shell_exec or file_read makes git_read ask (checked in the build).
+    expect(fixtures.approvalAsks.follows).toEqual({ git_read: ['file_read', 'shell_exec'] })
   })
 
   it('records what the GFS download store changes, and what turns its delivery off', () => {
@@ -233,11 +258,12 @@ describe('approval producer fixtures for Control UI', () => {
       storeUnavailable: loseDownload,
       shellExecSkipped: loseDownload,
       // Without a caller root the file tools are not registered either.
+      // git_read reads the file tools' root, so it goes with them.
       noCallerRoot: {
-        none: delta({ removed: fileTools }),
-        read: delta({ removed: [...download, ...fileTools] }),
-        write: delta({ removed: fileTools }),
-        'read-write': delta({ removed: [...download, ...fileTools] }),
+        none: delta({ removed: [...fileTools, 'git_read'] }),
+        read: delta({ removed: [...download, ...fileTools, 'git_read'] }),
+        write: delta({ removed: [...fileTools, 'git_read'] }),
+        'read-write': delta({ removed: [...download, ...fileTools, 'git_read'] }),
       },
     })
   })
@@ -310,6 +336,20 @@ describe('approval producer fixtures for Control UI', () => {
     expect(asksAt('shell_exec', { cronFired: 'true', ...statelessAllowed })).toBe(false)
     expect(asksAt('cron_manage', { cronFired: 'true', ...statelessAllowed })).toBe(false)
 
+    // git_read: manual asks; in auto only a content call asks, so the row
+    // (every call) asks only when Required; Skip never asks.
+    expect(asksAt('git_read')).toBe(true)
+    expect(asksAt('git_read', { effectiveMode: 'auto' })).toBe(false)
+    expect(asksAt('git_read', { effectiveMode: 'auto', override: 'true' })).toBe(true)
+    expect(asksAt('git_read', { override: 'false' })).toBe(false)
+    expect(asksAt('git_read', { effectiveMode: 'allow_all', override: 'true' })).toBe(false)
+    expect(
+      fixtures.gitReadCalls.content[keyOfContext(baseContext({ effectiveMode: 'auto' }))]
+    ).toBe(true)
+    expect(fixtures.gitReadCalls.names[keyOfContext(baseContext({ effectiveMode: 'auto' }))]).toBe(
+      false
+    )
+
     // workflow_trigger asks from Desktop, not from Telegram, Slack or Teams.
     expect(asksAt('workflow_trigger')).toBe(true)
     expect(asksAt('workflow_trigger', { channelType: 'telegram' })).toBe(false)
@@ -356,6 +396,43 @@ describe('approval producer fixtures for Control UI', () => {
     }
     // Some override changes do let an action run, so the check above is not empty.
     expect(freed).toBeGreaterThan(0)
+  })
+
+  it('loses no git_read call loosening that a ceiling counts, though the row is every call', () => {
+    // In auto, Default to Skip lets the content call run while the row (every
+    // call asks) is false both before and after. The oracle still sees it:
+    // the row loosens in manual in the same context, which every ceiling counts.
+    const calls = fixtures.gitReadCalls
+    expect(Object.keys(calls).sort()).toEqual(['content', 'names'])
+    for (const [call, byKey] of Object.entries(calls)) {
+      expect(Object.keys(byKey), call).toHaveLength(720)
+    }
+    const overrides = KEY_VALUES[1][1]
+    let freed = 0
+    let freedOnlyInManual = 0
+    for (const context of everyAsksContext().filter(each => each.override === 'absent')) {
+      for (const from of overrides) {
+        for (const to of overrides) {
+          if (from === to) continue
+          const before = { ...context, override: from }
+          const after = { ...context, override: to }
+          const letsOneRun = Object.values(calls).some(
+            byKey => byKey[keyOfContext(before)] && !byKey[keyOfContext(after)]
+          )
+          if (!letsOneRun) continue
+          freed += 1
+          const rowLoosens = (mode: string) =>
+            entryAt('git_read', { ...before, effectiveMode: mode }) &&
+            !entryAt('git_read', { ...after, effectiveMode: mode })
+          const here = rowLoosens(context.effectiveMode)
+          if (!here) freedOnlyInManual += 1
+          expect(here || rowLoosens('manual'), keyOfContext(before)).toBe(true)
+        }
+      }
+    }
+    expect(freed).toBeGreaterThan(0)
+    // Partner: the manual fallback is needed, so the check is not the row's own.
+    expect(freedOnlyInManual).toBeGreaterThan(0)
   })
 
   it('finds exactly one asks entry for every tool in every context', () => {

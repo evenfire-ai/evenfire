@@ -37,6 +37,13 @@ export interface NativeToolMeta {
   conditional?: { conditions: string }
   /** Registered only in Desktop chats (the Desktop tool set). */
   desktopOnly?: boolean
+  /**
+   * The tools whose Required this tool follows: mcp-host's `approvalAlso`
+   * (nativeApprovalCause.ts). A `true` on one of them makes this tool ask as
+   * its own Required would. Pinned to the producer fixture's `follows` by
+   * the loosening oracle.
+   */
+  follows?: readonly string[]
 }
 
 export const NATIVE_TOOLS: NativeToolMeta[] = [
@@ -272,6 +279,7 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     name: 'git_read',
     codeDefault: 'required',
     description: 'Read-only git in a workspace repository (no shell).',
+    follows: ['file_read', 'shell_exec'],
     riskHint:
       'Skip makes git_read run without a card, including reads of file content, unless shell_exec or file_read is set to Required. Under the default, auto asks before git_read reads file content.',
   },
@@ -373,11 +381,13 @@ export const NO_OVERRIDES_TEXT =
  * What an explicit Required adds over the tool's own default. In
  * Auto, an admin's Required shows a card for every call of these tools
  * (`decideApproval`'s `admin_forced` cause), where their default lets
- * http_request run and sends shell commands to the model check.
+ * http_request run, sends shell commands to the model check, and runs a
+ * git_read call that returns only names, ids and metadata.
  */
 export const EXPLICIT_REQUIRED_NOTES: Readonly<Record<string, string>> = {
   shell_exec: 'Auto asks on every shell command',
   http_request: 'Auto asks on every HTTP request',
+  git_read: 'Auto asks on every git_read call',
 }
 
 /** The first save on an agent with no approval settings of its own. */
@@ -433,6 +443,8 @@ const DEFAULT_IN_AUTO_TEXT: Readonly<Record<string, string>> = {
     'Back to Default: in Auto, shell commands can run after a model check instead of asking every time.',
   http_request:
     'Back to Default: in Auto, HTTP requests run with no card instead of asking every time.',
+  git_read:
+    'Back to Default: in Auto, git_read calls that return only names, ids and metadata run with no card instead of asking every time.',
 }
 
 /**
@@ -458,6 +470,8 @@ export const LOOSENING_RULE_TEXT: Readonly<
     `${removed ? 'Required removed.' : 'Set to Skip.'} ${
       name.includes('__') ? MCP_NAME_UNKNOWN_DEFAULT_TEXT : UNKNOWN_DEFAULT_TEXT
     }`,
+  leader_required_removed: ({ name }) =>
+    `${name} asks whenever ${(NATIVE_TOOLS.find(tool => tool.name === name)?.follows ?? []).join(' or ')} is Required. This save leaves none of them Required, so ${name} calls can run without an approval card.`,
   policy_open_on_first_save: () =>
     'Any channel user can approve tool calls from a channel, and their sessions there can run above Manual where the channel allows it. The cluster default this replaces may have been stricter.',
 }

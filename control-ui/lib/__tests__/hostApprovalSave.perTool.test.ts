@@ -626,9 +626,13 @@ describe('per-tool save protocol (spec §6.4)', () => {
       })
       const asked = await saveTools(input)
 
+      // git_read follows shell_exec's Required, which the save removes.
       expect(asked).toEqual({
         kind: 'reconfirm',
-        items: [{ path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' }],
+        items: [
+          { path: 'tools.git_read', rule: 'leader_required_removed' },
+          { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
+        ],
       })
       expect(writes(fake), 'PUTs before confirming').toEqual([])
       const confirmed = asked.kind === 'reconfirm' ? asked.items : []

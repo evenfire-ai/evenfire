@@ -72,6 +72,8 @@ import { DefaultLoopController } from '../../orchestration/loopConfig'
 import { SessionSearchService } from '../../sessionSearch'
 import { SpilloverStorage } from '../../spillover'
 import { registerDesktopTools } from '../../tools/desktopTools'
+import { gitReadReturnsContent } from '../../tools/gitRead/definition'
+import { type GitReadAvailability, probeGitReadWith } from '../../tools/gitRead/probe'
 import { NativeToolRegistry } from '../../tools/nativeToolRegistry'
 import type { WorkflowCallerContext } from '../../tools/workflowShared'
 import type { Attachment } from '../../types'
@@ -108,6 +110,8 @@ export interface ToolApprovalFile extends ProducerFile {
 export interface ApprovalAsksFile extends ProducerFile {
   keys: string[]
   asks: Record<string, Record<string, boolean>>
+  /** Tool to the tools whose Required override it follows (see the notes). */
+  follows: Record<string, string[]>
 }
 
 /** Tool names one registry adds, removes or changes against another, sorted. */
@@ -147,7 +151,14 @@ export interface ApprovalProducerFixtures {
   senderCaps: { listed: ApprovalMode; unlisted: ApprovalMode }
   /** cron_manage's answer per action and full key, from the recorded registry; not pinned. */
   cronManageActions: Record<string, Record<string, boolean>>
+  /** git_read's answer per call (names-only, content) and full key; not pinned. */
+  gitReadCalls: Record<GitReadCall, Record<string, boolean>>
+  /** What the git probe adds to chat's registry: the same in every context without a store. */
+  gitProbeEffect: ToolDelta
 }
+
+/** The two git_read calls the gate tells apart (toolCallPolicy.ts passes `contentRead`). */
+export type GitReadCall = 'names' | 'content'
 
 /** Names no tool registers: one custom row and one MCP tool. */
 export const CUSTOM_TOOL_PROBE = 'custom_tool'
@@ -159,7 +170,8 @@ const TOOL_APPROVAL_NOTES = [
   "tools[name][i] is the tool's own requiresApproval() in contexts[i]; null means chat does not register the tool there.",
   'The registry is built as TaskExecutor builds it for a chat task, with registerDesktopTools after it.',
   'channelType rpc is the Desktop channel: mcp-host has no separate desktop channel type.',
-  'Held in every context: the message carries one PDF file attachment (clerum__attachment_read, clerum__document_read and, with gfs.write, clerum__gfs_save_attachment), one context-files mount is configured (clerum__context_files_*), native tool discovery is on (clerum__tool_search, clerum__tool_describe, clerum__tool_call), and a workspace, spillover storage and session search are wired.',
+  'Held in every context: the message carries one PDF file attachment (clerum__attachment_read, clerum__document_read and, with gfs.write, clerum__gfs_save_attachment), one context-files mount is configured (clerum__context_files_*), native tool discovery is on (clerum__tool_search, clerum__tool_describe, clerum__tool_call), a workspace, spillover storage and session search are wired, and the git probe found a safe git (main.ts sets nativeTool.gitRead from probeGitRead, which TaskExecutor passes to the registry).',
+  'git_read is registered where the probe passed and the shell and file tools share one root: every recorded context. Without the probe it is the only tool missing (checked); without a caller root it goes with the file tools.',
   'workflowTools: the workflow gateway and runtime credentials are configured. On telegram, slack and teams the sender also has a resolved provider identity; an rpc message carries its chat id.',
   'gfsDownloadStore: the Host GFS download store is available and the task has its caller root, wired as a running Host wires them; a running Host always has a store. Contexts with false have no store, and their values equal those with an unavailable store (checked in every context).',
   'The store contexts vary the channel and the GFS scopes, the inputs its wiring reads. The store changes the same tools in all 320 contexts without one (checked): it adds clerum__gfs_download, which needs gfs.read.',
@@ -172,7 +184,8 @@ const APPROVAL_ASKS_NOTES = [
   'effectiveMode is effectiveApprovalMode(stored, ceiling, cap) over every combination. override is true, false or absent (no tools.<name> entry).',
   'Interactive tasks (cronFired false): the controller TaskExecutor builds, then decideApproval with the session channel and, for cron_manage create and enable on a stateless Host, statelessCronSchedule, as toolCallPolicy.ts passes them. Only a card asks, so a classify result (the shell judge decides) does not, and neither does a refusal: at allow_all, Telegram, Slack and Teams have no approval step, so there a guardrail ask and a stateless schedule are refused and every other call runs.',
   'Cron-fired tasks: on a stateless Host, the cron_manage-only gate, whose suspension is the card; on other Hosts no gate runs.',
-  'cron_manage is called with every action its schema lists, because the stateless gate reads the action.',
+  'cron_manage is called with every action its schema lists, because the stateless gate reads the action. git_read is called twice, a names-only call (status) and a content call (show), because in auto only a content call shows a card (contentRead).',
+  "follows names, for a tool, the tools whose Required override also makes it ask (its approvalAlso for the calls made here). A true on one of them gives exactly the answers of the tool's own true, and a false or absent one changes nothing (checked). json_transform follows file_read only for a call with a file, which is not among the calls made here.",
   'Answers come from a registry with the GFS download store. Without the store, under designated approvers, and for a sender who is not a listed approver, every answer of a name registered alike is the same (checked). Whether the sender is a listed approver changes only the channel cap, which effectiveMode carries.',
   `${CUSTOM_TOOL_PROBE} and ${MCP_TOOL_PROBE} stand for a custom row and an MCP tool. Where chat does not register a tool (mcp-host-tool-approval.json), its row is the gate's answer for that name.`,
   'channelType rpc is the Desktop channel.',
@@ -234,6 +247,24 @@ const NO_GRANTS = {
   autoShell: { wholeTool: false, commands: new Set<string>() },
 }
 const LIVE_GFS_DOWNLOAD: ReadonlySet<string> = new Set(['clerum__gfs_download'])
+
+/**
+ * A probe that passed, as main.ts stores it in nativeTool.gitRead: the real
+ * probe over a root-owned git 2.39 in /usr/bin, so the fixture does not depend
+ * on the git of the machine that records it.
+ */
+const GIT_PROBE: GitReadAvailability = probeGitReadWith({
+  exists: file => file === '/usr/bin/git',
+  realpath: file => file,
+  stat: () => ({ uid: 0, mode: 0o755 }),
+  version: () => 'git version 2.39.5\n',
+})
+
+/** The two git_read calls: the gate reads only whether a call can return file content. */
+const GIT_READ_CALLS: Readonly<Record<GitReadCall, Record<string, unknown>>> = {
+  names: { subcommand: 'status' },
+  content: { subcommand: 'show' },
+}
 
 /** The Host approval block without overrides, and the same block under designated approvers. */
 type ApprovalPolicy = Pick<ApprovalConfig, 'defaultPolicy' | 'channels'>
@@ -368,8 +399,10 @@ async function pdfAttachment(): Promise<Attachment> {
   return attachment
 }
 
-function nativeToolConfig(statelessLifecycle: boolean): NativeToolConfig {
+function nativeToolConfig(statelessLifecycle: boolean, gitProbe: boolean): NativeToolConfig {
+  if (!GIT_PROBE.available) throw new Error('the fixture git probe did not pass')
   return {
+    ...(gitProbe ? { gitRead: GIT_PROBE } : {}),
     workspacePath: WORKSPACE_PATH,
     shellTimeout: 5000,
     toolTimeout: 60_000,
@@ -464,7 +497,14 @@ function callerRoot(runtime: GfsRuntimeFixture, message: IncomingMessage): strin
 
 /** Chat's native registry, as TaskExecutor.createToolRegistry builds it. */
 async function buildChatRegistry(
-  task: { inputs: RegistryInputs; sender: string; store: StoreVariant; policy: ApprovalPolicy },
+  task: {
+    inputs: RegistryInputs
+    sender: string
+    store: StoreVariant
+    policy: ApprovalPolicy
+    /** Whether the git probe passed; true unless a check takes it away. */
+    gitProbe?: boolean
+  },
   attachment: Attachment,
   runtime: GfsRuntimeFixture
 ): Promise<BuiltRegistry> {
@@ -506,7 +546,7 @@ async function buildChatRegistry(
       })
     : false
   const registry = new NativeToolRegistry(
-    nativeToolConfig(task.inputs.statelessLifecycle),
+    nativeToolConfig(task.inputs.statelessLifecycle, task.gitProbe ?? true),
     CONVERSATION_ID,
     new CronScheduler(new MessageQueue(), { statelessLifecycle: task.inputs.statelessLifecycle }),
     message,
@@ -587,13 +627,14 @@ function recordsStoreContext(inputs: RegistryInputs): boolean {
 async function buildToolApproval(
   attachment: Attachment,
   runtime: GfsRuntimeFixture
-): Promise<{ file: ToolApprovalFile; storeEffect: StoreEffect }> {
+): Promise<{ file: ToolApprovalFile; storeEffect: StoreEffect; gitProbeEffect: ToolDelta }> {
   const contexts: ToolContext[] = []
   const approvals: Array<Map<string, boolean>> = []
   const storeContexts: ToolContext[] = []
   const storeApprovals: Array<Map<string, boolean>> = []
   const storeDeltas = new Map<GfsScopeSet, ToolDelta>()
   const flipDeltas = new Map(STORE_FLIPS.map(flip => [flip, new Map<GfsScopeSet, ToolDelta>()]))
+  let gitProbeEffect: ToolDelta | undefined
   for (const statelessLifecycle of BOOLEANS) {
     for (const allowStatelessCronManage of BOOLEANS) {
       for (const channelType of CHANNEL_TYPES) {
@@ -609,17 +650,28 @@ async function buildToolApproval(
                 workflowTools,
               }
               await withRegistryEnv(inputs, async () => {
-                const approvalWith = async (store: StoreVariant) =>
+                const approvalWith = async (store: StoreVariant, gitProbe = true) =>
                   registeredApproval(
                     (
                       await buildChatRegistry(
-                        { inputs, sender: SENDER, store, policy: OPEN_POLICY },
+                        { inputs, sender: SENDER, store, policy: OPEN_POLICY, gitProbe },
                         attachment,
                         runtime
                       )
                     ).registry
                   )
                 const none = await approvalWith('none')
+                // The git probe adds the same tools in every context.
+                const probeDelta = toolDelta(await approvalWith('none', false), none)
+                if (
+                  gitProbeEffect &&
+                  JSON.stringify(gitProbeEffect) !== JSON.stringify(probeDelta)
+                ) {
+                  throw new Error(
+                    `the git probe changes ${JSON.stringify(probeDelta)} at ${JSON.stringify(inputs)}, but ${JSON.stringify(gitProbeEffect)} elsewhere`
+                  )
+                }
+                gitProbeEffect = probeDelta
                 const available = await approvalWith('available')
                 const unavailable = await approvalWith('storeUnavailable')
                 const unlike = toolDelta(none, unavailable)
@@ -657,8 +709,10 @@ async function buildToolApproval(
       GfsScopeSet,
       ToolDelta
     >
+  if (!gitProbeEffect) throw new Error('no context checked the git probe')
   return {
     file: { _source: { producer: PRODUCER, notes: TOOL_APPROVAL_NOTES }, contexts, tools },
+    gitProbeEffect,
     storeEffect: {
       store: byScopes(storeDeltas),
       flips: Object.fromEntries(
@@ -709,8 +763,20 @@ function overrideConfig(
   }
 }
 
-/** The calls the gate tells apart. The stateless gate reads cron_manage's action. */
+/**
+ * The calls the gate tells apart. The stateless gate reads cron_manage's
+ * action; the auto column reads whether a git_read call can return content.
+ */
 function callArguments(registry: NativeToolRegistry, toolName: string): Record<string, unknown>[] {
+  if (toolName === 'git_read') {
+    if (
+      gitReadReturnsContent(GIT_READ_CALLS.names) ||
+      !gitReadReturnsContent(GIT_READ_CALLS.content)
+    ) {
+      throw new Error('the git_read calls are not one names-only call and one content call')
+    }
+    return [GIT_READ_CALLS.names, GIT_READ_CALLS.content]
+  }
   if (toolName !== 'cron_manage') return [{}]
   const schema = registry.get(toolName)?.parametersSchema() as
     | { properties?: { action?: { enum?: unknown } } }
@@ -753,6 +819,8 @@ function answerAsks(
       STATELESS_CRON_GATED_ACTIONS.has(action),
     grants: NO_GRANTS,
     ...(command !== undefined ? { command } : {}),
+    // As toolCallPolicy.ts readDecision passes it.
+    ...(call.toolName === 'git_read' ? { contentRead: gitReadReturnsContent(call.args) } : {}),
     classifierAvailable: task.judge,
   })
   return decision.kind === 'card'
@@ -805,6 +873,81 @@ interface RegistryAnswers {
   answers: Map<string, Map<string, boolean>>
   /** cron_manage's action to full key to whether that call asks. */
   cronManageActions: Map<string, Map<string, boolean>>
+  /** git_read's call to full key to whether that call asks. */
+  gitReadCalls: Map<GitReadCall, Map<string, boolean>>
+}
+
+/**
+ * Whether each call of `toolName` asks, by full key, with the Host's
+ * `spec.approval.tools` set to `tools` and the key's override field set to
+ * `override`. Every (stored, ceiling, cap) combination with one effective
+ * mode must agree.
+ */
+function toolCallAnswers(
+  built: BuiltRegistry,
+  policy: ApprovalPolicy,
+  inputs: RegistryInputs,
+  toolName: string,
+  tools: Record<string, boolean> | undefined,
+  override: Override
+): Map<string, boolean[]> {
+  const approvalConfig: ApprovalConfig = { ...policy, ...(tools ? { tools } : {}) }
+  const calls = callArguments(built.registry, toolName)
+  const byKey = new Map<string, boolean[]>()
+  for (const cronFired of BOOLEANS) {
+    const controller = taskController(built, () => approvalConfig, {
+      cronFired,
+      statelessLifecycle: inputs.statelessLifecycle,
+    })
+    const results = calls.map(args => ({
+      args,
+      answer: controller.beforeTool(toolName, args, CALL_ID),
+    }))
+    for (const stored of MODES) {
+      for (const ceiling of MODES) {
+        for (const cap of MODES) {
+          const mode = effectiveApprovalMode(stored, ceiling, cap)
+          for (const judge of BOOLEANS) {
+            const perCall = results.map(({ args, answer }) =>
+              answerAsks(
+                answer,
+                { toolName, args },
+                {
+                  cronFired,
+                  mode,
+                  judge,
+                  channelType: inputs.channelType,
+                  statelessLifecycle: inputs.statelessLifecycle,
+                }
+              )
+            )
+            const key = [
+              mode,
+              override,
+              inputs.channelType,
+              cronFired,
+              inputs.statelessLifecycle,
+              inputs.allowStatelessCronManage,
+              judge,
+            ].join('|')
+            const earlier = byKey.get(key)
+            if (earlier && JSON.stringify(earlier) !== JSON.stringify(perCall)) {
+              throw new Error(
+                `${toolName} at ${key}: two (stored, ceiling, cap) combinations with this effective mode disagree`
+              )
+            }
+            byKey.set(key, perCall)
+          }
+        }
+      }
+    }
+  }
+  return byKey
+}
+
+/** The `tools` map of a Host whose only override is `toolName` at `override`. */
+function overrideTools(toolName: string, override: Override): Record<string, boolean> | undefined {
+  return override === 'absent' ? undefined : { [toolName]: override === 'true' }
 }
 
 /** Every answer of one registry. */
@@ -816,65 +959,113 @@ function registryAnswers(
 ): RegistryAnswers {
   const answers = new Map(names.map(name => [name, new Map<string, boolean>()]))
   const cronManageActions = new Map<string, Map<string, boolean>>()
-  // Set for each tool and override before the controller is asked.
-  let approvalConfig: ApprovalConfig | undefined
-  for (const cronFired of BOOLEANS) {
-    const controller = taskController(built, () => approvalConfig, {
-      cronFired,
-      statelessLifecycle: inputs.statelessLifecycle,
-    })
-    for (const toolName of names) {
-      const asksByKey = answers.get(toolName)!
-      const calls = callArguments(built.registry, toolName)
-      for (const override of OVERRIDES) {
-        approvalConfig = overrideConfig(policy, toolName, override)
-        const results = calls.map(args => ({
-          args,
-          answer: controller.beforeTool(toolName, args, CALL_ID),
-        }))
-        for (const stored of MODES) {
-          for (const ceiling of MODES) {
-            for (const cap of MODES) {
-              const mode = effectiveApprovalMode(stored, ceiling, cap)
-              for (const judge of BOOLEANS) {
-                const perCall = results.map(({ args, answer }) =>
-                  answerAsks(
-                    answer,
-                    { toolName, args },
-                    {
-                      cronFired,
-                      mode,
-                      judge,
-                      channelType: inputs.channelType,
-                      statelessLifecycle: inputs.statelessLifecycle,
-                    }
-                  )
-                )
-                const key = [
-                  mode,
-                  override,
-                  inputs.channelType,
-                  cronFired,
-                  inputs.statelessLifecycle,
-                  inputs.allowStatelessCronManage,
-                  judge,
-                ].join('|')
-                setAnswer(asksByKey, key, perCall.every(Boolean), toolName)
-                if (toolName !== 'cron_manage') continue
-                results.forEach(({ args }, index) => {
-                  const action = String(args.action)
-                  const byKey = cronManageActions.get(action) ?? new Map<string, boolean>()
-                  cronManageActions.set(action, byKey)
-                  setAnswer(byKey, key, perCall[index], `cron_manage ${action}`)
-                })
-              }
-            }
-          }
+  const gitReadCalls = new Map<GitReadCall, Map<string, boolean>>()
+  for (const toolName of names) {
+    const asksByKey = answers.get(toolName)!
+    const calls = callArguments(built.registry, toolName)
+    for (const override of OVERRIDES) {
+      const byKey = toolCallAnswers(
+        built,
+        policy,
+        inputs,
+        toolName,
+        overrideTools(toolName, override),
+        override
+      )
+      for (const [key, perCall] of byKey) {
+        setAnswer(asksByKey, key, perCall.every(Boolean), toolName)
+        if (toolName === 'cron_manage') {
+          calls.forEach((args, index) => {
+            const action = String(args.action)
+            const actionAnswers = cronManageActions.get(action) ?? new Map<string, boolean>()
+            cronManageActions.set(action, actionAnswers)
+            setAnswer(actionAnswers, key, perCall[index], `cron_manage ${action}`)
+          })
+        }
+        if (toolName === 'git_read') {
+          calls.forEach((args, index) => {
+            const call: GitReadCall = gitReadReturnsContent(args) ? 'content' : 'names'
+            const callAnswers = gitReadCalls.get(call) ?? new Map<string, boolean>()
+            gitReadCalls.set(call, callAnswers)
+            setAnswer(callAnswers, key, perCall[index], `git_read ${call}`)
+          })
         }
       }
     }
   }
-  return { answers, cronManageActions }
+  return { answers, cronManageActions, gitReadCalls }
+}
+
+/**
+ * The tools each registered tool follows: the names its `approvalAlso`
+ * returns for the calls made here. Checked through the real controller: a
+ * true on one of them gives exactly the tool's answers under its own true, for
+ * every own override, and a false gives exactly its answers without it.
+ */
+function checkedFollows(
+  built: BuiltRegistry,
+  names: readonly string[],
+  policy: ApprovalPolicy,
+  inputs: RegistryInputs
+): Map<string, string[]> {
+  const follows = new Map<string, string[]>()
+  for (const toolName of names) {
+    const tool = built.registry.get(toolName)
+    if (!tool?.approvalAlso) continue
+    const leaders = [
+      ...new Set(
+        callArguments(built.registry, toolName).flatMap(args => [...tool.approvalAlso!(args)])
+      ),
+    ].sort()
+    if (leaders.length === 0) continue
+    follows.set(toolName, leaders)
+    for (const leader of leaders) {
+      for (const own of OVERRIDES) {
+        const ownTools = overrideTools(toolName, own) ?? {}
+        const same = (a: Map<string, boolean[]>, b: Map<string, boolean[]>) =>
+          JSON.stringify([...a]) === JSON.stringify([...b])
+        const asOwnTrue = toolCallAnswers(
+          built,
+          policy,
+          inputs,
+          toolName,
+          { [toolName]: true },
+          own
+        )
+        const leaderTrue = toolCallAnswers(
+          built,
+          policy,
+          inputs,
+          toolName,
+          { ...ownTools, [leader]: true },
+          own
+        )
+        if (!same(leaderTrue, asOwnTrue)) {
+          throw new Error(`${toolName} (${own}) with ${leader} true differs from its own true`)
+        }
+        const without = toolCallAnswers(
+          built,
+          policy,
+          inputs,
+          toolName,
+          overrideTools(toolName, own),
+          own
+        )
+        const leaderFalse = toolCallAnswers(
+          built,
+          policy,
+          inputs,
+          toolName,
+          { ...ownTools, [leader]: false },
+          own
+        )
+        if (!same(leaderFalse, without)) {
+          throw new Error(`${toolName} (${own}) with ${leader} false differs from without it`)
+        }
+      }
+    }
+  }
+  return follows
 }
 
 interface AsksVariant {
@@ -939,10 +1130,13 @@ async function buildApprovalAsks(
   file: ApprovalAsksFile
   checks: AsksVariantCheck[]
   cronManageActions: ApprovalProducerFixtures['cronManageActions']
+  gitReadCalls: ApprovalProducerFixtures['gitReadCalls']
 }> {
   const names = [...toolNames, CUSTOM_TOOL_PROBE, MCP_TOOL_PROBE]
   const full = new Map(names.map(name => [name, new Map<string, boolean>()]))
   const actionsFull = new Map<string, Map<string, boolean>>()
+  const gitCallsFull = new Map<GitReadCall, Map<string, boolean>>()
+  let follows: Map<string, string[]> | undefined
   const checks: AsksVariantCheck[] = ASKS_VARIANTS.map(({ variant }) => ({
     variant,
     compared: 0,
@@ -986,6 +1180,17 @@ async function buildApprovalAsks(
             actionsFull.set(action, all)
             for (const [key, asks] of byKey) all.set(key, asks)
           }
+          for (const [call, byKey] of recorded.gitReadCalls) {
+            const all = gitCallsFull.get(call) ?? new Map<string, boolean>()
+            gitCallsFull.set(call, all)
+            for (const [key, asks] of byKey) all.set(key, asks)
+          }
+          // The same tools follow the same leaders in every context.
+          const here = checkedFollows(recorded.built, names, RECORDED_ASKS.policy, inputs)
+          if (follows && JSON.stringify([...follows]) !== JSON.stringify([...here])) {
+            throw new Error(`follows ${JSON.stringify([...here])} at ${JSON.stringify(inputs)}`)
+          }
+          follows = here
           for (const [index, variant] of ASKS_VARIANTS.entries()) {
             compareAnswers(recorded, await answersOf(variant), checks[index])
           }
@@ -998,11 +1203,19 @@ async function buildApprovalAsks(
       _source: { producer: PRODUCER, notes: APPROVAL_ASKS_NOTES },
       keys: KEY_FIELDS.map(([field]) => field),
       asks: Object.fromEntries(names.map(name => [name, collapse(name, full.get(name)!)])),
+      follows: Object.fromEntries(
+        [...(follows ?? new Map<string, string[]>())].sort(([a], [b]) =>
+          a < b ? -1 : a > b ? 1 : 0
+        )
+      ),
     },
     checks,
     cronManageActions: Object.fromEntries(
       [...actionsFull].map(([action, byKey]) => [action, Object.fromEntries(byKey)])
     ),
+    gitReadCalls: Object.fromEntries(
+      [...gitCallsFull].map(([call, byKey]) => [call, Object.fromEntries(byKey)])
+    ) as ApprovalProducerFixtures['gitReadCalls'],
   }
 }
 
@@ -1029,6 +1242,8 @@ export async function buildApprovalProducerFixtures(): Promise<ApprovalProducerF
       asksVariants: asks.checks,
       senderCaps: senderCaps(),
       cronManageActions: asks.cronManageActions,
+      gitReadCalls: asks.gitReadCalls,
+      gitProbeEffect: tools.gitProbeEffect,
     }
   } finally {
     await closeGfsRuntime(runtime)

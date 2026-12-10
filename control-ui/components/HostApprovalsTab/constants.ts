@@ -218,7 +218,7 @@ export const SKIP_TOOLS_TEXT = 'tools set to Skip'
  */
 export const NEVER_ASK_LISTED_BELOW_TEXT = 'tools that never ask (listed below)'
 export const CHATS_ALREADY_GAVE_TEXT =
-  "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec and http_request, in chats that were already in Manual; cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule)."
+  "approvals chats already gave: 'Always allow' for every tool except shell, in every chat; 'Always allow' for shell and approvals for the rest of a task on shell_exec and http_request, in chats that were already in Manual (a shell approval also covers git_read); cron_manage approvals, in every chat; and scheduled tasks (on stateless agents they still ask before creating or enabling another schedule)."
 export const NO_EFFECT_WHEN_OFF_TEXT =
   'This has no effect if your platform team turned approvals off for the cluster.'
 

@@ -66,9 +66,11 @@ five steps live together.
    is baked into `mcp-host`. Of the always-on native tools the
    editor lists, only `http_request` and `shell_exec` default to Required and
    the rest to Skip; conditionally-registered tools carry their own defaults
-   (`cron_manage` and the desktop `browser_open` / `browser_navigate` tools
-   also default to Required; `cron_manage` and `workflow_trigger` show as
-   "Default (varies)" because their default depends on context). See
+   (`cron_manage`, `git_read` and the desktop `browser_open` /
+   `browser_navigate` tools also default to Required, and `git_read` also asks
+   whenever `shell_exec` or `file_read` is Required; `cron_manage` and
+   `workflow_trigger` show as "Default (varies)" because their default depends
+   on context). See
    [Configure approvals](../how-to/configure-approvals.md).
 
    ![Control UI Approvals tab of an agent: Set to Manual now, the approval modes, who can approve, or run above Manual, from a channel, and per-tool overrides with http_request set to Skip and shell_exec Required](../assets/control-ui-approvals-tab.webp)

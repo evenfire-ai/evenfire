@@ -32,6 +32,11 @@
  * - cron_manage is recorded as "every action asks". Ruling 19's producer test
  *   pins that every per-action loosening is also a recorded loosening, so the
  *   collapse loses none for an override change.
+ * - git_read is recorded as "every call asks" over a names-only call and a
+ *   content call: in auto only the content call shows a card. The producer
+ *   test pins that a call that stops asking makes the row stop asking in that
+ *   mode or in manual, which every ceiling counts, so the collapse loses no
+ *   loosening a Host can see.
  *
  * Left out: clerum__tool_call, the only tool on TOOL_PARITY_EXCLUSIONS. Its
  * rows are the gate's answer for the bridge name, which production never
@@ -39,9 +44,15 @@
  * (resolveBridgeCall in mcp-host/src/core/orchestration/toolUseLoopToolBatch.ts).
  * The rows therefore describe a card production never shows.
  *
- * Paths are independent. The asks key has no field for another tool's
- * override, so a tool's answer never depends on one, and the items of a
- * multi-path save are the union of its single-path items (spec A6).
+ * Paths are independent except where a tool follows another's Required. The
+ * asks key has no field for another tool's override; the table's `follows`
+ * says which tools follow which (git_read follows file_read and shell_exec),
+ * and the producer checked that a Required leader gives the follower exactly
+ * its own Required answers, while a Skip or Default leader changes nothing.
+ * The oracle reads a follower at its effective override (Required when a
+ * leader is), so a leader's change can loosen its follower, and the follower's
+ * path then needs an item. Without followers, the items of a multi-path save
+ * are the union of its single-path items (spec A6).
  *
  * One cross-tool effect is registration, not asking (Ruling 21):
  * - On a Host with a GFS download store, tools.shell_exec: false unregisters
@@ -64,6 +75,7 @@ import { effectiveApproval } from '../approvalEffective'
 import {
   LOOSENING_RULES,
   type LooseningItem,
+  TOOL_FOLLOWS,
   TOOL_LOOSENING_EXCEPTIONS,
   looseningItems,
   looseningItemsConfirmed,
@@ -75,7 +87,19 @@ type Override = 'true' | 'false' | 'absent'
 type Flag = 'false' | 'true'
 type HostFacts = { ceiling: Ceiling; stateless: Flag; allowStatelessCron: Flag }
 type Case = { tool: string; from: Override; to: Override; host: HostFacts }
-type Outcome = Case & { items: LooseningItem[]; witness: string | null }
+/** A follower of the changed tool: its effective change, its witness, and whether its path has an item. */
+type FollowerOutcome = {
+  follower: string
+  from: Override
+  to: Override
+  witness: string | null
+  listed: boolean
+}
+type Outcome = Case & {
+  items: LooseningItem[]
+  witness: string | null
+  followers: FollowerOutcome[]
+}
 
 const ASKS_FILE = resolve(
   __dirname,
@@ -84,6 +108,7 @@ const ASKS_FILE = resolve(
 const TABLE = JSON.parse(readFileSync(ASKS_FILE, 'utf8')) as {
   keys: string[]
   asks: Record<string, Record<string, boolean>>
+  follows: Record<string, string[]>
 }
 
 /** Every value each key field takes, in key order, as the producer test records them. */
@@ -197,6 +222,19 @@ function oracleWitness(tool: string, from: Override, to: Override, host: HostFac
   return null
 }
 
+/** The tools that follow `leader`'s Required, by the table's `follows`. */
+function followersOf(leader: string): string[] {
+  return Object.keys(TABLE.follows)
+    .filter(follower => TABLE.follows[follower].includes(leader) && ORACLE_TOOLS.includes(follower))
+    .sort()
+}
+
+/** A tool's override as its gate reads it: Required when a tool it follows is Required. */
+function effective(tool: string, overrides: Readonly<Record<string, Override>>): Override {
+  if ((TABLE.follows[tool] ?? []).some(leader => overrides[leader] === 'true')) return 'true'
+  return overrides[tool] ?? 'absent'
+}
+
 /** A block whose only override is `tool` at `value`. */
 function block(tool: string, value: Override): Record<string, unknown> {
   return value === 'absent' ? { tools: {} } : { tools: { [tool]: value === 'true' } }
@@ -235,13 +273,26 @@ function sweep(): Outcome[] {
       for (const to of OVERRIDES) {
         if (from === to) continue
         for (const host of HOSTS) {
+          const items = singlePathItems(tool, from, to, host.ceiling)
+          const followers = followersOf(tool).map(follower => {
+            const effFrom = effective(follower, { [tool]: from })
+            const effTo = effective(follower, { [tool]: to })
+            return {
+              follower,
+              from: effFrom,
+              to: effTo,
+              witness: effFrom === effTo ? null : oracleWitness(follower, effFrom, effTo, host),
+              listed: items.some(item => item.path === `tools.${follower}`),
+            }
+          })
           outcomes.push({
             tool,
             from,
             to,
             host,
-            items: singlePathItems(tool, from, to, host.ceiling),
+            items,
             witness: oracleWitness(tool, from, to, host),
+            followers,
           })
         }
       }
@@ -336,6 +387,13 @@ describe('the asks table this oracle reads', () => {
     expect(TABLE_PROBLEMS).toEqual([])
   })
 
+  it("pins the function's follower map to the table's follows", () => {
+    expect(TOOL_FOLLOWS).toEqual(TABLE.follows)
+    // Partner: the map is not empty, so the follower checks below run.
+    expect(followersOf('shell_exec')).toEqual(['git_read'])
+    expect(followersOf('file_read')).toEqual(['git_read'])
+  })
+
   it('covers every native row, one custom name and one server__tool name, leaving out only clerum__tool_call', () => {
     expect([...ORACLE_EXCLUDED]).toEqual(['clerum__tool_call'])
     // The exclusion removes a real entry of the table.
@@ -370,25 +428,51 @@ describe('looseningItems against the oracle, single path', () => {
     let excused = 0
     for (const outcome of outcomes) {
       const path = `tools.${outcome.tool}`
-      if (outcome.items.length > 1 || outcome.items.some(item => item.path !== path)) {
+      const allowed = new Set([path, ...outcome.followers.map(f => `tools.${f.follower}`)])
+      const paths = outcome.items.map(item => item.path)
+      if (new Set(paths).size !== paths.length || paths.some(each => !allowed.has(each))) {
         malformed.push(`${describeCase(outcome)}: ${JSON.stringify(outcome.items)}`)
       }
-      const listed = outcome.items.length > 0
-      if (outcome.witness !== null && listed) agreed += 1
-      if (outcome.witness !== null && !listed) missing.push(describeCase(outcome))
-      if (outcome.witness === null && listed) {
+      const own = outcome.items.find(item => item.path === path)
+      if (outcome.witness !== null && own) agreed += 1
+      if (outcome.witness !== null && !own) missing.push(describeCase(outcome))
+      if (outcome.witness === null && own) {
         if (excusedBy(outcome).length > 0) excused += 1
-        else unexplained.push(`${describeCase(outcome)}: ${outcome.items[0].rule}`)
+        else unexplained.push(`${describeCase(outcome)}: ${own.rule}`)
       }
     }
     expect(malformed).toEqual([])
     expect(missing).toEqual([])
     expect(unexplained).toEqual([])
-    // Partners: 58 tools × 6 changes × 12 Hosts were compared; the function and
-    // the oracle agree on 1,396 loosening cases, and 60 items are excused.
-    expect(outcomes).toHaveLength(4176)
-    expect(agreed).toBe(1396)
+    // Partners: 59 tools × 6 changes × 12 Hosts were compared; on each
+    // changed path the function and the oracle agree on 1,428 loosening
+    // cases, and 60 items are excused. git_read added its 72 changes and 32
+    // agreed cases: Required or Default to Skip on every Host (24), and
+    // Required to Default on the 8 Hosts above Manual.
+    expect(outcomes).toHaveLength(4248)
+    expect(agreed).toBe(1428)
     expect(excused).toBe(60)
+  })
+
+  it('followers: a leader change lists its follower exactly where the follower loosens', () => {
+    const missing: string[] = []
+    const extra: string[] = []
+    let agreed = 0
+    for (const outcome of sweep()) {
+      for (const follower of outcome.followers) {
+        const c = `${describeCase(outcome)}, follower ${follower.follower} ${follower.from} → ${follower.to}`
+        if (follower.witness !== null && follower.listed) agreed += 1
+        if (follower.witness !== null && !follower.listed)
+          missing.push(`${c} asks at ${follower.witness}`)
+        if (follower.witness === null && follower.listed) extra.push(c)
+      }
+    }
+    expect(missing).toEqual([])
+    expect(extra).toEqual([])
+    // Partner: shell_exec or file_read Required → Default or Skip loosens a
+    // git_read left at Default where auto can run (above Manual): 2 leaders ×
+    // 2 changes × 8 Hosts.
+    expect(agreed).toBe(32)
   })
 
   it('each clause of each named exception excuses at least one case, and each exception has a reason', () => {
@@ -589,6 +673,17 @@ describe('looseningItems, rule by rule', () => {
         item: { path: 'tools.my_tool', rule: 'custom_row_unknown_default' },
       },
       {
+        // git_read stays Skip; the save removes the shell_exec Required it
+        // followed, so under Manual too it goes from a card to running.
+        input: {
+          before: { tools: { shell_exec: true, git_read: false } },
+          after: { tools: { git_read: false } },
+          ceiling: 'manual',
+          firstSave: false,
+        },
+        item: { path: 'tools.git_read', rule: 'leader_required_removed' },
+      },
+      {
         input: {
           before: undefined,
           after: { defaultPolicy: 'channel_users' },
@@ -606,13 +701,22 @@ describe('looseningItems, rule by rule', () => {
     }
   })
 
-  it('explicit Required → Default on shell_exec or http_request is an item only above Manual', () => {
-    for (const tool of ['shell_exec', 'http_request']) {
+  it('explicit Required → Default on shell_exec, http_request or git_read is an item only above Manual', () => {
+    for (const tool of ['shell_exec', 'http_request', 'git_read']) {
       expect(singlePathItems(tool, 'true', 'absent', 'manual'), tool).toEqual([])
       for (const ceiling of ['auto', 'allow_all'] as const) {
-        expect(singlePathItems(tool, 'true', 'absent', ceiling), `${tool} ${ceiling}`).toEqual([
-          { path: `tools.${tool}`, rule: 'explicit_required_to_default_above_manual' },
-        ])
+        // git_read follows shell_exec: with no other Required it goes to its
+        // default too, which in auto runs a names-only call.
+        const follower =
+          tool === 'shell_exec'
+            ? [{ path: 'tools.git_read', rule: 'leader_required_removed' as const }]
+            : []
+        expect(singlePathItems(tool, 'true', 'absent', ceiling), `${tool} ${ceiling}`).toEqual(
+          byPath([
+            { path: `tools.${tool}`, rule: 'explicit_required_to_default_above_manual' },
+            ...follower,
+          ])
+        )
       }
     }
     // Another tool that is Required by default asks the same either way, as the table shows.
@@ -734,6 +838,7 @@ describe('looseningItems, rule by rule', () => {
         firstSave: false,
       })
     ).toEqual([])
+    // git_read follows shell_exec, so it loosens with it.
     expect(
       looseningItems({
         before: { tools: { shell_exec: true } },
@@ -741,7 +846,10 @@ describe('looseningItems, rule by rule', () => {
         ceiling: 'auto',
         firstSave: false,
       })
-    ).toEqual([{ path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' }])
+    ).toEqual([
+      { path: 'tools.git_read', rule: 'leader_required_removed' },
+      { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
+    ])
   })
 
   it('a tools value that is not an object reads as the code defaults', () => {
@@ -752,7 +860,10 @@ describe('looseningItems, rule by rule', () => {
         ceiling: 'auto',
         firstSave: false,
       })
-    ).toEqual([{ path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' }])
+    ).toEqual([
+      { path: 'tools.git_read', rule: 'leader_required_removed' },
+      { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
+    ])
     expect(
       looseningItems({
         before: { tools: ['shell_exec'] },
@@ -801,13 +912,16 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
   }
 
   it('lists each loosening path once, in path order', () => {
+    // git_read follows shell_exec's Required, which the save removes.
     expect(looseningItems({ before, after, ceiling: 'auto', firstSave: false })).toEqual([
       { path: 'tools.file_write', rule: 'tool_to_skip' },
+      { path: 'tools.git_read', rule: 'leader_required_removed' },
       { path: 'tools.my_tool', rule: 'custom_row_unknown_default' },
       { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
       { path: 'tools.workflow_trigger', rule: 'tool_to_skip' },
     ])
-    // Under Manual, explicit Required → Default on shell_exec is not an item.
+    // Under Manual, explicit Required → Default on shell_exec is not an item,
+    // and neither is git_read's move to its default, which asks there too.
     expect(looseningItems({ before, after, ceiling: 'manual', firstSave: false })).toEqual([
       { path: 'tools.file_write', rule: 'tool_to_skip' },
       { path: 'tools.my_tool', rule: 'custom_row_unknown_default' },
@@ -825,7 +939,8 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
         firstSave: false,
       })
     ).toEqual([])
-    // Partner: the same reordered blocks with one value changed give exactly that item.
+    // Partner: the same reordered blocks with one value changed give that
+    // item, and git_read, which loses the shell_exec Required it followed.
     expect(
       looseningItems({
         before,
@@ -833,7 +948,10 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
         ceiling: 'allow_all',
         firstSave: false,
       })
-    ).toEqual([{ path: 'tools.shell_exec', rule: 'tool_to_skip' }])
+    ).toEqual([
+      { path: 'tools.git_read', rule: 'leader_required_removed' },
+      { path: 'tools.shell_exec', rule: 'tool_to_skip' },
+    ])
     // An absent tools map reads like an empty one.
     expect(
       looseningItems({ before: {}, after: { tools: {} }, ceiling: 'manual', firstSave: false })
@@ -849,7 +967,7 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
     ).toEqual([{ path: 'tools.shell_exec', rule: 'tool_to_skip' }])
   })
 
-  it('property: the items are the union of single-path items and agree with the oracle', () => {
+  it('property: the items agree with the oracle on every effective change, and are the union of single-path items when no follower is involved', () => {
     const override = fc.constantFrom<Override>(...OVERRIDES)
     const change = fc.record({
       ceiling: fc.constantFrom<Ceiling>(...CEILINGS),
@@ -858,13 +976,19 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
         { selector: row => row.tool, minLength: 2, maxLength: 8 }
       ),
     })
+    const leaders = new Set(Object.values(TABLE.follows).flat())
+    let coupledRuns = 0
     fc.assert(
       fc.property(change, ({ ceiling, rows }) => {
         const beforeTools: Record<string, boolean> = {}
         const afterTools: Record<string, boolean> = {}
+        const beforeOverrides: Record<string, Override> = {}
+        const afterOverrides: Record<string, Override> = {}
         for (const row of rows) {
           if (row.from !== 'absent') beforeTools[row.tool] = row.from === 'true'
           if (row.to !== 'absent') afterTools[row.tool] = row.to === 'true'
+          beforeOverrides[row.tool] = row.from
+          afterOverrides[row.tool] = row.to
         }
         const items = looseningItems({
           before: { tools: beforeTools },
@@ -872,14 +996,25 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
           ceiling,
           firstSave: false,
         })
-        const union = rows.flatMap(row => singlePathItems(row.tool, row.from, row.to, ceiling))
-        expect(items).toEqual(byPath(union))
+        // Without a follower or a leader among the rows, paths are independent.
+        const coupled = rows.some(row => TABLE.follows[row.tool] || leaders.has(row.tool))
+        if (coupled) coupledRuns += 1
+        else {
+          const union = rows.flatMap(row => singlePathItems(row.tool, row.from, row.to, ceiling))
+          expect(items).toEqual(byPath(union))
+        }
+        // Every tool whose effective override the save changes: the rows and their followers.
+        const judged = new Set([
+          ...rows.map(row => row.tool),
+          ...rows.flatMap(row => followersOf(row.tool)),
+        ])
         for (const host of HOSTS.filter(each => each.ceiling === ceiling)) {
-          for (const row of rows) {
-            const listed = items.some(item => item.path === `tools.${row.tool}`)
-            const witness =
-              row.from === row.to ? null : oracleWitness(row.tool, row.from, row.to, host)
-            const c = { ...row, host }
+          for (const tool of judged) {
+            const from = effective(tool, beforeOverrides)
+            const to = effective(tool, afterOverrides)
+            const listed = items.some(item => item.path === `tools.${tool}`)
+            const witness = from === to ? null : oracleWitness(tool, from, to, host)
+            const c = { tool, from, to, host }
             if (witness !== null) expect(listed, describeCase(c)).toBe(true)
             if (witness === null && listed) expect(excusedBy(c), describeCase(c)).not.toEqual([])
           }
@@ -887,6 +1022,8 @@ describe('looseningItems, multi-path (union of single-path items, spec A6)', () 
       }),
       { numRuns: 200 }
     )
+    // Partner: runs with a follower or a leader were judged on effective overrides.
+    expect(coupledRuns).toBeGreaterThan(0)
   })
 })
 
@@ -1002,6 +1139,7 @@ describe('looseningItemsConfirmed (the check at the write, spec §6.4 step 6)', 
     const atWrite = looseningItems({ before, after, ceiling: 'auto', firstSave: false })
     expect(confirmed).toEqual([])
     expect(atWrite).toEqual([
+      { path: 'tools.git_read', rule: 'leader_required_removed' },
       { path: 'tools.shell_exec', rule: 'explicit_required_to_default_above_manual' },
     ])
     expect(looseningItemsConfirmed(confirmed, atWrite)).toBe(false)

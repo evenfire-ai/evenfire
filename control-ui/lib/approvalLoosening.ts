@@ -16,6 +16,12 @@
  * mcp-host's own answers (mcp-host/test/fixtures/wire/mcp-host-approval-asks.json).
  * The function misses no loosening, and it is stricter than mcp-host only
  * where `TOOL_LOOSENING_EXCEPTIONS` says why.
+ *
+ * A tool can follow another's Required (`TOOL_FOLLOWS`): git_read asks
+ * whenever shell_exec or file_read is Required, as its own Required would make
+ * it. The rules therefore read each tool's effective override, and a save that
+ * removes the last such Required lists the follower on its own path
+ * (`leader_required_removed`), even though the save does not edit it.
  */
 import { NATIVE_TOOLS, type NativeToolMeta } from '@/components/HostApprovalSection/constants'
 import { type EffectiveApproval, effectiveApproval } from './approvalEffective'
@@ -27,6 +33,7 @@ export const LOOSENING_RULES = [
   'explicit_required_to_default_above_manual',
   'conditional_default_change',
   'custom_row_unknown_default',
+  'leader_required_removed',
   'policy_open_on_first_save',
 ] as const
 
@@ -72,17 +79,52 @@ export const TOOL_LOOSENING_EXCEPTIONS: ReadonlyArray<ToolLooseningException> = 
 
 /**
  * In auto, an explicit Required gives these tools the `admin_forced` cause and
- * a card, while their default gives `ordinary`: http_request runs and shell
- * goes to the judge (decideApproval.ts:121-133). Other Required tools ask
+ * a card, while their default gives `ordinary`: http_request runs, shell goes
+ * to the judge, and a git_read call that returns only names, ids and metadata
+ * runs (decideApproval.ts, cells A2, A3 and A9). Other Required tools ask
  * either way.
  */
-const EXPLICIT_REQUIRED_ASKS_IN_AUTO: ReadonlySet<string> = new Set(['shell_exec', 'http_request'])
+const EXPLICIT_REQUIRED_ASKS_IN_AUTO: ReadonlySet<string> = new Set([
+  'shell_exec',
+  'http_request',
+  'git_read',
+])
+
+/**
+ * Each tool, by name, and the tools whose Required override it follows: the
+ * `follows` of its native row, mcp-host's `approvalAlso`
+ * (nativeApprovalCause.ts). A `true` on one of them gives the follower
+ * exactly the answers of its own `true`; a `false` or no override changes
+ * nothing. The oracle pins this map to the producer fixture's `follows`.
+ * json_transform follows file_read only for a call with a file, and has no
+ * entry: file_read Required → Default is an item on every Host anyway.
+ */
+export const TOOL_FOLLOWS: Readonly<Record<string, readonly string[]>> = Object.fromEntries(
+  NATIVE_TOOLS.flatMap(tool => (tool.follows ? [[tool.name, tool.follows]] : []))
+)
 
 const NATIVE_BY_NAME: ReadonlyMap<string, NativeToolMeta> = new Map(
   NATIVE_TOOLS.map(tool => [tool.name, tool])
 )
 
 type Override = 'required' | 'default' | 'skip'
+
+/** Whether a tool `name` follows is Required (a stored `true`) in these overrides. */
+function leaderRequired(overrides: Map<string, unknown>, name: string): boolean {
+  return (TOOL_FOLLOWS[name] ?? []).some(leader => overrides.get(leader) === true)
+}
+
+/**
+ * A tool's override as its gate reads it: Required when a tool it follows is
+ * Required, else its own.
+ */
+function effectiveOverride(
+  overrides: Map<string, unknown>,
+  name: string,
+  side: 'before' | 'after'
+): Override {
+  return leaderRequired(overrides, name) ? 'required' : readOverride(overrides.get(name), side)
+}
 
 /**
  * A block's stored overrides by tool name. null and undefined values read as
@@ -162,9 +204,12 @@ function toolRule(
  *   whose block appeared or disappeared since the section's base
  *   (`saveTools`, step 3). The function does not check the pair.
  *
- * Paths are independent. mcp-host's answer for one tool never depends on
- * another tool's override, so the items of a multi-path save are the union of
- * its single-path items.
+ * Paths are independent except where a tool follows another's Required
+ * (`TOOL_FOLLOWS`). Each tool is judged on its effective override: a
+ * follower whose own override the save changes keeps its own rule, and one
+ * whose own override is unchanged gets `leader_required_removed` when the
+ * save removes the Required it followed. Without followers involved, the items
+ * of a multi-path save are the union of its single-path items.
  *
  * One cross-tool effect is registration, not asking:
  * - On a Host with a GFS download store, `tools.shell_exec: false` unregisters
@@ -184,17 +229,21 @@ export function looseningItems(input: {
   const before = storedOverrides(input.before)
   const after = storedOverrides(input.after)
   const items: LooseningItem[] = []
-  for (const name of new Set([...before.keys(), ...after.keys()])) {
+  for (const name of new Set([...before.keys(), ...after.keys(), ...Object.keys(TOOL_FOLLOWS)])) {
     const was = before.get(name)
     const is = after.get(name)
+    const from = effectiveOverride(before, name, 'before')
+    const to = effectiveOverride(after, name, 'after')
     // Unchanged, A→B→A included (decision 13).
-    if (Object.is(was, is)) continue
-    const rule = toolRule(
-      name,
-      readOverride(was, 'before'),
-      readOverride(is, 'after'),
-      input.ceiling
-    )
+    if (Object.is(was, is)) {
+      // A follower the save leaves alone loosens when the Required it followed goes.
+      const followed = leaderRequired(before, name) && !leaderRequired(after, name)
+      if (followed && toolRule(name, 'required', to, input.ceiling) !== null) {
+        items.push({ path: `tools.${name}`, rule: 'leader_required_removed' })
+      }
+      continue
+    }
+    const rule = toolRule(name, from, to, input.ceiling)
     if (rule !== null) items.push({ path: `tools.${name}`, rule })
   }
   // The open policy counts on a first save even though it is the code default:
