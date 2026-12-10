@@ -15,6 +15,7 @@ import type { ApprovalConfig } from '../../core/extensions/approvalTypes'
 import type { Attachment, ToolCall, ToolCompletionResponse } from '../../core/types'
 import { FinishReason } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
+import { anthropicMaxTokensResponse } from '../../llm/__tests__/anthropicMaxTokensResponse'
 import type { SingleTurnProvider } from '../../llm/types'
 import { MessageQueue } from '../../queue'
 import type { Task, TaskError } from '../../queue/types'
@@ -51,21 +52,23 @@ const generate: ToolCall = {
   name: 'clerum__generate_markdown',
   arguments: { filename: 'part-1.md', content: '# Part 1\n' },
 }
+// Anthropic keeps only the input keys it finished: the path, not the content.
 const cutWrite = (id: string): ToolCall => ({
   id,
   name: 'file_write',
-  arguments: { path: 'part-2.md', content: '# Part 2 partial' },
+  arguments: { path: 'part-2.md' },
 })
 
 function sane(calls: ToolCall[]): ToolCompletionResponse {
   return { content: null, tool_calls: calls, usage, finish_reason: FinishReason.ToolUse }
 }
-function cut(call: ToolCall): ToolCompletionResponse {
-  return { content: null, tool_calls: [call], usage, finish_reason: FinishReason.Length }
+/** The claude driver's response to a real max_tokens cut of `call`. */
+function cut(call: ToolCall): Promise<ToolCompletionResponse> {
+  return anthropicMaxTokensResponse([{ id: call.id, name: call.name, input: call.arguments }])
 }
 
 async function startExecutor(
-  responses: ToolCompletionResponse[],
+  responses: Array<ToolCompletionResponse | Promise<ToolCompletionResponse>>,
   approvalMode: 'manual' | 'allow_all'
 ) {
   // Generators only write under a managed `<host>/users/<key>` caller root.
