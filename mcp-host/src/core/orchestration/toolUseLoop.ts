@@ -2,6 +2,7 @@ import { evaluateTaskBrake } from '../../budget/taskBrake'
 import { logger } from '../../logger'
 import { projectGfsApproval } from '../../visualInput/suspension'
 import { copyPendingApprovalDisplayNameOverride } from '../conversation/pendingApprovalView'
+import { LlmError, LlmErrorCode } from '../errors'
 import type {
   Attachment,
   ChatMessage,
@@ -46,6 +47,12 @@ import {
   buildWorkflowTriggerImmediateFallbackResponse,
   buildWorkflowTriggerNonRunFallbackWhenResponseOmitsClarification,
 } from './toolUseLoopWorkflowTriggerFallbacks'
+import {
+  logToolCallsTruncated,
+  truncatedToolCallMessages,
+  truncationBudgetSpent,
+  truncationOutputTokens,
+} from './truncatedToolCalls'
 
 export { executeSingleTool } from './toolUseLoopSingleTool'
 export { buildOutputPreview, extractInputPreview } from './toolUseLoopPreviews'
@@ -79,6 +86,10 @@ export async function runToolUseLoop(
   let workflowArtifactTextResponseRecovered = false
   let workflowTriggerTextResponseRecovered = false
   let workflowTriggerAfterListTextResponseRecovered = false
+  // Per invocation: a resume after approval calls the loop again and starts
+  // from zero, so the human who approves bounds the reset.
+  let consecutiveTruncations = 0
+  let truncationsThisTurn = 0
   const collectedAttachments: Attachment[] = []
   const userRequestText = latestUserText(initialMessages)
 
@@ -145,6 +156,10 @@ export async function runToolUseLoop(
       )
       if (continuingFromToolResults) lastToolResults = null
       if (config.abortSignal?.aborted) return { type: 'cancelled', reason: 'signal_aborted' }
+
+      if (result.type !== 'truncated_tool_calls' && result.type !== 'error') {
+        consecutiveTruncations = 0
+      }
 
       switch (result.type) {
         case 'text': {
@@ -440,6 +455,65 @@ export async function runToolUseLoop(
           continue
         }
 
+        case 'truncated_tool_calls': {
+          consecutiveTruncations++
+          truncationsThisTurn++
+          const terminal = truncationBudgetSpent({
+            consecutive: consecutiveTruncations,
+            thisTurn: truncationsThisTurn,
+          })
+          logToolCallsTruncated({
+            provider: config.providerName,
+            model: result.model,
+            toolNames: result.calls.map(call => call.name),
+            iteration,
+            consecutive: consecutiveTruncations,
+            thisTurn: truncationsThisTurn,
+            outcome: terminal ? 'terminal' : 'recovered',
+          })
+          if (terminal) {
+            // Returned directly rather than through handleLoopErrorRecovery: no
+            // workflow fallback may turn a cut write into a reply.
+            return {
+              type: 'error',
+              error: new LlmError(
+                `Model output was cut at its output limit while emitting tool calls ${truncationsThisTurn} time(s) this turn; no tool was executed`,
+                config.providerName ?? 'unknown',
+                LlmErrorCode.OutputTruncated,
+                false
+              ),
+            }
+          }
+
+          // The partial payload is not replayed: it would only spend context
+          // and invite the model to continue the same oversized call.
+          messages.push({
+            role: 'assistant',
+            content: result.content ?? '',
+            tool_calls: result.calls.map(call => ({ ...call, arguments: {} })),
+            reasoning_content: result.reasoning_content,
+          })
+          const texts = truncatedToolCallMessages(result.calls, {
+            isAvailable: name => toolRegistry.get(name) !== null,
+            outputTokens: truncationOutputTokens(result.usage, result.usage_reported),
+          })
+          const truncatedResults: ToolResult[] = result.calls.map((call, index) => ({
+            tool_call_id: call.id,
+            name: call.name,
+            content: texts[index],
+            is_error: true,
+          }))
+          appendToolResults(
+            messages,
+            truncatedResults,
+            collectedAttachments,
+            config.imageSourceIdentity === true
+          )
+          lastToolResults = truncatedResults
+          validateToolLinkages(messages)
+          continue
+        }
+
         case 'need_approval':
           logger.info({ component: 'Loop', iterations: iteration + 1 }, 'Loop requires approval')
           return { type: 'need_approval', approval: projectGfsApproval(result.approval) }
@@ -485,6 +559,11 @@ export async function runToolUseLoop(
             'Loop failed'
           )
           return { type: 'error', error: result.error }
+        }
+
+        default: {
+          const _exhaustive: never = result
+          void _exhaustive
         }
       }
     }

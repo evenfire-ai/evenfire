@@ -25,6 +25,8 @@ import { Attachment, ChatMessage, Conversation, PendingApproval, ToolDefinition 
 export interface LoopConfig {
   /** Preserve source identities only for chains whose request contract needs them. */
   imageSourceIdentity?: boolean
+  /** Provider type of the session, for diagnostics only. */
+  providerName?: string
   // Core dependencies
   reasoning: ReasoningPort
   toolRegistry: ToolRegistry
