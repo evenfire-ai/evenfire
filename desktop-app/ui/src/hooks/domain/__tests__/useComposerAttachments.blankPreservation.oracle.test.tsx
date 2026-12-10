@@ -458,4 +458,34 @@ describe('blank composer attachment preservation oracle', () => {
     expect(hook.result.current.composerImageAttachments).toEqual([])
     expect(revoke).toHaveBeenCalledWith('blob:late-after-close')
   })
+
+  it('captures the current admission agent for an image read after retargeting', async () => {
+    const hook = renderHook(
+      ({ selectedAgent }: { selectedAgent: string }) =>
+        useComposerAttachments({
+          selectedAgent,
+          clearSendError: vi.fn(),
+        }),
+      { initialProps: { selectedAgent: 'agent-a' } }
+    )
+
+    hook.rerender({ selectedAgent: 'agent-b' })
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    const owner = hook.result.current.captureComposerImageReadOwner()
+    const acceptedImage = image('admitted-for-agent-b')
+    act(() => hook.result.current.handleAddComposerImageAttachments([acceptedImage], owner))
+
+    expect(owner.acceptedAgentRef).toBe('agent-b')
+    expect(hook.result.current.composerImageAttachments).toEqual([
+      expect.objectContaining({ id: acceptedImage.id }),
+    ])
+    expect(
+      hook.result.current.captureComposerAttachmentSnapshot(
+        hook.result.current.composerAttachmentOwnerKey
+      )?.carriedImageIds
+    ).toEqual([])
+    hook.unmount()
+  })
 })

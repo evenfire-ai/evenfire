@@ -344,7 +344,7 @@ export function useComposerAttachments({
       clearGeneration: readOwnerState(activeOwnerKey).imageClearGeneration,
       acceptedAgentRef: imageAdmissionAgent,
     }),
-    [activeOwnerKey, readOwnerState]
+    [activeOwnerKey, imageAdmissionAgent, readOwnerState]
   )
   const captureComposerAttachmentSnapshot = useCallback(
     (key: string) => {
