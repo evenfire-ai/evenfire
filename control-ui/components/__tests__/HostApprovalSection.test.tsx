@@ -137,7 +137,7 @@ describe('HostApprovalSection — constants', () => {
     // an override loosens is decided by lib/approvalLoosening, not by the hint:
     // browser_open, cron_manage and the other Required-default tools without
     // one are still marked and still confirmed in the dialog.
-    const expectedRisky = ['http_request', 'shell_exec']
+    const expectedRisky = ['git_read', 'http_request', 'shell_exec']
     for (const name of expectedRisky) {
       const tool = NATIVE_TOOLS.find(t => t.name === name)
       expect(tool, `${name} must be in NATIVE_TOOLS`).toBeDefined()

@@ -9,7 +9,7 @@ export interface NativeToolMeta {
   /**
    * The value of the tool's own `requiresApproval()` in mcp-host, as the
    * producer fixture records it (see `lib/approvalToolCatalog.ts`):
-   *   - `'required'` (true): http_request, shell_exec, browser_open,
+   *   - `'required'` (true): git_read, http_request, shell_exec, browser_open,
    *     browser_navigate, and cron_manage / workflow_trigger, which vary
    *     (see `conditional`) and are true in their usual case.
    *   - `'skip'` (false): every other registered tool.
@@ -267,6 +267,13 @@ export const NATIVE_TOOLS: NativeToolMeta[] = [
     name: 'file_write',
     codeDefault: 'skip',
     description: 'Write files in the agent workspace.',
+  },
+  {
+    name: 'git_read',
+    codeDefault: 'required',
+    description: 'Read-only git in a workspace repository (no shell).',
+    riskHint:
+      'Skip makes git_read run without a card, including reads of file content, unless shell_exec or file_read is set to Required. Under the default, auto asks before git_read reads file content.',
   },
   {
     name: 'http_request',
