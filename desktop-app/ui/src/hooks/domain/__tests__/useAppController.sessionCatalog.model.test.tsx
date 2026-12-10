@@ -2161,8 +2161,12 @@ async function awaitOutbox(real: Real, agent: string, chatId: string) {
  */
 function catchUpOutbox(real: Real, by: 'command' | 'finalHead') {
   // Only the command's catch-ups reach the hole: the final head's always run.
-  if (by === 'command' && real.outboxPending.size > 0) {
-    count('outbox catch-ups', real.outboxPending.size)
+  // A send's write and a rejoined task's end are counted apart: either alone
+  // must not stand for the other.
+  if (by === 'command') {
+    for (const key of real.outboxPending.keys()) {
+      count(real.outboxEndsTask.has(key) ? 'outbox catch-ups (rejoin)' : 'outbox catch-ups (send)')
+    }
   }
   for (const [key, at] of real.outboxPending) {
     const [agent, chatId] = key.split(':') as [string, string]
@@ -3389,7 +3393,7 @@ describe('session lists — reference model (F4d2)', () => {
         'terminal of a rejoined task',
         'hydrated across reread (none)',
         'hydrated across reread (rejoin)',
-        'outbox catch-ups',
+        'outbox catch-ups (send)',
         'pages of an ended task the outbox lags',
       ]) {
         expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
