@@ -1,6 +1,7 @@
 import { type Mock, inject, vi } from 'vitest'
 import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
+import { sanitizeChatCreateOptions } from '../../../../../../src/chatCreateOptions'
 import { ChatStore } from '../../../../../../src/chatStore'
 import type {
   ChatAuthorityScope,
@@ -12,7 +13,7 @@ import type {
   WakeHostResult,
 } from '../../../../../../src/types'
 import { type FakeCatalogServer, createFakeCatalogServer } from './fakeCatalogServer'
-import { WAKE_ANSWER_NOT_STATELESS } from './ipcErrors'
+import { WAKE_ANSWER_NOT_STATELESS, wrapLikeElectronIpc } from './ipcErrors'
 import type {} from './mockClerumStoreRoot'
 
 /**
@@ -132,9 +133,17 @@ export function installMockClerum(): MockClerum {
 
   const chat = {
     list: vi.fn(async () => []),
-    create: vi.fn((agentRef: string, chatId: string, options?: ChatCreateOptions) =>
-      store.createChat(agentRef, chatId, options)
-    ),
+    // Main's own option check runs first: an option `chat:create` refuses
+    // rejects here as well.
+    create: vi.fn(async (agentRef: string, chatId: string, options?: unknown) => {
+      let sanitized: ChatCreateOptions
+      try {
+        sanitized = sanitizeChatCreateOptions(options)
+      } catch (error) {
+        throw wrapLikeElectronIpc('chat:create', error as Error)
+      }
+      return store.createChat(agentRef, chatId, sanitized)
+    }),
     rename: vi.fn(async () => undefined),
     getBindingGeneration: vi.fn(async () => 1),
     captureDeleteFence: vi.fn(async (authorityScope: unknown) => ({
