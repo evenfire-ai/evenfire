@@ -11,7 +11,13 @@ import { BudgetClient } from '../budget/budgetClient'
 import type { BudgetVerdict } from '../budget/types'
 import { createGetCapabilitiesTool } from '../capabilities/getCapabilitiesTool'
 import { config } from '../config'
-import { FinishReason, type ToolDefinition } from '../core/types'
+import {
+  logToolCallsTruncated,
+  truncatedToolCallMessages,
+  truncationBudgetSpent,
+  truncationOutputTokens,
+} from '../core/orchestration/truncatedToolCalls'
+import { FinishReason, type ToolCall, type ToolDefinition } from '../core/types'
 import { buildGfsReadTools, buildGfsWriteTools } from '../internalTools/gfs'
 import { createGfscClient, hasGfsRuntimeAccess } from '../internalTools/gfsClient'
 import { SingleTurnProvider, createLLMProvider } from '../llm'
@@ -131,6 +137,10 @@ const MAX_WORKFLOW_OUTPUT_TOKENS_CEILING = 65_536
 const LOG_COMPONENT = 'WorkflowService'
 const PROVIDER_LENGTH_ERROR =
   'provider_output_length_exceeded: provider stopped because the configured output token limit was reached; write full reports to /output artifacts'
+// Must not contain PROVIDER_LENGTH_ERROR's code: the workflow runtime matches it
+// by substring and never retries a step that carries it.
+const REQUIRED_TOOL_CALL_CUT_AT_LIMIT_ERROR =
+  "required-tool-call-not-made: step required a structured tool call but the last response's tool call was cut at the model's output limit"
 const PROVIDER_LENGTH_CONTINUATION_PROMPT =
   '[SYSTEM] The provider stopped because the output reached the configured token limit. Continue exactly once, preserving continuity. If the complete report is already available as an explicit /output artifact, briefly point to that artifact instead of restating the full content.'
 
@@ -250,6 +260,21 @@ function defaultLlmFactory(
 
 function isLengthFinishReason(reason: unknown): boolean {
   return reason === FinishReason.Length
+}
+
+/**
+ * A step's messages carry no tool-call ids, so the per-call outcome of a
+ * truncated response travels as one user message that names each call.
+ */
+function truncatedToolCallsPrompt(
+  calls: ReadonlyArray<Pick<ToolCall, 'name' | 'arguments'>>,
+  texts: string[]
+): string {
+  const lines = calls.map((call, index) => `- ${call.name}: ${texts[index]}`)
+  return [
+    "[SYSTEM] output_truncated — the previous response was cut off at the model's output limit; none of its tool calls ran.",
+    ...lines,
+  ].join('\n')
 }
 
 function hasSuccessfulArtifact(toolsCalled: ToolCallRecord[]): boolean {
@@ -945,6 +970,10 @@ export class WorkflowService {
     let lengthContinuationAttempted = false
     let lengthPartialOutput = ''
     let providerOutputLengthExceeded = false
+    // Separate from lengthContinuationAttempted, which is single-use and only
+    // covers text responses.
+    let consecutiveTruncations = 0
+    let truncationsThisStep = 0
     const workflowExecutionId = WorkflowService.getWorkflowExecutionId(req.contextVars)
     const workflowTeamId = WorkflowService.getWorkflowTeamId(req.contextVars)
     const workflowUserId = WorkflowService.getWorkflowUserId(req.contextVars)
@@ -1296,6 +1325,79 @@ export class WorkflowService {
             workflowTeamId,
             workflowUserId
           )
+
+          if (
+            isLengthFinishReason(response.finish_reason) &&
+            response.tool_calls &&
+            response.tool_calls.length > 0
+          ) {
+            consecutiveTruncations++
+            truncationsThisStep++
+            const budgetSpent = truncationBudgetSpent({
+              consecutive: consecutiveTruncations,
+              thisTurn: truncationsThisStep,
+            })
+            // On the last iteration there is no next response to recover in.
+            const lastIteration = i >= MAX_ITERATIONS - 1
+            const terminal = budgetSpent || lastIteration
+            logToolCallsTruncated({
+              component: LOG_COMPONENT,
+              provider: this.currentProviderName ?? undefined,
+              model: this.currentModel ?? undefined,
+              stepId: req.stepId,
+              toolNames: response.tool_calls.map(call => call.name),
+              iteration: i + 1,
+              consecutive: consecutiveTruncations,
+              thisTurn: truncationsThisStep,
+              outcome: terminal ? 'terminal' : 'recovered',
+            })
+            if (terminal) {
+              // Same precedence as the text path: an artifact the step already
+              // produced is the step's result.
+              if (hasSuccessfulArtifact(toolsCalled)) {
+                finalOutput = artifactSourceOfTruthOutput(toolsCalled)
+                break
+              }
+              if (budgetSpent) {
+                providerOutputLengthExceeded = true
+                break
+              }
+              // Iterations ran out before the recovery budget did. The runtime
+              // never retries provider_output_length_exceeded, while a retried
+              // step starts with a fresh budget, so a required step reports
+              // the retryable missing-call failure instead.
+              if (requiresToolCall && toolsCalled.length === 0) {
+                this.revertSoulToGlobal()
+                return {
+                  stepId: req.stepId,
+                  status: 'failed',
+                  error: REQUIRED_TOOL_CALL_CUT_AT_LIMIT_ERROR,
+                  toolsCalled,
+                  durationMs: Date.now() - startTime,
+                }
+              }
+              break
+            }
+            const offered = new Set(toolDefs.map(def => def.name))
+            const texts = truncatedToolCallMessages(response.tool_calls, {
+              isAvailable: name => offered.has(name),
+              outputTokens: truncationOutputTokens(response.usage, response.usage_reported),
+            })
+            // An assistant/user pair, like every other path here: Bedrock
+            // Converse rejects two consecutive user messages.
+            messages.push({
+              role: 'assistant',
+              content: response.tool_calls
+                .map(call => `Tool call: ${call.name} (truncated, not executed)`)
+                .join('\n'),
+            })
+            messages.push({
+              role: 'user',
+              content: truncatedToolCallsPrompt(response.tool_calls, texts),
+            })
+            continue
+          }
+          consecutiveTruncations = 0
 
           if (response.tool_calls && response.tool_calls.length > 0) {
             // Process tool calls

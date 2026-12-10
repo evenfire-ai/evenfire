@@ -594,3 +594,209 @@ describe('POST /execute — ToolCallRecord', () => {
     expect(result.toolsCalled![1].toolName).toBe('b')
   })
 })
+
+describe('POST /execute — tool calls cut at the output limit', () => {
+  type Response = Parameters<typeof mockLlmProvider>[0][number]
+  const cutCall = (name = 'srv__write'): Response => ({
+    content: null,
+    tool_calls: [{ name, arguments: { content: 'partial' } }],
+    finish_reason: FinishReason.Length,
+  })
+  const saneCall = (): Response => ({
+    content: null,
+    tool_calls: [{ name: 'srv__write', arguments: { content: 'small' } }],
+  })
+  const sentMessages = (llm: SingleTurnProvider, callIndex: number) =>
+    (llm.completeSingleTurnWithTools as ReturnType<typeof vi.fn>).mock.calls[
+      callIndex
+    ][0] as Array<{
+      role: string
+      content: string
+    }>
+  const roles = (messages: Array<{ role: string }>) => messages.map(m => m.role)
+
+  function step(llm: SingleTurnProvider, client = mockMcpClient([{ name: 'write' }])) {
+    const svc = createConfiguredService(llm, new Map([['srv', client]]))
+    return {
+      client,
+      result: svc.executeStep({
+        stepId: 'write-report',
+        instruction: 'write the report',
+        mcpServers: [{ name: 'srv', url: 'http://srv' }],
+        allowedTools: {
+          include: ['srv__write', 'clerum__generate_markdown', 'clerum__gfs_write'],
+        },
+      }),
+    }
+  }
+
+  it('does not run a cut call, answers with an assistant/user pair, and fails on the second cut', async () => {
+    const llm = mockLlmProvider([cutCall(), cutCall(), { content: 'unreachable' }])
+    const { client, result } = step(llm)
+
+    const outcome = await result
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(2)
+    expect(client.callTool).not.toHaveBeenCalled()
+    expect(roles(sentMessages(llm, 1))).toEqual(['system', 'user', 'assistant', 'user'])
+    const [, , assistant, user] = sentMessages(llm, 1)
+    expect(assistant.content).toBe('Tool call: srv__write (truncated, not executed)')
+    expect(user.content).toContain('[SYSTEM] output_truncated')
+    expect(user.content).toContain('- srv__write: Error: output_truncated')
+    expect(user.content).toContain('Retry with smaller arguments.')
+    expect(outcome.status).toBe('failed')
+    expect(outcome.error).toContain('provider_output_length_exceeded')
+    expect(outcome.toolsCalled).toEqual([])
+  })
+
+  async function requiredStep(responses: Response[], maxIterations: number) {
+    const llm = mockLlmProvider(responses)
+    const client = mockMcpClient([{ name: 'write' }])
+    const svc = createConfiguredService(llm, new Map([['srv', client]]))
+    const outcome = await svc.executeStep({
+      stepId: 'write-report',
+      instruction: 'write the report',
+      mcpServers: [{ name: 'srv', url: 'http://srv' }],
+      toolChoice: 'required',
+      maxIterations,
+    })
+    return { llm, client, outcome }
+  }
+
+  it('fails a required step cut on its last iteration with the retryable missing-call error', async () => {
+    const { llm, client, outcome } = await requiredStep([cutCall(), { content: 'unreachable' }], 1)
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(1)
+    expect(client.callTool).not.toHaveBeenCalled()
+    expect(outcome.status).toBe('failed')
+    expect(outcome.error).toBe(
+      "required-tool-call-not-made: step required a structured tool call but the last response's tool call was cut at the model's output limit"
+    )
+    // The workflow runtime refuses to retry any error containing this code.
+    expect(outcome.error).not.toContain('provider_output_length_exceeded')
+  })
+
+  it('keeps the non-retryable length error when the cut budget runs out on the last iteration', async () => {
+    const { llm, client, outcome } = await requiredStep(
+      [cutCall(), cutCall(), { content: 'unreachable' }],
+      2
+    )
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(2)
+    expect(client.callTool).not.toHaveBeenCalled()
+    expect(outcome.status).toBe('failed')
+    expect(outcome.error).toContain('provider_output_length_exceeded')
+  })
+
+  it('keeps an artifact the step already produced when the cut budget runs out', async () => {
+    const artifact = {
+      success: true,
+      artifact: {
+        name: 'report.pdf',
+        format: 'pdf',
+        path: '/output/report.pdf',
+        sizeBytes: 12,
+        createdAt: '2026-05-13T00:00:00.000Z',
+      },
+    }
+    const client = mockMcpClient([{ name: 'write' }], { write: artifact })
+    const llm = mockLlmProvider([saneCall(), cutCall(), cutCall()])
+    const { result } = step(llm, client)
+
+    const outcome = await result
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(3)
+    expect(outcome.status).toBe('completed')
+    expect(outcome.output).toContain('report.pdf')
+    expect(outcome.toolsCalled).toHaveLength(1)
+  })
+
+  it('tells a cut gfs_write not to shorten the content, as chat does without the upload tool', async () => {
+    const llm = mockLlmProvider([cutCall('clerum__gfs_write'), { content: 'stopped' }])
+    const { result } = step(llm)
+
+    await result
+
+    const user = sentMessages(llm, 1).at(-1)!
+    expect(user.content).toContain(
+      'Do not shorten the content to make it fit; split it into several files (part 1, part 2…) or tell the user the content is too large to write in one call.'
+    )
+  })
+
+  it('tells a cut generator to split the document, with the one-call rule', async () => {
+    const llm = mockLlmProvider([cutCall('clerum__generate_markdown'), { content: 'stopped' }])
+    const { result } = step(llm)
+
+    await result
+
+    const user = sentMessages(llm, 1).at(-1)!
+    expect(user.content).toContain(
+      'Split it into several smaller documents; do not drop content silently.'
+    )
+    expect(user.content).toContain('Issue exactly one tool call per response.')
+  })
+
+  it('resets the consecutive count after a healthy response and fails on the fifth cut of the step', async () => {
+    const alternating = mockLlmProvider([cutCall(), saneCall(), cutCall(), { content: 'finished' }])
+    const first = step(alternating)
+    const recovered = await first.result
+    expect(alternating.completeSingleTurnWithTools).toHaveBeenCalledTimes(4)
+    expect(recovered.status).toBe('completed')
+    expect(recovered.output).toBe('finished')
+    expect(roles(sentMessages(alternating, 3))).toEqual([
+      'system',
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+      'user',
+      'assistant',
+      'user',
+    ])
+
+    const responses: Response[] = []
+    for (let i = 0; i < 5; i++) {
+      responses.push(cutCall())
+      if (i < 4) responses.push(saneCall())
+    }
+    responses.push({ content: 'unreachable' })
+    const capped = mockLlmProvider(responses)
+    const second = step(capped)
+    const outcome = await second.result
+    expect(capped.completeSingleTurnWithTools).toHaveBeenCalledTimes(9)
+    expect(outcome.status).toBe('failed')
+    expect(outcome.error).toContain('provider_output_length_exceeded')
+    expect(second.client.callTool).toHaveBeenCalledTimes(4)
+  })
+
+  it('logs tool_calls_truncated with the step id and outcome', async () => {
+    const { logger } = await import('../../logger')
+    const warn = vi.spyOn(logger, 'warn')
+    const llm = mockLlmProvider([cutCall(), cutCall()])
+    const { result } = step(llm)
+
+    await result
+
+    const entries = warn.mock.calls
+      .filter(([, msg]) => msg === 'tool_calls_truncated')
+      .map(([fields]) => fields)
+    warn.mockRestore()
+    expect(entries).toEqual([
+      expect.objectContaining({
+        stepId: 'write-report',
+        provider: 'openai',
+        model: 'gpt-4',
+        toolNames: ['srv__write'],
+        iteration: 1,
+        consecutive: 1,
+        outcome: 'recovered',
+      }),
+      expect.objectContaining({
+        stepId: 'write-report',
+        iteration: 2,
+        consecutive: 2,
+        outcome: 'terminal',
+      }),
+    ])
+  })
+})

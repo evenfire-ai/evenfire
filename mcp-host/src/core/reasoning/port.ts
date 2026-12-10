@@ -28,7 +28,7 @@ export type ContextBreakdownRaw = {
  * Responsibilities:
  * 1. Build the full message array (system prompt + conversation + context)
  * 2. Call LlmPort.completeWithTools() for a SINGLE LLM turn
- * 3. Classify response into RespondResult (text, tool_calls, or error)
+ * 3. Classify response into RespondResult (text, tool_calls, truncated_tool_calls, or error)
  * 4. Clean text responses through the pipeline
  *
  * This class NEVER executes tools — only returns tool_call requests.
@@ -220,6 +220,32 @@ export class DefaultReasoningPort implements ReasoningPort {
   }
 
   private classifyResponse(response: ToolCompletionResponse): RespondResult {
+    // Checked before the tool-call branch: a response cut at the output limit
+    // can carry a call whose arguments are partial, and dispatching it makes
+    // the model retry the same oversized call until the task budget runs out.
+    if (
+      response.finish_reason === FinishReason.Length &&
+      response.tool_calls &&
+      response.tool_calls.length > 0
+    ) {
+      const toolNames = response.tool_calls.map(tc => tc.name)
+      logger.warn(
+        { component: 'Reasoning', toolCallCount: response.tool_calls.length, toolNames },
+        'Classified as truncated_tool_calls'
+      )
+      return {
+        type: 'truncated_tool_calls',
+        calls: response.tool_calls,
+        content: response.content ?? undefined,
+        reasoning_content: response.reasoning_content,
+        usage: response.usage,
+        ...(response.usage_reported !== undefined
+          ? { usage_reported: response.usage_reported }
+          : {}),
+        model: this.llmPort.modelName(),
+      }
+    }
+
     // Tool calls take priority
     if (response.tool_calls && response.tool_calls.length > 0) {
       const toolNames = response.tool_calls.map(tc => tc.name)

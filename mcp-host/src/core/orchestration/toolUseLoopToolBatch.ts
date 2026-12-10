@@ -103,9 +103,9 @@ function resolveBridgeCall(
     // membership in the native registry (deferred natives are not in the MCP
     // catalog). The rewrite keeps `call.id` and the normal gate below then
     // admits the REAL native exactly like a direct call (safety parameter
-    // checks, guardrails, approval; no native schema validation on either
-    // path, #1017), so the bridge never widens what the model could call
-    // directly.
+    // checks, the native tool's own validateParams when it has one,
+    // guardrails, approval), so the bridge never widens what the model could
+    // call directly.
     if (bridge.nativeTargets && bridge.nativeNames.has(name)) {
       return {
         id: call.id,

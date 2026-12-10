@@ -268,6 +268,18 @@ export function executionModeForSource(source: TaskSource): 'interactive' | 'una
 }
 
 /**
+ * Failures that stop a turn at a limit rather than on a fault. Work the turn
+ * already finished is still delivered: a document split into parts must not
+ * lose part one because part two hit the limit.
+ */
+function endsAtTurnLimit(error: unknown): boolean {
+  return (
+    error instanceof TaskLimitError ||
+    (error instanceof LlmError && error.code === LlmErrorCode.OutputTruncated)
+  )
+}
+
+/**
  * The caller root generated files go under. A message with no sender would
  * share one folder with every other sender-less message on its channel, so it
  * gets none and the generators refuse to write. A task with no message at all
@@ -887,7 +899,7 @@ export class TaskExecutor {
         'Task failed'
       )
       this.state = 'failed'
-      if (error instanceof TaskLimitError && this.completedAttachments.length > 0) {
+      if (endsAtTurnLimit(error) && this.completedAttachments.length > 0) {
         this.deps.onFail(this.task, taskError, [...this.completedAttachments])
       } else {
         this.deps.onFail(this.task, taskError)
@@ -1295,7 +1307,7 @@ export class TaskExecutor {
         'Resume failed'
       )
       this.state = 'failed'
-      if (error instanceof TaskLimitError && this.completedAttachments.length > 0) {
+      if (endsAtTurnLimit(error) && this.completedAttachments.length > 0) {
         this.deps.onFail(this.task, taskError, [...this.completedAttachments])
       } else {
         this.deps.onFail(this.task, taskError)
@@ -2340,6 +2352,7 @@ export class TaskExecutor {
       toolProgressInterval: appConfig.nativeTool.toolProgressInterval,
     })
     loopConfig.abortSignal = this.abortController.signal
+    loopConfig.providerName = this.deps.llmProvider.getProviderType()
     loopConfig.visualInput = {
       budget: this.executionBudget.visualInputs,
       resolveCapability: signal =>

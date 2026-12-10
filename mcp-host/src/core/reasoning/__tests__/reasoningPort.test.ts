@@ -93,6 +93,57 @@ describe('DefaultReasoningPort.respondWithTools', () => {
     }
   })
 
+  it('classifies tool calls cut at the output limit as truncated_tool_calls, never tool_calls', async () => {
+    const mockLlm = createMockLlmPort()
+    ;(mockLlm.completeWithTools as any).mockResolvedValue({
+      content: 'Writing it now.',
+      tool_calls: [{ id: 'tc_1', name: 'clerum__gfs_write', arguments: { content: 'part' } }],
+      usage: { input_tokens: 10, output_tokens: 4096, total_tokens: 4106 },
+      usage_reported: true,
+      finish_reason: FinishReason.Length,
+    })
+
+    const port = new DefaultReasoningPort(
+      mockLlm,
+      new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
+    )
+    const result = await port.respondWithTools({
+      messages: [{ role: 'user', content: 'Write it' }],
+      available_tools: [],
+    })
+
+    expect(result).toEqual({
+      type: 'truncated_tool_calls',
+      calls: [{ id: 'tc_1', name: 'clerum__gfs_write', arguments: { content: 'part' } }],
+      content: 'Writing it now.',
+      reasoning_content: undefined,
+      usage: { input_tokens: 10, output_tokens: 4096, total_tokens: 4106 },
+      usage_reported: true,
+      model: 'test-model',
+    })
+  })
+
+  it('keeps a length-limited response without tool calls as text', async () => {
+    const mockLlm = createMockLlmPort()
+    ;(mockLlm.completeWithTools as any).mockResolvedValue({
+      content: 'A long answer that stopped',
+      tool_calls: null,
+      usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      finish_reason: FinishReason.Length,
+    })
+
+    const port = new DefaultReasoningPort(
+      mockLlm,
+      new DefaultPromptBuilder({ nativeToolPresentation: 'direct' })
+    )
+    const result = await port.respondWithTools({
+      messages: [{ role: 'user', content: 'What?' }],
+      available_tools: [],
+    })
+
+    expect(result).toEqual({ type: 'text', content: 'A long answer that stopped' })
+  })
+
   it('should classify text response as RespondResult.Text with cleaned content', async () => {
     const mockLlm = createMockLlmPort()
     ;(mockLlm.completeWithTools as any).mockResolvedValue({
