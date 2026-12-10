@@ -762,7 +762,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
     }
   })
 
-  it('keys_slack_webhook_dedupe_on_event_id_so_a_retry_is_dropped_and_a_distinct_event_is_forwarded', async () => {
+  // pr01-slack-accept-mark R6 (X5): the reader keeps no Slack dedupe state, so a repeated
+  // delivery is handed off with the same provider event id; channel-reader's accept mark
+  // decides it. A distinct event is handed off with its own id.
+  it('hands_off_a_repeated_slack_delivery_with_its_provider_event_id_and_a_distinct_event_with_its_own', async () => {
     verifySlackTargetSignature.mockImplementation(
       slackTargetAnswer({
         ok: true,
@@ -841,10 +844,10 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
 
       expect(res1).toEqual({ status: 200, body: { ok: true } })
       expect(res2).toEqual({ status: 200, body: { ok: true } })
-      expect(retryRes).toEqual({ status: 200, body: { ok: true, ignored: true } })
+      expect(retryRes).toEqual({ status: 200, body: { ok: true } })
 
-      await waitForCount(handoff.received, 2)
-      expect(handoff.received).toHaveLength(2)
+      await waitForCount(handoff.received, 3)
+      expect(handoff.received).toHaveLength(3)
       expect(handoff.received[0]!.body).toMatchObject({
         kind: 'slack.message',
         slackEventKind: 'event_callback',
@@ -852,6 +855,14 @@ describe('inbound attachments webhook normalization & handoff (X7 / X8)', () => 
         content: 'summarize this',
       })
       expect(handoff.received[1]!.body).toMatchObject({
+        kind: 'slack.message',
+        providerEventId: handoff.received[0]!.body.providerEventId,
+        providerMessageTs: '1710000400.000001',
+      })
+      expect(handoff.received[2]!.body.providerEventId).not.toBe(
+        handoff.received[0]!.body.providerEventId
+      )
+      expect(handoff.received[2]!.body).toMatchObject({
         kind: 'slack.attachment-message.v1',
         slackEventKind: 'event_callback',
         providerMessageTs: '1710000400.000002',

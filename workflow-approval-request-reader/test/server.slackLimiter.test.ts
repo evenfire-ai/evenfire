@@ -33,8 +33,7 @@ const TARGET: FakeSlackTarget = {
   providerWorkspaceId: SLACK_TEAM_ID,
   replyOnlyWhenMentioned: false,
 }
-// Another target id that control-api resolves to TARGET's channel: it has its own bucket
-// and shares TARGET's dedupe keys.
+// Another target id that control-api resolves to TARGET's channel: it has its own bucket.
 const TARGET_ALIAS: FakeSlackTarget = { ...TARGET, targetId: 'slack:limiter-open-alias' }
 
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
@@ -149,11 +148,11 @@ describe('Slack rate limit after authentication', () => {
   })
 
   // S7 (R11, R19, R20, R22, R23, R36, R73, K-3).
-  it('only acted-on Slack requests consume the target bucket', async () => {
-    // An event handed off through the alias, so TARGET can receive its duplicates.
+  it('only acted-on Slack requests consume the target bucket; a repeated delivery is acted on', async () => {
+    // An event handed off through the alias, so TARGET can receive it again.
     const handedOff = humanMessage()
     expect(await deliver(TARGET_ALIAS.targetId, handedOff)).toEqual(ACCEPTED)
-    await waitForHandoffs(channelReader, 1)
+    const [first] = await waitForHandoffs(channelReader, 1)
     channelReader.handoffs.length = 0
 
     const rounds = 10
@@ -161,8 +160,6 @@ describe('Slack rate limit after authentication', () => {
       // The bot's own post.
       const botPost = slackBotPostEvent({ ts: nextTs(), botUserId: BOT_A_USER_ID })
       expect(await deliver(TARGET.targetId, botPost)).toEqual(IGNORED)
-      // A duplicate of an event the channel already handed off.
-      expect(await deliver(TARGET.targetId, handedOff)).toEqual(IGNORED)
       // A malformed retry header.
       expect(await deliver(TARGET.targetId, humanMessage(), 'abc')).toEqual({
         status: 400,
@@ -187,22 +184,26 @@ describe('Slack rate limit after authentication', () => {
     }
     controlApi.setSlackVerifyResponse(TARGET.targetId, null)
     // Every request was verified: none was refused before authentication.
-    expect(verifyCallsFor(TARGET.targetId)).toBe(5 * rounds)
+    expect(verifyCallsFor(TARGET.targetId)).toBe(4 * rounds)
     expect(channelReader.handoffs).toHaveLength(0)
 
-    // The bucket is untouched: two messages are handed off, the third is refused.
-    expect(await deliver(TARGET.targetId, humanMessage())).toEqual(ACCEPTED)
+    // The bucket is untouched: a repeated delivery of the handed-off event and a new
+    // message are handed off and spend it, so the third request is refused.
+    expect(await deliver(TARGET.targetId, handedOff)).toEqual(ACCEPTED)
     expect(await deliver(TARGET.targetId, humanMessage())).toEqual(ACCEPTED)
     const refused = humanMessage()
     expect(await deliver(TARGET.targetId, refused)).toEqual({
       status: 429,
       body: { error: 'rate_limited' },
     })
-    expect(verifyCallsFor(TARGET.targetId)).toBe(5 * rounds + 3)
-    expect(await waitForHandoffs(channelReader, 2)).toHaveLength(2)
+    expect(verifyCallsFor(TARGET.targetId)).toBe(4 * rounds + 3)
+    const spent = await waitForHandoffs(channelReader, 2)
+    expect(spent).toHaveLength(2)
+    expect(spent[0]!.body.providerEventId).toBe(first!.body.providerEventId)
+    expect(spent[1]!.body.providerEventId).not.toBe(first!.body.providerEventId)
 
-    // The refused request wrote no dedupe entry: the alias, with its own bucket, hands
-    // the same event off.
+    // The refused request was not handed off: the alias, with its own bucket, hands the
+    // same event off.
     expect(await deliver(TARGET_ALIAS.targetId, refused)).toEqual(ACCEPTED)
     const handoffs = await waitForHandoffs(channelReader, 3)
     expect(handoffs).toHaveLength(3)
