@@ -137,18 +137,22 @@ export function createFakeCatalogServer() {
   /**
    * The POST's answer as control-api builds it, so `hidden + rejected.length`
    * always equals the items sent: main refuses any other answer. The route
-   * (`sessionCatalog.routes.ts`, hide POST) rejects an invalid item as
-   * `invalid_item` and hands the rest to `hideSessionCatalogItems`
-   * (`readService.ts`). There a key already hidden or repeated in the batch
-   * takes no room and counts as hidden; a new key fits while the user is under
-   * the cap, and every item whose key did not fit is `hidden_limit`.
+   * (`sessionCatalog.routes.ts`, hide POST) would reject an invalid item as
+   * `invalid_item`, but main's `prepareHideBatch` rejects those itself and
+   * never sends them, so one reaching this server is a broken seam, not an
+   * answer. The rest go to `hideSessionCatalogItems` (`readService.ts`). There
+   * a key already hidden or repeated in the batch takes no room and counts as
+   * hidden; a new key fits while the user is under the cap, and every item
+   * whose key did not fit is `hidden_limit`.
    */
   const answerHide = (items: CatalogHideItem[]): unknown => {
     const rejected: Array<{ index: number; code: HideRejectionCode }> = []
     const valid: Array<{ index: number; key: string }> = []
     items.forEach((item, index) => {
-      if (isValidHiddenItem(item)) valid.push({ index, key: `${item.agent}:${item.chatId}` })
-      else rejected.push({ index, code: 'invalid_item' })
+      if (!isValidHiddenItem(item)) {
+        throw new Error(`main sent an invalid hide item at ${index}`)
+      }
+      valid.push({ index, key: `${item.agent}:${item.chatId}` })
     })
     let room = hiddenLimit - hidden.size
     for (const { key } of valid) {
