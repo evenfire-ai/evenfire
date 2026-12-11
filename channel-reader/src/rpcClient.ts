@@ -559,8 +559,10 @@ export class RPCClient {
           headers: this.runtimeHeaders(message),
           body: JSON.stringify(payload),
           // An async create only enqueues the task, so it answers quickly; bound
-          // each attempt like the other runtime calls. A synchronous create waits
-          // for the whole run and gets no timeout.
+          // each attempt like the other runtime calls, so that a Host that does
+          // not answer does not block the conversation's queue. The Host may
+          // still run a create that timed out here (#1918). A synchronous create
+          // waits for the whole run and gets no timeout.
           ...(options?.async === true ? { signal: AbortSignal.timeout(15_000) } : {}),
         })
 
