@@ -384,10 +384,21 @@ persist_cluster_marker() {
 run_if_changed() {
   local dir="$1"
   local cmd="$2"
-  local fingerprint
+  local fingerprint t0_inputs_changed=false
 
   fingerprint="$(fingerprint_dir "${dir}")"
-  if has_changed "pkg:${dir}" "${fingerprint}"; then
+  if [[ "$dir" == mcp-host && "$GATE_NAME" == minikube-t2 && "$T2_SKIP_LOCK" == true &&
+        -n "${T2_MCP_UNIT_INPUTS:-}" ]]; then
+    if node "$SCRIPT_DIR/mcp-unit-inputs.mjs" match "$PROJECT_DIR" "$T2_MCP_UNIT_INPUTS"; then
+      log "Reusing T0 unit tests for ${dir}"
+      persist_state "pkg:${dir}" "${fingerprint}"
+      return 0
+    fi
+    log "T0 unit test receipt did not match for ${dir}"
+    # A previously cached source fingerprint does not cover changed test inputs.
+    t0_inputs_changed=true
+  fi
+  if [[ "$t0_inputs_changed" == true ]] || has_changed "pkg:${dir}" "${fingerprint}"; then
     log "Running targeted unit tests for ${dir}"
     (
       cd "${PROJECT_DIR}/${dir}"
