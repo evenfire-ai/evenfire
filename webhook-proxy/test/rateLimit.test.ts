@@ -43,7 +43,7 @@ async function freePorts(count: number): Promise<number[]> {
 }
 
 /** Own proxy per test, because a test that uses up the budget affects the next one. */
-async function startProxy(limit?: number, maxConcurrent?: number) {
+async function startProxy(limit?: number, maxConcurrent?: number, targetLimit?: number) {
   const readerPaths: string[] = []
   /** While true the reader keeps its requests open; `releaseReader` answers them. */
   const hold = { enabled: false }
@@ -83,6 +83,7 @@ async function startProxy(limit?: number, maxConcurrent?: number) {
   }
   if (limit !== undefined) config.rateLimitPerMinute = limit
   if (maxConcurrent !== undefined) config.readerMaxConcurrentPerAddress = maxConcurrent
+  if (targetLimit !== undefined) config.targetRateLimitPerMinute = targetLimit
   const registry = new RegistryClient(config, async url => {
     registryUrls.push(url)
     return { status: 404, body: JSON.stringify({ exists: false, reason: 'webhook_not_found' }) }
@@ -149,24 +150,83 @@ function from(address: string): Record<string, string> {
   return { 'x-forwarded-for': address }
 }
 
-describe('createRateLimiter', () => {
-  it('refuses request N+1 of a window and accepts again in the next window', () => {
-    vi.useFakeTimers()
-    const limiter = createRateLimiter({ windowMs: 60_000, maxRequests: 2 })
-    cleanups.push(() => limiter.stop())
+/** Keys the limiter stores for targets: base64url SHA-256 digests. */
+const DIGEST_KEY = /^[A-Za-z0-9_-]{43}$/
 
-    expect(limiter.check(SENDER_A)).toEqual({ allowed: true })
-    expect(limiter.check(SENDER_A)).toEqual({ allowed: true })
+describe('createRateLimiter', () => {
+  it('refuses request N+1 of a target and accepts it again in the next window', () => {
+    vi.useFakeTimers()
+    const limiter = createRateLimiter({ windowMs: 60_000, maxPerAddress: 10, maxPerTarget: 2 })
+    cleanups.push(() => limiter.stop())
+    // Start the window after the clean-up timer, so the next window begins before the
+    // clean-up removes this one: the new window must not keep its targets.
+    vi.advanceTimersByTime(1_000)
+
+    expect(limiter.check(SENDER_A, '/one')).toEqual({ allowed: true })
+    expect(limiter.check(SENDER_A, '/one')).toEqual({ allowed: true })
     vi.advanceTimersByTime(20_000)
-    expect(limiter.check(SENDER_A)).toEqual({
+    expect(limiter.check(SENDER_A, '/one')).toEqual({
       allowed: false,
+      limit: 'target',
       retryAfterSeconds: 40,
       firstRefusal: true,
     })
-    expect(limiter.check(SENDER_A)).toMatchObject({ allowed: false, firstRefusal: false })
+    expect(limiter.check(SENDER_A, '/one')).toMatchObject({ allowed: false, firstRefusal: false })
+    expect(limiter.check(SENDER_A, '/two')).toEqual({ allowed: true })
 
+    // The targets of an address end with its window.
     vi.advanceTimersByTime(40_000)
-    expect(limiter.check(SENDER_A)).toEqual({ allowed: true })
+    expect(limiter.check(SENDER_A, '/one')).toEqual({ allowed: true })
+  })
+
+  it('refuses an address at its total across targets', () => {
+    vi.useFakeTimers()
+    const limiter = createRateLimiter({ windowMs: 60_000, maxPerAddress: 2, maxPerTarget: 5 })
+    cleanups.push(() => limiter.stop())
+
+    expect(limiter.check(SENDER_A, '/one')).toEqual({ allowed: true })
+    expect(limiter.check(SENDER_A, '/two')).toEqual({ allowed: true })
+    expect(limiter.check(SENDER_A, '/three')).toEqual({
+      allowed: false,
+      limit: 'address',
+      retryAfterSeconds: 60,
+      firstRefusal: true,
+    })
+    expect(limiter.check(SENDER_A, '/one')).toMatchObject({
+      allowed: false,
+      limit: 'address',
+      firstRefusal: false,
+    })
+    expect(limiter.check(SENDER_B, '/three')).toEqual({ allowed: true })
+  })
+
+  it('keeps no counter for a target the address total refused', () => {
+    const set = vi.spyOn(Map.prototype, 'set')
+    const targetKeys = () =>
+      set.mock.calls
+        .map(([key]) => key)
+        .filter(key => typeof key === 'string' && DIGEST_KEY.test(key))
+    const limiter = createRateLimiter({ windowMs: 60_000, maxPerAddress: 2, maxPerTarget: 5 })
+    cleanups.push(() => limiter.stop())
+
+    limiter.check(SENDER_A, '/a')
+    limiter.check(SENDER_A, '/b')
+    expect(targetKeys()).toHaveLength(2)
+    for (const target of ['/c', '/d', '/e']) {
+      expect(limiter.check(SENDER_A, target)).toMatchObject({ allowed: false, limit: 'address' })
+    }
+    expect(targetKeys()).toHaveLength(2)
+  })
+
+  it('stores a fixed-size key for a target of any length', () => {
+    const set = vi.spyOn(Map.prototype, 'set')
+    const limiter = createRateLimiter({ windowMs: 60_000, maxPerAddress: 2, maxPerTarget: 5 })
+    cleanups.push(() => limiter.stop())
+
+    expect(limiter.check(SENDER_A, 'x'.repeat(8000))).toEqual({ allowed: true })
+    const keys = set.mock.calls.map(([key]) => key).filter(key => typeof key === 'string')
+    expect(keys.filter(key => DIGEST_KEY.test(key))).toHaveLength(1)
+    expect(keys.filter(key => key.includes('xxxx'))).toEqual([])
   })
 
   it('removes expired addresses from memory and keeps current ones', () => {
@@ -174,12 +234,12 @@ describe('createRateLimiter', () => {
     const deleted = vi.spyOn(Map.prototype, 'delete')
     const removed = () =>
       deleted.mock.calls.map(([key]) => key).filter(key => key === SENDER_A || key === SENDER_B)
-    const limiter = createRateLimiter({ windowMs: 60_000, maxRequests: 2 })
+    const limiter = createRateLimiter({ windowMs: 60_000, maxPerAddress: 2, maxPerTarget: 2 })
     cleanups.push(() => limiter.stop())
 
-    limiter.check(SENDER_A)
+    limiter.check(SENDER_A, '/one')
     vi.advanceTimersByTime(30_000)
-    limiter.check(SENDER_B)
+    limiter.check(SENDER_B, '/one')
     expect(removed()).toEqual([])
 
     vi.advanceTimersByTime(30_000)
@@ -190,7 +250,7 @@ describe('createRateLimiter', () => {
 
   it('stops its clean-up timer', () => {
     vi.useFakeTimers()
-    const limiter = createRateLimiter({ windowMs: 60_000, maxRequests: 2 })
+    const limiter = createRateLimiter({ windowMs: 60_000, maxPerAddress: 2, maxPerTarget: 2 })
     expect(vi.getTimerCount()).toBe(1)
     limiter.stop()
     expect(vi.getTimerCount()).toBe(0)
@@ -314,19 +374,26 @@ describe('request limit per address', () => {
     expect((await call('/readyz', {}, 'GET')).status).toBe(200)
   })
 
-  it('logs one line per address and window, without the address or the URL', async () => {
-    const { call } = await startProxy(1)
+  it('logs which limit refused, once per window, without the address or the URL', async () => {
+    const { call } = await startProxy(3, undefined, 1)
     const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+    const recipe = (id: string) => `/api/v1/webhook/sandbox-recipes/recipe/${id}`
 
-    for (let i = 0; i < 4; i++) await call('/webhooks/slack/private-id', from(SENDER_A))
+    const reader = []
     for (let i = 0; i < 3; i++) {
-      await call('/api/v1/webhook/sandbox-recipes/recipe/private-id', from(SENDER_B))
+      reader.push((await call('/webhooks/slack/private-id', from(SENDER_A))).status)
     }
+    expect(reader).toEqual([200, 429, 429])
+    const recipes = []
+    for (const id of ['private-id-1', 'private-id-2', 'private-id-3', 'private-id-4', 'private-id-4']) {
+      recipes.push((await call(recipe(id), from(SENDER_B))).status)
+    }
+    expect(recipes).toEqual([404, 404, 404, 429, 429])
 
     const lines = output.mock.calls.map(([line]) => String(line))
     expect(lines.map(line => JSON.parse(line).msg)).toEqual([
-      'rate_limited: path=reader',
-      'rate_limited: path=recipe',
+      'rate_limited: path=reader limit=target',
+      'rate_limited: path=recipe limit=address',
     ])
     for (const line of lines) {
       expect(line).not.toContain('private-id')
@@ -335,13 +402,23 @@ describe('request limit per address', () => {
     }
   })
 
-  it('takes the limit from the environment', async () => {
-    expect(loadConfig().rateLimitPerMinute).toBe(600)
+  it('takes the limit per address from the environment', async () => {
+    expect(loadConfig().rateLimitPerMinute).toBe(3000)
     vi.stubEnv('WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE', '1')
     const { call } = await startProxy()
 
     expect((await call('/webhooks/telegram', from(SENDER_A))).status).toBe(200)
-    expect((await call('/webhooks/telegram', from(SENDER_A))).status).toBe(429)
+    expect((await call('/webhooks/slack/x', from(SENDER_A))).status).toBe(429)
+  })
+
+  it('takes the limit per target from the environment', async () => {
+    expect(loadConfig().targetRateLimitPerMinute).toBe(600)
+    vi.stubEnv('WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE', '1')
+    const { call } = await startProxy()
+
+    expect((await call('/webhooks/slack/x', from(SENDER_A))).status).toBe(200)
+    expect((await call('/webhooks/slack/x', from(SENDER_A))).status).toBe(429)
+    expect((await call('/webhooks/slack/y', from(SENDER_A))).status).toBe(200)
   })
 
   it('does not start with a fractional limit', async () => {
@@ -359,8 +436,122 @@ describe('request limit per address', () => {
     const configMap = manifest
       .split(/^---$/m)
       .find(doc => /^kind: ConfigMap$/m.test(doc) && /^ {2}name: webhook-proxy-config$/m.test(doc))
-    expect(configMap).toMatch(/^ {2}WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE: "600"$/m)
+    expect(configMap).toMatch(/^ {2}WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE: "3000"$/m)
+    expect(configMap).toMatch(/^ {2}WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE: "600"$/m)
     expect(configMap).toMatch(/^ {2}WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS: "40"$/m)
+  })
+})
+
+describe('request limit per target', () => {
+  const recipe = (id: string) => `/api/v1/webhook/sandbox-recipes/recipe/${id}`
+
+  it('lets another target of the same address through when one target is at its limit', async () => {
+    const { call, readerPaths } = await startProxy(10, undefined, 2)
+
+    expect((await call('/webhooks/slack/one', from(SENDER_A))).status).toBe(200)
+    expect((await call('/webhooks/slack/one', from(SENDER_A))).status).toBe(200)
+    const refused = await call('/webhooks/slack/one', from(SENDER_A))
+    expect(refused.status).toBe(429)
+    expect(JSON.parse(refused.body)).toEqual({ error: 'rate_limited' })
+    const retryAfter = Number(refused.headers['retry-after'])
+    expect(retryAfter).toBeGreaterThanOrEqual(55)
+    expect(retryAfter).toBeLessThanOrEqual(60)
+    // The query and one trailing slash do not make a new target.
+    expect((await call('/webhooks/slack/one?x=1', from(SENDER_A))).status).toBe(429)
+    expect((await call('/webhooks/slack/one/', from(SENDER_A))).status).toBe(429)
+
+    expect((await call('/webhooks/slack/two', from(SENDER_A))).status).toBe(200)
+    expect(readerPaths).toEqual([
+      '/webhooks/slack/one',
+      '/webhooks/slack/one',
+      '/webhooks/slack/two',
+    ])
+  })
+
+  it('does not spend the address total on requests refused for their target', async () => {
+    const { call, readerPaths } = await startProxy(4, undefined, 2)
+
+    const one = []
+    for (let i = 0; i < 7; i++) one.push((await call('/webhooks/slack/one', from(SENDER_A))).status)
+    expect(one).toEqual([200, 200, 429, 429, 429, 429, 429])
+    expect((await call('/webhooks/slack/two', from(SENDER_A))).status).toBe(200)
+    expect((await call('/webhooks/slack/two', from(SENDER_A))).status).toBe(200)
+    // The total acts at 4.
+    expect((await call('/webhooks/slack/three', from(SENDER_A))).status).toBe(429)
+    expect(readerPaths).toEqual([
+      '/webhooks/slack/one',
+      '/webhooks/slack/one',
+      '/webhooks/slack/two',
+      '/webhooks/slack/two',
+    ])
+  })
+
+  it('forwards and counts a target id of 8000 characters', async () => {
+    const { call, readerPaths } = await startProxy(10, undefined, 1)
+    const long = `/webhooks/slack/${'x'.repeat(8000)}`
+    const sibling = `/webhooks/slack/${'x'.repeat(7999)}y`
+
+    expect((await call(long, from(SENDER_A))).status).toBe(200)
+    expect((await call(long, from(SENDER_A))).status).toBe(429)
+    expect((await call(sibling, from(SENDER_A))).status).toBe(200)
+    expect(readerPaths).toEqual([long, sibling])
+  })
+
+  it.each([
+    ['/nope', 404, 'not_found'],
+    ['/api/v1/webhook/other-ns/recipe/id', 404, 'webhook_not_found'],
+    ['/api/v1/webhook/sandbox-recipes/Bad_Name/id', 400, 'invalid_recipe_name'],
+    ['/api/v1/webhook/sandbox-recipes/recipe/Bad_Id', 400, 'invalid_webhook_id'],
+  ])('does not count %s, which the proxy answers by itself', async (path, status, error) => {
+    const { call, registryUrls } = await startProxy(1, undefined, 1)
+
+    for (let i = 0; i < 3; i++) {
+      const reply = await call(path, from(SENDER_A))
+      expect(reply.status).toBe(status)
+      expect(JSON.parse(reply.body)).toEqual({ error })
+    }
+    expect(registryUrls).toEqual([])
+    // The limiter is active, and the requests above spent nothing.
+    expect((await call('/webhooks/slack/one', from(SENDER_A))).status).toBe(200)
+    expect((await call('/webhooks/slack/one', from(SENDER_A))).status).toBe(429)
+  })
+
+  it('stops a recipe webhook at its own limit', async () => {
+    const { call, registryUrls } = await startProxy(10, undefined, 2)
+
+    // The second answer comes from the registry cache.
+    expect((await call(recipe('one'), from(SENDER_A))).status).toBe(404)
+    expect((await call(recipe('one'), from(SENDER_A))).status).toBe(404)
+    expect((await call(recipe('one'), from(SENDER_A))).status).toBe(429)
+    expect(registryUrls).toHaveLength(1)
+    expect((await call(recipe('two'), from(SENDER_A))).status).toBe(404)
+    expect(registryUrls).toHaveLength(2)
+  })
+
+  it('shares one total between reader and recipe webhooks', async () => {
+    const { call, readerPaths, registryUrls } = await startProxy(2, undefined, 5)
+
+    expect((await call('/webhooks/slack/one', from(SENDER_A))).status).toBe(200)
+    expect((await call(recipe('one'), from(SENDER_A))).status).toBe(404)
+    expect((await call('/webhooks/telegram', from(SENDER_A))).status).toBe(429)
+    expect((await call(recipe('two'), from(SENDER_A))).status).toBe(429)
+    expect(readerPaths).toEqual(['/webhooks/slack/one'])
+    expect(registryUrls).toHaveLength(1)
+  })
+
+  it('checks the request limit before the concurrency limit', async () => {
+    const proxy = await startProxy(1, 1)
+    proxy.hold.enabled = true
+    const open = proxy.call('/webhooks/slack/one', from(SENDER_A))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(1))
+
+    // Both limits refuse this one; the request limit answers, with its own Retry-After.
+    const refused = await proxy.call('/webhooks/slack/two', from(SENDER_A))
+    expect(refused.status).toBe(429)
+    expect(Number(refused.headers['retry-after'])).toBeGreaterThanOrEqual(55)
+
+    proxy.releaseReader()
+    expect((await open).status).toBe(200)
   })
 })
 

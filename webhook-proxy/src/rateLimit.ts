@@ -1,50 +1,85 @@
+import { createHash } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { isIPv6 } from 'node:net'
 
-type Bucket = { count: number; resetAt: number }
+type TargetCount = { count: number; refused: boolean }
+type AddressWindow = {
+  count: number
+  resetAt: number
+  refused: boolean
+  targets: Map<string, TargetCount>
+}
 
 export type RateLimitDecision =
   | { allowed: true }
-  /** `firstRefusal` is true once per address and window, so callers log once. */
-  | { allowed: false; retryAfterSeconds: number; firstRefusal: boolean }
+  /**
+   * `firstRefusal` is true once per address and window for `limit: 'address'`, and once
+   * per target of an address and window for `limit: 'target'`, so callers log once.
+   */
+  | {
+      allowed: false
+      limit: 'address' | 'target'
+      retryAfterSeconds: number
+      firstRefusal: boolean
+    }
 
 export interface RateLimiter {
-  check: (address: string) => RateLimitDecision
+  check: (address: string, target: string) => RateLimitDecision
   stop: () => void
 }
 
 /**
- * Fixed window per address, in memory and per pod: the same algorithm as
- * `external-rest-api/src/middleware/rateLimit.ts`, without Express because this
- * service has no runtime dependencies.
+ * Fixed one-minute window per address, in memory and per pod, with two levels:
+ * `maxPerAddress` requests across all targets of the address, and `maxPerTarget`
+ * requests to one target. The targets of an address end with its window.
+ *
+ * Only allowed requests are counted. A request refused by the address total creates
+ * no target entry, so an address holds at most `maxPerAddress` targets whatever ids
+ * it sends; a request refused for its target does not spend the address total, so one
+ * busy target cannot use up the total of its siblings. Targets are stored as SHA-256
+ * digests, so a long id does not make a long key.
  */
-export function createRateLimiter(options: { windowMs: number; maxRequests: number }): RateLimiter {
-  const { windowMs, maxRequests } = options
-  const buckets = new Map<string, Bucket>()
+export function createRateLimiter(options: {
+  windowMs: number
+  maxPerAddress: number
+  maxPerTarget: number
+}): RateLimiter {
+  const { windowMs, maxPerAddress, maxPerTarget } = options
+  const windows = new Map<string, AddressWindow>()
 
   const cleanup = setInterval(() => {
     const now = Date.now()
-    for (const [address, bucket] of buckets) {
-      if (bucket.resetAt <= now) buckets.delete(address)
+    for (const [address, window] of windows) {
+      if (window.resetAt <= now) windows.delete(address)
     }
   }, windowMs)
   cleanup.unref()
 
   return {
-    check(address) {
+    check(address, target) {
       const now = Date.now()
-      let bucket = buckets.get(address)
-      if (!bucket || bucket.resetAt <= now) {
-        bucket = { count: 0, resetAt: now + windowMs }
-        buckets.set(address, bucket)
+      let window = windows.get(address)
+      if (!window || window.resetAt <= now) {
+        window = { count: 0, resetAt: now + windowMs, refused: false, targets: new Map() }
+        windows.set(address, window)
       }
-      bucket.count++
-      if (bucket.count <= maxRequests) return { allowed: true }
-      return {
-        allowed: false,
-        retryAfterSeconds: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)),
-        firstRefusal: bucket.count === maxRequests + 1,
+      const retryAfterSeconds = Math.max(1, Math.ceil((window.resetAt - now) / 1000))
+      if (window.count >= maxPerAddress) {
+        const firstRefusal = !window.refused
+        window.refused = true
+        return { allowed: false, limit: 'address', retryAfterSeconds, firstRefusal }
       }
+      const key = createHash('sha256').update(target).digest('base64url')
+      const counted = window.targets.get(key)
+      if (counted && counted.count >= maxPerTarget) {
+        const firstRefusal = !counted.refused
+        counted.refused = true
+        return { allowed: false, limit: 'target', retryAfterSeconds, firstRefusal }
+      }
+      if (counted) counted.count++
+      else window.targets.set(key, { count: 1, refused: false })
+      window.count++
+      return { allowed: true }
     },
     stop: () => clearInterval(cleanup),
   }

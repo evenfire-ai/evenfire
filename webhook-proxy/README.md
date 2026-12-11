@@ -11,9 +11,9 @@ requests are streamed through.
 1. A request arrives at `ANY /api/v1/webhook/:recipeNs/:recipeName/:webhookId`
    (TLS is terminated upstream at the cluster edge; the proxy listens on plain
    HTTP).
-2. The proxy counts the request against its client address (see
-   [Security](#security)) and validates the three path segments locally before
-   doing anything else.
+2. The proxy validates the three path segments locally, then counts the
+   request against its client address and its webhook (see
+   [Security](#security)), before doing anything else.
 3. It looks the webhook up in control-api's internal registry
    (`GET /internal/webhook/registry/:ns/:name/:id`), authenticating with
    `Authorization: Bearer <service token>` plus `x-service-token:
@@ -48,7 +48,8 @@ All configuration is via environment variables (`src/config.ts`):
 | `WEBHOOK_PROXY_REGISTRY_CACHE_TTL_MS`             | `5000`                                                                    | TTL for cached registry results (positive and negative)                                                                  |
 | `WEBHOOK_PROXY_UPSTREAM_TIMEOUT_MS`               | `30000`                                                                   | Timeout for the gateway/reader forward                                                                                   |
 | `WEBHOOK_PROXY_MAX_BODY_BYTES_CEILING`            | `10485760`                                                                | Declared `Content-Length` pre-check (chunked bodies without `Content-Length` pass through to the gateway's streamed cap) |
-| `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE`             | `600`                                                                     | Requests per minute accepted from one client address, per pod; more get a 429                                            |
+| `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE`             | `3000`                                                                    | Requests per minute from one client address, per pod, all targets together; more get a 429                               |
+| `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE`      | `600`                                                                     | Requests per minute from one client address to one provider route or recipe webhook, per pod; more get a 429             |
 | `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` | `40`                                                                      | Requests to the reader in progress at once from one client address, per pod; more get a 429                              |
 
 ## Ports
@@ -62,14 +63,26 @@ All configuration is via environment variables (`src/config.ts`):
 
 Defense-in-depth, applied in order before any registry lookup:
 
-- **Request limit per client address** — every request except `/healthz` and
-  `/readyz` counts against a fixed one-minute window, kept in memory per pod
-  (`src/rateLimit.ts`). Over `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE` the answer is
-  429 `rate_limited` with `Retry-After`, before the body is forwarded or the
+- **Request limits per client address** — a request is counted when it is
+  about to be forwarded to the reader or looked up in the registry: provider
+  routes before the concurrency limit below, recipe webhooks after the
+  namespace pin and the segment revalidation. Requests the proxy answers itself
+  (404, 400, `/healthz`, `/readyz`) are not counted. The counts use a fixed
+  one-minute window, kept in memory per pod (`src/rateLimit.ts`), at two
+  levels: `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE` for one target (one
+  provider route such as `/webhooks/slack/:id`, or one recipe webhook) and
+  `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE` for all targets of the address
+  together. Only accepted requests are counted, so a target at its limit does
+  not use up the total of the others. All targets of one address still share
+  the total: a provider that delivers many targets from one address can reach
+  it, and the total is the value to raise. Over either limit the answer is 429
+  `rate_limited` with `Retry-After`, before the body is forwarded or the
   registry is asked. The address is the last `X-Forwarded-For` entry, which the
   Cloudflare tunnel delivers, or the socket address without that header. IPv6
   addresses of one `/56` network count as one client address. The first refusal
-  of each address and window logs `rate_limited: path=<reader|recipe|other>`.
+  logs `rate_limited: path=<reader|recipe> limit=<address|target>`: once per
+  address and window for the total, once per address, target and window for a
+  target.
 - **Concurrent reader requests per client address** — the reader needs the whole
   body before it can authenticate the sender, so one address may have at most
   `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` requests to the provider
