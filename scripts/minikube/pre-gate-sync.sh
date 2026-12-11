@@ -382,6 +382,7 @@ run_if_changed() {
       persist_state "pkg:${dir}" "${fingerprint}"
       return 0
     fi
+    log "T0 unit test receipt did not match for ${dir}"
     # A previously cached source fingerprint does not cover changed test inputs.
     t0_inputs_changed=true
   fi
