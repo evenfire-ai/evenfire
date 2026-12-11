@@ -70,4 +70,27 @@ assert_packages packages/action-context-contracts
 assert_packages control-ui
 assert_packages desktop-app
 
+node --input-type=module - "${ROOT_DIR}" <<'NODE'
+import assert from 'node:assert/strict'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+
+const { discoverTestProducers } = await import(
+  pathToFileURL(join(process.argv[2], 'scripts/ci/discover-test-producers.mjs'))
+)
+const fixture = mkdtempSync(join(tmpdir(), 'ci-producer-import.'))
+try {
+  const service = join(fixture, 'external-rest-api')
+  mkdirSync(join(service, 'test'), { recursive: true })
+  writeFileSync(join(service, 'package.json'), '{}\n')
+  writeFileSync(join(service, 'test', 'source.test.ts'),
+    "import '../../control-api/src/routes/external/gfsWatch.routes.js'\n")
+  assert.deepEqual(discoverTestProducers(fixture, 'external-rest-api'), ['control-api'])
+} finally {
+  rmSync(fixture, { recursive: true, force: true })
+}
+NODE
+
 echo 'PASS: CI materializes producer dependencies derived from producer-backed tests'

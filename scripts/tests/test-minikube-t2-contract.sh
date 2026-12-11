@@ -60,6 +60,88 @@ for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minik
   "$ROOT/scripts/tests/test-minikube-t2-port-forward-refresh.sh"; do
   bash -n "$file"
 done
+
+tmp="$(mktemp -d "$TMP_ROOT/evenfire-t2-contract.XXXXXX")"
+scenarios_pid=
+docker_env_pid=
+cleanup() {
+  local pid
+  for pid in "$scenarios_pid" "$docker_env_pid"; do
+    [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "$scenarios_pid" "$docker_env_pid"; do
+    [ -z "$pid" ] || wait "$pid" || true
+  done
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# These suites own their temporary repositories and mock cluster/Docker
+# state. Run both while the remaining contracts execute, using the existing
+# deadline runner to reap their process groups if this check is interrupted.
+node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-transition-scenarios -- \
+  bash "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh" >"$tmp/scenarios.out" 2>&1 &
+scenarios_pid=$!
+node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-docker-cli -- \
+  bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh" >"$tmp/docker-env.out" 2>&1 &
+docker_env_pid=$!
+
+# shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+(
+  minikube_test_fixture_repo_init "$ROOT" "$tmp/mcp-unit-fixture"
+  trap minikube_test_assert_host_unchanged EXIT
+  export T2_PROJECT_DIR="$MINIKUBE_TEST_PROJECT_DIR"
+  unit_bin="$tmp/mcp-unit-bin"
+  mkdir -p "$unit_bin" "$T2_PROJECT_DIR/tests/contracts" \
+    "$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest" "$T2_PROJECT_DIR/rpc-proxy/dist" \
+    "$T2_PROJECT_DIR/control-api/node_modules"
+  cp "$ROOT/tests/contracts/certification-inputs.json" "$T2_PROJECT_DIR/tests/contracts/"
+  printf 'node_modules/\ndist/\n' >"$T2_PROJECT_DIR/.gitignore"
+  git -C "$T2_PROJECT_DIR" add .gitignore tests/contracts/certification-inputs.json
+  git -C "$T2_PROJECT_DIR" commit -qm 'declare fixture test inputs'
+  cat >"$unit_bin/npm" <<'EOF'
+#!/bin/sh
+[ "$1" = test ] || exit 2
+exit "${MCP_FIXTURE_TEST_STATUS:-0}"
+EOF
+  chmod +x "$unit_bin/npm"
+  export PATH="$unit_bin:$PATH"
+  unit_check="$MINIKUBE_DIR/mcp-unit-inputs.mjs"
+  unit_receipt="$tmp/mcp-unit.receipt"
+  printf 'artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  printf 'dependency\n' >"$T2_PROJECT_DIR/control-api/node_modules/check.cjs"
+  if MCP_FIXTURE_TEST_STATUS=23 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"; then
+    echo 'FAIL: MCP Host unit handoff did not propagate a failing npm test' >&2
+    exit 1
+  fi
+  [ ! -s "$unit_receipt" ]
+  T2_RUN_ID=t0 MANPATH=/fixture/man-t0 VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  unit_inputs="$(cat "$unit_receipt")"
+  printf 'new duration\n' >"$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest/results.json"
+  T2_RUN_ID=pre-gate IMAGE_SOURCE=local HOST_CRD_SCHEMA_PROBE_REF=fixture MANPATH=/fixture/man-pre-gate VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  if VITEST_MAX_WORKERS=2 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different worker environment' >&2
+    exit 1
+  fi
+  printf 'changed artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different producer artifact' >&2
+    exit 1
+  fi
+  VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  unit_inputs="$(cat "$unit_receipt")"
+  VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  printf 'changed dependency\n' >"$T2_PROJECT_DIR/control-api/node_modules/check.cjs"
+  if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different Control API dependency' >&2
+    exit 1
+  fi
+)
+echo 'PASS: MCP Host unit handoff requires successful tests and matching inputs'
+
 "$ROOT/scripts/tests/test-minikube-t1-port-forward-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t2-process-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t1-reporter-report.sh"
@@ -440,12 +522,6 @@ if grep -Fq 'ADMIN_DSN=' "$COMMON" "$PREFLIGHT"; then
   echo 'FAIL: preflight contains an admin DSN' >&2
   exit 1
 fi
-
-tmp="$(mktemp -d "$TMP_ROOT/evenfire-t2-contract.XXXXXX")"
-cleanup() {
-  rm -rf "$tmp"
-}
-trap cleanup EXIT
 
 # The parent T2 record names the T1 evidence it relies on: a stubbed T1 child
 # prints a passing result, the real run_t1 parses it, and the PASS detail that
@@ -1008,7 +1084,7 @@ if ! grep -Fq -- "- $case_variant_path: bearer token" "$tmp/bearer-case-variant-
 fi
 echo 'PASS: public boundary accepts only the exact marked synthetic bearer fixture'
 echo 'PASS: public boundary reads a string-literal key as data and still rejects real assignments'
-bash "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh"
+
 bash "$ROOT/scripts/tests/test-minikube-t2-proxy-runtime.sh"
 bash "$ROOT/scripts/tests/test-minikube-t2-control-api-runtime.sh"
 bash "$ROOT/scripts/tests/test-minikube-profile-readiness.sh"
@@ -1026,10 +1102,18 @@ bash "$ROOT/scripts/tests/test-minikube-t2-lock-race.sh"
 bash "$ROOT/scripts/tests/test-minikube-t1-gfs-restore.sh"
 bash "$ROOT/scripts/tests/test-real-postgres-local-preflight.sh"
 bash "$ROOT/scripts/tests/test-minikube-port-forward-owner.sh"
-bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh"
 bash "$ROOT/scripts/tests/test-minikube-build-images-hardening.sh"
 bash "$ROOT/scripts/tests/test-minikube-build-section-headers.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-shadow.sh"
 
 bash "$ROOT/scripts/tests/test-minikube-image-capability-fixture.sh"
+
+contract_status=0
+wait "$scenarios_pid" || contract_status=$?
+scenarios_pid=
+cat "$tmp/scenarios.out"
+wait "$docker_env_pid" || contract_status=$?
+docker_env_pid=
+cat "$tmp/docker-env.out"
+[ "$contract_status" -eq 0 ] || exit "$contract_status"
 printf 'PASS: local Minikube T0/T1/T2 contract checks\n'

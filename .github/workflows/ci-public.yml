@@ -514,20 +514,14 @@ jobs:
       - name: Install producer-backed test dependencies
         run: bash scripts/ci/install-test-producer-dependencies.sh control-api
 
-      # This mounted Control API test also exercises rpc-proxy's real HTTP
-      # consumer, so service-only CI must materialize that producer package.
-      - name: Install RPC Proxy dependencies for Control API admission transport test
+      # The admission and parity suites use RPC Proxy's real HTTP consumer
+      # and shared JWT policy. Install its locked dependencies once per shard.
+      - name: Install RPC Proxy dependencies for Control API tests
         working-directory: rpc-proxy
         run: npm ci
 
       - name: Install dependencies
         working-directory: control-api
-        run: npm ci
-
-      # Cross-service integration tests import RPC Proxy source directly, whose
-      # config now loads the shared JWT policy package from its own node_modules.
-      - name: Install RPC Proxy dependencies for Control API tests
-        working-directory: rpc-proxy
         run: npm ci
 
       - name: Install External REST contract-test dependencies
@@ -737,13 +731,6 @@ jobs:
           node scripts/tests/run-node-test-files.mjs
           scripts/e2e/playwright-mcp-cluster-probe.test.mjs
           scripts/e2e/test/playwright-mcp-cluster-runtime.test.mjs
-
-      # Inherited entity-change contracts still import Control API sources.
-      # directly, so install the producer's dependencies in this isolated job.
-      - name: Install Control API producer dependencies
-        if: matrix.service == 'external-rest-api'
-        working-directory: control-api
-        run: npm ci
 
       - name: Validate declared test inputs
         env:
