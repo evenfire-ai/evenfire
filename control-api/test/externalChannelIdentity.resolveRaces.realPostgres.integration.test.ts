@@ -1056,6 +1056,41 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(1)
   })
 
+  it("an email link that started before an admin removed the key's first identity writes nothing and answers 404", async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+    const removed = [
+      { user_id: ana, origin: 'code', disabled_reason: 'admin_removal', active: false },
+    ]
+
+    const linked = await emailLinkDuring(async () => {
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'slack', $2, $3, 'code')`,
+        [ana, WORKSPACE, SENDER]
+      )
+      const accountId = await seedRow(ana, `${NS}/slack-b`, CONV2)
+      await expect(disableVerifiedMediumAccount({ userId: ana, accountId })).resolves.toBe(true)
+      expect(await identities()).toEqual(removed)
+    })
+
+    expect(linked).toEqual(NOT_FOUND)
+    expect(await identities()).toEqual(removed)
+    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+      ['channels/slack-b', false],
+    ])
+    // The link's delete of the unmatched rows was rolled back with its insert.
+    expect(await unmatched()).toEqual([
+      { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
+    ])
+
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    expect(slack.usersInfoCalls).toBe(1)
+  })
+
   it('an email link that lost the insert to a code identity of the same user links through it although the key has an admin removal', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
