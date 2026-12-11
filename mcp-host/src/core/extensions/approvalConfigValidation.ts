@@ -29,9 +29,10 @@ export function validateApprovalConfig(
 
   for (const name of Object.keys(tools)) {
     if (!knownToolNames.has(name)) {
-      // The known set covers the always-on registry, plus git_read, which
-      // knownNativeToolNames always adds although a task registers it only
-      // when the git probe passes. Other conditionally registered tools
+      // The known set covers the always-on registry, plus git_read and, when
+      // the Host can write to GFS, the GFS uploads: knownNativeToolNames adds
+      // them although a task registers them only with per-task state (the git
+      // probe; the caller's roots and secrets). Other conditionally registered tools
       // (memory_*, cron_*, desktop_*, workspace) are NOT
       // listed here but their overrides ARE honored at runtime if/when those
       // tools register. So the message points at typo detection without

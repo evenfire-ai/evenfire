@@ -9,6 +9,8 @@ import {
   createToolSearchTool,
 } from '../../capabilities/toolCatalogTools'
 import {
+  GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+  GFS_WRITE_FROM_WORKSPACE_TOOL,
   buildGfsAttachmentSaveTools,
   buildGfsCopyTools,
   buildGfsReadTools,
@@ -708,11 +710,14 @@ export class NativeToolRegistry implements ToolRegistry {
 /**
  * Native tool names an approval config may name (`tools.<name>`): the tools a
  * registry built from `config` alone registers, plus `git_read`, which a task
- * registers only when the probe passed and its roots are equal.
+ * registers only when the probe passed and its roots are equal, plus the GFS
+ * uploads whenever the inline write is there: a task registers them only with
+ * the caller's roots and secrets, which a registry built from `config` lacks.
  */
 export function knownNativeToolNames(config: NativeToolConfig): Set<string> {
-  return new Set([
-    ...new NativeToolRegistry(config, '').listDefinitions().map(d => d.name),
-    GIT_READ_TOOL_NAME,
-  ])
+  const names = new NativeToolRegistry(config, '').listDefinitions().map(d => d.name)
+  const uploads = names.includes('clerum__gfs_write')
+    ? [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, GFS_WRITE_FROM_WORKSPACE_TOOL]
+    : []
+  return new Set([...names, GIT_READ_TOOL_NAME, ...uploads])
 }

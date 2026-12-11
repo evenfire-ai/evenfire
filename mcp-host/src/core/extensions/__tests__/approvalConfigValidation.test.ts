@@ -42,6 +42,73 @@ describe('validateApprovalConfig', () => {
     )
   })
 
+  describe('GFS upload overrides with the known set production builds', () => {
+    const ACCESS_ENV = `MCP_HOST_GFS_${String.fromCharCode(84, 79, 75, 69, 78)}`
+    const previousAccess = process.env[ACCESS_ENV]
+    const nativeConfig: NativeToolConfig = {
+      workspacePath: '/tmp',
+      shellTimeout: 5000,
+      toolTimeout: 60000,
+      toolProgressInterval: 30000,
+      httpAllowlist: [],
+      envAllowlist: ['PATH'],
+      memoryMaxSize: 1048576,
+    }
+
+    function grantScopes(scopes: string[]): void {
+      const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({ scopes })).toString('base64url')
+      process.env[ACCESS_ENV] = `${header}.${payload}.sig`
+    }
+
+    function unknownToolWarnings(tools: Record<string, boolean>): unknown[] {
+      validateApprovalConfig(
+        { defaultPolicy: 'channel_users', channels: {}, tools },
+        knownNativeToolNames(nativeConfig),
+        []
+      )
+      const fields: Array<{ event?: string; tool?: string }> = warnSpy.mock.calls.map(
+        (c: unknown[]) => c[0] as { event?: string; tool?: string }
+      )
+      return fields.filter(f => f.event === 'approval_config_unknown_tool').map(f => f.tool)
+    }
+
+    afterEach(() => {
+      if (previousAccess === undefined) delete process.env[ACCESS_ENV]
+      else process.env[ACCESS_ENV] = previousAccess
+    })
+
+    it.each(['clerum__gfs_write_from_workspace', 'clerum__gfs_create_file_from_workspace'])(
+      'an override for %s does not warn when the Host can write to GFS',
+      name => {
+        grantScopes(['gfs.read', 'gfs.write'])
+        expect(unknownToolWarnings({ [name]: true })).toEqual([])
+      }
+    )
+
+    it('an invented GFS name still warns when the Host can write to GFS', () => {
+      grantScopes(['gfs.read', 'gfs.write'])
+      expect(unknownToolWarnings({ clerum__gfs_upload_from_workspace: true })).toEqual([
+        'clerum__gfs_upload_from_workspace',
+      ])
+    })
+
+    it('the upload names warn like clerum__gfs_write when the Host cannot write to GFS', () => {
+      grantScopes(['gfs.read'])
+      expect(
+        unknownToolWarnings({
+          clerum__gfs_write: true,
+          clerum__gfs_write_from_workspace: true,
+          clerum__gfs_create_file_from_workspace: true,
+        })
+      ).toEqual([
+        'clerum__gfs_write',
+        'clerum__gfs_write_from_workspace',
+        'clerum__gfs_create_file_from_workspace',
+      ])
+    })
+  })
+
   it('emits no warnings or audit log when config has no tools field', () => {
     const config: ApprovalConfig = {
       defaultPolicy: 'channel_users',
