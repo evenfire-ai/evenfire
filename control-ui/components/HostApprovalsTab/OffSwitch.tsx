@@ -63,8 +63,9 @@ function SavedMessage({ outcome }: SavedResultProps) {
 
 /**
  * control-api's warning that the write lowered the ceiling while a Telegram,
- * Slack or Teams channel of the agent is active (`outcome.ceilingWarning`),
- * in the live region with the message, so it is announced with it.
+ * Slack or Teams channel of the agent is active, or while it could not check
+ * whether one is (`outcome.ceilingWarning`), in the live region with the
+ * message, so it is announced with it.
  */
 function CeilingWarning({ outcome }: SavedResultProps) {
   if (outcome.kind !== 'saved' || !outcome.ceilingWarning) return null

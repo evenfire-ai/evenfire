@@ -1006,6 +1006,12 @@ describe('routes/resources', () => {
       field: 'spec.approval.modeCeiling',
       message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
     }
+    const channelsUncheckedWarning = {
+      code: 'approval_channels_unchecked',
+      field: 'spec.approval.modeCeiling',
+      message:
+        'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
+    }
     const lockingApproval = {
       modeCeiling: 'manual',
       defaultPolicy: 'cli_only',
@@ -1240,7 +1246,7 @@ describe('routes/resources', () => {
       expect(plain.body.warnings).toBeUndefined()
     })
 
-    it('a failed channel list stops the Host write', async () => {
+    it('a failed channel list does not stop a lower ceiling: the Host write is accepted with the unchecked-channels warning', async () => {
       const gateway = new FailingChannelListGateway('mcp-server')
       const app = makeApp(gateway)
       await request(app)
@@ -1251,28 +1257,37 @@ describe('routes/resources', () => {
       const list = vi.spyOn(gateway, 'listResource')
       const update = vi.spyOn(gateway, 'updateResource')
 
-      // A lower ceiling reads the channel list to decide its warning, so a
-      // failed list stops it too.
+      // The lower ceiling is the kill switch: only its warning reads the
+      // channel list, so a failed list writes it with the unchecked warning.
       gateway.failChannelList = true
       const res = await request(app)
         .put('/admin/hosts/agent-list')
         .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
-      expect(res.status).toBeGreaterThanOrEqual(500)
+        .expect(200)
+      expect(res.body.warnings).toEqual([channelsUncheckedWarning])
+      expect(res.body.spec.approval).toEqual({ modeCeiling: 'manual' })
       expect(channelLists(list)).toEqual([
         ['communicationchannels', config.communicationChannelsNamespace],
       ])
       expect(channelLists(list).some(call => call[1] === '*')).toBe(false)
-      expect(hostWrites(update)).toHaveLength(0)
+      expect(hostWrites(update)).toHaveLength(1)
       const stored = (await gateway.getResource('hosts', 'agent-list', config.hostsNamespace)) as {
         spec: Record<string, unknown>
       }
-      expect(stored.spec.approval).toBeUndefined()
+      expect(stored.spec.approval).toEqual({ modeCeiling: 'manual' })
 
-      // Control: with a working list the same PUT is written, with the warning.
+      // Control: with a working list the same PUT on a second such Host is
+      // written with the lowered-ceiling warning.
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list-control' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list-control')
       list.mockClear()
+      update.mockClear()
       gateway.failChannelList = false
       const control = await request(app)
-        .put('/admin/hosts/agent-list')
+        .put('/admin/hosts/agent-list-control')
         .send({ spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } } })
         .expect(200)
       expect(control.body.warnings).toEqual([ceilingWarning])
@@ -1282,38 +1297,132 @@ describe('routes/resources', () => {
       expect(hostWrites(update)).toHaveLength(1)
     })
 
-    it('a failed channel list stops the Host create', async () => {
+    it('a failed channel list still stops a Host write with a refusal candidate', async () => {
+      const gateway = new FailingChannelListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await request(app)
+        .post('/admin/hosts')
+        .send({ metadata: { name: 'agent-list-policy' }, spec: { contextRef: 'c1' } })
+        .expect(201)
+      await confirmTelegramChannel(app, gateway, 'agent-list-policy')
+      const list = vi.spyOn(gateway, 'listResource')
+      const update = vi.spyOn(gateway, 'updateResource')
+      const putBody = {
+        spec: { contextRef: 'c1', approval: { modeCeiling: 'manual', defaultPolicy: 'cli_only' } },
+      }
+
+      // A more restricting policy is refused while a channel is active, so a
+      // failed list cannot pass it.
+      gateway.failChannelList = true
+      const res = await request(app).put('/admin/hosts/agent-list-policy').send(putBody)
+      expect(res.status).toBeGreaterThanOrEqual(500)
+      expect(res.body.warnings).toBeUndefined()
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(update)).toHaveLength(0)
+      const stored = (await gateway.getResource(
+        'hosts',
+        'agent-list-policy',
+        config.hostsNamespace
+      )) as { spec: Record<string, unknown> }
+      expect(stored.spec.approval).toBeUndefined()
+
+      // Control: with a working list the same PUT is refused with the policy error.
+      list.mockClear()
+      gateway.failChannelList = false
+      const control = await request(app)
+        .put('/admin/hosts/agent-list-policy')
+        .send(putBody)
+        .expect(422)
+      expect(control.body).toEqual({ errors: [lockErrors[0]] })
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(update)).toHaveLength(0)
+    })
+
+    it('a failed channel list does not stop a Host create with a lower ceiling: it is created with the unchecked-channels warning', async () => {
       const gateway = new FailingChannelListGateway('mcp-server')
       const app = makeApp(gateway)
       // A confirmed Telegram channel already names the Host about to be created.
       await confirmTelegramChannel(app, gateway, 'agent-create-list')
       const list = vi.spyOn(gateway, 'listResource')
       const create = vi.spyOn(gateway, 'createResource')
-      const createBody = {
-        metadata: { name: 'agent-create-list' },
+      const createBody = (name: string) => ({
+        metadata: { name },
         spec: { contextRef: 'c1', approval: { modeCeiling: 'manual' } },
-      }
+      })
 
       gateway.failChannelList = true
-      const res = await request(app).post('/admin/hosts').send(createBody)
-      expect(res.status).toBeGreaterThanOrEqual(500)
+      const res = await request(app)
+        .post('/admin/hosts')
+        .send(createBody('agent-create-list'))
+        .expect(201)
+      expect(res.body.warnings).toEqual([channelsUncheckedWarning])
       expect(channelLists(list)).toEqual([
         ['communicationchannels', config.communicationChannelsNamespace],
       ])
-      expect(hostWrites(create)).toHaveLength(0)
-      await expect(
-        gateway.getResource('hosts', 'agent-create-list', config.hostsNamespace)
-      ).rejects.toThrow('hosts/agent-create-list not found')
+      expect(hostWrites(create)).toHaveLength(1)
+      const stored = (await gateway.getResource(
+        'hosts',
+        'agent-create-list',
+        config.hostsNamespace
+      )) as { spec: Record<string, unknown> }
+      expect(stored.spec.approval).toEqual({ modeCeiling: 'manual' })
 
-      // Control: with a working list the same POST is written, with the warning.
+      // Control: with a working list the same POST for a second such Host is
+      // written with the lowered-ceiling warning.
+      await confirmTelegramChannel(app, gateway, 'agent-create-list-control')
       list.mockClear()
+      create.mockClear()
       gateway.failChannelList = false
-      const control = await request(app).post('/admin/hosts').send(createBody).expect(201)
+      const control = await request(app)
+        .post('/admin/hosts')
+        .send(createBody('agent-create-list-control'))
+        .expect(201)
       expect(control.body.warnings).toEqual([ceilingWarning])
       expect(channelLists(list)).toEqual([
         ['communicationchannels', config.communicationChannelsNamespace],
       ])
       expect(hostWrites(create)).toHaveLength(1)
+    })
+
+    it('a failed channel list still stops a Host create with a refusal candidate', async () => {
+      const gateway = new FailingChannelListGateway('mcp-server')
+      const app = makeApp(gateway)
+      await confirmTelegramChannel(app, gateway, 'agent-create-policy')
+      const list = vi.spyOn(gateway, 'listResource')
+      const create = vi.spyOn(gateway, 'createResource')
+      const createBody = {
+        metadata: { name: 'agent-create-policy' },
+        spec: {
+          contextRef: 'c1',
+          approval: { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+        },
+      }
+
+      gateway.failChannelList = true
+      const res = await request(app).post('/admin/hosts').send(createBody)
+      expect(res.status).toBeGreaterThanOrEqual(500)
+      expect(res.body.warnings).toBeUndefined()
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(create)).toHaveLength(0)
+      await expect(
+        gateway.getResource('hosts', 'agent-create-policy', config.hostsNamespace)
+      ).rejects.toThrow('hosts/agent-create-policy not found')
+
+      // Control: with a working list the same POST is refused with the policy error.
+      list.mockClear()
+      gateway.failChannelList = false
+      const control = await request(app).post('/admin/hosts').send(createBody).expect(422)
+      expect(control.body).toEqual({ errors: [lockErrors[0]] })
+      expect(channelLists(list)).toEqual([
+        ['communicationchannels', config.communicationChannelsNamespace],
+      ])
+      expect(hostWrites(create)).toHaveLength(0)
     })
 
     it('PUT refuses an unknown spec.approval key and writes nothing', async () => {

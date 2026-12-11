@@ -277,9 +277,9 @@ function unstoredLeaves(
 /**
  * The Host a PUT answers. control-api answers `{ ...host, warnings }` when a
  * write newly assigns a stale model, or lowers the ceiling while a Telegram,
- * Slack or Teams channel is active (resources.ts); `ceilingLoweredWarning`
- * reads the latter before this drops the list. A body with no `spec` is no
- * Host.
+ * Slack or Teams channel is active or while it cannot check whether one is
+ * (resources.ts); `ceilingWarningOf` reads the latter two before this drops
+ * the list. A body with no `spec` is no Host.
  */
 function answeredHost(value: unknown): HostResource | undefined {
   if (!isPlainObject(value) || !isPlainObject(value.spec)) return undefined
@@ -456,8 +456,15 @@ const KUBERNETES_NAME =
   /^(?=.{1,253}$)[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$/
 /** The last error of an attempt whose read, or whose PUT's 2xx answer, held no Host. */
 const NO_HOST_MESSAGE = 'Control API answered without a Host.'
-/** control-api's code for its warning on a lower ceiling while a fixed-mode channel is active. */
-const CEILING_LOWERED_WARNING_CODE = 'approval_ceiling_lowered'
+/**
+ * control-api's codes for its warnings on a lower ceiling: one while a
+ * fixed-mode channel is active, and one when it could not check whether one
+ * is (its CommunicationChannel list failed). A PUT's answer carries at most one.
+ */
+const CEILING_WARNING_CODES: ReadonlySet<unknown> = new Set([
+  'approval_ceiling_lowered',
+  'approval_channels_unchecked',
+])
 
 /**
  * Step 3's message for an agent with no `spec.approval`: the switch writes
@@ -480,8 +487,10 @@ export const NO_APPROVAL_BLOCK_MESSAGE =
  *   field's ownership to the manager whose Update changed it, so the answer
  *   can show no Apply ownership after the switch's own write.
  *   `ceilingWarning` is the message of control-api's `approval_ceiling_lowered`
- *   warning, when the PUT's answer carried one: the write lowered the ceiling
- *   while a Telegram, Slack or Teams channel of the agent is active.
+ *   or `approval_channels_unchecked` warning, when the PUT's answer carried
+ *   one: the write lowered the ceiling while a Telegram, Slack or Teams
+ *   channel of the agent is active, or control-api could not check whether
+ *   one is.
  * - `already`: the run's read found the ceiling Manual, and no attempt of
  *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
@@ -705,7 +714,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // values. An older CRD prunes modeCeiling, and an absent ceiling is not
     // Manual for Telegram, Slack and Teams sessions: not stored.
     if (ceilingIsManual(approvalBlockOf(stored))) {
-      const ceilingWarning = ceilingLoweredWarning(put.value)
+      const ceilingWarning = ceilingWarningOf(put.value)
       return { kind: 'saved', stored, ...(ceilingWarning ? { ceilingWarning } : {}) }
     }
     // This answer is the Host as stored now, and it is not Manual. No earlier
@@ -744,15 +753,15 @@ function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
 }
 
 /**
- * The message of control-api's `approval_ceiling_lowered` warning in a PUT's
- * answer, or undefined when it carries none. Other warnings (a stale model)
- * are not the switch's.
+ * The message of control-api's `approval_ceiling_lowered` or
+ * `approval_channels_unchecked` warning in a PUT's answer, or undefined when
+ * it carries neither. Other warnings (a stale model) are not the switch's.
  */
-function ceilingLoweredWarning(answer: unknown): string | undefined {
+function ceilingWarningOf(answer: unknown): string | undefined {
   const warnings = isPlainObject(answer) ? answer.warnings : undefined
   if (!Array.isArray(warnings)) return undefined
   const warning = warnings.find(
-    entry => isPlainObject(entry) && entry.code === CEILING_LOWERED_WARNING_CODE
+    entry => isPlainObject(entry) && CEILING_WARNING_CODES.has(entry.code)
   )
   return isPlainObject(warning) && typeof warning.message === 'string' ? warning.message : undefined
 }

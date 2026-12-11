@@ -245,8 +245,9 @@ function asSentence(text: string): string {
 
 /**
  * control-api's warning on a lower ceiling while a Telegram, Slack or Teams
- * channel of the agent is active, as the switch's result and toast show it:
- * its own message, ending its sentence.
+ * channel of the agent is active, or while it could not check whether one is,
+ * as the switch's result and toast show it: its own message, ending its
+ * sentence.
  */
 export function ceilingWarningText(message: string): string {
   return asSentence(message)

@@ -39,15 +39,22 @@
  *     `spec.approval` with the stored one: a more restricting `defaultPolicy`,
  *     or `allowModeChange: false` newly set for Telegram, Slack or Teams,
  *     answers 422 field by field; otherwise a lower `modeCeiling` adds the
- *     `approval_ceiling_lowered` warning after any stale-model warning.
+ *     `approval_ceiling_lowered` warning after any stale-model warning;
+ *   - for a Host named in `failedChannelLists` (control-api's
+ *     CommunicationChannel list fails), the lock runs at the same point: a
+ *     request with one of those refusal candidates answers the 500 deployed
+ *     control-api answers (clerumErrorHandler's production branch:
+ *     `{ error, correlationId }`); otherwise a lower `modeCeiling` adds the
+ *     `approval_channels_unchecked` warning. This option wins over
+ *     `activeFixedModeChannels`;
  *
  * Any other request answers its `defaults` entry, or control-api's unknown-route
  * `404 { error: 'Not Found' }` (control-api/src/app.ts).
  *
  * Not modelled: the model allowlist (every model is accepted), warnings for
  * fallbacks and `allowedModels` entries, other Host validation, the
- * CommunicationChannel read behind the approval lock (the option stands for
- * it), and pruning on read. The apiserver also prunes a stored block on read when the CRD lacks a
+ * CommunicationChannel read behind the approval lock (the two options stand
+ * for it), and pruning on read. The apiserver also prunes a stored block on read when the CRD lacks a
  * field; the fake serves a seed as given, so a seed written under a newer CRD
  * stands for a CRD that changed between the read and the write.
  *
@@ -165,6 +172,8 @@ export type FakeControlApiOptions = {
   staleModels?: Array<{ provider: string; model: string }>
   /** Hosts with an active Telegram, Slack or Teams channel: the approval lock applies to them. */
   activeFixedModeChannels?: string[]
+  /** Hosts whose approval lock cannot list CommunicationChannels: the list fails. */
+  failedChannelLists?: string[]
 }
 
 /** control-api's warning for a newly assigned stale model (staleModelWarning.ts). */
@@ -181,6 +190,15 @@ export type ApprovalCeilingLoweredWarning = {
   field: 'spec.approval.modeCeiling'
   message: string
 }
+
+/** control-api's warning for a lower ceiling when its channel list failed (hostSpecValidation.ts). */
+export type ApprovalChannelsUncheckedWarning = {
+  code: 'approval_channels_unchecked'
+  field: 'spec.approval.modeCeiling'
+  message: string
+}
+
+type ApprovalLockWarning = ApprovalCeilingLoweredWarning | ApprovalChannelsUncheckedWarning
 
 type Answer = { status: number; body: unknown }
 
@@ -403,6 +421,12 @@ const CEILING_LOWERED_WARNING: ApprovalCeilingLoweredWarning = {
   field: 'spec.approval.modeCeiling',
   message: `spec.approval.modeCeiling is lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
 }
+const CHANNELS_UNCHECKED_WARNING: ApprovalChannelsUncheckedWarning = {
+  code: 'approval_channels_unchecked',
+  field: 'spec.approval.modeCeiling',
+  message:
+    'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
+}
 
 function approvalBlockOf(spec: Record<string, unknown> | undefined) {
   const approval = spec?.approval
@@ -440,13 +464,15 @@ function channelSwitchOff(
 
 /**
  * hostSpecValidation.ts `hostApprovalLockIssue` for a Host with an active
- * Telegram, Slack or Teams channel: the 422 of its refusals, or the warnings
- * of an accepted write.
+ * Telegram, Slack or Teams channel (`listFails` false), or one whose channel
+ * list fails (`listFails` true): the 422 of its refusals, or the 500 of a
+ * failed list under a refusal candidate, or the warnings of an accepted write.
  */
 function approvalLock(
   incomingSpec: Record<string, unknown>,
-  storedSpec: Record<string, unknown> | undefined
-): { refusal: Answer } | { warnings: ApprovalCeilingLoweredWarning[] } {
+  storedSpec: Record<string, unknown> | undefined,
+  listFails: boolean
+): { refusal: Answer } | { warnings: ApprovalLockWarning[] } {
   const incoming = approvalBlockOf(incomingSpec)
   const stored = approvalBlockOf(storedSpec)
   const errors: Array<{ field: string; message: string }> = []
@@ -466,9 +492,19 @@ function approvalLock(
       })
     }
   }
-  if (errors.length > 0) return { refusal: { status: 422, body: { errors } } }
-  const lowered = ceilingRank(incoming) < ceilingRank(stored)
-  return { warnings: lowered ? [{ ...CEILING_LOWERED_WARNING }] : [] }
+  if (errors.length > 0) {
+    if (!listFails) return { refusal: { status: 422, body: { errors } } }
+    return {
+      refusal: {
+        status: 500,
+        body: { error: 'Internal Server Error', correlationId: randomUUID() },
+      },
+    }
+  }
+  if (ceilingRank(incoming) >= ceilingRank(stored)) return { warnings: [] }
+  return {
+    warnings: [listFails ? { ...CHANNELS_UNCHECKED_WARNING } : { ...CEILING_LOWERED_WARNING }],
+  }
 }
 
 function toResponse(answer: Answer): Response {
@@ -533,9 +569,11 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
     if (issue) return issue
     const current = hosts.get(name)
     // The lock compares with the stored spec, or the unset one for a missing Host.
-    const lock = options.activeFixedModeChannels?.includes(name)
-      ? approvalLock(body.spec, current?.spec)
-      : { warnings: [] }
+    const listFails = options.failedChannelLists?.includes(name) ?? false
+    const lock =
+      listFails || options.activeFixedModeChannels?.includes(name)
+        ? approvalLock(body.spec, current?.spec, listFails)
+        : { warnings: [] }
     if ('refusal' in lock) return lock.refusal
     if (!current) return hostNotFound(name)
     const version = sentVersion(body)
@@ -544,7 +582,7 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
     } else if (options.versionRule && !sameJson(body.spec.approval, current.spec.approval)) {
       return conflict('approval_requires_version')
     }
-    const warnings: Array<StaleModelWarning | ApprovalCeilingLoweredWarning> = [
+    const warnings: Array<StaleModelWarning | ApprovalLockWarning> = [
       ...staleModelWarnings(body.spec, current.spec, options.staleModels ?? []),
       ...lock.warnings,
     ]

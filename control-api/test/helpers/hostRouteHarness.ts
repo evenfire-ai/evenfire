@@ -48,7 +48,8 @@
  *   object read throw a given error instead, for a failure the routes do not
  *   expect. `failNextReplace` does the same for the next replace, after its
  *   body is recorded, for an apiserver refusal this model has no rule for
- *   (an RBAC 403, for example).
+ *   (an RBAC 403, for example). `failLists` makes every list of one plural
+ *   throw a given error until it is called again without one.
  * There is no delete.
  */
 import { type MockInstance, vi } from 'vitest'
@@ -170,6 +171,11 @@ export interface HostRouteHarness {
    * `error` after recording its body in `replaceBodies`; nothing is stored.
    */
   failNextReplace(error: Error): void
+  /**
+   * Makes every apiserver list (`listNamespacedCustomObject`) of `plural` throw
+   * `error`, until called again for `plural` without one.
+   */
+  failLists(plural: ClerumResourceType, error?: Error): void
   /** Restores the Postgres spies and clears the administrative-operation service. */
   dispose(): void
 }
@@ -268,6 +274,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   let uids = 0
   let readFailure: Error | undefined
   let replaceFailure: Error | undefined
+  const listFailures = new Map<string, Error>()
   const nextVersion = () => String((revision += 1))
   const keyOf = (namespace: string, plural: string, name: string) =>
     `${namespace}/${plural}/${name}`
@@ -334,6 +341,8 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       return copy(requireCurrent(namespace, plural, name))
     },
     async listNamespacedCustomObject({ namespace, plural }: Omit<Target, 'name'>) {
+      const listFailure = listFailures.get(plural)
+      if (listFailure) throw listFailure
       const prefix = keyOf(namespace, plural, '')
       return {
         apiVersion: `${CLERUM_GROUP}/${CLERUM_VERSION}`,
@@ -456,8 +465,20 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   const failNextReplace = (error: Error) => {
     replaceFailure = error
   }
+  const failLists = (plural: ClerumResourceType, error?: Error) => {
+    if (error) listFailures.set(plural, error)
+    else listFailures.delete(plural)
+  }
 
-  return { customApi, store, replaceBodies, patchBodies, failNextRead, failNextReplace }
+  return {
+    customApi,
+    store,
+    replaceBodies,
+    patchBodies,
+    failNextRead,
+    failNextReplace,
+    failLists,
+  }
 }
 
 function createAdministrativeOperations(calls: AdministrativeOperationCall[]) {
@@ -569,6 +590,7 @@ export function buildHostRouteHarness(options: HostRouteHarnessOptions = {}): Ho
     adminOperations,
     failNextRead: apiserver.failNextRead,
     failNextReplace: apiserver.failNextReplace,
+    failLists: apiserver.failLists,
     dispose() {
       for (const spy of spies) spy.mockRestore()
       setAdministrativeOperationService(null)

@@ -365,6 +365,14 @@ field is refused, its answer's `warnings` list carries one entry with `code`
 `approval_ceiling_lowered`, `field` `spec.approval.modeCeiling` and the
 message
 `spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again`.
+If control-api cannot list the CommunicationChannels, it cannot tell whether
+such a channel is active. It logs the failure and still accepts a create or
+update that lowers `modeCeiling` and makes none of the refused changes, so
+the kill switch keeps working; that answer's `warnings` entry has `code`
+`approval_channels_unchecked` instead, the same `field`, and the message
+`spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again`.
+A create or update with one of the refused changes answers 500 while the list
+fails, and nothing is written.
 The warning comes only in that answer. If **Set to Manual now** gets no answer
 to its write and then finds Manual on a later read, it shows no warning,
 though those sessions get cards again all the same. The warning judges the
@@ -554,9 +562,11 @@ if approvals are off for the cluster (below).
 
 **On a Host with an active Telegram, Slack or Teams channel** control-api
 accepts the lower ceiling and answers with a warning that those sessions get
-approval cards again (see [Kill switch](#kill-switch)). The page shows that
-warning with the result, and in the message it leaves if you navigate away
-before the switch ends.
+approval cards again (see [Kill switch](#kill-switch)). If control-api cannot
+list the CommunicationChannels, it still accepts the lower ceiling and
+answers with a warning that it could not check whether such a channel is
+active. The page shows either warning with the result, and in the message it
+leaves if you navigate away before the switch ends.
 
 **It can be refused.** The general Host save validates the whole spec, so an
 unrelated field can refuse it. One case: a Host whose spec names the

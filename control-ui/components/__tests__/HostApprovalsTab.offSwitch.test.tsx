@@ -147,6 +147,10 @@ function noBlockFallback(namespace: string, name: string): string {
 // channel is active (#1828 M2), as the switch's result and toast show it.
 const CEILING_WARNING =
   'spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again.'
+// control-api's warning on a lower ceiling when its CommunicationChannel list
+// failed (#1666 pre-merge F1), as the switch's result and toast show it.
+const CHANNELS_UNCHECKED_WARNING =
+  'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again.'
 
 // New copy (Task 21c, for the owner's sign-off): a failure in the tab that ran
 // the switch, and the root toasts. As in the per-tool save (C18), only a
@@ -183,13 +187,15 @@ const mayHaveSavedFor = (agent: string, message: string, command: string) =>
 function tabFake(
   approval: Record<string, unknown> | undefined,
   others: Record<string, HostObject> = {},
-  activeFixedModeChannels?: string[]
+  activeFixedModeChannels?: string[],
+  failedChannelLists?: string[]
 ): FakeControlApi {
   return createFakeControlApi({
     hosts: { ...others, foo: seedHost('foo', approval === undefined ? {} : { approval }) },
     crd: 'current',
     versionRule: true,
     activeFixedModeChannels,
+    failedChannelLists,
   })
 }
 
@@ -640,6 +646,37 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       expect(text(switchLiveRegion())).toContain(CEILING_WARNING)
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
       expect(tab.toasts(), 'no toast: the tab shows the outcome').toEqual([])
+      tab.unmount()
+    })
+
+    it("shows control-api's warning when it could not check the agent's channels (#1666 pre-merge F1)", async () => {
+      const fake = tabFake({ modeCeiling: 'auto' }, {}, ['foo'], ['foo'])
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      await clickAndSettle()
+
+      expect(resultParagraphs()).toEqual([
+        manualMessage({ already: false, skip: NO_SKIP }),
+        CHANNELS_UNCHECKED_WARNING,
+      ])
+      expect(text(switchLiveRegion())).toContain(CHANNELS_UNCHECKED_WARNING)
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      expect(tab.toasts(), 'no toast: the tab shows the outcome').toEqual([])
+      tab.unmount()
+    })
+
+    it('shows no warning when control-api answers none: no active channel, and its list works', async () => {
+      const fake = tabFake({ modeCeiling: 'auto' })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      await clickAndSettle()
+
+      // The switch wrote, and its answer carried no warning.
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
+      expect(writes(fake)[0].response?.body).not.toHaveProperty('warnings')
+      expect(resultParagraphs()).toEqual([manualMessage({ already: false, skip: NO_SKIP })])
+      expect(text(switchLiveRegion())).not.toContain('approval cards again')
       tab.unmount()
     })
 
@@ -1366,6 +1403,35 @@ describe('HostApprovalsTab — Set to Manual now', () => {
         unsubscribe()
       }
       const saved = savedFor('foo', undefined, CEILING_WARNING)
+      expect(tab.toasts('success')).toEqual([saved])
+      expect(emitted).toEqual([[saved, { tone: 'success', durationMs: 15_000 }]])
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      tab.unmount()
+    })
+
+    it("a switch that saves after the tab was left adds control-api's unchecked-channels warning to the root toast (#1666 pre-merge F1)", async () => {
+      const fake = tabFake({ modeCeiling: 'auto' }, {}, [], ['foo'])
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      await clickSetToManual()
+      await act(async () => {
+        await put.arrived
+      })
+      const emitted: Array<[string, unknown]> = []
+      const unsubscribe = subscribeRootToast((message, options) => {
+        emitted.push([message, options])
+      })
+      try {
+        tab.leave()
+        await act(async () => {
+          put.deliverNow()
+        })
+        await waitFor(() => expect(tab.toasts('success')).toHaveLength(1))
+      } finally {
+        unsubscribe()
+      }
+      const saved = savedFor('foo', undefined, CHANNELS_UNCHECKED_WARNING)
       expect(tab.toasts('success')).toEqual([saved])
       expect(emitted).toEqual([[saved, { tone: 'success', durationMs: 15_000 }]])
       expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })

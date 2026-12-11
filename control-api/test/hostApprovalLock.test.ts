@@ -8,6 +8,7 @@ import {
   type HostWriteWarning,
   hasActiveFixedModeChannel,
   hostApprovalLockIssue,
+  hostSpecValidationLogger,
 } from '../src/routes/admin/hostSpecValidation.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import type { TelegramApprovalTarget } from '../src/services/workflowApprovalMediumTelegramVerificationService.js'
@@ -19,13 +20,21 @@ import { MockGateway } from './mockGateway.js'
 // false for one of those channels. A lower ceiling is accepted with a warning
 // (owner decision M2 on #1828): it is the kill switch. Only a change for the
 // worse against the stored spec is a candidate, and the channel list is read
-// once, only when there is one.
+// once, only when there is one. A failed list stops a write with a refusal
+// candidate; one that only lowers the ceiling is accepted with a warning that
+// the channels were not checked.
 
 const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
 const CEILING_WARNING = {
   code: 'approval_ceiling_lowered',
   field: 'spec.approval.modeCeiling',
   message: `spec.approval.modeCeiling is lowered ${ACTIVE}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+}
+const CHANNELS_UNCHECKED_WARNING = {
+  code: 'approval_channels_unchecked',
+  field: 'spec.approval.modeCeiling',
+  message:
+    'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
 }
 const POLICY_ERROR = {
   field: 'spec.approval.defaultPolicy',
@@ -458,6 +467,69 @@ describe('hostApprovalLockIssue', () => {
       lockIssue(spec({ modeCeiling: 'auto' }), spec({ modeCeiling: 'manual' }), lookup)
     ).resolves.toEqual(WARNED)
     expect(lookup).toHaveBeenCalledTimes(1)
+  })
+
+  describe('a failed channel list', () => {
+    const listFailed = () =>
+      vi.fn(async (_hostName: string): Promise<boolean> => {
+        throw new Error('communicationchannels list failed')
+      })
+
+    it('accepts a write that only lowers the ceiling, logs the failure and warns that the channels were not checked', async () => {
+      const warn = vi.spyOn(hostSpecValidationLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        for (const [stored, incoming] of [
+          [undefined, spec({ modeCeiling: 'manual' })],
+          [spec({ modeCeiling: 'allow_all' }), spec({ modeCeiling: 'auto' })],
+          [spec({ modeCeiling: 'auto', tools: {} }), spec({ modeCeiling: 'manual', tools: {} })],
+        ] as const) {
+          warn.mockClear()
+          const lookup = listFailed()
+          await expect(lockIssue(stored, incoming, lookup)).resolves.toEqual({
+            issue: null,
+            warnings: [CHANNELS_UNCHECKED_WARNING],
+          })
+          expect(lookup).toHaveBeenCalledTimes(1)
+          expect(lookup).toHaveBeenCalledWith(HOST)
+          expect(warn).toHaveBeenCalledTimes(1)
+          expect(warn).toHaveBeenCalledWith(
+            {
+              event: 'host_approval_channel_lookup_failed',
+              hostName: HOST,
+              err: 'communicationchannels list failed',
+            },
+            expect.any(String)
+          )
+        }
+      } finally {
+        warn.mockRestore()
+      }
+    })
+
+    it('still stops a write with a refusal candidate, with or without a lower ceiling', async () => {
+      const candidates: unknown[] = [
+        { defaultPolicy: 'cli_only' },
+        { channels: { slack: { allowModeChange: false } } },
+        { modeCeiling: 'manual', defaultPolicy: 'designated_approvers' },
+        { modeCeiling: 'manual', channels: { teams: { allowModeChange: false } } },
+      ]
+      for (const incoming of candidates) {
+        const lookup = listFailed()
+        const warnings: HostWriteWarning[] = []
+        await expect(
+          hostApprovalLockIssue({
+            incoming: spec(incoming),
+            stored: spec(undefined),
+            hostName: HOST,
+            hasActiveFixedModeChannel: lookup,
+            warnings,
+          })
+        ).rejects.toThrow('communicationchannels list failed')
+        // The candidate was evaluated: the lookup ran and threw.
+        expect(lookup).toHaveBeenCalledTimes(1)
+        expect(warnings).toEqual([])
+      }
+    })
   })
 })
 

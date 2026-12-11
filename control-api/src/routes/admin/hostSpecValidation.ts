@@ -6,6 +6,7 @@ import {
   isLlmProviderId,
 } from '@clerum/llm-providers'
 import type { DbClient } from '../../db.js'
+import { safeErrorLogMessage } from '../../http/errorHandler.js'
 import { rootLogger } from '../../observability/logger.js'
 import { isCodexAssignmentAllowed } from '../../services/codexSubscriptionCatalog.js'
 import {
@@ -36,7 +37,9 @@ import {
 } from './modelAllowlistTolerance.js'
 import { STALE_MODEL_ASSIGNED, type StaleModelWarning } from './staleModelWarning.js'
 
-const logger = rootLogger.child({ module: 'admin-host-spec-validation' })
+/** Exported so tests can watch what Host validation logs. */
+export const hostSpecValidationLogger = rootLogger.child({ module: 'admin-host-spec-validation' })
+const logger = hostSpecValidationLogger
 
 // A Kubernetes Secret/ConfigMap data key: `[-._a-zA-Z0-9]`, max 253 chars.
 // A fallback `credentialSlot` names a key inside the chatllm-api-keys Secret, so
@@ -1065,13 +1068,40 @@ export interface ApprovalCeilingLoweredWarning {
   message: string
 }
 
+export const APPROVAL_CHANNELS_UNCHECKED = 'approval_channels_unchecked' as const
+
+/**
+ * The non-blocking warning of a Host write that only lowers
+ * `spec.approval.modeCeiling` when control-api could not list the
+ * CommunicationChannels: it cannot tell whether a Telegram, Slack or Teams
+ * channel of the Host is active. The write is accepted, as the kill switch
+ * must work while the list fails; if such a channel is active, its sessions
+ * get approval cards again. It stands in for `ApprovalCeilingLoweredWarning`,
+ * so a write carries at most one of the two.
+ */
+export interface ApprovalChannelsUncheckedWarning {
+  code: typeof APPROVAL_CHANNELS_UNCHECKED
+  field: 'spec.approval.modeCeiling'
+  message: string
+}
+
 /** Every warning a Host create or update can answer with, in its `warnings` list. */
-export type HostWriteWarning = StaleModelWarning | ApprovalCeilingLoweredWarning
+export type HostWriteWarning =
+  | StaleModelWarning
+  | ApprovalCeilingLoweredWarning
+  | ApprovalChannelsUncheckedWarning
 
 const CEILING_LOWERED_WARNING: ApprovalCeilingLoweredWarning = {
   code: APPROVAL_CEILING_LOWERED,
   field: 'spec.approval.modeCeiling',
   message: `spec.approval.modeCeiling is lowered ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of this Host will get approval cards again`,
+}
+
+const CHANNELS_UNCHECKED_WARNING: ApprovalChannelsUncheckedWarning = {
+  code: APPROVAL_CHANNELS_UNCHECKED,
+  field: 'spec.approval.modeCeiling',
+  message:
+    'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
 }
 
 /** The one gateway read `hasActiveFixedModeChannel` needs. */
@@ -1087,7 +1117,9 @@ export interface CommunicationChannelLister {
  *
  * The namespace is required and explicit: `listResource(plural, '*')` skips a
  * namespace whose list fails, while a named namespace lets the error reach the
- * caller, so a failed read stops the Host write instead of passing it.
+ * caller. `hostApprovalLockIssue` then stops a write that has a refusal
+ * candidate, instead of passing it, and accepts one that only lowers the
+ * ceiling, with `ApprovalChannelsUncheckedWarning`.
  */
 export async function hasActiveFixedModeChannel(
   gateway: CommunicationChannelLister,
@@ -1113,12 +1145,16 @@ export interface HostApprovalLockInput {
   stored: Record<string, unknown> | undefined
   /** The Host's metadata.name, handed to the lookup. */
   hostName: string
-  /** Called once, and only when the write makes a candidate change. */
+  /**
+   * Called once, and only when the write makes a candidate change. A throw
+   * stops a write with a refusal candidate; on a write that only lowers the
+   * ceiling it is logged, and the write is accepted with a warning.
+   */
   hasActiveFixedModeChannel: (hostName: string) => Promise<boolean>
   /**
-   * OUTPUT sink, as `validateHostSpec`'s: receives the lowered-ceiling warning
-   * when the write is accepted. The route returns it only after the write
-   * persists.
+   * OUTPUT sink, as `validateHostSpec`'s: receives the lowered-ceiling warning,
+   * or the unchecked-channels one, when the write is accepted. The route
+   * returns it only after the write persists.
    */
   warnings: HostWriteWarning[]
 }
@@ -1197,6 +1233,12 @@ function channelSwitchOff(
  * Only a change for the worse against `stored` is a candidate, so a Host that
  * already stores such a value re-saves unchanged, with no warning. With no
  * candidate the channel list is not read.
+ *
+ * A failed channel list stops a write that has a refusal candidate: the lookup
+ * error propagates. A write that only lowers the ceiling is accepted anyway,
+ * so the kill switch keeps working while the list fails: the failure is
+ * logged, and `ApprovalChannelsUncheckedWarning` stands in for the
+ * lowered-ceiling warning.
  */
 export async function hostApprovalLockIssue(
   input: HostApprovalLockInput
@@ -1224,8 +1266,28 @@ export async function hostApprovalLockIssue(
   }
 
   if (errors.length === 0 && !ceilingLowered) return null
-  if (!(await input.hasActiveFixedModeChannel(input.hostName))) return null
-  if (errors.length > 0) return { errors }
-  input.warnings.push({ ...CEILING_LOWERED_WARNING })
+  if (errors.length > 0) {
+    if (!(await input.hasActiveFixedModeChannel(input.hostName))) return null
+    return { errors }
+  }
+  let active: boolean
+  try {
+    active = await input.hasActiveFixedModeChannel(input.hostName)
+  } catch (err) {
+    // Only the warning depends on this read, and a lower ceiling is the kill
+    // switch (owner decision M2 on #1828): accept the write, log the failure,
+    // and tell the caller the channels were not checked.
+    logger.warn(
+      {
+        event: 'host_approval_channel_lookup_failed',
+        hostName: input.hostName,
+        err: safeErrorLogMessage(err),
+      },
+      'CommunicationChannel lookup failed; accepting the lower ceiling with an unchecked-channels warning'
+    )
+    input.warnings.push({ ...CHANNELS_UNCHECKED_WARNING })
+    return null
+  }
+  if (active) input.warnings.push({ ...CEILING_LOWERED_WARNING })
   return null
 }

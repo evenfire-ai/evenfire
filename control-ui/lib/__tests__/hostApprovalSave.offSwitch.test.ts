@@ -138,6 +138,7 @@ function createFake(
     spec?: Record<string, unknown>
     schedule?: FakeControlApiOptions['schedule']
     activeFixedModeChannels?: string[]
+    failedChannelLists?: string[]
   } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
@@ -147,6 +148,7 @@ function createFake(
     versionRule: true,
     schedule: options.schedule,
     activeFixedModeChannels: options.activeFixedModeChannels,
+    failedChannelLists: options.failedChannelLists,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake
@@ -826,6 +828,23 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(storedApproval(fake)).toEqual({
         tools: { http_request: false },
         modeCeiling: 'manual',
+      })
+    })
+
+    it("a failed channel list: saved, with control-api's unchecked-channels warning (#1666 pre-merge F1)", async () => {
+      const fake = createFake({ tools: { http_request: false } }, { failedChannelLists: ['foo'] })
+      const outcome = await setManualNow('foo')
+
+      const [put] = writes(fake)
+      expect(put.response?.status).toBe(200)
+      const answered = put.response?.body as { warnings: Array<{ message: string }> }
+      expect(answered.warnings).toEqual([
+        expect.objectContaining({ code: 'approval_channels_unchecked' }),
+      ])
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        ceilingWarning: answered.warnings[0].message,
       })
     })
 

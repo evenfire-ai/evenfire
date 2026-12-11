@@ -348,6 +348,39 @@ const LOCK_SCRIPT: Step[] = [
   },
 ]
 
+// The approval lock's script while control-api's CommunicationChannel list
+// fails, on the same seed and channel: a write that only lowers the ceiling is
+// accepted with the unchecked-channels warning, one with a refusal candidate
+// answers 500, and one with no candidate never reads the list.
+const FAILED_LIST_READ = 'failed list: read'
+const FAILED_LIST_LOWERED = 'failed list: versioned PUT lowering the ceiling'
+const FAILED_LIST_RE_READ = 'failed list: re-read'
+const FAILED_LIST_POLICY = 'failed list: versioned PUT restricting the policy'
+const FAILED_LIST_RAISED = 'failed list: versioned PUT raising the ceiling'
+
+const FAILED_LIST_SCRIPT: Step[] = [
+  { label: FAILED_LIST_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: FAILED_LIST_LOWERED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => withApproval(a, FAILED_LIST_READ, { modeCeiling: 'manual' }),
+  },
+  { label: FAILED_LIST_RE_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: FAILED_LIST_POLICY,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => withApproval(a, FAILED_LIST_RE_READ, { defaultPolicy: 'cli_only' }),
+  },
+  {
+    label: FAILED_LIST_RAISED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => withApproval(a, FAILED_LIST_RE_READ, { modeCeiling: 'allow_all' }),
+  },
+]
+
 /** What the routes did at the apiserver and the administrative-operation service during one step. */
 type StepEffects = {
   replaces: HarnessWrite[]
@@ -821,6 +854,84 @@ describe.each(['current', 'v0.12.1'] as const)(
           versionless
         )
       }
+    })
+  }
+)
+
+describe.each(['current', 'v0.12.1'] as const)(
+  'fake control-api against the real Host routes while the CommunicationChannel list fails (%s Host CRD)',
+  crd => {
+    let harness: HostRouteHarness
+    let real: Observation[] = []
+    let faked: Observation[] = []
+    const observed = (label: string): Observation => {
+      const observation = real.find(candidate => candidate.label === label)
+      if (!observation) throw new Error(`no real observation for "${label}"`)
+      return observation
+    }
+
+    beforeAll(async () => {
+      harness = buildHostRouteHarness({ crd, allowedModels: ALLOWED_MODELS })
+      harness.store.seed('hosts', LOCK_SEED)
+      harness.store.seed('communicationchannels', ACTIVE_TELEGRAM_CHANNEL)
+      const seedRead = await request(harness.app)
+        .get(HOST_PATH)
+        .set('x-correlation-id', CORRELATION_ID)
+      expect(seedRead.status).toBe(200)
+      const fake = createFakeControlApi({
+        hosts: { foo: seedRead.body as HostObject },
+        crd,
+        versionRule: true,
+        activeFixedModeChannels: ['foo'],
+        failedChannelLists: ['foo'],
+      })
+      // The fake models the 500 deployed control-api answers:
+      // clerumErrorHandler reads NODE_ENV per request, and production omits `message`.
+      vi.stubEnv('NODE_ENV', 'production')
+      harness.failLists('communicationchannels', new Error('communicationchannels list failed'))
+      try {
+        real = await runScript(realSide(harness, new Map()), FAILED_LIST_SCRIPT)
+      } finally {
+        harness.failLists('communicationchannels')
+        vi.unstubAllEnvs()
+      }
+      faked = await runScript(fakeSide(fake), FAILED_LIST_SCRIPT)
+    })
+
+    afterAll(() => harness?.dispose())
+
+    it('answers and stores as the real routes at every step of the failed-list script', () => {
+      expect(faked.map(observation => observation.label)).toEqual(
+        FAILED_LIST_SCRIPT.map(step => step.label)
+      )
+      for (const [index, observation] of real.entries()) {
+        expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
+      }
+    })
+
+    it('real routes: a lower ceiling is written with the unchecked-channels warning, and a refusal candidate stops the write', () => {
+      const lowered = observed(FAILED_LIST_LOWERED)
+      expect(lowered.status).toBe(200)
+      expect(lowered.storedMoved).toBe(true)
+      expect((lowered.body as { warnings?: unknown }).warnings).toEqual([
+        {
+          code: 'approval_channels_unchecked',
+          field: 'spec.approval.modeCeiling',
+          message:
+            'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
+        },
+      ])
+      const policy = observed(FAILED_LIST_POLICY)
+      expect(policy.status).toBe(500)
+      expect(policy.storedMoved).toBe(false)
+      expect(Object.keys(policy.body as object).sort(), 'the production body').toEqual([
+        'correlationId',
+        'error',
+      ])
+      // No candidate: the list is not read, so its failure changes nothing.
+      const raised = observed(FAILED_LIST_RAISED)
+      expect(raised.status).toBe(200)
+      expect((raised.body as { warnings?: unknown }).warnings).toBeUndefined()
     })
   }
 )

@@ -635,8 +635,9 @@ export function createAdminResourcesRouter(
         credentials?: Record<string, string>
       }
       // Fase 6 soft-quarantine warnings granted during Host validation, and the
-      // approval lock's lowered-ceiling warning, returned in the 201 body only
-      // after the CR persists (below). Empty for every non-host create.
+      // approval lock's lowered-ceiling or unchecked-channels warning, returned in
+      // the 201 body only after the CR persists (below). Empty for every non-host
+      // create.
       const hostWarnings: HostWriteWarning[] = []
 
       // FIX-A1: validate metadata.name (RFC1123) for ALL plurals BEFORE any spec
@@ -816,7 +817,9 @@ export function createAdminResourcesRouter(
             // Telegram, Slack and Teams sessions run at allow_all: while one of
             // those channels is active, refuse a spec that would cap them through
             // the policy or a channel switch, and warn on a lower ceiling.
-            // Create compares with the unset spec. A failed channel list propagates.
+            // Create compares with the unset spec. A failed channel list stops a
+            // spec with a refusal candidate; one that only lowers the ceiling is
+            // written with the `approval_channels_unchecked` warning.
             const approvalLockIssue = await hostApprovalLockIssue({
               incoming: hostSpec,
               stored: undefined,
@@ -952,8 +955,9 @@ export function createAdminResourcesRouter(
       // Pieza D tolerations granted during Host validation, emitted only after
       // the CR persists (below). Empty for every non-host / non-tolerated write.
       const hostTolerations: HostSpecIncoherenceToleratedEvent[] = []
-      // Fase 6 soft-quarantine warnings and the approval lock's lowered-ceiling
-      // warning, returned in the 200 body only after the CR persists (below).
+      // Fase 6 soft-quarantine warnings and the approval lock's lowered-ceiling or
+      // unchecked-channels warning, returned in the 200 body only after the CR
+      // persists (below).
       // Empty for every non-host write and every write with nothing to warn of.
       const hostWarnings: HostWriteWarning[] = []
 
