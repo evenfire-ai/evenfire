@@ -96,7 +96,8 @@ source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
   export T2_PROJECT_DIR="$MINIKUBE_TEST_PROJECT_DIR"
   unit_bin="$tmp/mcp-unit-bin"
   mkdir -p "$unit_bin" "$T2_PROJECT_DIR/tests/contracts" \
-    "$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest" "$T2_PROJECT_DIR/rpc-proxy/dist"
+    "$T2_PROJECT_DIR/mcp-host/node_modules/.vite/vitest" "$T2_PROJECT_DIR/rpc-proxy/dist" \
+    "$T2_PROJECT_DIR/control-api/node_modules"
   cp "$ROOT/tests/contracts/certification-inputs.json" "$T2_PROJECT_DIR/tests/contracts/"
   printf 'node_modules/\ndist/\n' >"$T2_PROJECT_DIR/.gitignore"
   git -C "$T2_PROJECT_DIR" add .gitignore tests/contracts/certification-inputs.json
@@ -111,6 +112,7 @@ EOF
   unit_check="$MINIKUBE_DIR/mcp-unit-inputs.mjs"
   unit_receipt="$tmp/mcp-unit.receipt"
   printf 'artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
+  printf 'dependency\n' >"$T2_PROJECT_DIR/control-api/node_modules/check.cjs"
   if MCP_FIXTURE_TEST_STATUS=23 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"; then
     echo 'FAIL: MCP Host unit handoff did not propagate a failing npm test' >&2
     exit 1
@@ -127,6 +129,14 @@ EOF
   printf 'changed artifact\n' >"$T2_PROJECT_DIR/rpc-proxy/dist/check.cjs"
   if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
     echo 'FAIL: MCP Host unit handoff accepted a different producer artifact' >&2
+    exit 1
+  fi
+  VITEST_MAX_WORKERS=1 node "$unit_check" test "$T2_PROJECT_DIR" 3>"$unit_receipt"
+  unit_inputs="$(cat "$unit_receipt")"
+  VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"
+  printf 'changed dependency\n' >"$T2_PROJECT_DIR/control-api/node_modules/check.cjs"
+  if VITEST_MAX_WORKERS=1 node "$unit_check" match "$T2_PROJECT_DIR" "$unit_inputs"; then
+    echo 'FAIL: MCP Host unit handoff accepted a different Control API dependency' >&2
     exit 1
   fi
 )

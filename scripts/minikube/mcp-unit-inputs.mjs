@@ -26,7 +26,11 @@ function fingerprint(projectDir, env) {
 
   // RPC Proxy is also imported directly by the Action Authority contract suites.
   const { consumerDependencies } = loadCertificationContract(root)
-  const inputs = ['mcp-host', 'node_modules', 'rpc-proxy', ...consumerDependencies['mcp-host']]
+  // MCP Host also executes Control API fixtures that resolve that package's dependencies.
+  const inputs = [
+    'mcp-host', 'node_modules', 'rpc-proxy', 'control-api/node_modules',
+    ...consumerDependencies['mcp-host'],
+  ]
   const digest = createHash('sha256')
   const add = value => digest.update(JSON.stringify(value) + '\n')
   add([root, git(['rev-parse', 'HEAD']), process.execPath, process.version, Object.entries(env).sort()])
