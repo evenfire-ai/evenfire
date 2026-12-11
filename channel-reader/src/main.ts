@@ -877,7 +877,8 @@ export class ChannelReader {
    */
   private unresolvedNoticeCapLogged = false
   /**
-   * Authorization-unavailable notices sent in the last minute. Kept apart from
+   * Authorization-unavailable notice attempts, by limiter key. Expired records
+   * stay until cleanupStaleApprovals removes them. Kept apart from
    * unresolvedNoticesSent: in one map, an outage notice would suppress the "not
    * linked" notice for 24 hours, and the reverse.
    */

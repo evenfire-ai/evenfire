@@ -365,8 +365,9 @@ describe('authorization-unavailable notice', () => {
     }
   )
 
-  // T7: "Ignoring unauthorized" is the line operators read as "the sender is not
-  // linked", so it must not appear when nothing was decided.
+  // T7: docs/how-to/connect-slack.md tells operators that "Ignoring unauthorized"
+  // means the conversation is not confirmed, so the line must not appear when
+  // nothing was decided.
   it('logs an undecided authorization as undecided, not as unauthorized', async () => {
     const h = buildReader({ authorizations: [UNDECIDED] })
     await h.deliver('C1', 'U1')
