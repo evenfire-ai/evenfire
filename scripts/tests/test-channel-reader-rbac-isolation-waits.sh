@@ -12,14 +12,18 @@
 # and `get roles -l` answer from the same simulated state without advancing it.
 #
 # Cases:
-#   1. late convergence: exit 0, and every verdict is read after the waits saw
-#      the converged state;
+#   1. late convergence: exit 0, every verdict is read after the waits saw the
+#      converged state, and reader A's second `auth can-i` on Host B's Secret
+#      follows the condition of the channel of Host A that names it;
 #   2. the Role never gets a secrets rule (TIMEOUT=1): exit 1 before any
 #      `auth can-i`;
 #   3. the Deployment stays at replicas 0 (TIMEOUT=1): exit 1 before any
 #      `rollout status`;
 #   4. reader A's Role grants one Secret too many (TIMEOUT=1): exit 1 before
-#      any `auth can-i`.
+#      any `auth can-i`;
+#   5. the channel of Host A that names Host B's Secret reports
+#      True/SecretFound (TIMEOUT=1): exit 1, naming that channel and the wanted
+#      condition.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -76,11 +80,11 @@ granted_names() {
   esac
   case "$host" in
     e2e-crrbac-a-*)
-      echo "${host}-credentials"
-      echo "${host}-missing"
-      [ "$STUB_MODE" != wrong ] || echo "e2e-crrbac-b-${host#e2e-crrbac-a-}-credentials"
+      echo "cc-${host}-credentials"
+      echo "cc-${host}-missing-credentials"
+      [ "$STUB_MODE" != wrong ] || echo "cc-e2e-crrbac-b-${host#e2e-crrbac-a-}-credentials"
       ;;
-    e2e-crrbac-b-*) echo "${host}-credentials" ;;
+    e2e-crrbac-b-*) echo "cc-${host}-credentials" ;;
   esac
 }
 
@@ -127,12 +131,12 @@ case "$ns|${1:-}" in
     manifest="$(cat)"
     if printf '%s\n' "$manifest" | grep -qx 'kind: Secret'; then
       name="$(printf '%s\n' "$manifest" | sed -n 's/^  name: //p')"
-      case "$name" in e2e-crrbac-a-*-credentials) : >"$state/secret-a" ;; esac
+      case "$name" in cc-e2e-crrbac-a-*-credentials) : >"$state/secret-a" ;; esac
     fi
     ;;
   'channels|delete' | 'mcp-host|delete')
     for arg in "$@"; do
-      case "$arg" in e2e-crrbac-a-*-credentials) rm -f "$state/secret-a" ;; esac
+      case "$arg" in cc-e2e-crrbac-a-*-credentials) rm -f "$state/secret-a" ;; esac
     done
     ;;
   'channels|get')
@@ -174,6 +178,9 @@ case "$ns|${1:-}" in
       communicationchannel\|*)
         case "$name" in
           *-missing) echo 'False/SecretNotFound' ;;
+          *-foreign)
+            if [ "$STUB_MODE" = foreign-found ]; then echo 'True/SecretFound'; else echo 'False/ReaderAccessNotGranted'; fi
+            ;;
           *) if [ -f "$state/secret-a" ]; then echo 'True/SecretFound'; else echo 'False/SecretNotFound'; fi ;;
         esac
         ;;
@@ -266,9 +273,13 @@ run_gate() {
 
 role_read() { printf -- '--context %s -n channels get role %s -o json' "$CONTEXT" "$1"; }
 replicas_read() { printf -- '--context %s -n channels get deployment %s -o jsonpath={.spec.replicas}' "$CONTEXT" "$1"; }
+# can_i_read <reader> <secret>
+can_i_read() { printf -- '--context %s auth can-i get secret/%s -n channels --as=system:serviceaccount:channels:%s' "$CONTEXT" "$2" "$1"; }
+# Fragment of every status read of CommunicationChannel <name>.
+condition_read() { printf -- ' -n channels get communicationchannel %s -o ' "$1"; }
 
 case_late_convergence() {
-  local shell="$1" reader converged can_i rollout ready
+  local shell="$1" reader converged can_i rollout ready foreign secret_b denied
   run_gate "$shell" late 30 || return 0
   if [ "$rc" -eq 0 ] && grep -q 'channel-reader RBAC isolation: PASS' "$out"; then
     pass "[$shell late] the gate passes once HCC converges"
@@ -296,6 +307,18 @@ case_late_convergence() {
       fail "[$shell late] want the first rollout status after replicas 1 on ${reader}: rollout line $rollout, replicas-1 line $ready"
     fi
   done
+  # The stub answers the converged condition on every read of this channel. The
+  # first denial on Host B's Secret belongs to the block that follows the Role
+  # waits, which prove nothing about this channel.
+  foreign="${reader_a#channel-reader-}-foreign"
+  secret_b="cc-${reader_b#channel-reader-}-credentials"
+  converged="$(first_containing "$log" "$(condition_read "$foreign")")"
+  denied="$(nth_line "$log" "$(can_i_read "$reader_a" "$secret_b")" 2)"
+  if [ "$converged" -gt 0 ] && [ "$denied" -gt "$converged" ]; then
+    pass "[$shell late] the second can-i of ${reader_a} on ${secret_b} (line $denied) follows the condition of ${foreign} (line $converged)"
+  else
+    fail "[$shell late] want a second can-i of ${reader_a} on ${secret_b} after the condition of ${foreign}: can-i line $denied, condition line $converged"
+  fi
 }
 
 # expect_role_timeout <shell> <mode> <observed set>
@@ -307,7 +330,7 @@ expect_role_timeout() {
   else
     fail "[$shell $mode] want exit 1, got $rc"
   fi
-  if grep -Fq "Role channels/${reader_a} secrets grant: want [${host_a}-credentials ${host_a}-missing], got [${observed}]" "$err"; then
+  if grep -Fq "Role channels/${reader_a} secrets grant: want [cc-${host_a}-credentials cc-${host_a}-missing-credentials], got [${observed}]" "$err"; then
     pass "[$shell $mode] stderr names ${reader_a}, the expected and the observed set"
   else
     fail "[$shell $mode] stderr lacks the Role wait verdict: $(tr '\n' '|' <"$err")"
@@ -333,7 +356,7 @@ case_wrong_grant() {
   local host_a
   run_gate "$1" wrong 1 || return 0
   host_a="${reader_a#channel-reader-}"
-  expect_role_timeout "$1" wrong "${host_a}-credentials ${host_a}-missing ${reader_b#channel-reader-}-credentials"
+  expect_role_timeout "$1" wrong "cc-${host_a}-credentials cc-${host_a}-missing-credentials cc-${reader_b#channel-reader-}-credentials"
 }
 
 case_deployment_stays_at_zero() {
@@ -361,16 +384,38 @@ case_deployment_stays_at_zero() {
   fi
 }
 
+case_foreign_ref_reported_found() {
+  local shell="$1" foreign
+  run_gate "$shell" foreign-found 1 || return 0
+  foreign="${reader_a#channel-reader-}-foreign"
+  if [ "$rc" -eq 1 ]; then
+    pass "[$shell foreign-found] the gate exits 1"
+  else
+    fail "[$shell foreign-found] want exit 1, got $rc"
+  fi
+  if grep -Fq "FAIL - ${foreign} SecretResolved: want False/ReaderAccessNotGranted, got 'True/SecretFound'" "$out"; then
+    pass "[$shell foreign-found] the output names ${foreign} and the wanted condition"
+  else
+    fail "[$shell foreign-found] the output lacks the condition verdict of ${foreign}: $(tail -n 8 "$out" "$err" | tr '\n' '|')"
+  fi
+  if [ "$(first_containing "$log" "$(condition_read "$foreign")")" -gt 0 ]; then
+    pass "[$shell foreign-found] witness: the gate read the condition of ${foreign}"
+  else
+    fail "[$shell foreign-found] no condition read of ${foreign}: the wait did not run"
+  fi
+}
+
 for shell in $shells; do
   case_late_convergence "$shell"
   case_role_never_converges "$shell"
   case_deployment_stays_at_zero "$shell"
   case_wrong_grant "$shell"
+  case_foreign_ref_reported_found "$shell"
 done
 
 expected_cases=0
 for shell in $shells; do
-  expected_cases=$((expected_cases + 4))
+  expected_cases=$((expected_cases + 5))
 done
 echo "cases=${cases} passed=${passed} failed=${failed} shells: ${shells}"
 if [ "$cases" -ne "$expected_cases" ] || [ "$passed" -eq 0 ]; then
