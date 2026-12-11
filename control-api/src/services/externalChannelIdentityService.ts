@@ -530,6 +530,8 @@ export async function selectIdentitiesOfKeyForUpdate(
 /**
  * Inserts an active identity; a concurrent insert of the key wins through the
  * active-key unique index, and the re-select returns whichever user holds it.
+ * The re-select locks that row, inserted here or not, so a disable of the key
+ * waits until the account row the caller writes next is committed.
  */
 export async function insertIdentity(
   db: DbClient,
@@ -548,7 +550,8 @@ export async function insertIdentity(
     `SELECT user_id AS "userId"
        FROM external_channel_identities
       WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
-        AND disabled_at IS NULL`,
+        AND disabled_at IS NULL
+      FOR SHARE`,
     [key.providerScopeId, key.providerAccountId]
   )
   return (result.rows[0] as { userId: string } | undefined)?.userId ?? null

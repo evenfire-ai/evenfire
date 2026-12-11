@@ -471,6 +471,81 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return rows[0]!.id
   }
 
+  /**
+   * Runs `link` (which writes the row of `CONV` on slack-a) so that it loses
+   * the identity insert to a concurrent link of the same user, and unlinks the
+   * key while `link` waits at its own row insert. Both outcomes of the unlink
+   * are accepted before the release: waiting on `link`, or done.
+   */
+  async function linkLosesInsertThenUnlink<T>(
+    userId: string,
+    link: () => Promise<T>
+  ): Promise<{ linked: T; unlinked: boolean }> {
+    const rowHolder = await openTransaction()
+    const identityHolder = await openTransaction()
+    const started: Array<Promise<unknown>> = []
+    try {
+      // An uncommitted copy of the row `link` writes makes its insert wait.
+      await rowHolder.client.query(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+            communication_channel_ref, verified_at, projected)
+         VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)`,
+        [userId, SENDER, WORKSPACE, CONV, `${NS}/slack-a`]
+      )
+      await identityHolder.client.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'slack', $2, $3, 'code')`,
+        [userId, WORKSPACE, SENDER]
+      )
+      const otherRow = await identityHolder.client.query<{ id: string }>(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+            communication_channel_ref, verified_at, projected)
+         VALUES ($1, 'slack', $2, $3, $4, $5, now(), false)
+         RETURNING id`,
+        [userId, SENDER, WORKSPACE, CONV2, `${NS}/slack-b`]
+      )
+
+      const linking = link()
+      started.push(Promise.allSettled([linking]))
+      let linkers: number[] = []
+      await waitFor(async () => {
+        linkers = await blockedBy(identityHolder.pid)
+        return linkers.length === 1
+      }, 'the link waiting at its identity insert')
+      const linker = linkers[0]!
+      await identityHolder.commit()
+      await waitFor(
+        async () => (await blockedBy(rowHolder.pid)).includes(linker),
+        'the link waiting at its row insert'
+      )
+
+      const unlinking = disableVerifiedMediumAccountWithTelegramAssociations({
+        gateway,
+        userId,
+        accountId: otherRow.rows[0]!.id,
+      })
+      let unlinkSettled = false
+      started.push(
+        Promise.allSettled([unlinking]).then(() => {
+          unlinkSettled = true
+        })
+      )
+      await waitFor(
+        async () => unlinkSettled || (await blockedBy(linker)).length === 1,
+        'the unlink to settle or to wait on the link'
+      )
+      await rowHolder.rollback()
+      return { linked: await linking, unlinked: await unlinking }
+    } finally {
+      await identityHolder.rollback()
+      await rowHolder.rollback()
+      await Promise.all(started)
+    }
+  }
+
   /** I2: no active Slack row without an active identity of its key held by the row's user. */
   async function identityRowViolations(): Promise<string[]> {
     const i2 = await pool.query(
@@ -837,6 +912,59 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     ])
     expect((await accounts()).map(row => row.active)).toEqual([false, false])
     expect(await identityRowViolations()).toEqual([])
+  })
+
+  it('an email link that lost the identity insert leaves no active row when a user unlink of the key commits', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+
+    const { linked, unlinked } = await linkLosesInsertThenUnlink(ana, () => resolve('slack-a'))
+
+    expect(linked).toEqual(resolved(ana))
+    expect(unlinked).toBe(true)
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: 'user_unlink', active: false },
+    ])
+    expect(
+      (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+    ).toEqual([
+      ['channels/slack-a', true, false],
+      ['channels/slack-b', false, false],
+    ])
+    expect(await identityRowViolations()).toEqual([])
+
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    expect(slack.usersInfoCalls).toBe(1)
+  })
+
+  it('a code confirm that lost the identity insert leaves no active row when a user unlink of the key commits', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+
+    const { linked, unlinked } = await linkLosesInsertThenUnlink(ana, () =>
+      codeLink(ana, 'slack-a')
+    )
+
+    expect(linked).toMatchObject({ ok: true })
+    expect(unlinked).toBe(true)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: 'user_unlink', active: false },
+    ])
+    expect(
+      (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+    ).toEqual([
+      ['channels/slack-a', false, false],
+      ['channels/slack-b', false, false],
+    ])
+    expect(await identityRowViolations()).toEqual([])
+
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    expect(slack.usersInfoCalls).toBe(0)
   })
 
   it("a channel delete returns while another client holds the key's identity FOR UPDATE", async () => {
