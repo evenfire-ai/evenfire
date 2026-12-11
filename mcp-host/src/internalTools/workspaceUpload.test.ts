@@ -131,6 +131,29 @@ describe('readWorkspaceFileForUpload refusals', () => {
     })
     expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
   })
+
+  it('refuses a file whose parent folder became a link between validation and open', async () => {
+    write('sub/f.txt', 'validated content')
+    write('.clerum-state/f.txt', 'platform state')
+    const read = await readWorkspaceFileForUpload('sub/f.txt', roots(), NO_SECRETS, {
+      beforeOpen: () => {
+        fs.renameSync(join(root, 'sub'), join(root, 'sub-validated'))
+        fs.symlinkSync(join(root, '.clerum-state'), join(root, 'sub'))
+      },
+    })
+    expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
+  })
+
+  it('refuses a file whose parent folder became a regular file between validation and open', async () => {
+    write('d/f.txt', 'validated content')
+    const read = await readWorkspaceFileForUpload('d/f.txt', roots(), NO_SECRETS, {
+      beforeOpen: () => {
+        fs.renameSync(join(root, 'd'), join(root, 'd-validated'))
+        fs.writeFileSync(join(root, 'd'), 'not a folder')
+      },
+    })
+    expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
+  })
 })
 
 describe('readWorkspaceFileForUpload in the generated documents folder', () => {

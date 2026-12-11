@@ -42,6 +42,7 @@ export interface WorkspaceUploadHooks {
 const NOT_FOUND = 'file not found in the workspace.'
 const RESERVED = 'this workspace path is reserved and cannot be uploaded.'
 const UNREADABLE = 'the file could not be read.'
+const CHANGED = 'the file changed while it was being read.'
 const OUTPUTS_UNAVAILABLE =
   'generated documents are unavailable: this Host could not verify your private output folder.'
 
@@ -96,8 +97,11 @@ function workspaceTarget(
  *
  * The file is opened by its resolved path with O_NOFOLLOW, so a link swapped
  * in after validation is refused instead of followed, and read from the same
- * descriptor its type and size were checked on. O_NONBLOCK makes a FIFO open
- * at once, to be refused as not a regular file, instead of waiting for a writer.
+ * descriptor its type and size were checked on. O_NOFOLLOW covers only the
+ * last component: a parent folder swapped for a link would still be followed,
+ * so the opened file must also be the one validation resolved (same dev/ino).
+ * O_NONBLOCK makes a FIFO open at once, to be refused as not a regular file,
+ * instead of waiting for a writer.
  */
 export async function readWorkspaceFileForUpload(
   requested: string,
@@ -140,6 +144,17 @@ export async function readWorkspaceFileForUpload(
     return refused(UNREADABLE)
   }
 
+  let validated: fs.Stats
+  try {
+    validated = fs.lstatSync(realFile)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') return refused(NOT_FOUND)
+    if (code === 'ELOOP' || code === 'ENOTDIR') return refused(CHANGED)
+    logger.warn({ tool: 'gfs_upload', code }, 'workspace upload could not stat the file')
+    return refused(UNREADABLE)
+  }
+
   hooks.beforeOpen?.(realFile)
 
   const maxBytes = Math.min(GFS_FILE_LIMITS.maxFileBytes, UPLOAD_MAX_BYTES)
@@ -151,6 +166,7 @@ export async function readWorkspaceFileForUpload(
     )
     try {
       const stat = await handle.stat()
+      if (stat.dev !== validated.dev || stat.ino !== validated.ino) return refused(CHANGED)
       if (!stat.isFile()) return refused('not a regular file.')
       if (stat.size > maxBytes)
         return refused(`the file is larger than the ${maxBytes} bytes an upload accepts.`)
@@ -163,7 +179,7 @@ export async function readWorkspaceFileForUpload(
         if (bytesRead === 0) break
         length += bytesRead
       }
-      if (length !== stat.size) return refused('the file changed while it was being read.')
+      if (length !== stat.size) return refused(CHANGED)
       bytes = buffer.subarray(0, length)
     } finally {
       await handle.close()
@@ -171,7 +187,7 @@ export async function readWorkspaceFileForUpload(
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code
     if (code === 'ENOENT') return refused(NOT_FOUND)
-    if (code === 'ELOOP') return refused('the file changed while it was being read.')
+    if (code === 'ELOOP' || code === 'ENOTDIR') return refused(CHANGED)
     if (code === 'EISDIR') return refused('not a regular file.')
     logger.warn({ tool: 'gfs_upload', code }, 'workspace upload read failed')
     return refused(UNREADABLE)
