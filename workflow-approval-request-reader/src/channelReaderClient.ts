@@ -46,7 +46,7 @@ function channelReaderUrl(cfg: ReaderConfig, hostRef: string): string | null {
 /**
  * A failed handoff. `retryable` is true when a later delivery of the same event can
  * succeed: channel-reader was unreachable or did not answer within the wait, it answered
- * 503, or the wait was already spent. Every other failure is definitive.
+ * 503 or 500, or the wait was already spent. Every other failure is definitive.
  */
 export type ChannelReaderHandoffFailure = {
   ok: false
@@ -55,6 +55,14 @@ export type ChannelReaderHandoffFailure = {
   retryable: boolean
 }
 export type ChannelReaderHandoffResult = { ok: true } | ChannelReaderHandoffFailure
+
+/**
+ * channel-reader's answers that a later delivery can change: 503 before it accepts the
+ * event, and 500 when its handler threw. Repeating a 500 is safe: channel-reader's accept
+ * mark answers the repeat when the throw came after the event was accepted. Its 501 is a
+ * missing handler, which a repeat meets again.
+ */
+const RETRYABLE_HANDOFF_STATUSES: ReadonlySet<number> = new Set([500, 503])
 
 /**
  * `waitMs` bounds the whole exchange, the read of an error body included. A value of 0
@@ -107,7 +115,7 @@ async function postHandoff(
           ok: false,
           status: response.status,
           error: responseBody.error ?? `channel_reader_handoff_failed_${response.status}`,
-          retryable: response.status === 503,
+          retryable: RETRYABLE_HANDOFF_STATUSES.has(response.status),
         }
       }
     )

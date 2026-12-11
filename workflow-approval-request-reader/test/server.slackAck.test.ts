@@ -378,7 +378,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
 
   // S2 (R2, R3), reader half.
   it('definitive handoff failures acknowledge 200', async () => {
-    const statuses = [400, 401, 404, 413, 500, 501]
+    const statuses = [400, 401, 404, 413, 501]
     channelReader.setResponder((_handoff, index) =>
       index < statuses.length
         ? { status: statuses[index]!, body: { ok: false, error: 'definitive_refusal' } }
@@ -518,6 +518,42 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
       status: 503,
       error: 'slack_adapter_unavailable',
     })
+  })
+
+  // channel-reader answers 500 when its hand-off handler threw
+  // (channel-reader/src/handoffServer.ts). A later delivery can succeed, so Slack is asked
+  // for one, up to its last retry.
+  it('a 500 from channel-reader answers 503, and the retry is handed off', async () => {
+    const THREW: FakeResponse = { status: 500, body: { error: 'internal_error' } }
+    channelReader.setResponder((_handoff, index) => (index === 0 ? THREW : OK))
+    const event = humanMessage()
+    expect(await deliver(TARGET_OPEN, event)).toEqual(RETRY_ANSWER)
+    expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
+    const handoffs = await handoffCount(2)
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
+    expect(warnEntries('slack_handoff_transient')).toEqual([
+      expect.objectContaining({ status: 500, error: 'internal_error' }),
+    ])
+
+    // An enrollment is retried the same way.
+    channelReader.handoffs.length = 0
+    channelReader.endings.length = 0
+    channelReader.setResponder((_handoff, index) => (index === 0 ? THREW : OK))
+    const enrollment = enrollmentEvent('135792')
+    expect(await deliver(TARGET_OPEN, enrollment)).toEqual(RETRY_ANSWER)
+    expect(await deliver(TARGET_OPEN, enrollment, '1')).toEqual(ACCEPTED)
+    expect((await handoffCount(2)).map(handoff => handoff.body.kind)).toEqual([
+      'slack.enrollment',
+      'slack.enrollment',
+    ])
+
+    // At Slack's last retry the event is dropped with an error record.
+    channelReader.setResponder(() => THREW)
+    expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
+    expect(errorEntries('slack_handoff_dropped')).toEqual([
+      expect.objectContaining({ status: 500, error: 'internal_error' }),
+    ])
   })
 
   // S4 reader half (R12 reader half, R79; r8 R207; pr01-slack-accept-mark R2, R6). A retry

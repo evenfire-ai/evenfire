@@ -93,7 +93,8 @@ request's arrival (`SLACK_ACK_BUDGET_MS`). Signature verification may use that
 budget minus 1 s (`SLACK_HANDOFF_RESERVE_MS`); the hand-off uses what is left.
 A retryable failure (channel-reader unreachable or not answering in time, a
 `503` from channel-reader, such as `slack_adapter_unavailable` when it has no
-Slack adapter that can deliver, or the budget spent) answers
+Slack adapter that can deliver, a `500` when its handler threw, or the budget
+spent) answers
 `503 channel_reader_retry`, so Slack delivers the event again. At Slack's last retry of an Events API delivery
 (`X-Slack-Retry-Num` of `SLACK_LAST_RETRY_NUM`, 3, or more) Slack sends the event
 no more, so the same failure answers `200` and logs the error
