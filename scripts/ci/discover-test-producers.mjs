@@ -23,6 +23,12 @@ const producerOrder = [
   'gfs-controller',
 ]
 const commentLine = /^[\t\v\f\r ]*(?:\/\/|\/\*|\*)/
+// Test helpers that renderer tests import load sibling sources through a URL so
+// the renderer typecheck does not take them in. The import can span lines, and
+// a line can open with the `/* @vite-ignore */` comment before the URL.
+const codeAfterBlockComment = /^[\t\v\f\r ]*\/\*(?:(?!\*\/).)*\*\/\s*(?!\/\/)\S/
+const urlImport =
+  /\bimport\s*\(\s*(?:\/\*(?:(?!\*\/)[^])*\*\/\s*)?new\s+URL\s*\(\s*(['"])([^'"]+)\1\s*,\s*import\.meta\.url\s*\)/g
 
 /** Discover the installer's declared producer references without following links. */
 export function discoverTestProducers(root, service) {
@@ -42,7 +48,10 @@ export function discoverTestProducers(root, service) {
 
   function sourceImports(source) {
     const imports = new Set()
-    for (const line of source.split('\n')) {
+    const lines = source.split('\n')
+    const urlCode = lines.filter(line => !commentLine.test(line) || codeAfterBlockComment.test(line))
+    for (const match of urlCode.join('\n').matchAll(urlImport)) imports.add(match[2])
+    for (const line of lines) {
       if (commentLine.test(line)) continue
       const patterns = [
         /\bfrom\s*['"]([^'"]+)['"]/g,

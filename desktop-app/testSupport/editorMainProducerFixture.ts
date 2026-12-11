@@ -72,15 +72,24 @@ export async function createEditorMainProducerFixture(resourceId: string, name: 
     deletedAt: null,
     updatedAt: '2026-01-01T00:00:00.000Z',
   } as const
-  const gfsReadModule = resolve(process.cwd(), '../gfs-controller/src/api/read.ts')
-  const { toView } = await import(gfsReadModule)
+  // A renderer test imports this file, so a string specifier would put
+  // gfs-controller's sources under the renderer typecheck. The producer
+  // discovery (scripts/ci/discover-test-producers.mjs) reads these
+  // `import(new URL('<relative path>', import.meta.url))` specifiers to
+  // install gfs-controller's dependencies. Vite serves the `/@fs/…` pathname.
+  const { toView } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/read.ts', import.meta.url).pathname
+  )
   const resource = toView(row)
-  const gfsServeModule = resolve(process.cwd(), '../gfs-controller/src/api/serve.ts')
-  const gfsErrorsModule = resolve(process.cwd(), '../gfs-controller/src/api/errors.ts')
-  const gfsEnvelopeModule = resolve(process.cwd(), '../gfs-controller/src/api/envelope.ts')
-  const { GfsServingHandler } = await import(gfsServeModule)
-  const { GfsError } = await import(gfsErrorsModule)
-  const { toResponse } = await import(gfsEnvelopeModule)
+  const { GfsServingHandler } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/serve.ts', import.meta.url).pathname
+  )
+  const { GfsError } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/errors.ts', import.meta.url).pathname
+  )
+  const { toResponse } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/envelope.ts', import.meta.url).pathname
+  )
   const resolveProducer = (
     GfsServingHandler.prototype as unknown as {
       serveResolve(
