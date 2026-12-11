@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LlmErrorCode } from '../../core/errors'
 import { FinishReason, type ToolCompletionResponse } from '../../core/types'
 import type { SingleTurnProvider } from '../../llm'
+import type { UsageReporter } from '../../usage/usageReporter'
 import type { McpClientConnection, McpClientFactory } from '../stepRouter'
 import { WorkflowService } from '../workflowService'
 
@@ -592,5 +593,141 @@ describe('POST /execute — ToolCallRecord', () => {
     expect(result.toolsCalled).toHaveLength(2)
     expect(result.toolsCalled![0].toolName).toBe('a')
     expect(result.toolsCalled![1].toolName).toBe('b')
+  })
+})
+
+describe('POST /execute — step soul per attempt', () => {
+  it('keeps the soul of a retry when a stale attempt of the step ends while the retry runs', async () => {
+    let releaseStale!: () => void
+    const staleHeld = new Promise<void>(resolve => (releaseStale = resolve))
+    let releaseConnect!: () => void
+    const connectHeld = new Promise<void>(resolve => (releaseConnect = resolve))
+    const systemPrompts: string[] = []
+    const answer = async (messages: Array<{ content: string }>) => {
+      systemPrompts.push(messages[0].content)
+      if (systemPrompts.length === 1) await staleHeld
+      return {
+        content: 'answer',
+        tool_calls: null,
+        finish_reason: 'stop',
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      }
+    }
+    const llm = mockLlmProvider([])
+    vi.mocked(llm.completeSingleTurn).mockImplementation(answer as never)
+    vi.mocked(llm.completeSingleTurnWithTools).mockImplementation(answer as never)
+    const slow = mockMcpClient()
+    vi.mocked(slow.connect).mockImplementation(() => connectHeld)
+    const svc = new WorkflowService('test', {
+      llmFactory: mockLlmFactory(llm),
+      mcpClientFactory: server => (server.name === 'slow' ? slow : mockMcpClient()),
+    })
+    const inject = () =>
+      svc.configure({
+        provider: 'openai',
+        model: 'gpt-4',
+        apiKey: 'fake-api-key',
+        soulContent: 'Review soul',
+      })
+
+    inject()
+    const stale = svc.executeStep({ stepId: 'review', instruction: 'go' })
+    await vi.waitFor(() => expect(systemPrompts).toHaveLength(1))
+    // The coordinator gave up on that attempt and injects again before its retry.
+    inject()
+    const retry = svc.executeStep({
+      stepId: 'review',
+      instruction: 'go',
+      mcpServers: [{ name: 'slow', url: 'http://slow.invalid' }],
+    })
+    releaseStale()
+    await stale
+    // The stale attempt cleared the stored soul; the retry had read it when it started.
+    expect(svc.isSoulOverrideActive()).toBe(false)
+    releaseConnect()
+    await retry
+
+    expect(systemPrompts).toHaveLength(2)
+    expect(systemPrompts[0].startsWith('Review soul')).toBe(true)
+    expect(systemPrompts[1].startsWith('Review soul')).toBe(true)
+  })
+
+  it('clears the soul on the early exits before the step runs', async () => {
+    const reporter = {
+      enqueue: vi.fn(),
+      drain: vi.fn().mockResolvedValue(undefined),
+      stop: vi.fn(),
+      bufferSize: () => 0,
+    } as unknown as UsageReporter
+    const runtimeAuth = {
+      accessToken: 'fake-access-token',
+      refreshToken: 'fake-refresh-token',
+      baseUrl: 'http://gw',
+      hostRef: 'sandbox-recipes/test',
+      recipeName: 'test',
+      recipeNamespace: 'sandbox-recipes',
+    }
+    const exits = [
+      // A workflowExecutionId that does not start with the run UUID.
+      {
+        llmSecretName: 'chatllm-api-keys',
+        contextVars: { workflowExecutionId: 'not-a-run' },
+        error: 'workflowExecutionId must start with the parent workflow run UUID',
+      },
+      // No llmSecretName to report usage against.
+      {
+        contextVars: {
+          workflowExecutionId: '11111111-1111-4111-8111-111111111111:test:2026-05-09T00:00:00.000Z',
+        },
+        error: 'llmSecretName is required before workflow usage can be reported',
+      },
+    ]
+    for (const exit of exits) {
+      const svc = new WorkflowService('test', {
+        llmFactory: mockLlmFactory(mockLlmProvider([])),
+        mcpClientFactory: () => mockMcpClient(),
+        usageReporter: reporter,
+        runtimeAuth,
+      })
+      svc.configure({
+        provider: 'openai',
+        model: 'gpt-4',
+        apiKey: 'fake-api-key',
+        soulContent: 'Review soul',
+        ...(exit.llmSecretName ? { llmSecretName: exit.llmSecretName } : {}),
+      })
+      expect(svc.isSoulOverrideActive()).toBe(true)
+
+      const result = await svc.executeStep({
+        stepId: 'review',
+        instruction: 'go',
+        contextVars: exit.contextVars,
+      })
+
+      expect(result.status).toBe('failed')
+      expect(result.error).toBe(exit.error)
+      expect(svc.isSoulOverrideActive()).toBe(false)
+    }
+  })
+
+  it('drops a soul no attempt used when the next configure carries none', async () => {
+    const llm = mockLlmProvider([{ content: 'ok' }])
+    const svc = new WorkflowService('test', {
+      llmFactory: mockLlmFactory(llm),
+      mcpClientFactory: () => mockMcpClient(),
+    })
+    // WRC configured the soul, then the coordinator refused the grant and configured again.
+    svc.configure({
+      provider: 'openai',
+      model: 'gpt-4',
+      apiKey: 'fake-api-key',
+      soulContent: 'Review soul',
+    })
+    svc.configure({ provider: 'openai', model: 'gpt-4', apiKey: 'fake-api-key' })
+    await svc.executeStep({ stepId: 'triage', instruction: 'go' })
+
+    const system = vi.mocked(llm.completeSingleTurn).mock.calls[0][0][0]
+    expect(system.content).not.toContain('Review soul')
+    expect(system.content.startsWith('[Step: triage]')).toBe(true)
   })
 })

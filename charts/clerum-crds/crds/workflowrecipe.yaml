@@ -669,7 +669,12 @@ spec:
                               ]
                           soul:
                             type: string
-                            description: Per-step SOUL content override.
+                            # Characters; WRC also caps it at 65,536 bytes.
+                            maxLength: 65536
+                            description: >-
+                              This step's system prompt, cleared after each attempt. It
+                              needs provider and model on the step or in spec.agent; a step
+                              that inherits its model from the previous step runs without it.
                       requiresApproval:
                         type: object
                         description: >-

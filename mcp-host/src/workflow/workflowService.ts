@@ -7,6 +7,7 @@
  * - Model/provider can be swapped per-step without restart
  * - SOUL content can be overridden per-step, reverted after execution
  */
+import { createHash } from 'node:crypto'
 import { BudgetClient } from '../budget/budgetClient'
 import type { BudgetVerdict } from '../budget/types'
 import { createGetCapabilitiesTool } from '../capabilities/getCapabilitiesTool'
@@ -719,10 +720,7 @@ export class WorkflowService {
       this.configured
     ) {
       this.currentLlmSecretName = llmSecretName
-      if (pendingSoul !== undefined) {
-        this.stepSoulContent = pendingSoul
-        this.soulOverrideActive = true
-      }
+      this.applyStepSoul(pendingSoul)
       return {
         configured: true,
         provider: req.provider,
@@ -755,10 +753,7 @@ export class WorkflowService {
     this.currentApiKey = apiKey
     this.currentLlmSecretName = llmSecretName
     this.configured = true
-    if (pendingSoul !== undefined) {
-      this.stepSoulContent = pendingSoul
-      this.soulOverrideActive = true
-    }
+    this.applyStepSoul(pendingSoul)
     this.notifyLlmConfigured(req.provider, model, apiKey)
 
     return {
@@ -864,6 +859,19 @@ export class WorkflowService {
     onProgress?: (event: { iteration: number; toolCall?: string }) => void,
     options: ExecuteStepOptions = {}
   ): Promise<ExecuteStepResponse> {
+    // The step soul is cleared after each attempt, however the attempt ends.
+    try {
+      return await this.runStepAttempt(req, onProgress, options)
+    } finally {
+      this.revertSoulToGlobal()
+    }
+  }
+
+  private async runStepAttempt(
+    req: ExecuteStepRequest,
+    onProgress?: (event: { iteration: number; toolCall?: string }) => void,
+    options: ExecuteStepOptions = {}
+  ): Promise<ExecuteStepResponse> {
     if (!this.isReady()) {
       this.revertSoulToGlobal()
       return {
@@ -877,6 +885,22 @@ export class WorkflowService {
     // Capture provider into local const — eliminates non-null assertions inside async loop
     // and prevents concurrent configure() from nullifying mid-execution.
     const provider = this.currentProvider!
+    // Read at attempt start: a stale attempt that ends later clears only the stored soul.
+    const soulContent = this.soulOverrideActive ? this.stepSoulContent : this.globalSoulContent
+    if (this.soulOverrideActive && this.stepSoulContent) {
+      logger.info(
+        {
+          component: LOG_COMPONENT,
+          stepId: req.stepId,
+          soulBytes: Buffer.byteLength(this.stepSoulContent, 'utf-8'),
+          soulSha256Prefix: createHash('sha256')
+            .update(this.stepSoulContent)
+            .digest('hex')
+            .slice(0, 12),
+        },
+        'Step starts with a step soul override'
+      )
+    }
 
     // MAX_TIMEOUT_SECONDS is defined at module scope (env-configurable via
     // CLERUM_MAX_STEP_TIMEOUT_SECONDS; default 5400 = 90 minutes).
@@ -1166,7 +1190,6 @@ export class WorkflowService {
       }
 
       // 3. Build system prompt
-      const soulContent = this.soulOverrideActive ? this.stepSoulContent : this.globalSoulContent
       const systemParts: string[] = []
       if (soulContent) systemParts.push(soulContent)
       systemParts.push(`[Step: ${req.stepId}]`)
@@ -1609,6 +1632,12 @@ export class WorkflowService {
   }
 
   // ─── SOUL Management ──────────────────────────────────────────────
+
+  /** A configure without a soul clears one no attempt used. */
+  private applyStepSoul(soul: string | undefined): void {
+    this.stepSoulContent = soul ?? null
+    this.soulOverrideActive = soul !== undefined
+  }
 
   revertSoulToGlobal(): void {
     this.stepSoulContent = null

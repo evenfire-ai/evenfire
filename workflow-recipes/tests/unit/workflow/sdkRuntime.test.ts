@@ -1405,3 +1405,243 @@ describe('sdk workflow runtime: run store unavailable at a running boundary', ()
     }
   })
 })
+
+describe('step soul injection', () => {
+  const AGENT = { provider: 'openai' as const, model: 'gpt-4o' }
+
+  beforeEach(() => {
+    vi.stubEnv('CLERUM_WORKFLOW_RUN_ID', '00000000-0000-4000-8000-000000000abc')
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  })
+
+  /** Records injections and attempts in one ordered list. */
+  function recordingRun(
+    steps: Array<Record<string, unknown>>,
+    attempts: Array<{ status: 'completed' | 'failed' }> = [],
+    injectionFailures: number[] = [],
+    failureMessage = 'Model injection failed: 502 Bad Gateway'
+  ) {
+    const events: string[] = []
+    let injectionCount = 0
+    const modelInjection = vi.fn(
+      async (_url: string, _name: string, _tp: unknown, req: { stepId: string }) => {
+        injectionCount += 1
+        events.push(`inject:${req.stepId}`)
+        if (injectionFailures.includes(injectionCount)) throw new Error(failureMessage)
+      }
+    )
+    let attemptCount = 0
+    const executeAgentStep = vi.fn(async (req: { stepId: string }) => {
+      const scripted = attempts[attemptCount++] ?? { status: 'completed' as const }
+      events.push(`execute:${req.stepId}`)
+      return scripted.status === 'completed'
+        ? { stepId: req.stepId, status: 'completed', output: `${req.stepId}-output`, durationMs: 1 }
+        : { stepId: req.stepId, status: 'failed', error: 'temporary provider 502' }
+    })
+    const mcpHost = {
+      healthCheck: vi.fn().mockResolvedValue({ status: 'healthy' }),
+      executeAgentStep,
+    } as unknown as McpHostClient
+    const run = runWorkflowRuntime({
+      config: runtimeConfig(),
+      spec: { name: 'runtime-test', namespace: 'sandbox-recipes', steps: steps as never },
+      coordinator: new StepCoordinator(),
+      status: makeStatus().status,
+      signals: makeSignals(),
+      mcpHost,
+      modelInjection: modelInjection as never,
+      soulInjectionRetryDelaysMs: [0, 0, 0],
+      waitForMcpHost: false,
+    })
+    return { run, events }
+  }
+
+  it('injects a soul step again before its retry', async () => {
+    const { run, events } = recordingRun(
+      [
+        {
+          id: 'review',
+          instruction: 'go',
+          maxRetries: 2,
+          backoffSeconds: 0,
+          agent: { ...AGENT, soul: 'Soul' },
+        },
+      ],
+      [{ status: 'failed' }, { status: 'completed' }]
+    )
+
+    await expect(run).resolves.toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(events).toEqual(['inject:review', 'execute:review', 'inject:review', 'execute:review'])
+  })
+
+  it('fails the step without another attempt when the injection before a retry is refused', async () => {
+    const { run, events } = recordingRun(
+      [
+        {
+          id: 'review',
+          instruction: 'go',
+          maxRetries: 3,
+          backoffSeconds: 0,
+          agent: { ...AGENT, soul: 'Soul' },
+        },
+      ],
+      [{ status: 'failed' }, { status: 'completed' }],
+      [2],
+      'Model injection failed: 422 Unprocessable Entity'
+    )
+
+    const result = await run
+    expect(result.workflowPhase).toBe('failed')
+    expect(result.failureReason).toContain('Model injection failed: 422 Unprocessable Entity')
+    expect(events).toEqual(['inject:review', 'execute:review', 'inject:review'])
+  })
+
+  it('tries a soul injection again after a transient failure, before the first attempt and before a retry', async () => {
+    const { run, events } = recordingRun(
+      [
+        {
+          id: 'review',
+          instruction: 'go',
+          maxRetries: 2,
+          backoffSeconds: 0,
+          agent: { ...AGENT, soul: 'Soul' },
+        },
+      ],
+      [{ status: 'failed' }, { status: 'completed' }],
+      [1, 3, 4]
+    )
+
+    await expect(run).resolves.toEqual({ exitCode: 0, workflowPhase: 'completed' })
+    expect(events).toEqual([
+      'inject:review',
+      'inject:review',
+      'execute:review',
+      'inject:review',
+      'inject:review',
+      'inject:review',
+      'execute:review',
+    ])
+  })
+
+  it('retries what requestModelInjection throws for a network error, 408, 429 or 5xx, and nothing else', async () => {
+    const cases: Array<{
+      label: string
+      provider: string
+      response?: { status: number; statusText: string; body?: unknown }
+      calls: number
+    }> = [
+      { label: 'network', provider: 'openai', calls: 4 },
+      {
+        label: '500',
+        provider: 'openai',
+        response: { status: 500, statusText: 'Internal Server Error' },
+        calls: 4,
+      },
+      {
+        label: '502',
+        provider: 'openai',
+        response: { status: 502, statusText: 'Bad Gateway' },
+        calls: 4,
+      },
+      {
+        label: '503',
+        provider: 'openai',
+        response: { status: 503, statusText: 'Service Unavailable' },
+        calls: 4,
+      },
+      {
+        label: '429',
+        provider: 'openai',
+        response: { status: 429, statusText: 'Too Many Requests' },
+        calls: 4,
+      },
+      {
+        label: '408',
+        provider: 'openai',
+        response: { status: 408, statusText: 'Request Timeout' },
+        calls: 4,
+      },
+      {
+        label: '422',
+        provider: 'openai',
+        response: { status: 422, statusText: 'Unprocessable Entity' },
+        calls: 1,
+      },
+      {
+        label: '404',
+        provider: 'openai',
+        response: { status: 404, statusText: 'Not Found' },
+        calls: 1,
+      },
+      {
+        label: 'refused grant',
+        provider: 'codex-subscription',
+        response: { status: 200, statusText: 'OK', body: { grantRedeemable: false } },
+        calls: 1,
+      },
+    ]
+    for (const c of cases) {
+      const fetchMock = vi.fn(async () => {
+        if (!c.response) throw new TypeError('fetch failed')
+        const { status, statusText, body } = c.response
+        return new Response(body === undefined ? null : JSON.stringify(body), {
+          status,
+          statusText,
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const mcpHost = makeMcpHost()
+
+      const result = await runWorkflowRuntime({
+        config: runtimeConfig(),
+        spec: {
+          name: 'runtime-test',
+          namespace: 'sandbox-recipes',
+          steps: [
+            {
+              id: 'review',
+              instruction: 'go',
+              maxRetries: 1,
+              agent: { provider: c.provider, model: 'gpt-4o', soul: 'Soul' },
+            },
+          ] as never,
+        },
+        coordinator: new StepCoordinator(),
+        status: makeStatus().status,
+        signals: makeSignals(),
+        mcpHost,
+        soulInjectionRetryDelaysMs: [0, 0, 0],
+        waitForMcpHost: false,
+      })
+
+      expect(result.workflowPhase, c.label).toBe('failed')
+      expect(fetchMock, c.label).toHaveBeenCalledTimes(c.calls)
+      expect(mcpHost.executeAgentStep, c.label).not.toHaveBeenCalled()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('fails the run before its first step when a soul is over 65,536 bytes of UTF-8, saying why', async () => {
+    // 32,769 characters, under the CRD's character limit, but 65,538 bytes.
+    const { run, events } = recordingRun([
+      { id: 'triage', instruction: 'pick', agent: AGENT },
+      {
+        id: 'review',
+        instruction: 'go',
+        dependsOn: ['triage'],
+        agent: { ...AGENT, soul: 'é'.repeat(32_769) },
+      },
+    ])
+
+    const result = await run
+    expect(result.workflowPhase).toBe('failed')
+    expect(result.failureReason).toBe(
+      "step 'review' soul exceeds 65536 bytes of UTF-8 (65538 bytes)"
+    )
+    expect(events).toEqual([])
+  })
+})
