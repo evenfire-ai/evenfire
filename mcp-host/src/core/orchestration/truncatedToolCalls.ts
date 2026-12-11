@@ -71,8 +71,8 @@ function sizeGuidance(outputTokens: number | undefined): string {
 }
 
 function instructionFor(name: string | null, context: TruncatedCallContext): string {
-  // Every call of one response shares the output limit, so the chunked paths
-  // only work when each part goes out in its own response.
+  // Every call of one response shares the output limit, so any smaller retry
+  // only fits when each part goes out in its own response.
   const guidance = sizeGuidance(context.outputTokens)
   if (name !== null && name.startsWith(GENERATOR_PREFIX)) {
     return `Split it into several smaller documents; do not drop content silently. ${guidance}`
@@ -89,7 +89,7 @@ function instructionFor(name: string | null, context: TruncatedCallContext): str
     // that looks like a success.
     return `Do not shorten the content to make it fit; split it into several files (part 1, part 2…) or tell the user the content is too large to write in one call. ${guidance}`
   }
-  return 'Retry with smaller arguments.'
+  return `Retry with smaller arguments. ${guidance}`
 }
 
 /**

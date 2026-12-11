@@ -7,7 +7,9 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { anthropicMaxTokensResponse } from '../../../llm/__tests__/anthropicMaxTokensResponse'
-import { parseArguments } from '../../../llm/openaiFamily/shared'
+import captured from '../../../llm/__tests__/fixtures/anthropicMessagesMaxTokensToolUse.forcedToolChoice.json'
+import { openAiFamilyLengthResponse } from '../../../llm/__tests__/openAiFamilyLengthResponse'
+import { ClaudeProvider } from '../../../llm/claude'
 import { logger } from '../../../logger'
 import { makeFakeConversation } from '../../conversation/__testing__/makeFakeConversation'
 import { LlmError, LlmErrorCode } from '../../errors'
@@ -75,6 +77,19 @@ async function cut(
     { outputTokens: 16384 }
   )
   return { ...response, ...override }
+}
+
+/** The claude driver's response to an end_turn that carries no content blocks. */
+async function empty(): Promise<ToolCompletionResponse> {
+  const response = structuredClone(captured) as Record<string, unknown>
+  response.content = []
+  response.stop_reason = 'end_turn'
+  const create = vi.fn().mockResolvedValue(response)
+  const provider = new ClaudeProvider(
+    { baseURL: 'https://api.anthropic.com', messages: { create } } as never,
+    captured.model
+  )
+  return provider.completeSingleTurnWithTools([{ role: 'user', content: 'empty fixture' }], [])
 }
 
 function sane(calls: ToolCall[]): ToolCompletionResponse {
@@ -238,6 +253,31 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
     expect(h.executed('file_write')).toBe(1)
   })
 
+  it('keeps the consecutive count across a recovered error response', async () => {
+    // A recovered error is not a healthy response: the model produced nothing
+    // usable, so the next cut is still the second in a row.
+    const h = run([
+      cut([call('clerum__gfs_write')]),
+      empty(),
+      cut([call('clerum__gfs_write')]),
+      text('should not be reached'),
+    ])
+
+    const result = await h.result
+
+    expect(h.completeWithTools).toHaveBeenCalledTimes(3)
+    // Witness: the empty response was recovered from, not returned.
+    expect(
+      h
+        .sentMessages(2)
+        .some(m => m.role === 'user' && /previous assistant turn/i.test(String(m.content)))
+    ).toBe(true)
+    expect(result.type).toBe('error')
+    if (result.type !== 'error') return
+    expect((result.error as LlmError).code).toBe(LlmErrorCode.OutputTruncated)
+    expect(h.executed('clerum__gfs_write')).toBe(0)
+  })
+
   it('ends the turn on the fifth cut response even when each one is followed by a healthy one', async () => {
     const responses: Array<ToolCompletionResponse | Promise<ToolCompletionResponse>> = []
     for (let i = 0; i < 5; i++) {
@@ -348,20 +388,22 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
     })
 
     it('gives a deferred call with unparseable arguments the generic instruction', async () => {
-      // The decoder an OpenAI-family driver applies to a call cut mid-JSON.
-      const decoded = parseArguments(
-        '{"name": "clerum__gfs_write", "arguments": {"drive": "main", "content": "abc'
+      // An OpenAI-family cut: the call keeps its arguments string cut mid-JSON.
+      const openAiFamilyCut = await openAiFamilyLengthResponse(
+        [
+          {
+            id: 'call_deferred',
+            name: 'clerum__tool_call',
+            arguments:
+              '{"name": "clerum__gfs_write", "arguments": {"drive": "main", "content": "abc',
+          },
+        ],
+        { completionTokens: 16384 }
       )
-      expect(Object.keys(decoded)).toEqual(['_raw'])
-      const deferred = call('clerum__tool_call', decoded)
-      // An OpenAI-family cut: the arguments are the decoder's, not Anthropic's.
-      const openAiFamilyCut: ToolCompletionResponse = {
-        content: null,
-        tool_calls: [deferred],
-        usage: { input_tokens: 10, output_tokens: 16384, total_tokens: 16394 },
-        usage_reported: true,
-        finish_reason: FinishReason.Length,
-      }
+      expect(openAiFamilyCut.finish_reason).toBe(FinishReason.Length)
+      const [deferred] = openAiFamilyCut.tool_calls ?? []
+      // Witness: the driver could not parse the target name out of the cut JSON.
+      expect(Object.keys(deferred.arguments)).toEqual(['_raw'])
       const message = await lastToolText(
         deferred,
         [...FULL_CHAT_TOOLS, 'clerum__tool_call'],
@@ -377,40 +419,58 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
         'shell_exec',
       ])
       expect(message).toBe(
-        "Error: output_truncated — this tool call was cut off at the model's output limit and was NOT executed; nothing was written. Retry with smaller arguments."
+        "Error: output_truncated — this tool call was cut off at the model's output limit and was NOT executed; nothing was written. Retry with smaller arguments. Issue exactly one tool call per response. Your response was cut at ~16384 output tokens; keep each part under ~5461 tokens (≈21 KB)."
       )
     })
   })
 
   describe('size guidance', () => {
-    async function gfsText(
+    // A tool without its own row (an MCP write, memory_write…) shares the
+    // output limit just the same, so it gets the same guidance.
+    const GUIDED_TOOLS = ['clerum__gfs_write', 'shell_exec']
+
+    async function cutText(
+      name: string,
       usage: Partial<Pick<ToolCompletionResponse, 'usage' | 'usage_reported'>>
     ): Promise<string> {
-      const h = run([cut([call('clerum__gfs_write')], usage), text()])
+      const h = run([cut([call(name)], usage), text()], [...FULL_CHAT_TOOLS, 'shell_exec'])
       await h.result
       return h.toolMessages(1)[0].content as string
     }
 
-    it('asks for one call per response and quotes a part size derived from the cut', async () => {
-      const message = await gfsText({})
-      expect(message).toContain(ONE_CALL)
-      expect(message).toContain(
-        'Your response was cut at ~16384 output tokens; keep each part under ~5461 tokens (≈21 KB).'
-      )
-    })
+    it.each(GUIDED_TOOLS)(
+      'asks a cut %s for one call per response and quotes a part size derived from the cut',
+      async name => {
+        const message = await cutText(name, {})
+        expect(message).toContain(ONE_CALL)
+        expect(message).toContain(
+          'Your response was cut at ~16384 output tokens; keep each part under ~5461 tokens (≈21 KB).'
+        )
+      }
+    )
 
-    it.each([
+    const unusableUsage: Array<
+      [string, Partial<Pick<ToolCompletionResponse, 'usage' | 'usage_reported'>>]
+    > = [
       [
         'no usage',
         { usage: undefined as unknown as ToolCompletionResponse['usage'], usage_reported: true },
       ],
       ['zero output tokens', { usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } }],
       ['unreported usage', { usage_reported: false }],
-    ])('omits the part size with %s but keeps the one-call rule', async (_label, usage) => {
-      const message = await gfsText(usage)
-      expect(message).toContain(ONE_CALL)
-      expect(message).not.toContain('Your response was cut at')
-    })
+    ]
+    it.each(
+      GUIDED_TOOLS.flatMap(name =>
+        unusableUsage.map(([label, usage]) => [name, label, usage] as const)
+      )
+    )(
+      'omits the part size of a cut %s with %s but keeps the one-call rule',
+      async (name, _label, usage) => {
+        const message = await cutText(name, usage)
+        expect(message).toContain(ONE_CALL)
+        expect(message).not.toContain('Your response was cut at')
+      }
+    )
 
     it('runs a later response with two healthy file_write calls', async () => {
       const h = run([

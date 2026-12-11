@@ -1,8 +1,8 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { LlmErrorCode } from '../../core/errors'
 import { FinishReason, type ToolCompletionResponse } from '../../core/types'
 import type { SingleTurnProvider } from '../../llm'
-import { parseArguments } from '../../llm/openaiFamily/shared'
+import { openAiFamilyLengthResponse } from '../../llm/__tests__/openAiFamilyLengthResponse'
 import type { McpClientConnection, McpClientFactory } from '../stepRouter'
 import { WorkflowService } from '../workflowService'
 
@@ -13,6 +13,8 @@ function mockLlmProvider(
     content: string | null
     tool_calls?: Array<{ name: string; arguments: Record<string, unknown> }> | null
     finish_reason?: FinishReason | string
+    /** A driver-produced response, returned as is. */
+    response?: ToolCompletionResponse
   }>
 ): SingleTurnProvider {
   let callIndex = 0
@@ -27,6 +29,7 @@ function mockLlmProvider(
     }),
     completeSingleTurnWithTools: vi.fn().mockImplementation(() => {
       const r = responses[callIndex++] ?? { content: 'done', tool_calls: null }
+      if (r.response) return Promise.resolve(structuredClone(r.response))
       return Promise.resolve({
         content: r.content,
         tool_calls: r.tool_calls ?? null,
@@ -599,12 +602,23 @@ describe('POST /execute — ToolCallRecord', () => {
 describe('POST /execute — tool calls cut at the output limit', () => {
   type Response = Parameters<typeof mockLlmProvider>[0][number]
   // The step's provider is OpenAI-family: a call cut mid-JSON reaches the step
-  // as the decoder's raw string.
-  const cutCall = (name = 'srv__write'): Response => ({
-    content: null,
-    tool_calls: [{ name, arguments: parseArguments('{"path": "report.md", "content": "par') }],
-    finish_reason: FinishReason.Length,
+  // as the Chat Completions driver decodes it.
+  const cuts = new Map<string, ToolCompletionResponse>()
+  beforeAll(async () => {
+    for (const name of ['srv__write', 'clerum__gfs_write', 'clerum__generate_markdown']) {
+      cuts.set(
+        name,
+        await openAiFamilyLengthResponse([
+          { id: `call_${name}`, name, arguments: '{"path": "report.md", "content": "par' },
+        ])
+      )
+    }
   })
+  const cutCall = (name = 'srv__write'): Response => {
+    const response = cuts.get(name)
+    if (!response) throw new Error(`no driver-derived cut for ${name}`)
+    return { content: null, response }
+  }
   const saneCall = (): Response => ({
     content: null,
     tool_calls: [{ name: 'srv__write', arguments: { content: 'small' } }],
@@ -646,7 +660,9 @@ describe('POST /execute — tool calls cut at the output limit', () => {
     expect(assistant.content).toBe('Tool call: srv__write (truncated, not executed)')
     expect(user.content).toContain('[SYSTEM] output_truncated')
     expect(user.content).toContain('- srv__write: Error: output_truncated')
-    expect(user.content).toContain('Retry with smaller arguments.')
+    expect(user.content).toContain(
+      "- srv__write: Error: output_truncated — this tool call was cut off at the model's output limit and was NOT executed; nothing was written. Retry with smaller arguments. Issue exactly one tool call per response."
+    )
     expect(outcome.status).toBe('failed')
     expect(outcome.error).toContain('provider_output_length_exceeded')
     expect(outcome.toolsCalled).toEqual([])
