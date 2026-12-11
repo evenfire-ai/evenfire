@@ -17,6 +17,7 @@ import {
   validateCatalogEvent,
   validateCatalogRow,
 } from '@clerum/session-catalog-contract'
+import { logger } from '../logger'
 import { sessionCatalogPendingConnectDroppedTotal } from './metrics'
 import type { UnvalidatedCatalogRow } from './outboxEvent'
 
@@ -87,10 +88,13 @@ export function prepareCatalogWire(
   for (const key of isDelete ? DELETE_FIELDS : UPSERT_FIELDS) {
     if (candidate.fields[key] !== undefined) fields[key] = candidate.fields[key]
   }
+  let redactionFailed = false
   if (!isDelete && typeof fields.title === 'string') {
-    const redacted = safeRedact(options.redactTitle, fields.title)
-    if (redacted === undefined) delete fields.title
-    else fields.title = redacted
+    const redacted = safeRedact(options.redactTitle, fields.title, options.hostRef)
+    if (redacted === undefined) {
+      delete fields.title
+      redactionFailed = true
+    } else fields.title = redacted
   }
   const wire: WireShape =
     candidate.kind === undefined
@@ -116,7 +120,7 @@ export function prepareCatalogWire(
   }
 
   let result = validateWithoutBadPendingConnect(wire)
-  let titleDropped = false
+  let titleDropped = redactionFailed
   if (!result.ok && wire.fields.title !== undefined) {
     delete wire.fields.title
     result = validateWithoutBadPendingConnect(wire)
@@ -128,11 +132,27 @@ export function prepareCatalogWire(
   return { ok: true, wire, titleDropped }
 }
 
-/** A redactor that throws must not leak the raw title: drop it instead. */
-function safeRedact(redactTitle: (title: string) => string, title: string): string | undefined {
+/**
+ * A redactor that throws must not leak the raw title: drop it instead, and say
+ * so, or the session just looks untitled. Only the error name is logged: the
+ * message may quote the title it failed on.
+ */
+function safeRedact(
+  redactTitle: (title: string) => string,
+  title: string,
+  hostRef: string
+): string | undefined {
   try {
     return redactTitle(title)
-  } catch {
+  } catch (err) {
+    logger.warn(
+      {
+        hostRef,
+        code: 'catalog_title_redaction_failed',
+        errorName: err instanceof Error ? err.name : typeof err,
+      },
+      '[SessionCatalog] title redaction failed; the title travels absent'
+    )
     return undefined
   }
 }
