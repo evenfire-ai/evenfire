@@ -64,7 +64,7 @@ const SENDER_OF: Record<(typeof EVENT_IDS)[number], string> = {
   e1: 'U0FIXTUREUSER',
   e2: 'U0FIXTUREUSER2',
 }
-const HOST_ANSWERS = ['ok', 'retryable', 'throw'] as const
+const HOST_ANSWERS = ['ok', 'retryable'] as const
 const ADAPTER_STATES = ['deliverable', 'notDeliverable', 'absent'] as const
 const ADVANCE_MINUTES = [3, 6, 11] as const
 
@@ -154,11 +154,12 @@ const SATURATED: SlackHandoffResponse = {
 
 /** The result of a task that ended, read from mcp-host's task result route. */
 const completedResponse: MessageResponse = { success: true, status: 'completed', response: 'ok' }
+/** What `RPCClient.sendMessage` returns when the request fails: it never throws. */
 const retryableResponse: MessageResponse = {
   success: false,
   error: {
-    code: 'HOST_UNAVAILABLE',
-    message: 'mcp-host is unavailable',
+    code: 'LLM_API_CALL_FAILED',
+    message: 'fetch failed',
     retryable: true,
     provider: 'unknown',
   },
@@ -219,7 +220,6 @@ class Real {
         this.forwardedSeqs.push(seq)
         const answer = this.hostAnswerFor.get(seq)
         return released(`forward ${seq} ${answer}`, () => {
-          if (answer === 'throw') throw new Error('mcp-host request failed')
           if (answer === 'retryable') return retryableResponse
           // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts).
           return { success: true, taskId: `task-${seq}`, status: 'pending' as const }
@@ -785,22 +785,16 @@ function violationsAtRest(model: Model, real: Real): string[] {
       download: count(real.downloadSeqs, d.seq),
       forward: count(real.forwardedSeqs, d.seq),
     }
-    // One forward per authorized non-command. A forward that throws is sent
-    // again by the synchronous path of handleMessages, so it is at least one.
-    const forwardOk =
-      acted && !isCommand
-        ? d.hostAnswer === 'throw'
-          ? got.forward >= 1
-          : got.forward === 1
-        : got.forward === 0
+    // One forward per authorized non-command.
+    const wantForward = acted && !isCommand ? 1 : 0
     if (
       got.notice !== wantNotice ||
       got.handler !== wantHandler ||
       got.download !== wantDownload ||
-      !forwardOk
+      got.forward !== wantForward
     ) {
       violations.push(
-        `delivery ${d.seq} ${JSON.stringify(d)}: got ${JSON.stringify(got)}, want notice ${wantNotice} handler ${wantHandler} download ${wantDownload}`
+        `delivery ${d.seq} ${JSON.stringify(d)}: got ${JSON.stringify(got)}, want notice ${wantNotice} handler ${wantHandler} download ${wantDownload} forward ${wantForward}`
       )
     }
   }
@@ -892,7 +886,6 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
       handlerEntries: 0,
       forwards: 0,
       retryableForwards: 0,
-      throwingForwards: 0,
       unauthorizedAccepted: 0,
     }
     try {
@@ -995,9 +988,6 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
             )
             coverage.retryableForwards += forwardedAccepted.filter(
               d => d.hostAnswer === 'retryable'
-            ).length
-            coverage.throwingForwards += forwardedAccepted.filter(
-              d => d.hostAnswer === 'throw'
             ).length
             coverage.unauthorizedAccepted += accepted.filter(
               d => !d.authorized && isMessageBranch(d.label)
