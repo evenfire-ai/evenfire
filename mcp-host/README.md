@@ -329,10 +329,10 @@ from the env var shown; in a cluster it comes from the Secret named by
 | `claude`             | Anthropic                 | `claude-sonnet-4-6`                                 | `CLAUDE_API_KEY`                              |
 | `zai`                | Z.AI                      | `glm-5.1`                                           | `ZAI_API_KEY`                                 |
 | `bailian`            | Bailian                   | `qwen3-coder-plus`                                  | `BAILIAN_API_KEY`                             |
-| `vertex`             | Google Vertex AI          | `gemini-2.5-pro`                                    | `VERTEX_SERVICE_ACCOUNT_JSON`                 |
+| `vertex`             | Google Vertex AI          | `gemini-3.8-flash`                                  | `VERTEX_SERVICE_ACCOUNT_JSON`                 |
 | `bedrock`            | Amazon Bedrock            | `anthropic.claude-sonnet-4-6-v1:0`                  | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` |
 | `openrouter`         | OpenRouter                | `anthropic/claude-sonnet-latest`                    | `OPENROUTER_API_KEY`                          |
-| `gemini`             | Google Gemini             | `gemini-2.5-flash`                                  | `GEMINI_API_KEY`                              |
+| `gemini`             | Google Gemini             | `gemini-3.8-flash`                                  | `GEMINI_API_KEY`                              |
 | `deepseek`           | DeepSeek                  | `deepseek-v4-flash`                                 | `DEEPSEEK_API_KEY`                            |
 | `groq`               | Groq                      | `llama-3.3-70b-versatile`                           | `GROQ_API_KEY`                                |
 | `together`           | Together AI               | `meta-llama/Llama-3.3-70B-Instruct-Turbo`           | `TOGETHER_API_KEY`                            |
