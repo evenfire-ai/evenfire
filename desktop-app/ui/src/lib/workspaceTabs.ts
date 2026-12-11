@@ -32,6 +32,13 @@ import type {
 const isBlankChatTab = (tab: WorkspaceTab | undefined): boolean =>
   tab?.kind === 'chat' && (tab.chat?.chatId ?? null) === null
 
+let blankDraftOwnerSequence = 0
+
+function newBlankDraftOwnerId(tabId: string): string {
+  blankDraftOwnerSequence += 1
+  return `${tabId}:draft:${blankDraftOwnerSequence}`
+}
+
 // ---- accessors (total: never throw on an empty list) ------------------------
 
 export function firstWorkspaceTab(tabs: WorkspaceTab[]): WorkspaceTab | undefined {
@@ -54,7 +61,15 @@ export function createWorkspaceTabsState(
   agentRef: string | null = null
 ): WorkspaceTabsState {
   return {
-    tabs: [{ id, kind: 'chat', title: 'New chat', chat: { agentRef, chatId: null } }],
+    tabs: [
+      {
+        id,
+        draftOwnerId: newBlankDraftOwnerId(id),
+        kind: 'chat',
+        title: 'New chat',
+        chat: { agentRef, chatId: null },
+      },
+    ],
     activeTabId: id,
   }
 }
@@ -64,6 +79,73 @@ export function createEmptyWorkspaceTabsState(): WorkspaceTabsState {
   return { tabs: [], activeTabId: null }
 }
 
+/** Give a restored printed tab ID a new birth when its old owner was retired. */
+export function refreshRetiredBlankDraftOwners(
+  state: WorkspaceTabsState,
+  isRetired: (ownerId: string) => boolean
+): WorkspaceTabsState {
+  let changed = false
+  const tabs = state.tabs.map(tab => {
+    if (!isBlankChatTab(tab) || (tab.draftOwnerId && !isRetired(tab.draftOwnerId))) return tab
+    changed = true
+    return { ...tab, draftOwnerId: newBlankDraftOwnerId(tab.id) }
+  })
+  return changed ? { ...state, tabs } : state
+}
+
+/** Publish a first-send chat while leaving a drawer's blank slot with a fresh birth. */
+export function publishFirstSendWorkspaceChat(
+  state: WorkspaceTabsState,
+  ownerId: string,
+  agentRef: string,
+  chatId: string,
+  newTabId: string,
+  title?: string
+): { state: WorkspaceTabsState; savedTabId: string } | null {
+  const origin = state.tabs.find(
+    tab => isBlankChatTab(tab) && tab.draftOwnerId === ownerId && tab.chat?.agentRef === agentRef
+  )
+  if (!origin) return null
+  const existing = state.tabs.find(
+    tab => tab.kind === 'chat' && tab.chat?.agentRef === agentRef && tab.chat.chatId === chatId
+  )
+  const active = activeWorkspaceTab(state)
+  if (active?.id === origin.id) {
+    const saved = existing
+      ? { ...existing, draftOwnerId: existing.draftOwnerId ?? ownerId }
+      : {
+          id: origin.id,
+          kind: 'chat' as const,
+          title: title?.trim() || 'Conversation',
+          chat: { agentRef, chatId },
+          draftOwnerId: ownerId,
+        }
+    return {
+      state: {
+        tabs: state.tabs.flatMap(tab => (tab.id === origin.id ? (existing ? [] : [saved]) : [tab])),
+        activeTabId: saved.id,
+      },
+      savedTabId: saved.id,
+    }
+  }
+  const saved = existing
+    ? { ...existing, draftOwnerId: existing.draftOwnerId ?? ownerId }
+    : {
+        id: newTabId,
+        kind: 'chat' as const,
+        title: title?.trim() || 'Conversation',
+        chat: { agentRef, chatId },
+        draftOwnerId: ownerId,
+      }
+  const tabs = state.tabs.map(tab =>
+    tab.id === origin.id ? { ...tab, draftOwnerId: newBlankDraftOwnerId(tab.id) } : tab
+  )
+  return {
+    state: { tabs: existing ? tabs : [...tabs, saved], activeTabId: state.activeTabId },
+    savedTabId: saved.id,
+  }
+}
+
 function appendBlankChatTab(
   state: WorkspaceTabsState,
   id: string,
@@ -71,6 +153,7 @@ function appendBlankChatTab(
 ): WorkspaceTabsState {
   const tab: WorkspaceTab = {
     id,
+    draftOwnerId: newBlankDraftOwnerId(id),
     kind: 'chat',
     title: 'New chat',
     chat: { agentRef, chatId: null },
@@ -112,6 +195,13 @@ export function openChatTab(
   const collapseIntoBlank = current !== undefined && isBlankChatTab(current)
   const next: WorkspaceTab = {
     id: collapseIntoBlank ? current!.id : id,
+    ...(chatId === null
+      ? {
+          draftOwnerId:
+            (collapseIntoBlank ? current!.draftOwnerId : undefined) ??
+            newBlankDraftOwnerId(collapseIntoBlank ? current!.id : id),
+        }
+      : {}),
     kind: 'chat',
     title: title || (chatId === null ? 'New chat' : 'Conversation'),
     chat: { agentRef, chatId },
@@ -141,7 +231,12 @@ export function newChatTab(
     return {
       tabs: state.tabs.map(tab =>
         tab.id === current.id
-          ? { ...tab, title: 'New chat', chat: { agentRef, chatId: null } }
+          ? {
+              ...tab,
+              draftOwnerId: tab.draftOwnerId ?? newBlankDraftOwnerId(tab.id),
+              title: 'New chat',
+              chat: { agentRef, chatId: null },
+            }
           : tab
       ),
       activeTabId: current.id,
@@ -159,16 +254,62 @@ export function prepareNewChatWorkspaceTab(
   state: WorkspaceTabsState,
   id: string,
   agentRef: string | null,
-  keepActiveTab = false
-): { state: WorkspaceTabsState; tabId: string } {
+  keepActiveTab = false,
+  addressedTabId?: string,
+  isBlankOccupied: (draftOwnerId: string | undefined) => boolean = () => false
+): { state: WorkspaceTabsState; tabId: string; draftOwnerId: string } {
   if (!keepActiveTab) {
-    const next = newChatTab(state, id, agentRef)
-    return { state: next, tabId: next.activeTabId! }
+    const current = activeWorkspaceTab(state)
+    const canReuseCurrent =
+      isBlankChatTab(current) &&
+      (current?.chat?.agentRef == null ||
+        current.chat.agentRef === agentRef ||
+        !isBlankOccupied(current.draftOwnerId))
+    const next = canReuseCurrent
+      ? newChatTab(state, id, agentRef)
+      : appendBlankChatTab(state, id, agentRef)
+    const tabId = next.activeTabId!
+    const tab = next.tabs.find(candidate => candidate.id === tabId)
+    return {
+      state: next,
+      tabId,
+      draftOwnerId: tab?.draftOwnerId ?? newBlankDraftOwnerId(tabId),
+    }
   }
 
-  const existingBlank = state.tabs.find(isBlankChatTab)
+  const addressedBlank = addressedTabId
+    ? state.tabs.find(tab => tab.id === addressedTabId && isBlankChatTab(tab))
+    : undefined
+  if (addressedBlank) {
+    const nextTab = {
+      ...addressedBlank,
+      draftOwnerId: addressedBlank.draftOwnerId ?? newBlankDraftOwnerId(addressedBlank.id),
+      chat: { agentRef, chatId: null },
+    }
+    const tabs =
+      addressedBlank.chat?.agentRef === agentRef && addressedBlank.draftOwnerId
+        ? state.tabs
+        : state.tabs.map(tab => (tab.id === addressedBlank.id ? nextTab : tab))
+    return {
+      state: tabs === state.tabs ? state : { tabs, activeTabId: state.activeTabId },
+      tabId: addressedBlank.id,
+      draftOwnerId: nextTab.draftOwnerId,
+    }
+  }
+
+  const existingBlank = state.tabs.find(
+    tab =>
+      isBlankChatTab(tab) &&
+      (tab.chat?.agentRef == null ||
+        tab.chat.agentRef === agentRef ||
+        !isBlankOccupied(tab.draftOwnerId))
+  )
   if (existingBlank) {
-    const nextTab = { ...existingBlank, chat: { agentRef, chatId: null } }
+    const nextTab = {
+      ...existingBlank,
+      draftOwnerId: existingBlank.draftOwnerId ?? newBlankDraftOwnerId(existingBlank.id),
+      chat: { agentRef, chatId: null },
+    }
     const tabs =
       existingBlank.chat?.agentRef === agentRef
         ? state.tabs
@@ -176,11 +317,16 @@ export function prepareNewChatWorkspaceTab(
     return {
       state: tabs === state.tabs ? state : { tabs, activeTabId: state.activeTabId },
       tabId: existingBlank.id,
+      draftOwnerId: nextTab.draftOwnerId!,
     }
   }
 
   const appended = appendBlankChatTab(state, id, agentRef)
-  return { state: { tabs: appended.tabs, activeTabId: state.activeTabId }, tabId: id }
+  return {
+    state: { tabs: appended.tabs, activeTabId: state.activeTabId },
+    tabId: id,
+    draftOwnerId: appended.tabs.find(tab => tab.id === id)!.draftOwnerId!,
+  }
 }
 
 /** Apps ALWAYS open a new tab, keyed by tab-id — no dedupe by appRef (R9). */
@@ -600,30 +746,36 @@ export function closeWorkspaceTab(state: WorkspaceTabsState, id: string): Worksp
  *   title already matching when supplied), it returns the SAME `state`
  *   reference so a `setState` bails out.
  * - Never spawns a duplicate persisted chat tab (dedupe by `agentRef + chatId`).
- * - Blank branch: keeps the already-active blank chat tab, only aligning its
- *   agent; from any other active tab it appends one blank chat tab.
+ * - Blank branch: keeps the already-active blank chat binding; from another
+ *   active tab it reuses the explicitly addressed blank when eligible, else the
+ *   first eligible blank, or appends one.
  * - It only touches chat tabs; app/files/settings tabs are left untouched.
  */
 export function reconcileWorkspaceChatTab(
   state: WorkspaceTabsState,
   active: ActiveChat | null,
-  newTabId: string
+  newTabId: string,
+  isBlankOccupied: (draftOwnerId: string | undefined) => boolean = () => false,
+  addressedBlankId?: string
 ): WorkspaceTabsState {
   if (!active || !active.agentRef) return state
   const current = activeWorkspaceTab(state)
 
   if (active.chatId === null) {
     if (current && isBlankChatTab(current)) {
-      return current.chat?.agentRef === active.agentRef
-        ? state
-        : {
-            tabs: state.tabs.map(tab =>
-              tab.id === current.id
-                ? { ...tab, chat: { agentRef: active.agentRef, chatId: null } }
-                : tab
-            ),
-            activeTabId: current.id,
-          }
+      if (current.draftOwnerId && current.chat?.agentRef != null) return state
+      return {
+        tabs: state.tabs.map(tab =>
+          tab.id === current.id
+            ? {
+                ...tab,
+                draftOwnerId: tab.draftOwnerId ?? newBlankDraftOwnerId(tab.id),
+                chat: { agentRef: tab.chat?.agentRef ?? active.agentRef, chatId: null },
+              }
+            : tab
+        ),
+        activeTabId: current.id,
+      }
     }
     // The active tab is NOT a blank chat (a non-chat tab, or a persisted chat).
     // Reuse an existing blank chat tab instead of spawning another (mini-spec 06
@@ -633,14 +785,27 @@ export function reconcileWorkspaceChatTab(
     // no blank chat tab at all — the invariant is "+1 blank at most, and only if
     // none existed". Focus the reused blank (as append activates the new one);
     // the drawer seam then keeps its non-chat tab active.
-    const existingBlank = state.tabs.find(isBlankChatTab)
+    const isEligibleBlank = (tab: WorkspaceTab): boolean =>
+      isBlankChatTab(tab) &&
+      (tab.chat?.agentRef == null ||
+        tab.chat.agentRef === active.agentRef ||
+        !isBlankOccupied(tab.draftOwnerId))
+    // An explicitly addressed blank (the drawer's own composer) wins over tab
+    // order, so reconciling its new agent never retargets an unrelated blank.
+    const existingBlank =
+      state.tabs.find(tab => tab.id === addressedBlankId && isEligibleBlank(tab)) ??
+      state.tabs.find(isEligibleBlank)
     if (existingBlank) {
       return existingBlank.chat?.agentRef === active.agentRef
         ? { ...state, activeTabId: existingBlank.id }
         : {
             tabs: state.tabs.map(tab =>
               tab.id === existingBlank.id
-                ? { ...tab, chat: { agentRef: active.agentRef, chatId: null } }
+                ? {
+                    ...tab,
+                    draftOwnerId: tab.draftOwnerId ?? newBlankDraftOwnerId(tab.id),
+                    chat: { agentRef: active.agentRef, chatId: null },
+                  }
                 : tab
             ),
             activeTabId: existingBlank.id,
@@ -668,7 +833,13 @@ export function reconcileWorkspaceChatTab(
       activeTabId: existing.id,
     }
   }
-  return openChatTab(state, {
+  // A later saved projection (for example, a replacement after deletion) must
+  // not collapse a different blank that already owns user input.
+  const savedState =
+    current && isBlankChatTab(current) && isBlankOccupied(current.draftOwnerId)
+      ? { ...state, activeTabId: null }
+      : state
+  return openChatTab(savedState, {
     id: newTabId,
     agentRef: active.agentRef,
     chatId: active.chatId,

@@ -517,7 +517,7 @@ export function ChatThread({
     (source: Pick<RenderableChatMessage, 'content' | 'attachments'>) => {
       if (!activeChatId) return
       if (
-        getComposerDraft(activeChatId, undefined, workspaceChatTabId) ||
+        getComposerDraft(activeChatId, selectedAgent ?? undefined, workspaceChatTabId) ||
         composerImageAttachments.length ||
         composerReferenceAttachments.length
       ) {
@@ -525,7 +525,14 @@ export function ChatThread({
         return
       }
       const draft = buildComposerResendDraft(source)
-      if (!setComposerDraft(activeChatId, draft.content, undefined, workspaceChatTabId)) {
+      if (
+        !setComposerDraft(
+          activeChatId,
+          draft.content,
+          selectedAgent ?? undefined,
+          workspaceChatTabId
+        )
+      ) {
         pushToast(
           'This composer no longer owns the draft. Select its chat tab and try again.',
           'error'
@@ -549,6 +556,7 @@ export function ChatThread({
     },
     [
       activeChatId,
+      selectedAgent,
       composerImageAttachments,
       composerReferenceAttachments,
       workspaceChatTabId,

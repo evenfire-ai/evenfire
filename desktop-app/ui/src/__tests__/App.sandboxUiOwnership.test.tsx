@@ -293,6 +293,9 @@ function makeController(): AppController {
     navigationIntentSequence,
     beginUserNavigationIntent: vi.fn(beginNavigationIntent),
     isNavigationIntentCurrent: vi.fn(sequence => sequence === navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     captureWorkspaceNavigation: vi.fn(() => ({
       workspaceTabs: controller.workspaceTabs,
       selectedAgent: controller.selectedAgent,
@@ -321,6 +324,7 @@ function makeController(): AppController {
     selectedTeam: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
     nextWorkspaceTabId,
     appsPickerActive: false,
@@ -1094,8 +1098,7 @@ describe('App wires gestures and main events to the embed ownership machine', ()
   })
 
   // A store update can be pending when a gesture runs (here, one written while
-  // App had not rendered yet). The reveal is picked from App's last render, but
-  // the updater lands on the pending store: the launch must follow the store.
+  // App had not rendered yet). Selection, reveal, and launch follow the live store.
   function seedTabs(): void {
     let state = createWorkspaceTabsState('chat-tab-1')
     state = openAppTab(state, { id: 'ws-tab-90', appRef: ALPHA!.appRef, title: 'Alpha' })

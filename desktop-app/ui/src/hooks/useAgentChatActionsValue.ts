@@ -33,6 +33,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
   const handleSelectChat = useStableCallback(vm.handleSelectChat)
   const clearComposerSendError = useStableCallback(vm.clearComposerSendError)
   const handleAddComposerImageAttachments = useStableCallback(vm.handleAddComposerImageAttachments)
+  const captureComposerImageReadOwner = useStableCallback(vm.captureComposerImageReadOwner)
   const handleUpdateComposerImageAttachment = useStableCallback(
     vm.handleUpdateComposerImageAttachment
   )
@@ -68,6 +69,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleSelectChat,
       clearComposerSendError,
       handleAddComposerImageAttachments,
+      captureComposerImageReadOwner,
       handleUpdateComposerImageAttachment,
       handleRemoveComposerImageAttachment,
       handleAddComposerFiles,
@@ -92,6 +94,7 @@ export function useAgentChatActionsValue(vm: AppVm): AgentChatActionsContextValu
       handleSelectChat,
       clearComposerSendError,
       handleAddComposerImageAttachments,
+      captureComposerImageReadOwner,
       handleUpdateComposerImageAttachment,
       handleRemoveComposerImageAttachment,
       handleAddComposerFiles,

@@ -62,6 +62,77 @@ function deferred<T>() {
 }
 
 describe('pendingChatSelection effect', () => {
+  it('rejects Send at the selected-agent commit until the cleared attachment snapshot commits', async () => {
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted after reset' })
+    let controller: ReturnType<typeof renderController> | null = null
+    let earlySend: Promise<void> | undefined
+    let observedFiles = 0
+    let observedTransitions = 0
+    let awaitingAgentCommit = false
+    let originalSendHandler:
+      | ((text: string, workspaceTabId?: string | null) => Promise<void>)
+      | undefined
+    controller = renderController(
+      { navItem: 'chat', agentNames: ['agent-x', 'agent-y'], loadMenuData: false },
+      {
+        onLayoutCommit: current => {
+          if (
+            !awaitingAgentCommit ||
+            current.handleSendAgentMessage === originalSendHandler ||
+            observedTransitions > 0
+          )
+            return
+          awaitingAgentCommit = false
+          observedTransitions += 1
+          observedFiles = current.composerFileAttachments.length
+          current.handleClearComposerAttachments()
+          earlySend = current.handleSendAgentMessage(
+            'blocked until reset commits',
+            controller!.draftOwnerId
+          )
+        },
+      }
+    )
+    try {
+      await settleMount()
+      originalSendHandler = controller.result.current.handleSendAgentMessage
+      const file = new File(['baseline'], 'transition.txt', { type: 'text/plain' })
+      await act(async () => {
+        controller!.result.current.handleAddComposerFiles([file], '')
+      })
+      await waitFor(() =>
+        expect(controller!.result.current.composerFileAttachments[0]?.status).toBe('ready')
+      )
+
+      awaitingAgentCommit = true
+      act(() => controller!.rerender({ selectedAgent: 'agent-y' }))
+      await waitFor(() => expect(observedTransitions).toBe(1))
+      expect(observedFiles).toBe(1)
+      await act(async () => {
+        await earlySend
+      })
+      expect(clerum.chat.create).not.toHaveBeenCalled()
+      expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+
+      await waitFor(() => expect(controller!.result.current.composerFileAttachments).toEqual([]))
+      await act(async () => {
+        await controller!.result.current.handleSendAgentMessage(
+          'positive control after reset',
+          controller!.draftOwnerId
+        )
+      })
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      expect(clerum.chat.create).toHaveBeenCalledOnce()
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-y')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        content: 'positive control after reset',
+      })
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.attachments ?? []).toEqual([])
+    } finally {
+      controller.unmount()
+    }
+  })
+
   it('opens the newest server session after first paint when the local index is empty', async () => {
     clerum.chat.getIndex.mockResolvedValue({
       version: 3,
@@ -185,6 +256,65 @@ describe('pendingChatSelection effect', () => {
       )
     )
   })
+
+  it.each(['latest', 'none'] as const)(
+    'sends the current blank while a pending %s list load is held',
+    async mode => {
+      clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+      const controller = renderController({ navItem: 'agents' })
+      await settleMount()
+      const heldIndex = deferred<{
+        version: number
+        lastActiveChatId: string | null
+        onboardingDismissed: boolean
+        chats: ReturnType<typeof chatMeta>[]
+      }>()
+      clerum.chat.getIndex.mockReturnValue(heldIndex.promise)
+      const before = clerum.chat.getIndex.mock.calls.length
+      try {
+        await act(async () => {
+          controller.result.current.setPendingChatSelection('agent-x', null, {
+            selectLatest: mode === 'latest',
+            suppressAutoSelect: mode === 'none',
+          })
+          controller.rerender({ navItem: 'chat' })
+        })
+        await waitFor(() => expect(clerum.chat.getIndex.mock.calls.length).toBeGreaterThan(before))
+        const exact = '  current blank input  '
+        expect(setComposerDraft(null, exact, 'agent-x', controller.draftOwnerId)).toBe(true)
+        await act(async () => {
+          await controller.result.current.handleSendAgentMessage(exact, controller.draftOwnerId)
+        })
+        expect(clerum.chat.create).toHaveBeenCalledOnce()
+        expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce()
+        const request = clerum.rpc.invokeHostMessage.mock.calls[0]![1]
+        expect(request.content).toBe('current blank input')
+        expect(request.threadId).toBeTruthy()
+        await act(async () => {
+          heldIndex.resolve({
+            version: 2,
+            lastActiveChatId: 'older-chat',
+            onboardingDismissed: false,
+            chats: [chatMeta('older-chat')],
+          })
+        })
+        expect(controller.result.current.activeChatId).toBe(request.threadId)
+        expect(clerum.rpc.loadSessionMessages).not.toHaveBeenCalledWith(
+          'agent-x',
+          'agent-x',
+          'older-chat'
+        )
+      } finally {
+        heldIndex.resolve({
+          version: 1,
+          lastActiveChatId: null,
+          onboardingDismissed: false,
+          chats: [],
+        })
+        controller.unmount()
+      }
+    }
+  )
 
   it('latest → does not override a chat auto-created while the list load is in flight', async () => {
     clerum.chat.getIndex.mockResolvedValue({
@@ -667,10 +797,13 @@ describe('pendingChatSelection effect', () => {
       )
     )
     const acceptedDraft = 'accepted before New chat'
-    act(() => setComposerDraft(null, acceptedDraft, 'agent-x'))
+    act(() => setComposerDraft(null, acceptedDraft, 'agent-x', controller.draftOwnerId))
     let sendPromise!: Promise<void>
     act(() => {
-      sendPromise = actions.result.current.handleSendAgentMessage(getComposerDraft(null, 'agent-x'))
+      sendPromise = actions.result.current.handleSendAgentMessage(
+        getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+        controller.draftOwnerId
+      )
     })
     const createdChat = await created.promise
 
@@ -701,10 +834,13 @@ describe('pendingChatSelection effect', () => {
         ])
       )
       expect(controller.result.current.activeChatId).toBeNull()
-      expect(getComposerDraft(null, 'agent-x')).toBe('')
+      expect(getComposerDraft(createdChat.id, 'agent-x')).toBe('')
 
       await act(async () => {
-        await actions.result.current.handleSendAgentMessage(getComposerDraft(null, 'agent-x'))
+        await actions.result.current.handleSendAgentMessage(
+          getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+          controller.draftOwnerId
+        )
       })
       expect(clerum.chat.create).toHaveBeenCalledTimes(1)
       expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
@@ -717,6 +853,111 @@ describe('pendingChatSelection effect', () => {
       controller.unmount()
     }
   })
+
+  it('does not promote the created chat when route focus leaves during creation', async () => {
+    const controller = renderController({ navItem: 'chat' })
+    await settleMount()
+    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+
+    const createChat = clerum.chat.create.getMockImplementation()
+    if (!createChat) throw new Error('Expected the real ChatStore create producer')
+    const releaseCreate = deferred<void>()
+    const created = deferred<Awaited<ReturnType<typeof clerum.chat.create>>>()
+    clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+      const meta = await createChat(agentRef, chatId)
+      created.resolve(meta)
+      await releaseCreate.promise
+      return meta
+    })
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+
+    const actions = renderHook(() =>
+      useAgentChatActionsValue(
+        controller.result.current as unknown as ReturnType<typeof useAppController>
+      )
+    )
+    const acceptedDraft = 'accepted before leaving Chat'
+    act(() => setComposerDraft(null, acceptedDraft, 'agent-x', controller.draftOwnerId))
+    let sendPromise!: Promise<void>
+    act(() => {
+      sendPromise = actions.result.current.handleSendAgentMessage(
+        getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+        controller.draftOwnerId
+      )
+    })
+    const createdChat = await created.promise
+
+    try {
+      await act(async () => {
+        controller.rerender({ navItem: 'agents' })
+      })
+      actions.rerender()
+
+      await act(async () => {
+        releaseCreate.resolve()
+        await sendPromise
+      })
+
+      expect(controller.result.current.activeChatId).toBeNull()
+      expect(getComposerDraft(createdChat.id, 'agent-x')).toBe('')
+      expect(await clerum.persistedMessages('agent-x', createdChat.id)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ role: 'user', content: acceptedDraft }),
+          expect.objectContaining({ role: 'assistant', content: 'sent reply' }),
+        ])
+      )
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+    } finally {
+      releaseCreate.resolve()
+      await act(async () => {
+        await sendPromise.catch(() => undefined)
+      })
+      actions.unmount()
+      controller.unmount()
+    }
+  })
+
+  it.each(['create', 'last-active', 'message staging'] as const)(
+    'preserves the captured draft when %s fails before the RPC send',
+    async failurePoint => {
+      const controller = renderController({ navItem: 'chat' })
+      await settleMount()
+      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+
+      const ownerId = controller.draftOwnerId
+      if (!ownerId) throw new Error('The blank composer has no exact owner')
+      const acceptedDraft = `  preserve after ${failurePoint} failure  `
+      act(() => setComposerDraft(null, acceptedDraft, 'agent-x', ownerId))
+
+      const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      if (failurePoint === 'create') {
+        clerum.chat.create.mockRejectedValueOnce(new Error('create unavailable'))
+      } else if (failurePoint === 'last-active') {
+        clerum.chat.setLastActive.mockRejectedValueOnce(new Error('last-active unavailable'))
+      } else {
+        clerum.chat.upsertMessages.mockRejectedValueOnce(new Error('message staging unavailable'))
+      }
+
+      await act(async () => {
+        await controller.result.current.handleSendAgentMessage(acceptedDraft, ownerId)
+      })
+
+      expect(clerum.chat.create).toHaveBeenCalledOnce()
+      expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+      expect(getComposerDraft(null, 'agent-x', ownerId)).toBe(acceptedDraft)
+      if (failurePoint !== 'create') {
+        const createdChatId = clerum.chat.create.mock.calls.at(-1)?.[1]
+        expect(createdChatId).toBeTruthy()
+        expect(getComposerDraft(createdChatId!, 'agent-x')).toBe(acceptedDraft)
+      }
+      if (failurePoint === 'message staging') {
+        expect(consoleWarn).toHaveBeenCalledWith(
+          '[chat-history] failed to persist outgoing message before send',
+          expect.objectContaining({ agentRef: 'agent-x' })
+        )
+      }
+    }
+  )
 
   it('preserves newer blank-chat text while consuming the accepted origin revision', async () => {
     const controller = renderController({ navItem: 'chat' })
@@ -749,8 +990,9 @@ describe('pendingChatSelection effect', () => {
         controller.result.current as unknown as ReturnType<typeof useAppController>
       )
     )
-    const acceptedDraft = 'accepted before New chat'
-    const newerDraft = 'typed after New chat'
+    const acceptedDraft = '  accepted before New chat  '
+    const normalizedAcceptedPayload = 'accepted before New chat'
+    const newerDraft = '  typed after New chat\t '
     const acceptedFileId = '0123456789abcdef0123456789abcdef'
     const acceptedReference = {
       id: `global-file:main:${acceptedFileId}`,
@@ -763,14 +1005,17 @@ describe('pendingChatSelection effect', () => {
       bytes: 1,
     }
     act(() => {
-      setComposerDraft(null, acceptedDraft, 'agent-x')
+      setComposerDraft(null, acceptedDraft, 'agent-x', controller.draftOwnerId)
       controller.result.current.handleAddComposerReferenceAttachments([acceptedReference])
     })
     act(() => actions.rerender())
     let sendPromise!: Promise<void>
     let secondSendPromise: Promise<void> | undefined
     act(() => {
-      sendPromise = actions.result.current.handleSendAgentMessage(getComposerDraft(null, 'agent-x'))
+      sendPromise = actions.result.current.handleSendAgentMessage(
+        getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+        controller.draftOwnerId
+      )
     })
     const createdChat = await created.promise
 
@@ -780,7 +1025,7 @@ describe('pendingChatSelection effect', () => {
           suppressAutoSelect: true,
         })
         controller.result.current.clearActiveChat()
-        setComposerDraft(null, newerDraft, 'agent-x')
+        setComposerDraft(null, newerDraft, 'agent-x', controller.draftOwnerId)
       })
 
       await act(async () => {
@@ -789,32 +1034,37 @@ describe('pendingChatSelection effect', () => {
       })
 
       const request = clerum.rpc.invokeHostMessage.mock.calls.at(-1)?.[1] as
-        | { threadId?: string; fileReferences?: unknown[] }
+        | { threadId?: string; content?: string; fileReferences?: unknown[] }
         | undefined
       expect(request?.threadId).toBe(createdChat.id)
+      expect(request?.content?.split('\n\n')[0]).toBe(normalizedAcceptedPayload)
+      expect(request?.content).toContain('\n\nUSER-ATTACHED CONTEXT:')
       expect(request?.fileReferences).toHaveLength(1)
-      expect(getComposerDraft(null, 'agent-x')).toBe(newerDraft)
+      expect(getComposerDraft(null, 'agent-x', controller.draftOwnerId)).toBe(newerDraft)
       expect(controller.result.current.composerReferenceAttachments).toEqual([])
       expect(await clerum.persistedMessages('agent-x', createdChat.id)).toEqual(
-        expect.arrayContaining([expect.objectContaining({ role: 'user', content: acceptedDraft })])
+        expect.arrayContaining([
+          expect.objectContaining({ role: 'user', content: normalizedAcceptedPayload }),
+        ])
       )
 
       act(() => actions.rerender())
       act(() => {
         secondSendPromise = actions.result.current.handleSendAgentMessage(
-          getComposerDraft(null, 'agent-x')
+          getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+          controller.draftOwnerId
         )
       })
       const secondCreatedChat = await secondCreated.promise
       act(() => {
-        setComposerDraft(null, '', 'agent-x')
-        setComposerDraft(null, newerDraft, 'agent-x')
+        setComposerDraft(null, '', 'agent-x', controller.draftOwnerId)
+        setComposerDraft(null, newerDraft, 'agent-x', controller.draftOwnerId)
       })
       await act(async () => {
         releaseSecondCreate.resolve()
         await secondSendPromise
       })
-      expect(getComposerDraft(null, 'agent-x')).toBe(newerDraft)
+      expect(getComposerDraft(null, 'agent-x', controller.draftOwnerId)).toBe(newerDraft)
       expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2)
       expect(clerum.rpc.invokeHostMessage.mock.calls.at(-1)?.[1]).toMatchObject({
         threadId: secondCreatedChat.id,
@@ -855,10 +1105,13 @@ describe('pendingChatSelection effect', () => {
     )
     const acceptedDraft = 'accepted from blank chat'
     const destinationDraft = 'new draft in the destination'
-    act(() => setComposerDraft(null, acceptedDraft, 'agent-x'))
+    act(() => setComposerDraft(null, acceptedDraft, 'agent-x', controller.draftOwnerId))
     let sendPromise!: Promise<void>
     act(() => {
-      sendPromise = actions.result.current.handleSendAgentMessage(getComposerDraft(null, 'agent-x'))
+      sendPromise = actions.result.current.handleSendAgentMessage(
+        getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+        controller.draftOwnerId
+      )
     })
     const createdChat = await created.promise
 
@@ -870,7 +1123,7 @@ describe('pendingChatSelection effect', () => {
         controller.result.current.clearActiveChat()
         await controller.result.current.switchToChat('agent-x', createdChat.id)
       })
-      act(() => setComposerDraft(createdChat.id, destinationDraft))
+      act(() => setComposerDraft(createdChat.id, destinationDraft, 'agent-x'))
 
       await act(async () => {
         releaseCreate.resolve()
@@ -878,8 +1131,7 @@ describe('pendingChatSelection effect', () => {
       })
 
       expect(controller.result.current.activeChatId).toBe(createdChat.id)
-      expect(getComposerDraft(null, 'agent-x')).toBe('')
-      expect(getComposerDraft(createdChat.id)).toBe(destinationDraft)
+      expect(getComposerDraft(createdChat.id, 'agent-x')).toBe(destinationDraft)
       expect(clerum.rpc.invokeHostMessage.mock.calls.at(-1)?.[1]).toMatchObject({
         threadId: createdChat.id,
       })
@@ -931,10 +1183,12 @@ describe('pendingChatSelection effect', () => {
     )
     const acceptedDraft = 'accepted in source chat'
     const destinationDraft = 'new text in destination chat'
-    act(() => setComposerDraft(sourceChat.id, acceptedDraft))
+    act(() => setComposerDraft(sourceChat.id, acceptedDraft, 'agent-x'))
     let sendPromise!: Promise<void>
     act(() => {
-      sendPromise = actions.result.current.handleSendAgentMessage(getComposerDraft(sourceChat.id))
+      sendPromise = actions.result.current.handleSendAgentMessage(
+        getComposerDraft(sourceChat.id, 'agent-x')
+      )
     })
 
     try {
@@ -942,7 +1196,7 @@ describe('pendingChatSelection effect', () => {
       await act(async () => {
         await controller.result.current.switchToChat('agent-x', destinationChat.id)
       })
-      act(() => setComposerDraft(destinationChat.id, destinationDraft))
+      act(() => setComposerDraft(destinationChat.id, destinationDraft, 'agent-x'))
 
       await act(async () => {
         releaseFirstWrite.resolve()
@@ -950,8 +1204,8 @@ describe('pendingChatSelection effect', () => {
       })
 
       expect(controller.result.current.activeChatId).toBe(destinationChat.id)
-      expect(getComposerDraft(sourceChat.id)).toBe('')
-      expect(getComposerDraft(destinationChat.id)).toBe(destinationDraft)
+      expect(getComposerDraft(sourceChat.id, 'agent-x')).toBe('')
+      expect(getComposerDraft(destinationChat.id, 'agent-x')).toBe(destinationDraft)
       expect(clerum.rpc.invokeHostMessage.mock.calls.at(-1)?.[1]).toMatchObject({
         threadId: sourceChat.id,
       })
@@ -1002,10 +1256,13 @@ describe('pendingChatSelection effect', () => {
       version: 1,
       bytes: 1,
     }
-    act(() => setComposerDraft(null, acceptedDraft, 'agent-x'))
+    act(() => setComposerDraft(null, acceptedDraft, 'agent-x', controller.draftOwnerId))
     let sendPromise!: Promise<void>
     act(() => {
-      sendPromise = actions.result.current.handleSendAgentMessage(getComposerDraft(null, 'agent-x'))
+      sendPromise = actions.result.current.handleSendAgentMessage(
+        getComposerDraft(null, 'agent-x', controller.draftOwnerId),
+        controller.draftOwnerId
+      )
     })
     const createdChat = await created.promise
 
@@ -1027,7 +1284,7 @@ describe('pendingChatSelection effect', () => {
         | { threadId?: string }
         | undefined
       expect(request?.threadId).toBe(createdChat.id)
-      expect(getComposerDraft(null, 'agent-x')).toBe('')
+      expect(getComposerDraft(createdChat.id, 'agent-x')).toBe('')
       expect(controller.result.current.composerReferenceAttachments).toEqual([
         expect.objectContaining(newerReference),
       ])
