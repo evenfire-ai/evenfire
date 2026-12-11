@@ -27,6 +27,8 @@ if (mode) {
     try {
       const page = await browser.newPage()
       page.setDefaultTimeout(300)
+      // The 300 ms bound is for the actions under test, not for loading the synthetic form.
+      page.setDefaultNavigationTimeout(15_000)
       // Synthetic negative privacy guard entry, not an application terminal route.
       const readOnly = mode === 'old-fill-failure' ? 'readonly' : ''
       await page.goto('data:text/html,' + encodeURIComponent(`<form><label>Password<input id="password-input" type="password" ${readOnly} value="initial-control"></label><button type="button" onclick="document.getElementById('status').textContent='submitted'">Submit</button><output id="status"></output></form>`))
