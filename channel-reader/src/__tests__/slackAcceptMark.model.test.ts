@@ -17,6 +17,12 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
+// The run of every created task ends at once (see the helper).
+vi.mock('../progressClient', async () => ({
+  createProgressStream: (await import('../testSupport/endedProgressStream'))
+    .createEndedProgressStream,
+}))
+
 /**
  * M-CR · the channel-reader accept mark model (PR #1764, X1-X3).
  *
@@ -146,6 +152,7 @@ const SATURATED: SlackHandoffResponse = {
   error: 'conversation_queue_saturated',
 }
 
+/** The result of a task that ended, read from mcp-host's task result route. */
 const completedResponse: MessageResponse = { success: true, status: 'completed', response: 'ok' }
 const retryableResponse: MessageResponse = {
   success: false,
@@ -213,7 +220,9 @@ class Real {
         const answer = this.hostAnswerFor.get(seq)
         return released(`forward ${seq} ${answer}`, () => {
           if (answer === 'throw') throw new Error('mcp-host request failed')
-          return answer === 'retryable' ? retryableResponse : completedResponse
+          if (answer === 'retryable') return retryableResponse
+          // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts).
+          return { success: true, taskId: `task-${seq}`, status: 'pending' as const }
         })
       }),
       getBaseUrl: vi.fn(() => 'http://mcp-host.test'),

@@ -78,6 +78,13 @@ vi.mock('../../channel-reader/node_modules/@slack/web-api', () => ({
   }),
 }))
 
+// The run of every task mcp-host creates ends at once (see the helper).
+vi.mock('../../channel-reader/src/progressClient.js', async () => ({
+  createProgressStream: (
+    await import('../../channel-reader/src/testSupport/endedProgressStream.js')
+  ).createEndedProgressStream,
+}))
+
 type WebhookAnswer = { status: number; body: unknown }
 type ChannelReaderRpc = NonNullable<ChannelReaderOptions['rpcClient']>
 
@@ -103,6 +110,8 @@ const MCP_HOST_BUSY: MessageResponse = {
   success: false,
   error: { code: 'host_busy', message: 'host busy', retryable: true, provider: 'fixture' },
 }
+/** mcp-host's answer to an async create (mcp-host/src/messageHandler.ts). */
+const CREATED: MessageResponse = { success: true, taskId: 'task-fixture-1', status: 'pending' }
 const COMPLETED: MessageResponse = { success: true, status: 'completed', response: 'done' }
 
 function slackTarget(
@@ -135,7 +144,7 @@ function rpcStub(): ChannelReaderRpc & {
 } {
   return {
     healthCheck: vi.fn(async () => true),
-    sendMessage: vi.fn(async () => COMPLETED),
+    sendMessage: vi.fn(async () => CREATED),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => COMPLETED),
     sendApproval: vi.fn(async () => ({ success: true as const })),

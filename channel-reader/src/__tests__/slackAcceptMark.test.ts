@@ -10,6 +10,12 @@ vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
 })
 
+// The run of every created task ends at once (see the helper).
+vi.mock('../progressClient', async () => ({
+  createProgressStream: (await import('../testSupport/endedProgressStream'))
+    .createEndedProgressStream,
+}))
+
 afterEach(() => {
   vi.useRealTimers()
   vi.restoreAllMocks()
@@ -21,6 +27,13 @@ afterEach(() => {
  * The mark is written only when the hand-off is accepted: after an `ok`
  * enqueue for a message, after the adapter resolves for a result click.
  */
+
+/** mcp-host's answer to an async create (mcp-host/src/messageHandler.ts). */
+const createdResponse: MessageResponse = {
+  success: true,
+  taskId: 'task-fixture-1',
+  status: 'pending',
+}
 
 const completedResponse: MessageResponse = {
   success: true,
@@ -37,7 +50,7 @@ const CLICK_TOKEN = 'clickfixturetok1'
 function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
   return {
     healthCheck: vi.fn(async () => true),
-    sendMessage: vi.fn(async () => completedResponse),
+    sendMessage: vi.fn(async () => createdResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
     sendApproval: vi.fn(async () => ({ success: true as const })),

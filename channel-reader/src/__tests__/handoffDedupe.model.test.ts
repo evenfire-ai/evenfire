@@ -27,7 +27,14 @@ const slackBoundary = vi.hoisted(() => ({
   authTest: null as null | (() => Promise<unknown>),
   /** When set, `conversations.info` answers once this gate releases it. */
   conversationsInfoGate: null as null | (() => Promise<void>),
-  posts: [] as Array<{ generation: number; channel: string; text: string; threadTs?: string }>,
+  /** An edit (`chat.update`) replaces the text of its post, as in Slack. */
+  posts: [] as Array<{
+    generation: number
+    channel: string
+    ts: string
+    text: string
+    threadTs?: string
+  }>,
 }))
 
 vi.mock('@slack/web-api', () => ({
@@ -58,23 +65,34 @@ vi.mock('@slack/web-api', () => ({
       users: { info: vi.fn(async () => ({ ok: true, user: { name: 'fixture-user' } })) },
       chat: {
         postMessage: vi.fn(async (args: { channel: string; text?: string; thread_ts?: string }) => {
+          const ts = `1764600000.${String(slackBoundary.posts.length + 1).padStart(6, '0')}`
           slackBoundary.posts.push({
             generation,
             channel: args.channel,
+            ts,
             text: args.text ?? '',
             threadTs: args.thread_ts,
           })
-          return {
-            ok: true,
-            ts: `1764600000.${String(slackBoundary.posts.length).padStart(6, '0')}`,
-          }
+          return { ok: true, ts }
         }),
-        update: vi.fn(async () => ({ ok: true })),
+        update: vi.fn(async (args: { ts: string; text?: string }) => {
+          const post = slackBoundary.posts.find(candidate => candidate.ts === args.ts)
+          if (!post) throw new Error(`edit of an unknown post ${args.ts}`)
+          post.text = args.text ?? ''
+          post.generation = generation
+          return { ok: true, ts: args.ts }
+        }),
         postEphemeral: vi.fn(async () => ({ ok: true })),
       },
       files: { info: vi.fn(), uploadV2: vi.fn() },
     }
   }),
+}))
+
+// The run of every created task ends at once (see the helper).
+vi.mock('../progressClient', async () => ({
+  createProgressStream: (await import('../testSupport/endedProgressStream'))
+    .createEndedProgressStream,
 }))
 
 // ---------------------------------------------------------------------------
@@ -316,6 +334,12 @@ class S110Real {
   readonly unkeyedConfirmNonces: string[] = []
   /** The mark entry each keyed confirm saw, to check that X102 never replaced it (S-104). */
   readonly markAtConfirm = new Map<string, unknown>()
+  /**
+   * Jobs whose task still ran when a teardown started. The run keeps the
+   * adapter it began with, so its answer is lost once that adapter is torn
+   * down (#1917): the reply checks at rest leave these jobs out.
+   */
+  readonly runsOpenAtTeardown = new Set<number>()
   private restartOutcome: S110RestartOutcome = 'ok'
   readonly internals: {
     adapterRebuild: Promise<void> | null
@@ -370,6 +394,10 @@ class S110Real {
       this.model.rebuilding = true
       slackBoundary.generation += 1
       this.model.restarts.at(-1)!.generation = slackBoundary.generation
+      const texts = [...slackBoundary.posts.map(post => post.text), ...this.teamsActivityTexts]
+      for (const seq of this.createSeqs) {
+        if (!texts.includes(`reply ${seq}`)) this.runsOpenAtTeardown.add(seq)
+      }
       return shutdown()
     }
     const handleMessages = internals.handleMessages.bind(this.reader)
@@ -457,8 +485,15 @@ class S110Real {
     if (url.pathname === '/v1/runtime/messages') {
       const seq = s110SeqFromTs(body.messageId)
       this.createSeqs.push(seq)
-      // No taskId: the job replies with the answer and ends, with no stream.
+      // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts).
       return this.schedule(`create ${seq}`, () =>
+        s110JsonResponse(200, { success: true, taskId: `task-${seq}`, status: 'pending' })
+      )
+    }
+    const taskResult = /^\/v1\/runtime\/tasks\/task-(\d+)\/result$/.exec(url.pathname)
+    if (taskResult) {
+      const seq = Number.parseInt(taskResult[1]!, 10)
+      return this.schedule(`result ${seq}`, () =>
         s110JsonResponse(200, { success: true, status: 'completed', response: `reply ${seq}` })
       )
     }
@@ -936,7 +971,8 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
     if (
       handoff.medium === 'slack' &&
       handoff.rebuildRestart !== null &&
-      real.createSeqs.includes(seq)
+      real.createSeqs.includes(seq) &&
+      !real.runsOpenAtTeardown.has(seq)
     ) {
       const restart = model.restarts[handoff.rebuildRestart]!
       const replies = slackBoundary.posts.filter(post => post.text === `reply ${seq}`)
@@ -1011,9 +1047,11 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
     if (got !== want) violations.push(`authorize calls of ${markKey}: ${got}, expected ${want}`)
   }
   // A Teams job that created a task replies once through the Teams adapter,
-  // unless it waited for a rebuild that left no adapter; a Slack job never does.
+  // unless it waited for a rebuild that left no adapter or a teardown cut its
+  // run; a Slack job never does.
   for (const handoff of model.handoffs) {
     if (!real.createSeqs.includes(handoff.seq)) continue
+    if (real.runsOpenAtTeardown.has(handoff.seq)) continue
     const teamsReplies = real.teamsActivityTexts.filter(
       text => text === `reply ${handoff.seq}`
     ).length
@@ -1436,6 +1474,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 h.medium === 'slack' &&
                 h.rebuildRestart !== null &&
                 model.restarts[h.rebuildRestart]!.outcome === 'ok' &&
+                !real.runsOpenAtTeardown.has(h.seq) &&
                 (real.createSeqs.includes(h.seq) || real.approveSeqs.includes(h.seq))
             ).length
             coverage.teamsRepliesCheckedAfterRebuild += model.handoffs.filter(
@@ -1443,6 +1482,7 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 h.medium === 'teams' &&
                 h.rebuildRestart !== null &&
                 model.restarts[h.rebuildRestart]!.outcome !== 'resolverThrows' &&
+                !real.runsOpenAtTeardown.has(h.seq) &&
                 real.createSeqs.includes(h.seq)
             ).length
             coverage.runsDelivered += real.downloadSeqs.length

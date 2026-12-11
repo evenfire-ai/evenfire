@@ -31,6 +31,12 @@ vi.hoisted(() => {
 
 const slackApi = vi.hoisted(() => ({ url: '' }))
 
+// The run of every created task ends at once (see the helper).
+vi.mock('../progressClient', async () => ({
+  createProgressStream: (await import('../testSupport/endedProgressStream'))
+    .createEndedProgressStream,
+}))
+
 vi.mock('@slack/web-api', async importOriginal => {
   const actual = await importOriginal<typeof import('@slack/web-api')>()
   class RoutedWebClient extends actual.WebClient {
@@ -136,7 +142,12 @@ class FakeMcpHost {
       case '/v1/runtime/provider-messages/authorize':
         return json(200, { authorized: true })
       case '/v1/runtime/messages':
-        return json(200, { success: true, status: 'completed', response: 'fixture reply' })
+        // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts).
+        return json(200, {
+          success: true,
+          taskId: `task-${this.createCount}`,
+          status: 'pending',
+        })
       case '/v1/runtime/channel-attachments/ingest':
         return json(200, {
           ok: true,
@@ -144,6 +155,9 @@ class FakeMcpHost {
           fileReference: { name: 'report.pdf' },
           expiresAt: '2026-12-31T00:00:00.000Z',
         })
+    }
+    if (/^\/v1\/runtime\/tasks\/[^/]+\/result$/.test(url.pathname)) {
+      return json(200, { success: true, status: 'completed', response: 'fixture reply' })
     }
     throw new Error(`unexpected mcp-host request ${url.pathname}`)
   })
