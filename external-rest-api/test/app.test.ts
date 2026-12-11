@@ -23,6 +23,8 @@ describe('external-rest-api app wiring', () => {
     await request(app)
       .put('/api/v1/me/gfs/uploads/not-a-uuid/parts/0')
       .set('content-type', 'application/json')
+      // Without this, superagent turns the Buffer into valid JSON.
+      .serialize(body => body)
       .send(Buffer.from([0xff, 0x00, 0x01]))
       // Auth is intentionally the first route-level response. A 400 JSON
       // parser error here would prove the binary bypass regressed.
