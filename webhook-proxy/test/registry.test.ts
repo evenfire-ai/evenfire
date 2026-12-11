@@ -92,6 +92,33 @@ describe('RegistryClient', () => {
     expect(fetcher).toHaveBeenCalledTimes(2)
   })
 
+  it('removes expired entries from memory and keeps current ones', async () => {
+    const fetcher = vi.fn().mockResolvedValue({
+      status: 404,
+      body: JSON.stringify({ exists: false, reason: 'webhook_not_found' }),
+    })
+    const client = new RegistryClient(baseConfig(), fetcher)
+    const ids = (webhookId: string) => ({ recipeNs: 'sandbox-recipes', recipeName: 'r1', webhookId })
+    const start = Date.now()
+    const now = vi.spyOn(Date, 'now')
+
+    now.mockReturnValue(start)
+    await client.lookup(ids('a'))
+    now.mockReturnValue(start + 25)
+    await client.lookup(ids('b'))
+    expect(client.size()).toBe(2)
+
+    // 'a' expired at start + 50; 'b' is current until start + 75.
+    now.mockReturnValue(start + 51)
+    await client.lookup(ids('c'))
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    expect(client.size()).toBe(2)
+    now.mockReturnValue(start + 52)
+    await client.lookup(ids('b'))
+    expect(fetcher).toHaveBeenCalledTimes(3)
+    now.mockRestore()
+  })
+
   it('passes the webhook-proxy service identity headers on every lookup', async () => {
     const fetcher = vi
       .fn()

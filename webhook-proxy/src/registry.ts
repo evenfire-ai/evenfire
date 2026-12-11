@@ -13,9 +13,14 @@ interface CachedEntry {
  * regardless of result kind — both hits and misses are cached so a
  * burst of "unknown id" probes from a misconfigured provider doesn't
  * hammer control-api on every request.
+ *
+ * Expired entries are removed on insert, at most once per TTL, so the cache
+ * holds only the keys looked up in the last two TTLs, whatever ids senders
+ * invent.
  */
 export class RegistryClient {
   private readonly cache = new Map<string, CachedEntry>()
+  private nextSweepAt = 0
   private readonly fetcher: (
     url: string,
     headers: Record<string, string>
@@ -41,9 +46,16 @@ export class RegistryClient {
     // Don't cache `upstream_error` — transient network failures shouldn't
     // pin a 5s "broken" result while control-api recovers.
     if (result.exists || (result as { reason?: string }).reason !== 'upstream_error') {
+      const now = Date.now()
+      if (now >= this.nextSweepAt) {
+        for (const [cachedKey, entry] of this.cache) {
+          if (entry.expiresAt <= now) this.cache.delete(cachedKey)
+        }
+        this.nextSweepAt = now + this.config.registryCacheTtlMs
+      }
       this.cache.set(key, {
         result,
-        expiresAt: Date.now() + this.config.registryCacheTtlMs,
+        expiresAt: now + this.config.registryCacheTtlMs,
       })
     }
     return result
