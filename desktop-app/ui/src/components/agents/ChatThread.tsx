@@ -34,6 +34,7 @@ import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { useInlineRename } from '@hooks/useInlineRename'
 import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
 import { estimateBase64DecodedLength } from '../../lib/base64Size'
+import { byUpdatedDesc } from '../../lib/catalogMerge'
 import { chatMessageDomId } from '../../lib/chatLocalSearch'
 import {
   getChatMessageAttachmentTypeLabel,
@@ -378,9 +379,9 @@ export function ChatThread({
 
   const sortedChats = useMemo(
     () =>
-      [...chatList].sort(
-        (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
-      ),
+      // A row with no known activity has an empty `updatedAt`; `byUpdatedDesc`
+      // sorts it last instead of comparing NaN.
+      [...chatList].sort(byUpdatedDesc),
     [chatList]
   )
   const hasMoreSessions =
@@ -1088,7 +1089,7 @@ export function ChatThread({
                         unreadTerminal={chat.unreadTerminal === true}
                       />
                       <span className="agent-dedicated-session-time">
-                        {formatRelativeTime(chat.updatedAt)}
+                        {chat.updatedAt ? formatRelativeTime(chat.updatedAt) : '—'}
                       </span>
                       {!isRenaming && (
                         <IconButton

@@ -15,7 +15,7 @@ import {
   resetComposerDraftStore,
   setComposerDraft,
 } from '@lib/composerDraftStore'
-import { localIndex, serverSessions } from './__fixtures__/catalogFixtures'
+import { catalogRows, localIndex } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { ipcGenericForbidden, ipcHostAccessRevoked } from './__fixtures__/ipcErrors'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
@@ -1109,9 +1109,7 @@ describe('switchToChat (unified, D.4)', () => {
       clerum.rpc.loadSessionMessages.mockReset()
       clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'older-hold', title: 'Held chat' }]))
       clerum.chat.loadMessages.mockResolvedValue([])
-      clerum.rpc.listSessions.mockResolvedValue(
-        serverSessions([{ agent: 'agent-x', chatId: 'older-hold' }])
-      )
+      clerum.catalogServer.setRows(catalogRows([{ agent: 'agent-x', chatId: 'older-hold' }]))
       clerum.rpc.loadSessionMessages.mockImplementation(
         async (_hostRef, _agent, chatId, _teamId, query?: { beforeTurn?: number }) => {
           if (query?.beforeTurn !== undefined) throw await readError()
@@ -1556,7 +1554,10 @@ describe('switchToChat (unified, D.4)', () => {
       await result.current.switchToChat('agent-x', 'from-other-device')
     })
 
-    expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'from-other-device')
+    // No feed lists it: the index takes its last turn's time, never now.
+    expect(clerum.chat.create).toHaveBeenCalledWith('agent-x', 'from-other-device', {
+      updatedAt: expect.any(String),
+    })
     // Upserted into the sidebar, not silently dropped.
     expect(result.current.chatList.some(c => c.id === 'from-other-device')).toBe(true)
   })

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, waitFor } from '@testing-library/react'
-import { deferred, serverSessionMessages, serverSessions } from './__fixtures__/catalogFixtures'
+import { catalogRows, deferred, serverSessionMessages } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -33,8 +33,8 @@ describe('blank-send selection intent', () => {
         throw new Error('Not authenticated during store rebind')
       })
       .mockImplementation(agentRef => clerum.readIndex(agentRef))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
+    clerum.catalogServer.setRows(
+      catalogRows([
         {
           agent: 'agent-x',
           chatId: 'prior-server',
@@ -78,6 +78,8 @@ describe('blank-send selection intent', () => {
       await act(async () => {
         releaseIndexFailure.resolve()
       })
+      // Catalog heads wait for menu data; the catalog entry is listed by one.
+      controller.rerender({ navItem: 'chat', loadMenuData: true })
       await waitFor(() =>
         expect(controller.result.current.chatList.map(chat => chat.id)).toContain('prior-server')
       )

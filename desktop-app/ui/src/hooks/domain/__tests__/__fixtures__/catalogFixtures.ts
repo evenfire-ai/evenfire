@@ -1,4 +1,6 @@
 import { vi } from 'vitest'
+import type { SessionCatalogDbRow } from '@clerum/session-catalog-contract'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import { parseSessionsListResult } from '../../../../../../src/rpcProxyClient'
 import { RpcProxyClient } from '../../../../../../src/rpcProxyClient'
 import type {
@@ -37,12 +39,38 @@ export function serverSessions(
   })
 }
 
+/**
+ * Session catalog rows for the fake catalog server, which encodes its pages with
+ * the contract's producer. Defaults mirror `serverSessions`.
+ */
+export function catalogRows(
+  items: Array<{
+    agent: string
+    chatId: string
+    title?: string
+    turnCount?: number
+    messageCount?: number
+    lastActivityAt?: string
+  }>
+): SessionCatalogDbRow[] {
+  return items.map(i =>
+    dbRow(i.agent, i.chatId, Date.parse(i.lastActivityAt ?? CATALOG_NOW), {
+      title: i.title ?? null,
+      turnCount: i.turnCount ?? 1,
+      ...(i.messageCount !== undefined ? { messageCount: i.messageCount } : {}),
+    })
+  )
+}
+
 /** A server transcript parsed through the real RPC client and wire parser. */
 export async function serverSessionMessages(
   agent: string,
   chatId: string,
   fields: Partial<
-    Pick<SessionMessagesResult, 'state' | 'totalTurns' | 'activeTaskId' | 'turns'>
+    Pick<
+      SessionMessagesResult,
+      'state' | 'totalTurns' | 'activeTaskId' | 'turns' | 'pendingApproval'
+    >
   > = {}
 ): Promise<SessionMessagesResult> {
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({

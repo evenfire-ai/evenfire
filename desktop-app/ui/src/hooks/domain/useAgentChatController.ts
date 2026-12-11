@@ -141,7 +141,7 @@ export type { SidebarChatEntry, LatestSidebarChatEntry }
 
 /**
  * Per-chat session lifecycle snapshot, keyed by `makeTaskKey(agentRef, chatId)`.
- * Populated from the server (D.1 fields via listSessions / loadSessionMessages)
+ * Populated from the server (D.1 fields via the session catalog / loadSessionMessages)
  * and consumed by the UI (D.5 badges/syncing/offline indicators). `syncing` is
  * true while a Phase-2 reconcile is in flight for that chat.
  *
@@ -456,6 +456,24 @@ interface UseAgentChatControllerParams {
 const WAKE_RETRY_BACKOFF_MS = [3_000, 6_000, 12_000] as const
 const WAKE_RETRY_MAX_BACKOFF_MS = 15_000
 
+/**
+ * When a hydrated session was last active: the catalog's activity for it when a
+ * feed lists it, else its newest returned turn, else the epoch (no known
+ * activity; the list shows it without a time and it does not rise).
+ */
+function hydratedActivityAt(
+  serverActivityAt: number | null,
+  turns: SessionMessagesResult['turns']
+): string {
+  if (serverActivityAt !== null) return new Date(serverActivityAt).toISOString()
+  const newest = turns.reduce<SessionMessagesResult['turns'][number] | null>(
+    (best, turn) => (best === null || turn.number > best.number ? turn : best),
+    null
+  )
+  const instant = newest ? Date.parse(newest.completed_at ?? newest.started_at) : Number.NaN
+  return new Date(Number.isFinite(instant) ? instant : 0).toISOString()
+}
+
 export function useAgentChatController({
   selectedAgent,
   agentNames,
@@ -577,26 +595,21 @@ export function useAgentChatController({
   const {
     chatList,
     chatListLoading,
-    chatListMoreLoading,
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
     hideAgent,
     loadChatList,
-    loadMoreChatSessions,
-    setChatListLoading,
     clearList,
     markUnreadInList,
     clearUnreadInList,
-    beginLatestUnreadAcknowledgment,
-    markUnreadInLatestWindow,
     upsertProvisionalEntry,
     applyEntryTitle,
-    applyLatestTitle,
     upsertHydratedEntry,
-    removeFromList,
     bumpActivity,
     appendNewEntry,
+    noteOwnTerminal,
+    catalogEntryFor,
     readPendingSelection,
     writePendingSelection,
     clearPendingSelection,
@@ -1208,26 +1221,17 @@ export function useAgentChatController({
   // effect descriptors — unread mirror to disk (GAP-N2), approval-notification
   // emission with (taskId,requestId) dedupe (GAP-N3), coordinator release (R5).
   const runSessionEffects = useCallback(
-    (
-      chatKey: string,
-      effects: SessionFsmEffect[],
-      observeUnreadClear?: (operation: Promise<void>) => void
-    ) => {
+    (chatKey: string, effects: SessionFsmEffect[]) => {
       for (const effect of effects) {
         switch (effect.type) {
           case 'mark_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            void chatStore.markUnreadTerminal(agentRef, chatId)
-            markUnreadInList(chatId)
-            markUnreadInLatestWindow(agentRef, chatId)
+            markUnreadInList(agentRef, chatId, chatStore.markUnreadTerminal(agentRef, chatId))
             break
           }
           case 'clear_unread': {
             const { agentRef, chatId } = parseTaskKey(chatKey)
-            const operation = chatStore.clearUnreadTerminal(agentRef, chatId)
-            observeUnreadClear?.(operation)
-            void operation
-            clearUnreadInList(chatId)
+            clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
             break
           }
           case 'emit_approval_notification': {
@@ -1260,7 +1264,6 @@ export function useAgentChatController({
       chatStore.markUnreadTerminal,
       chatStore.clearUnreadTerminal,
       markUnreadInList,
-      markUnreadInLatestWindow,
       clearUnreadInList,
       pushApprovalNotification,
       tracker,
@@ -1268,13 +1271,9 @@ export function useAgentChatController({
   )
 
   const dispatchSession = useCallback(
-    (
-      chatKey: string,
-      event: SessionFsmEvent,
-      observeUnreadClear?: (operation: Promise<void>) => void
-    ) => {
+    (chatKey: string, event: SessionFsmEvent) => {
       const effects = fsm.dispatch(chatKey, event)
-      if (effects.length) runSessionEffects(chatKey, effects, observeUnreadClear)
+      if (effects.length) runSessionEffects(chatKey, effects)
       // B14 (§4.1 cleanup): a task terminal is the natural GC point — prune the
       // agent's per-message activity/progress maps back under the cap.
       if (event.type === 'STREAM_TERMINAL') {
@@ -1447,7 +1446,6 @@ export function useAgentChatController({
     // Clear the reply-notification dedupe set so taskIds don't accumulate across
     // login/logout / team-switch cycles (security review, hygiene).
     resetReplyNotificationDedupe()
-    chatStore.clearCachedRemoteData()
     transcriptMemo.clear()
     setChatMessages([])
     setHasOlderMessages(false)
@@ -1465,7 +1463,6 @@ export function useAgentChatController({
     tracker,
     fsm,
     resetReplyNotificationDedupe,
-    chatStore.clearCachedRemoteData,
     cancelOlderMessagesLoad,
     transcriptMemo,
   ])
@@ -1644,16 +1641,8 @@ export function useAgentChatController({
       // unconditional clear below ALSO runs because on a cold reload the FSM flag
       // is fresh-`false` while the persisted disk badge is `true` — CHAT_OPENED's
       // flag-gated effect wouldn't fire, so the badge must still be cleared here.
-      const acknowledgment = beginLatestUnreadAcknowledgment(agentRef, chatId)
-      try {
-        dispatchSession(key, { type: 'CHAT_OPENED' }, acknowledgment.observeUnreadClear)
-        const fallbackClear = chatStore.clearUnreadTerminal(agentRef, chatId)
-        acknowledgment.observeUnreadClear(fallbackClear)
-        void fallbackClear
-      } finally {
-        acknowledgment.close()
-      }
-      clearUnreadInList(chatId)
+      dispatchSession(key, { type: 'CHAT_OPENED' })
+      clearUnreadInList(agentRef, chatId, chatStore.clearUnreadTerminal(agentRef, chatId))
       scrollChatToBottom()
 
       // A deliberate user re-open grants a fresh re-rejoin quota — the cap only
@@ -1697,7 +1686,6 @@ export function useAgentChatController({
       reconcileOpening,
       isChatDeleted,
       dispatchSession,
-      beginLatestUnreadAcknowledgment,
       tracker,
       scrollChatToBottom,
       clearUnreadInList,
@@ -1845,6 +1833,12 @@ export function useAgentChatController({
       dispatchSession,
       clearComposerDraft,
       getActiveChatId: () => activeChatVisibilityRef.current.activeChatId,
+      getActiveChatKey: () => {
+        const view = activeChatVisibilityRef.current
+        return view.selectedAgent && view.activeChatId
+          ? `${view.selectedAgent}:${view.activeChatId}`
+          : null
+      },
       getChatSwitchInFlight: () => {
         const view = activeChatVisibilityRef.current
         return (
@@ -2045,7 +2039,6 @@ export function useAgentChatController({
       }
       setActiveChatId(null)
       clearList()
-      setChatListLoading(false)
       activeChatLocalPageRequestRef.current = null
       setChatMessages([])
       setHasOlderMessages(false)
@@ -2096,11 +2089,7 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
       if (requestedSelection.title) {
-        upsertProvisionalEntry(
-          requestedSelection.chatId,
-          requestedSelection.title,
-          requestedSelection.isRemote === true
-        )
+        upsertProvisionalEntry(selectedAgent, requestedSelection.chatId, requestedSelection.title)
       }
     } else if (requestedSelection?.mode !== 'specific') {
       activeChatVisibilityRef.current = {
@@ -2117,74 +2106,86 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
     }
-    setChatListLoading(true)
+    // A `none` written while the list loaded (a notification that keeps the
+    // route, so the revision did not move) is a request this run never read:
+    // it must stay for the facade to judge.
+    const clearServedPendingSelection = () => {
+      if (readPendingSelection(selectedAgent) === requestedSelection) {
+        clearPendingSelection(selectedAgent)
+      }
+    }
     ;(async () => {
-      const result = await loadChatList(selectedAgent, selectionIntentRevision)
-      if (cancelled || isHostAccessBlocked(selectedAgent)) return
-      setChatListLoading(false)
-      // A newer selection intent, including an explicit blank New chat, owns
-      // the active chat even when its chatId is null. Do not consume its pending
-      // selection or replay this older request after the list load completes.
-      if (selectionIntentRevisionRef.current !== selectionIntentRevision) return
-      if (!result) {
-        settleChatMessagesLoading(selectionIntentRevision)
-        return
-      }
-      const { merged } = result
-      const visibleChatId = activeChatVisibilityRef.current.activeChatId
-      const visibleAgent = activeChatVisibilityRef.current.selectedAgent
-      const staleSpecificSelection =
-        requestedSelection?.mode === 'specific' && visibleChatId !== requestedSelection.chatId
-      const staleLatestSelection = requestedSelection?.mode === 'latest' && Boolean(visibleChatId)
-      const staleImplicitLoad = !requestedSelection
-      if (
-        visibleAgent === selectedAgent &&
-        visibleChatId &&
-        (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
-      ) {
-        if (requestedSelection) {
-          clearPendingSelection(selectedAgent)
+      const result = await loadChatList(selectedAgent, selectionIntentRevision, {
+        servesNone: requestedSelection?.mode === 'none' ? requestedSelection : undefined,
+      })
+      try {
+        if (cancelled || isHostAccessBlocked(selectedAgent)) return
+        // A newer selection intent, including an explicit blank New chat, owns
+        // the active chat even when its chatId is null. Do not consume its pending
+        // selection or replay this older request after the list load completes.
+        if (selectionIntentRevisionRef.current !== selectionIntentRevision) return
+        if (!result) {
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
         }
-        settleChatMessagesLoading(selectionIntentRevision)
-        return
-      }
+        const { merged } = result
+        const visibleChatId = activeChatVisibilityRef.current.activeChatId
+        const visibleAgent = activeChatVisibilityRef.current.selectedAgent
+        const staleSpecificSelection =
+          requestedSelection?.mode === 'specific' && visibleChatId !== requestedSelection.chatId
+        const staleLatestSelection = requestedSelection?.mode === 'latest' && Boolean(visibleChatId)
+        const staleImplicitLoad = !requestedSelection
+        if (
+          visibleAgent === selectedAgent &&
+          visibleChatId &&
+          (staleSpecificSelection || staleLatestSelection || staleImplicitLoad)
+        ) {
+          if (requestedSelection) clearServedPendingSelection()
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
 
-      if (requestedSelection?.mode === 'specific' && requestedSelection.title) {
-        applyEntryTitle(requestedSelection.chatId, requestedSelection.title)
-      }
+        if (requestedSelection?.mode === 'specific' && requestedSelection.title) {
+          applyEntryTitle(selectedAgent, requestedSelection.chatId, requestedSelection.title)
+        }
 
-      clearPendingSelection(selectedAgent)
-      if (requestedSelection?.mode === 'none') {
-        settleChatMessagesLoading(selectionIntentRevision)
-        return
-      }
-      if (requestedSelection?.mode === 'latest') {
-        const latest = merged[0]
-        if (latest) {
-          autoSelectedChatIdRef.current = latest.id
-          await switchForEffect(latest.id)
+        clearServedPendingSelection()
+        if (requestedSelection?.mode === 'none') {
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
+        if (requestedSelection?.mode === 'latest') {
+          const latest = merged[0]
+          if (latest) {
+            autoSelectedChatIdRef.current = latest.id
+            await switchForEffect(latest.id)
+          }
+          settleChatMessagesLoading(selectionIntentRevision)
+          return
+        }
+        if (requestedSelection?.mode === 'specific') {
+          autoSelectedChatIdRef.current = null
+          // Server-only chats may not appear in the local index or first server
+          // catalog page yet. `switchToChat` already owns the cache-first →
+          // server-hydrate path, so open the requested id directly.
+          await switchForEffect(requestedSelection.chatId)
+          return
+        }
+        if (isChatRoute) {
+          const latest = merged[0]
+          if (latest) {
+            autoSelectedChatIdRef.current = latest.id
+            await switchForEffect(latest.id)
+          }
         }
         settleChatMessagesLoading(selectionIntentRevision)
-        return
+        // List failures are normalized by loadChatList; switch failures are reported
+        // by their request. This continuation observes rejection without a second owner.
+      } finally {
+        // The list's cooldown auto-select judges the selection made above, so
+        // it waits for this point. A cleaned-up effect has no say any more.
+        if (!cancelled) result?.releaseFacade()
       }
-      if (requestedSelection?.mode === 'specific') {
-        autoSelectedChatIdRef.current = null
-        // Server-only chats may not appear in the local index or first server
-        // catalog page yet. `switchToChat` already owns the cache-first →
-        // server-hydrate path, so open the requested id directly.
-        await switchForEffect(requestedSelection.chatId)
-        return
-      }
-      if (isChatRoute) {
-        const latest = merged[0]
-        if (latest) {
-          autoSelectedChatIdRef.current = latest.id
-          await switchForEffect(latest.id)
-        }
-      }
-      settleChatMessagesLoading(selectionIntentRevision)
-      // List failures are normalized by loadChatList; switch failures are reported
-      // by their request. This continuation observes rejection without a second owner.
     })().catch(() => undefined)
 
     return () => {
@@ -2529,7 +2530,16 @@ export function useAgentChatController({
       if (!mayHydrate()) return staleResult(rendered)
       chatMessagesRef.current = rendered
       setChatMessages(rendered)
-      const meta = await chatStore.createChat(agentRef, chatId)
+      // The index entry starts with the catalog's title and the session's real
+      // activity, never the moment it was opened here: a merge takes the max of
+      // local and server activity, so an old session would otherwise sit at the
+      // top for good. Only a first hydration writes these (an existing entry is
+      // returned untouched).
+      const catalogEntry = catalogEntryFor(agentRef, chatId)
+      const meta = await chatStore.createChat(agentRef, chatId, {
+        ...(catalogEntry.title ? { title: catalogEntry.title } : {}),
+        updatedAt: hydratedActivityAt(catalogEntry.serverActivityAt, resp.turns),
+      })
       if (!mayHydrate()) return staleResult(rendered)
       // A send that ended during that await may have withdrawn its turn after
       // `rendered` was computed: filter again so neither the store, the loaded
@@ -2554,9 +2564,8 @@ export function useAgentChatController({
       // a client-derived title would only (a) diverge from the server's own
       // auto-title and (b) linger as a stale case-D fallback. On the next catalog
       // load the §2.2 merge shows the server title when the host reports one.
-      // The index holds the server's title when one was reported
-      // (`ChatStore.upsertServerSessions`), so the first user turn names the
-      // chat only while it has no title yet.
+      // The index entry starts with the catalog's title when a feed lists the
+      // session, so the first user turn names the chat only while it has none.
       let title = meta.title
       if (
         title === 'New Chat' &&
@@ -2567,12 +2576,12 @@ export function useAgentChatController({
         const hydratedTitle = truncateTitle(firstUserInput)
         if (hydratedTitle) {
           title = hydratedTitle
-          applyLatestTitle(agentRef, chatId, hydratedTitle)
+          applyEntryTitle(agentRef, chatId, hydratedTitle)
         }
       }
       // S4: upsert into the sidebar. A chat opened via a notification for the
       // already-selected agent may not be in chatList yet; a bare `.map` drops it.
-      upsertHydratedEntry(meta, title)
+      upsertHydratedEntry(agentRef, meta, title)
       return { rendered, replaced: true, cached: localMessages, stale: false }
     },
     [
@@ -2582,8 +2591,9 @@ export function useAgentChatController({
       chatStore.loadMessages,
       chatStore.createChat,
       chatStore.replaceMessages,
-      applyLatestTitle,
+      applyEntryTitle,
       upsertHydratedEntry,
+      catalogEntryFor,
     ]
   )
 
@@ -2793,7 +2803,6 @@ export function useAgentChatController({
           setAgentSending(false)
         }
         if (view.selectedAgent === agentRef) {
-          chatStore.clearCachedRemoteData()
           clearList()
           resetComposerAttachments()
           activeChatVisibilityRef.current = { ...view, selectedAgent: null, activeChatId: null }
@@ -2812,7 +2821,6 @@ export function useAgentChatController({
       fsm,
       transcriptMemo,
       hideAgent,
-      chatStore.clearCachedRemoteData,
       clearList,
       resetComposerAttachments,
       cancelOlderMessagesLoad,
@@ -3440,10 +3448,14 @@ export function useAgentChatController({
               : 'failed',
         chatVisible,
       })
+      // The catalog lists a task's activity once its outbox publishes, so the
+      // feeds that show this chat reload without waiting for their cooldown.
+      noteOwnTerminal(agentRef)
       tracker.ack(key)
     },
     [
       appendAssistantMessage,
+      noteOwnTerminal,
       maybeStopAgentActivityStream,
       dispatchSession,
       tracker,
@@ -3807,13 +3819,12 @@ export function useAgentChatController({
         const wasSendChatVisible = sendChatIsVisible()
         try {
           const chatId = crypto.randomUUID()
-          const meta = await chatStore.createChat(sendAgent, chatId)
+          const meta = await chatStore.createChat(sendAgent, chatId, { origin: 'local' })
           sendChatId = chatId
           if (!sendStillAuthorized()) {
             releaseSendSetup()
             return
           }
-          chatStore.clearCachedRemoteData()
           autoCreatedMeta = meta
           appendNewEntry(sendAgent, meta)
           // R2 new-chat composer: a per-session model picked BEFORE this chat
@@ -4194,7 +4205,6 @@ export function useAgentChatController({
         }
         // A successful send creates or updates the durable server session. Do not
         // let the short-lived sidebar cache hide that new catalog state.
-        chatStore.clearCachedRemoteData()
         if (!sendStillAuthorized()) return
         const responseRecord = response as Record<string, unknown>
         const ackOk = !responseRecord.error && responseRecord.success !== false
@@ -4942,7 +4952,7 @@ export function useAgentChatController({
       ) {
         clearPendingSelection(agentName)
         if (options.title) {
-          upsertProvisionalEntry(chatId!, options.title, options.isRemote === true)
+          upsertProvisionalEntry(agentName, chatId!, options.title)
         }
         void switchToChat(agentName, chatId!, {
           onCurrentError: error => {
@@ -4989,7 +4999,7 @@ export function useAgentChatController({
       cancelOlderMessagesLoad()
       loadedLocalMessageCountRef.current = 0
       if (options.title) {
-        upsertProvisionalEntry(chatId!, options.title, options.isRemote === true)
+        upsertProvisionalEntry(agentName, chatId!, options.title)
       }
     },
     [
@@ -5054,7 +5064,6 @@ export function useAgentChatController({
     activeChatId,
     chatList,
     chatListLoading,
-    chatListMoreLoading,
     chatListHasMoreRemoteSessions,
     latestChatSessions,
     latestChatSessionsLoading,
@@ -5099,7 +5108,6 @@ export function useAgentChatController({
     handleDeleteChatForAgent,
     handleSelectChat,
     handleLoadOlderMessages,
-    loadMoreChatSessions,
     handleSendAgentMessage,
     handleRetryFailedAgentSend,
     handleRetryActiveChatWake,

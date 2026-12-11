@@ -1,44 +1,43 @@
 // @vitest-environment jsdom
 /**
  * #1091 A21 — a catalog page requested before a user rename settled must not
- * write the title it carries over the rename, on disk or in the sidebar.
+ * show the title it carries over the rename, in the sidebar or the Latest
+ * list; the catalog never writes titles to disk.
  *
- * The index, rename and reconcile IPCs run on a real `ChatStore` in a temp dir,
- * so the per-agent `serializeIndex` queue and the index file are the
- * production ones. The "server" is one mutable title: a successful PATCH
- * updates it and `listSessions` reads it when the request is sent, so an old
- * title can only arrive through a page requested earlier (in flight or cached).
+ * The index and rename IPCs run on a real `ChatStore` in a temp dir, so the
+ * per-agent `serializeIndex` queue and the index file are the production ones.
+ * The "server" is one mutable title in the fake session catalog: a successful
+ * PATCH updates it and a catalog page is answered with the title of the moment
+ * it was requested, so an old title can only arrive through a page requested
+ * earlier.
  *
  * Every test ends with a positive control: a page requested after the rename
- * settled, carrying another device's title, is written and shown.
+ * settled, carrying another device's title, is shown.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import { mkdtempSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import { ChatStore } from '../../../../../src/chatStore'
+import type { CatalogSessionsQuery } from '../../../../../src/types'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const AGENT = 'agent-x'
-const NOW = '2026-09-12T00:00:00.000Z'
-const CATALOG_TTL_MS = 5_000
+const NOW = Date.parse('2026-09-12T00:00:00.000Z')
 
-type ReconcileCall = { agentRef: string; titles: Record<string, string | undefined> }
 type View = ReturnType<typeof renderController>
 
 let clerum: MockClerum
 let dir: string
 let store: ChatStore
 let serverTitle: string
-let reconcileCalls: ReconcileCall[]
-let reconcileWrites: Promise<unknown>[]
 let renameIpcTitles: string[]
 let patchTitles: string[]
-let clockOffset: number
 let agentListVariant: number
 /** Per-title hooks into the local rename IPC: wait for a gate, then write or fail. */
 let renameIpcBehaviour: Map<string, { gate?: Promise<void>; fail?: boolean }>
@@ -69,36 +68,24 @@ function wireStore(c: MockClerum, s: ChatStore) {
     if (behaviour?.gate) await behaviour.gate
     return write
   })
-  c.chat.reconcileServerSessions.mockImplementation(
-    (agentRef: string, sessions: Array<{ chatId: string; title?: string }>) => {
-      const write = s.upsertServerSessions(agentRef, sessions)
-      reconcileCalls.push({
-        agentRef,
-        titles: Object.fromEntries(sessions.map(x => [x.chatId, x.title])),
-      })
-      reconcileWrites.push(write)
-      return write
-    }
-  )
-}
-
-function snapshotPage() {
-  return {
-    items: [{ agent: AGENT, chatId: 'c1', turnCount: 1, lastActivityAt: NOW, title: serverTitle }],
-  }
-}
-
-/** listSessions reads the server title when called and answers when `gate` opens. */
-function serveGated(gate: Promise<void>) {
-  clerum.rpc.listSessions.mockImplementation(async () => {
-    const page = snapshotPage()
-    await gate
-    return page
+  // The catalog holds the server title of the moment a page is requested.
+  c.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) => {
+    c.catalogServer.setRows([dbRow(AGENT, 'c1', NOW, { title: serverTitle })])
+    return c.catalogServer.listSessions(query)
   })
 }
 
-function serveImmediately() {
-  clerum.rpc.listSessions.mockImplementation(async () => snapshotPage())
+/** Holds the catalog's answers; each held page is answered as it was requested. */
+function holdCatalog() {
+  clerum.catalogServer.holdCalls(true)
+  const sent = clerum.catalogServer.calls.length
+  return {
+    requested: () => clerum.catalogServer.calls.length > sent,
+    release: () => {
+      clerum.catalogServer.holdCalls(false)
+      for (const call of clerum.catalogServer.pending()) call.releaseAsSent()
+    },
+  }
 }
 
 /** The PATCH answers when `gate` opens; a success updates the server title. */
@@ -113,12 +100,7 @@ function gatePatch(gate: Promise<void>) {
   )
 }
 
-function agentCalls(fromIndex = 0): ReconcileCall[] {
-  return reconcileCalls.slice(fromIndex).filter(call => call.agentRef === AGENT)
-}
-
 async function diskTitleAfterRestart(): Promise<string | undefined> {
-  await Promise.all(reconcileWrites.map(write => write.catch(() => undefined)))
   // A new ChatStore on the same directory is an app restart.
   const restarted = new ChatStore(dir)
   return (await restarted.getIndex(AGENT)).chats.find(c => c.id === 'c1')?.title
@@ -134,7 +116,7 @@ function latestTitle(view: View): string | undefined {
   )?.title
 }
 
-/** Re-runs the cross-Host publication, which requests one page per Host. */
+/** A change of the access list forces a head of every mounted feed. */
 async function pollCatalog(view: View) {
   agentListVariant += 1
   const agentNames = [AGENT, ...Array.from({ length: agentListVariant }, (_, i) => `agent-y${i}`)]
@@ -143,27 +125,25 @@ async function pollCatalog(view: View) {
   })
 }
 
-function expireCatalogCache() {
-  clockOffset += CATALOG_TTL_MS + 1_000
+/** Lets every answered catalog page publish. */
+async function settlePages() {
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  })
 }
 
-/** Positive control: another device's rename, requested after settle, is accepted. */
+/** Positive control: another device's rename, requested after settle, is shown. */
 async function expectFreshPageAccepted(view: View) {
   serverTitle = 'other-device'
-  expireCatalogCache()
-  serveImmediately()
-  const before = reconcileCalls.length
   await pollCatalog(view)
-  await waitFor(() =>
-    expect(agentCalls(before).some(call => call.titles.c1 === 'other-device')).toBe(true)
-  )
   await waitFor(() => expect(latestTitle(view)).toBe('other-device'))
-  expect(await diskTitleAfterRestart()).toBe('other-device')
+  await waitFor(() => expect(sidebarTitle(view)).toBe('other-device'))
 }
 
 async function mountWithOldTitle(): Promise<View> {
   const view = renderController({ selectedAgent: AGENT, agentNames: [AGENT] })
   await waitFor(() => expect(sidebarTitle(view)).toBe('old'))
+  await waitFor(() => expect(latestTitle(view)).toBe('old'))
   return view
 }
 
@@ -174,47 +154,26 @@ beforeEach(async () => {
   await store.createChat(AGENT, 'c1')
   await store.renameChat(AGENT, 'c1', 'old')
   serverTitle = 'old'
-  reconcileCalls = []
-  reconcileWrites = []
   renameIpcTitles = []
   patchTitles = []
   renameIpcBehaviour = new Map()
-  clockOffset = 0
   agentListVariant = 0
-  const realNow = Date.now.bind(Date)
-  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + clockOffset)
   gatePatch(Promise.resolve())
   wireStore(clerum, store)
 })
 
 afterEach(async () => {
   cleanup()
-  // A catalog read scheduled after first paint (`scheduleAfterFirstPaint`,
-  // two animation frames) survives unmount. Let it reach this test's bridge
-  // before the next test installs its own: otherwise it hits the next mock's
-  // empty default, and the module-level catalog cache serves that empty page to
-  // the next mount.
-  await new Promise<void>(resolve =>
-    requestAnimationFrame(() => requestAnimationFrame(() => resolve()))
-  )
   vi.restoreAllMocks()
   uninstallMockClerum()
 })
 
 describe('a page requested before the rename and delivered after it settled', () => {
   async function renameWhilePageInFlight(): Promise<View> {
-    const pageGate = deferred()
-    let sourceCalls = 0
-    clerum.rpc.listSessions.mockImplementation(async () => {
-      sourceCalls += 1
-      const page = snapshotPage()
-      await pageGate.promise
-      return page
-    })
-    const view = renderController({ selectedAgent: AGENT, agentNames: [AGENT] })
-    await waitFor(() => expect(sourceCalls).toBeGreaterThan(0))
-    await waitFor(() => expect(sidebarTitle(view)).toBe('old'))
-    expect(agentCalls()).toHaveLength(0)
+    const view = await mountWithOldTitle()
+    const page = holdCatalog()
+    await pollCatalog(view)
+    await waitFor(() => expect(page.requested()).toBe(true))
 
     await act(async () => {
       await view.result.current.handleRenameChatForAgent(AGENT, 'c1', 'new')
@@ -225,13 +184,11 @@ describe('a page requested before the rename and delivered after it settled', ()
     expect(await diskTitleAfterRestart()).toBe('new')
 
     await act(async () => {
-      pageGate.resolve()
+      page.release()
     })
-    // Witness: the old page was processed and reached the store without a title.
-    await waitFor(() => expect(agentCalls().length).toBeGreaterThan(0))
-    expect(agentCalls().every(call => 'c1' in call.titles && call.titles.c1 === undefined)).toBe(
-      true
-    )
+    // Witness: the old page carried the old title and was published.
+    expect(clerum.catalogServer.pending()).toHaveLength(0)
+    await settlePages()
     return view
   }
 
@@ -250,35 +207,6 @@ describe('a page requested before the rename and delivered after it settled', ()
   })
 })
 
-describe('a page served from the catalog cache after the rename', () => {
-  it('T2: is not written over the rename', async () => {
-    const sourceTitles: string[] = []
-    clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
-      if (hostRef === AGENT) sourceTitles.push(serverTitle)
-      return snapshotPage()
-    })
-    const view = await mountWithOldTitle()
-    await waitFor(() => expect(agentCalls().some(call => call.titles.c1 === 'old')).toBe(true))
-
-    await act(async () => {
-      await view.result.current.handleRenameChatForAgent(AGENT, 'c1', 'new')
-    })
-    expect(serverTitle).toBe('new')
-    const before = reconcileCalls.length
-
-    await pollCatalog(view)
-    // Witness: the poll was answered from the cache (no new fetch for this Host)
-    // and its page reached the store without a title.
-    await waitFor(() => expect(agentCalls(before).length).toBeGreaterThan(0))
-    expect(sourceTitles).toEqual(['old'])
-    expect(agentCalls(before).every(call => call.titles.c1 === undefined)).toBe(true)
-    expect(await diskTitleAfterRestart()).toBe('new')
-    expect(latestTitle(view)).toBe('new')
-
-    await expectFreshPageAccepted(view)
-  })
-})
-
 describe('a page processed while the local rename write is in flight', () => {
   async function renameDuringLocalWrite(patch: 'ok' | 'fail'): Promise<View> {
     const localReply = deferred()
@@ -289,9 +217,10 @@ describe('a page processed while the local rename write is in flight', () => {
         throw new Error('fetch failed')
       })
     }
-    const pageGate = deferred()
-    serveGated(pageGate.promise)
     const view = await mountWithOldTitle()
+    const page = holdCatalog()
+    await pollCatalog(view)
+    await waitFor(() => expect(page.requested()).toBe(true))
 
     let renaming: Promise<void> | undefined
     await act(async () => {
@@ -302,10 +231,9 @@ describe('a page processed while the local rename write is in flight', () => {
     expect(patchTitles).toEqual([])
 
     await act(async () => {
-      pageGate.resolve()
+      page.release()
     })
-    await waitFor(() => expect(agentCalls().length).toBeGreaterThan(0))
-    expect(agentCalls().every(call => call.titles.c1 === undefined)).toBe(true)
+    await settlePages()
 
     await act(async () => {
       localReply.resolve()
@@ -333,10 +261,8 @@ describe('a page processed while the local rename write is in flight', () => {
     cleanup()
     uninstallMockClerum()
     clerum = installMockClerum()
-    reconcileCalls = []
-    reconcileWrites = []
     wireStore(clerum, new ChatStore(dir))
-    clerum.rpc.listSessions.mockRejectedValue(new Error('fetch failed'))
+    clerum.catalog.listSessions.mockRejectedValue(new Error('fetch failed'))
     const after = renderController({ selectedAgent: AGENT, agentNames: [AGENT] })
     await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
     await waitFor(() => expect(sidebarTitle(after)).toBeDefined())
@@ -348,9 +274,7 @@ describe('a page requested while the PATCH is pending', () => {
   it.each(['before', 'after'] as const)(
     'T5: delivered %s the 200 — not written over the rename',
     async order => {
-      serveImmediately()
       const view = await mountWithOldTitle()
-      await waitFor(() => expect(agentCalls().some(call => call.titles.c1 === 'old')).toBe(true))
 
       const patch = deferred()
       gatePatch(patch.promise)
@@ -360,26 +284,17 @@ describe('a page requested while the PATCH is pending', () => {
       })
       await waitFor(() => expect(patchTitles).toEqual(['new']))
 
-      expireCatalogCache()
-      const pageGate = deferred()
-      let pageRequested = false
-      clerum.rpc.listSessions.mockImplementation(async (hostRef: string) => {
-        const page = snapshotPage()
-        if (hostRef === AGENT) pageRequested = true
-        await pageGate.promise
-        return page
-      })
-      const before = reconcileCalls.length
+      const page = holdCatalog()
       await pollCatalog(view)
       // Witness: the page was requested while the PATCH was pending.
-      await waitFor(() => expect(pageRequested).toBe(true))
+      await waitFor(() => expect(page.requested()).toBe(true))
       expect(serverTitle).toBe('old')
 
       const deliverPage = async () => {
         await act(async () => {
-          pageGate.resolve()
+          page.release()
         })
-        await waitFor(() => expect(agentCalls(before).length).toBeGreaterThan(0))
+        await settlePages()
       }
       const answerPatch = async () => {
         await act(async () => {
@@ -396,8 +311,8 @@ describe('a page requested while the PATCH is pending', () => {
         await deliverPage()
       }
 
-      expect(agentCalls(before).every(call => call.titles.c1 === undefined)).toBe(true)
       expect(latestTitle(view)).toBe('new')
+      expect(sidebarTitle(view)).toBe('new')
       expect(await diskTitleAfterRestart()).toBe('new')
       await expectFreshPageAccepted(view)
     }
@@ -406,7 +321,6 @@ describe('a page requested while the PATCH is pending', () => {
 
 describe('re-renames', () => {
   it('T6a: a superseded rename never sends its PATCH', async () => {
-    serveImmediately()
     const view = await mountWithOldTitle()
     const firstReply = deferred()
     renameIpcBehaviour.set('first', { gate: firstReply.promise })
@@ -434,7 +348,6 @@ describe('re-renames', () => {
   })
 
   it('T6b: a failed local write hands the key back to the pending rename it replaced', async () => {
-    serveImmediately()
     const view = await mountWithOldTitle()
     const firstPatch = deferred()
     gatePatch(firstPatch.promise)
@@ -456,13 +369,12 @@ describe('re-renames', () => {
 
     // The first PATCH is still pending: a page requested now carries the old
     // server title and must still be refused.
-    expireCatalogCache()
-    serveImmediately()
-    const before = reconcileCalls.length
+    const sent = clerum.catalogServer.calls.length
     await pollCatalog(view)
-    await waitFor(() => expect(agentCalls(before).length).toBeGreaterThan(0))
+    await waitFor(() => expect(clerum.catalogServer.calls.length).toBeGreaterThan(sent))
+    await settlePages()
     expect(serverTitle).toBe('old')
-    expect(agentCalls(before).every(call => call.titles.c1 === undefined)).toBe(true)
+    expect(latestTitle(view)).toBe('first')
     expect(await diskTitleAfterRestart()).toBe('first')
 
     await act(async () => {
@@ -475,7 +387,6 @@ describe('re-renames', () => {
   })
 
   it('T6c: a failed local write after the replaced rename settled leaves no pending rename', async () => {
-    serveImmediately()
     const view = await mountWithOldTitle()
     const firstPatch = deferred()
     gatePatch(firstPatch.promise)
@@ -514,7 +425,6 @@ describe('re-renames', () => {
   })
 
   it('T6d: two overlapping failed local writes leave no stuck pending rename', async () => {
-    serveImmediately()
     const view = await mountWithOldTitle()
     const firstPatch = deferred()
     gatePatch(firstPatch.promise)

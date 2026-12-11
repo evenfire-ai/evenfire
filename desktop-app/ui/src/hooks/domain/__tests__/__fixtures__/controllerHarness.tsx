@@ -1,9 +1,9 @@
-import { type ReactNode, StrictMode, Suspense, useLayoutEffect } from 'react'
-import { vi } from 'vitest'
+import { type ReactNode, useLayoutEffect } from 'react'
+import { expect, vi } from 'vitest'
 import { AgentTaskTrackerProvider } from '@contexts/AgentTaskTrackerContext'
 import type { TaskTracker } from '@contexts/AgentTaskTrackerContext'
 import { useAgentTaskTracker } from '@contexts/AgentTaskTrackerContext'
-import { act, renderHook } from '@testing-library/react'
+import { act, renderHook, waitFor } from '@testing-library/react'
 import type { HostAuthorityHoldKind } from '../../../../lib/hostAuthorityStore'
 import type { Tone } from '../../../../uiTypes'
 import { useAgentChatController } from '../../useAgentChatController'
@@ -43,14 +43,12 @@ export interface RenderControllerResult {
 }
 
 export interface RenderControllerOptions {
-  /** Mount under React.StrictMode for updater replay assertions. */
-  strictMode?: boolean
-  /** Catch a test's intentional render suspension without replacing the hook. */
-  suspenseBoundary?: boolean
   /** Observe committed controller state before its passive effects synchronize refs. */
   onLayoutCommit?: (controller: ReturnType<typeof useAgentChatController>) => void
   /** Called with the controller's return value on every render, for frame-level assertions. */
   onRender?: (controller: ReturnType<typeof useAgentChatController>) => void
+  /** Mount under StrictMode: effects run, clean up and run again on mount. */
+  reactStrictMode?: boolean
 }
 
 /**
@@ -135,15 +133,10 @@ export function renderController(
     },
     {
       initialProps: params,
-      wrapper: ({ children }: { children: ReactNode }) => {
-        const content = options.suspenseBoundary ? (
-          <Suspense fallback={null}>{children}</Suspense>
-        ) : (
-          children
-        )
-        const provider = <AgentTaskTrackerProvider>{content}</AgentTaskTrackerProvider>
-        return options.strictMode ? <StrictMode>{provider}</StrictMode> : provider
-      },
+      reactStrictMode: options.reactStrictMode,
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
+      ),
     }
   )
 
@@ -170,4 +163,21 @@ export function renderController(
     },
     spies,
   }
+}
+
+/**
+ * Waits until every local index read the controller started has settled and
+ * its continuation ran: the list shows its local paint. Before menu data is
+ * loaded no catalog head leaves, so `chatListLoading` stays true for an agent
+ * with no local chats and cannot serve as this signal.
+ */
+export async function waitForLocalIndexRead(): Promise<void> {
+  const getIndex = (window.clerum.chat.getIndex as unknown as ReturnType<typeof vi.fn>).mock
+  await waitFor(() => {
+    expect(getIndex.calls.length).toBeGreaterThan(0)
+    expect(getIndex.settledResults.every(result => result.type !== 'incomplete')).toBe(true)
+  })
+  await act(async () => {
+    await new Promise(resolve => setTimeout(resolve, 0))
+  })
 }

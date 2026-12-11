@@ -9,6 +9,7 @@ import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { act, waitFor } from '@testing-library/react'
 import { buildSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { CATALOG_USER_ID, dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { nextCatalogSequence } from '../../useChatStore'
 import { seedCatalogSnapshots } from '../sessionFsm'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
@@ -105,8 +106,10 @@ it('skips a followed chat once a page of its task lands, but not a live approval
       taskId: 'task-b',
       approval: { requestId: 'req-b', displayName: 'shell.exec' },
     })
-    // Both chats stay quiet past the outbox grace before the page lands.
-    seedCatalogSnapshots(fsm, items, { issueSeq: 1, issuedAt })
+    // Both chats stay quiet past the outbox grace before the page lands. The
+    // page is requested now: the list raised the sequence floor when it
+    // entered the scope, so an older one would not seed anything.
+    seedCatalogSnapshots(fsm, items, { issueSeq: nextCatalogSequence(), issuedAt })
   })
   expect(fsm.getState(followed)?.source).toBe('catalog')
   expect(fsm.getState(approving)?.source).not.toBe('catalog')

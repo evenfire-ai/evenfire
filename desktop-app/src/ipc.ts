@@ -21,6 +21,7 @@ import {
   isValidHostRef,
 } from '@clerum/session-catalog-contract'
 import { AppService } from './appService.js'
+import { sanitizeChatCreateOptions } from './chatCreateOptions.js'
 import { runChatGetIndex } from './chatGetIndexHandler.js'
 import {
   getChatStoreBindingGeneration,
@@ -2151,13 +2152,17 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     return requireChatStore().listChats(agentRef)
   })
 
-  ipcMain.handle('chat:create', async (event, payload: { agentRef: string; chatId: string }) => {
-    assertTrustedSender(event)
-    const agentRef = sanitizeString(payload?.agentRef)
-    const chatId = sanitizeString(payload?.chatId)
-    if (!agentRef || !chatId) throw new Error('agentRef and chatId are required')
-    return requireChatStore().createChat(agentRef, chatId)
-  })
+  ipcMain.handle(
+    'chat:create',
+    async (event, payload: { agentRef: string; chatId: string; options?: unknown }) => {
+      assertTrustedSender(event)
+      const agentRef = sanitizeString(payload?.agentRef)
+      const chatId = sanitizeString(payload?.chatId)
+      if (!agentRef || !chatId) throw new Error('agentRef and chatId are required')
+      const options = sanitizeChatCreateOptions(payload?.options)
+      return requireChatStore().createChat(agentRef, chatId, options)
+    }
+  )
 
   ipcMain.handle(
     'chat:rename',
@@ -2391,33 +2396,6 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
     }
   )
 
-  ipcMain.handle(
-    'chat:reconcileSessions',
-    async (
-      event,
-      payload: {
-        agentRef: string
-        sessions?: Array<{ chatId?: unknown; lastActivityAt?: unknown; title?: unknown }>
-      }
-    ) => {
-      assertTrustedSender(event)
-      const agentRef = sanitizeString(payload?.agentRef)
-      if (!agentRef) throw new Error('agentRef is required')
-      const sessions = Array.isArray(payload?.sessions)
-        ? payload.sessions
-            .map(session => ({
-              chatId: sanitizeString(session?.chatId),
-              lastActivityAt:
-                typeof session?.lastActivityAt === 'string' ? session.lastActivityAt : undefined,
-              title:
-                typeof session?.title === 'string' ? session.title.trim() || undefined : undefined,
-            }))
-            .filter(session => Boolean(session.chatId))
-        : []
-      return requireChatStore().upsertServerSessions(agentRef, sessions)
-    }
-  )
-
   ipcMain.handle('chat:getIndex', async (event, payload: { agentRef: string }) => {
     assertTrustedSender(event)
     const agentRef = sanitizeString(payload?.agentRef)
@@ -2457,13 +2435,6 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
       await requireChatStore().ackTombstones(scope, sanitizeTombstoneAcks(payload?.acks))
     }
   )
-
-  ipcMain.handle('chat:dismissOnboarding', async (event, payload: { agentRef: string }) => {
-    assertTrustedSender(event)
-    const agentRef = sanitizeString(payload?.agentRef)
-    if (!agentRef) throw new Error('agentRef is required')
-    await requireChatStore().setOnboardingDismissed(agentRef, true)
-  })
 
   // ─── Workflow triggers ───
 

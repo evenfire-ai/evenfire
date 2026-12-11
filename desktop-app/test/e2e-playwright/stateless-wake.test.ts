@@ -1,9 +1,10 @@
 /// <reference path="../../src/renderer.d.ts" />
-// Desktop catalog-time wake and recovery UX for a suspended stateless host.
+// Desktop wake-on-selection and recovery UX for a suspended stateless host.
 //
 // This spec is the final Playwright phase of scripts/e2e/e2e-stateless-suspend-wake.sh.
 // It drives the real Desktop app through the existing authenticated route and
-// verifies the catalog-time wake, conversation continuity, branch-aware wake/retry
+// verifies that the session list leaves the host asleep, the wake on selection,
+// conversation continuity, branch-aware wake/retry
 // handling, and composer recovery. The bash phase owns the Kubernetes
 // suspended-host precondition before Electron starts; this spec must run through
 // that combined gate rather than being reported as a standalone cold-start test.
@@ -21,7 +22,7 @@
 // the host lists in `rpc.listSessions`. This renderer does not keep cached
 // sessions visible during a catalog refresh, so no scenario asserts it; that
 // behaviour is tracked by #827 (with #1109).
-import { type ElectronApplication, type Page, test as base } from '@playwright/test'
+import { type ElectronApplication, type Page, type TestInfo, test as base } from '@playwright/test'
 import { expect, launchFreshElectron, loginAs } from './fixtures.js'
 import { agentDisplayName } from './helpers/agentIdentity.js'
 import { startAgentChatFromFleet } from './helpers/agentNavigation.js'
@@ -44,6 +45,8 @@ const test = base.extend<{ dialogs: string[] }, { sharedApp: ElectronApplication
     async ({}, use) => {
       const app = await launchFreshElectron()
       try {
+        // Before the login, so the boot's own calls are recorded too.
+        await recordHostIpc(app)
         await use(app)
       } finally {
         await app.close()
@@ -112,9 +115,14 @@ const WAKE_VISIBLE_TIMEOUT = 270_000
 // test.setTimeout, giving a precise failure rather than a blanket timeout.
 const TURN_TIMEOUT = 120_000
 const CATALOG_WAKE_TIMEOUT = 90_000
-// Scenario 4 re-suspends the host in-spec before its cold burst: Scenario 0's
-// catalog wake consumes the bash gate's one-shot suspended precondition, so
-// the cold contract needs a fresh replicas-0 state. A FIXED bounded idle at the
+// Scenario 0 samples the wake-free status probe for this long while only the
+// session list is shown: a host the list woke would answer within it.
+const SCENARIO0_ASLEEP_WINDOW_MS = 60_000
+const SCENARIO0_SAMPLE_INTERVAL_MS = 5_000
+// Scenario 4 re-suspends the host in-spec before its cold burst: Scenario 0
+// ends by selecting a chat of the agent, which wakes it and consumes the bash
+// gate's one-shot suspended precondition, so the cold contract needs a fresh
+// replicas-0 state. A FIXED bounded idle at the
 // ceiling (no early probe — a probe is itself a wake that would burn the cold
 // state) lets the aggressive HCC test cadences (idle floor 1m + drain + poll,
 // set by the bash gate) scale the host to 0. Deterministic over fast, per the
@@ -159,9 +167,10 @@ async function openStatelessAgent(appPage: import('@playwright/test').Page): Pro
 
 // The bash phase establishes the FIRST suspended-host precondition before
 // Electron starts: E2E_STATELESS_SUSPENDED is set only after the enclosing bash
-// gate has proved state=suspended, replicas=0, and no running host pod. Scenario
-// 0's catalog read then legitimately WAKES the host (the session list is read
-// with a wake-eligible scope), consuming that one-shot cold state. Scenario 4 therefore re-establishes a
+// gate has proved state=suspended, replicas=0, and no running host pod. The
+// session list comes from the session catalog and does not wake any host;
+// Scenario 0 ends by selecting a chat of the agent, which legitimately WAKES the
+// host and consumes that one-shot cold state. Scenario 4 therefore re-establishes a
 // fresh replicas-0 state in-spec with a deliberate FIXED bounded idle (see
 // SCENARIO4_IDLE_RESUSPEND_MS) — mirroring the real user journey (idle → the host
 // suspends under the aggressive HCC test cadences → the user returns and bursts).
@@ -169,7 +178,7 @@ async function openStatelessAgent(appPage: import('@playwright/test').Page): Pro
 // (probeStatelessWake → 202 'wake-requested', control-api Postgres-backed) is the
 // authoritative replicas-0 proof, not a K8s read. resolveWakeOutcome still drives the
 // message retry/response verification in Scenario 4 and Scenario 5, but is no longer
-// the mode oracle. Desktop proves the catalog-time wake before the user selects the agent.
+// the mode oracle. Desktop wakes the host when the user selects one of its chats.
 function requireSuspendPrecondition(): void {
   if (process.env.E2E_STATELESS_SUSPENDED !== '1') {
     throw new Error(
@@ -178,6 +187,83 @@ function requireSuspendPrecondition(): void {
         'Refusing to run a journey that would race the idle floor and silently take a warm path.'
     )
   }
+}
+
+type HostIpcCall = { channel: string; hostRef: string; at: number }
+
+// The renderer bridge is frozen by the context bridge, so the calls that reach
+// a host are recorded in main: the handlers of the two host channels the old
+// session list used are wrapped where Electron keeps them.
+const RECORDED_HOST_CHANNELS = ['rpc:listSessions', 'rpc:wakeHost'] as const
+
+async function recordHostIpc(app: ElectronApplication): Promise<void> {
+  await app.evaluate(({ ipcMain }, channels) => {
+    const handlers = (
+      ipcMain as unknown as {
+        _invokeHandlers?: Map<string, (event: unknown, ...args: unknown[]) => unknown>
+      }
+    )._invokeHandlers
+    if (!handlers) throw new Error('[stateless-wake] ipcMain handlers are not reachable')
+    const calls: Array<{ channel: string; hostRef: string; at: number }> = []
+    ;(globalThis as { __hostIpcCalls?: typeof calls }).__hostIpcCalls = calls
+    for (const channel of channels) {
+      const handler = handlers.get(channel)
+      if (!handler) throw new Error(`[stateless-wake] no handler for ${channel}`)
+      handlers.set(channel, (event, ...args) => {
+        const first = args[0]
+        const hostRef =
+          typeof first === 'string'
+            ? first
+            : String((first as { hostRef?: unknown } | undefined)?.hostRef ?? '')
+        calls.push({ channel, hostRef, at: Date.now() })
+        return handler(event, ...args)
+      })
+    }
+  }, RECORDED_HOST_CHANNELS)
+}
+
+async function hostIpcCalls(app: ElectronApplication): Promise<HostIpcCall[]> {
+  return app.evaluate(() => {
+    const calls = (globalThis as { __hostIpcCalls?: HostIpcCall[] }).__hostIpcCalls
+    // A missing recorder must not read as "no host was called".
+    if (!calls) throw new Error('[stateless-wake] the host-call recorder is not installed')
+    return calls.slice()
+  })
+}
+
+/** The agent of the active row of the session list, if any. */
+async function activeSessionAgent(appPage: Page): Promise<string | null> {
+  return appPage
+    .locator('.nav-latest-session.active')
+    .first()
+    .getAttribute('data-agent-ref', { timeout: 1_000 })
+    .catch(() => null)
+}
+
+/**
+ * Every agent whose chat the boot auto-select opened, once the selection held
+ * still for three samples. The list must be on screen first: the bash phase's
+ * turns leave sessions in the catalog, so an empty list means the scenario would
+ * watch a host sleep with nothing shown that could wake it.
+ */
+async function settledBootSelection(appPage: Page): Promise<Set<string>> {
+  const opened = new Set<string>()
+  await expect(
+    appPage.getByTestId('latest-session-row').first(),
+    '[stateless-wake] The session list must show the catalog sessions the bash phase created ' +
+      'before Scenario 0 can claim that showing it leaves the host asleep.'
+  ).toBeVisible({ timeout: 30_000 })
+  let previous = await activeSessionAgent(appPage)
+  if (previous) opened.add(previous)
+  let stable = 0
+  for (let sample = 0; sample < 30 && stable < 3; sample += 1) {
+    await appPage.waitForTimeout(2_000)
+    const current = await activeSessionAgent(appPage)
+    if (current) opened.add(current)
+    stable = current === previous ? stable + 1 : 0
+    previous = current
+  }
+  return opened
 }
 
 async function visibleAgentHostRefs(appPage: import('@playwright/test').Page): Promise<string[]> {
@@ -219,11 +305,25 @@ async function readHostRuntimeSignal(
   )
 }
 
-test('Scenario 0 — the authenticated session list wakes every visible agent before selection', async ({
+test('Scenario 0 — the session list leaves a suspended agent asleep until a chat is selected', async ({
   appPage,
+  sharedApp,
 }, testInfo) => {
-  test.setTimeout(150_000)
+  test.setTimeout(240_000)
   requireSuspendPrecondition()
+
+  // The app starts on a chat tab, and the session list's auto-select may open
+  // the newest catalog chat. Opening a chat wakes its host by design: if it
+  // belongs to the stateless agent, its "suspended" samples cannot measure
+  // anything, so they stop asserting, the window still runs in full for the
+  // other hosts, and the scenario ends as skipped once their calls are
+  // asserted, instead of passing without a measurement. Playwright still exits
+  // 0 on a skip; the bash gate reads its JSON report and prints the scenario as
+  // SKIPPED (not measured), never as PASSED.
+  const bootOpened = await settledBootSelection(appPage)
+  const statelessChatOpenedReason =
+    `[stateless-wake] The session list auto-selected a chat of "${HOST_REF}", which wakes it by ` +
+    'design: Scenario 0 cannot observe that host asleep in this run.'
 
   const agentNames = await test.step('open Agents without selecting a stateless chat', async () => {
     await openAgentsPage(appPage)
@@ -241,43 +341,101 @@ test('Scenario 0 — the authenticated session list wakes every visible agent be
     return names
   })
 
-  const signals = new Map<string, HostRuntimeSignal>()
-  await test.step('assert the catalog read made every visible host runtime reachable', async () => {
-    await expect
-      .poll(
-        async () => {
-          const latest = await Promise.all(
-            agentNames.map(agentName => readHostRuntimeSignal(appPage, agentName, agentNames))
-          )
-          latest.forEach(signal => signals.set(signal.hostRef, signal))
-          const blocked = latest.filter(signal => !signal.ready)
-          if (blocked.length === 0) return 'ready'
-          return blocked
-            .map(signal => `${signal.hostRef}:${signal.error || signal.agentState || 'not-ready'}`)
-            .join('|')
-        },
-        {
-          timeout: CATALOG_WAKE_TIMEOUT,
-          intervals: [500, 1_000, 2_000],
-          message:
-            'Desktop login/catalog must make every visible authorized host reachable before the user selects the stateless agent.',
+  // The list is read from the session catalog, which never touches a host: no
+  // wake and no host session listing happen for it. The wake-free status probe
+  // is the observable — a suspended host stays unreachable for the whole window.
+  const samples: HostRuntimeSignal[] = []
+  await test.step('the stateless host stays suspended while only the list is shown', async () => {
+    const deadline = Date.now() + SCENARIO0_ASLEEP_WINDOW_MS
+    let statelessChatNoted = false
+    while (Date.now() < deadline) {
+      const signal = await readHostRuntimeSignal(appPage, HOST_REF, agentNames)
+      samples.push(signal)
+      // An auto-select that lands late still opens a chat: its agent is
+      // excluded from the attribution below, like the boot's.
+      const active = await activeSessionAgent(appPage)
+      if (active) bootOpened.add(active)
+      // Its host is then awake by design, so its samples stop asserting; the
+      // window still runs to its end, because the attribution below must cover
+      // every other host for the full window, not just until this chat opened.
+      if (bootOpened.has(HOST_REF)) {
+        if (!statelessChatNoted) {
+          statelessChatNoted = true
+          testInfo.annotations.push({
+            type: 'stateless-chat-opened',
+            description: statelessChatOpenedReason,
+          })
         }
-      )
-      .toBe('ready')
+      } else {
+        expect(
+          signal.ready,
+          `The session list must not wake "${HOST_REF}" before a chat is selected (sample ${samples.length}).`
+        ).toBe(false)
+      }
+      await appPage.waitForTimeout(SCENARIO0_SAMPLE_INTERVAL_MS)
+    }
   })
 
+  // Since launch: a host listing or a wake that reached a host whose chat was
+  // never opened can only come from the list. The active row is sampled every
+  // few seconds, so a chat opened and left between two samples would read as
+  // the list's; nothing in this window opens chats besides the auto-select.
+  const listCalls = (await hostIpcCalls(sharedApp)).filter(call => !bootOpened.has(call.hostRef))
   expect(
-    signals.get(HOST_REF)?.ready,
-    `The catalog read must make the requested stateless host "${HOST_REF}" reachable before selection.`
-  ).toBe(true)
+    listCalls,
+    'The session list must not list sessions on, nor wake, any host before a chat is selected.'
+  ).toEqual([])
+  if (bootOpened.has(HOST_REF)) {
+    await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
+    test.skip(true, statelessChatOpenedReason)
+  }
 
-  const payload = { host_ref: HOST_REF, agentNames, signals: Array.from(signals.values()) }
-  console.log(`[StatelessCatalogWake] ${JSON.stringify(payload)}`)
-  await testInfo.attach('stateless-catalog-wake', {
+  await test.step('selecting a chat of the stateless agent wakes its host', async () => {
+    await openStatelessAgent(appPage)
+    await expect
+      .poll(async () => (await readHostRuntimeSignal(appPage, HOST_REF, agentNames)).ready, {
+        timeout: CATALOG_WAKE_TIMEOUT,
+        intervals: [500, 1_000, 2_000],
+        message: `Selecting a chat of "${HOST_REF}" must wake its host.`,
+      })
+      .toBe(true)
+    // Positive control for the recorder: the empty list of host calls above
+    // only counts if a call it should see is seen.
+    await expect
+      .poll(
+        async () =>
+          (await hostIpcCalls(sharedApp)).some(
+            call => call.channel === 'rpc:wakeHost' && call.hostRef === HOST_REF
+          ),
+        {
+          timeout: 10_000,
+          message: `The host-call recorder must record the wake that selecting "${HOST_REF}" sent.`,
+        }
+      )
+      .toBe(true)
+  })
+
+  await attachListNoWakeSamples(testInfo, agentNames, bootOpened, samples)
+})
+
+async function attachListNoWakeSamples(
+  testInfo: TestInfo,
+  agentNames: string[],
+  bootOpened: Set<string>,
+  samples: HostRuntimeSignal[]
+): Promise<void> {
+  const payload = {
+    host_ref: HOST_REF,
+    agentNames,
+    bootOpened: [...bootOpened],
+    samples,
+  }
+  console.log(`[StatelessListNoWake] ${JSON.stringify(payload)}`)
+  await testInfo.attach('stateless-list-no-wake', {
     body: JSON.stringify(payload, null, 2),
     contentType: 'application/json',
   })
-})
+}
 
 // A send exercises exactly one of two real branches. We resolve which one by
 // racing the delivered-response signal against the waking-state affordance,
@@ -382,7 +540,7 @@ async function expectComposerAcceptsFreshInput(
   return idleSendButton
 }
 
-test('Scenario 1 — catalog-woken stateless conversation continues after selection', async ({
+test('Scenario 1 — a stateless conversation woken by its selection continues', async ({
   appPage,
   dialogs,
 }, testInfo) => {
@@ -813,8 +971,8 @@ test('Scenario 4 — concurrent session/model/message on a COLD wake, then two-c
   requireSuspendPrecondition()
 
   // Chat A — the first distinct conversation, driven as a CONCURRENT cold burst
-  // against a genuinely replicas-0 host. Scenario 0's catalog read already woke the
-  // host, so we first re-suspend it in-spec: open the agent composer (a wake),
+  // against a genuinely replicas-0 host. Scenario 0's chat selection already woke
+  // the host, so we first re-suspend it in-spec: open the agent composer (a wake),
   // then idle for a FIXED bounded window so the aggressive HCC test cadences scale
   // it back to 0. No early probe send during the idle — a probe is itself a wake
   // that would burn the cold state. SF1: the concurrent list-sessions +
@@ -1089,9 +1247,9 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   requireSuspendPrecondition()
 
   // The chats from the first pass persist server-side across the second suspend.
-  // The sidebar catalog is served through the wake-capable read; a re-suspended
-  // host must therefore list both Scenario 4 chats here without a 403 or a
-  // false-empty catalog.
+  // The sidebar list comes from the session catalog, which does not depend on
+  // the host: a re-suspended host must still be listed with both Scenario 4
+  // chats, without a 403 or a false-empty list.
   const priorTitles = [sessionTitle('A'), sessionTitle('B')]
   const priorIds: string[] = []
   for (const title of priorTitles) {
@@ -1115,7 +1273,7 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
 
   // Reopen the first prior chat: its transcript (a prior assistant reply) must
   // still render — continuity BEFORE the measured second wake. This reopen is a
-  // wake-capable read, so it (and the Playwright login/mount catalog reads) may leave
+  // wake-capable read, so it (and the direct host session read above) may leave
   // the host warm; the in-spec re-suspension below restores a genuine replicas-0
   // state before the measured cold burst.
   const [targetChatId] = priorIds
@@ -1133,8 +1291,8 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   await expect(priorResponse).not.toHaveClass(/chat-bubble--error/)
 
   // Deliberate in-spec re-suspension, IDENTICAL to Scenario 4's established
-  // pattern. The catalog + reopen reads above legitimately woke the host, and the
-  // Playwright preflight/login/mount catalog reads may already have warmed it, so
+  // pattern. The direct host session read and the reopen above legitimately woke
+  // the host, and the Playwright preflight may already have warmed it, so
   // measuring the second wake right now would race a still-warm host (the cycle-2
   // warm-flake). Idle for a FIXED bounded window so the aggressive HCC test
   // cadences (idle floor 1m + drain + poll, set by the bash gate) scale the host

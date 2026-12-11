@@ -46,8 +46,9 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * "raw" (no read released and no animation frame flushed), so the next gesture
  * lands inside H1 (the effect's index read), H2 (the last-active write of a
  * switch), H3 (the catalog continuation: its frame and its `listSessions` read)
- * and the transcript loads. The clock moves past the 5 s catalog cache before
- * every gesture, so `listSessions` reaches the scheduler instead of the cache.
+ * and the transcript loads. The clock moves past the feeds' head cooldown
+ * before every gesture, so `listSessions` reaches the scheduler instead of
+ * being skipped.
  * H4 is React's own commit, not controlled; H5–H8 (access holds, delete and
  * rename IPC) are not generated.
  *
@@ -260,12 +261,12 @@ type Real = {
   teamSwitches: Promise<unknown>[]
   /** Whether the previous gesture ran to rest (per-gesture checks need it). */
   atRest: boolean
-  /** Added to `Date.now`; moved past the catalog cache before every gesture. */
+  /** Added to `Date.now`; moved past the feeds' head cooldown before every gesture. */
   clock: { offset: number }
 }
 
-/** Longer than the renderer's 5 s session catalog cache. */
-const CATALOG_CACHE_STEP_MS = 6_000
+/** Longer than the feeds' 30 s head cooldown. */
+const CATALOG_CACHE_STEP_MS = 31_000
 
 function projectReal(): string[] {
   return recorder.vm!.workspaceTabs.tabs.map(tab => {
@@ -293,7 +294,7 @@ const drawerVisible = () => document.querySelector('.content-panel--chat-drawer-
 function counts(real: Real) {
   return {
     getIndex: real.bridge.chat.getIndex.mock.calls.length as number,
-    listSessions: real.bridge.rpc.listSessions.mock.calls.length as number,
+    catalogReads: real.bridge.catalog.listSessions.mock.calls.length as number,
     advance: real.advance.mock.calls.length,
   }
 }
@@ -490,7 +491,7 @@ function entryChecks(
   const after = counts(real)
   const delta = {
     getIndex: after.getIndex - start.counts.getIndex,
-    listSessions: after.listSessions - start.counts.listSessions,
+    catalogReads: after.catalogReads - start.counts.catalogReads,
     advance: after.advance - start.counts.advance,
   }
   expectEq(
@@ -498,9 +499,9 @@ function entryChecks(
     {
       advance: delta.advance,
       getIndexBounded: delta.getIndex <= (options.cost === 'fromChat' ? 1 : 0),
-      listSessionsBounded: delta.listSessions <= (options.cost === 'fromChat' ? 1 : 0),
+      catalogReadsBounded: delta.catalogReads <= (options.cost === 'fromChat' ? 1 : 0),
     },
-    { advance: 1, getIndexBounded: true, listSessionsBounded: true }
+    { advance: 1, getIndexBounded: true, catalogReadsBounded: true }
   )
 }
 
@@ -605,7 +606,7 @@ const setFilter = (filter: Agent | null, mode: Settle) =>
           [
             after.advance - before.advance,
             after.getIndex - before.getIndex,
-            after.listSessions - before.listSessions,
+            after.catalogReads - before.catalogReads,
           ],
           [0, 0, 0]
         )

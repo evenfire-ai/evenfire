@@ -2,13 +2,15 @@
 /**
  * chat-indicadores — the navbar "Latest sessions" list spans agents, so its
  * Running / Awaiting-approval / Completed-unread badges must be driven by a
- * CROSS-agent session-state map. This locks in that the latest-sessions loader
- * seeds `sessionStateByChatKey` for agents OTHER than the selected one (the
- * selected-agent-only `sessionStateByChatId` map can't cover them).
+ * CROSS-agent session-state map. This locks in that the catalog feeds seed
+ * `sessionStateByChatKey` for agents OTHER than the selected one (the
+ * selected-agent-only `sessionStateByChatId` map can't cover them). Catalog
+ * pages come from the fake session catalog (the contract's producer).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext/types'
 import { act, waitFor } from '@testing-library/react'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -26,20 +28,17 @@ afterEach(() => {
 })
 
 describe('sidebar badges across agents (chat-indicadores)', () => {
-  it('seeds sessionStateByChatKey from a NON-selected agent listSessions snapshot', async () => {
+  it('seeds sessionStateByChatKey from a NON-selected agent catalog row', async () => {
     // agent-y is not the selected agent, yet its awaiting-approval session must
     // surface a state entry so the navbar can render its badge.
-    clerum.rpc.listSessions.mockResolvedValue({
-      items: [
-        {
-          agent: 'agent-y',
-          chatId: 'chat-y',
-          state: 'awaiting_approval',
-          lastActivityAt: new Date().toISOString(),
-          turnCount: 2,
-        },
-      ],
-    })
+    clerum.catalogServer.setRows([
+      dbRow('agent-y', 'chat-y', Date.now(), {
+        state: 'awaiting_approval',
+        activeTaskId: 'task-y',
+        pendingApproval: true,
+        turnCount: 2,
+      }),
+    ])
 
     const { result } = renderController({
       selectedAgent: 'agent-x',
@@ -58,25 +57,24 @@ describe('sidebar badges across agents (chat-indicadores)', () => {
     )
   })
 
-  it('seeds the selected agent badge state via the mount loadChatList effect', async () => {
-    clerum.rpc.listSessions.mockResolvedValue({
-      items: [
-        {
-          agent: 'agent-x',
-          chatId: 'chat-x',
-          state: 'awaiting_approval',
-          lastActivityAt: new Date().toISOString(),
-        },
-      ],
-    })
-    // isAuthenticated:false keeps the periodic latest-sessions loader inert, so
-    // the seed under test can only come from the mount agent-selection effect's
-    // loadChatList → loadChatListOnce (loadChatList is no longer public — B18).
+  it("seeds the selected agent's badge state from its own feed", async () => {
+    clerum.catalogServer.setRows([
+      dbRow('agent-x', 'chat-x', Date.now(), {
+        state: 'awaiting_approval',
+        activeTaskId: 'task-x',
+        pendingApproval: true,
+      }),
+    ])
     const { result } = renderController({
       selectedAgent: 'agent-x',
       agentNames: ['agent-x'],
-      isAuthenticated: false,
     })
+    // Witness: the selected agent's own feed asked for its page.
+    await waitFor(() =>
+      expect(clerum.catalog.listSessions).toHaveBeenCalledWith(
+        expect.objectContaining({ agent: 'agent-x' })
+      )
+    )
 
     const key = makeTaskKey('agent-x', 'chat-x')
     await waitFor(() =>
@@ -89,8 +87,6 @@ describe('sidebar badges across agents (chat-indicadores)', () => {
     // chat whose local send just flipped to processing. The live badge must win.
     clerum.rpc.invokeHostMessage.mockResolvedValue({ taskId: 'task-live' })
     clerum.rpc.getTaskResult.mockResolvedValue({ response: 'done' })
-    clerum.rpc.listSessions.mockResolvedValue({ items: [] })
-
     const { result, rerender } = renderController({
       selectedAgent: 'agent-x',
       agentNames: ['agent-x'],
@@ -106,22 +102,19 @@ describe('sidebar badges across agents (chat-indicadores)', () => {
     const key = makeTaskKey('agent-x', chatId)
     expect(result.current.sessionStateByChatKey[key]?.state).toBe('processing')
 
-    // listSessions now reports the same chat as idle (stale snapshot). Trigger a
-    // loader re-run by changing agentNames, then assert the live state survives.
-    clerum.rpc.listSessions.mockResolvedValue({
-      items: [
-        {
-          agent: 'agent-x',
-          chatId,
-          state: 'idle',
-          lastActivityAt: new Date().toISOString(),
-        },
-      ],
-    })
+    // The catalog now reports the same chat as idle (its outbox lags the live
+    // task). A change of agentNames forces a head; the live state must survive.
+    clerum.catalogServer.setRows([dbRow('agent-x', chatId, Date.now(), { state: 'idle' })])
+    const callsBefore = clerum.catalog.listSessions.mock.calls.length
     await act(async () => {
       rerender({ agentNames: ['agent-x', 'agent-z'] })
     })
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+    await waitFor(() =>
+      expect(clerum.catalog.listSessions.mock.calls.length).toBeGreaterThan(callsBefore)
+    )
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
     expect(result.current.sessionStateByChatKey[key]?.state).toBe('processing')
   })
 })

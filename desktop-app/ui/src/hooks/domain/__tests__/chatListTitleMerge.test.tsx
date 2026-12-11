@@ -5,21 +5,22 @@
  * not an intermediate effect). Covers cases A–D of the decision table for the
  * agent-scoped chat list, plus the cross-agent "Latest sessions" placeholder.
  *
- * T1: the server-side `listSessions` payloads are run through the REAL wire
- * parser (`parseSessionsListResult`) before being handed to the IPC mock, so the
- * fixtures are derived from the producer instead of hand-built parsed shapes.
+ * T1: the catalog pages come from the fake session catalog, encoded by the
+ * contract's own producer, so the fixtures are derived from the producer
+ * instead of hand-built parsed shapes.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
 import { act, waitFor } from '@testing-library/react'
-import type { SessionsListResult } from '../../../../../src/types'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import {
   HOST_ACCESS_REVOKED_CODE,
   HOST_ACCESS_REVOKED_MESSAGE,
 } from '../../../../../src/upstreamErrors'
 import { httpErrorStatus, isConfirmedHostAccessRevoked } from '../../../lib/format'
-import { deferred, localIndex, serverSessions } from './__fixtures__/catalogFixtures'
+import { localIndex } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
+import { serverError } from './__fixtures__/fakeCatalogServer'
 import {
   ipcGenericForbidden,
   ipcHostAccessDenied,
@@ -135,12 +136,17 @@ describe('HTTP status parsing through Electron IPC', () => {
   })
 })
 
+const T = Date.parse('2026-11-20T10:00:00.000Z')
+
+/** A catalog row with a title, or none when `title` is undefined. */
+function row(agent: string, chatId: string, title: string | undefined, at = T) {
+  return dbRow(agent, chatId, at, { title: title ?? null })
+}
+
 describe('chat list title merge (spec 15 §2.2, cases A–D)', () => {
   it('case A: server-only session with a title shows the server title (no placeholder)', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: 'agent-x', chatId: 'chat-a', title: 'Deploy staging' }])
-    )
+    clerum.catalogServer.setRows([row('agent-x', 'chat-a', 'Deploy staging')])
 
     const { result } = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
 
@@ -151,9 +157,7 @@ describe('chat list title merge (spec 15 §2.2, cases A–D)', () => {
 
   it('case B: server-only session with no title shows the "Chat <id>" placeholder', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: 'agent-x', chatId: 'chat-bcdef012345' }])
-    )
+    clerum.catalogServer.setRows([row('agent-x', 'chat-bcdef012345', undefined)])
 
     const { result } = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
 
@@ -166,9 +170,7 @@ describe('chat list title merge (spec 15 §2.2, cases A–D)', () => {
 
   it('case C: cached session + server title -> server wins (picks up a rename from another device)', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'chat-c', title: 'old local name' }]))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: 'agent-x', chatId: 'chat-c', title: 'renamed on device B' }])
-    )
+    clerum.catalogServer.setRows([row('agent-x', 'chat-c', 'renamed on device B')])
 
     const { result } = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
 
@@ -183,27 +185,25 @@ describe('chat list title merge (spec 15 §2.2, cases A–D)', () => {
     clerum.chat.getIndex.mockResolvedValue(
       localIndex([{ id: 'chat-d', title: 'my local only name' }])
     )
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: 'agent-x', chatId: 'chat-d' }])
-    )
+    clerum.catalogServer.setRows([row('agent-x', 'chat-d', undefined)])
 
     const { result } = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
 
-    // Wait until the server catalog has been merged (the entry is present), then
-    // confirm the local title was NOT clobbered by a placeholder.
-    await waitFor(() => expect(result.current.chatList.some(c => c.id === 'chat-d')).toBe(true))
+    // Wait until the catalog head has been published, then confirm the local
+    // title was NOT clobbered by a placeholder.
+    await waitFor(() => expect(result.current.chatListLoading).toBe(false))
+    await waitFor(() => expect(clerum.catalog.listSessions).toHaveBeenCalled())
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    })
     expect(result.current.chatList.find(c => c.id === 'chat-d')?.title).toBe('my local only name')
   })
 })
 
 describe('cross-agent "Latest sessions" title merge (spec 15 §2.2)', () => {
-  it('case A: server title on a cross-agent session replaces the "Remote ·" placeholder', async () => {
+  it('case A: server title on a cross-agent session replaces the placeholder', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation(async (agentRef: string) =>
-      agentRef === 'agent-y'
-        ? serverSessions([{ agent: 'agent-y', chatId: 'chat-y', title: 'Cross-device title' }])
-        : serverSessions([])
-    )
+    clerum.catalogServer.setRows([row('agent-y', 'chat-y', 'Cross-device title')])
 
     const { result } = renderController({
       selectedAgent: 'agent-x',
@@ -218,13 +218,9 @@ describe('cross-agent "Latest sessions" title merge (spec 15 §2.2)', () => {
     )
   })
 
-  it('case B: no server title on a cross-agent session shows the "Remote ·" placeholder', async () => {
+  it('case B: no server title on a cross-agent session shows the "Chat <id>" placeholder', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation(async (agentRef: string) =>
-      agentRef === 'agent-y'
-        ? serverSessions([{ agent: 'agent-y', chatId: 'chat-yabcdef01' }])
-        : serverSessions([])
-    )
+    clerum.catalogServer.setRows([row('agent-y', 'chat-yabcdef01', undefined)])
 
     const { result } = renderController({
       selectedAgent: 'agent-x',
@@ -236,7 +232,7 @@ describe('cross-agent "Latest sessions" title merge (spec 15 §2.2)', () => {
         result.current.latestChatSessions.find(
           s => s.agentRef === 'agent-y' && s.id === 'chat-yabcdef01'
         )?.title
-      ).toBe('Remote · chat-yab')
+      ).toBe('Chat chat-yab')
     )
   })
 })
@@ -248,14 +244,11 @@ describe('confirmed deletion catalog protection', () => {
         ? localIndex([], ['deleted-y'])
         : localIndex([{ id: 'kept-x', title: 'Kept chat' }], ['deleted-x'])
     )
-    clerum.rpc.listSessions.mockImplementation(async (agentRef: string) =>
-      agentRef === 'agent-y'
-        ? serverSessions([{ agent: 'agent-y', chatId: 'deleted-y' }])
-        : serverSessions([
-            { agent: 'agent-x', chatId: 'deleted-x' },
-            { agent: 'agent-x', chatId: 'kept-x' },
-          ])
-    )
+    clerum.catalogServer.setRows([
+      row('agent-y', 'deleted-y', undefined),
+      row('agent-x', 'deleted-x', undefined),
+      row('agent-x', 'kept-x', undefined, T - 1000),
+    ])
 
     const { result } = renderController({
       selectedAgent: 'agent-x',
@@ -271,9 +264,7 @@ describe('confirmed deletion catalog protection', () => {
 describe('revoked host catalog protection', () => {
   it('filters held-host sessions from the sidebar while retaining them for recovery', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: 'agent-a', chatId: 'cached-session', title: 'Private title' }])
-    )
+    clerum.catalogServer.setRows([row('agent-a', 'cached-session', 'Private title')])
     const controller = renderController({
       selectedAgent: null,
       agentNames: ['agent-a'],
@@ -300,11 +291,7 @@ describe('revoked host catalog protection', () => {
   it('hides a nonselected host after 403 and blocks direct reselection', async () => {
     const blocked = new Set<string>()
     clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation(async (agentRef: string) =>
-      agentRef === 'agent-y'
-        ? serverSessions([{ agent: 'agent-y', chatId: 'protected-y' }])
-        : serverSessions([])
-    )
+    clerum.catalogServer.setRows([row('agent-y', 'protected-y', undefined)])
     const controller = renderController({
       selectedAgent: 'agent-x',
       agentNames: ['agent-x', 'agent-y'],
@@ -342,285 +329,57 @@ describe('revoked host catalog protection', () => {
     )
   })
 
-  it.each([
-    [
-      'List sessions failed (401)',
-      () => ipcHttpError('rpc:listSessions', 401, 'Unauthorized', { error: 'expired' }),
-    ],
-    ['List sessions failed (403)', () => ipcGenericForbidden('rpc:listSessions')],
-    ['403 Forbidden: host_access_denied', () => ipcHostAccessDenied('rpc:listSessions')],
-  ])(
-    'holds the Host as uncertain after a generic %s survives the forced retry',
-    async (_label, build) => {
-      const revoked = new Set<string>()
-      const uncertain = new Set<string>()
-      clerum.chat.getIndex.mockResolvedValue(
-        localIndex([{ id: 'protected-a', title: 'Cached protected chat' }])
-      )
-      clerum.rpc.listSessions.mockRejectedValue(await build())
-      const { result } = renderController({
-        selectedAgent: null,
-        agentNames: ['agent-a'],
-        onHostAccessRevoked: agentRef => revoked.add(agentRef),
-        onHostAuthorityUncertain: agentRef => uncertain.add(agentRef),
-        isHostAccessBlocked: agentRef => revoked.has(agentRef) || uncertain.has(agentRef),
-      })
-
-      await waitFor(() => expect(uncertain.has('agent-a')).toBe(true))
-      expect(revoked.has('agent-a')).toBe(false)
-      expect(clerum.rpc.listSessions).toHaveBeenCalledTimes(2)
-      expect(result.current.latestChatSessions.some(chat => chat.id === 'protected-a')).toBe(false)
-    }
-  )
-
-  it('revokes the Host on the first confirmed catalog denial without a forced retry', async () => {
-    const revoked = new Set<string>()
-    const uncertain = new Set<string>()
-    clerum.chat.getIndex.mockResolvedValue(
-      localIndex([{ id: 'protected-a', title: 'Cached protected chat' }])
-    )
-    clerum.rpc.listSessions.mockRejectedValue(await ipcHostAccessRevoked('rpc:listSessions'))
-    const { result, spies } = renderController({
-      selectedAgent: null,
-      agentNames: ['agent-a'],
-      onHostAccessRevoked: agentRef => revoked.add(agentRef),
-      onHostAuthorityUncertain: agentRef => uncertain.add(agentRef),
-      isHostAccessBlocked: agentRef => revoked.has(agentRef) || uncertain.has(agentRef),
-    })
-
-    await waitFor(() => expect(revoked.has('agent-a')).toBe(true))
-    expect(uncertain.has('agent-a')).toBe(false)
-    expect(clerum.rpc.listSessions).toHaveBeenCalledTimes(1)
-    expect(result.current.latestChatSessions.some(chat => chat.id === 'protected-a')).toBe(false)
-    expect(spies.pushToast).not.toHaveBeenCalledWith(expect.stringContaining('Chat list'), 'info')
-  })
-
   it('keeps the selected agent and cached chat list after a 503 catalog failure', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'cached-a', title: 'Cached chat' }]))
-    clerum.rpc.listSessions.mockRejectedValue(
-      await ipcHttpError('rpc:listSessions', 503, 'Service Unavailable', {
-        error: 'upstream unavailable',
-      })
-    )
+    clerum.catalog.listSessions.mockRejectedValue(await serverError(503))
     const controller = renderController({
       selectedAgent: 'agent-a',
       agentNames: ['agent-a'],
-      // R2-L4: the toast names the Host the way the catalog displays it.
-      agentDisplayName: agentRef => (agentRef === 'agent-a' ? 'Research Agent' : agentRef),
     })
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+    await waitFor(() => expect(clerum.catalog.listSessions).toHaveBeenCalled())
     await waitFor(() =>
       expect(controller.result.current.chatList.some(chat => chat.id === 'cached-a')).toBe(true)
     )
     expect(controller.hostAuthority.isBlocked('agent-a')).toBe(false)
     await waitFor(() => expect(controller.spies.pushToast).toHaveBeenCalledTimes(1))
     expect(controller.spies.pushToast).toHaveBeenCalledWith(
-      'Chat list for Research Agent is offline. Showing saved chats.',
+      'Chat list is offline. Showing saved chats.',
       'info'
     )
   })
 
   it('does not show the offline toast for a client-side catalog error', async () => {
     clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'cached-a', title: 'Cached chat' }]))
-    clerum.rpc.listSessions.mockRejectedValue(
-      await ipcHttpError('rpc:listSessions', 400, 'Bad Request', { error: 'invalid cursor' })
+    clerum.catalog.listSessions.mockRejectedValue(
+      await ipcHttpError('rpc:listSessions', 400, 'Bad Request', { error: 'invalid query' })
     )
     const controller = renderController({
       selectedAgent: 'agent-a',
       agentNames: ['agent-a'],
     })
 
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+    await waitFor(() => expect(clerum.catalog.listSessions).toHaveBeenCalled())
     await act(async () => {
-      await Promise.resolve()
+      await new Promise(resolve => setTimeout(resolve, 20))
     })
     expect(controller.spies.pushToast).not.toHaveBeenCalledWith(
       expect.stringContaining('Chat list'),
       'info'
     )
   })
-
-  // NEW-dui-2: every non-auth, non-429 client error ends the page chain.
-  it.each([
-    [400, 'Bad Request', { error: 'Invalid sessions cursor' }],
-    [404, 'Not Found', { error: 'cursor session not found' }],
-  ])('clears a rejected load-more cursor after a terminal %s', async (status, statusText, body) => {
-    const rejection = await ipcHttpError('rpc:listSessions', status, statusText, body)
-    clerum.rpc.listSessions.mockImplementation(
-      async (_agentRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-        if (query?.cursor) throw rejection
-        return serverSessions([{ agent: 'agent-x', chatId: 'remote-page-1' }], 'cursor-invalid')
-      }
-    )
-    const controller = renderController()
-
-    await waitFor(() => expect(controller.result.current.chatListHasMoreRemoteSessions).toBe(true))
-    await act(async () => {
-      await controller.result.current.loadMoreChatSessions()
-    })
-    expect(controller.result.current.chatListHasMoreRemoteSessions).toBe(false)
-
-    // The cursor is gone: a second request never re-sends it.
-    await act(async () => {
-      await controller.result.current.loadMoreChatSessions()
-    })
-    expect(
-      clerum.rpc.listSessions.mock.calls.filter(
-        call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-invalid'
-      )
-    ).toHaveLength(1)
-    expect(controller.spies.pushToast).not.toHaveBeenCalledWith(
-      expect.stringContaining("Couldn't load more chats"),
-      'info'
-    )
-  })
-
-  // R3-L10: the main process validates the cursor before any request and throws
-  // without an HTTP status (`ipc.ts` sanitizeSessionsListQuery). Re-sending the
-  // same cursor repeats that refusal, so it ends the page chain like a 400.
-  it('clears a load-more cursor the main process refuses without an HTTP status', async () => {
-    const rejection = wrapLikeElectronIpc('rpc:listSessions', new Error('Invalid sessions cursor'))
-    expect(httpErrorStatus(rejection)).toBeUndefined()
-    clerum.rpc.listSessions.mockImplementation(
-      async (_agentRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-        if (query?.cursor) throw rejection
-        return serverSessions([{ agent: 'agent-x', chatId: 'remote-page-1' }], 'cursor-refused')
-      }
-    )
-    const controller = renderController()
-
-    await waitFor(() => expect(controller.result.current.chatListHasMoreRemoteSessions).toBe(true))
-    await act(async () => {
-      await controller.result.current.loadMoreChatSessions()
-    })
-    await act(async () => {
-      await controller.result.current.loadMoreChatSessions()
-    })
-
-    // Witness: the refused cursor was sent exactly once.
-    expect(
-      clerum.rpc.listSessions.mock.calls.filter(
-        call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-refused'
-      )
-    ).toHaveLength(1)
-    expect(controller.result.current.chatListHasMoreRemoteSessions).toBe(false)
-    expect(controller.spies.pushToast).not.toHaveBeenCalledWith(
-      expect.stringContaining("Couldn't load more chats"),
-      'info'
-    )
-  })
-
-  // NEW-dui-2: 408, 429 and 5xx keep the cursor, tell the user once per attempt
-  // and never retry on their own. A 408 is retryable (RFC 9110 §15.5.9).
-  it.each([
-    [408, 'Request Timeout'],
-    [429, 'Too Many Requests'],
-    [503, 'Service Unavailable'],
-  ])('preserves the load-more cursor after a retryable %s', async (status, statusText) => {
-    const rejection = await ipcHttpError('rpc:listSessions', status, statusText, {
-      error: 'try later',
-    })
-    clerum.rpc.listSessions.mockImplementation(
-      async (_agentRef: string, _teamId: string | undefined, query?: { cursor?: string }) => {
-        if (query?.cursor) throw rejection
-        return serverSessions([{ agent: 'agent-x', chatId: 'remote-page-1' }], 'cursor-retryable')
-      }
-    )
-    const controller = renderController({
-      agentDisplayName: agentRef => (agentRef === 'agent-x' ? 'Agent X' : agentRef),
-    })
-
-    await waitFor(() => expect(controller.result.current.chatListHasMoreRemoteSessions).toBe(true))
-    await act(async () => {
-      await controller.result.current.loadMoreChatSessions()
-    })
-    expect(controller.result.current.chatListHasMoreRemoteSessions).toBe(true)
-    expect(controller.spies.pushToast).toHaveBeenCalledTimes(1)
-    expect(controller.spies.pushToast).toHaveBeenCalledWith(
-      "Couldn't load more chats for Agent X. Try again shortly.",
-      'info'
-    )
-
-    await act(async () => {
-      await controller.result.current.loadMoreChatSessions()
-    })
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 20))
-    })
-
-    // Exactly the two user-initiated attempts: no automatic retry loop.
-    expect(
-      clerum.rpc.listSessions.mock.calls.filter(
-        call => (call[2] as { cursor?: string } | undefined)?.cursor === 'cursor-retryable'
-      )
-    ).toHaveLength(2)
-    expect(controller.spies.pushToast).toHaveBeenCalledTimes(2)
-  })
 })
 
-describe('host authority verification', () => {
-  // R3-M3: the epoch negative and its same-epoch control share one IPC-shaped
-  // revocation (never retried, so it reaches the classifier directly); the
-  // control proves the denial holds the Host when the epoch does not advance.
-  it.each([
-    [
-      'discards a pre-verification authorization denial after the host authority epoch advances',
-      1,
-      false,
-    ],
-    ['holds the Host on a catalog denial when the host authority epoch is unchanged', 0, true],
-  ] as const)('%s', async (_label, epochAdvance, expectedRevoked) => {
-    let hostAuthorityEpoch = 0
-    const revoked = new Set<string>()
-    const uncertain = new Set<string>()
-    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    let rejectFirst!: (reason: unknown) => void
-    let firstCatalogRead = true
-    clerum.rpc.listSessions.mockImplementation(() => {
-      if (!firstCatalogRead) return Promise.resolve(serverSessions([]))
-      firstCatalogRead = false
-      return new Promise((_resolve, reject) => {
-        rejectFirst = reject
-      })
-    })
-
-    const controller = renderController({
-      selectedAgent: 'agent-x',
-      agentNames: ['agent-x'],
-      onHostAccessRevoked: agentRef => revoked.add(agentRef),
-      onHostAuthorityUncertain: agentRef => uncertain.add(agentRef),
-      isHostAccessBlocked: agentRef => revoked.has(agentRef) || uncertain.has(agentRef),
-      getHostAuthorityEpoch: () => hostAuthorityEpoch,
-    })
-
-    const denial = await ipcHostAccessRevoked('rpc:listSessions')
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
-    hostAuthorityEpoch += epochAdvance
-    rejectFirst(denial)
-    await waitFor(() => expect(controller.result.current.latestChatSessionsLoading).toBe(false))
-    await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 20))
-    })
-    expect(revoked.has('agent-x')).toBe(expectedRevoked)
-    expect(uncertain.has('agent-x')).toBe(false)
-  })
-})
-
-describe('late global catalog response', () => {
+describe('late catalog response', () => {
   it.each(['revocation', 'confirmed deletion'])(
-    'does not republish Host A after %s while Host B is pending',
+    'does not publish Host A after %s while the catalog head is pending',
     async action => {
       const blocked = new Set<string>()
-      const deliveredA = deferred<void>()
-      const pendingB = deferred<SessionsListResult>()
       clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-      clerum.rpc.listSessions.mockImplementation(async (agentRef: string) => {
-        if (agentRef === 'agent-a') {
-          deliveredA.resolve()
-          return serverSessions([{ agent: 'agent-a', chatId: 'session-a' }])
-        }
-        return pendingB.promise
-      })
+      clerum.catalogServer.setRows([
+        row('agent-a', 'session-a', undefined),
+        row('agent-b', 'session-b', undefined, T - 1000),
+      ])
+      clerum.catalogServer.holdCalls(true)
       const controller = renderController({
         selectedAgent: null,
         agentNames: ['agent-a', 'agent-b'],
@@ -628,13 +387,7 @@ describe('late global catalog response', () => {
         onHostAuthorityUncertain: agentRef => blocked.add(agentRef),
         isHostAccessBlocked: agentRef => blocked.has(agentRef),
       })
-      await deliveredA.promise
-      await waitFor(() =>
-        expect(clerum.rpc.listSessions).toHaveBeenCalledWith('agent-b', undefined, {
-          agent: 'agent-b',
-          limit: 50,
-        })
-      )
+      await waitFor(() => expect(clerum.catalogServer.pending()).toHaveLength(1))
 
       if (action === 'revocation') {
         clerum.rpc.loadSessionMessages.mockRejectedValue(
@@ -659,8 +412,8 @@ describe('late global catalog response', () => {
       }
 
       await act(async () => {
-        pendingB.resolve(serverSessions([{ agent: 'agent-b', chatId: 'session-b' }]))
-        await pendingB.promise
+        clerum.catalogServer.holdCalls(false)
+        for (const call of clerum.catalogServer.pending()) call.releaseAsSent()
       })
       await waitFor(() =>
         expect(
@@ -672,105 +425,4 @@ describe('late global catalog response', () => {
       ).toBe(false)
     }
   )
-})
-
-type ReconcileCall = [string, Array<{ chatId: string; lastActivityAt?: string; title?: string }>]
-
-describe('server titles persisted into the local index (spec 15 §5.3)', () => {
-  it('sends the server title of each session with the freshness write', async () => {
-    clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'chat-a', title: 'New Chat' }]))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
-        { agent: 'agent-x', chatId: 'chat-a', title: 'Deploy staging' },
-        { agent: 'agent-x', chatId: 'chat-b' },
-      ])
-    )
-
-    renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
-
-    await waitFor(() =>
-      expect(clerum.chat.reconcileServerSessions).toHaveBeenCalledWith('agent-x', [
-        { chatId: 'chat-a', lastActivityAt: expect.any(String), title: 'Deploy staging' },
-        { chatId: 'chat-b', lastActivityAt: expect.any(String) },
-      ])
-    )
-  })
-
-  it('persists the titles of a Host the user never selects', async () => {
-    clerum.chat.getIndex.mockResolvedValue(localIndex([]))
-    clerum.rpc.listSessions.mockImplementation(async (agentRef: string) =>
-      agentRef === 'agent-y'
-        ? serverSessions([{ agent: 'agent-y', chatId: 'chat-y', title: 'Cross-device title' }])
-        : serverSessions([{ agent: 'agent-x', chatId: 'chat-x', title: 'Selected title' }])
-    )
-
-    renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x', 'agent-y'] })
-
-    // Witness: the selected Host's write went out too.
-    await waitFor(() =>
-      expect(
-        (clerum.chat.reconcileServerSessions.mock.calls as ReconcileCall[]).some(
-          ([agentRef]) => agentRef === 'agent-x'
-        )
-      ).toBe(true)
-    )
-    await waitFor(() =>
-      expect(clerum.chat.reconcileServerSessions).toHaveBeenCalledWith('agent-y', [
-        { chatId: 'chat-y', lastActivityAt: expect.any(String), title: 'Cross-device title' },
-      ])
-    )
-  })
-
-  it('paints the stored server title on the next start before any catalog arrives', async () => {
-    // A stateful index: the freshness write applies titles the way ChatStore does.
-    const index = localIndex([{ id: 'chat-a', title: 'New Chat' }])
-    clerum.chat.getIndex.mockImplementation(async () => ({
-      ...index,
-      chats: index.chats.map(chat => ({ ...chat })),
-    }))
-    clerum.chat.reconcileServerSessions.mockImplementation(
-      async (_agentRef: string, sessions: ReconcileCall[1]) => {
-        let changed = 0
-        for (const session of sessions) {
-          const chat = index.chats.find(c => c.id === session.chatId)
-          if (chat && session.title && chat.title !== session.title) {
-            chat.title = session.title
-            changed += 1
-          }
-        }
-        return changed
-      }
-    )
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([{ agent: 'agent-x', chatId: 'chat-a', title: 'Deploy staging' }])
-    )
-
-    const first = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
-    await waitFor(() =>
-      expect(index.chats.find(c => c.id === 'chat-a')?.title).toBe('Deploy staging')
-    )
-    first.unmount()
-
-    // Second start: the catalog never answers while the cache paints. A new
-    // source function also drops the module-level catalog cache, as a restart does.
-    const catalog = deferred<SessionsListResult>()
-    clerum.rpc.listSessions = vi.fn(() => catalog.promise)
-    const titles: Array<string | undefined> = []
-    const second = renderController({ selectedAgent: 'agent-x', agentNames: ['agent-x'] })
-    titles.push(second.result.current.chatList.find(c => c.id === 'chat-a')?.title)
-
-    await waitFor(() =>
-      expect(second.result.current.chatList.find(c => c.id === 'chat-a')?.title).toBe(
-        'Deploy staging'
-      )
-    )
-    // Witness: the second start did ask for the catalog, which is still pending.
-    expect(clerum.rpc.listSessions).toHaveBeenCalled()
-    titles.push(second.result.current.chatList.find(c => c.id === 'chat-a')?.title)
-    expect(titles).not.toContain('New Chat')
-
-    await act(async () => {
-      catalog.resolve(serverSessions([]))
-    })
-  })
 })

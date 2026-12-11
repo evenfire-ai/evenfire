@@ -66,7 +66,12 @@ export interface SessionFsmState {
   /** R3 bookkeeping — an optimistic local decision awaiting server/stream
    *  confirmation. `superseded` is set once any stream/server event for the task
    *  arrives after the decision. NOT projected to the UI. */
-  decision?: { requestId: string; approval?: PendingApprovalLite; superseded: boolean }
+  decision?: {
+    requestId: string
+    approval?: PendingApprovalLite
+    catalogConnect?: CatalogConnect
+    superseded: boolean
+  }
   /** GAP-N3 dedupe — the last approval for which a notification was emitted.
    *  A missing `requestId` matches any request of the task: the badge already
    *  showed that approval, so its first live descriptor must not notify again.
@@ -75,6 +80,20 @@ export interface SessionFsmState {
   /** 'catalog' when the last phase change came from a session catalog page; such
    *  an entry is a badge the user has not touched here. NOT projected. */
   source?: 'catalog' | 'local'
+  /**
+   * The connect a catalog page says the entry's approval waits on, for a chat
+   * with no local descriptor. Only an OAuth completion for that server reads
+   * it (to resume the task); no card, badge or notification does. Kept only
+   * while the entry awaits that same task with no local descriptor.
+   */
+  catalogConnect?: CatalogConnect
+}
+
+/** A catalog page's `pendingConnect`, pinned to the task the same page named. */
+export interface CatalogConnect {
+  mcpServerName: string
+  requestId: string
+  taskId: string
 }
 
 export const initialSessionFsmState: SessionFsmState = {
@@ -122,6 +141,7 @@ export type SessionFsmEvent =
       state: string | null
       activeTaskId?: string
       pendingApproval: boolean
+      pendingConnect?: { mcpServerName: string; requestId: string }
       tokens?: SessionTokensLite
       issueSeq: number
       issuedAt: number
@@ -230,15 +250,33 @@ function reduceCatalogSnapshot(
   ) {
     return { state, effects: [] }
   }
-  // A live approval of the same task keeps its descriptor and its dedupe: the
-  // page only knows a request is pending, not which one.
-  if (
+  // A live approval of the same task keeps its descriptor and its dedupe: a
+  // page without a request id cannot tell which request is pending. A page whose
+  // connect names another request than the local descriptor can: it passed the
+  // grace, so it is newer than every local event, and the local one is stale.
+  const sameTaskApproval =
     event.pendingApproval &&
     state.phase === 'awaiting_approval' &&
     event.activeTaskId !== undefined &&
     event.activeTaskId === state.activeTaskId
-  ) {
-    return { state, effects: [], catalogApplied: true }
+  const staleLocalDescriptor =
+    state.pendingApproval !== undefined &&
+    event.pendingConnect !== undefined &&
+    event.pendingConnect.requestId !== state.pendingApproval.requestId
+  if (sameTaskApproval && !staleLocalDescriptor) {
+    // Without a local descriptor the task may have moved to another request
+    // between two pages, so the page's connect replaces the previous one.
+    const next = state.pendingApproval
+      ? state
+      : normalizeCatalogConnect({
+          ...state,
+          catalogConnect: catalogConnectOf(event),
+        })
+    return {
+      state: sameVisibleState(state, next) ? state : next,
+      effects: [],
+      catalogApplied: true,
+    }
   }
   // A badge-armed dedupe belongs to one task: another task's page drops it.
   const keptNotified =
@@ -258,13 +296,14 @@ function reduceCatalogSnapshot(
     decision: markDecisionSuperseded(state.decision),
     notified: keptNotified,
     source: 'catalog',
+    catalogConnect: event.pendingApproval ? catalogConnectOf(event) : undefined,
   }
   // The dedupe is keyed by task: a page without one arms nothing, so the first
   // live descriptor of that approval notifies once more.
   if (event.pendingApproval && event.activeTaskId !== undefined && !state.pendingApproval) {
     next.notified = { taskId: event.activeTaskId }
   }
-  const settled = expireBadgeDedupe(next)
+  const settled = normalizeCatalogConnect(expireBadgeDedupe(next))
   // The same page again changes nothing: keep the entry, so no badge re-renders.
   return {
     state: sameVisibleState(state, settled) ? state : settled,
@@ -296,8 +335,47 @@ function expireBadgeDedupe(next: SessionFsmState): SessionFsmState {
   return { ...next, notified: undefined }
 }
 
+function catalogConnectOf(
+  event: Extract<SessionFsmEvent, { type: 'CATALOG_SNAPSHOT' }>
+): CatalogConnect | undefined {
+  if (!event.pendingConnect || event.activeTaskId === undefined) return undefined
+  return {
+    mcpServerName: event.pendingConnect.mcpServerName,
+    requestId: event.pendingConnect.requestId,
+    taskId: event.activeTaskId,
+  }
+}
+
+/**
+ * A catalog connect only stands for the approval the page saw: an entry that
+ * left `awaiting_approval` (beneath `offline`), got a local descriptor, or
+ * moved to another task drops it, so a completion never resumes a request of
+ * another task or one already decided here.
+ */
+function normalizeCatalogConnect(next: SessionFsmState): SessionFsmState {
+  const connect = next.catalogConnect
+  if (!connect) return next
+  if (
+    underlyingPhase(next) === 'awaiting_approval' &&
+    next.pendingApproval === undefined &&
+    connect.taskId === next.activeTaskId
+  ) {
+    return next
+  }
+  return { ...next, catalogConnect: undefined }
+}
+
+function sameCatalogConnect(a?: CatalogConnect, b?: CatalogConnect): boolean {
+  return (
+    a?.mcpServerName === b?.mcpServerName &&
+    a?.requestId === b?.requestId &&
+    a?.taskId === b?.taskId
+  )
+}
+
 function sameVisibleState(a: SessionFsmState, b: SessionFsmState): boolean {
   return (
+    sameCatalogConnect(a.catalogConnect, b.catalogConnect) &&
     a.phase === b.phase &&
     a.activeTaskId === b.activeTaskId &&
     a.pendingApproval === b.pendingApproval &&
@@ -331,7 +409,7 @@ export function sessionFsmReducer(
   if (event.type === 'CATALOG_SNAPSHOT') return reduceCatalogSnapshot(state, event, clock)
   const result = reduceLocalEvent(state, event)
   if (result.discarded || result.state === null) return result
-  let next = expireBadgeDedupe(result.state)
+  let next = normalizeCatalogConnect(expireBadgeDedupe(result.state))
   if (LOCAL_LIFE_EVENTS.has(event.type) && next.source === 'catalog') {
     next = { ...next, source: 'local' }
   }
@@ -499,6 +577,7 @@ function reduceLocalEvent(
           decision: {
             requestId: event.requestId,
             approval: state.pendingApproval,
+            catalogConnect: state.catalogConnect,
             superseded: false,
           },
         },
@@ -528,6 +607,7 @@ function reduceLocalEvent(
           ...state,
           phase: 'awaiting_approval',
           pendingApproval: d.approval,
+          catalogConnect: d.catalogConnect,
           decision: undefined,
         },
         effects: [reconcile],
@@ -649,42 +729,7 @@ export interface SessionFsmStore {
 }
 
 /**
- * The session-summary shape from `listSessions().items[number]` — the subset of
- * fields the badge projection seeds from.
- */
-export interface SeedSessionSummary {
-  chatId: string
-  state?: SessionLifecycleState
-  activeTaskId?: string
-  pendingApproval?: PendingApprovalLite
-  tokens?: SessionTokensLite
-}
-
-/**
- * Seed the per-chat badge projection for one agent's server sessions by
- * dispatching a `SERVER_SNAPSHOT` per chat. Shared by the two sidebar loaders
- * (useChatListController cross-agent + useAgentChatController per-agent); D4 /
- * §4.1 R2 owns "a snapshot never degrades a live task". SERVER_SNAPSHOT emits no
- * effects, so a bare dispatch is safe.
- */
-export function seedSessionSnapshots(
-  fsm: SessionFsmStore,
-  agentRef: string,
-  sessions: readonly SeedSessionSummary[]
-): void {
-  for (const session of sessions) {
-    fsm.dispatch(makeTaskKey(agentRef, session.chatId), {
-      type: 'SERVER_SNAPSHOT',
-      state: session.state ?? 'idle',
-      activeTaskId: session.activeTaskId,
-      pendingApproval: session.pendingApproval,
-      tokens: session.tokens,
-    })
-  }
-}
-
-/**
- * Seed the badges of one published catalog page. Unlike `seedSessionSnapshots`,
+ * Seed the badges of one published catalog page. Unlike a `SERVER_SNAPSHOT`,
  * a catalog row may lower a phase, so it only lands on an entry this device has
  * left alone for the outbox grace (see `reduceCatalogSnapshot`).
  *
@@ -703,6 +748,7 @@ export function seedCatalogSnapshots(
       state: item.state,
       activeTaskId: item.activeTaskId,
       pendingApproval: item.pendingApproval,
+      ...(item.pendingConnect ? { pendingConnect: item.pendingConnect } : {}),
       issueSeq: page.issueSeq,
       issuedAt: page.issuedAt,
     })

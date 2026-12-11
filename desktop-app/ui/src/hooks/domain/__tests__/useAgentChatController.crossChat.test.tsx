@@ -24,6 +24,7 @@ import {
   ipcHttpError,
   ipcServerErrorMentioning403,
 } from './__fixtures__/ipcErrors'
+import { catalogBridgeFor } from './__fixtures__/mockClerum'
 
 type ProgressHandler = (event: TaskProgressStreamEvent) => void | Promise<void>
 // Record every hold the controller requests; the hold itself goes through the
@@ -80,11 +81,19 @@ function installClerumHarness() {
     return { taskId: `task-${taskIndex}`, status: 'pending' }
   })
 
+  // The list reads the session catalog and the tombstones of main's store.
+  const catalogBridge = catalogBridgeFor({
+    environmentKey: 'env-test',
+    userId: 'user-test',
+    teamId: 'team-test',
+  })
   Object.defineProperty(window, 'clerum', {
     configurable: true,
     writable: true,
     value: {
+      catalog: catalogBridge.catalog,
       chat: {
+        listTombstones: catalogBridge.listTombstones,
         list: vi.fn(async (agentRef: string) => chatsByAgent.get(agentRef) || []),
         create: vi.fn(async (_agentRef: string, chatId: string) => {
           const meta = createChatMeta(chatId)
@@ -136,7 +145,6 @@ function installClerumHarness() {
           chats: chatsByAgent.get(agentRef) || [],
           deletedChatIds: [...deletedChatIds],
         })),
-        dismissOnboarding: vi.fn(async () => undefined),
       },
       rpc: {
         listSessions,

@@ -16,7 +16,7 @@ import {
   resetComposerDraftStore,
   setComposerDraft,
 } from '@lib/composerDraftStore'
-import { serverSessionMessages, serverSessions } from './__fixtures__/catalogFixtures'
+import { catalogRows, serverSessionMessages } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
@@ -69,8 +69,8 @@ describe('pendingChatSelection effect', () => {
       onboardingDismissed: false,
       chats: [],
     })
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
+    clerum.catalogServer.setRows(
+      catalogRows([
         {
           agent: 'agent-x',
           chatId: 'server-latest',
@@ -86,38 +86,6 @@ describe('pendingChatSelection effect', () => {
     await waitFor(() => expect(result.current.activeChatId).toBe('server-latest'))
   })
 
-  it('does not fabricate message totals for summaries from older servers', async () => {
-    clerum.chat.getIndex.mockResolvedValue({
-      version: 3,
-      lastActiveChatId: null,
-      onboardingDismissed: false,
-      chats: [],
-    })
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
-        {
-          agent: 'agent-x',
-          chatId: 'legacy-summary',
-          turnCount: 7,
-          lastActivityAt: '2026-05-01T00:00:00Z',
-        },
-      ])
-    )
-
-    const { result } = renderController({ navItem: 'chat' })
-
-    await waitFor(() =>
-      expect(result.current.chatList).toEqual(
-        expect.arrayContaining([
-          expect.objectContaining({
-            id: 'legacy-summary',
-            messageCount: 0,
-          }),
-        ])
-      )
-    )
-  })
-
   it('latest → switches to the most recent chat', async () => {
     clerum.chat.getIndex.mockResolvedValue({
       version: 1,
@@ -125,6 +93,11 @@ describe('pendingChatSelection effect', () => {
       onboardingDismissed: false,
       chats: [chatMeta('c-latest')],
     })
+    clerum.catalogServer.setRows(
+      catalogRows([
+        { agent: 'agent-x', chatId: 'c-latest', lastActivityAt: '2026-05-01T00:00:00Z' },
+      ])
+    )
     const { result, rerender } = renderController({ navItem: 'agents' })
     await settleMount()
 
@@ -157,6 +130,9 @@ describe('pendingChatSelection effect', () => {
       onboardingDismissed: false,
       chats: [chatMeta('c-older')],
     })
+    clerum.catalogServer.setRows(
+      catalogRows([{ agent: 'agent-x', chatId: 'c-older', lastActivityAt: '2026-05-01T00:00:00Z' }])
+    )
     const { result, rerender } = renderController({ navItem: 'chat' })
 
     await waitFor(() => expect(result.current.activeChatId).toBe('c-older'))
@@ -167,6 +143,19 @@ describe('pendingChatSelection effect', () => {
       onboardingDismissed: false,
       chats: [chatMeta('c-newest'), chatMeta('c-older')],
     })
+    clerum.catalogServer.setRows(
+      catalogRows([
+        { agent: 'agent-x', chatId: 'c-newest', lastActivityAt: '2026-05-02T00:00:00Z' },
+        { agent: 'agent-x', chatId: 'c-older', lastActivityAt: '2026-05-01T00:00:00Z' },
+      ])
+    )
+    // A refresh past the head cooldown lists the newer chat in the agent's feed.
+    const realNow = Date.now.bind(Date)
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 31_000)
+    await act(async () => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await waitFor(() => expect(result.current.chatList.map(chat => chat.id)).toContain('c-newest'))
     await act(async () => {
       result.current.setPendingChatSelection('agent-x', null, { selectLatest: true })
     })
@@ -247,8 +236,8 @@ describe('pendingChatSelection effect', () => {
         throw new Error('Not authenticated during store rebind')
       })
       .mockImplementation(agentRef => clerum.readIndex(agentRef))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
+    clerum.catalogServer.setRows(
+      catalogRows([
         {
           agent: 'agent-x',
           chatId: 'prior-server',
@@ -294,6 +283,8 @@ describe('pendingChatSelection effect', () => {
       await act(async () => {
         releaseIndexFailure.resolve()
       })
+      // Catalog heads wait for menu data; the catalog entry is listed by one.
+      controller.rerender({ navItem: 'chat', loadMenuData: true })
       await waitFor(
         () =>
           expect(controller.result.current.chatList.map(chat => chat.id)).toContain('prior-server'),
@@ -340,8 +331,8 @@ describe('pendingChatSelection effect', () => {
         throw new Error('Not authenticated during store rebind')
       })
       .mockImplementation(agentRef => clerum.readIndex(agentRef))
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
+    clerum.catalogServer.setRows(
+      catalogRows([
         {
           agent: 'agent-x',
           chatId: 'server-latest-after-retry',
@@ -358,12 +349,15 @@ describe('pendingChatSelection effect', () => {
       await act(async () => {
         releaseIndexFailure.resolve()
       })
+      // The facade retried its index read once; its catalog head waits for
+      // menu data, which arrives after the retry.
+      await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalledTimes(2), { timeout: 3000 })
+      controller.rerender({ navItem: 'chat', loadMenuData: true })
 
       await waitFor(
         () => expect(controller.result.current.activeChatId).toBe('server-latest-after-retry'),
         { timeout: 3000 }
       )
-      expect(clerum.chat.getIndex).toHaveBeenCalledTimes(2)
     } finally {
       releaseIndexFailure.resolve()
       controller.unmount()
@@ -371,8 +365,8 @@ describe('pendingChatSelection effect', () => {
   })
 
   it('none → selects nothing and clears the spinner', async () => {
-    clerum.rpc.listSessions.mockResolvedValue(
-      serverSessions([
+    clerum.catalogServer.setRows(
+      catalogRows([
         {
           agent: 'agent-x',
           chatId: 'must-not-auto-select',
@@ -393,7 +387,7 @@ describe('pendingChatSelection effect', () => {
     })
 
     await waitFor(() => expect(result.current.chatMessagesLoading).toBe(false))
-    await waitFor(() => expect(clerum.rpc.listSessions).toHaveBeenCalled())
+    await waitFor(() => expect(clerum.catalog.listSessions).toHaveBeenCalled())
     expect(result.current.activeChatId).toBeNull()
   })
 
@@ -428,7 +422,7 @@ describe('pendingChatSelection effect', () => {
   })
 
   it('B9: specific (not found) clears the spinner instead of spinning forever', async () => {
-    // A server-only chat surfaced by a notification while listSessions silently
+    // A server-only chat surfaced by a notification while the catalog silently
     // returns items:[] — the requested chat never appears in the merged list.
     clerum.chat.getIndex.mockResolvedValue({
       version: 1,
@@ -436,7 +430,7 @@ describe('pendingChatSelection effect', () => {
       onboardingDismissed: false,
       chats: [],
     })
-    clerum.rpc.listSessions.mockResolvedValue(serverSessions([]))
+    clerum.catalogServer.setRows(catalogRows([]))
     const { result, rerender } = renderController({ navItem: 'agents' })
     await settleMount()
 
@@ -535,7 +529,6 @@ describe('pendingChatSelection effect', () => {
     await waitFor(() =>
       expect(clerum.chat.getIndex.mock.calls.length).toBeGreaterThan(indexCallsBeforeSelection)
     )
-    expect(controller.result.current.chatListLoading).toBe(true)
 
     const actions = renderHook(() =>
       useAgentChatActionsValue(

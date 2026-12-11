@@ -15,6 +15,7 @@ import {
   CatalogSessionsPage,
   CatalogSessionsQuery,
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteFence,
   ChatDeleteResult,
   ChatIndex,
@@ -835,7 +836,11 @@ declare global {
       }
       chat: {
         list: (agentRef: string) => Promise<ChatMetadata[]>
-        create: (agentRef: string, chatId: string) => Promise<ChatMetadata>
+        create: (
+          agentRef: string,
+          chatId: string,
+          options?: ChatCreateOptions
+        ) => Promise<ChatMetadata>
         rename: (
           agentRef: string,
           chatId: string,
@@ -873,11 +878,6 @@ declare global {
         getLastActive: (agentRef: string) => Promise<string | null>
         setLastActive: (agentRef: string, chatId: string) => Promise<void>
         getIndex: (agentRef: string) => Promise<ChatIndex>
-        reconcileServerSessions: (
-          agentRef: string,
-          sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
-        ) => Promise<number>
-        dismissOnboarding: (agentRef: string) => Promise<void>
         markUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
         clearUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
         listTombstones: () => Promise<ChatTombstoneListing>

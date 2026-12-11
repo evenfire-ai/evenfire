@@ -7,6 +7,7 @@ import { assertSafeFilesystemSegment } from './pathSafety.js'
 import { codePointLength } from './sessionCatalogLimits.js'
 import type {
   ChatAuthorityScope,
+  ChatCreateOptions,
   ChatDeleteResult,
   ChatDeleteTombstone,
   ChatFile,
@@ -242,6 +243,13 @@ function parseChatIndex(raw: string): ParsedChatIndex {
       (metadata.lastTerminalAt !== undefined && typeof metadata.lastTerminalAt !== 'string')
     ) {
       throw new Error('Invalid chat index entry')
+    }
+    // Readers trust `origin === 'local'` to mean "started on this device"; any
+    // other value (another app version may write one) is removed here. It is
+    // not refused: a throw in this loop would quarantine the whole index.
+    if (metadata.origin !== undefined && metadata.origin !== 'local') delete metadata.origin
+    if (metadata.updatedAtFromServer !== undefined && metadata.updatedAtFromServer !== true) {
+      delete metadata.updatedAtFromServer
     }
   }
   // One malformed tombstone must not condemn the whole catalog (and with it every
@@ -499,15 +507,6 @@ export class ChatStore {
   private compatibilityWindows = new Map<string, ChatMessage[]>()
   private compatibilityWindowBytes = new Map<string, number>()
   private compatibilityWindowsTotalBytes = 0
-  /**
-   * Server titles of sessions the catalog reported before they were in the
-   * index, keyed by agent then chat. `createChat` reads (and drops) the entry
-   * when the user opens such a chat, so hydration stores the title the
-   * catalog already showed instead of the 'New Chat' placeholder. Written and
-   * read only inside `serializeIndex` for the agent.
-   */
-  private serverOnlyTitles = new Map<string, Map<string, string>>()
-
   private dropCompatibilityWindow(key: string): void {
     this.compatibilityWindows.delete(key)
     this.compatibilityWindowsTotalBytes -= this.compatibilityWindowBytes.get(key) ?? 0
@@ -1997,15 +1996,11 @@ export class ChatStore {
     })
   }
 
-  async setOnboardingDismissed(agentRef: string, dismissed: boolean): Promise<void> {
-    return this.serializeIndex(agentRef, async () => {
-      const index = await this.getIndex(agentRef)
-      index.onboardingDismissed = dismissed
-      await this.saveIndex(agentRef, index)
-    })
-  }
-
-  async createChat(agentRef: string, chatId: string): Promise<ChatMetadata> {
+  async createChat(
+    agentRef: string,
+    chatId: string,
+    options: ChatCreateOptions = {}
+  ): Promise<ChatMetadata> {
     return this.serializeIndex(agentRef, async () => {
       const index = await this.getIndex(agentRef)
       if (this.isDeletedInScope(index, chatId)) {
@@ -2014,17 +2009,16 @@ export class ChatStore {
       const existing = index.chats.find(c => c.id === chatId)
       if (existing) return existing
 
-      const rememberedTitles = this.serverOnlyTitles.get(agentRef)
-      const serverTitle = rememberedTitles?.get(chatId)
-      rememberedTitles?.delete(chatId)
       const now = new Date().toISOString()
       const meta: ChatMetadata = {
         id: chatId,
-        title: serverTitle ?? 'New Chat',
+        title: options.title ?? 'New Chat',
         createdAt: now,
-        updatedAt: now,
+        updatedAt: options.updatedAt ?? now,
         messageCount: 0,
       }
+      if (options.origin === 'local') meta.origin = 'local'
+      if (options.updatedAt !== undefined) meta.updatedAtFromServer = true
       index.chats.push(meta)
       await this.saveIndex(agentRef, index)
       return meta
@@ -2036,8 +2030,9 @@ export class ChatStore {
       const index = await this.getIndex(agentRef)
       const chat = index.chats.find(c => c.id === chatId)
       if (!chat) return
+      // Renaming is not activity: `updatedAt` only moves with real messages,
+      // so a renamed chat keeps its place in the list.
       chat.title = title
-      chat.updatedAt = new Date().toISOString()
       await this.saveIndex(agentRef, index)
     })
   }
@@ -2321,6 +2316,7 @@ export class ChatStore {
       }
       if (options.touchUpdatedAt !== false) {
         chat.updatedAt = new Date().toISOString()
+        delete chat.updatedAtFromServer
       }
       await this.saveIndex(agentRef, index)
     })
@@ -2395,8 +2391,11 @@ export class ChatStore {
       await this.writePagedChatUnlocked(agentRef, chatId, merged, {
         messageCount: Math.max(merged.length, indexedCount ?? 0),
       })
+      // Writing what the server already had (hydration, older turns) is not
+      // activity on this device: `updatedAt` stays where real messages left it.
       await this.updateChatIndexFromMessages(agentRef, chatId, merged, {
         preserveExistingTotals: true,
+        touchUpdatedAt: false,
       })
     })
   }
@@ -2434,6 +2433,7 @@ export class ChatStore {
           chat.errorCount = (chat.errorCount ?? 0) + (delta.errorCount ?? 0)
           chat.toolCallCount = (chat.toolCallCount ?? 0) + (delta.toolCallCount ?? 0)
           chat.updatedAt = new Date().toISOString()
+          delete chat.updatedAtFromServer
           await this.saveIndex(agentRef, index)
         }
       })
@@ -2532,77 +2532,6 @@ export class ChatStore {
       chat.lastTerminalAt = new Date().toISOString()
       await this.saveIndex(agentRef, index)
     })
-  }
-
-  /**
-   * Reconcile the local index against the server's session listing (spec §5.3).
-   * The mcp-host is the source of truth; this refreshes `updatedAt` for chats
-   * ALREADY tracked locally so the persisted sidebar order/freshness survives a
-   * cold start without a server round-trip.
-   *
-   * Deliberately does NOT create entries for server-only sessions: the sidebar's
-   * in-memory merge (`useChatListController`) already surfaces those, and a local
-   * `deleteChat` doesn't remove the server session — eagerly re-persisting it
-   * would resurrect a chat the user just deleted. Their titles are only kept in
-   * memory (`serverOnlyTitles`) so `createChat` can use them on first open.
-   *
-   * `title`, when present, is the server's own title for the session. It is
-   * stored so a cold start paints the last title the server reported instead of
-   * the hydration placeholder; the next catalog page overwrites it, so it never
-   * diverges from the server for longer than one load. The caller omits it while
-   * a local rename is pending. A title change does not touch `updatedAt`: the
-   * sidebar order stays driven by server activity. Returns the count of entries
-   * changed.
-   */
-  async upsertServerSessions(
-    agentRef: string,
-    sessions: Array<{ chatId: string; lastActivityAt?: string; title?: string }>
-  ): Promise<number> {
-    if (!sessions.length) return 0
-    return this.serializeIndex(agentRef, async () => {
-      const index = await this.getIndex(agentRef)
-      const byId = new Map(index.chats.map(chat => [chat.id, chat]))
-      let changed = 0
-      for (const session of sessions) {
-        const chat = byId.get(session.chatId)
-        if (!chat) {
-          // Server-only session: never create an entry (that would resurrect a
-          // local delete). Remember its title for `createChat`; a session sent
-          // without one (e.g. a pending local rename) forgets the old title.
-          this.rememberServerOnlyTitle(agentRef, session.chatId, session.title)
-          continue
-        }
-        let chatChanged = false
-        const lastActivityAt = session.lastActivityAt
-        if (
-          lastActivityAt &&
-          new Date(lastActivityAt).getTime() > new Date(chat.updatedAt).getTime()
-        ) {
-          chat.updatedAt = lastActivityAt
-          chatChanged = true
-        }
-        if (session.title && session.title !== chat.title) {
-          chat.title = session.title
-          chatChanged = true
-        }
-        if (chatChanged) changed += 1
-      }
-      if (changed > 0) await this.saveIndex(agentRef, index)
-      return changed
-    })
-  }
-
-  private rememberServerOnlyTitle(agentRef: string, chatId: string, title?: string): void {
-    let titles = this.serverOnlyTitles.get(agentRef)
-    if (!title) {
-      titles?.delete(chatId)
-      return
-    }
-    if (!titles) {
-      titles = new Map()
-      this.serverOnlyTitles.set(agentRef, titles)
-    }
-    titles.set(chatId, title)
   }
 
   /** Clear the unread-terminal flag (D.5), e.g. when the user opens the chat. */

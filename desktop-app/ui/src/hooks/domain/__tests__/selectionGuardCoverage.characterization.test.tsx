@@ -6,11 +6,10 @@ import {
   resetComposerDraftStore,
   setComposerDraft,
 } from '@lib/composerDraftStore'
-import { parseSessionsListResult } from '../../../../../src/rpcProxyClient'
 import { makeTaskKey } from '../../../contexts/AgentTaskTrackerContext/types'
 import type { ComposerImageAttachment } from '../../../uiTypes'
-import { deferred, serverSessionMessages } from './__fixtures__/catalogFixtures'
-import { renderController } from './__fixtures__/controllerHarness'
+import { catalogRows, deferred, serverSessionMessages } from './__fixtures__/catalogFixtures'
+import { renderController, waitForLocalIndexRead } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 let clerum: MockClerum
@@ -19,22 +18,10 @@ let uuidCounter = 0
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const remoteCatalog = () =>
-  parseSessionsListResult({
-    items: [
-      {
-        agent: 'agent-x',
-        chatId: 'catalog-latest',
-        turnCount: 1,
-        lastActivityAt: '2099-05-03T00:00:00Z',
-      },
-      {
-        agent: 'agent-x',
-        chatId: 'catalog-older',
-        turnCount: 1,
-        lastActivityAt: '2098-05-03T00:00:00Z',
-      },
-    ],
-  })
+  catalogRows([
+    { agent: 'agent-x', chatId: 'catalog-latest', lastActivityAt: '2099-05-03T00:00:00Z' },
+    { agent: 'agent-x', chatId: 'catalog-older', lastActivityAt: '2098-05-03T00:00:00Z' },
+  ])
 
 const imageForNextAgent: ComposerImageAttachment = {
   id: 'agent-y-image',
@@ -63,7 +50,7 @@ afterEach(() => {
 
 async function waitForListIdle(controller: ReturnType<typeof renderController>) {
   await waitFor(() => expect(clerum.chat.getIndex).toHaveBeenCalled())
-  await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+  await waitForLocalIndexRead()
 }
 
 async function startSpecificIndexLoad(
@@ -230,7 +217,7 @@ describe('selection intent and continuation guards', () => {
     await clerum.chat.upsertMessages('agent-x', 'requested-chat', [
       { id: 'requested-message', role: 'user', content: 'requested history', timestamp: 1 },
     ])
-    clerum.rpc.listSessions.mockResolvedValue(remoteCatalog())
+    clerum.catalogServer.setRows(remoteCatalog())
 
     const controller = renderController({ navItem: 'sandbox-ui' })
     await waitForListIdle(controller)
@@ -253,7 +240,7 @@ describe('selection intent and continuation guards', () => {
     await act(async () => {
       heldIndex.resolve(await clerum.readIndex('agent-x'))
     })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
     await waitFor(() =>
       expect(controller.result.current.chatMessages).toEqual(
         expect.arrayContaining([
@@ -295,7 +282,7 @@ describe('selection intent and continuation guards', () => {
       await act(async () => {
         heldIndex.resolve(chatIndex)
       })
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       expect(controller.result.current.activeChatId).toBe('newer-selection')
       expect(controller.result.current.chatMessages).toEqual([])
       expect(controller.result.current.chatMessagesLoading).toBe(true)
@@ -330,7 +317,7 @@ describe('selection intent and continuation guards', () => {
         if (localHistoryEntered) await heldHistory.returned.promise
         if (serverHistoryEntered) await heldSession.returned.promise
       })
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       controller.unmount()
     }
   })
@@ -345,7 +332,7 @@ describe('selection intent and continuation guards', () => {
     await act(async () => {
       heldIndex.resolve(chatIndex)
     })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
 
     expect(controller.result.current.activeChatId).toBeNull()
     expect(controller.result.current.chatMessages).toEqual([])
@@ -363,7 +350,7 @@ describe('selection intent and continuation guards', () => {
     await act(async () => {
       heldIndex.resolve(chatIndex)
     })
-    await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+    await waitForLocalIndexRead()
 
     expect(controller.result.current.activeChatId).toBeNull()
     expect(controller.result.current.chatMessages).toEqual([])
@@ -376,7 +363,7 @@ describe('selection intent and continuation guards', () => {
     await clerum.chat.upsertMessages('agent-x', 'newer-chat', [
       { id: 'newer-chat-message', role: 'user', content: 'newer history', timestamp: 1 },
     ])
-    clerum.rpc.listSessions.mockResolvedValue(remoteCatalog())
+    clerum.catalogServer.setRows(remoteCatalog())
     clerum.rpc.loadSessionMessages.mockResolvedValue(
       await serverSessionMessages('agent-x', 'catalog-latest')
     )
@@ -566,7 +553,7 @@ describe('selection intent and continuation guards', () => {
     try {
       await enteredUpsert.promise
       controller.rerender({ selectedAgent: 'agent-y', agentNames: ['agent-x', 'agent-y'] })
-      await waitFor(() => expect(controller.result.current.chatListLoading).toBe(false))
+      await waitForLocalIndexRead()
       act(() => controller.result.current.handleAddComposerImageAttachments([imageForNextAgent]))
       expect(controller.result.current.composerImageAttachments).toEqual(
         expect.arrayContaining([expect.objectContaining({ id: imageForNextAgent.id })])

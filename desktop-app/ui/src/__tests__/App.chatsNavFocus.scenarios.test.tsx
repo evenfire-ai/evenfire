@@ -4,7 +4,7 @@ import { act, fireEvent, screen } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import { ipcGenericForbidden, ipcWakeAnswer } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
-import type { SessionsListResult, WakeHostResult } from '../../../src/types'
+import type { WakeHostResult } from '../../../src/types'
 import {
   A,
   B,
@@ -14,7 +14,6 @@ import {
   bootApp,
   formatTimeline,
   installShellBridge,
-  sessionsFor,
   setChatTimes,
   setUpShellEnvironment,
   settle,
@@ -119,7 +118,7 @@ type HeldRead = {
   fail: () => void
 }
 
-type HeldChannel = 'rpc:listSessions' | 'rpc:wakeHost' | 'rpc:getHostStatus'
+type HeldChannel = 'rpc:loadSessionMessages' | 'rpc:wakeHost' | 'rpc:getHostStatus'
 
 function holdRead(
   held: HeldRead[],
@@ -137,9 +136,10 @@ function holdRead(
 }
 
 /**
- * Hold the reads of `agentRef` while `isHeld()`: its catalog pages, its fresh
- * wakes and its status probes. A non-fresh wake (opening a chat) answers at
- * once: it is not an access check.
+ * Hold the reads of `agentRef` while `isHeld()`: its transcripts (the opening
+ * reconcile), its fresh wakes and its status probes. A non-fresh wake (opening
+ * a chat) answers at once: it is not an access check. The session catalog is
+ * not a read of the host: the list never puts a host on hold.
  */
 function holdHostReads(
   bridge: ShellBridge,
@@ -147,10 +147,21 @@ function holdHostReads(
   isHeld: () => boolean,
   held: HeldRead[]
 ) {
-  bridge.rpc.listSessions = vi.fn((ref: string, _cursor: unknown, params: unknown) => {
-    if (ref !== agentRef || !isHeld()) return Promise.resolve(sessionsFor(ref))
-    return holdRead(held, 'rpc:listSessions', params, () => sessionsFor(ref))
-  })
+  const loadSessionMessages = bridge.rpc.loadSessionMessages.getMockImplementation() as (
+    ...args: unknown[]
+  ) => Promise<unknown>
+  bridge.rpc.loadSessionMessages = vi.fn(
+    (ref: string, agent: string, chatId: string, ...rest: unknown[]) => {
+      if (ref !== agentRef || !isHeld()) return loadSessionMessages(ref, agent, chatId, ...rest)
+      const transcript = loadSessionMessages(ref, agent, chatId, ...rest)
+      return holdRead(
+        held,
+        'rpc:loadSessionMessages',
+        { check: 'transcript', chatId },
+        () => transcript
+      )
+    }
+  )
   bridge.rpc.wakeHost = vi.fn((ref: string, options?: { fresh?: boolean }) => {
     if (ref !== agentRef || !isHeld() || options?.fresh !== true) {
       return Promise.resolve(wakeAnswers.notStateless)
@@ -217,22 +228,20 @@ async function startWithAHeldAndBSelected() {
   holdHostReads(bridge, A, () => holdA.value, heldA)
   await bootApp()
 
-  // Start from B: opening X then switches the selection to A and loads A's chat
-  // list. With the 5s catalog cache expired, that load issues a fresh read of A's
-  // catalog, which stays in flight while the user moves on.
+  // Start from B: opening X then switches the selection to A and reconciles X
+  // against its host. That transcript read stays in flight while the user
+  // moves on.
   await openAgentWorkspaceOfB()
-  const realNow = Date.now.bind(Date)
-  vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 60_000)
   holdA.value = true
   const xTabId = await openChatXFromSidebar()
-  expect(heldA.length, formatTimeline(recorder, 'catalog read of A in flight')).toBeGreaterThan(0)
+  expect(heldA.length, formatTimeline(recorder, 'transcript read of A in flight')).toBeGreaterThan(
+    0
+  )
 
   await openAgentWorkspaceOfB()
 
-  // A's catalog read fails with a 403 that does not confirm revocation, and so
-  // does the uncached re-read `readSessionCatalog` issues on an authorization
-  // error: the real catalog continuation puts A on an uncertain hold while B
-  // stays selected.
+  // A's transcript read fails with a 403 that does not confirm revocation: the
+  // real reconcile puts A on an uncertain hold while B stays selected.
   mark('hold-a')
   for (let pass = 0; pass < 4 && heldA.length; pass += 1) {
     heldA.splice(0).forEach(read => read.fail())
@@ -462,17 +471,16 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       await bootApp()
       await openChatXFromSidebar()
 
-      // Open Z of B with the catalog cache expired: B's catalog read stays in
-      // flight while the user goes back to X of A.
-      const realNow = Date.now.bind(Date)
-      vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 60_000)
+      // Open Z of B: its transcript read stays in flight while the user goes
+      // back to X of A.
       holdB = true
       mark('open-z')
       fireEvent.click(await screen.findByRole('button', { name: 'Open Chat Z' }))
       await settle()
-      expect(heldB.length, formatTimeline(recorder, 'catalog read of B in flight')).toBeGreaterThan(
-        0
-      )
+      expect(
+        heldB.length,
+        formatTimeline(recorder, 'transcript read of B in flight')
+      ).toBeGreaterThan(0)
       const xTabId = await openChatXFromSidebar()
 
       // The 403 that does not confirm revocation puts B on an uncertain hold.

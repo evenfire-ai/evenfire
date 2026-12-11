@@ -97,27 +97,36 @@ export function resolveConnectResumeTargets(
   if (!server) return []
   const targets: ApprovalDecisionTarget[] = []
   for (const [chatKey, entry] of Object.entries(snapshot)) {
-    const approval = entry.pendingApproval
-    if (
-      entry.phase !== 'awaiting_approval' ||
-      !approval ||
-      approval.reason !== 'connect_required' ||
-      approval.mcpServerName !== server ||
-      !entry.activeTaskId
-    ) {
-      continue
-    }
+    if (entry.phase !== 'awaiting_approval' || !entry.activeTaskId) continue
+    const requestId = connectRequestFor(entry, server)
+    if (requestId === undefined) continue
     const { agentRef, chatId } = parseTaskKey(chatKey)
     targets.push({
       agentRef,
       chatId,
       taskId: entry.activeTaskId,
-      requestId: approval.requestId,
+      requestId,
       decision: 'approve',
       source: 'connect_completed',
     })
   }
   return targets
+}
+
+/**
+ * The request a completion for `server` resumes on this entry. The local
+ * descriptor wins; a chat never opened here only has the connect its catalog
+ * page named, which exists for `connect_required` approvals alone.
+ */
+function connectRequestFor(entry: SessionFsmState, server: string): string | undefined {
+  const approval = entry.pendingApproval
+  if (approval) {
+    return approval.reason === 'connect_required' && approval.mcpServerName === server
+      ? approval.requestId
+      : undefined
+  }
+  const connect = entry.catalogConnect
+  return connect && connect.mcpServerName === server ? connect.requestId : undefined
 }
 
 /**
@@ -198,10 +207,27 @@ export async function decideApproval(
   // deciding a chat never loaded / another team after RESET): the server is
   // idempotent, so blocking would be a false negative.
   if (hasEntry) {
+    // Only a connect completion may decide the request a catalog page named: no
+    // other surface can carry it, and a local descriptor always takes over.
     const awaitingThis =
-      entry!.phase === 'awaiting_approval' && entry!.pendingApproval?.requestId === target.requestId
+      entry!.phase === 'awaiting_approval' &&
+      (entry!.pendingApproval?.requestId === target.requestId ||
+        (target.source === 'connect_completed' &&
+          entry!.pendingApproval === undefined &&
+          entry!.catalogConnect?.requestId === target.requestId &&
+          entry!.catalogConnect.taskId === target.taskId))
     if (!awaitingThis) {
       deps.pushToast('That request was already handled.', 'info')
+      // The card the user clicked shows a request this device no longer holds
+      // (a catalog page replaced it), so re-derive the chat to paint the real one.
+      // A decide in flight leaves the entry in `processing` and converges on its
+      // own; the bell and the OS notification are not looking at the chat.
+      if (
+        (target.source === 'in_chat' || target.source === 'placeholder') &&
+        entry!.phase === 'awaiting_approval'
+      ) {
+        deps.reconcile(chatKey, 'stale_approval_card', entry!.activeTaskId)
+      }
       return 'not_awaiting'
     }
     // Step 2 — optimistic dispatch: badge flips to Running immediately.

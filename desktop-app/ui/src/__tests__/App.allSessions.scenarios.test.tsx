@@ -2,8 +2,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import { SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
-import { deferred, serverSessions } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
-import type { SessionsListResult } from '../../../src/types'
+import { CATALOG_PAGE_LIMIT } from '@constants/sessionCatalog'
+import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
+import type { MockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import type { CatalogSessionsQuery } from '../../../src/types'
 import {
   A,
   B,
@@ -13,10 +16,10 @@ import {
   addChats,
   blankTabsCreatedSince,
   bootApp,
+  catalogRowsFor,
   formatTimeline,
   installShellBridge,
   serveAccessCatalog,
-  sessionsFor,
   setUpShellEnvironment,
   settle,
   tearDownShellEnvironment,
@@ -157,20 +160,16 @@ async function openFilesWithDrawer() {
   expect(drawerVisible(), formatTimeline(recorder, 'drawer over Files')).toBe(true)
 }
 
-/** Holds `listSessions` reads while `hold.value` is set (boot reads answer). */
+/** Holds session catalog reads while held (boot reads answer). */
 function holdCatalogReads(bridge: ShellBridge) {
-  const hold = { value: false }
-  const held: Array<() => void> = []
-  bridge.rpc.listSessions = vi.fn((agentRef: string) => {
-    const page = sessionsFor(agentRef)
-    if (!hold.value) return Promise.resolve(page)
-    const d = deferred<SessionsListResult>()
-    held.push(() => d.resolve(page))
-    return d.promise
-  })
-  return { hold, held }
+  const server = (bridge as unknown as MockClerum).catalogServer
+  return {
+    setHold: (value: boolean) => server.holdCalls(value),
+    pending: () => server.pending(),
+  }
 }
 
+/** Moves the clock past the feeds' 30 s head cooldown. */
 function expireCatalogCache() {
   const realNow = Date.now.bind(Date)
   vi.spyOn(Date, 'now').mockImplementation(() => realNow() + 60_000)
@@ -292,23 +291,26 @@ describe('All sessions tab', () => {
 
   it('S-3: a catalog read of A resolved after "Show all" does not switch away from the list', async () => {
     const bridge = installShellBridge()
-    const { hold, held } = holdCatalogReads(bridge)
+    const catalog = holdCatalogReads(bridge)
     addOlderChatsOfA()
     await bootApp()
     await openChatFromSidebar(A, X)
 
     expireCatalogCache()
-    hold.value = true
+    catalog.setHold(true)
     const loads = transcriptMark(bridge)
     clickShowAll()
     await settle(4)
     // The selection effect re-ran for A on the route change: its catalog read
     // is the one in flight.
-    expect(held.length, formatTimeline(recorder, 'catalog read in flight')).toBeGreaterThan(0)
+    expect(
+      catalog.pending().length,
+      formatTimeline(recorder, 'catalog read in flight')
+    ).toBeGreaterThan(0)
 
     mark('release-catalog')
-    hold.value = false
-    held.splice(0).forEach(release => release())
+    catalog.setHold(false)
+    catalog.pending().forEach(call => call.release())
     await settle()
 
     const final = latest()
@@ -455,14 +457,14 @@ describe('All sessions tab', () => {
 
     const counts = () => ({
       getIndex: bridge.chat.getIndex.mock.calls.length as number,
-      listSessions: bridge.rpc.listSessions.mock.calls.length as number,
+      catalogReads: bridge.catalog.listSessions.mock.calls.length as number,
       advance: advance.mock.calls.length,
     })
     const delta = (before: ReturnType<typeof counts>) => {
       const after = counts()
       return {
         getIndex: after.getIndex - before.getIndex,
-        listSessions: after.listSessions - before.listSessions,
+        catalogReads: after.catalogReads - before.catalogReads,
         advance: after.advance - before.advance,
       }
     }
@@ -476,10 +478,10 @@ describe('All sessions tab', () => {
       {
         navItem: latest().navItem,
         getIndex: chatDelta.getIndex,
-        listSessionsAtMostOne: chatDelta.listSessions <= 1,
+        catalogReadsAtMostOne: chatDelta.catalogReads <= 1,
         advance: chatDelta.advance,
       },
-      { navItem: 'sessions', getIndex: 1, listSessionsAtMostOne: true, advance: 1 }
+      { navItem: 'sessions', getIndex: 1, catalogReadsAtMostOne: true, advance: 1 }
     )
 
     const fromFilter = counts()
@@ -489,7 +491,7 @@ describe('All sessions tab', () => {
     expectState(
       'S-12 filter change',
       { rows: tableRows().every(row => row.startsWith(`${A}/`)), ...delta(fromFilter) },
-      { rows: true, getIndex: 0, listSessions: 0, advance: 0 }
+      { rows: true, getIndex: 0, catalogReads: 0, advance: 0 }
     )
 
     mark('files')
@@ -501,7 +503,7 @@ describe('All sessions tab', () => {
     expectState(
       'S-12 from Files',
       { navItem: latest().navItem, ...delta(fromFiles) },
-      { navItem: 'sessions', getIndex: 0, listSessions: 0, advance: 1 }
+      { navItem: 'sessions', getIndex: 0, catalogReads: 0, advance: 1 }
     )
   })
 
@@ -992,22 +994,16 @@ describe('"View all" from New chat', () => {
   it('C10: "View all" also appears when the server has more sessions of A than the five listed', async () => {
     const bridge = installShellBridge()
     addOlderChatsOfA()
-    const page = sessionsFor(A)
-    bridge.rpc.listSessions = vi.fn((agentRef: string) =>
-      Promise.resolve(
-        agentRef === A
-          ? serverSessions(
-              page.items.map(item => ({
-                agent: item.agent,
-                chatId: item.chatId,
-                title: item.title,
-                lastActivityAt: item.lastActivityAt,
-              })),
-              'cursor-2'
-            )
-          : sessionsFor(agentRef)
-      )
+    // The catalog holds more sessions of A than one page: older ones beyond
+    // the local index, so the first page ends with a cursor.
+    const catalogServer = (bridge as unknown as MockClerum).catalogServer
+    const olderOnServer = Array.from({ length: CATALOG_PAGE_LIMIT }, (_, n) =>
+      dbRow(A, `chat-a-old-${n}`, Date.parse('2026-10-01T10:00:00.000Z') - n * 60_000)
     )
+    bridge.catalog.listSessions = vi.fn((query: CatalogSessionsQuery = {}) => {
+      catalogServer.setRows([...catalogRowsFor(), ...olderOnServer])
+      return catalogServer.listSessions(query)
+    })
     await bootApp()
     await openChatFromSidebar(A, X)
     await newChat()
