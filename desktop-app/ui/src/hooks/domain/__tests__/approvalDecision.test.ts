@@ -106,6 +106,26 @@ describe('decideApproval — guard (step 1)', () => {
     expect(deps.pushToast).toHaveBeenCalledWith('That request was already handled.', 'info')
   })
 
+  it('a second approve or deny of a settled request does not call the RPC again', async () => {
+    const deps = buildDeps()
+    seedAwaiting(deps)
+    expect(await decideApproval(deps, { ...target, decision: 'deny' })).toBe('ok')
+    deps.fsm.dispatch(chatKey, {
+      type: 'SERVER_SNAPSHOT',
+      state: 'idle',
+      snapshotEpoch: deps.fsm.getState(chatKey)?.epoch ?? 0,
+    })
+    expect(deps.fsm.getState(chatKey)?.phase).toBe('idle')
+    deps.deny.mockClear()
+    deps.approve.mockClear()
+    expect(await decideApproval(deps, { ...target, decision: 'deny' })).toBe('not_awaiting')
+    expect(await decideApproval(deps, target)).toBe('not_awaiting')
+    expect(deps.deny).not.toHaveBeenCalled()
+    expect(deps.approve).not.toHaveBeenCalled()
+    expect(deps.fsm.getState(chatKey)?.phase).toBe('idle')
+    expect(deps.fsm.getState(chatKey)?.pendingApproval).toBeUndefined()
+  })
+
   it('skips the guard AND the optimistic dispatch when the chatKey has no entry (bell)', async () => {
     const deps = buildDeps()
     await decideApproval(deps, { ...target, source: 'inapp_bell' })

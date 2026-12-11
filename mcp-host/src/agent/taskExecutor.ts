@@ -1369,10 +1369,20 @@ export class TaskExecutor {
       // → lifecycle.transition('completed') fires (SseProgressReporter subscription).
 
       const denialMessage = `Tool \`${toolName}\` was denied by the user. The operation was not performed.`
+      // Store the denial before the terminal transition. The callback used to be
+      // fire-and-forget, so a reconcile that polled the task result in the same
+      // turn could miss the text and leave the approval card up.
+      this.task.result = {
+        response: denialMessage,
+        model: this.deps.modelName,
+        toolsUsed: [],
+      }
       if (this.task.responseCallback) {
-        this.task.responseCallback({ response: denialMessage }).catch(err => {
+        try {
+          await this.task.responseCallback({ response: denialMessage })
+        } catch (err) {
           logger.error({ taskId: this.taskId, err }, 'Failed to send denial')
-        })
+        }
       }
 
       this.state = 'completed'

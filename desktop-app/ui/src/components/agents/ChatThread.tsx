@@ -1026,6 +1026,7 @@ export function ChatThread({
           onCancelTask={onCancelTask}
           decideApproval={decideApproval}
           pendingApproval={sessionStateByChatId[activeChatId]?.pendingApproval}
+          settledApprovalRequestId={sessionStateByChatId[activeChatId]?.settledApprovalRequestId}
           agentContextByName={agentContextByName}
         />
       )}

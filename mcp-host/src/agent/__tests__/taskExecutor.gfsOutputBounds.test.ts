@@ -394,6 +394,7 @@ it('denies shell approval without executing the command', async () => {
     expect(fs.existsSync(path.join(callerWorkspace, proofFile))).toBe(false)
     expect(scenario.providerRequests).toHaveLength(1)
     expect(responsePayloads.join('\n')).toContain('was denied by the user')
+    expect(executor.sourceTask.result?.response).toContain('was denied by the user')
   } finally {
     scenario.dispose()
   }

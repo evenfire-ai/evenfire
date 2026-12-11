@@ -1,6 +1,6 @@
 import type { TaskState, TaskStatus } from '@contexts/AgentTaskTrackerContext'
 import type { ApprovalInputPreview, TaskProgress } from '@/uiTypes'
-import type { ShellCardDescriptor } from '../../../../src/types'
+import type { SessionLifecycleState, ShellCardDescriptor } from '../../../../src/types'
 
 /** Accept only the bounded text projection, never other pending-tool fields. */
 export function readApprovalInputPreview(value: unknown): ApprovalInputPreview | undefined {
@@ -95,4 +95,36 @@ export function trackerStateToTaskProgress(state: TaskState): TaskProgress {
     cancelReason:
       state.terminalResult?.kind === 'cancelled' ? state.terminalResult.reason : undefined,
   }
+}
+
+/**
+ * What the shared progress map should show for one tracker frame.
+ *
+ * The tracker is per window and can still say `suspended` after a denial or
+ * approval has already closed that request — the terminal event was dropped,
+ * or a replay arrived late. Every view reads this map, so the session
+ * projection wins: a settled request id never offers Approve/Deny again, and
+ * an idle session never keeps the running approval stepper.
+ */
+export function presentApprovalProgress(input: {
+  trackerStatus: TaskProgress['status']
+  trackerRequestId?: string
+  fallbackRequestId?: string
+  sessionState?: SessionLifecycleState
+  settledApprovalRequestId?: string
+}): { status: TaskProgress['status']; hideApproval: boolean } {
+  const requestId = input.trackerRequestId ?? input.fallbackRequestId
+  const closedRequest = Boolean(
+    input.settledApprovalRequestId && requestId === input.settledApprovalRequestId
+  )
+  const sessionIdle = input.sessionState === 'idle'
+  let status = input.trackerStatus
+  // Hide the buttons once this request was decided or the session is idle.
+  // Leave every other frame alone, including a rejoin that paints the FSM
+  // approval onto a tracker that has not replayed `suspended` yet.
+  const hideApproval = closedRequest || (sessionIdle && status === 'suspended')
+  if (hideApproval && status === 'suspended') {
+    status = sessionIdle ? 'completed' : 'active'
+  }
+  return { status, hideApproval }
 }
