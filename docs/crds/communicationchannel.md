@@ -206,10 +206,11 @@ the channel's credentials Secret. Control UI shows it as the Credentials badge.
 | `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)), or HCC failed to reconcile the reader's ServiceAccount, Role or RoleBinding. The `message` tells the two apart. |
 
 The stored condition stays as it is while HCC has not synced its list of
-CommunicationChannels. It also stays, for a channel that names its own Secret,
-when a Host reconcile fails to read the credentials Secrets or to apply the
-channel-reader Deployment. HCC does not write to a channel whose Host does not
-exist.
+CommunicationChannels. It also stays when a Host reconcile ends before the
+channel-reader step, for example because the Host's own Secret is missing, and,
+for a channel that names its own Secret, when the reconcile fails to read the
+credentials Secrets or to apply the channel-reader Deployment. HCC does not
+write to a channel whose Host does not exist.
 
 ## Additional Printer Columns
 
