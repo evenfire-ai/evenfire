@@ -373,9 +373,10 @@ the kill switch keeps working; that answer's `warnings` entry has `code`
 `spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again`.
 A create or update with one of the refused changes answers 500 while the list
 fails, and nothing is written.
-The warning comes only in that answer. If **Set to Manual now** gets no answer
+Either warning comes only in the answer to the write that lowered the ceiling.
+If **Set to Manual now** gets no answer
 to its write and then finds Manual on a later read, it shows no warning,
-though those sessions get cards again all the same. The warning judges the
+though those sessions get cards again all the same. Either warning judges the
 request, not what was stored: on a Host CRD that prunes `modeCeiling`
 (v0.12.1), the answer carries it although no ceiling was stored.
 The check compares the incoming Host CR with the stored one, not the
