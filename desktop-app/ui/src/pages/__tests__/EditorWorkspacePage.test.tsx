@@ -7,6 +7,8 @@ import { EditorDocumentOwner } from '@lib/editor/documentOwner'
 import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
 import { EditorPresentationMount } from '@lib/editor/presentationMount'
 import type { EditorEntry } from '@lib/editor/registry.types'
+import { cleanupNativeCommitTestHarness } from '../../../../testSupport/appService.nativeCommitTestHarness.js'
+import { createEditorProducerComposition } from '../../../../testSupport/editorProducerComposition.js'
 import { EditorWorkspacePage } from '../EditorWorkspacePage'
 
 const commandLoader = vi.hoisted(() => ({
@@ -175,44 +177,34 @@ async function mountConflictPage() {
 }
 
 it('keeps the receiptless 412 modal visible and waits for explicit Fetch before reading', async () => {
+  const resourceId = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+  // The 412 and both reads come from Main through IPC and preload, with GFS
+  // producer responses over one controlled storage row.
+  const composition = await createEditorProducerComposition({
+    resourceId,
+    name: 'note.md',
+    text: 'base',
+  })
   const owner = new EditorDocumentOwner()
-  owner.publish(
-    {
-      authenticated: true,
-      me: { id: 'member' },
-      sessionGeneration: 1,
-      sandboxUiSessionEpoch: 1,
-      editorService: {
-        environmentKey: 'dev',
-        restRouteBase: 'https://service.example.test',
-        configuredRpcOrigin: null,
-      },
-    } as never,
-    owner.capture()
-  )
+  owner.publish((await composition.session()) as never, owner.capture())
   const workspace = owner.getWorkspace()!
-  const read = vi
-    .fn()
-    .mockResolvedValueOnce({
-      kind: 'content' as const,
-      text: 'base',
-      version: 1,
-      bytes: new TextEncoder().encode('base'),
-      codec: { bom: false, newline: 'lf' as const },
-      resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
+  const identity = workspace.workspace.identity
+  let entryId = ''
+  const read = vi.fn((budget: { remainingMs: number; wallCutoffMs: number }) =>
+    composition.bridge.editorRead({
+      workspace: identity,
+      entryIncarnation: entryId,
+      requestId: crypto.randomUUID(),
+      drive: 'main',
+      resourceId,
+      uri: composition.uri,
+      ...budget,
     })
-    .mockResolvedValueOnce({
-      kind: 'content' as const,
-      text: 'server version 2',
-      version: 2,
-      bytes: new TextEncoder().encode('server version 2'),
-      codec: { bom: false, newline: 'lf' as const },
-      resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
-    })
+  )
   const admitted = owner.admitReadEntry(
-    workspace.workspace.identity.workspaceIncarnation,
+    identity.workspaceIncarnation,
     workspace.registry.begin()!,
-    { drive: 'main', resourceId: 'resource' },
+    { drive: 'main', resourceId },
     () => true,
     {
       read,
@@ -224,16 +216,15 @@ it('keeps the receiptless 412 modal visible and waits for explicit Fetch before 
     }
   )
   if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+  entryId = admitted.entry.id
   const reader = admitted.entry.value.reader
   const retry = vi.fn(() => reader.startReload())
   const closeHold = owner.holdCloseDecision(admitted.entry.workspaceId, admitted.entry.id)
   try {
     await act(async () => {
       reader.start()
-      await Promise.resolve()
-      await Promise.resolve()
-      await Promise.resolve()
     })
+    await waitFor(() => expect(reader.view()).toMatchObject({ kind: 'visible', text: 'base' }))
     render(
       <EditorWorkspacePage
         entry={admitted.entry as EditorEntry<DocumentEditorEntry>}
@@ -251,6 +242,8 @@ it('keeps the receiptless 412 modal visible and waits for explicit Fetch before 
     const input = await screen.findByRole('textbox', { name: 'Edit note.md' })
     fireEvent.change(input, { target: { value: 'local draft' } })
     await waitFor(() => expect(reader.hasUnresolvedText()).toBe(true))
+    // Another client advances the file, so the stored version refuses this If-Match.
+    composition.server.externalWrite('server version 2')
     await act(async () => {
       reader.startSave({
         budgetMs: 5000,
@@ -258,13 +251,25 @@ it('keeps the receiptless 412 modal visible and waits for explicit Fetch before 
         eligibilityRevision: () => 0,
         canAttribute: () => true,
         attributionRevision: () => 0,
-        send: async () => ({ kind: 'conflict' }),
+        send: (snapshot, budget) =>
+          composition.bridge.editorSave({
+            workspace: identity,
+            entryIncarnation: entryId,
+            requestId: crypto.randomUUID(),
+            drive: 'main',
+            resourceId,
+            ...budget,
+            text: snapshot.text,
+            codec: snapshot.codec,
+            ifMatch: snapshot.ifMatch,
+          }),
       })
-      await Promise.resolve()
-      await Promise.resolve()
     })
 
-    await waitFor(() => expect(reader.saveResult()).toMatchObject({ kind: 'conflict' }))
+    await waitFor(() => expect(reader.saveResult()).toEqual({ kind: 'conflict' }))
+    expect(composition.requests.filter(request => request.method === 'PUT')).toEqual([
+      expect.objectContaining({ ifMatch: 1 }),
+    ])
     expect(screen.queryByRole('dialog', { name: 'Resolve file change' })).toBeNull()
     expect(read).toHaveBeenCalledOnce()
     closeHold.release()
@@ -291,6 +296,8 @@ it('keeps the receiptless 412 modal visible and waits for explicit Fetch before 
     closeHold.release()
     cleanup()
     owner.destroy()
+    vi.unstubAllGlobals()
+    await cleanupNativeCommitTestHarness()
   }
 })
 

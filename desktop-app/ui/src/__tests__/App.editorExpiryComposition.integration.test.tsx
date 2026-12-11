@@ -10,11 +10,8 @@ import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/doc
 import { desktopQueryClient } from '@lib/queryClient'
 import { openPreviewTab } from '@lib/workspaceTabs'
 import { App } from '@/App'
-import {
-  cleanupNativeCommitTestHarness,
-  createNativeCommitTestHarness,
-} from '../../../testSupport/appService.nativeCommitTestHarness.js'
-import { testSessionMe } from '../../../testSupport/authTestFixtures.js'
+import { cleanupNativeCommitTestHarness } from '../../../testSupport/appService.nativeCommitTestHarness.js'
+import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
 
 const capture = vi.hoisted(() => ({
   current: null as null | ReturnType<typeof import('@hooks/useAppController').useAppController>,
@@ -43,66 +40,18 @@ afterEach(async () => {
 })
 
 it('keeps a close hold through ordinary File View expiry from Main, IPC and preload', async () => {
-  const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
-  const state = service as unknown as {
-    sessionToken: string
-    me: ReturnType<typeof testSessionMe>
-    sessionGeneration: number
-    sandboxUiSessionEpoch: number
-  }
-  state.sessionToken = 'fixture-token'
-  state.me = testSessionMe({ teamId: 'team-a' })
-
-  const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
-  let ipcEvent: unknown
-  let exposed: Record<string, any> | undefined
-  let resolveEditorClosePrompt: ((result: { kind: 'resolve' | 'cancelled' }) => void) | undefined
-  const ipcInvoke = vi.fn((channel: string, payload: unknown) => {
-    const handler = handlers.get(channel)
-    if (!handler) throw new Error(`unexpected IPC channel ${channel}`)
-    return handler(ipcEvent, payload)
+  const leftId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+  const rightId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+  // Main, its registered IPC handlers, the real preload bridge and GFS producer
+  // responses; only the GFS storage rows are controlled.
+  const composition = await createEditorProducerComposition({
+    resourceId: leftId,
+    name: 'left.md',
+    text: 'private-left',
+    extraFiles: [{ resourceId: rightId, name: 'right.md', text: 'private-right' }],
   })
-  vi.doMock('electron', () => ({
-    BrowserWindow: { fromWebContents: vi.fn(), getAllWindows: vi.fn(() => []) },
-    Notification: vi.fn(),
-    app: { on: vi.fn(), getPath: vi.fn(), getVersion: vi.fn() },
-    clipboard: { writeText: vi.fn() },
-    dialog: { showSaveDialog: vi.fn() },
-    contextBridge: {
-      exposeInMainWorld: (_name: string, value: Record<string, any>) => {
-        exposed = value
-      },
-    },
-    ipcRenderer: {
-      invoke: ipcInvoke,
-      on: vi.fn(),
-      off: vi.fn(),
-      removeListener: vi.fn(),
-    },
-    webUtils: { getPathForFile: vi.fn() },
-    ipcMain: {
-      handle: (channel: string, handler: (event: unknown, payload: unknown) => Promise<unknown>) =>
-        handlers.set(channel, handler),
-      on: vi.fn(),
-    },
-    shell: { openExternal: vi.fn() },
-  }))
-  const { registerGfsResolveHandler } = await import('../../../src/ipc.js')
-  const sender = {
-    mainFrame: { frameToken: 'fixture-frame' },
-    isDestroyed: () => false,
-    isCrashed: () => false,
-  }
-  registerGfsResolveHandler(
-    service as never,
-    () => ({ webContents: sender, isDestroyed: () => false }) as never
-  )
-  ipcEvent = {
-    sender,
-    senderFrame: { url: 'file:///fixture/index.html', frameToken: 'fixture-frame' },
-  }
-  await import('../../../src/preload.js')
-  if (!exposed) throw new Error('the preload did not expose the desktop bridge')
+  const { state, runtimeConfig, restA, exposed, handlers, ipcInvoke } = composition
+  let resolveEditorClosePrompt: ((result: { kind: 'resolve' | 'cancelled' }) => void) | undefined
 
   const installed = installAppControllerClerum({
     agentNames: ['agent-x'],
@@ -121,33 +70,9 @@ it('keeps a close hold through ordinary File View expiry from Main, IPC and prel
       options: [],
     },
   })
-  installed.handle.getSessionState.mockResolvedValue({
-    authenticated: true,
-    me: state.me,
-    sessionGeneration: state.sessionGeneration,
-    sandboxUiSessionEpoch: state.sandboxUiSessionEpoch,
-    editorService: {
-      environmentKey: runtimeConfig.getActiveEnvKey(),
-      restRouteBase: restA,
-      configuredRpcOrigin: new URL(runtimeConfig.config.rpcProxyBaseUrl).origin,
-    },
-  } as never)
+  installed.handle.getSessionState.mockResolvedValue((await composition.session()) as never)
   const bridge = window.clerum as unknown as Record<string, any>
-  bridge.gfs = {
-    editorSave: vi.fn(async ({ ifMatch }: { ifMatch: number }) => ({
-      kind: 'saved',
-      version: ifMatch + 1,
-    })),
-    resolve: vi.fn(async (uri: string) => ({
-      kind: 'file',
-      gfsUri: uri,
-      name: 'ordinary.md',
-      bytes: 7,
-      version: 1,
-      pathCache: null,
-    })),
-    resolveWithEditorEvidence: exposed.gfs.resolveWithEditorEvidence,
-  }
+  bridge.gfs = exposed.gfs
   bridge.rpc = { ...bridge.rpc, getHostModels: vi.fn().mockResolvedValue({ models: [] }) }
   bridge.app = { rendererReady: vi.fn().mockResolvedValue(undefined) }
   bridge.window = {
@@ -226,21 +151,25 @@ it('keeps a close hold through ordinary File View expiry from Main, IPC and prel
   await waitFor(() => expect(deliver).toBeTypeOf('function'))
   const workspace = owner.getWorkspace()!
   const workspaceId = workspace.workspace.identity.workspaceIncarnation
-  const entries = ['left', 'right'].map(resourceId => {
+  const entries = [leftId, rightId].map(resourceId => {
+    let entryId = ''
     const result = owner.admitReadEntry(
       workspaceId,
       workspace.registry.begin()!,
       { drive: 'main', resourceId },
       () => true,
       {
-        read: async () => ({
-          kind: 'content' as const,
-          text: `private-${resourceId}`,
-          bytes: new TextEncoder().encode(`private-${resourceId}`),
-          version: 1,
-          codec: { bom: false, newline: 'lf' as const },
-          resource: { drive: 'main', resourceId, name: `${resourceId}.md` } as never,
-        }),
+        // The production read: the preload bridge to Main's admitted editor route.
+        read: budget =>
+          bridge.gfs.editorRead({
+            workspace: workspace.workspace.identity,
+            entryIncarnation: entryId,
+            requestId: crypto.randomUUID(),
+            drive: 'main',
+            resourceId,
+            uri: composition.uriOf(resourceId),
+            ...budget,
+          }),
         isCurrent: () => true,
         canRead: () => true,
         canExpose: () => true,
@@ -249,12 +178,17 @@ it('keeps a close hold through ordinary File View expiry from Main, IPC and prel
       }
     )
     if (result.kind !== 'admitted') throw new Error('entry admission failed')
+    entryId = result.entry.id
     result.entry.value.reader.start()
     return result.entry
   })
   await waitFor(() =>
     entries.forEach(entry => expect(entry.value.reader.view().kind).toBe('visible'))
   )
+  expect(entries.map(entry => entry.value.reader.view())).toMatchObject([
+    { text: 'private-left' },
+    { text: 'private-right' },
+  ])
   const leftInput = entries[0]!.value.reader.attachInput(
     () => true,
     () => 0

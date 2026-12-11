@@ -83,13 +83,15 @@ type ServingMethods = {
  * One Desktop editor composition from the GFS producer through Main, the
  * registered IPC handlers and the real preload bridge. Renderer tests receive
  * the exact structured-cloned outcomes the production bridge would deliver;
- * only GFS storage (one in-memory row and its bytes) is controlled.
+ * only GFS storage (in-memory rows and their bytes) is controlled.
  */
 export async function createEditorProducerComposition(options: {
   resourceId: string
   name: string
   text: string
   version?: number
+  /** Further readable files in the same drive, each with its own storage row. */
+  extraFiles?: Array<{ resourceId: string; name: string; text: string }>
 }) {
   const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
   const state = service as unknown as {
@@ -162,20 +164,33 @@ export async function createEditorProducerComposition(options: {
   const { assertIfMatch } = await import(gfsModule('api/write.ts'))
   const serving = GfsServingHandler.prototype as ServingMethods
 
-  let text = options.text
-  let row: ProducerRow = {
-    resourceId: options.resourceId,
-    drive: 'main',
-    parentResourceId: null,
-    name: options.name,
-    kind: 'file',
-    pathCache: `/${options.name}`,
-    version: options.version ?? 1,
-    bytes: Buffer.byteLength(text),
-    blobKey: null,
-    contentSha256: null,
-    deletedAt: null,
-    updatedAt: '2026-01-01T00:00:00.000Z',
+  const canonical = (resourceId: string) => resourceId.replace(/-/g, '').toLowerCase()
+  const seeds = [
+    { resourceId: options.resourceId, name: options.name, text: options.text },
+    ...(options.extraFiles ?? []),
+  ]
+  const initialRow = (seed: (typeof seeds)[number]): { row: ProducerRow; text: string } => ({
+    text: seed.text,
+    row: {
+      resourceId: seed.resourceId,
+      drive: 'main',
+      parentResourceId: null,
+      name: seed.name,
+      kind: 'file',
+      pathCache: `/${seed.name}`,
+      version: options.version ?? 1,
+      bytes: Buffer.byteLength(seed.text),
+      blobKey: null,
+      contentSha256: null,
+      deletedAt: null,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    },
+  })
+  const files = new Map(seeds.map(seed => [canonical(seed.resourceId), initialRow(seed)]))
+  const file = (resourceId: string) => {
+    const found = files.get(canonical(resourceId))
+    if (!found) throw new Error(`unknown fixture resource ${resourceId}`)
+    return found
   }
   let saveMode: EditorProducerSaveMode = 'apply'
   let saveGate: (() => Promise<void>) | null = null
@@ -183,25 +198,35 @@ export async function createEditorProducerComposition(options: {
   let writeDenied = false
   const handler = {
     deps: {
-      store: { getResource: async () => ({ ...row }) },
-      blobs: { read: async () => Readable.from([Buffer.from(text)]) },
+      store: {
+        getResource: async (_drive: string, rid: string) => {
+          const found = files.get(canonical(rid))
+          return found ? { ...found.row } : null
+        },
+      },
+      blobs: { read: async (rid: string) => Readable.from([Buffer.from(file(rid).text)]) },
       authorize: async (_ctx: unknown, _rid: string, op: string) => ({
         allowed: op !== 'write' || !writeDenied,
       }),
       writeService: {
-        replace: async (input: { ifMatch?: number; content: Buffer }) => {
+        replace: async (input: { resourceId: string; ifMatch?: number; content: Buffer }) => {
+          const current = file(input.resourceId)
           try {
-            assertIfMatch(row.version, input.ifMatch)
+            assertIfMatch(current.row.version, input.ifMatch)
           } catch {
             // Same storage refusal as GfsWriteService.assertVersion.
             throw new GfsError(
               'precondition_failed',
-              `If-Match ${input.ifMatch} does not match current version ${row.version}`
+              `If-Match ${input.ifMatch} does not match current version ${current.row.version}`
             )
           }
-          text = input.content.toString('utf8')
-          row = { ...row, version: row.version + 1, bytes: input.content.byteLength }
-          return { ...row }
+          current.text = input.content.toString('utf8')
+          current.row = {
+            ...current.row,
+            version: current.row.version + 1,
+            bytes: input.content.byteLength,
+          }
+          return { ...current.row }
         },
       },
       audit: {},
@@ -255,7 +280,7 @@ export async function createEditorProducerComposition(options: {
           res,
           claims,
           ctx,
-          options.resourceId,
+          canonical(url.pathname.split('/').at(-2)!),
           'fixture-request'
         )
       )
@@ -266,7 +291,13 @@ export async function createEditorProducerComposition(options: {
     } else {
       requests.push({ method, route: url.pathname })
       sink = await serve(res =>
-        serving.serveContent.call(handler, res, claims, ctx, options.resourceId)
+        serving.serveContent.call(
+          handler,
+          res,
+          claims,
+          ctx,
+          canonical(decodeURIComponent(url.pathname.split('/').at(-1)!))
+        )
       )
     }
     const response = new Response(sink.statusCode === 204 ? null : new Uint8Array(sink.body()), {
@@ -289,23 +320,49 @@ export async function createEditorProducerComposition(options: {
     ipcInvoke,
     fetcher,
     requests,
-    uri: `gfs://main/${options.resourceId.replace(/-/g, '').toLowerCase()}`,
-    resourceView: () => toView({ ...row }) as Record<string, unknown>,
+    uri: `gfs://main/${canonical(options.resourceId)}`,
+    uriOf: (resourceId: string) => `gfs://main/${canonical(resourceId)}`,
+    resourceView: (resourceId = options.resourceId) =>
+      toView({ ...file(resourceId).row }) as Record<string, unknown>,
     /** The renderer's session snapshot, as Main produces it for `auth:getSessionState`. */
     session: async () => structuredClone(await state.getSessionState()),
+    /** A renderer workspace fence for Main's current session, for direct bridge calls. */
+    workspaceFence: async (): Promise<EditorWorkspaceFence> => {
+      const session = (await state.getSessionState()) as {
+        me: { id: string }
+        sessionGeneration: number
+        sandboxUiSessionEpoch: number
+        editorService: EditorWorkspaceFence['editorService']
+      }
+      return {
+        rendererDocumentId: 'fixture-document',
+        workspaceIncarnation: 'fixture-workspace',
+        sandboxUiSessionEpoch: session.sandboxUiSessionEpoch,
+        accountId: session.me.id,
+        birthSessionGeneration: session.sessionGeneration,
+        editorService: session.editorService,
+      }
+    },
     server: {
-      current: () => ({ version: row.version, text }),
-      /** Restore the initial storage row so one composition can serve many generated runs. */
+      current: (resourceId = options.resourceId) => ({
+        version: file(resourceId).row.version,
+        text: file(resourceId).text,
+      }),
+      /** Restore the initial storage rows so one composition can serve many generated runs. */
       reset() {
-        text = options.text
-        row = { ...row, version: options.version ?? 1, bytes: Buffer.byteLength(text) }
+        for (const seed of seeds) files.set(canonical(seed.resourceId), initialRow(seed))
         saveMode = 'apply'
         saveGate = null
         requests.length = 0
       },
-      externalWrite(next: string) {
-        text = next
-        row = { ...row, version: row.version + 1, bytes: Buffer.byteLength(next) }
+      externalWrite(next: string, resourceId = options.resourceId) {
+        const current = file(resourceId)
+        current.text = next
+        current.row = {
+          ...current.row,
+          version: current.row.version + 1,
+          bytes: Buffer.byteLength(next),
+        }
       },
       setSaveMode(mode: EditorProducerSaveMode) {
         saveMode = mode

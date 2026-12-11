@@ -8,7 +8,10 @@ import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockCl
 import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/documentOwner'
 import { openEditorTab, selectWorkspaceTab } from '@lib/workspaceTabs'
 import { App } from '@/App'
+import type { EditorWorkspaceFence } from '../../../src/gfs/editorAuthority'
 import type { GfsWatchEvent } from '../../../src/types'
+import { cleanupNativeCommitTestHarness } from '../../../testSupport/appService.nativeCommitTestHarness.js'
+import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'
 
 const scrollIntoViewBefore = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
 let queryClient: QueryClient | undefined
@@ -27,7 +30,7 @@ vi.mock('@hooks/useAppController', async importOriginal => {
     },
   }
 })
-afterEach(() => {
+afterEach(async () => {
   cleanup()
   queryClient?.clear()
   queryClient = undefined
@@ -39,23 +42,59 @@ afterEach(() => {
   if (scrollIntoViewBefore)
     Object.defineProperty(Element.prototype, 'scrollIntoView', scrollIntoViewBefore)
   else Reflect.deleteProperty(Element.prototype, 'scrollIntoView')
+  await cleanupNativeCommitTestHarness()
 })
 
 it('offers only a text-free close decision for concealed retained work', async () => {
-  const installed = installAppControllerClerum({ agentNames: ['agent-x'] })
-  const baseSession = await window.clerum.auth.getSessionState()
-  installed.handle.getSessionState.mockImplementation(
-    async () =>
-      ({
-        ...baseSession,
-        sandboxUiSessionEpoch: 1,
-        editorService: {
-          environmentKey: 'dev',
-          restRouteBase: 'https://service.example.test',
-          configuredRpcOrigin: null,
-        },
-      }) as never
-  )
+  const resourceIds = {
+    first: 'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1',
+    second: 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2',
+    third: 'a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3',
+  } as const
+  const revealId = 'a4a4a4a4-a4a4-a4a4-a4a4-a4a4a4a4a4a4'
+  // Entry reads are Main's admitted editor route through IPC and the real
+  // preload bridge, over GFS producer responses for controlled storage rows.
+  const composition = await createEditorProducerComposition({
+    resourceId: resourceIds.first,
+    name: 'first.md',
+    text: 'private-first',
+    extraFiles: [
+      { resourceId: resourceIds.second, name: 'second.md', text: 'private-second' },
+      { resourceId: resourceIds.third, name: 'third.md', text: 'private-third' },
+      { resourceId: revealId, name: 'reveal.md', text: 'revealed work' },
+    ],
+  })
+  const { state, runtimeConfig, restA } = composition
+  const installed = installAppControllerClerum({
+    agentNames: ['agent-x'],
+    me: { id: state.me.id, teamId: 'team-a' },
+    runtimeConfigState: {
+      configured: true,
+      isLocalhost: false,
+      selectorVisible: true,
+      activeOptionId: null,
+      currentConfig: {
+        externalRestApiBaseUrl: restA,
+        rpcProxyBaseUrl: runtimeConfig.config.rpcProxyBaseUrl,
+      },
+      envKey: runtimeConfig.getActiveEnvKey(),
+      storagePath: '/harness/runtime-configs',
+      options: [],
+    },
+  })
+  installed.handle.getSessionState.mockResolvedValue((await composition.session()) as never)
+  const producedRead =
+    (workspace: EditorWorkspaceFence, resourceId: string, entryId: () => string) =>
+    (budget: { remainingMs: number; wallCutoffMs: number }) =>
+      composition.bridge.editorRead({
+        workspace,
+        entryIncarnation: entryId(),
+        requestId: crypto.randomUUID(),
+        drive: 'main',
+        resourceId,
+        uri: composition.uriOf(resourceId),
+        ...budget,
+      })
   const bridge = window.clerum as unknown as Record<string, any>
   bridge.rpc.getHostModels = vi.fn().mockResolvedValue({ models: [] })
   vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
@@ -140,11 +179,12 @@ it('offers only a text-free close decision for concealed retained work', async (
     workspace.workspace.identity.workspaceIncarnation
   )
   const workspaceId = workspace.workspace.identity.workspaceIncarnation
-  const entries = ['first', 'second', 'third'].map(id => {
+  const entries = (['first', 'second', 'third'] as const).map(id => {
+    let entryId = ''
     const result = owner.admitReadEntry(
       workspaceId,
       workspace.registry.begin()!,
-      { drive: 'main', resourceId: id },
+      { drive: 'main', resourceId: resourceIds[id] },
       () => true,
       {
         isCurrent: () => true,
@@ -152,23 +192,22 @@ it('offers only a text-free close decision for concealed retained work', async (
         canExpose: () => true,
         accepts: () => true,
         onSessionExpired: () => {},
-        read: async () => ({
-          kind: 'content',
-          text: `private-${id}`,
-          bytes: new TextEncoder().encode(`private-${id}`),
-          version: 1,
-          codec: { bom: false, newline: 'lf' },
-          resource: { drive: 'main', resourceId: id, name: `${id}.md` } as never,
-        }),
+        read: producedRead(workspace.workspace.identity, resourceIds[id], () => entryId),
       }
     )
     if (result.kind !== 'admitted') throw new Error('entry admission failed')
+    entryId = result.entry.id
     result.entry.value.reader.start()
     return result.entry
   })
   await waitFor(() =>
     entries.forEach(entry => expect(entry.value.reader.view().kind).toBe('visible'))
   )
+  expect(entries.map(entry => entry.value.reader.view())).toMatchObject([
+    { text: 'private-first' },
+    { text: 'private-second' },
+    { text: 'private-third' },
+  ])
   const firstView = entries[0]!.value.reader.view()
   if (firstView.kind !== 'visible') throw new Error('expected visible entry')
   const input = entries[0]!.value.reader.attachInput(
@@ -246,10 +285,11 @@ it('offers only a text-free close decision for concealed retained work', async (
   expect(owner.getLiveEntryForLifecycle(workspaceId, entries[0]!.id)).toBeNull()
   expect(document.body.textContent).not.toContain('private retained draft')
 
+  let revealEntryId = ''
   const revealAdmission = owner.admitReadEntry(
     workspaceId,
     workspace.registry.begin()!,
-    { drive: 'main', resourceId: 'reveal-target' },
+    { drive: 'main', resourceId: revealId },
     () => true,
     {
       isCurrent: () => true,
@@ -257,17 +297,11 @@ it('offers only a text-free close decision for concealed retained work', async (
       canExpose: () => true,
       accepts: () => true,
       onSessionExpired: () => {},
-      read: async () => ({
-        kind: 'content',
-        text: 'revealed work',
-        bytes: new TextEncoder().encode('revealed work'),
-        version: 1,
-        codec: { bom: false, newline: 'lf' },
-        resource: { drive: 'main', resourceId: 'reveal-target', name: 'reveal.md' } as never,
-      }),
+      read: producedRead(workspace.workspace.identity, revealId, () => revealEntryId),
     }
   )
   if (revealAdmission.kind !== 'admitted') throw new Error('expected reveal target admission')
+  revealEntryId = revealAdmission.entry.id
   revealAdmission.entry.value.reader.start()
   await waitFor(() =>
     expect(revealAdmission.entry.value.reader.view()).toMatchObject({ kind: 'visible' })

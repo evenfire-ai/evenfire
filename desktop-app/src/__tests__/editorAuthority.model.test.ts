@@ -36,6 +36,7 @@ type Probe = {
   me: ReturnType<typeof testSessionMe>
   sessionGeneration: number
   sandboxUiSessionEpoch: number
+  getSessionState(): Promise<unknown>
   captureEditorReceipt(
     workspace: EditorWorkspaceFence,
     current: () => boolean
@@ -52,6 +53,8 @@ type Probe = {
     work: () => Promise<T>
   ): Promise<unknown>
 }
+/** Main's own `auth:getSessionState` snapshot, as the document owner receives it. */
+type PublishedSession = Parameters<EditorDocumentOwner['publish']>[0]
 type Real = {
   probe: Probe
   workspace: EditorWorkspaceFence
@@ -60,7 +63,10 @@ type Real = {
   pending: Promise<unknown> | null
 }
 
-afterEach(cleanupNativeCommitTestHarness)
+afterEach(async () => {
+  vi.unstubAllGlobals()
+  await cleanupNativeCommitTestHarness()
+})
 
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -70,14 +76,31 @@ function deferred<T>() {
   return { promise, resolve }
 }
 
-const entryContent = (text: string, version: number): EditorReadResult => ({
-  kind: 'content',
-  text,
-  version,
-  bytes: new TextEncoder().encode(text),
-  codec: { bom: false, newline: 'lf' },
-  resource: { drive: 'main', resourceId: 'resource', name: 'note.txt' } as never,
-})
+const producerResourceId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+
+/** Main's actual editor read outcome for one GFS producer file, through IPC and preload. */
+async function producedEditorRead(text: string): Promise<EditorReadResult> {
+  const composition = await createEditorProducerComposition({
+    resourceId: producerResourceId,
+    name: 'note.txt',
+    text,
+  })
+  try {
+    return await composition.bridge.editorRead({
+      workspace: await composition.workspaceFence(),
+      entryIncarnation: 'fixture-entry',
+      requestId: crypto.randomUUID(),
+      drive: 'main',
+      resourceId: producerResourceId,
+      uri: composition.uri,
+      remainingMs: 10_000,
+      wallCutoffMs: Date.now() + 10_000,
+    })
+  } finally {
+    vi.unstubAllGlobals()
+    await cleanupNativeCommitTestHarness()
+  }
+}
 
 const coverage = { currentRead: 0, staleRead: 0, retainedSave: 0, staleSave: 0, rotatedCurrent: 0 }
 const jointCoverage = { edit: 0, denial: 0, teamChange: 0, currentTuple: 0, staleTuple: 0 }
@@ -290,7 +313,6 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
           real: {
             probe: Probe
             owner: EditorDocumentOwner
-            editorService: unknown
           }
         ) {
           await real.probe.withNativeAuthEnvironmentCommit(async () => {
@@ -298,13 +320,7 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
             real.probe.sessionGeneration += 1
           })
           real.owner.publish(
-            {
-              authenticated: true,
-              me: real.probe.me,
-              sessionGeneration: real.probe.sessionGeneration,
-              sandboxUiSessionEpoch: real.probe.sandboxUiSessionEpoch,
-              editorService: real.editorService,
-            } as never,
+            structuredClone(await real.probe.getSessionState()) as PublishedSession,
             real.owner.capture()
           )
           model.teamChanged = true
@@ -348,6 +364,8 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
     ],
     { maxCommands: 5 }
   )
+  const produced = await producedEditorRead('base')
+  expect(produced).toMatchObject({ kind: 'content', text: 'base', version: 1 })
 
   await fc.assert(
     fc.asyncProperty(commands, fc.scheduler(), async (sequence, scheduler) => {
@@ -369,23 +387,18 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
         editorService,
       }
       const owner = new EditorDocumentOwner()
-      const session = (generation: number) =>
-        ({
-          authenticated: true,
-          me: probe.me,
-          sessionGeneration: generation,
-          sandboxUiSessionEpoch: probe.sandboxUiSessionEpoch,
-          editorService,
-        }) as never
-      owner.publish(session(probe.sessionGeneration), owner.capture())
+      owner.publish(
+        structuredClone(await probe.getSessionState()) as PublishedSession,
+        owner.capture()
+      )
       const slot = owner.getWorkspace()!
       const admitted = owner.admitReadEntry(
         slot.workspace.identity.workspaceIncarnation,
         slot.registry.begin()!,
-        { drive: 'main', resourceId: 'resource' },
+        { drive: 'main', resourceId: producerResourceId },
         () => true,
         {
-          read: async () => entryContent('base', 1),
+          read: async () => structuredClone(produced),
           isCurrent: () => true,
           canRead: () => true,
           canExpose: () => true,
@@ -459,7 +472,6 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
           input,
           probe,
           owner,
-          editorService,
           response,
           scheduler,
         }
@@ -854,10 +866,7 @@ const recoveryTeamChange: RecoveryCommand = {
       state.me = testSessionMe({ teamId: team })
       state.sessionGeneration += 1
     })
-    real.owner.publish(
-      (await real.composition.session()) as Parameters<EditorDocumentOwner['publish']>[0],
-      real.owner.capture()
-    )
+    real.owner.publish((await real.composition.session()) as PublishedSession, real.owner.capture())
     model.team = team
     if (model.pending) model.pending.teamChanged = true
     expectRecoveryAligned(model, real)
@@ -923,10 +932,7 @@ it('models recovery Save authority, Save uncertainty and observation fences thro
         })
       const owner = new EditorDocumentOwner()
       try {
-        owner.publish(
-          (await composition.session()) as Parameters<EditorDocumentOwner['publish']>[0],
-          owner.capture()
-        )
+        owner.publish((await composition.session()) as PublishedSession, owner.capture())
         const edited = await new EditorCandidateController(owner, composition.bridge).edit({
           uri: composition.uri,
           isIntentCurrent: () => true,
