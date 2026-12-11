@@ -2490,11 +2490,17 @@ export class ChannelReader {
           // fetched this message: nothing could send the reply, so the agent does
           // not run.
           const target = msg.providerIdentity?.providerTarget
-          console.warn(
-            `[Main] Skipping ${msg.channelType} provider event ` +
-              `${msg.providerIdentity?.providerEventId || msg.messageId || '(none)'} for ` +
-              `CommunicationChannel ${target ? `${target.communicationChannelNamespace}/${target.communicationChannelName}` : '(none)'}: ` +
-              'no adapter of its own'
+          logCaughtError(
+            'warn',
+            'provider_event_skipped_no_adapter',
+            new Error('CommunicationChannel has no adapter of its own'),
+            {
+              channelType: msg.channelType,
+              providerEventId: msg.providerIdentity?.providerEventId || msg.messageId || null,
+              communicationChannel: target
+                ? `${target.communicationChannelNamespace}/${target.communicationChannelName}`
+                : null,
+            }
           )
           continue
         }
@@ -2824,10 +2830,16 @@ export class ChannelReader {
     const adapter = this.adapterForMessage(msg)
     if (!adapter) {
       const target = msg.providerIdentity?.providerTarget
-      console.warn(
-        `[Main] Skipping unresolved-sender notice for ${msg.channelType} CommunicationChannel ` +
-          `${target ? `${target.communicationChannelNamespace}/${target.communicationChannelName}` : '(none)'}: ` +
-          'no adapter of its own'
+      logCaughtError(
+        'warn',
+        'unresolved_sender_notice_skipped_no_adapter',
+        new Error('CommunicationChannel has no adapter of its own'),
+        {
+          channelType: msg.channelType,
+          communicationChannel: target
+            ? `${target.communicationChannelNamespace}/${target.communicationChannelName}`
+            : null,
+        }
       )
       return
     }
@@ -4049,11 +4061,9 @@ export class ChannelReader {
       }
 
       if (
-        this.adapterSwapComplete &&
-        channelSetFingerprint(prepared.effective) === channelSetFingerprint(this.channels)
+        !this.adapterSwapComplete ||
+        channelSetFingerprint(prepared.effective) !== channelSetFingerprint(this.channels)
       ) {
-        console.log('[Main] CommunicationChannel set unchanged; adapters kept')
-      } else {
         // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
         // bounded so a stuck job cannot block the restart (R1-M4).
         await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)

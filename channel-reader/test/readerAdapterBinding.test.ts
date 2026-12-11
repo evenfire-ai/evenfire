@@ -260,16 +260,23 @@ describe('reader adapter binding', () => {
       await swapExcludingC1(setup)
       const { rpc, reader, c0, c0Adapter, c1Adapter } = setup
 
-      const skipLines = warnings().filter(line =>
-        line.startsWith('[Main] Skipping telegram provider event')
-      )
-      expect(skipLines).toEqual([
-        '[Main] Skipping telegram provider event telegram:chat-c1:m-c1 for CommunicationChannel channels/c1: no adapter of its own',
+      // Every field of the line: no message body, token or sender.
+      expect(warnedEvents('provider_event_skipped_no_adapter')).toEqual([
+        {
+          level: 'warn',
+          msg: 'provider_event_skipped_no_adapter',
+          channelType: 'telegram',
+          providerEventId: 'telegram:chat-c1:m-c1',
+          communicationChannel: 'channels/c1',
+          name: 'Error',
+          code: 'Error',
+          message: 'CommunicationChannel has no adapter of its own',
+        },
       ])
       expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 'c1')])
-      const missingLines = warnings().filter(line => line.includes('"channel_adapter_missing"'))
-      expect(missingLines).toHaveLength(1)
-      for (const line of [...skipLines, ...missingLines]) {
+      const adapterLines = warnings().filter(line => line.includes('_adapter'))
+      expect(adapterLines).toHaveLength(2)
+      for (const line of adapterLines) {
         expect(line).not.toContain(tokenOf(S1))
         expect(line).not.toContain('message m-c1')
       }
@@ -321,9 +328,17 @@ describe('reader adapter binding', () => {
       await swapExcludingC1(setup)
       const { c0Adapter, c1Adapter, rpc } = setup
 
-      expect(warnings()).toContain(
-        '[Main] Skipping unresolved-sender notice for telegram CommunicationChannel channels/c1: no adapter of its own'
-      )
+      expect(warnedEvents('unresolved_sender_notice_skipped_no_adapter')).toEqual([
+        {
+          level: 'warn',
+          msg: 'unresolved_sender_notice_skipped_no_adapter',
+          channelType: 'telegram',
+          communicationChannel: 'channels/c1',
+          name: 'Error',
+          code: 'Error',
+          message: 'CommunicationChannel has no adapter of its own',
+        },
+      ])
       expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 'c1')])
       expect(c0Adapter.sendMessage).not.toHaveBeenCalled()
       expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
@@ -339,9 +354,7 @@ describe('reader adapter binding', () => {
       const { c0, c1, rpc, reader } = setup
 
       // Witness: the notice path ran while c1 had no adapter.
-      expect(warnings()).toContain(
-        '[Main] Skipping unresolved-sender notice for telegram CommunicationChannel channels/c1: no adapter of its own'
-      )
+      expect(warnedEvents('unresolved_sender_notice_skipped_no_adapter')).toHaveLength(1)
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
 
       state.secrets.set(S1, 'granted')
