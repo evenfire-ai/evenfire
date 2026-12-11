@@ -120,74 +120,25 @@ it('runs explicit editor Saves through the real server permission and conditiona
           }
         : null,
   }))
+  // External REST's real Control API client reads its upstream origin and service identity from
+  // this config, so the relay below dispatches through the production client (path guard,
+  // status/body mapping, header allowlist and the non-JSON 502 conversion) to the loopback
+  // Control API this test starts.
   vi.doMock('../../../external-rest-api/src/config.js', () => ({
-    config: new Proxy({}, { get: () => 1_000 }),
+    config: new Proxy(
+      {},
+      {
+        get: (_target, key: string | symbol) =>
+          key === 'controlApiBaseUrl'
+            ? controlApiOrigin
+            : key === 'controlApiServiceToken'
+              ? 'fixture-service-token'
+              : key === 'controlApiServiceName'
+                ? 'external-rest-api'
+                : 1_000,
+      }
+    ),
   }))
-  vi.doMock('../../../external-rest-api/src/controlApiClient.js', () => {
-    class ControlApiError extends Error {
-      constructor(
-        message: string,
-        readonly status: number,
-        readonly body: unknown,
-        readonly headers: Record<string, string>
-      ) {
-        super(message)
-      }
-    }
-    const controlApiRequest = async (
-      method: string,
-      path: string,
-      options: {
-        userSessionToken?: string
-        query?: Record<string, string | undefined>
-        body?: unknown
-        extraHeaders?: Record<string, string>
-      }
-    ) => {
-      controlApiCalls.push({
-        method,
-        path,
-        ifMatch:
-          typeof options.body === 'object' && options.body !== null
-            ? (options.body as { ifMatch?: unknown }).ifMatch
-            : undefined,
-      })
-      const target = new URL(path, controlApiOrigin)
-      for (const [key, value] of Object.entries(options.query ?? {}))
-        if (value !== undefined) target.searchParams.set(key, value)
-      const body = options.body === undefined ? undefined : JSON.stringify(options.body)
-      const response = await nodeFetch(target, {
-        method,
-        headers: {
-          ...(body === undefined ? {} : { 'content-type': 'application/json' }),
-          ...(options.userSessionToken ? { 'x-user-session-token': options.userSessionToken } : {}),
-          ...options.extraHeaders,
-        },
-        ...(body === undefined ? {} : { body }),
-      })
-      const text = await response.text()
-      let responseBody: unknown = text
-      try {
-        responseBody = JSON.parse(text)
-      } catch {
-        // Preserve the actual response text for non-JSON error bodies.
-      }
-      if (!response.ok)
-        throw new ControlApiError(
-          `Control API returned ${response.status}`,
-          response.status,
-          responseBody,
-          Object.fromEntries(response.headers.entries())
-        )
-      return responseBody
-    }
-    return {
-      ControlApiError,
-      ControlApiPathError: class ControlApiPathError extends ControlApiError {},
-      controlApiRequest,
-      controlApiStreamRequest: controlApiRequest,
-    }
-  })
   vi.doMock('../../../control-api/src/config.js', () => ({
     config: new Proxy(
       { gfscWriteBaseUrl: 'http://gfsc-write.local', gfscProxyTimeoutMs: 300_000 },
@@ -503,6 +454,9 @@ it('runs explicit editor Saves through the real server permission and conditiona
     },
   } as never)
   const responses: number[] = []
+  const producerBodies: string[] = []
+  const relayBodies: unknown[] = []
+  let ingressHtmlStatus: number | undefined
   const conditionalVersions: number[] = []
   vi.stubGlobal(
     'fetch',
@@ -521,7 +475,29 @@ it('runs explicit editor Saves through the real server permission and conditiona
         const sink = new ResponseSink()
         expect(await server.tryHandle(request, sink as unknown as ServerResponse)).toBe(true)
         responses.push(sink.statusCode)
+        producerBodies.push(sink.body())
         return new Response(sink.body(), { status: sink.statusCode, headers: sink.headers })
+      }
+      if (actualUrl.origin === controlApiOrigin) {
+        // External REST's real client dispatching to the loopback Control API.
+        const forwarded =
+          typeof init?.body === 'string' ? (JSON.parse(init.body) as { ifMatch?: unknown }) : {}
+        controlApiCalls.push({
+          method: String(init?.method),
+          path: actualUrl.pathname,
+          ifMatch: forwarded.ifMatch,
+        })
+        if (ingressHtmlStatus !== undefined) {
+          // The ingress in front of Control API answers some failures with its own HTML page
+          // (see ControlApiNonJsonResponseError); Control API itself is never reached.
+          const status = ingressHtmlStatus
+          ingressHtmlStatus = undefined
+          return new Response('<html><body>Service Temporarily Unavailable</body></html>', {
+            status,
+            headers: { 'content-type': 'text/html' },
+          })
+        }
+        return nodeFetch(url, init)
       }
       expect(actualUrl.origin).toBe(restA)
       const target = new URL(
@@ -530,6 +506,7 @@ it('runs explicit editor Saves through the real server permission and conditiona
       )
       const response = await nodeFetch(target, init)
       relayStatuses.push(response.status)
+      relayBodies.push(JSON.parse(await response.clone().text()))
       Object.defineProperty(response, 'url', { value: String(url) })
       return response
     })
@@ -667,6 +644,9 @@ it('runs explicit editor Saves through the real server permission and conditiona
         { method: 'PUT', path: `/external/gfs/resources/${resourceId}/content`, ifMatch: 0 },
       ],
     })
+    // The producer's structured refusal reaches Desktop through both relays unchanged.
+    expect(relayBodies).toEqual([JSON.parse(producerBodies[0]!)])
+    expect(relayBodies[0]).toMatchObject({ ok: false, error: { code: 'forbidden' } })
     expect(responses).toEqual([403])
     expect(updates).toBe(0)
     expect(staged).toHaveLength(0)
@@ -692,6 +672,12 @@ it('runs explicit editor Saves through the real server permission and conditiona
       remainingMs: 10_000,
       wallCutoffMs: Date.now() + 10_000,
     })
+    // The producer's structured 412 reaches Desktop through both relays unchanged.
+    expect({ relayStatuses, relayBodies }).toEqual({
+      relayStatuses: [403, 200, 412],
+      relayBodies: producerBodies.map(body => JSON.parse(body)),
+    })
+    expect(relayBodies[2]).toMatchObject({ ok: false, error: { code: 'precondition_failed' } })
     expect(stale).toEqual({ kind: 'conflict' })
     expect(responses).toEqual([403, 200, 412])
     expect(conditionalVersions).toEqual([0, 0, 0])
@@ -729,7 +715,38 @@ it('runs explicit editor Saves through the real server permission and conditiona
         ifMatch: 1,
       },
     ])
+    expect(relayBodies).toEqual(producerBodies.map(body => JSON.parse(body)))
     expect(updates).toBe(1)
+    // A non-JSON answer from the hop in front of Control API, at the current version.
+    ingressHtmlStatus = 503
+    const ingressFailure = await handler(event, {
+      ...input,
+      text: 'ingress',
+      codec: { bom: false, newline: 'lf' },
+      ifMatch: 2,
+      remainingMs: 10_000,
+      wallCutoffMs: Date.now() + 10_000,
+    })
+    // The ingress answered for Control API, so the real client converts its HTML page into its
+    // own structured 502 and Desktop cannot treat the Save as either saved or refused.
+    expect({
+      relayStatuses: relayStatuses.slice(4),
+      relayBodies: relayBodies.slice(4),
+      controlApiCalls: controlApiCalls.slice(4),
+    }).toEqual({
+      relayStatuses: [502],
+      relayBodies: [{ error: 'Upstream returned non-JSON body', status: 503 }],
+      controlApiCalls: [
+        { method: 'PUT', path: `/external/gfs/resources/${resourceId}/content`, ifMatch: 2 },
+      ],
+    })
+    expect(ingressFailure).toEqual({ kind: 'unknown' })
+    expect(responses).toEqual([403, 200, 412, 412])
+    expect({ persistedText, version, updates }).toEqual({
+      persistedText: 'concurrent server draft',
+      version: 2,
+      updates: 1,
+    })
     render(
       React.createElement(EditorWorkspacePage, {
         entry: admitted.entry as never,

@@ -3069,7 +3069,7 @@ describe('user read proxy via gfsc (GET /external/gfs/proxy/:rid)', () => {
 
   it('preserves producer version and binary content on download', async () => {
     auth()
-    // Captured from GfsReadServer's successful content test at the implementation base.
+    // GfsServingHandler's content response; gfs-controller src/api/serve.test.ts pins the fixture to it.
     const producer = JSON.parse(
       readFileSync(new URL('./fixtures/gfs/content-response.json', import.meta.url), 'utf8')
     ) as {
@@ -3096,6 +3096,35 @@ describe('user read proxy via gfsc (GET /external/gfs/proxy/:rid)', () => {
     expect(res.headers['content-length']).toBe(producer.headers['Content-Length'])
     expect(res.body).toEqual(bytes)
     expect(res.headers['x-gfs-version']).toBe(producer.headers['X-Gfs-Version'])
+    // External REST's download tests replay this response from their fixture. It must equal what
+    // this route serves for the GFS producer response, in every content header External REST
+    // relays to Desktop.
+    const relayFixture = JSON.parse(
+      readFileSync(
+        new URL(
+          '../../external-rest-api/test/fixtures/gfs/control-api-content-response.json',
+          import.meta.url
+        ),
+        'utf8'
+      )
+    ) as unknown
+    const relayedContentHeaders = [
+      'content-type',
+      'content-length',
+      'content-disposition',
+      'cache-control',
+      'location',
+      'x-gfs-version',
+    ]
+    expect({
+      status: res.status,
+      headers: Object.fromEntries(
+        relayedContentHeaders.flatMap(name =>
+          res.headers[name] === undefined ? [] : [[name, res.headers[name]]]
+        )
+      ),
+      bodyBase64: Buffer.from(res.body as Buffer).toString('base64'),
+    }).toEqual(relayFixture)
   })
 
   it('relays producer bytes and version through both live HTTP handlers to the editor transport', async () => {

@@ -50,6 +50,8 @@ export async function createEditorMainProducerFixture(resourceId: string, name: 
     sender,
     senderFrame: { url: 'file:///fixture/index.html', frameToken: 'fixture-frame' },
   }
+  // GfsServingHandler's content response (pinned by gfs-controller src/api/serve.test.ts). Both
+  // relays forward its status, content type and length, version and bytes to Desktop unchanged.
   const producer = JSON.parse(
     readFileSync(
       resolve(process.cwd(), '../control-api/test/fixtures/gfs/content-response.json'),

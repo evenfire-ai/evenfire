@@ -740,7 +740,8 @@ describe('routes/gfs /me/gfs/* (user session passthrough → /external/gfs/*)', 
   })
 
   it('preserves the producer-bound Control API download version and bytes', async () => {
-    // Captured from the real Control API route fed by the GFS producer fixture.
+    // The real Control API route's answer to the GFS producer response; control-api
+    // test/routes.externalGfs.test.ts pins the fixture to it.
     const upstream = JSON.parse(
       readFileSync(
         new URL('./fixtures/gfs/control-api-content-response.json', import.meta.url),
