@@ -187,6 +187,30 @@ on `userIds` for Telegram approvals must re-verify the relevant conversation
 after this change so the CommunicationChannel receives a `confirmedByUserId`
 entry for that user.
 
+## Status
+
+host-context-controller (HCC) writes the status.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `status.conditions[]` | object[] | Standard conditions with `type`, `status`, `reason`, `message` and `lastTransitionTime`. HCC writes one type, `SecretResolved`. It carries no `observedGeneration`. |
+
+`SecretResolved` says whether the channel-reader of the channel's Host can read
+the channel's credentials Secret. Control UI shows it as the Credentials badge.
+
+| `status` | `reason` | Meaning |
+|----------|----------|---------|
+| `True` | `SecretFound` | The channel's own Secret exists and the reader is granted `get` on it. |
+| `True` | `NoSecretRef` | The channel names no Secret, so the reader needs none. |
+| `False` | `SecretNotFound` | The channel names its own Secret, and that Secret does not exist. |
+| `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)), or HCC failed to reconcile the reader's ServiceAccount, Role or RoleBinding. The `message` tells the two apart. |
+
+The stored condition stays as it is while HCC has not synced its list of
+CommunicationChannels. It also stays, for a channel that names its own Secret,
+when a Host reconcile fails to read the credentials Secrets or to apply the
+channel-reader Deployment. HCC does not write to a channel whose Host does not
+exist.
+
 ## Additional Printer Columns
 
 `kubectl get channels` displays: Host, Telegram Groups, Email Groups, Slack Groups, Teams Groups.
