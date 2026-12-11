@@ -6,15 +6,19 @@
 # Proves on a real API server that host-context-controller (HCC) gives each
 # Host's channel-reader its own identity, scoped to that Host's Secrets:
 #
-#   1. Host A's reader ServiceAccount may `get` A's credentials Secret and a
-#      Secret name A's CommunicationChannels name that does not exist yet,
-#      and may not `get` Host B's credentials Secret (and the reverse for B).
+#   1. Host A's reader ServiceAccount may `get` the own credentials Secret
+#      (`cc-<channel>-credentials`) of each of A's CommunicationChannels,
+#      including one that does not exist yet, and may not `get` Host B's
+#      credentials Secret (and the reverse for B).
 #   2. Each reader pod runs as `channel-reader-<its host>`.
 #   3. No reader Role (label clerum.io/component=channel-reader) has a
 #      `secrets` rule without resourceNames.
 #   4. The CommunicationChannel of Host A reports `SecretResolved`
 #      True/SecretFound, False/SecretNotFound after its Secret is deleted,
 #      and True/SecretFound again after the Secret is restored.
+#   5. A CommunicationChannel of Host A that names Host B's credentials Secret
+#      reports `SecretResolved` False/ReaderAccessNotGranted, and A's reader
+#      still may not `get` that Secret.
 #
 # It covers a fresh install only: a fresh profile applies RBAC from
 # deploy/base, so it holds no shared channel-reader ServiceAccount or Role.
@@ -56,12 +60,14 @@ HOST_SECRET_REF="chatllm-api-keys"
 RUN_ID="$(date +%s)-$$"
 HOST_A="e2e-crrbac-a-${RUN_ID}"
 HOST_B="e2e-crrbac-b-${RUN_ID}"
-SECRET_A="e2e-crrbac-a-${RUN_ID}-credentials"
-SECRET_B="e2e-crrbac-b-${RUN_ID}-credentials"
-SECRET_A_MISSING="e2e-crrbac-a-${RUN_ID}-missing"
 CC_A="e2e-crrbac-a-${RUN_ID}"
 CC_A_MISSING="e2e-crrbac-a-${RUN_ID}-missing"
+CC_A_FOREIGN="e2e-crrbac-a-${RUN_ID}-foreign"
 CC_B="e2e-crrbac-b-${RUN_ID}"
+# HCC grants a reader only the Secret named after its channel.
+SECRET_A="cc-${CC_A}-credentials"
+SECRET_A_MISSING="cc-${CC_A_MISSING}-credentials"
+SECRET_B="cc-${CC_B}-credentials"
 READER_A="channel-reader-${HOST_A}"
 READER_B="channel-reader-${HOST_B}"
 
@@ -89,7 +95,7 @@ cleanup() {
   local status=$? cleanup_failed=0
   set +e
   log "cleanup: deleting run ${RUN_ID} fixtures"
-  kc -n "$CHANNELS_NS" delete communicationchannel "$CC_A" "$CC_A_MISSING" "$CC_B" --ignore-not-found || cleanup_failed=1
+  kc -n "$CHANNELS_NS" delete communicationchannel "$CC_A" "$CC_A_MISSING" "$CC_A_FOREIGN" "$CC_B" --ignore-not-found || cleanup_failed=1
   kc -n "$CHANNELS_NS" delete secret "$SECRET_A" "$SECRET_B" --ignore-not-found || cleanup_failed=1
   kc -n "$HOST_NS" delete host "$HOST_A" "$HOST_B" --ignore-not-found || cleanup_failed=1
   if [ "$cleanup_failed" -ne 0 ]; then
@@ -168,6 +174,7 @@ host_yaml "$HOST_A" | kc apply -f - >/dev/null
 host_yaml "$HOST_B" | kc apply -f - >/dev/null
 cc_yaml "$CC_A" "$HOST_A" "$SECRET_A" | kc apply -f - >/dev/null
 cc_yaml "$CC_A_MISSING" "$HOST_A" "$SECRET_A_MISSING" | kc apply -f - >/dev/null
+cc_yaml "$CC_A_FOREIGN" "$HOST_A" "$SECRET_B" | kc apply -f - >/dev/null
 cc_yaml "$CC_B" "$HOST_B" "$SECRET_B" | kc apply -f - >/dev/null
 
 wait_for_object() {
@@ -236,8 +243,10 @@ done
 
 # Existence is not enough: wait for the state HCC writes once it has seen the
 # CommunicationChannels. Exact equality is also the liveness witness for the
-# `no` verdicts below: the Role was written for the final channel inventory
-# before a denial is read.
+# `no` verdicts on Host A's and Host B's own Secrets below: each Role was
+# written for the channels that name their own Secret before a denial is read.
+# It says nothing about CC_A_FOREIGN, because Host A's Role is the same before
+# and after HCC sees that channel; its SecretResolved condition is the witness.
 wait_role_grants "$READER_A" "$SECRET_A" "$SECRET_A_MISSING"
 wait_role_grants "$READER_B" "$SECRET_B"
 for reader in "$READER_A" "$READER_B"; do
@@ -336,6 +345,11 @@ wait_condition() {
 
 wait_condition "$CC_A" True/SecretFound
 wait_condition "$CC_A_MISSING" False/SecretNotFound
+
+# The condition proves HCC processed the channel that names Host B's Secret, so
+# the denial read after it is HCC's verdict on that reference.
+wait_condition "$CC_A_FOREIGN" False/ReaderAccessNotGranted
+expect_can_i "$READER_A" "$SECRET_B" no
 
 log "deleting Secret ${SECRET_A}"
 kc -n "$CHANNELS_NS" delete secret "$SECRET_A" >/dev/null
