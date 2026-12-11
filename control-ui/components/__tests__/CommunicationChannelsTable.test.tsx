@@ -645,7 +645,7 @@ const CREDENTIAL_STATES = [
     condition: secretResolved(
       'False',
       'ReaderAccessNotGranted',
-      'The channel reader of Host "agent-a" was not granted access to Secret "channels/cc-access-denied-credentials".'
+      'Secret "channels/shared-bot-credentials" is not this channel\'s credentials Secret ("channels/cc-access-denied-credentials"). HCC grants the channel reader of Host "agent-a" access to a channel\'s own credentials Secret only, so this reference grants none.'
     ),
     label: 'Reader access failed',
     tone: 'error',

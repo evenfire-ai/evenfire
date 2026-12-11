@@ -412,14 +412,14 @@ function grantedCredentialsSecretName(channel: {
 /** What the per-channel SecretResolved condition is derived from in one turn. */
 type ChannelSecretConditionInput = {
   snapshot: ChannelReaderSnapshot
-  rbacFailed: boolean
   /**
    * Secret names whose read answered 404 in this turn. Undefined when the turn
-   * has no such verdict: RBAC failed, or (in a reconcile) the revision or the
+   * has no such verdict: in a reconcile, the reader RBAC, the revision or the
    * Deployment step threw. A revision patch passes the computed set even when
-   * its Deployment patch throws. While undefined and RBAC did not fail,
-   * channels that name their own credentials Secret get no verdict (logged)
-   * and the unavailable-credentials gauge is left unchanged.
+   * its Deployment patch throws, and writes no condition when its RBAC step or
+   * a Secret read throws. While undefined, channels that name their own
+   * credentials Secret get no verdict (logged), so their stored condition
+   * stays, and the unavailable-credentials gauge is left unchanged.
    */
   notFoundSecretNames: ReadonlySet<string> | undefined
 }
@@ -3939,11 +3939,6 @@ export class HostReconciler {
             deployment: depName,
             err,
           })
-          await this.writeChannelSecretConditions(hostName, revalidate, {
-            snapshot,
-            rbacFailed: true,
-            notFoundSecretNames: undefined,
-          })
           return
         }
         const { revision, notFoundSecretNames } = await this.computeChannelReaderRevisionForHost(
@@ -3978,7 +3973,6 @@ export class HostReconciler {
         } finally {
           await this.writeChannelSecretConditions(hostName, revalidate, {
             snapshot,
-            rbacFailed: false,
             notFoundSecretNames,
           })
         }
@@ -4033,20 +4027,25 @@ export class HostReconciler {
    * reader can use the credentials Secret (`SecretResolved` condition), and
    * publish the count of channels that cannot.
    *
-   * Runs last in a reconcile's reader block and in a revision patch turn. It
-   * derives every verdict from the turn's own inputs, never from the cache or
-   * the Host status. Nothing raised here leaves this method: a failed write is
-   * logged and the next channel is written, and a failed admission check ends
-   * the method, so the caller's result is the same as without it.
+   * Runs last in a reconcile's reader block and in a revision patch turn that
+   * reached its Deployment patch. It derives every verdict from the turn's own
+   * inputs, never from the cache or the Host status. A turn that did not
+   * resolve the credentials Secrets, for example because its reader RBAC step
+   * failed, does not know what the stored Role grants: it gives no verdict for
+   * a channel that names its own Secret and leaves the count unchanged.
+   *
+   * Nothing raised here leaves this method: a failed write is logged and the
+   * next channel is written, and a failed admission check ends the method, so
+   * the caller's result is the same as without it.
    */
   private async writeChannelSecretConditions(
     hostName: string,
     revalidate: () => void,
     input: ChannelSecretConditionInput
   ): Promise<void> {
-    const { snapshot, rbacFailed, notFoundSecretNames } = input
+    const { snapshot, notFoundSecretNames } = input
     const namespace = config.channelsNamespace
-    const verdictsComplete = rbacFailed || notFoundSecretNames !== undefined
+    const verdictsComplete = notFoundSecretNames !== undefined
     const verdicts: Array<{
       channel: ChannelReaderSnapshot['channels'][number]
       condition: ChannelSecretCondition
@@ -4069,15 +4068,6 @@ export class HostReconciler {
             status: 'False',
             reason: 'ReaderAccessNotGranted',
             message: `Secret "${namespace}/${secretName}" is not this channel's credentials Secret ("${namespace}/${communicationChannelCredentialsSecretName(channel.name)}"). HCC grants the channel reader of Host "${hostName}" access to a channel's own credentials Secret only, so this reference grants none.`,
-          },
-        })
-      } else if (rbacFailed) {
-        verdicts.push({
-          channel,
-          condition: {
-            status: 'False',
-            reason: 'ReaderAccessNotGranted',
-            message: `The channel reader of Host "${hostName}" was not granted access to Secret "${namespace}/${secretName}".`,
           },
         })
       } else if (notFoundSecretNames === undefined) {
@@ -6785,7 +6775,6 @@ export class HostReconciler {
     this.setStatus(host.name, { ...prev, channelReader: channelReaderStatus })
     await this.writeChannelSecretConditions(host.name, revalidateHostMutationBoundary, {
       snapshot: readerSnapshot,
-      rbacFailed,
       notFoundSecretNames,
     })
     throwCleanupFailures(

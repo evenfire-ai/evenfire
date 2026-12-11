@@ -1099,7 +1099,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.condition('c1')?.reason).toBe('SecretNotFound')
   })
 
-  it("a reader RBAC failure marks the Host's channels", async () => {
+  it('a reader RBAC failure gives no verdict for a channel with its own Secret', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
     w.addChannel('c2')
@@ -1108,20 +1108,18 @@ describe('CommunicationChannel SecretResolved condition', () => {
     await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
 
     expect(w.calls).toContain(`create Role/${READER}`)
-    expect(w.condition('c1')).toMatchObject({
-      status: 'False',
-      reason: 'ReaderAccessNotGranted',
-      message: `The channel reader of Host "${H}" was not granted access to Secret "${NS}/cc-c1-credentials".`,
-    })
+    expect(w.condition('c1')).toBeUndefined()
     expect(w.condition('c2')?.reason).toBe('NoSecretRef')
-    expect(await gauge()).toBe(1)
+    expect(await gauge()).toBeUndefined()
 
-    // A second failing turn with another error text sends no patch.
+    // A second failing turn reads c2 only and sends no patch.
     w.calls.length = 0
     w.failNext(`create Role/${READER}`, apiError(503))
     await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
     expect(w.calls).toContain(`create Role/${READER}`)
-    expect(w.calls.filter(c => c.startsWith('get status '))).toHaveLength(2)
+    expect(w.calls.filter(c => c.startsWith('get status '))).toEqual([
+      'get status CommunicationChannel/c2',
+    ])
     expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
   })
 
@@ -1129,37 +1127,83 @@ describe('CommunicationChannel SecretResolved condition', () => {
     const w = createWorld()
     w.addChannel('c1', 'cc-c1-credentials')
     w.addChannel('c2', FOREIGN)
+    channelReaderCredentialsUnavailable.set({ host: H }, 7)
     w.failNext(`create Role/${READER}`, apiError(500))
 
     await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
 
     expect(w.reconciler.getStatus(H)?.message).toBe('channel-reader: HTTP 500')
-    expect(w.condition('c1')).toMatchObject({
-      status: 'False',
-      reason: 'ReaderAccessNotGranted',
-      message: `The channel reader of Host "${H}" was not granted access to Secret "${NS}/cc-c1-credentials".`,
-    })
+    expect(w.condition('c1')).toBeUndefined()
     expect(w.condition('c2')).toMatchObject({
       status: 'False',
       reason: 'ReaderAccessNotGranted',
       message: foreignMessage('c2', FOREIGN),
     })
-    expect(await gauge()).toBe(2)
+    expect(await gauge()).toBe(7)
   })
 
-  it('a revision patch turn alone marks the channels when reader RBAC fails', async () => {
+  it('a reader RBAC failure keeps the stored verdicts and the gauge', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
-    const deployment = (w.reconciler as any).buildChannelReaderDeployment(w.host, '', 1)
-    deployment.metadata.resourceVersion = '1'
-    w.objects.set(`Deployment/${READER}`, deployment)
-    w.failNext(`create ServiceAccount/${READER}`, apiError(500))
+    w.addChannel('c2', FOREIGN)
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    expect(w.condition('c1')?.reason).toBe('SecretFound')
+
+    // A new channel changes the Role, and that Role write fails.
+    w.addChannel('c3', own('c3'))
+    w.secrets.set(own('c3'), { token: 'fixture-secret-data' })
+    channelReaderCredentialsUnavailable.set({ host: H }, 7)
+    w.calls.length = 0
+    warnLog.mockClear()
+    w.failNext(`replace Role/${READER}`, apiError(500))
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+    expect(w.calls).toContain(`replace Role/${READER}`)
+    expect(w.reconciler.getStatus(H)?.message).toBe('channel-reader: HTTP 500')
+    expect(
+      warnLog.mock.calls.filter(([message]) => String(message).includes(UNRESOLVED))
+    ).toHaveLength(1)
+    // The stored Role still grants c1's Secret.
+    expect(w.secretRule()?.resourceNames).toEqual([own('c1')])
+    expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(w.calls).not.toContain('patch status CommunicationChannel/c1')
+    expect(w.condition('c3')).toBeUndefined()
+    expect(w.condition('c2')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c2', FOREIGN),
+    })
+    expect(await gauge()).toBe(7)
+  })
+
+  it('a revision patch turn whose reader RBAC fails writes no condition', async () => {
+    const w = createWorld()
+    w.addChannel('c1', own('c1'))
+    w.addChannel('c2', FOREIGN)
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    expect(w.objects.has(`Deployment/${READER}`)).toBe(true)
+
+    w.addChannel('c3', own('c3'))
+    channelReaderCredentialsUnavailable.set({ host: H }, 7)
+    w.calls.length = 0
+    errorLog.mockClear()
+    w.failNext(`replace Role/${READER}`, apiError(500))
 
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
 
-    expect(w.calls).toContain(`create ServiceAccount/${READER}`)
+    expect(w.calls).toContain(`replace Role/${READER}`)
+    expect(errorLog.mock.calls).toEqual([
+      [
+        'Failed to ensure channel-reader RBAC; skipping revision patch',
+        { deployment: READER, err: expect.objectContaining({ code: 500 }) },
+      ],
+    ])
+    expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
     expect(w.calls.filter(c => c.startsWith('patch Deployment/'))).toEqual([])
-    expect(w.condition('c1')?.reason).toBe('ReaderAccessNotGranted')
+    expect(await gauge()).toBe(7)
   })
 
   it('no condition without the inventory', async () => {
@@ -1540,6 +1584,8 @@ describe('CommunicationChannel status write failures', () => {
 
   it('a supersession inside the condition writes after a reader RBAC failure', async () => {
     const w = twoChannelWorld()
+    // Its verdict needs no RBAC, so it is the write the admission check stops.
+    w.addChannel('c3', FOREIGN)
     channelReaderCredentialsUnavailable.set({ host: H }, 5)
     const infoLog = vi.spyOn(HostContextLogger.prototype, 'info')
     const latency = vi.spyOn(w.reconciler as any, 'observeReconcileLatency')

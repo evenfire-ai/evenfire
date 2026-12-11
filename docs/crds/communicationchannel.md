@@ -203,16 +203,19 @@ the channel's credentials Secret. Control UI shows it as the Credentials badge.
 | `True` | `SecretFound` | The channel's own Secret exists and the reader is granted `get` on it. |
 | `True` | `NoSecretRef` | The channel names no Secret, so the reader needs none. |
 | `False` | `SecretNotFound` | The channel names its own Secret, and that Secret does not exist. |
-| `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)), or HCC failed to reconcile the reader's ServiceAccount, Role or RoleBinding. The `message` tells the two apart. |
+| `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)). |
 
 The stored condition stays as it is while HCC has not synced its list of
 CommunicationChannels. It also stays when a Host reconcile ends before the
 channel-reader step, for example because the Host's own Secret is missing, and,
-for a channel that names its own Secret, when the reconcile fails to read the
-credentials Secrets or to apply the channel-reader Deployment. While the Host
-has no channel-reader Deployment, a change to a credentials Secret writes
-nothing; the next Host reconcile that reaches the channel-reader step writes the
-condition. HCC does not write to a channel whose Host does not exist.
+for a channel that names its own Secret, when the reconcile fails to apply the
+reader's ServiceAccount, Role or RoleBinding, to read the credentials Secrets or
+to apply the channel-reader Deployment. In those three cases a channel with no
+condition yet gets none, and a channel whose reference has just changed keeps the
+verdict of the old one. While the Host has no channel-reader Deployment, a change
+to a credentials Secret writes nothing; the next Host reconcile that reaches the
+channel-reader step writes the condition. HCC does not write to a channel whose
+Host does not exist.
 
 ## Additional Printer Columns
 
