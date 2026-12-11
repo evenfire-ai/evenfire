@@ -13,6 +13,8 @@ import {
 } from '@clerum/session-catalog-contract'
 import { config } from '../src/config.js'
 import { initDb } from '../src/db.js'
+import type { Logger } from '../src/observability/logger.js'
+import { sessionCatalogTitleUnreadableTotal } from '../src/observability/metrics.js'
 import { createExternalSessionCatalogRouter } from '../src/routes/external/sessionCatalog.routes.js'
 import {
   MAX_HIDDEN_SESSIONS_PER_USER,
@@ -68,10 +70,6 @@ const RATE_LIMITED_CONTRACT_FILE = fileURLToPath(
   new URL('./fixtures/session-catalog/control-api.rate-limited.json', import.meta.url)
 )
 const RETRY_AFTER_SENTINEL = 'FIXTURE_RETRY_AFTER'
-/** What the external-rest-api relay test replays: the DELETE's real 409 at the hidden cap. */
-const HIDDEN_LIMIT_CONTRACT_FILE = fileURLToPath(
-  new URL('./fixtures/session-catalog/control-api.hidden-limit.json', import.meta.url)
-)
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 function newHostRef(): string {
@@ -226,6 +224,92 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         expect(item).toMatchObject({ agent: hostRef, chatId: 't' })
         expect(item).not.toHaveProperty('title')
       }
+    })
+  })
+
+  describe('C7 unreadable titles', () => {
+    async function unreadableCount(reason: string): Promise<number> {
+      const metric = await sessionCatalogTitleUnreadableTotal.get()
+      return metric.values.find(v => v.labels.reason === reason)?.value ?? 0
+    }
+
+    it('counts a page with unreadable titles once per reason and logs counts without identities', async () => {
+      const userId = await db.seedUser()
+      const hostRef = newHostRef()
+      await grantUserAgent(db.admin, userId, hostRef)
+      await ingest(hostRef, [
+        upsertEvent(1, session({ userId, hostRef, chatId: 'a', title: 'first' })),
+        upsertEvent(2, session({ userId, hostRef, chatId: 'b', title: 'second' })),
+        upsertEvent(3, session({ userId, hostRef, chatId: 'c' })),
+      ])
+
+      const cases = [
+        { reason: 'key_version', crypto: { ...TEST_TITLE_KEY, keyVersion: 'v2' } },
+        {
+          reason: 'auth_failed',
+          crypto: { ...TEST_TITLE_KEY, key: Buffer.from('cd'.repeat(32), 'hex') },
+        },
+        { reason: 'key_unavailable', crypto: { available: false as const } },
+      ]
+      for (const { reason, crypto } of cases) {
+        const warn = vi.fn()
+        const before = await unreadableCount(reason)
+        const outcome = await listSessionCatalogPage(
+          { userId, teamId: null, agent: hostRef, limit: 50, cursor: null },
+          { pool: db.runtime, titleCrypto: crypto, log: { warn } as unknown as Logger }
+        )
+        if (outcome.kind !== 'page') throw new Error(outcome.kind)
+        expect(outcome.page.items.map(i => i.chatId).sort()).toEqual(['a', 'b', 'c'])
+        expect(outcome.page.items.every(i => !('title' in i))).toBe(true)
+        expect((await unreadableCount(reason)) - before).toBe(1)
+        expect(warn).toHaveBeenCalledOnce()
+        expect(warn.mock.calls[0]![0]).toEqual({
+          event: 'session_catalog_title_unreadable',
+          counts: { [reason]: 2 },
+        })
+        const logged = JSON.stringify(warn.mock.calls[0])
+        for (const identity of [userId, hostRef, 'first', 'second']) {
+          expect(logged).not.toContain(identity)
+        }
+      }
+
+      // Only the served rows count: the extra row that tells a next page exists does not.
+      const warn = vi.fn()
+      await listSessionCatalogPage(
+        { userId, teamId: null, agent: hostRef, limit: 1, cursor: null },
+        {
+          pool: db.runtime,
+          titleCrypto: { ...TEST_TITLE_KEY, keyVersion: 'v2' },
+          log: { warn } as unknown as Logger,
+        }
+      )
+      expect(warn.mock.calls.map(call => (call[0] as { counts: unknown }).counts)).toEqual([
+        { key_version: 1 },
+      ])
+    })
+
+    it('a page whose titles all read, or were stored without one, counts and logs nothing', async () => {
+      const userId = await db.seedUser()
+      const hostRef = newHostRef()
+      await grantUserAgent(db.admin, userId, hostRef)
+      await ingest(hostRef, [
+        upsertEvent(1, session({ userId, hostRef, chatId: 'a', title: 'first' })),
+        upsertEvent(2, session({ userId, hostRef, chatId: 'b' })),
+      ])
+      const warn = vi.fn()
+      const before = await Promise.all(
+        ['key_version', 'auth_failed', 'key_unavailable'].map(unreadableCount)
+      )
+      const outcome = await listSessionCatalogPage(
+        { userId, teamId: null, agent: hostRef, limit: 50, cursor: null },
+        { pool: db.runtime, titleCrypto: TEST_TITLE_KEY, log: { warn } as unknown as Logger }
+      )
+      if (outcome.kind !== 'page') throw new Error(outcome.kind)
+      expect(outcome.page.items.find(i => i.chatId === 'a')).toMatchObject({ title: 'first' })
+      expect(warn).not.toHaveBeenCalled()
+      expect(
+        await Promise.all(['key_version', 'auth_failed', 'key_unavailable'].map(unreadableCount))
+      ).toEqual(before)
     })
   })
 
@@ -623,7 +707,7 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       ])
     })
 
-    it('over HTTP: the POST rejects what does not fit as hidden_limit in its 200; the DELETE answers 409', async () => {
+    it('over HTTP: the POST rejects what does not fit as hidden_limit in its 200', async () => {
       authority.validateLegacyUserSession.mockImplementation(async (_token, claims) => ({
         status: 'valid',
         identity: { jti: 'session-catalog-cap', userId: claims.userId },
@@ -655,25 +739,6 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
           { index: 2, code: 'hidden_limit' },
         ],
       })
-      const del = await request(value)
-        .delete(`/external/users/${userId}/sessions/host-cap/c`)
-        .set('x-user-session-token', sessionToken)
-      expect(del.status).toBe(409)
-      expect(del.body).toEqual({ error: 'hidden_limit' })
-      await expectContractFile(
-        {
-          'DELETE /external/users/:userId/sessions/:agent/:chatId hidden-limit': {
-            status: del.status,
-            body: { contentType: del.headers['content-type'], text: del.text },
-          },
-        },
-        HIDDEN_LIMIT_CONTRACT_FILE
-      )
-      // An already hidden key stays idempotent at the cap.
-      await request(value)
-        .delete(`/external/users/${userId}/sessions/host-cap/a`)
-        .set('x-user-session-token', sessionToken)
-        .expect(204)
       expect(await hiddenCount(userId)).toBe(N)
     })
   })
@@ -722,13 +787,12 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       await list({}, await db.seedUser()).expect(403)
       await request(app())
         .post(`/external/users/${userId}/sessions/hidden`)
+        .send({ items: [{ agent: hostRef, chatId: 'c' }] })
+        .expect(401)
+      await request(app())
+        .post(`/external/users/${userId}/sessions/hidden`)
         .set('x-user-session-token', token(await db.seedUser()))
         .send({ items: [{ agent: hostRef, chatId: 'c' }] })
-        .expect(403)
-      await request(app()).delete(`/external/users/${userId}/sessions/${hostRef}/c`).expect(401)
-      await request(app())
-        .delete(`/external/users/${userId}/sessions/${hostRef}/c`)
-        .set('x-user-session-token', token(await db.seedUser()))
         .expect(403)
       // The refusals ran before any write: nothing is hidden for the path user.
       const { rows } = await db.admin.query(
@@ -880,40 +944,13 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
       expect(res.body).toEqual({ error: 'invalid_query', field })
     })
 
-    it('DELETE hides one session with an encoded chatId, idempotently, without checking grants', async () => {
-      const chatId = 'a/b?c#d é'
-      const ungranted = newHostRef()
-      for (const h of [hostRef, ungranted]) {
-        await ingest(h, [upsertEvent(1, session({ userId, hostRef: h, chatId }))])
-      }
-      const path = `/external/users/${userId}/sessions/${hostRef}/${encodeURIComponent(chatId)}`
-      for (let i = 0; i < 2; i += 1) {
-        await request(app()).delete(path).set('x-user-session-token', token()).expect(204)
-      }
+    it('hiding goes only through the POST: a single-session DELETE is not a route', async () => {
+      await ingest(hostRef, [upsertEvent(1, session({ userId, hostRef, chatId: 'c' }))])
       await request(app())
-        .delete(`/external/users/${userId}/sessions/${ungranted}/${encodeURIComponent(chatId)}`)
+        .delete(`/external/users/${userId}/sessions/${hostRef}/c`)
         .set('x-user-session-token', token())
-        .expect(204)
-      expect(await readAll(db.runtime, { userId })).toEqual([])
-      await grantUserAgent(db.admin, userId, ungranted)
-      expect(await readAll(db.runtime, { userId })).toEqual([])
-    })
-
-    it('DELETE answers 400 invalid_item for an invalid agent or chatId, without writing', async () => {
-      for (const path of [
-        `/external/users/${userId}/sessions/Bad_Host/c`,
-        `/external/users/${userId}/sessions/${hostRef}/${'x'.repeat(257)}`,
-        `/external/users/${userId}/sessions/${hostRef}/${encodeURIComponent('a\u0000b')}`,
-      ]) {
-        const res = await request(app()).delete(path).set('x-user-session-token', token())
-        expect(res.status).toBe(400)
-        expect(res.body).toEqual({ error: 'invalid_item' })
-      }
-      const { rows } = await db.admin.query(
-        `SELECT count(*)::int AS n FROM session_catalog_hidden WHERE user_id = $1`,
-        [userId]
-      )
-      expect(rows[0].n).toBe(0)
+        .expect(404)
+      expect((await readAll(db.runtime, { userId })).map(i => i.chatId)).toEqual(['c'])
     })
 
     it('POST hidden validates per item, rejects only the invalid ones and is idempotent', async () => {

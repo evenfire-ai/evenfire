@@ -157,7 +157,6 @@ export function useChatStore() {
     []
   )
   const getIndex = useCallback((agentRef: string) => window.clerum.chat.getIndex(agentRef), [])
-  const listTombstones = useCallback(() => window.clerum.chat.listTombstones(), [])
   const listUnackedTombstones = useCallback(
     (scope: ChatAuthorityScope) => window.clerum.chat.listUnackedTombstones(scope),
     []
@@ -165,11 +164,6 @@ export function useChatStore() {
   const ackTombstones = useCallback(
     (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
       window.clerum.chat.ackTombstones(scope, acks),
-    []
-  )
-
-  const listCatalogSessions = useCallback(
-    (query: CatalogSessionsQuery = {}) => listCatalogSessionsPage(query),
     []
   )
   const hideCatalogSessions = useCallback(
@@ -270,10 +264,8 @@ export function useChatStore() {
     clearUnreadTerminal,
     setLastActive,
     getIndex,
-    listTombstones,
     listUnackedTombstones,
     ackTombstones,
-    listCatalogSessions,
     hideCatalogSessions,
     loadSessionMessages,
     getContextBreakdown,

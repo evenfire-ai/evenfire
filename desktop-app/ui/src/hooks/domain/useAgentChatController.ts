@@ -1743,9 +1743,6 @@ export function useAgentChatController({
     const agentRef = visible.selectedAgent
     const chatId = visible.activeChatId
     if (!agentRef || !chatId) return
-    // A click in the frame the host was held in must not wake it nor give the
-    // opening its budget back.
-    if (isHostAccessBlocked(agentRef)) return
     const key = makeTaskKey(agentRef, chatId)
     let opening = activeChatSwitchRequestRef.current
     if (!opening) {
@@ -1762,7 +1759,7 @@ export function useAgentChatController({
       taskIdHint: tracker.get(key)?.taskId,
       messagesQuery: { limit: SERVER_TURN_PAGE_SIZE },
     })
-  }, [currentTeamId, isHostAccessBlocked, isOpeningActive, reconcileOpening, tracker])
+  }, [currentTeamId, isOpeningActive, reconcileOpening, tracker])
 
   const switchToChat = useCallback(
     async (

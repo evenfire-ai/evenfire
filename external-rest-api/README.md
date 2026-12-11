@@ -17,7 +17,6 @@
 - `GET /api/v1/me/contexts` - contexts authorized for the authenticated user
 - `GET /api/v1/me/agents` - agents authorized for the authenticated user
 - `GET /api/v1/me/sessions` - the user's desktop session catalog (`agent?`, `limit?`, `cursor?`)
-- `DELETE /api/v1/me/sessions/:agent/:chatId` - hide one session of the catalog
 - `POST /api/v1/me/sessions/hidden` - hide a batch of sessions (`{items: [{agent, chatId}]}`, up to 500;
   a user keeps at most 10 000 hidden sessions, and items past that are rejected as `hidden_limit`)
 - `PUT /api/v1/me/profile` - update current user profile channels
@@ -79,19 +78,16 @@ The new access discovery endpoints are forwarding-only endpoints that preserve c
 
 - `GET /api/v1/me/contexts` forwards to `control-api` `GET /api/v1/external/users/:userId/contexts`.
 - `GET /api/v1/me/agents` forwards to `control-api` `GET /api/v1/external/users/:userId/agents`.
-- `GET /api/v1/me/sessions`, `DELETE /api/v1/me/sessions/:agent/:chatId` and
-  `POST /api/v1/me/sessions/hidden` forward to `control-api`
+- `GET /api/v1/me/sessions` and `POST /api/v1/me/sessions/hidden` forward to `control-api`
   `/api/v1/external/users/:userId/sessions[...]`; only `agent`, `limit` and `cursor` (empty
   values included) are forwarded from the query, and only `items` from the body. control-api's
-  answer is relayed unchanged (including the `hidden_limit` rejections of the batch and the
-  `409 {error: "hidden_limit"}` of the single `DELETE` once the user's hidden sessions reach the
-  cap), except a 429: either of control-api's limiters (the per-session edge one, with a text
-  body, and the per-user one on hides, with a JSON body) reaches the client as
-  `429 {error: "rate_limited", retryAfterSeconds}` with `Retry-After` and the quota headers
-  control-api sent, reporting nothing left. A chatId of `.` or `..` is valid for the catalog
-  but cannot be a path segment: HTTP clients resolve dot segments and this edge rejects them
-  (encoded or not) with 400 before calling control-api, so such a session is hidden with
-  `POST /api/v1/me/sessions/hidden`, never with the single `DELETE`.
+  answer is relayed unchanged (including the `hidden_limit` rejections of the batch once the
+  user's hidden sessions reach the cap), except a 429: either of control-api's limiters (the
+  per-session edge one, with a text body, and the per-user one on hides, with a JSON body)
+  reaches the client as `429 {error: "rate_limited", retryAfterSeconds}` with `Retry-After` and
+  the quota headers control-api sent, reporting nothing left. Sessions are hidden only with
+  `POST /api/v1/me/sessions/hidden`, which carries each chatId in the body, so any valid chatId
+  (`.` and `..` included) can be hidden.
 - `GET /api/v1/team/contexts` forwards to `control-api` `GET /api/v1/external/teams/:teamId/contexts`.
 - `GET /api/v1/team/agents` forwards to `control-api` `GET /api/v1/external/teams/:teamId/agents`.
 

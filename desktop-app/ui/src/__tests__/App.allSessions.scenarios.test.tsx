@@ -721,6 +721,41 @@ describe('All sessions labels and agent filter', () => {
     )
   })
 
+  it('1874-R2-L1: a table row keeps its accessible name and is described by its Agent and Updated cells', async () => {
+    await bootWithCollidingNames()
+    clickShowAll()
+    await settle()
+
+    // What a screen reader announces for the row: its name, and as its
+    // description the Agent and Updated columns that the name leaves out.
+    const announced = (agentRef: string, chatId: string, name: string) => {
+      const row = tableRow(agentRef, chatId)!
+      const agentCell = row.querySelector('.all-sessions-row__agent')!.textContent
+      const updatedCell = row.querySelector('.all-sessions-row__time')!.textContent
+      const visibleCells = `${agentCell} ${updatedCell}`
+      const described = within(row).queryByRole('button', { name, description: visibleCells })
+      return { visibleCells, namedAndDescribed: described !== null }
+    }
+
+    expectState(
+      '1874-R2-L1 row accessibility',
+      {
+        plan: announced(A, 'a-plan', 'Open Plan (Helper (agent-a) · a-plan)'),
+        x: announced(A, X, 'Open Chat X'),
+      },
+      {
+        plan: {
+          visibleCells: expect.stringMatching(/^Helper \(agent-a\) \S/),
+          namedAndDescribed: true,
+        },
+        x: {
+          visibleCells: expect.stringMatching(/^Helper \(agent-a\) \S/),
+          namedAndDescribed: true,
+        },
+      }
+    )
+  })
+
   it('S-17: filtering by one of two agents with the same name shows only its rows, also after the labels change; a team without it empties the list but keeps the filter', async () => {
     const bridge = await bootWithCollidingNames()
     clickShowAll()

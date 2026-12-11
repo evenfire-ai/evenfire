@@ -21,8 +21,10 @@ import {
 import { config } from '../src/config.js'
 import { initDb } from '../src/db.js'
 import {
+  sessionCatalogEpochAdoptedTotal,
   sessionCatalogIngestDroppedTotal,
   sessionCatalogPendingConnectDroppedTotal,
+  sessionCatalogRebuildTotal,
   sessionCatalogTitleUnavailableTotal,
 } from '../src/observability/metrics.js'
 import {
@@ -59,6 +61,35 @@ import {
 } from './helpers/sessionCatalogRebuildHarness.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
+
+// The limiter's Postgres counter runs on its own pool, outside this suite's
+// database. It answers "allowed" here, or "backend unavailable" when a test
+// needs the limiter's own in-process counter to count for real.
+const limiterBackend = vi.hoisted(() => ({ available: true }))
+vi.mock('../src/services/rateLimiterService.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/rateLimiterService.js')>()),
+  checkAndIncrement: vi.fn(async () => ({
+    allowed: limiterBackend.available,
+    remaining: 99,
+    resetMs: Date.now() + 60_000,
+    windowStartMs: Date.now(),
+    count: 1,
+    backendAvailable: limiterBackend.available,
+  })),
+}))
+
+// The attempt cap the rebuild service reads from the contract. Lowered by one
+// test to prove the service takes it from MAX_ATTEMPTS and not from a literal.
+const attemptCap = vi.hoisted(() => ({ override: undefined as number | undefined }))
+vi.mock('@clerum/session-catalog-contract', async importOriginal => {
+  const actual = await importOriginal<typeof import('@clerum/session-catalog-contract')>()
+  return {
+    ...actual,
+    get MAX_ATTEMPTS() {
+      return attemptCap.override ?? actual.MAX_ATTEMPTS
+    },
+  }
+})
 
 // The production routes reach the wake generation through the core pool. It
 // answers from this suite's database only while `target` is set, and is the
@@ -122,6 +153,13 @@ const TIMEOUT_MS = 60_000
 
 type CounterLike = {
   get(): Promise<{ values: Array<{ value: number; labels: Record<string, unknown> }> }>
+}
+
+async function counterValue(counter: CounterLike, labels: Record<string, string> = {}) {
+  const match = (await counter.get()).values.find(v =>
+    Object.entries(labels).every(([k, want]) => v.labels[k] === want)
+  )
+  return match?.value ?? 0
 }
 
 function newHostRef(): string {
@@ -611,8 +649,10 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     await h.register(hostRef, nonce)
     const attempt = await started(await h.start(hostRef, nonce, `${dbId()}.1`, 0))
     h.gateway.failPatches = 1
+    const failedBefore = await counterValue(sessionCatalogResultAnnotationFailedTotal)
     expect((await h.end(hostRef, nonce, attempt, 0)).status).toBe(200)
     expect(h.gateway.values(hostRef)).toEqual([])
+    expect((await counterValue(sessionCatalogResultAnnotationFailedTotal)) - failedBefore).toBe(1)
     await statusOf(hostRef)
     expect(h.gateway.values(hostRef)).toEqual([`${nonce}:completed:0:-`])
   })
@@ -1028,6 +1068,49 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     expect(h.gateway.last(hostRef)).toBe(`${nonce2}:failed:0:timeout`)
   })
 
+  it('a Host past its rebuild budget gets 429 on the poll and the phases; another Host keeps its own', async () => {
+    const budget = config.sessionCatalogRebuildRlPerMin
+    config.sessionCatalogRebuildRlPerMin = 2
+    limiterBackend.available = false
+    try {
+      // The limiter's own counter is per router instance: one harness for the whole test.
+      const limited = new RebuildHarness({ pool: runtimePool!, timeoutMs: TIMEOUT_MS })
+      const hostRef = newHostRef()
+      const nonce = newNonce()
+      await limited.register(hostRef, nonce).expect(201)
+      expect((await limited.poll(hostRef)).status).toBe(200)
+      expect((await limited.poll(hostRef)).status).toBe(200)
+      const poll = await limited.poll(hostRef)
+      expect(poll.status).toBe(429)
+      expect(Number(poll.headers['retry-after'])).toBeGreaterThan(0)
+      const start = await limited.start(hostRef, nonce, `${dbId()}.1`, 0)
+      expect(start.status).toBe(429)
+      expect(await statusOf(hostRef)).toMatchObject({ status: 'pending' })
+      expect((await limited.poll(newHostRef())).status).toBe(204)
+    } finally {
+      config.sessionCatalogRebuildRlPerMin = budget
+      limiterBackend.available = true
+    }
+  })
+
+  it('S-26 (H29): the attempt cap is the contract MAX_ATTEMPTS', async () => {
+    const hostRef = newHostRef()
+    const d = dbId()
+    const nonce = newNonce()
+    attemptCap.override = 2
+    try {
+      await h.register(hostRef, nonce)
+      expect(await started(await h.start(hostRef, nonce, `${d}.1`, 0))).toBe(1)
+      expect(await started(await h.start(hostRef, nonce, `${d}.2`, 0))).toBe(2)
+      expect(notActive(await h.start(hostRef, nonce, `${d}.3`, 0))).toMatchObject({
+        status: 'failed',
+        rebuildError: 'attempts_exhausted',
+      })
+    } finally {
+      attemptCap.override = undefined
+    }
+  })
+
   it('S-27 (H30): a retried start with the same pair gets the same attempt and its rows are accepted', async () => {
     const hostRef = newHostRef()
     const nonce = newNonce()
@@ -1091,8 +1174,16 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     const nonce = newNonce()
     const d = dbId()
     await h.ingest(hostRef, `${d}.1`, [upsertEvent(7, s(hostRef, 'c1'))])
+    const entered = async () => ({
+      pending: await counterValue(sessionCatalogRebuildTotal, { status: 'pending' }),
+      running: await counterValue(sessionCatalogRebuildTotal, { status: 'running' }),
+      completed: await counterValue(sessionCatalogRebuildTotal, { status: 'completed' }),
+    })
+    const enteredBefore = await entered()
+    const adoptedBefore = await counterValue(sessionCatalogEpochAdoptedTotal)
     await h.register(hostRef, nonce)
     const attempt = await started(await h.start(hostRef, nonce, `${d}.2`, 7))
+    expect((await counterValue(sessionCatalogEpochAdoptedTotal)) - adoptedBefore).toBe(1)
     expect(await db.host(hostRef)).toMatchObject({
       currentEpochSeq: 2,
       lastAppliedVersion: 0,
@@ -1105,6 +1196,14 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     await h.end(hostRef, nonce, attempt, 1)
     expect(await db.host(hostRef)).toMatchObject({ currentEpochSeq: 2, needsRebuild: false })
     expect(await statusOf(hostRef)).toMatchObject({ status: 'completed', needsRebuild: false })
+    // The end does not adopt; each status the rebuild entered counts once.
+    expect((await counterValue(sessionCatalogEpochAdoptedTotal)) - adoptedBefore).toBe(1)
+    const enteredAfter = await entered()
+    expect({
+      pending: enteredAfter.pending - enteredBefore.pending,
+      running: enteredAfter.running - enteredBefore.running,
+      completed: enteredAfter.completed - enteredBefore.completed,
+    }).toEqual({ pending: 1, running: 1, completed: 1 })
   })
 
   it('S-30 (H39): a start behind the current seq gets 409 with currentEpochSeq and leaves the rebuild pending', async () => {

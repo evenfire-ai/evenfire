@@ -66,6 +66,8 @@ data:
   APPROVAL_RL_REISSUE_PER_MIN: "25"
   CONTROL_API_OAUTH_BROKER_RL_PER_MIN: "300"
   CONTROL_API_HOST_WAKE_RL_PER_MIN: "150"
+  CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN: "600"
+  CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN: "1200"
   # Plugin Workload SDK platform rate limits (issue #348). Per-run SDK quotas
   # (maxRequestsPerRun / maxNotificationsPerRun) are deprecated and ignored;
   # Method quotas use their existing trailing 60s window. Authenticated request

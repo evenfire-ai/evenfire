@@ -90,26 +90,43 @@ export function encryptTitle(
   return { ciphertext: envelope.ciphertext, nonce: envelope.nonce, keyVersion: config.keyVersion }
 }
 
+/** Why a stored title could not be read under the current key. */
+export type TitleUnreadableReason = 'key_unavailable' | 'key_version' | 'auth_failed'
+
+export type TitleRead = { title: string | null; unreadable: TitleUnreadableReason | null }
+
 /**
  * Never throws: a row written under another key version, or one that fails
  * authentication, reads as "no title" until the Host writes the session again.
+ * `unreadable` says why a stored title was not returned; a row stored without
+ * a title is simply absent.
  */
+export function readTitle(
+  config: SessionCatalogTitleCryptoConfig,
+  identity: TitleIdentity,
+  stored: { ciphertext: Buffer | null; nonce: Buffer | null; keyVersion: string | null }
+): TitleRead {
+  if (!stored.ciphertext || !stored.nonce) return { title: null, unreadable: null }
+  if (!config.available) return { title: null, unreadable: 'key_unavailable' }
+  if (stored.keyVersion !== config.keyVersion) return { title: null, unreadable: 'key_version' }
+  try {
+    const title = decryptAes256Gcm(
+      config.key,
+      { nonce: stored.nonce, ciphertext: stored.ciphertext },
+      titleAad(identity, config.keyVersion)
+    ).toString('utf8')
+    return { title, unreadable: null }
+  } catch {
+    // An authentication failure means the row is unreadable under the current
+    // key; the absent title is the documented outcome, not an error to raise.
+    return { title: null, unreadable: 'auth_failed' }
+  }
+}
+
 export function decryptTitle(
   config: SessionCatalogTitleCryptoConfig,
   identity: TitleIdentity,
   stored: { ciphertext: Buffer | null; nonce: Buffer | null; keyVersion: string | null }
 ): string | null {
-  if (!config.available) return null
-  if (!stored.ciphertext || !stored.nonce || stored.keyVersion !== config.keyVersion) return null
-  try {
-    return decryptAes256Gcm(
-      config.key,
-      { nonce: stored.nonce, ciphertext: stored.ciphertext },
-      titleAad(identity, config.keyVersion)
-    ).toString('utf8')
-  } catch {
-    // An authentication failure means the row is unreadable under the current
-    // key; the absent title is the documented outcome, not an error to raise.
-    return null
-  }
+  return readTitle(config, identity, stored).title
 }
