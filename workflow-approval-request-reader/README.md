@@ -17,7 +17,8 @@ Endpoints (plain `node:http`, no framework):
 In the cluster, provider traffic reaches these routes through `webhook-proxy`
 (`/webhooks/telegram` and `/webhooks/slack/:targetId` are forwarded to this
 service — the path-forwarding rule lives in
-`webhook-proxy/src/server.ts:181-184`; the proxy deployment is
+`isWorkflowApprovalReaderRoute` in `webhook-proxy/src/server.ts`; the proxy
+deployment is
 `../deploy/base/webhook-ingress/webhook-proxy.yaml`).
 
 Each request goes through: rate limit → 1 MB body cap → provider auth →
