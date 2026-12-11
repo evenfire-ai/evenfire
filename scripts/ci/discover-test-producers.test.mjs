@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -55,30 +55,49 @@ test('ignores a helper name in test code that does not import the helper', t => 
   assert.deepEqual(discoverTestProducers(root, 'no-producer'), [])
 })
 
-test('selects gfs-controller when the editor producer fixture is the only path to it', t => {
-  const { root, write } = temporaryRepository(t)
-  const fixture = readFileSync(
-    new URL('../../desktop-app/testSupport/editorMainProducerFixture.ts', import.meta.url),
-    'utf8'
-  )
-  const consumerTest = [
-    "import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'",
-    "export const open = () => createEditorMainProducerFixture('resource-1', 'notes.txt')",
-    '',
-  ].join('\n')
-  // The consumer names no producer package, so only the fixture can select one.
-  assert.doesNotMatch(consumerTest, /gfs-controller/)
+// Each real helper is copied unchanged, so a specifier the discovery cannot
+// read fails here rather than only in the CI producer install.
+for (const helper of [
+  {
+    label: 'the editor producer fixture',
+    file: 'editorMainProducerFixture.ts',
+    consumer: [
+      "import { createEditorMainProducerFixture } from '../../../testSupport/editorMainProducerFixture.js'",
+      "export const open = () => createEditorMainProducerFixture('resource-1', 'notes.txt')",
+    ],
+    modules: ['read', 'serve', 'errors', 'envelope'],
+  },
+  {
+    label: 'the editor producer composition',
+    file: 'editorProducerComposition.ts',
+    consumer: [
+      "import { createEditorProducerComposition } from '../../../testSupport/editorProducerComposition.js'",
+      "export const open = () => createEditorProducerComposition({ resourceId: 'r', name: 'n.md', text: '' })",
+    ],
+    modules: ['read', 'serve', 'errors', 'envelope', 'write'],
+  },
+]) {
+  test(`selects gfs-controller when ${helper.label} is the only path to it`, t => {
+    const { root, write } = temporaryRepository(t)
+    const source = readFileSync(
+      new URL(`../../desktop-app/testSupport/${helper.file}`, import.meta.url),
+      'utf8'
+    )
+    const consumerTest = [...helper.consumer, ''].join('\n')
+    // The consumer names no producer package, so only the helper can select one.
+    assert.doesNotMatch(consumerTest, /gfs-controller/)
 
-  write('desktop-app/package.json', '{}')
-  write('desktop-app/testSupport/editorMainProducerFixture.ts', fixture)
-  for (const module of ['read', 'serve', 'errors', 'envelope']) {
-    write(`gfs-controller/src/api/${module}.ts`, 'export {}\n')
-  }
-  assert.deepEqual(discoverTestProducers(root, 'desktop-app'), [])
+    write('desktop-app/package.json', '{}')
+    write(`desktop-app/testSupport/${helper.file}`, source)
+    for (const module of helper.modules) {
+      write(`gfs-controller/src/api/${module}.ts`, 'export {}\n')
+    }
+    assert.deepEqual(discoverTestProducers(root, 'desktop-app'), [])
 
-  write('desktop-app/ui/src/__tests__/editor.test.tsx', consumerTest)
-  assert.deepEqual(discoverTestProducers(root, 'desktop-app'), ['gfs-controller'])
-})
+    write('desktop-app/ui/src/__tests__/editor.test.tsx', consumerTest)
+    assert.deepEqual(discoverTestProducers(root, 'desktop-app'), ['gfs-controller'])
+  })
+}
 
 test('selects a URL-loaded producer only from a dynamic import', t => {
   const { root, write } = temporaryRepository(t)

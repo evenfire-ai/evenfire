@@ -1,5 +1,4 @@
 import { vi } from 'vitest'
-import { resolve } from 'node:path'
 import { Readable, Writable } from 'node:stream'
 import type {
   EditorCandidateInput,
@@ -155,13 +154,26 @@ export async function createEditorProducerComposition(options: {
     resolveWithEditorEvidence(uri: string, workspace: EditorWorkspaceFence): Promise<unknown>
   }
 
-  // Computed paths keep the GFS producer sources out of the renderer typecheck.
-  const gfsModule = (path: string) => resolve(process.cwd(), '../gfs-controller/src', path)
-  const { GfsServingHandler } = await import(gfsModule('api/serve.ts'))
-  const { toView } = await import(gfsModule('api/read.ts'))
-  const { GfsError } = await import(gfsModule('api/errors.ts'))
-  const { toResponse } = await import(gfsModule('api/envelope.ts'))
-  const { assertIfMatch } = await import(gfsModule('api/write.ts'))
+  // Renderer tests import this file, so a string specifier would put
+  // gfs-controller's sources under the renderer typecheck. The producer
+  // discovery (scripts/ci/discover-test-producers.mjs) reads these
+  // `import(new URL('<relative path>', import.meta.url))` specifiers to
+  // install gfs-controller's dependencies. Vite serves the `/@fs/…` pathname.
+  const { GfsServingHandler } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/serve.ts', import.meta.url).pathname
+  )
+  const { toView } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/read.ts', import.meta.url).pathname
+  )
+  const { GfsError } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/errors.ts', import.meta.url).pathname
+  )
+  const { toResponse } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/envelope.ts', import.meta.url).pathname
+  )
+  const { assertIfMatch } = await import(
+    /* @vite-ignore */ new URL('../../gfs-controller/src/api/write.ts', import.meta.url).pathname
+  )
   const serving = GfsServingHandler.prototype as ServingMethods
 
   const canonical = (resourceId: string) => resourceId.replace(/-/g, '').toLowerCase()
