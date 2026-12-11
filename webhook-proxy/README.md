@@ -11,8 +11,9 @@ requests are streamed through.
 1. A request arrives at `ANY /api/v1/webhook/:recipeNs/:recipeName/:webhookId`
    (TLS is terminated upstream at the cluster edge; the proxy listens on plain
    HTTP).
-2. The proxy validates the three path segments locally (see
-   [Security](#security)) before doing anything else.
+2. The proxy counts the request against its client address (see
+   [Security](#security)) and validates the three path segments locally before
+   doing anything else.
 3. It looks the webhook up in control-api's internal registry
    (`GET /internal/webhook/registry/:ns/:name/:id`), authenticating with
    `Authorization: Bearer <service token>` plus `x-service-token:
@@ -47,6 +48,7 @@ All configuration is via environment variables (`src/config.ts`):
 | `WEBHOOK_PROXY_REGISTRY_CACHE_TTL_MS`             | `5000`                                                                    | TTL for cached registry results (positive and negative)                                                                  |
 | `WEBHOOK_PROXY_UPSTREAM_TIMEOUT_MS`               | `30000`                                                                   | Timeout for the gateway/reader forward                                                                                   |
 | `WEBHOOK_PROXY_MAX_BODY_BYTES_CEILING`            | `10485760`                                                                | Declared `Content-Length` pre-check (chunked bodies without `Content-Length` pass through to the gateway's streamed cap) |
+| `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE`             | `600`                                                                     | Requests per minute accepted from one client address, per pod; more get a 429                                            |
 
 ## Ports
 
@@ -59,6 +61,13 @@ All configuration is via environment variables (`src/config.ts`):
 
 Defense-in-depth, applied in order before any registry lookup:
 
+- **Request limit per client address** — every request except `/healthz` and
+  `/readyz` counts against a fixed one-minute window, kept in memory per pod
+  (`src/rateLimit.ts`). Over `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE` the answer is
+  429 `rate_limited` with `Retry-After`, before the body is forwarded or the
+  registry is asked. The address is the last `X-Forwarded-For` entry, which
+  cloudflared adds, or the socket address without that header. The first
+  refusal of each address and window logs `rate_limited: path=<reader|recipe|other>`.
 - **Namespace pin** — `:recipeNs` must equal `WEBHOOK_PROXY_SANDBOX_NAMESPACE`
   or the request gets a generic 404 `webhook_not_found`.
 - **Segment revalidation** — `:webhookId` is checked against `WEBHOOK_ID_RE`
@@ -89,9 +98,9 @@ Defense-in-depth, applied in order before any registry lookup:
 
 ## Testing
 
-22 test cases across two vitest suites (`test/registry.test.ts`,
-`test/server.e2e.test.ts`) covering registry caching semantics, route
-validation, method/body-size enforcement, and the CORS matrix:
+The vitest suites cover registry caching semantics, route validation,
+method/body-size enforcement, the CORS matrix (`test/registry.test.ts`,
+`test/server.e2e.test.ts`) and the request limit (`test/rateLimit.test.ts`):
 
 ```bash
 cd webhook-proxy

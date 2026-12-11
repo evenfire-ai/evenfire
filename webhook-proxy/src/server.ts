@@ -1,15 +1,22 @@
 import http, { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { RECIPE_NAME_RE, WEBHOOK_ID_RE, type ProxyConfig } from './config'
 import { forward, forwardToBaseUrl } from './forwarder'
+import { clientAddress, createRateLimiter, type RateLimiter } from './rateLimit'
 import type { RegistryClient } from './registry'
+
+const RATE_LIMIT_WINDOW_MS = 60_000
 
 export interface ServerHandle {
   close: () => Promise<void>
 }
 
 export function start(config: ProxyConfig, registry: RegistryClient): ServerHandle {
+  const rateLimiter = createRateLimiter({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    maxRequests: config.rateLimitPerMinute,
+  })
   const httpServer = http.createServer((req, res) => {
-    handle(req, res, config, registry).catch(err => {
+    handle(req, res, config, registry, rateLimiter).catch(err => {
       log({ msg: `unhandled: ${err instanceof Error ? err.stack : err}` })
       if (!res.headersSent) {
         respondJson(res, 500, { error: 'internal_error' })
@@ -32,6 +39,7 @@ export function start(config: ProxyConfig, registry: RegistryClient): ServerHand
   log({ msg: `listening: http=:${config.httpPort} metrics=:${config.metricsPort}` })
   return {
     close: async () => {
+      rateLimiter.stop()
       await Promise.all([closeServer(httpServer), closeServer(metricsServer)])
     },
   }
@@ -41,10 +49,20 @@ async function handle(
   req: IncomingMessage,
   res: ServerResponse,
   config: ProxyConfig,
-  registry: RegistryClient
+  registry: RegistryClient,
+  rateLimiter: RateLimiter
 ): Promise<void> {
   if (req.url === '/healthz' || req.url === '/readyz') {
     respondJson(res, 200, { ok: true })
+    return
+  }
+  const decision = rateLimiter.check(clientAddress(req))
+  if (!decision.allowed) {
+    if (decision.firstRefusal) {
+      log({ msg: `rate_limited: path=${pathKind(req.url || '')}` })
+    }
+    res.setHeader('Retry-After', String(decision.retryAfterSeconds))
+    respondJson(res, 429, { error: 'rate_limited' })
     return
   }
   if (isWorkflowApprovalReaderRoute(req.url || '')) {
@@ -185,6 +203,12 @@ function isWorkflowApprovalReaderRoute(url: string): boolean {
     /^\/webhooks\/slack\/[^/]+\/?$/.test(noQuery) ||
     /^\/webhooks\/teams\/[^/]+\/?$/.test(noQuery)
   )
+}
+
+/** Route family for logs; never the URL, which carries webhook ids. */
+function pathKind(url: string): 'reader' | 'recipe' | 'other' {
+  if (isWorkflowApprovalReaderRoute(url)) return 'reader'
+  return parseRouteIds(url) ? 'recipe' : 'other'
 }
 
 /**
