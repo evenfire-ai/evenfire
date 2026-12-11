@@ -743,8 +743,12 @@ kubectl -n channels logs deploy/clerum-workflow-approval-request-reader --since=
 kubectl -n channels logs deploy/channel-reader-<host> --since=15m | grep -iE "New message from slack|unauthorized"
 ```
 
-A silent reader log means Slack never called. The `targetId` in a reader warning
-decodes to the channel that was hit, which is how you catch a wrong Request URL.
+A silent reader log means Slack never called, or `webhook-proxy` refused the
+call with a 429. In that case `kubectl -n webhook-ingress logs deploy/webhook-proxy`
+shows `rate_limited: path=reader limit=address`,
+`rate_limited: path=reader limit=target` or `concurrency_limited: path=reader`.
+The `targetId` in a reader warning decodes to the channel that was hit, which is how
+you catch a wrong Request URL.
 
 | Symptom                                                    | Cause and check                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

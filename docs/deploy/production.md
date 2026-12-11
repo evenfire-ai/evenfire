@@ -119,7 +119,9 @@ which `deploy/base/kustomization.yaml` deliberately does not include. To use it,
 add `../../base/ingress` (or your path to it) to your overlay and supply the
 tunnel credentials Secret yourself. To use any other ingress controller, either
 run it so it matches those selectors or patch those NetworkPolicies in your
-overlay.
+overlay. That ingress must set the real client address, without a port, as the
+last `X-Forwarded-For` entry: `webhook-proxy` counts its per-client limits by
+that entry. If the last entry is a proxy of yours, all clients share one limit.
 
 Then point the platform at your public URLs. In base and the minikube configs
 these are unset or `127.0.0.1`/`localhost` values that only work with
