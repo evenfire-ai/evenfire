@@ -356,8 +356,14 @@ describe('unresolved sender notice', () => {
     // Slack, Teams, and Telegram all send now (Telegram via sendMessage, asserted
     // below), so this can no longer be phrased as "non-Slack" -- email is the
     // only medium senderNoticeTarget's top guard still drops.
-    const { deliver, sendEphemeral, sendMessage } = buildReader({ medium: 'email' })
+    const { authorizeProviderMessage, deliver, sendEphemeral, sendMessage } = buildReader({
+      medium: 'email',
+    })
     await deliver('C1', 'U1')
+    // Witness: the message was refused, so the notice guard ran. A real email
+    // message carries no providerIdentity and is never authorized; this fixture
+    // gives it one to reach the guard.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
     expect(sendMessage).not.toHaveBeenCalled()
   })
