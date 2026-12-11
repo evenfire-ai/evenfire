@@ -2,6 +2,7 @@ import type { DbClient } from '../db.js'
 import { rootLogger } from '../observability/logger.js'
 import { OIDC_DESKTOP_SIGN_IN_MIGRATION } from '../oidc/desktopSignInSchema.js'
 import { OIDC_MEMBER_LINK_MIGRATION } from '../oidc/memberLinkSchema.js'
+import { SESSION_CATALOG_MIGRATION } from '../services/sessionCatalog/sessionCatalogSchema.js'
 import { GOVERNED_TRACE_RETENTION_MIGRATION } from './governedTraceRetention.js'
 import { GOVERNED_TRACE_RETENTION_HARDENING_MIGRATION } from './governedTraceRetentionHardening.js'
 import { migrationSessionBoundsSql } from './migrationExecutionPolicy.js'
@@ -85,6 +86,7 @@ export const RUNNER_MIGRATION_VERSIONS = Object.freeze([
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
   NOTIFICATION_CHANNEL_FALLBACK_DEFAULT_OFF_MIGRATION,
   NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
+  SESSION_CATALOG_MIGRATION,
 ] as const)
 
 export type MigrationDescriptor = {

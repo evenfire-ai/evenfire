@@ -308,6 +308,7 @@ jobs:
               - 'packages/llm-provider-attempt-contract/**'
               - 'packages/llm-providers/**'
               - 'packages/grok-provider-attempt-contract/**'
+              - 'packages/session-catalog-contract/**'
             control-ui:
               - 'control-ui/**'
               - 'packages/workflow-recipe-capability-policy/**'

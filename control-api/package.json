@@ -25,6 +25,7 @@
     "@clerum/jwt-key-policy": "file:../packages/jwt-key-policy",
     "@clerum/llm-provider-attempt-contract": "file:../packages/llm-provider-attempt-contract",
     "@clerum/llm-providers": "file:../packages/llm-providers",
+    "@clerum/session-catalog-contract": "file:../packages/session-catalog-contract",
     "@clerum/workflow-recipe-capability-policy": "file:../packages/workflow-recipe-capability-policy",
     "@clerum/workflow-runtime-core": "file:../packages/workflow-runtime-core",
     "@kubernetes/client-node": "^1.3.0",

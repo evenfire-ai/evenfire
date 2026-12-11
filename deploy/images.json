@@ -29,7 +29,8 @@
         "packages/display-field/**",
         "packages/llm-provider-attempt-contract/**",
         "packages/llm-providers/**",
-        "packages/grok-provider-attempt-contract/**"
+        "packages/grok-provider-attempt-contract/**",
+        "packages/session-catalog-contract/**"
       ],
       "published": true,
       "deployed_to_minikube": true

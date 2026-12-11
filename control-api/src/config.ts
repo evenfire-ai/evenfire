@@ -324,7 +324,11 @@ type Config = {
   hostWakeRlPerMin: number
   hostMessageRlPerMin: number
   hostRpcAdmissionRlPerMin: number
+  sessionCatalogIngestRlPerMin: number
+  sessionCatalogRebuildRlPerMin: number
   hostWakeCoalesceWindowMs: number
+  // Session catalog rebuild: absolute deadline counted from registration.
+  sessionCatalogRebuildTimeoutMs: number
   approvalMediumChallengeTtlSec: number
   telegramProviderEventChallengeTtlSec: number
   approvalMediumChallengeMaxAttempts: number
@@ -1359,6 +1363,27 @@ export const config: Config = {
     300
   ),
   hostWakeCoalesceWindowMs: Number(process.env.CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS || 2000),
+  // Per Host, after the JWT. Ingest batches follow the Host's own activity, so
+  // the budget only stops a runaway publisher. Rebuild pages share a separate
+  // budget sized so a first attempt of the largest snapshot the service accepts
+  // (10 000 pages) still fits in the Host's 15 min rebuild hold; the hold counts
+  // from the first start, so a retried attempt of that size may not. The polls
+  // count in this budget too.
+  sessionCatalogIngestRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN',
+    600
+  ),
+  sessionCatalogRebuildRlPerMin: positiveIntegerFromEnv(
+    'CONTROL_API_SESSION_CATALOG_REBUILD_RL_PER_MIN',
+    1200
+  ),
+  // Above the Host's 15 min rebuild hold, so a Host that gives up reports its
+  // own outcome before control-api times the rebuild out; it also covers a cold
+  // wake plus the largest snapshot.
+  sessionCatalogRebuildTimeoutMs: positiveIntegerFromEnv(
+    'SESSION_CATALOG_REBUILD_TIMEOUT_MS',
+    20 * 60 * 1000
+  ),
   approvalMediumChallengeTtlSec: Number(
     process.env.WORKFLOW_APPROVAL_MEDIUM_CHALLENGE_TTL_SEC || 60 * 60
   ),

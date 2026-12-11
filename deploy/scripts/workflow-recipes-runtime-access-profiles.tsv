@@ -60,6 +60,10 @@ oidc_connections	none
 user_oidc_links	none
 oidc_attempt_sign_in_contexts	none
 oidc_desktop_sign_in_codes	none
+session_catalog_hosts	none
+session_catalog	none
+session_catalog_hidden	none
+session_catalog_rebuilds	none
 password_admission_rollout_state	none
 password_identifier_state	none
 password_verification_pace	none

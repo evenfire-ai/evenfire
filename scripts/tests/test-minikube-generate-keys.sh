@@ -41,6 +41,8 @@ STUB
       fail "generate-keys output missing CONTROL_API_OAUTH_ENCRYPTION_KEY"
     elif ! grep -q "TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY" "$project/deploy/minikube/secrets/jwt-signing-keys.yaml"; then
       fail "generate-keys output missing prompt-history encryption key"
+    elif ! grep -q "SESSION_CATALOG_TITLE_ENCRYPTION_KEY" "$project/deploy/minikube/secrets/jwt-signing-keys.yaml"; then
+      fail "generate-keys output missing session catalog title encryption key"
     elif ! grep -q "name: control-ui-secrets" "$project/deploy/minikube/secrets/jwt-signing-keys.yaml"; then
       fail "generate-keys output missing control-ui-secrets"
     elif ! grep -q "CONTROL_UI_PUBLIC_TOKEN_CSRF_SECRET" "$project/deploy/minikube/secrets/jwt-signing-keys.yaml"; then
@@ -60,8 +62,9 @@ assert_existing_secret_is_patched_once() {
   tmp="$(mktemp -d)"
   project="$tmp/project"
   stubbin="$tmp/bin"
-  state="$tmp/prompt-key-present"
+  state="$tmp/present-keys"
   log="$tmp/kubectl.log"
+  mkdir -p "$state"
 
   mkdir -p "$project/scripts/minikube" "$stubbin"
   cp scripts/minikube/generate-keys.sh "$project/scripts/minikube/generate-keys.sh"
@@ -77,15 +80,31 @@ if [[ "${1:-}" == "get" && "${2:-}" == "secret" && "$*" == *"-o name"* ]]; then
   exit 0
 fi
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" && "$*" == *"go-template"* ]]; then
-  [[ -f "$STUB_STATE" ]] && printf 'present'
+  for arg in "$@"; do
+    case "$arg" in
+      *'index .data "'*)
+        key="${arg#*index .data \"}"
+        key="${key%%\"*}"
+        [[ -f "$STUB_STATE/$key" ]] && printf 'present'
+        ;;
+    esac
+  done
   exit 0
 fi
 if [[ "${1:-}" == "get" && "${2:-}" == "secret" && "${3:-}" == "control-ui-secrets" ]]; then
   exit 0
 fi
 if [[ "${1:-}" == "patch" && "${2:-}" == "secret" && "${3:-}" == "control-api-secrets" ]]; then
-  printf '%s\n' "$*" >> "$STUB_LOG"
-  touch "$STUB_STATE"
+  for arg in "$@"; do
+    case "$arg" in
+      --patch-file=*)
+        file="${arg#--patch-file=}"
+        key="$(sed -e 's/^{"data":{"//' -e 's/".*//' "$file")"
+        printf '%s %s\n' "$key" "$*" >> "$STUB_LOG"
+        touch "$STUB_STATE/$key"
+        ;;
+    esac
+  done
   exit 0
 fi
 exit 0
@@ -96,18 +115,31 @@ STUB
     "$project/scripts/minikube/generate-keys.sh" >/dev/null 2>&1 && \
     PATH="$stubbin:$PATH" STUB_STATE="$state" STUB_LOG="$log" \
     "$project/scripts/minikube/generate-keys.sh" >/dev/null 2>&1; then
-    if [[ "$(wc -l < "$log" | tr -d ' ')" != "1" ]]; then
-      fail "existing control-api secret was not patched exactly once"
-    elif ! grep -q -- '--type=merge' "$log" || ! grep -q -- '--patch-file=' "$log"; then
-      fail "prompt-history key repair did not use a merge patch file"
+    if [[ "$(wc -l < "$log" | tr -d ' ')" != "2" ]]; then
+      fail "existing control-api secret was not patched exactly once per missing key"
+    elif [[ "$(grep -c '^TRACING_APPROVAL_PROMPT_HISTORY_ENCRYPTION_KEY ' "$log")" != "1" ]]; then
+      fail "prompt-history key was not repaired exactly once"
+    elif [[ "$(grep -c '^SESSION_CATALOG_TITLE_ENCRYPTION_KEY ' "$log")" != "1" ]]; then
+      fail "session catalog title key was not repaired exactly once"
+    elif [[ "$(grep -c -- '--type=merge' "$log")" != "2" ]] || [[ "$(grep -c -- '--patch-file=' "$log")" != "2" ]]; then
+      fail "encryption key repair did not use a merge patch file"
     else
-      pass "existing control-api secret receives one idempotent prompt-history key repair"
+      pass "existing control-api secret receives one idempotent repair per missing encryption key"
     fi
   else
     fail "generate-keys failed while repairing an existing control-api secret"
   fi
 
   rm -rf "$tmp"
+}
+
+assert_generic_cluster_generator_includes_session_catalog_key() {
+  if grep -q 'SESSION_CATALOG_TITLE_ENCRYPTION_KEY=$(openssl rand -hex 32)' deploy/scripts/gen-jwt-keys.sh && \
+     grep -q -- '--from-literal="SESSION_CATALOG_TITLE_ENCRYPTION_KEY=$SESSION_CATALOG_TITLE_ENCRYPTION_KEY"' deploy/scripts/gen-jwt-keys.sh; then
+    pass "generic cluster key generator provisions session catalog title encryption"
+  else
+    fail "generic cluster key generator is missing session catalog title encryption provisioning"
+  fi
 }
 
 assert_generic_cluster_generator_includes_prompt_key() {
@@ -122,5 +154,6 @@ assert_generic_cluster_generator_includes_prompt_key() {
 assert_generate_keys_creates_output_dir
 assert_existing_secret_is_patched_once
 assert_generic_cluster_generator_includes_prompt_key
+assert_generic_cluster_generator_includes_session_catalog_key
 
 exit $FAIL
