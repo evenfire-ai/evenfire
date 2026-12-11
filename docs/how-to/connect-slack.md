@@ -618,7 +618,10 @@ after `channel-reader`; see
 [Upgrade order in Connect Telegram](connect-telegram.md#upgrade-order).
 
 Each combination of versions below leaves a window until the older service is
-updated. When every service runs v0.13.0 or later, only the first one applies:
+updated. The order above passes only through the third one, and only when the
+reader is from before v0.13.0. The others need a different order or a service
+rolled back on its own; when every service runs v0.13.0 or later, the first one
+is the only one of them that can happen:
 
 - **New reader, `channel-reader` from v0.13.0 or earlier.** That
   `channel-reader` confirms an enrollment, or delivers a workflow result, before
@@ -626,9 +629,14 @@ updated. When every service runs v0.13.0 or later, only the first one applies:
   `channel-reader` takes longer, the reader answers `503 channel_reader_retry`
   while `channel-reader` finishes the work. Slack sends the enrollment event
   again, so the user can get "Slack identity confirmed." and then "Slack
-  verification failed. Check that the code is active and try again." Slack does
-  not send a button click again: it shows the user an error although the result
-  is delivered, and a second click can deliver it twice.
+  verification failed. Check that the code is active and try again." An
+  `@bot verify <code>` in a channel gets both messages every time, however fast
+  `channel-reader` answers: Slack sends that post as two events (`message` and
+  `app_mention`), the new reader hands off both, and that `channel-reader` does
+  not recognise the second one as a repeat. In the same way, a mention whose
+  first event ended in a retryable error can be handled again from the other
+  event. Slack does not send a button click again: it shows the user an error
+  although the result is delivered, and a second click can deliver it twice.
 - **New reader, control-api from before v0.13.0.** The reader asks control-api
   for the bot's user id for every message or mention from a person, and that
   control-api does not send it. The reader answers Slack with
