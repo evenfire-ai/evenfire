@@ -191,7 +191,7 @@ function storePendingApproval(reader: ChannelReader): void {
 describe('Slack accept mark (X1-X3)', () => {
   // S1 (R1, R34)
   it('a message is accepted once per channel', async () => {
-    const { rpc, reader, log, warn } = harness()
+    const { rpc, adapter, reader, log, warn } = harness()
     awaitQueuedHandoffs(reader)
     const id = eventId('s1')
 
@@ -212,6 +212,9 @@ describe('Slack accept mark (X1-X3)', () => {
     ])
     // Liveness witness: the two accepted hand-offs entered handleMessages.
     expect(providerEventLines(log)).toHaveLength(2)
+    // Each accepted copy got its final answer: one edit of its status message.
+    await vi.waitFor(() => expect(adapter.editMessage).toHaveBeenCalledTimes(2))
+    expect(vi.mocked(adapter.editMessage!).mock.calls.map(call => call[2])).toEqual(['ok', 'ok'])
   })
 
   // S4 (R14-R16)

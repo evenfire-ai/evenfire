@@ -200,6 +200,8 @@ class Real {
   /** The authorization answer of each accepted Key, set when it is accepted. */
   readonly authorizedFor = new Map<string, boolean>()
   readonly hostAnswerFor = new Map<number, HostAnswer>()
+  /** The delivery of each final answer written over its status message. */
+  readonly finalAnswerSeqs: number[] = []
   readonly adapter: ChannelAdapter & { deliverable: boolean }
   readonly adapters: Map<string, ChannelAdapter>
   readonly reader: ChannelReader
@@ -289,7 +291,19 @@ class Real {
         const id = `sent-${this.sent.length}`
         return released(`slack post ${id}`, () => id)
       }),
-      editMessage: vi.fn(async () => undefined),
+      editMessage: vi.fn(
+        async (
+          _channelId: string,
+          _messageId: string,
+          content: string,
+          options?: { runId?: string }
+        ) => {
+          // The task id of a forward is `task-<seq>`.
+          if (content === completedResponse.response) {
+            this.finalAnswerSeqs.push(Number(options?.runId?.replace('task-', '')))
+          }
+        }
+      ),
       downloadAttachment: vi.fn(
         (
           descriptor: ProviderAttachmentDescriptorV1,
@@ -784,17 +798,21 @@ function violationsAtRest(model: Model, real: Real): string[] {
       handler: count(real.handlerSeqs, d.seq),
       download: count(real.downloadSeqs, d.seq),
       forward: count(real.forwardedSeqs, d.seq),
+      finalAnswer: count(real.finalAnswerSeqs, d.seq),
     }
     // One forward per authorized non-command.
     const wantForward = acted && !isCommand ? 1 : 0
+    // One final answer per forward the Host took.
+    const wantFinalAnswer = wantForward === 1 && d.hostAnswer !== 'retryable' ? 1 : 0
     if (
       got.notice !== wantNotice ||
       got.handler !== wantHandler ||
       got.download !== wantDownload ||
-      got.forward !== wantForward
+      got.forward !== wantForward ||
+      got.finalAnswer !== wantFinalAnswer
     ) {
       violations.push(
-        `delivery ${d.seq} ${JSON.stringify(d)}: got ${JSON.stringify(got)}, want notice ${wantNotice} handler ${wantHandler} download ${wantDownload} forward ${wantForward}`
+        `delivery ${d.seq} ${JSON.stringify(d)}: got ${JSON.stringify(got)}, want notice ${wantNotice} handler ${wantHandler} download ${wantDownload} forward ${wantForward} final answer ${wantFinalAnswer}`
       )
     }
   }
@@ -885,6 +903,7 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
       notices: 0,
       handlerEntries: 0,
       forwards: 0,
+      finalAnswers: 0,
       retryableForwards: 0,
       unauthorizedAccepted: 0,
     }
@@ -983,6 +1002,7 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
             coverage.notices += real.sent.filter(reply => reply.content === MENTION_NOTICE).length
             coverage.handlerEntries += real.handlerSeqs.length
             coverage.forwards += real.forwardedSeqs.length
+            coverage.finalAnswers += real.finalAnswerSeqs.length
             const forwardedAccepted = accepted.filter(
               d => d.authorized && !CONTENTS[d.label].isCommand && isMessageBranch(d.label)
             )

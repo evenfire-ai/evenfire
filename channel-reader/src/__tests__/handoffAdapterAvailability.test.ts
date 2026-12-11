@@ -347,6 +347,7 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
     const sendMessage = vi
       .spyOn(SlackAdapter.prototype, 'sendMessage')
       .mockResolvedValue('1764500000.000200')
+    const editMessage = vi.spyOn(SlackAdapter.prototype, 'editMessage').mockResolvedValue(undefined)
     const savedDevMode = config.devMode
     config.devMode = false
     try {
@@ -410,6 +411,10 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
       expect(JSON.stringify(sendMessage.mock.calls)).not.toContain(
         'channel_attachment_ingest_unavailable'
       )
+      // The run's final answer reaches Slack through the rebuilt adapter.
+      await vi.waitFor(() => expect(editMessage).toHaveBeenCalledTimes(1))
+      expect(editMessage.mock.calls[0]?.[2]).toBe('fixture reply')
+      expect(editMessage.mock.contexts[0]).toBe(rebuilt)
       expect(api.otherPaths).toEqual([])
     } finally {
       releaseSecondAuthTest.resolve()
@@ -652,6 +657,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
     const sendMessage = vi
       .spyOn(SlackAdapter.prototype, 'sendMessage')
       .mockResolvedValue('1764500000.000300')
+    const editMessage = vi.spyOn(SlackAdapter.prototype, 'editMessage').mockResolvedValue(undefined)
     try {
       const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
@@ -682,6 +688,11 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
       expect(host.createCount).toBe(1)
       expect(sendMessage).toHaveBeenCalledTimes(1)
       expect(sendMessage.mock.contexts[0]).toBe(adapter)
+      // The final answer edits the status message.
+      await vi.waitFor(() => expect(editMessage).toHaveBeenCalledTimes(1))
+      expect(editMessage.mock.calls[0]?.[2]).toBe('fixture reply')
+      expect(editMessage.mock.contexts[0]).toBe(adapter)
+      expect(api.otherPaths).toEqual([])
     } finally {
       await api.close()
     }
