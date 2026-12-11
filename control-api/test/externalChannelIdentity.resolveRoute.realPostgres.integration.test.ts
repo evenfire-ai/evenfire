@@ -954,6 +954,68 @@ describeRealPostgres(
       record('new user created with the address of a deleted user', answer)
     })
 
+    it('answers 404 without a lookup for a key its owner unlinked after the user who linked it next is deleted', async () => {
+      await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      await insertUser(MEMBER_V, MEMBER_V_EMAIL)
+      await linkMemberUByEmail()
+      const [row] = await accounts()
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({
+          gateway,
+          userId: MEMBER_U,
+          accountId: row!.id,
+        })
+      ).resolves.toBe(true)
+      const session = await createMediumLinkSession({
+        userId: MEMBER_V,
+        medium: 'slack',
+        providerWorkspaceId: WORKSPACE,
+        communicationChannelRef: `${NS}/slack-a`,
+      })
+      await expect(
+        confirmMediumLinkSessionFromReader({
+          nonce: session.nonce,
+          identity: {
+            medium: 'slack',
+            providerUserId: SENDER,
+            providerWorkspaceId: WORKSPACE,
+            providerChannelId: CONV,
+            communicationChannelRef: `${NS}/slack-a`,
+          },
+        })
+      ).resolves.toMatchObject({ ok: true })
+      const actorId = randomUUID()
+      await pool.query(
+        `INSERT INTO control_admin_users (id, username, password_hash, role, status)
+       VALUES ($1, $2, 'resolve-route-retire-fixture', 'admin', 'active')`,
+        [actorId, `resolve-route-actor-${actorId}`]
+      )
+      await expect(
+        retireDesktopUser(
+          { kind: 'control_admin', controlAdminId: actorId },
+          MEMBER_V,
+          'member removed after linking an unlinked key',
+          'resolve-route-retire-fixture-v1',
+          'resolve-route-retire-unlinked-key-v1'
+        )
+      ).resolves.toMatchObject({ id: MEMBER_V, outcome: 'deleted' })
+      const ended = [
+        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'user_unlink', active: false },
+        { user_id: MEMBER_V, origin: 'code', disabled_reason: 'retire', active: false },
+      ]
+      expect(await identities()).toEqual(ended)
+
+      const answer = await resolveThroughRoute([HOST], {
+        providerIdentity: slackIdentity('slack-a'),
+      })
+
+      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
+      // The one lookup is the first link's: the older unlink stops this message
+      // before Slack is asked, although the key's last identity ended by a retire.
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(await identities()).toEqual(ended)
+    })
+
     it('answers 403 when the bot token lacks the email scope, with nothing written', async () => {
       slack.scopes = 'users:read'
 
