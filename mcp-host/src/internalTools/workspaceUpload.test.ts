@@ -4,6 +4,8 @@ import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { officePackageHasText } from '../artifacts/officePackageText'
+import { runGenerateDocx } from '../workflow/docxGenerator'
 import { GFS_FILE_LIMITS } from './gfsFilePolicy'
 import { UPLOAD_MAX_BYTES, readWorkspaceFileForUpload } from './workspaceUpload'
 
@@ -11,6 +13,20 @@ import { UPLOAD_MAX_BYTES, readWorkspaceFileForUpload } from './workspaceUpload'
  * The upload's workspace reader against a real caller root on disk: every
  * refusal, the open-by-descriptor guarantees, and the redaction it applies.
  */
+
+// The docx generator keeps a free-space floor on the volume it writes to; a
+// volume sized to its own free space never meets it, so the developer's disk
+// occupancy does not decide the test.
+vi.mock('fs', async original => {
+  const actual = await original<typeof import('fs')>()
+  return {
+    ...actual,
+    statfsSync: (target: string, options: { bigint: true }) => {
+      const reading = actual.statfsSync(target, options)
+      return { ...reading, blocks: reading.bavail, bfree: reading.bavail }
+    },
+  }
+})
 
 const SECRET = { name: 'FIXTURE_API_KEY', value: 'fixture-secret-value-9f3a' }
 const NO_SECRETS: Array<{ name: string; value: string }> = []
@@ -177,9 +193,30 @@ describe('readWorkspaceFileForUpload in the generated documents folder', () => {
     expect(read.redaction).toBe('skipped:binary')
   })
 
-  it('refuses a generated docx that holds a secret byte for byte', async () => {
+  it('refuses a docx-named file that holds a secret uncompressed', async () => {
     const read = await readWorkspaceFileForUpload('.clerum-outputs/leak.docx', roots(), [SECRET])
     expect(read).toEqual({ ok: false, error: BINARY_WITH_SECRET })
+  })
+
+  // Declared limitation, not coverage: a real Office package deflates its
+  // parts, so a secret in the document text is not in the file's bytes and the
+  // upload sends it as it is.
+  it('sends a real generated docx with a secret in its text, as the match does not inflate', async () => {
+    const generated = await runGenerateDocx(
+      { filename: 'secret-report.docx', body: `Deploy key: ${SECRET.value}` },
+      outputs
+    )
+    expect(generated).toMatchObject({ success: true })
+    const docx = fs.readFileSync(join(outputs, 'secret-report.docx'))
+    expect(officePackageHasText(docx, text => text.includes(SECRET.value))).toBe(true)
+    expect(docx.includes(SECRET.value)).toBe(false)
+
+    const read = await readWorkspaceFileForUpload('.clerum-outputs/secret-report.docx', roots(), [
+      SECRET,
+    ])
+    if (!read.ok) throw new Error(read.error)
+    expect(read.redaction).toBe('skipped:binary')
+    expect(read.bytes.equals(docx)).toBe(true)
   })
 
   it.each([
