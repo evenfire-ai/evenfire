@@ -851,6 +851,14 @@ export const sessionCatalogTitleUnavailableTotal = getOrCreateCounter({
   labelNames: [] as string[],
 })
 
+// Counted once per read page and reason, not per row, so the series stays
+// bounded; no session, user or Host label.
+export const sessionCatalogTitleUnreadableTotal = getOrCreateCounter({
+  name: 'session_catalog_title_unreadable_total',
+  help: 'Session catalog read pages with stored titles unreadable under the current title key, by reason.',
+  labelNames: ['reason'] as const as Array<'reason'>,
+})
+
 // No data labels: the server name and request id never leave the row.
 export const sessionCatalogPendingConnectDroppedTotal = getOrCreateCounter({
   name: 'session_catalog_pending_connect_dropped_total',

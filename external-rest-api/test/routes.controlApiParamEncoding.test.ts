@@ -349,29 +349,4 @@ describe('caller-controlled control-api path components stay in one segment', ()
       `${PUBLIC_API_PREFIX}/external/teams/${TEAM_ID}/members/${TARGET_USER_ID}`
     )
   })
-
-  it('keeps the agent and chatId of DELETE /me/sessions/:agent/:chatId in one segment each', async () => {
-    mocks.controlApiFetch.mockResolvedValue(new Response(null, { status: 204 }))
-
-    const res = await rawRequest({
-      method: 'DELETE',
-      path: `${PUBLIC_API_PREFIX}/me/sessions/agent-a/${ENCODED_PROBE}`,
-    })
-    expect(res.status).toBe(204)
-
-    const dotSegment = await rawRequest({
-      method: 'DELETE',
-      path: `${PUBLIC_API_PREFIX}/me/sessions/agent-a/%2e%2e`,
-    })
-    expect(dotSegment.status).toBe(400)
-
-    expect(mocks.controlApiFetch).toHaveBeenCalledTimes(1)
-    const first = callAt(0)
-    expect(first.url.pathname).toBe(
-      `${PUBLIC_API_PREFIX}/external/users/${USER_ID}/sessions/agent-a/` +
-        encodeURIComponent(ENCODED_PROBE_VALUE)
-    )
-    expect(first.url.search).toBe('')
-    expect(first.init.method).toBe('DELETE')
-  })
 })

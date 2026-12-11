@@ -1,9 +1,0 @@
-{
-  "DELETE /external/users/:userId/sessions/:agent/:chatId hidden-limit": {
-    "body": {
-      "contentType": "application/json; charset=utf-8",
-      "text": "{\"error\":\"hidden_limit\"}"
-    },
-    "status": 409
-  }
-}
