@@ -50,7 +50,9 @@ async function confirmLoosening(): Promise<void> {
 
 function policySelect(): HTMLSelectElement {
   const dialog = dialogByName('dialog', FIRST_SAVE_DIALOG_TITLE)
-  return within(dialog).getByLabelText('Who can approve from a channel') as HTMLSelectElement
+  return within(dialog).getByLabelText(
+    'Who can run above Manual from a channel'
+  ) as HTMLSelectElement
 }
 
 function firstSaveButton(): HTMLButtonElement {
@@ -282,7 +284,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     ).toBeInTheDocument()
     expect(
       within(dialog).getByText(
-        'Channel approval cards may change their wording (with no approval settings anywhere, cards tell people to approve through the CLI).'
+        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, cards tell people to approve through the CLI.'
       )
     ).toBeInTheDocument()
     const options = Array.from(policySelect().options)
@@ -366,7 +368,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       [
         'This agent has no approval settings of its own. This save gives it its own, with the policy you choose here.',
         'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
-        'Channel approval cards may change their wording (with no approval settings anywhere, cards tell people to approve through the CLI).',
+        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, cards tell people to approve through the CLI.',
       ].join(' ')
     )
   })
@@ -386,7 +388,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual([
       [
         'Policy',
-        'Any channel user can approve tool calls from a channel, and their sessions there can run above Manual where the channel allows it. The cluster default this replaces may have been stricter.',
+        "Any channel user's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
       ],
     ])
     expect(fake.log).toEqual([])

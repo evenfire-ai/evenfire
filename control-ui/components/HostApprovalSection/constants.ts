@@ -394,12 +394,22 @@ export const EXPLICIT_REQUIRED_NOTES: Readonly<Record<string, string>> = {
 export const FIRST_SAVE_DIALOG_TITLE = 'Give this agent its own approval settings'
 export const FIRST_SAVE_DIALOG_DESCRIPTION =
   'This agent has no approval settings of its own. This save gives it its own, with the policy you choose here.'
-/** The first-save dialog's two warnings. */
+/**
+ * The first-save dialog's two warnings. mcp-host words a channel's approval
+ * card for the CLI when there is no approval config at all or the policy is
+ * `cli_only`, and for the channel otherwise (stateMachine.ts
+ * approvalNotificationBody).
+ */
 export const FIRST_SAVE_NOTES: readonly string[] = [
   'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
-  'Channel approval cards may change their wording (with no approval settings anywhere, cards tell people to approve through the CLI).',
+  'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, cards tell people to approve through the CLI.',
 ]
-export const FIRST_SAVE_POLICY_LABEL = 'Who can approve from a channel'
+/**
+ * The policy's question, as the Approvals tab's section asks it: mcp-host
+ * reads `defaultPolicy` to decide whose channel sessions may run above Manual
+ * (approverPolicy.ts) and how to word a channel's approval card.
+ */
+export const FIRST_SAVE_POLICY_LABEL = 'Who can run above Manual from a channel'
 /** Two policies: "Listed approvers only" needs approvers, which this page cannot add yet. */
 export const FIRST_SAVE_POLICY_OPTIONS: ReadonlyArray<{ value: FirstSavePolicy; label: string }> = [
   { value: 'channel_users', label: 'Any channel user' },
@@ -475,8 +485,10 @@ export const LOOSENING_RULE_TEXT: Readonly<
     const noneOf = leaders.length === 2 ? 'neither of them' : 'none of them'
     return `${name} asks whenever ${leaders.join(' or ')} is Required. This save leaves ${noneOf} Required, so ${name} calls can run without an approval card.`
   },
+  // An open policy adds no approver check, so the channel switch decides,
+  // and mcp-host words channel cards for the channel.
   policy_open_on_first_save: () =>
-    'Any channel user can approve tool calls from a channel, and their sessions there can run above Manual where the channel allows it. The cluster default this replaces may have been stricter.',
+    "Any channel user's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
 }
 
 const TOOLS_PATH_PREFIX = 'tools.'

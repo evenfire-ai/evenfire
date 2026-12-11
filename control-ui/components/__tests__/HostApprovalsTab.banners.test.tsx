@@ -179,13 +179,13 @@ describe('HostApprovalsTab banners', () => {
       }
     }
 
-    it('names counts per channel and never an approver ID', async () => {
+    it('names the channel switch, a count of listed people and a block per channel, and never an approver ID', async () => {
       const { tab } = renderStored(
         withManifest({
-          modeCeiling: 'auto',
           channels: {
             telegram: { enabled: true, approvers: ['tg-approver-1', 'tg-approver-2'] },
             slack: { enabled: false, allowModeChange: false, approvers: ['U-SECRET-1'] },
+            email: {},
           },
           tools: { system_info: true, json_transform: false },
         })
@@ -195,7 +195,7 @@ describe('HostApprovalsTab banners', () => {
       const banner = screen.getByText(MANIFEST_BANNER_PREFIX, { exact: false })
       expect(banner.textContent).toBe(
         manifestBanner(
-          'Highest mode: Auto; Telegram: on, mode change on, 2 approvers; Slack: off, mode change off, 1 approver; 2 per-tool overrides'
+          'Telegram: may run above Manual, 2 listed people; Slack: capped at Manual, 1 listed person, blocked for listed people; Email: capped at Manual, no listed people; 2 per-tool overrides'
         )
       )
       expect(banner.textContent).not.toMatch(/tg-approver|U-SECRET/)

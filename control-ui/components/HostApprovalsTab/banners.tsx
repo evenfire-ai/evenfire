@@ -3,31 +3,49 @@
 import React from 'react'
 import { IconInfoCircle } from '@components/icons'
 import type { HostResource } from '@lib/api'
-import { effectiveApproval } from '@lib/approvalEffective'
+import { type EffectiveChannel, effectiveApproval } from '@lib/approvalEffective'
 import type { OffSwitchOutcome } from '@lib/hostApprovalSave'
 import { manifestSignal } from '@lib/hostManifestSignal'
 import { isPlainObject } from '@lib/unknownValue'
 import {
+  BLOCKED_FOR_LISTED_TEXT,
   CHANNEL_LABELS,
   CHANNEL_ORDER,
   INHERITING_BANNER_TEXT,
   MANIFEST_VALUES_CAP,
   MODE_LABELS,
   manifestBannerText,
-  onOff,
   policyText,
 } from './constants'
 
 export { manifestSignal, type ManifestSignal } from '@lib/hostManifestSignal'
 
-function approverCount(count: number): string {
-  return `${count} ${count === 1 ? 'approver' : 'approvers'}`
+function listedPeopleCount(count: number): string {
+  if (count === 0) return 'no listed people'
+  return `${count} ${count === 1 ? 'listed person' : 'listed people'}`
+}
+
+/**
+ * One channel the manifest sets, in the Approvals tab's terms: its channel
+ * switch (`allowModeChange`), a count of its listed people (`approvers`), and
+ * "blocked for listed people" only for `enabled: false`.
+ */
+function manifestChannelText(
+  type: (typeof CHANNEL_ORDER)[number],
+  channel: EffectiveChannel
+): string {
+  const parts = [
+    channel.allowModeChange ? 'may run above Manual' : 'capped at Manual',
+    listedPeopleCount(channel.approvers.length),
+    ...(channel.enabled ? [] : [BLOCKED_FOR_LISTED_TEXT.toLowerCase()]),
+  ]
+  return `${CHANNEL_LABELS[type]}: ${parts.join(', ')}`
 }
 
 /**
  * The manifest's approval values as an admin reads them: only the keys the
- * manifest sets, with this page's labels. Approver IDs never show, only a
- * count per channel; per-tool overrides show as a count. A long text is cut
+ * manifest sets, with this page's labels. The listed people's IDs never show,
+ * only a count per channel; per-tool overrides show as a count. A long text is cut
  * at `MANIFEST_VALUES_CAP` characters.
  */
 export function manifestValuesText(values: Record<string, unknown>): string {
@@ -39,12 +57,8 @@ export function manifestValuesText(values: Record<string, unknown>): string {
   if (Object.hasOwn(values, 'defaultPolicy')) parts.push(`Policy: ${policyText(approval.policy)}`)
   const channels = isPlainObject(values.channels) ? values.channels : {}
   for (const type of CHANNEL_ORDER) {
-    if (!Object.hasOwn(channels, type)) continue
-    const channel = approval.channels[type]
-    const noun = approverCount(channel.approvers.length)
-    parts.push(
-      `${CHANNEL_LABELS[type]}: ${onOff(channel.enabled)}, mode change ${onOff(channel.allowModeChange)}, ${noun}`
-    )
+    if (Object.hasOwn(channels, type))
+      parts.push(manifestChannelText(type, approval.channels[type]))
   }
   const toolCount = Object.keys(approval.tools).length
   if (toolCount > 0)

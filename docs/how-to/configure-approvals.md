@@ -603,9 +603,9 @@ the ceiling.
   ceiling and the channel switches from the Host's own block only, so such an
   agent runs Desktop and email sessions at Manual and Telegram, Slack and
   Teams sessions at Allow all, and **Set to Manual now** shows the command
-  above instead of writing. Its first per-tool save asks you to pick who may
-  approve from a channel ("Any channel user" or "Nobody (Desktop only)") and
-  writes that `defaultPolicy` with the tools. The dialog warns that the cluster
+  above instead of writing. Its first per-tool save asks you to pick who can
+  run above Manual from a channel ("Any channel user" or "Nobody (Desktop
+  only)") and writes that `defaultPolicy` with the tools. The dialog warns that the cluster
   rules stop applying for this agent and may have been stricter than the
   values the page shows. The reason is that mcp-host uses `spec.approval` or
   `CLERUM_APPROVAL_CONFIG` as one whole object, never a merge.

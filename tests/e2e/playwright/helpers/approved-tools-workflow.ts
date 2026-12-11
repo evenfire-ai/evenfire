@@ -137,7 +137,7 @@ export async function workflowJourney(page: Page, testInfo: TestInfo) {
       // Dropping it is correct; the PUT assertion below fails if the save did not run.
       .catch(() => false)
     if (firstSaveShown) {
-      await firstSave.getByLabel('Who can approve from a channel').selectOption('cli_only')
+      await firstSave.getByLabel('Who can run above Manual from a channel').selectOption('cli_only')
       await firstSave.getByRole('button', { name: 'Save', exact: true }).click()
     }
     const response = await update
