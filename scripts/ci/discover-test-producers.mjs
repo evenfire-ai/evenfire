@@ -6,6 +6,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 // producer, which is installed once in the established order.
 const references = [
   ['control-api/test/fixtures/', 'control-api'],
+  // External REST executes Control API source. Other consumers may read or mock it.
+  ['control-api/src/', 'control-api', 'external-rest-api'],
   ['profile-ui/app/', 'profile-ui'],
   ['profile-ui/lib/', 'profile-ui'],
   ['rpc-proxy/node_modules/.bin/tsx', 'rpc-proxy'],
@@ -39,8 +41,8 @@ export function discoverTestProducers(root, service) {
         const source = readFileSync(path, 'utf8')
         for (const line of source.split('\n')) {
           if (commentLine.test(line)) continue
-          for (const [needle, producer] of references) {
-            if (line.includes(needle)) found.add(producer)
+          for (const [needle, producer, consumer] of references) {
+            if ((!consumer || service === consumer) && line.includes(needle)) found.add(producer)
           }
         }
       }
