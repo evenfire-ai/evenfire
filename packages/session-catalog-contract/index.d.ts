@@ -89,8 +89,9 @@ export type CatalogEventKind = 'upsert' | 'delete'
 
 /**
  * The MCP server whose connect the session's pending approval waits on.
- * `mcpServerName` is 1..253 and `requestId` 1..256 code points, with no
- * control characters. Only meaningful together with `pendingApproval: true`.
+ * `mcpServerName` is 1..253 and `requestId` 1..256 code points, well-formed
+ * UTF-16 with no control (Cc) or format (Cf) characters. Only meaningful
+ * together with `pendingApproval: true`.
  */
 export interface PendingConnectV1 {
   mcpServerName: string
