@@ -4,7 +4,7 @@ import type { PropsWithChildren } from 'react'
 export type Seed = {
   names: Record<string, string>
   refs: string[]
-  sessions: Array<{ agentRef: string; id: string; title: string }>
+  sessions: Array<{ agentRef: string; id: string; title: string; unreadTerminal?: boolean }>
 }
 type Event = { action: string; ref: string; id?: string }
 type State = {

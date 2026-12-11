@@ -2,6 +2,7 @@
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { SIDEBAR_SESSION_PREVIEW_LIMIT } from '@constants/navigation'
 import { SidebarNav } from '../SidebarNav'
 import type { FileExplorerTreeProps } from '../SidebarNav/FileExplorerTree/types'
 import type { SidebarNavProps } from '../SidebarNav/types'
@@ -106,6 +107,7 @@ function baseProps(overrides: Partial<SidebarNavProps> = {}): SidebarNavProps {
     onNewChat: vi.fn(),
     onOpenSandboxUiApp: vi.fn(),
     onSelect: vi.fn(),
+    onShowAllSessions: vi.fn(),
     onOpenFilesSection: vi.fn(),
     onOpenPreviewSection: vi.fn(),
     pushToast: vi.fn(),
@@ -142,28 +144,24 @@ describe('SidebarNav logo', () => {
     cleanup()
   })
 
-  it.each(['Enter', 'Escape'])('returns focus to the renamed session options after %s', key => {
+  it.each(['Enter', 'Escape'])('returns focus to the row Rename button after %s', key => {
     sidebarNavChatState.latestChatSessions = [
       { agentRef: 'alpha', id: 'one', title: 'First' },
       { agentRef: 'alpha', id: 'two', title: 'Second' },
     ]
     render(<SidebarNav {...baseProps()} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Session options for First' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Rename First' }))
     const input = screen.getByRole('textbox', { name: 'Rename session' })
     expect(document.activeElement).toBe(input)
     fireEvent.keyDown(input, { key })
-    expect(document.activeElement).toBe(
-      screen.getByRole('button', { name: 'Session options for First' })
-    )
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Rename First' }))
   })
 
   it('rejects malformed session identities before dispatching a rename', async () => {
     sidebarNavChatState.latestChatSessions = [{ agentRef: 'alpha', id: '', title: 'Broken' }]
     const pushToast = vi.fn()
     render(<SidebarNav {...baseProps({ pushToast })} />)
-    fireEvent.click(screen.getByRole('button', { name: 'Session options for Broken' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Broken' }))
     const input = screen.getByRole('textbox', { name: 'Rename session' })
     fireEvent.change(input, { target: { value: 'Updated' } })
     fireEvent.keyDown(input, { key: 'Enter' })
@@ -174,6 +172,87 @@ describe('SidebarNav logo', () => {
     expect(
       (screen.getByRole('textbox', { name: 'Rename session' }) as HTMLInputElement).value
     ).toBe('Updated')
+  })
+
+  it('S-8: a session row exposes Rename and Delete in the row itself, named after its session label, with no menu', () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'alpha', id: 'one', title: 'Plan' },
+      { agentRef: 'alpha', id: 'two', title: 'Plan' },
+    ]
+    sidebarNavChatState.agentDisplayByName = { alpha: 'Alpha' }
+    const { container } = render(<SidebarNav {...baseProps()} />)
+    const rows = screen.getAllByTestId('latest-session-row')
+    // Tab order inside a row follows the DOM: Open, then Rename, then Delete.
+    expect(
+      rows.map(row =>
+        [...row.querySelectorAll('button')].map(button => button.getAttribute('aria-label'))
+      )
+    ).toEqual([
+      ['Open Plan (Alpha · one)', 'Rename Plan (Alpha · one)', 'Delete Plan (Alpha · one)'],
+      ['Open Plan (Alpha · two)', 'Rename Plan (Alpha · two)', 'Delete Plan (Alpha · two)'],
+    ])
+    for (const button of container.querySelectorAll('.nav-latest-session button'))
+      expect(button.getAttribute('tabindex')).not.toBe('-1')
+    expect(container.querySelector('.left-nav [role="menu"]')).toBeNull()
+    expect(container.querySelector('.nav-latest-sessions [aria-haspopup]')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Rename Plan (Alpha · two)' }))
+    expect(screen.getByRole('textbox', { name: 'Rename session' })).toBeTruthy()
+    expect(container.querySelector('.left-nav [role="menu"]')).toBeNull()
+  })
+
+  it('S-8: while a row is renamed its Rename and Delete do not exist; a rejected rename reopens the typed title', async () => {
+    sidebarNavChatState.latestChatSessions = [
+      { agentRef: 'alpha', id: 'one', title: 'First' },
+      { agentRef: 'alpha', id: 'two', title: 'Second' },
+    ]
+    renameChat.mockRejectedValueOnce(new Error('rename unavailable'))
+    const pushToast = vi.fn()
+    render(<SidebarNav {...baseProps({ pushToast })} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Rename First' }))
+    expect(screen.queryByRole('button', { name: 'Rename First' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Delete First' })).toBeNull()
+    // The other rows keep their actions.
+    expect(screen.getByRole('button', { name: 'Delete Second' })).toBeTruthy()
+
+    const input = screen.getByRole('textbox', { name: 'Rename session' })
+    fireEvent.change(input, { target: { value: 'Renamed' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(screen.getByRole('button', { name: 'Rename First' })).toBeTruthy()
+    await waitFor(() =>
+      expect(pushToast).toHaveBeenCalledWith('Could not rename the session.', 'error')
+    )
+    expect(renameChat).toHaveBeenCalledWith('alpha', 'one', 'Renamed')
+    expect(
+      (screen.getByRole('textbox', { name: 'Rename session' }) as HTMLInputElement).value
+    ).toBe('Renamed')
+    expect(screen.queryByRole('button', { name: 'Rename First' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Delete First' })).toBeNull()
+  })
+
+  it.each([
+    [SIDEBAR_SESSION_PREVIEW_LIMIT, false],
+    [SIDEBAR_SESSION_PREVIEW_LIMIT + 1, true],
+  ])('C6: %i sessions preview at most the limit, with "Show all" %s', (count, toggle) => {
+    expect(SIDEBAR_SESSION_PREVIEW_LIMIT).toBe(15)
+    sidebarNavChatState.latestChatSessions = Array.from({ length: count }, (_, index) => ({
+      agentRef: 'alpha',
+      id: `chat-${index}`,
+      title: `Chat ${index}`,
+    }))
+    const onShowAllSessions = vi.fn()
+    render(<SidebarNav {...baseProps({ onShowAllSessions })} />)
+    expect(
+      screen.getAllByTestId('latest-session-row').map(row => row.getAttribute('data-chat-id'))
+    ).toEqual(
+      Array.from({ length: Math.min(count, SIDEBAR_SESSION_PREVIEW_LIMIT) }, (_, i) => `chat-${i}`)
+    )
+    const showAll = screen.queryByRole('button', { name: 'Show all' })
+    expect(showAll !== null).toBe(toggle)
+    if (showAll) {
+      fireEvent.click(showAll)
+      expect(onShowAllSessions).toHaveBeenCalledOnce()
+    }
   })
 
   it('renders both theme lockup variants when expanded', () => {

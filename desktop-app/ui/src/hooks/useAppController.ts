@@ -1717,6 +1717,8 @@ export function useAppController() {
     lastActiveChatTabId: nav.lastActiveChatTabId,
     openFilesSection: nav.openFilesSection,
     openPreviewSection: nav.openPreviewSection,
+    openSessionsSection: nav.openSessionsSection,
+    setSessionsFilter: nav.setSessionsFilter,
     beginConfirmedGfsResourceNavigation: nav.beginConfirmedGfsResourceNavigation,
     isGfsResourceNavigationCurrent: nav.isGfsResourceNavigationCurrent,
     activateGfsResourceNavigation: nav.activateGfsResourceNavigation,

@@ -523,8 +523,9 @@ async function renameByMarker(page: Page, marker: string, title: string): Promis
   await expect(page.getByTestId('agent-response').filter({ hasText: marker })).toBeVisible()
   const row = page.locator('.nav-latest-session.active')
   await expect(row).toBeVisible({ timeout: 30_000 })
-  await row.getByRole('button', { name: /^Session options for / }).click()
-  await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
+  // Rename is visually hidden until the row is hovered or holds keyboard focus.
+  await row.hover()
+  await row.getByRole('button', { name: /^Rename / }).click()
   const input = page.getByRole('textbox', { name: 'Rename session', exact: true })
   await input.fill(title)
   await input.press('Enter')

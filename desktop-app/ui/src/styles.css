@@ -1509,6 +1509,13 @@ h3 {
      and apps are also expanded on a short window; below this the panel would
      collapse to 0 and the nav-column scroll fallback could never reach it. */
   --sidebar-file-explorer-min-height: 160px;
+  /* Measured height of a sidebar session row in Chromium: its two text lines
+     (explicit line-heights, so it does not depend on the font) plus the button
+     and row borders. Rename/Delete are held to the action size and never grow
+     it. The seeded sidebar Playwright spec asserts this value at rest, on hover
+     and with keyboard focus. The session list shows six rows and scrolls the rest. */
+  --sidebar-latest-session-row-height: 31.39px;
+  --sidebar-latest-sessions-max-height: calc(var(--sidebar-latest-session-row-height) * 6);
   width: var(--sidebar-width);
   min-width: var(--sidebar-width);
   max-width: var(--sidebar-width);
@@ -2114,6 +2121,27 @@ body.sidebar-resizing {
   display: grid;
   gap: 0;
   min-width: 0;
+  max-height: var(--sidebar-latest-sessions-max-height);
+  overflow-y: auto;
+  /* Chromium-only renderer: declaring scrollbar-width/scrollbar-color here would
+     disable the ::-webkit-scrollbar pill below, so the custom thumb owns it. */
+}
+
+.nav-latest-sessions__list::-webkit-scrollbar {
+  width: 8px;
+}
+
+.nav-latest-sessions__list::-webkit-scrollbar-thumb {
+  background: rgba(var(--edge-rgb), 0.4);
+  border-radius: 999px;
+  /* Padded track so the thumb reads as a thin floating pill, not a full-width bar. */
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+.nav-latest-sessions__list::-webkit-scrollbar-thumb:hover {
+  background: rgba(var(--edge-rgb), 0.6);
+  background-clip: padding-box;
 }
 
 .nav-latest-sessions__empty {
@@ -2148,7 +2176,7 @@ body.sidebar-resizing {
 }
 
 .nav-latest-session__main,
-.nav-latest-session__menu-button {
+.nav-latest-session__action {
   min-height: 28px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
@@ -2168,29 +2196,38 @@ body.sidebar-resizing {
 /* __main is a bare <button>, so the global button:hover:enabled accent fill
    leaks onto it on hover and paints the row accent-blue over the neutral row
    hover. Reset it back to transparent so the row's own neutral hover shows
-   through — the menu-button already has the same guard below. */
+   through — the row actions already have the same guard below. */
 .nav-latest-session:hover .nav-latest-session__main,
-.nav-latest-session:hover .nav-latest-session__menu-button {
+.nav-latest-session:hover .nav-latest-session__action {
   background: transparent;
   border-color: transparent;
   color: var(--text);
 }
 
-.nav-latest-session .nav-latest-session__menu-button.ui-icon-button,
-.nav-latest-session .nav-latest-session__menu-button.ui-icon-button:hover:enabled {
+.nav-latest-session .nav-latest-session__action.ui-icon-button:hover:enabled {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
+  color: var(--text);
 }
 
-.nav-latest-session__main:focus-visible,
-.nav-latest-session__menu-button:focus-visible,
+.nav-latest-session .nav-latest-session__action--danger.ui-icon-button:hover:enabled {
+  color: var(--danger);
+}
+
 .nav-latest-sessions__toggle:focus-visible {
   border-color: rgba(var(--focus-rgb), 0.6);
   box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.24);
 }
 
-.nav-latest-session__menu-button svg {
+/* Inset halo: the session list scrolls (overflow-y), which would clip an outer
+   ring on every side of a focused row control. */
+.nav-latest-session__main:focus-visible {
+  border-color: rgba(var(--focus-rgb), 0.6);
+  box-shadow: inset 0 0 0 2px rgba(var(--focus-rgb), 0.24);
+}
+
+.nav-latest-session__action svg {
   width: 14px;
   height: 14px;
 }
@@ -2233,52 +2270,61 @@ body.sidebar-resizing {
   padding-right: var(--space-1);
 }
 
-.nav-latest-session__menu-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: var(--sidebar-nav-action-size);
+.nav-latest-session .nav-latest-session__action.ui-icon-button {
+  /* Rename and Delete live in the row instead of a flyout menu: the session list
+     scrolls (max-height above), and anything anchored to a row would have to
+     solve clipping, stacking, scroll and focus on its own. Outside hover and
+     keyboard focus they are visually hidden but stay in the tab order, so the
+     title keeps its width and Tab still reaches them. */
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-width: 0;
+  min-height: 0;
+  margin: -1px;
   padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
   color: var(--text-dim);
 }
 
-.nav-latest-session__menu {
-  position: absolute;
-  top: calc(100% + var(--space-1));
-  right: 0;
-  z-index: calc(var(--layer-dropdown) + 10);
-  display: grid;
-  min-width: 120px;
-  padding: var(--space-1);
-  border: 1px solid rgba(var(--edge-rgb), 0.4);
-  border-radius: var(--radius-sm);
-  background: var(--surface-strong);
-  box-shadow: 0 12px 24px rgba(var(--overlay-rgb), 0.34);
-}
-
-.nav-latest-session__menu button {
-  min-height: 30px;
-  padding: 0 var(--space-2);
+/* :has(:focus-visible), not :focus-within: Chromium focuses a <button> on
+   mousedown, so opening a chat with the mouse would keep its row "revealed"
+   and hide the state badge for as long as focus stays there. */
+.nav-latest-session:hover .nav-latest-session__action.ui-icon-button,
+.nav-latest-session:has(:focus-visible) .nav-latest-session__action.ui-icon-button {
+  position: static;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  /* Held to the action size (more specific than .ui-icon-button's 36px) so the
+     row keeps its measured height. */
+  width: var(--sidebar-nav-action-size);
+  height: var(--sidebar-nav-action-size);
+  min-width: var(--sidebar-nav-action-size);
+  min-height: var(--sidebar-nav-action-size);
+  margin: 0;
+  overflow: visible;
+  clip-path: none;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
-  font-size: var(--font-size-sm);
-  text-align: left;
 }
 
-.nav-latest-session__menu button:hover:enabled {
-  background: var(--list-item-hover-bg);
-  color: var(--text);
-}
-
-.nav-latest-session__menu button:focus-visible {
+.nav-latest-session:has(:focus-visible) .nav-latest-session__action.ui-icon-button:focus-visible {
   border-color: rgba(var(--focus-rgb), 0.6);
-  box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.24);
+  box-shadow: inset 0 0 0 2px rgba(var(--focus-rgb), 0.24);
 }
 
-.nav-latest-session__menu button.danger {
-  color: var(--danger);
+/* display:none, not visibility/opacity: the row is a three-column grid, and a
+   badge still holding column 2 would push Delete onto an implicit second row.
+   Without it, Rename takes column 2 and Delete column 3. */
+.nav-latest-session:hover .nav-latest-session__badge,
+.nav-latest-session:has(:focus-visible) .nav-latest-session__badge {
+  display: none;
 }
 
 .nav-latest-session__rename-input {
@@ -2296,7 +2342,7 @@ body.sidebar-resizing {
 
 .nav-latest-session__rename-input:focus-visible {
   outline: none;
-  box-shadow: 0 0 0 2px rgba(var(--focus-rgb), 0.24);
+  box-shadow: inset 0 0 0 2px rgba(var(--focus-rgb), 0.24);
 }
 
 .nav-latest-sessions__toggle {
@@ -12635,6 +12681,51 @@ pre {
 .da-grid__cell--right {
   justify-self: end;
   text-align: right;
+}
+
+/* ── All sessions ─────────────────────────────────────────────────────── */
+
+.all-sessions-card {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.all-sessions-toolbar {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.all-sessions-toolbar .ui-field {
+  min-width: 220px;
+}
+
+/* The row wrapper only carries the row's identity attributes for tests and
+   automation; `display: contents` lets the button inside be the grid row. */
+.all-sessions-row {
+  display: contents;
+}
+
+.all-sessions-row__title {
+  display: grid;
+  gap: var(--space-0-5);
+}
+
+.all-sessions-row__primary,
+.all-sessions-row__secondary,
+.all-sessions-row__agent {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.all-sessions-row__primary {
+  font-weight: var(--font-weight-medium);
+}
+
+.all-sessions-row__secondary,
+.all-sessions-row__time {
+  font-size: var(--font-size-sm);
+  color: var(--text-dim);
 }
 
 @media (max-width: 1220px) {

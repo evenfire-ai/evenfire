@@ -136,6 +136,7 @@ import {
 } from '@lib/workspaceTabs'
 import type { WorkspaceTab, WorkspaceTabsState } from '@lib/workspaceTabs.types'
 import { AgentsPage } from '@pages/AgentsPage'
+import { AllSessionsPage } from '@pages/AllSessionsPage'
 import { AuthPage } from '@pages/AuthPage'
 import { ChatPage } from '@pages/ChatPage'
 import { FilePreviewPage } from '@pages/FilePreviewPage'
@@ -762,6 +763,16 @@ export function App() {
         if (!inDrawer) leaveSandboxForChat()
         return
       }
+      if (tab.kind === 'sessions') {
+        // All sessions has no chat drawer, so revealing it from the strip, a
+        // neighbor close or a tab shortcut closes the drawer intent the same way
+        // a full-screen chat reveal does below. A surviving intent would make the
+        // next row opened from the list land in a drawer that is not there, and
+        // leave an empty drawer with a blank chat when the user returns to Files.
+        setChatDrawerOpen(false)
+        if (!inDrawer) leaveSandboxForChat()
+        return
+      }
       if (tab.kind === 'app') return
       const agentRef = tab.chat?.agentRef ?? null
       const chatId = tab.chat?.chatId ?? null
@@ -1110,8 +1121,12 @@ export function App() {
   // maps to the chat home, so it is not available there either. It is an
   // orthogonal boolean axis over the universal store's chat sub-slice /
   // <ChatPage> — never a second tab store, never a foreground/background module.
+  // All sessions is excluded like a chat tab: a row opens its chat full screen,
+  // and a drawer over the list would show a chat that the list does not own.
   const drawerAvailable =
-    vm.activeWorkspaceTab !== undefined && vm.activeWorkspaceTab.kind !== 'chat'
+    vm.activeWorkspaceTab !== undefined &&
+    vm.activeWorkspaceTab.kind !== 'chat' &&
+    vm.activeWorkspaceTab.kind !== 'sessions'
   // The drawer coexists with a NATIVE app embed only on the live `apps` route.
   // This narrower predicate keeps the embed-specific machinery (anti-flash
   // bounds gate, embed-measured top, wider content floor) scoped to app tabs; on
@@ -1301,6 +1316,8 @@ export function App() {
   // at activation (keyed by tab id via a ref) so the live location updates the
   // page reports back don't re-arm FilesPage's open-once seed effect.
   const activeFilesTab = vm.activeWorkspaceTab?.kind === 'files' ? vm.activeWorkspaceTab : undefined
+  const activeSessionsTab =
+    vm.activeWorkspaceTab?.kind === 'sessions' ? vm.activeWorkspaceTab : undefined
   const activeFilesTabId = activeFilesTab?.id ?? null
   const activeGfsDeepLinkForFiles =
     activeGfsDeepLink?.ownerTabId === activeFilesTabId &&
@@ -2008,6 +2025,26 @@ export function App() {
     },
     [activeConversationOrigin, sandboxUiConversationOrigin, vm.handleNavSelect]
   )
+
+  // Entering All sessions behaves like revealing a chat full screen: the list has
+  // no drawer, so the drawer intent and the app conversation origin are dropped
+  // here. If the intent survived, a chat opened from the list would leave an
+  // empty drawer and a blank chat on the next Files tab. The origin is cleared
+  // the same way every non-apps route clears it in
+  // getConversationOriginForNavigation; it is only read when no chat is active.
+  // The cost: Files (drawer open) → All sessions → Files no longer reopens it.
+  const handleOpenSessionsSection = React.useCallback(
+    (agentFilter: string | null) => {
+      setSandboxUiConversationOrigin(null)
+      setChatDrawerOpen(false)
+      vm.openSessionsSection(agentFilter)
+    },
+    [vm.openSessionsSection]
+  )
+
+  const handleShowAllSessions = React.useCallback(() => {
+    handleOpenSessionsSection(null)
+  }, [handleOpenSessionsSection])
 
   const handleOpenSandboxUiApp = React.useCallback(
     (app: ActiveSandboxUiApp) => {
@@ -3617,11 +3654,15 @@ export function App() {
       handleOpenAgentWorkspace: vm.handleOpenAgentWorkspace,
       handleSelectChatAgent: handleSelectChatAgentWithTabs,
       handleBackToAgents: vm.handleBackToAgents,
+      // The wrapper, not vm.openSessionsSection: entering the list must also drop
+      // the drawer intent and the app conversation origin.
+      openSessionsSection: handleOpenSessionsSection,
     }),
     [
       vm.handleBackToAgents,
       vm.handleNavSelect,
       vm.handleOpenAgentWorkspace,
+      handleOpenSessionsSection,
       handleSelectChatAgentWithTabs,
       vm.navItem,
       vm.selectedAgent,
@@ -4042,6 +4083,7 @@ export function App() {
                                       onOpenSandboxUiApp={handleOpenSandboxUiApp}
                                       onSettingsMenuOpenChange={setSidebarSettingsMenuOpen}
                                       onSelect={handleSidebarNavSelect}
+                                      onShowAllSessions={handleShowAllSessions}
                                       onOpenFilesSection={vm.openFilesSection}
                                       onOpenPreviewSection={vm.openPreviewSection}
                                       onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
@@ -4262,6 +4304,14 @@ export function App() {
                                               titlebarLeadingTarget={titlebarLeadingRoot}
                                             />
                                           )}
+                                        {vm.navItem === DESKTOP_ROUTES.sessions && (
+                                          <AllSessionsPage
+                                            agentFilter={
+                                              activeSessionsTab?.sessions?.agentFilter ?? null
+                                            }
+                                            onAgentFilterChange={vm.setSessionsFilter}
+                                          />
+                                        )}
                                         {vm.navItem === DESKTOP_ROUTES.connectors && (
                                           <McpServersPage />
                                         )}

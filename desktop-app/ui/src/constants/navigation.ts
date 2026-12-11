@@ -1,6 +1,6 @@
 export const SIDEBAR_COLLAPSED_KEY = 'clerum.ui.sidebarCollapsed'
 export const SIDEBAR_WIDTH_KEY = 'clerum.ui.sidebarWidth'
-export const SIDEBAR_SESSION_PREVIEW_LIMIT = 5
+export const SIDEBAR_SESSION_PREVIEW_LIMIT = 15
 
 export const DESKTOP_ROUTES = {
   chat: 'chat',
@@ -10,6 +10,7 @@ export const DESKTOP_ROUTES = {
   connectors: 'mcp-servers',
   files: 'files',
   preview: 'preview',
+  sessions: 'sessions',
   settings: 'settings',
 } as const
 

@@ -1,4 +1,4 @@
-export type WorkspaceTabKind = 'chat' | 'app' | 'files' | 'settings' | 'preview'
+export type WorkspaceTabKind = 'chat' | 'app' | 'files' | 'settings' | 'preview' | 'sessions'
 
 export type SettingsSection = 'connectors' | 'agents' | 'plugins' | 'settings'
 
@@ -45,11 +45,20 @@ export type PreviewTabPayload = {
 }
 
 /**
+ * The cross-agent session list. `agentFilter` narrows the table to one agent's
+ * sessions by its reference (`null` = every agent).
+ */
+export type SessionsTabPayload = {
+  agentFilter: string | null
+}
+
+/**
  * A single tab in the universal strip. `kind` discriminates the payload:
  * `chat` carries `chat`, `app` carries `app`, `settings` carries `settings`,
  * `files` carries `files` (its live gfsUri; multi-instance by path, §3 —
  * supersedes R8's single instance), and `preview` carries `preview` (a file
- * preview, multi-instance by gfsUri — spec 18 §3.B.1).
+ * preview, multi-instance by gfsUri — spec 18 §3.B.1), and `sessions` carries
+ * `sessions` (the single cross-agent session list).
  */
 export type WorkspaceTab = {
   id: string
@@ -60,6 +69,7 @@ export type WorkspaceTab = {
   settings?: SettingsTabPayload
   files?: FilesTabPayload
   preview?: PreviewTabPayload
+  sessions?: SessionsTabPayload
 }
 
 /**
@@ -111,6 +121,11 @@ export type OpenPreviewTabInput = {
   mimeType?: string
   byteLength: number
   resourceVersion?: number
+}
+
+export type OpenSessionsTabInput = {
+  id: string
+  agentFilter: string | null
 }
 
 /**

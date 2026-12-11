@@ -402,8 +402,9 @@ async function sendMarker(page: Page, marker: string): Promise<void> {
 async function renameActiveSession(page: Page, title: string): Promise<void> {
   const row = page.locator('.nav-latest-session.active')
   await expect(row).toBeVisible({ timeout: 30_000 })
-  await row.getByRole('button', { name: /^Session options for / }).click()
-  await page.getByRole('menuitem', { name: 'Rename', exact: true }).click()
+  // Rename is visually hidden until the row is hovered or holds keyboard focus.
+  await row.hover()
+  await row.getByRole('button', { name: /^Rename / }).click()
   const input = page.getByRole('textbox', { name: 'Rename session', exact: true })
   await expect(input).toBeVisible()
   await input.fill(title)
