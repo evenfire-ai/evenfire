@@ -46,7 +46,9 @@
  *     control-api answers (clerumErrorHandler's production branch:
  *     `{ error, correlationId }`); otherwise a lower `modeCeiling` adds the
  *     `approval_channels_unchecked` warning. This option wins over
- *     `activeFixedModeChannels`;
+ *     `activeFixedModeChannels`. It models only a list failure that carries
+ *     no status: clerumErrorHandler passes an apiserver 4xx through (an RBAC
+ *     403 or a 429, for example), which the fake does not model;
  *
  * Any other request answers its `defaults` entry, or control-api's unknown-route
  * `404 { error: 'Not Found' }` (control-api/src/app.ts).

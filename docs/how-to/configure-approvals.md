@@ -371,8 +371,9 @@ update that lowers `modeCeiling` and makes none of the refused changes, so
 the kill switch keeps working; that answer's `warnings` entry has `code`
 `approval_channels_unchecked` instead, the same `field`, and the message
 `spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again`.
-A create or update with one of the refused changes answers 500 while the list
-fails, and nothing is written.
+A create or update with one of the refused changes fails while the list
+fails, and nothing is written. It answers an error, usually 500; an
+apiserver 4xx such as 403 or 429 is passed through.
 Either warning comes only in the answer to the write that lowered the ceiling.
 If **Set to Manual now** gets no answer
 to its write and then finds Manual on a later read, it shows no warning,
