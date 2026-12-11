@@ -111,7 +111,8 @@ export function createApp() {
     })
   )
   // This parser runs before authentication, so its limit is small and it refuses
-  // compressed JSON. No client of this API sends either.
+  // compressed JSON. The clients in this repository send no compressed JSON; a body
+  // over the limit gets a 413.
   const jsonBodyParser = express.json({ limit: config.jsonBodyLimit, inflate: false })
   app.use((req, res, next) => {
     if (parsesBodyInRoute(req)) {
