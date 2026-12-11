@@ -60,6 +60,22 @@ import {
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
+// The limiter's Postgres counter runs on its own pool, outside this suite's
+// database. It answers "allowed" here, or "backend unavailable" when a test
+// needs the limiter's own in-process counter to count for real.
+const limiterBackend = vi.hoisted(() => ({ available: true }))
+vi.mock('../src/services/rateLimiterService.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/rateLimiterService.js')>()),
+  checkAndIncrement: vi.fn(async () => ({
+    allowed: limiterBackend.available,
+    remaining: 99,
+    resetMs: Date.now() + 60_000,
+    windowStartMs: Date.now(),
+    count: 1,
+    backendAvailable: limiterBackend.available,
+  })),
+}))
+
 // The attempt cap the rebuild service reads from the contract. Lowered by one
 // test to prove the service takes it from MAX_ATTEMPTS and not from a literal.
 const attemptCap = vi.hoisted(() => ({ override: undefined as number | undefined }))
@@ -1039,6 +1055,31 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
       rebuildError: 'timeout',
     })
     expect(h.gateway.last(hostRef)).toBe(`${nonce2}:failed:0:timeout`)
+  })
+
+  it('a Host past its rebuild budget gets 429 on the poll and the phases; another Host keeps its own', async () => {
+    const budget = config.sessionCatalogRebuildRlPerMin
+    config.sessionCatalogRebuildRlPerMin = 2
+    limiterBackend.available = false
+    try {
+      // The limiter's own counter is per router instance: one harness for the whole test.
+      const limited = new RebuildHarness({ pool: runtimePool!, timeoutMs: TIMEOUT_MS })
+      const hostRef = newHostRef()
+      const nonce = newNonce()
+      await limited.register(hostRef, nonce).expect(201)
+      expect((await limited.poll(hostRef)).status).toBe(200)
+      expect((await limited.poll(hostRef)).status).toBe(200)
+      const poll = await limited.poll(hostRef)
+      expect(poll.status).toBe(429)
+      expect(Number(poll.headers['retry-after'])).toBeGreaterThan(0)
+      const start = await limited.start(hostRef, nonce, `${dbId()}.1`, 0)
+      expect(start.status).toBe(429)
+      expect(await statusOf(hostRef)).toMatchObject({ status: 'pending' })
+      expect((await limited.poll(newHostRef())).status).toBe(204)
+    } finally {
+      config.sessionCatalogRebuildRlPerMin = budget
+      limiterBackend.available = true
+    }
   })
 
   it('S-26 (H29): the attempt cap is the contract MAX_ATTEMPTS', async () => {
