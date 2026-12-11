@@ -66,9 +66,10 @@ Defense-in-depth, applied in order before any registry lookup:
   `/readyz` counts against a fixed one-minute window, kept in memory per pod
   (`src/rateLimit.ts`). Over `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE` the answer is
   429 `rate_limited` with `Retry-After`, before the body is forwarded or the
-  registry is asked. The address is the last `X-Forwarded-For` entry, which
-  cloudflared adds, or the socket address without that header. The first
-  refusal of each address and window logs `rate_limited: path=<reader|recipe|other>`.
+  registry is asked. The address is the last `X-Forwarded-For` entry, which the
+  Cloudflare tunnel delivers, or the socket address without that header. IPv6
+  addresses of one `/56` network count as one client address. The first refusal
+  of each address and window logs `rate_limited: path=<reader|recipe|other>`.
 - **Concurrent reader requests per client address** — the reader needs the whole
   body before it can authenticate the sender, so one address may have at most
   `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` requests to the provider

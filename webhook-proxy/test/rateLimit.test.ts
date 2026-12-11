@@ -10,6 +10,9 @@ import { start } from '../src/server'
 
 const SENDER_A = '203.0.113.10'
 const SENDER_B = '203.0.113.20'
+// Two addresses of one /56 network, in different /64 networks, and one of the next /56.
+const NETWORK_A = ['2001:db8:1:200::1', '2001:db8:1:2ff::1']
+const NETWORK_B = '2001:db8:1:300::1'
 
 type Reply = { status: number; body: string; headers: http.IncomingHttpHeaders }
 
@@ -203,16 +206,34 @@ describe('createConcurrencyLimiter', () => {
 })
 
 describe('clientAddress', () => {
-  it('uses the socket address when there is no forwarded entry', () => {
-    const request = (forwarded?: string) =>
-      ({
-        headers: forwarded === undefined ? {} : { 'x-forwarded-for': forwarded },
-        socket: { remoteAddress: SENDER_B },
-      }) as unknown as IncomingMessage
+  const request = (forwarded?: string, remoteAddress: string | undefined = SENDER_B) =>
+    ({
+      headers: forwarded === undefined ? {} : { 'x-forwarded-for': forwarded },
+      socket: { remoteAddress },
+    }) as unknown as IncomingMessage
 
+  it('uses the socket address when there is no forwarded entry', () => {
     expect(clientAddress(request())).toBe(SENDER_B)
+    expect(clientAddress(request(undefined, `::ffff:${SENDER_B}`))).toBe(SENDER_B)
     expect(clientAddress(request(''))).toBe(SENDER_B)
     expect(clientAddress(request(SENDER_A))).toBe(SENDER_A)
+  })
+
+  it.each([
+    [NETWORK_A[0], '2001:db8:1:200::/56'],
+    [NETWORK_A[1], '2001:db8:1:200::/56'],
+    ['2001:0DB8:0001:02FF:0000:0000:0000:0001', '2001:db8:1:200::/56'],
+    ['2001:db8:1:2ff:1:2:3:4', '2001:db8:1:200::/56'],
+    [NETWORK_B, '2001:db8:1:300::/56'],
+    ['2001:db8::', '2001:db8:0:0::/56'],
+    ['::1', '0:0:0:0::/56'],
+    ['fe80::1%eth0', 'fe80:0:0:0::/56'],
+    ['::ffff:203.0.113.10', SENDER_A],
+    ['::ffff:cb00:710a', SENDER_A],
+    ['not-an-address', 'not-an-address'],
+    ['a%b', 'a%b'],
+  ])('counts %s as %s', (address, expected) => {
+    expect(clientAddress(request(address))).toBe(expected)
   })
 })
 
@@ -252,6 +273,20 @@ describe('request limit per address', () => {
     expect((await call(path, from(`198.51.100.2, ${SENDER_A}`))).status).toBe(200)
     expect((await call(path, from(`198.51.100.3, ${SENDER_A}`))).status).toBe(429)
     expect((await call(path, from(`198.51.100.3, ${SENDER_B}`))).status).toBe(200)
+  })
+
+  it('counts the addresses of one IPv6 network as one client', async () => {
+    const { call, readerPaths } = await startProxy(2)
+
+    expect((await call('/webhooks/slack/one', from(NETWORK_A[0]))).status).toBe(200)
+    expect((await call('/webhooks/slack/two', from(NETWORK_A[1]))).status).toBe(200)
+    expect((await call('/webhooks/slack/three', from('2001:db8:1:2aa::1'))).status).toBe(429)
+    expect((await call('/webhooks/slack/four', from(NETWORK_B))).status).toBe(200)
+    expect(readerPaths).toEqual([
+      '/webhooks/slack/one',
+      '/webhooks/slack/two',
+      '/webhooks/slack/four',
+    ])
   })
 
   it('keeps answering health checks after the budget is used up', async () => {
@@ -345,6 +380,19 @@ describe('concurrent reader requests per address', () => {
     proxy.releaseReader()
     expect((await open).status).toBe(200)
     expect((await other).status).toBe(200)
+  })
+
+  it('counts the addresses of one IPv6 network as one client', async () => {
+    const proxy = await startProxy(undefined, 1)
+    proxy.hold.enabled = true
+    const open = proxy.call(slack, from(NETWORK_A[0]))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(1))
+    expect((await proxy.call(slack, from(NETWORK_A[1]))).status).toBe(429)
+
+    const other = proxy.call(slack, from(NETWORK_B))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(2))
+    proxy.releaseReader()
+    expect((await Promise.all([open, other])).map(reply => reply.status)).toEqual([200, 200])
   })
 
   it('keeps the slot until the reader answers when the sender leaves after sending the body', async () => {
