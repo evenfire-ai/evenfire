@@ -866,12 +866,13 @@ describe('inbound Slack and Teams deliveries across channels, under any verifica
  * - `ok`: accepted (a message or click is queued);
  * - `definitive`: a 400 refusal;
  * - `saturated`: 429 `conversation_queue_saturated`, a full conversation queue
- *   (channel-reader/src/main.ts:1615, :1637); only a message or a click is queued, so
+ *   (channel-reader/src/main.ts:1658, :1680); only a message or a click is queued, so
  *   an enrollment hand-off gets the 400 instead;
  * - `unavailable`: the 503 `slack_adapter_unavailable` refusal before acceptance (X205
- *   for a message or a click, main.ts:1752, :1762; the enrollment check, :1928);
+ *   for a message or a click, main.ts:1805, :1818; the enrollment check, :1991);
  * - `drop`: the connection closes with no answer;
  * - `hang`: no answer at all; the reader stops waiting at the end of its budget.
+ * Its `500`, for a handler that threw, is covered in server.slackAck.test.ts.
  */
 type AckAnswer = 'ok' | 'definitive' | 'saturated' | 'unavailable' | 'drop' | 'hang'
 /**
