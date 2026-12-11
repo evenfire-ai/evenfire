@@ -661,7 +661,7 @@ before it is visible anywhere else:
 kubectl -n channels logs deploy/clerum-workflow-approval-request-reader --since=15m | grep -i slack
 
 # Did the message get accepted, or dropped at the identity gate?
-kubectl -n channels logs deploy/channel-reader-<host> --since=15m | grep -iE "New message from slack|unauthorized"
+kubectl -n channels logs deploy/channel-reader-<host> --since=15m | grep -iE "New message from slack|unauthorized|provider_authorization"
 ```
 
 A silent reader log means Slack never called. The `targetId` in a reader warning
@@ -683,6 +683,7 @@ decodes to the channel that was hit, which is how you catch a wrong Request URL.
 | Nothing arrives at all                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                |
 | Slack cannot verify the Request URL              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                    |
 | `Ignoring unauthorized slack message`            | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                     |
+| The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log) |
 | App answers only when tagged                     | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                           |
 | Missing message events                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                   |
 | Every file shared with the app is reported as not readable | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token |
