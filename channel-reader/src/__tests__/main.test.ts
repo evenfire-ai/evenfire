@@ -1838,7 +1838,7 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
     }
   }
 
-  it('a slack.message handoff with the slackRetryNum of a reader that predates the removal is accepted', async () => {
+  it('a slack.message handoff with a field the contract does not name (slackRetryNum) is accepted', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
@@ -1867,8 +1867,8 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
 
       // The base contract body, without the retry number.
       const plain = await postHandoff(port, bearer, slackMessageHandoff('ev-plain'))
-      // The same body with the retry number that a reader that predates the
-      // removal adds (R77); channel-reader ignores the field (R32).
+      // The same body with a field the contract does not name; channel-reader
+      // ignores it (R32, R77).
       const retried = await postHandoff(port, bearer, {
         ...slackMessageHandoff('ev-retried'),
         slackRetryNum: 2,
