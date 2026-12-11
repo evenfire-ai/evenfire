@@ -344,6 +344,13 @@ describe('request limit per address', () => {
     expect((await call('/webhooks/telegram', from(SENDER_A))).status).toBe(429)
   })
 
+  it('does not start with a fractional limit', async () => {
+    vi.stubEnv('WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE', '0.5')
+    await expect(startProxy()).rejects.toThrow(
+      'WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE must be a positive integer'
+    )
+  })
+
   it('is set in the deployed ConfigMap', () => {
     const manifest = readFileSync(
       resolve(__dirname, '../../deploy/base/webhook-ingress/webhook-proxy.yaml'),

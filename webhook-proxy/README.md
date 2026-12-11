@@ -108,7 +108,8 @@ Defense-in-depth, applied in order before any registry lookup:
 
 The vitest suites cover registry caching semantics, route validation,
 method/body-size enforcement, the CORS matrix (`test/registry.test.ts`,
-`test/server.e2e.test.ts`) and the request limits (`test/rateLimit.test.ts`):
+`test/server.e2e.test.ts`), the request limits (`test/rateLimit.test.ts`) and
+the configuration checks (`test/config.test.ts`):
 
 ```bash
 cd webhook-proxy
