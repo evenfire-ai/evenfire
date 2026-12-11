@@ -77,13 +77,13 @@ describe('admin communicationchannels — credentials cascade', () => {
   })
 
   it('B4: POST provider CC (telegram) WITH credentialsSecretRef already in spec → ok (no 400)', async () => {
-    // A user may pre-create the Secret and supply credentialsSecretRef directly.
+    // A user may create the channel's own credentials Secret first and reference it.
     // The Secret must actually hold the provider's key: since #312 a ref alone
     // no longer proves the provider can work (routes.providerTransition.test.ts).
     gatewayMock.getSecret.mockResolvedValue({ data: { 'telegram-bot-token': 'dGc=' } })
     gatewayMock.createResource.mockResolvedValue({
       metadata: { name: 'bot', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'my-existing-secret' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-bot-credentials' } },
     })
 
     const res = await request(makeApp())
@@ -93,7 +93,7 @@ describe('admin communicationchannels — credentials cascade', () => {
         spec: {
           hostRef: 'h1',
           telegram: [{ channelId: '1', chatType: 'private', userIds: ['123'] }],
-          credentialsSecretRef: { name: 'my-existing-secret' },
+          credentialsSecretRef: { name: 'cc-bot-credentials' },
         },
       })
 

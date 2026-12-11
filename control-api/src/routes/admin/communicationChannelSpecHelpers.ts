@@ -13,6 +13,35 @@ export function ccCredentialsSecretName(ccName: string): string {
   return `cc-${ccName}-credentials`
 }
 
+/**
+ * A CommunicationChannel may reference its own credentials Secret only. Returns an
+ * error text, or null when the ref is absent or names that Secret. The comparison is
+ * exact, without trimming, because Host Context Controller grants the channel reader
+ * access by the same exact comparison.
+ */
+export function communicationChannelCredentialsSecretRefError(
+  ccName: string,
+  spec: Record<string, unknown>
+): string | null {
+  const ref = spec.credentialsSecretRef
+  if (ref === undefined || ref === null) return null
+
+  const name =
+    typeof ref === 'object' && !Array.isArray(ref) ? (ref as { name?: unknown }).name : undefined
+  const ownName = ccCredentialsSecretName(ccName)
+  if (name === ownName) return null
+
+  const detail =
+    typeof name === 'string' ? `names "${name}"` : 'is not an object with a string "name"'
+  return (
+    `CommunicationChannel "${ccName}" must reference the credentials Secret "${ownName}": ` +
+    `"spec.credentialsSecretRef" ${detail}. The channel reader is granted access to no other ` +
+    'Secret, and control-api acts on no other. Set "spec.credentialsSecretRef" to ' +
+    `{"name":"${ownName}"} with a PUT of the channel, or omit it on create and supply a ` +
+    '"credentials" envelope.'
+  )
+}
+
 function credentialsSecretRefName(spec: Record<string, unknown> | null | undefined): string | null {
   const ref = spec?.credentialsSecretRef
   if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null

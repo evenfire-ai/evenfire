@@ -39,6 +39,7 @@ import {
 } from './communicationChannelCredentials.js'
 import {
   ccCredentialsSecretName,
+  communicationChannelCredentialsSecretRefError,
   extractK8sStatusCode,
   preserveCommunicationChannelCredentialsSecretRef,
 } from './communicationChannelSpecHelpers.js'
@@ -657,6 +658,17 @@ export function createAdminResourcesRouter(
           return
         }
 
+        // Checked on the ref the request carries, before the transition check below
+        // reads the Secret that ref names.
+        const secretRefError = communicationChannelCredentialsSecretRefError(
+          body.metadata.name,
+          body.spec
+        )
+        if (secretRefError) {
+          res.status(400).json({ error: secretRefError })
+          return
+        }
+
         // B4: a CC with a provider (telegram/slack/teams/email) must not be created
         // without credentials. Require EITHER a `credentials` envelope on the
         // request OR a `credentialsSecretRef` already present in the spec.
@@ -664,8 +676,9 @@ export function createAdminResourcesRouter(
           res.status(400).json({
             error:
               'A CommunicationChannel with a provider (telegram, slack, teams, or email) requires ' +
-              'credentials. Supply a "credentials" envelope on the request, or set ' +
-              '"spec.credentialsSecretRef" to an existing Secret.',
+              'credentials. Supply a "credentials" envelope on the request; it is stored in the ' +
+              `Secret "${ccCredentialsSecretName(body.metadata.name)}". A ` +
+              '"spec.credentialsSecretRef" satisfies this only when it names that Secret.',
           })
           return
         }
@@ -973,6 +986,16 @@ export function createAdminResourcesRouter(
           res.status(422).json({ errors })
           return
         }
+
+        // Before any read: a falsy ref would otherwise pass for an absent one below.
+        const requestedRefError = communicationChannelCredentialsSecretRefError(
+          req.params.name,
+          body.spec
+        )
+        if (requestedRefError) {
+          res.status(400).json({ error: requestedRefError })
+          return
+        }
       }
 
       // Same early validation for McpServer updates. A PUT replaces the whole spec, so
@@ -1095,6 +1118,18 @@ export function createAdminResourcesRouter(
             ),
           }
         : body
+      if (isCommunicationChannelUpdate) {
+        // Checked again on the spec to be written: the stored ref carried into it may
+        // name another Secret.
+        const carriedRefError = communicationChannelCredentialsSecretRefError(
+          req.params.name,
+          updateBody.spec
+        )
+        if (carriedRefError) {
+          res.status(400).json({ error: carriedRefError })
+          return
+        }
+      }
       // A null snapshot means the channel does not exist (loadCommunicationChannelSpecSnapshot
       // returns null only on 404). Skipping the guard here is what makes the response
       // honest: with no previous spec every provider reads as newly added, so the guard
