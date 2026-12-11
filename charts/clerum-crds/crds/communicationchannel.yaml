@@ -54,8 +54,11 @@ spec:
                       email-username, email-password.
                     Slack app setup also stores slack-signing-secret for signed
                     Events and Interactivity callbacks.
-                    Auto-created and named `cc-<ccname>-credentials` when credentials are
-                    set via Control UI; raw YAML may set this to share a Secret across CCs.
+                    Must name the channel's own Secret, `cc-<ccname>-credentials`, which
+                    control-api creates when credentials are set via Control UI. HCC
+                    grants the channel reader access to no other Secret: a CC that names
+                    another one gets the SecretResolved condition with status False and
+                    reason ReaderAccessNotGranted. control-api refuses to save it.
                   required: [name]
                   properties:
                     name:

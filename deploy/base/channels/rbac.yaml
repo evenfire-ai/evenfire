@@ -47,9 +47,11 @@ subjects:
 # HCC also creates, updates and deletes the per-Host reader identity: the
 # ServiceAccount, Role and RoleBinding named channel-reader-<host>, which
 # grant that Host's reader pod CommunicationChannel list/watch and `get` on
-# only the Secrets its CommunicationChannels name (Role resourceNames). They
-# are created on reconcile, rewritten when the Host's Secret names change,
-# and deleted on Host removal and by the orphan sweep.
+# only its CommunicationChannels' own credentials Secrets,
+# cc-<channel-name>-credentials (Role resourceNames). A channel that names
+# another Secret gets no grant for it. They are created on reconcile,
+# rewritten when the granted names change, and deleted on Host removal and by
+# the orphan sweep.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -81,7 +83,7 @@ rules:
     verbs: ["get", "patch"]
   # Per-Host channel-reader identity (ServiceAccount, Role, RoleBinding named
   # channel-reader-<host>). `update` on Role rewrites resourceNames when the
-  # Host's Secret names change; `update` on RoleBinding repairs its subjects.
+  # granted Secret names change; `update` on RoleBinding repairs its subjects.
   # The Roles HCC creates grant only CommunicationChannel list/watch and Secret
   # get, both of which HCC holds in this namespace, so no escalate or bind verb
   # is needed.

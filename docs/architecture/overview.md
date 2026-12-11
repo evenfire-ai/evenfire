@@ -548,11 +548,14 @@ and by the periodic `fullReconcile`, not by such an event.
 `get/list/create/update/delete` on `serviceaccounts`, `roles` and
 `rolebindings` there. HCC uses the last three to give each Host's
 channel-reader its own identity: a ServiceAccount, Role and RoleBinding named
-`channel-reader-<host>`, created on reconcile, rewritten when the Host's Secret
+`channel-reader-<host>`, created on reconcile, rewritten when the granted Secret
 names change, and deleted on Host removal and by the orphan sweep. That Role
-grants `list/watch` on CommunicationChannels and `get` on only the Secrets the
-Host's CommunicationChannels name (`resourceNames`), so a Host's reader cannot
-read a Secret that none of its Host's CommunicationChannels names. The HCC Role lives in
+grants `list/watch` on CommunicationChannels and `get` on only the own
+credentials Secret, `cc-<channel-name>-credentials`, of each of the Host's
+CommunicationChannels whose `spec.credentialsSecretRef` names it
+(`resourceNames`). A CommunicationChannel that names another Secret gets no grant
+for it, so its `SecretResolved` condition is `False` with reason
+`ReaderAccessNotGranted`. The HCC Role lives in
 `deploy/base/channels/rbac.yaml`, so the overlay apply creates it. Where the CD
 identity is not allowed to patch Roles, apply it out of band with
 [`deploy/scripts/bootstrap-rbac.sh`](../../deploy/scripts/bootstrap-rbac.sh)
@@ -1309,7 +1312,7 @@ This ensures that:
 
 | Service                     | Namespace       | CRD Permissions                                                                                                                       | Resource Permissions                                                                                                                                                                               |
 | --------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only the Secrets its CommunicationChannels name                                                                                                       |
+| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only its CommunicationChannels' own credentials Secrets (`cc-<channel-name>-credentials`)                                                              |
 | **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                                                                                          | `get` Secrets                                                                                                                                                                                      |
 | **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `list`, `watch` CommunicationChannels and `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `update`, `delete` ServiceAccounts, Roles, RoleBindings |
 
@@ -1317,7 +1320,7 @@ This ensures that:
 
 - **LLM API keys**: Stored in mcp-host namespace, referenced by Host CRD's `secretRef`, read by mcp-host via K8s API
 - **MCP server credentials**: Stored in mcp-server namespace, referenced by McpServer CRD's `envSecret`, injected as env vars by host-context-controller, validated before deployment
-- **Channel credentials**: Stored in the channels namespace in the Secret each CommunicationChannel names in `spec.credentialsSecretRef`; read at runtime through the K8s API by its Host's channel-reader, whose Role grants `get` on only those Secrets
+- **Channel credentials**: Stored in the channels namespace in each CommunicationChannel's own Secret, `cc-<channel-name>-credentials`, which `spec.credentialsSecretRef` names; read at runtime through the K8s API by its Host's channel-reader, whose Role grants `get` on only those Secrets
 
 ### Token Flows
 

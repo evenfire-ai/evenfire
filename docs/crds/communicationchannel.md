@@ -21,8 +21,30 @@ Telegram personal approval accounts are verified separately from Profile UI.
 | Field                          | Type     | Required | Description                                                                                                                                                                                                                                                            |
 | ------------------------------ | -------- | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `spec.hostRef`                 | string   | yes      | Reference to the Host this channel configuration belongs to. The channel-reader uses this to filter which channels it processes.                                                                                                                                       |
-| `spec.credentialsSecretRef`    | object   | no       | Reference (`{ name }`) to a Secret in the `channels` namespace holding provider credentials for this channel — keyed by type: `telegram-bot-token`, `slack-bot-token`, `slack-signing-secret`, `teams-app-password`, `email-username`, `email-password`. Auto-created as `cc-<ccname>-credentials` when set via the Control UI; raw YAML may point at a shared Secret. |
+| `spec.credentialsSecretRef`    | object   | no       | Reference (`{ name }`) to a Secret in the `channels` namespace holding provider credentials for this channel — keyed by type: `telegram-bot-token`, `slack-bot-token`, `slack-signing-secret`, `teams-app-password`, `email-username`, `email-password`. Must name the channel's own Secret, `cc-<ccname>-credentials`, which is auto-created when credentials are set via the Control UI. See [Credentials Secret name](#credentials-secret-name). |
 | `spec.access`                  | object   | no       | Users and teams allowed to connect conversations to this channel: `access.users[]` and `access.teams[]` (string lists). The Control UI restricts these to principals that already have access to `hostRef`.                                                            |
+
+#### Credentials Secret name
+
+A channel may use only its own Secret, `cc-<ccname>-credentials`. Two channels
+cannot share one.
+
+- host-context-controller (HCC) grants the Host's channel-reader `get` on that
+  name only. For a channel that names another Secret, HCC grants nothing and
+  writes the `SecretResolved` condition with status `False` and reason
+  `ReaderAccessNotGranted`.
+- control-api answers 400 to a create or an update whose
+  `spec.credentialsSecretRef` names another Secret, and to an update without a
+  ref when the stored one names another Secret. The credentials routes
+  (`PUT` and key `DELETE`) answer 409 with code
+  `communication_channel_credentials_secret_ref_foreign`. Deleting the channel
+  leaves the other Secret in place.
+
+To repair a channel that names another Secret when its own Secret exists, send a
+`PUT` of the channel with `spec.credentialsSecretRef.name` set to
+`cc-<ccname>-credentials`. When its own Secret does not exist, delete the channel
+and create it again with its credentials. In Control UI always delete and create
+it, because the edit page sends the stored reference back.
 
 ### Telegram
 

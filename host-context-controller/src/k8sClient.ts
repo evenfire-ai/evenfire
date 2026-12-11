@@ -677,9 +677,10 @@ export async function listAllGlobalFileSystems(): Promise<GlobalFileSystemCRD[]>
  * List all CommunicationChannel CRDs in the channels namespace.
  *
  * HCC reads only `spec.hostRef` and `spec.credentialsSecretRef.name`: the first
- * groups CommunicationChannels per Host (#281), the second names the Secret
- * behind the per-Host reader's Role, credentials revision and SecretResolved
- * condition.
+ * groups CommunicationChannels per Host (#281), the second decides the
+ * channel's SecretResolved condition and, only when it names the channel's own
+ * credentials Secret, adds that Secret to the per-Host reader's Role and
+ * credentials revision.
  * The per-Host channel-reader pod's own watch handles full CC config
  * (telegram[], email[], slack[]).
  */

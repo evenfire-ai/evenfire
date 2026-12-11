@@ -666,10 +666,33 @@ correction arrives after 180 s.
 host-context-controller (HCC) now gives each Host's channel-reader its own
 ServiceAccount, Role and RoleBinding, all named `channel-reader-<host>`, in the
 channels namespace. The Role grants `list` and `watch` on CommunicationChannels
-and `get` on only the Secrets that the Host's CommunicationChannels name. HCC
-also writes a `SecretResolved` condition to each CommunicationChannel's status,
-which Control UI shows as the channel's credentials state. Before you roll the
-new HCC image:
+and `get` on only the own credentials Secret of each of the Host's
+CommunicationChannels, `cc-<channel-name>-credentials`. HCC also writes a
+`SecretResolved` condition to each CommunicationChannel's status, which Control
+UI shows as the channel's credentials state.
+
+A CommunicationChannel whose `spec.credentialsSecretRef` names another Secret,
+for example one that several channels share, gets no grant for it. Its condition
+is `False` with reason `ReaderAccessNotGranted`. Once any channel of the Host has
+a provider entry, the Host's reader reads the credentials of all of them: it
+leaves the refused channel out, and it does not start when every channel that
+names a Secret is refused. control-api answers 400 when you save the channel with
+that reference and 409 when you change its credentials.
+Channels created in Control UI already use their own Secret. List the others
+before you upgrade (no output means there is nothing to repair):
+
+```bash
+kubectl -n channels get communicationchannels.clerum.io -o json \
+  | jq -r '.items[]
+      | select(.spec.credentialsSecretRef != null
+          and .spec.credentialsSecretRef.name != "cc-\(.metadata.name)-credentials")
+      | "\(.metadata.name) -> \(.spec.credentialsSecretRef.name)"'
+```
+
+To repair one, see
+[Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).
+
+Before you roll the new HCC image:
 
 1. Apply the CRDs (`kubectl apply -f ./charts/clerum-crds/crds/`). The
    CommunicationChannel CRD now declares `status.conditions`.

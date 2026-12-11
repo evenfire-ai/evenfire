@@ -109,7 +109,7 @@ Slack groups must supply either `userIds` + `workspaceId` or the legacy `userNam
 
 ### Kubernetes API Access
 
-Each per-Host reader runs under its own ServiceAccount `channel-reader-<host>` in the `channels` namespace. host-context-controller creates it together with a Role and a RoleBinding of the same name, and sets `CLERUM_NAMESPACE` to the pod's namespace. The Role grants `list` and `watch` on `communicationchannels.clerum.io` in the `channels` namespace, and `get` on exactly the Secrets that the Host's CommunicationChannels name in `spec.credentialsSecretRef` — the reader reads them through the Kubernetes API to resolve the bot tokens:
+Each per-Host reader runs under its own ServiceAccount `channel-reader-<host>` in the `channels` namespace. host-context-controller creates it together with a Role and a RoleBinding of the same name, and sets `CLERUM_NAMESPACE` to the pod's namespace. The Role grants `list` and `watch` on `communicationchannels.clerum.io` in the `channels` namespace, and `get` on the own credentials Secret, `cc-<channel-name>-credentials`, of each CommunicationChannel of the Host whose `spec.credentialsSecretRef` names it — the reader reads them through the Kubernetes API to resolve the bot tokens:
 
 ```yaml
 # Role channel-reader-<host> in the `channels` namespace
@@ -120,12 +120,12 @@ rules:
   - apiGroups: ['']
     resources: ['secrets']
     verbs: ['get']
-    resourceNames: ['<each credentialsSecretRef.name of the Host>']
+    resourceNames: ['cc-<channel-name>-credentials'] # one per channel that names its own Secret
 ```
 
-host-context-controller rewrites `resourceNames` when a CommunicationChannel of the Host is added, removed or points at another Secret, and leaves the Secret rule out while no CommunicationChannel of the Host names a Secret. No ClusterRole and no shared reader ServiceAccount are involved.
+host-context-controller rewrites `resourceNames` when a CommunicationChannel of the Host is added or removed, or starts or stops naming its own Secret, and leaves the Secret rule out while no CommunicationChannel of the Host names its own Secret. A CommunicationChannel that names another Secret gets no grant for it. No ClusterRole and no shared reader ServiceAccount are involved.
 
-When the API refuses a Secret read with 403 (for example before the Role lists a newly referenced Secret), the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, keeps serving the other channels and retries on every poll cycle until the read succeeds. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits.
+When the API refuses a Secret read with 403 (because the CommunicationChannel names a Secret that is not its own, or before the Role lists a newly referenced one), the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, keeps serving the other channels and retries on every poll cycle until the read succeeds. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits. The reader reads no Secret while none of its channels has a Telegram, email, Slack or Teams entry, so it then starts whatever the channels name.
 
 ### Example CommunicationChannel CRD
 
@@ -139,7 +139,7 @@ spec:
   # In production mode, credentials are read ONLY from this Secret (in the
   # `channels` namespace). The CLERUM_*_TOKEN env vars are dev-mode only.
   credentialsSecretRef:
-    name: my-channels-credentials
+    name: cc-my-channels-credentials # must be cc-<metadata.name>-credentials
   telegram:
     - channelId: telegram1
       chatType: private
@@ -230,7 +230,7 @@ helm install clerum-crds charts/clerum-crds
 kubectl apply -k deploy/overlays/minikube   # or your own overlay
 ```
 
-3. **Create the credentials Secret** in the `channels` namespace, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
+3. **Create the credentials Secret** in the `channels` namespace, named `cc-<channel-name>-credentials`, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
 
 4. **Create a CommunicationChannel** with a `hostRef` matching an existing `Host` (see the example above). HCC reconciles the per-Host channel-reader Deployment; the reader picks up the CRD and restarts on change.
 

@@ -6,7 +6,8 @@
  * restart pass, before any adapter is swapped, and decodes the well-known
  * keys by channel type. HCC owns the "react to Secret content change" path
  * via Deployment annotation rolls; channel-reader itself only needs
- * `secrets: get` on the Secrets its Host's CommunicationChannels name.
+ * `secrets: get` on each channel's own Secret, `cc-<channel-name>-credentials`.
+ * HCC grants no other name, so a channel that names one is answered 403.
  */
 import type { CoreV1Api, V1Secret } from '@kubernetes/client-node'
 import type { CommunicationChannelCRD } from './types'
