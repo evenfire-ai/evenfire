@@ -19,6 +19,13 @@ on:
       - 'packages/desktop-app-links/**'
       - 'packages/gfs-interaction-policy/**'
       - '.github/workflows/desktop-scheduler-stall.yml'
+      # Files the job runs from outside desktop-app.
+      - '.nvmrc'
+      - 'scripts/ci/install-test-producer-dependencies.sh'
+      - 'scripts/ci/discover-test-producers.mjs'
+      - 'scripts/ci/verify-vitest-shards.mjs'
+      - 'scripts/ci/assert-pinned-vitest-suites.mjs'
+      - 'scripts/testing/bind-loopback-in-tests.mjs'
   workflow_dispatch:
 
 # The same rule as ci-public.yml: a newer push to the same pull request
@@ -136,3 +143,11 @@ jobs:
           node scripts/ci/verify-vitest-shards.mjs reports --service desktop-app
           --root "$GITHUB_WORKSPACE/desktop-app" --dir "$RUNNER_TEMP/vitest"
           --combined "$RUNNER_TEMP/vitest-combined.json"
+      - name: The stall was on
+        # The guard in schedulerStall.test.tsx is skipped when the stall is off,
+        # and a file with a skipped test still counts as run above. The pin
+        # fails unless every test in that file passed, so a run without the
+        # stall (the variable dropped, misspelled or set to 0) fails here.
+        run: >-
+          node scripts/ci/assert-pinned-vitest-suites.mjs
+          "$RUNNER_TEMP/vitest-combined.json" schedulerStall.test.tsx
