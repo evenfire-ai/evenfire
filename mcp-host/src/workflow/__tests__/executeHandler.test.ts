@@ -834,14 +834,17 @@ describe('POST /execute — tool calls cut at the output limit', () => {
     )
     const fallback = mockLlmProvider([cutCall(), cutCall()])
     const svc = new WorkflowService('test-recipe', {
-      llmFactory: (_provider, _model, apiKey) => (apiKey === 'sk-primary' ? primary : fallback),
+      llmFactory: (_provider, _model, apiKey) =>
+        apiKey === 'fake-primary-key' ? primary : fallback,
       mcpClientFactory: () => mockMcpClient([{ name: 'write' }]),
     })
     svc.configure({
       provider: 'claude',
       model: 'claude-test',
-      apiKey: 'sk-primary',
-      llmPolicy: { fallbacks: [{ provider: 'openai', model: 'gpt-4.1', apiKey: 'sk-fallback' }] },
+      apiKey: 'fake-primary-key',
+      llmPolicy: {
+        fallbacks: [{ provider: 'openai', model: 'gpt-4.1', apiKey: 'fake-fallback-key' }],
+      },
     })
     const { logger } = await import('../../logger')
     const warn = vi.spyOn(logger, 'warn')
