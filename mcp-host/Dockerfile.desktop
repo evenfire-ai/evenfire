@@ -1,4 +1,4 @@
-# ─── Builder stage (same as other Dockerfiles) ─────────────────────────────
+# ─── Builder stage (same as Dockerfile.slim and Dockerfile.full) ────────────
 # BUILD CONTEXT = repo root (see Dockerfile). COPY packages/ alongside mcp-host/.
 # Pinned to Node 24.22.3 by digest for the November 2026 security release.
 # HTTP compatibility and native bindings are exercised by the package suite and final-image CI probes.
@@ -13,7 +13,10 @@ COPY packages/gfs-interaction-policy ./packages/gfs-interaction-policy
 COPY packages/action-context-contracts ./packages/action-context-contracts
 COPY mcp-host/package*.json ./mcp-host/
 WORKDIR /app/mcp-host
-RUN npm ci
+# Only dist/ and package*.json leave this stage; the runtime stage installs its
+# own dependencies. Install scripts are skipped so better-sqlite3 does not
+# download a musl binary from GitHub that nothing here uses.
+RUN npm ci --ignore-scripts
 COPY mcp-host/tsconfig.json mcp-host/tsconfig.build.json ./
 COPY mcp-host/src ./src
 RUN npm run build
