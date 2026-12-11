@@ -99,8 +99,8 @@ no more, so the same failure answers `200` and logs the error
 `slack_handoff_dropped`; a click is never capped, since Slack never retries one.
 Any other end answers `200`, including channel-reader's
 `429 conversation_queue_saturated` for a full conversation queue. The reader reads
-Slack's `X-Slack-Retry-Num` header (0 when absent) for the last-retry cap only; no
-hand-off carries it. On any Slack request, a header that is not a non-negative
+Slack's `X-Slack-Retry-Num` header (0 when absent) for the last-retry cap and the
+`slack_rate_limited` log; no hand-off carries it. On any Slack request, a header that is not a non-negative
 integer is refused with `400 invalid_slack_retry_num`.
 
 Measurement: two `info` records time the Slack path. `slack_verify_duration`
@@ -157,7 +157,9 @@ Neither record carries a token, a signature, a body or a Slack user or channel i
 - **Abuse controls**: fixed-window in-memory rate limit (`429`) on authenticated
   requests only, keyed per Slack channel (consumed only by Slack requests the
   reader acts on), per Teams target, or once for Telegram; buckets whose window
-  has ended are deleted at the next consumption. The reader has no request-rate
+  has ended are deleted at the next consumption. A Slack request refused by a
+  spent bucket is logged as `slack_rate_limited`, at error level on Slack's last
+  retry and at warn level otherwise. The reader has no request-rate
   bound before authentication: a bound on unauthenticated traffic belongs at the
   edge, see `docs/deploy/production.md`, section "How users reach the platform",
   paragraph "Rate-limit the webhook hostname at the edge". The other controls
