@@ -1343,7 +1343,7 @@ async function execute(
         count(
           `${mode}${blocked === null ? '' : blocked ? ' waited' : ' no-wait'} order=${order.map(([i]) => i).join('')} ${ops.map(o => o.label.split('(')[0]).join('|')}`
         )
-      for (const p of patches) count('patch')
+      for (let i = 0; i < patches.length; i++) count('patch')
       for (const ctx of ctxs) for (const k of (ctx.coverage as string[] | undefined) ?? []) count(k)
       return replies
     }

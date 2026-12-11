@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react'
 import { Button } from '@components/Button'
+import { OidcButtonContent } from '@components/OidcButtonContent'
 import { PROFILE_ROUTES } from '@constants/routes'
 import {
   AuthExpiredError,
@@ -477,8 +478,8 @@ export function InvitationClient({
         {oidcMethod && providerSignInOffered ? (
           <form method="post" action={PROFILE_ROUTES.oidcStart}>
             <input type="hidden" name="invitationToken" value={invitationToken} />
-            <Button type="submit" className="cu-btn--block">
-              Continue with {oidcMethod.label}
+            <Button type="submit" className="cu-btn--block cu-oidc-button">
+              <OidcButtonContent label={oidcMethod.label} />
             </Button>
           </form>
         ) : null}

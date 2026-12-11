@@ -158,7 +158,7 @@ async function promptFor(
   defaultPolicy: 'channel_users' | 'cli_only' = 'channel_users'
 ): Promise<string> {
   const agent = newAgent()
-  agent.setApprovalConfig({ defaultPolicy, channels: {} })
+  agent.setApprovalConfig({ defaultPolicy, channels: {} }, undefined, false)
   counter += 1
   ;(runToolUseLoop as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
     type: 'need_approval',

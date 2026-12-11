@@ -259,7 +259,11 @@ function buildRuntime(real: Omit<Real, 'rt'>): Runtime {
   })
   agent.setConversationStore(storeHandle.store)
   agent.setPendingTaskResults(pendingTaskResults)
-  agent.setApprovalConfig({ defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never)
+  agent.setApprovalConfig(
+    { defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never,
+    undefined,
+    false
+  )
 
   const runningTaskByKey = new Map<string, string>()
   const runtime = {

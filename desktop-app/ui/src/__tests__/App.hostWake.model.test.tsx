@@ -3,6 +3,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import fc from 'fast-check'
 import type { AsyncCommand, Scheduler } from 'fast-check'
+import { CATALOG_HEAD_COOLDOWN_MS, CATALOG_LAG_GRACE_MS } from '@constants/sessionCatalog'
 import { serverSessionMessages } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import {
   ipcHostWaking,
@@ -19,6 +20,7 @@ import {
   bootApp,
   formatTimeline,
   installShellBridge,
+  scheduleShellReads,
   seedTranscripts,
   setUpShellEnvironment,
   settle,
@@ -41,14 +43,19 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * `fc.scheduler()` owns `wakeHost`, `loadSessionMessages` and
  * `getHostStatus`, and each answer is computed from the host state when the
  * scheduler releases it, so a host that comes up between a request and its
- * answer is seen. The renderer's timers (retries while a host wakes, the
- * re-emission, the deadline and its probe) run on fake timers that only the
- * commands move. Two sources of nondeterminism remain, so a seed does not
- * always replay the same run: the wake store orders instants with the real
- * `performance.now()`, and the bridge's chat store reads and writes real files
- * outside the scheduler (the opening reads its local page from it before the
- * host). A rest therefore also waits for every chat store call in flight; on
- * a slow disk the app is otherwise still mid-opening when the invariants run.
+ * answer is seen. After boot it also owns the reads the shell harness serves
+ * (`getIndex`, the local `loadMessages`, `setLastActive` and
+ * `catalog.listSessions`, through `scheduleShellReads`), so a wake answer can
+ * land before the opening's local page, and a gesture while another agent's
+ * index or a local page is still on its way. `getIndex` is the harness's fixed
+ * answer and `catalog.listSessions` is served by the harness's catalog server
+ * from the harness's chat rows; `loadMessages` and `setLastActive` hit the
+ * bridge's real chat store when issued, and only their delivery waits for the scheduler, so a
+ * rest also waits for every chat store call in flight (on a slow disk the
+ * scheduler would otherwise hold an answer that is not there yet). The renderer's timers (retries while a host wakes, the re-emission,
+ * the deadline and its probe) run on fake timers that only the commands move.
+ * One source of nondeterminism remains, so a seed does not always replay the
+ * same run: the wake store orders instants with the real `performance.now()`.
  *
  * Gestures: open a session from the sidebar (also the one already open), pick
  * an agent explicitly, press Retry when one is visible. Server events: a host
@@ -63,7 +70,11 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * - the intent wakes (non-fresh) since the previous rest are exactly the
  *   gestures that opened another chat or picked an agent; reopening the open
  *   chat sends none. A click on a chat while an earlier gesture is unfinished
- *   may or may not reuse the open switch, so that window is only bounded.
+ *   may or may not reuse the open switch, so that window is only bounded
+ *   above. An agent pick sends its own wake at once but cancels an earlier
+ *   opening that has not sent its wake yet (opening another agent's chat wakes
+ *   its host only after reading that agent's index): the wakes still missing
+ *   when the pick lands may be lost, and no more.
  * At the final rest, once every answer and timer has run, additionally:
  * - no host is still shown as waking, since its wait is bounded;
  * - an offline indicator or a "could not wake" banner always carries an
@@ -76,8 +87,10 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  *
  * Left to scenario tests: access holds and their release, auth or team
  * changes, sends and activity events as proofs of life, the one availability
- * wake per opening, main's HTTP cache, and the session catalog. Here
- * `listSessions` answers at once and is neither a wake nor a proof of life.
+ * wake per opening, and main's HTTP cache. The session catalog is exercised
+ * deliberately only through two fixed paths below (a late page within the lag
+ * grace, a focus head past it); in the random runs `catalog.listSessions`
+ * answers in the scheduler's order and is neither a wake nor a proof of life.
  *
  * Runs: WAKE_MODEL_RUNS (default 60) × up to 16 commands, plus fixed paths.
  */
@@ -151,6 +164,16 @@ type Stats = {
   offlineIndicator: number
   reemission: number
   hostUp: number
+  /** Local pages delivered after a wake answer of their host released while they were held. */
+  localPageAfterWake: number
+  /** Gestures made while a local read (index or page) was held by the scheduler. */
+  gestureDuringLocalRead: number
+  /**
+   * Rests where an agent pick had cancelled an opening before it sent its
+   * wake. Reported only: random runs reach it a few times in 60, so the fixed
+   * path below is what guarantees that window is walked.
+   */
+  openingCancelledByPick: number
 }
 const stats: Stats = {
   freshTranscript: 0,
@@ -158,7 +181,13 @@ const stats: Stats = {
   offlineIndicator: 0,
   reemission: 0,
   hostUp: 0,
+  localPageAfterWake: 0,
+  gestureDuringLocalRead: 0,
+  openingCancelledByPick: 0,
 }
+/** Every rest, fixed paths included, where a pick cancelled an opening's wake. */
+let cancelledOpeningsAtRest = 0
+type ScheduledOrderStat = 'localPageAfterWake' | 'gestureDuringLocalRead' | 'openingCancelledByPick'
 
 type Real = {
   bridge: ReturnType<typeof installShellBridge>
@@ -178,6 +207,13 @@ type Real = {
   storeIo: Map<Promise<unknown>, string>
   /** Real delay added before every chat store call. */
   storeLatencyMs: number
+  /** Coverage only: wake answers released per host, and local reads the scheduler holds. */
+  wakeAnswers: Map<string, number>
+  localReadsHeld: { value: number }
+  /** Only the random property counts the orders the scheduled local reads reach. */
+  countsScheduledOrders: boolean
+  /** Catalog pages a fixed path holds back until it releases them (`listSessions`). */
+  catalog: { held: boolean; waiting: Array<() => void> }
 }
 
 type Model = {
@@ -186,7 +222,11 @@ type Model = {
   /** `readsIssued` when the user opened the active chat. */
   openedAtRead: number
   /** Intent-wake count at the previous rest, and what the gestures since add. */
-  window: { base: number; expected: number; exact: boolean }
+  /**
+   * `mayLose`: intent wakes of earlier openings that had not gone out when an
+   * agent pick landed, so the pick may have cancelled them.
+   */
+  window: { base: number; expected: number; exact: boolean; mayLose: number }
 }
 
 const transcriptKey = (agentRef: string, chatId: string) => `${agentRef}/${chatId}`
@@ -278,6 +318,7 @@ function installFakeHosts(real: Real) {
     return released(`wakeHost(${agentRef}${options?.fresh ? ', fresh' : ''})`, () => {
       const host = hosts[agentRef]
       real.lastWakeAnswerAt.value = real.clock.value
+      real.wakeAnswers.set(agentRef, (real.wakeAnswers.get(agentRef) ?? 0) + 1)
       if (host.up) return answers.active
       host.lastSleepingWakeAnswerSeq = ++seq.value
       if (host.mode === 'cr-active') return answers.active
@@ -313,6 +354,62 @@ function installFakeHosts(real: Real) {
       host.lastAliveSeq = ++seq.value
       return { hostRef: agentRef, state: 'ready' }
     })
+  )
+}
+
+/**
+ * Puts the harness's local reads under the scheduler (after boot, like the
+ * All sessions oracle). The opening reads its local page before it asks the
+ * host for anything but after it sends the intent wake, and opening another
+ * agent's chat reads that agent's index before the switch even starts, so the
+ * orders this reaches are a wake answer before the local page and a gesture
+ * while a local read is still held; both are counted. Call it before
+ * `installFakeHosts`, which owns `loadSessionMessages`.
+ */
+function scheduleLocalReads(real: Real) {
+  const { bridge } = real
+  scheduleShellReads(bridge, fn => real.scheduler.scheduleFunction(fn))
+  for (const method of ['getIndex', 'loadMessages'] as const) {
+    const scheduled = bridge.chat[method].getMockImplementation() as (
+      ...args: unknown[]
+    ) => Promise<unknown>
+    bridge.chat[method].mockImplementation((...args: unknown[]) => {
+      const agentRef = String(args[0])
+      const wakesBefore = real.wakeAnswers.get(agentRef) ?? 0
+      real.localReadsHeld.value += 1
+      return scheduled(...args).finally(() => {
+        real.localReadsHeld.value -= 1
+        if (method === 'loadMessages' && (real.wakeAnswers.get(agentRef) ?? 0) > wakesBefore) {
+          noteCoverage(real, 'localPageAfterWake')
+        }
+      })
+    })
+  }
+}
+
+function noteCoverage(real: Real, stat: ScheduledOrderStat) {
+  if (real.countsScheduledOrders) stats[stat] += 1
+}
+
+/** Counts a gesture that lands while the scheduler still holds a local read. */
+function noteGesture(real: Real) {
+  if (real.localReadsHeld.value > 0) noteCoverage(real, 'gestureDuringLocalRead')
+}
+
+/**
+ * Lets a fixed path hold session catalog pages (`catalog.listSessions`, the
+ * read behind the chat list) back, so one lands after the opening it raced has
+ * settled, as a slow catalog would.
+ */
+function holdableCatalog(real: Real) {
+  const { catalog } = real.bridge
+  const served = catalog.listSessions.getMockImplementation() as (
+    ...args: unknown[]
+  ) => Promise<unknown>
+  catalog.listSessions.mockImplementation((...args: unknown[]) =>
+    real.catalog.held
+      ? new Promise<void>(resolve => real.catalog.waiting.push(resolve)).then(() => served(...args))
+      : served(...args)
   )
 }
 
@@ -455,9 +552,18 @@ function assertAtEveryRest(m: Model, real: Real, label: string) {
     m.active?.chatId ?? null
   )
   const sent = intentWakes(real) - m.window.base
-  if (m.window.exact) expect(sent, `intent wakes · ${label}`).toBe(m.window.expected)
-  else expect(sent, `intent wakes · ${label}`).toBeLessThanOrEqual(m.window.expected)
-  m.window = { base: intentWakes(real), expected: 0, exact: true }
+  const { expected, exact, mayLose } = m.window
+  if (!exact) expect(sent, `intent wakes · ${label}`).toBeLessThanOrEqual(expected)
+  else if (mayLose === 0) expect(sent, `intent wakes · ${label}`).toBe(expected)
+  else {
+    expect(sent, `intent wakes · ${label}`).toBeGreaterThanOrEqual(expected - mayLose)
+    expect(sent, `intent wakes · ${label}`).toBeLessThanOrEqual(expected)
+    if (sent < expected) {
+      cancelledOpeningsAtRest += 1
+      noteCoverage(real, 'openingCancelledByPick')
+    }
+  }
+  m.window = { base: intentWakes(real), expected: 0, exact: true, mayLose: 0 }
 }
 
 function assertFinalRest(m: Model, real: Real, label: string) {
@@ -529,6 +635,7 @@ const openChat = (pick: number, mode: Settle) => {
         `[data-testid="latest-session-row"][data-agent-ref="${target.agentRef}"][data-chat-id="${target.chatId}"]`
       )
       expect(row, formatTimeline(recorder, `row ${target.chatId}`)).toBeTruthy()
+      noteGesture(real)
       fireEvent.click(within(row!).getByRole('button', { name: /^Open / }))
       m.active = { ...target }
       await finish(m, real, mode, `OpenChat(${target.chatId})`)
@@ -541,7 +648,17 @@ const pickAgent = (agentRef: Agent, mode: Settle) =>
     `PickAgent(${agentRef}, ${mode})`,
     () => true,
     async (m, real) => {
+      // The pick's own wake goes out at once; what it can cancel is an earlier
+      // opening still reading its agent's index, whose wake has not gone out.
+      if (!real.atRest) {
+        const sentSoFar = intentWakes(real) - m.window.base
+        // A max, not a sum: a later pick sees the same pending opening again.
+        // An exact window has at most one (a click without a rest makes it
+        // inexact), and every pick's own wake goes out at once.
+        m.window.mayLose = Math.max(m.window.mayLose, m.window.expected - sentSoFar)
+      }
       m.window.expected += 1
+      noteGesture(real)
       act(() => {
         recorder.vm!.handleSelectChatAgent(agentRef, { selectLatest: false })
       })
@@ -562,6 +679,7 @@ const pressRetry = (mode: Settle) =>
             .find(button => !(button as HTMLButtonElement).disabled)
         : undefined
       if (!retry) return
+      noteGesture(real)
       fireEvent.click(retry)
       await finish(m, real, mode, 'Retry')
     }
@@ -621,6 +739,73 @@ const advanceClock = (ms: number) =>
     }
   )
 
+const holdCatalog = command(
+  'HoldCatalog',
+  () => true,
+  async (_m, real) => {
+    real.catalog.held = true
+  }
+)
+
+const releaseCatalog = command(
+  'ReleaseCatalog',
+  () => true,
+  async (_m, real) => {
+    // A path that holds nothing would no longer test a late page.
+    expect(real.catalog.waiting.length, 'no catalog page was held').toBeGreaterThan(0)
+    real.catalog.held = false
+    for (const release of real.catalog.waiting.splice(0)) release()
+    await settle(2)
+  }
+)
+
+/** Slack past the lag grace, so a local event a few seconds late still falls outside it. */
+const PAST_LAG_GRACE_MS = CATALOG_LAG_GRACE_MS + 10_000
+
+/**
+ * The window regains focus once the opening has been quiet for longer than the
+ * catalog's lag grace, so the head that `focus` asks for is issued past it.
+ * Checks that the head's idle row replaced the open chat's `offline` session
+ * state, which the wake banner hides from the composer.
+ */
+const focusPastLagGrace = command(
+  'FocusPastLagGrace',
+  m => m.active !== null,
+  async (m, real) => {
+    const offlineMode = () =>
+      recorder.vm?.sessionStateByChatId[m.active!.chatId]?.offlineMode === true
+    await releaseAll(real)
+    await advance(real, PAST_LAG_GRACE_MS)
+    await releaseAll(real)
+    // Path guard: an opening that did not leave the chat offline gives the
+    // head nothing to replace.
+    expect(
+      offlineMode(),
+      formatTimeline(recorder, 'path guard: the chat is not offline before the head')
+    ).toBe(true)
+    const heads = real.bridge.catalog.listSessions.mock.calls.length
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await settle(2)
+    // A focus inside the head cooldown would ask nothing and test nothing.
+    expect(
+      real.bridge.catalog.listSessions.mock.calls.length,
+      'focus asked the catalog for no head'
+    ).toBeGreaterThan(heads)
+    await releaseAll(real)
+    // Path guard: a head dropped by the lag grace (or by anything else) would
+    // leave the chat offline and the final rest would not test the page.
+    expect(
+      offlineMode(),
+      formatTimeline(
+        recorder,
+        'path guard: the past-grace head was not applied; the chat is still offline'
+      )
+    ).toBe(false)
+  }
+)
+
 /** Answers arrive on their own, between gestures, in the scheduler's order. */
 const releaseAnswers = (count: number) =>
   command(
@@ -650,7 +835,12 @@ const commandArbs = [
 
 // ─── Runs ────────────────────────────────────────────────────────────────────
 
-async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>, storeLatencyMs: number) {
+async function setup(
+  scheduler: Scheduler,
+  asleep: Record<Agent, boolean>,
+  storeLatencyMs: number,
+  countsScheduledOrders: boolean
+) {
   setUpShellEnvironment(recorder)
   const bridge = installShellBridge()
   await seedTranscripts(CHATS.map(chat => ({ agentRef: chat.agentRef, id: chat.chatId })))
@@ -686,13 +876,22 @@ async function setup(scheduler: Scheduler, asleep: Record<Agent, boolean>, store
     atRest: true,
     storeIo: new Map(),
     storeLatencyMs,
+    wakeAnswers: new Map(),
+    localReadsHeld: { value: 0 },
+    countsScheduledOrders,
+    catalog: { held: false, waiting: [] },
   }
+  // Order matters. The store tracking wraps the real store first, so it only
+  // counts the file I/O; a read the scheduler holds after that I/O finished
+  // is not I/O in flight and does not keep a rest waiting on the real clock.
   trackChatStore(real)
+  scheduleLocalReads(real)
+  holdableCatalog(real)
   installFakeHosts(real)
   const model: Model = {
     active: null,
     openedAtRead: 0,
-    window: { base: 0, expected: 0, exact: true },
+    window: { base: 0, expected: 0, exact: true, mayLose: 0 },
   }
   return { model, real }
 }
@@ -701,9 +900,9 @@ async function runCommands(
   scheduler: Scheduler,
   asleep: Record<Agent, boolean>,
   commands: Iterable<Cmd>,
-  storeLatencyMs = 0
+  { storeLatencyMs = 0, countsScheduledOrders = false } = {}
 ) {
-  const { model, real } = await setup(scheduler, asleep, storeLatencyMs)
+  const { model, real } = await setup(scheduler, asleep, storeLatencyMs, countsScheduledOrders)
   try {
     await fc.asyncModelRun(() => ({ model, real }), commands)
     await drainToRest(real)
@@ -727,7 +926,8 @@ describe('host wake — reference model', () => {
         fc.scheduler(),
         fc.record({ [A]: fc.boolean(), [B]: fc.boolean() }) as fc.Arbitrary<Record<Agent, boolean>>,
         fc.commands(commandArbs, { maxCommands: 16, size: 'max' }),
-        (scheduler, asleep, commands) => runCommands(scheduler, asleep, commands)
+        (scheduler, asleep, commands) =>
+          runCommands(scheduler, asleep, commands, { countsScheduledOrders: true })
       ),
       {
         numRuns: RUNS,
@@ -756,7 +956,7 @@ describe('host wake — reference model', () => {
             scheduler,
             { [A]: false, [B]: false } as Record<Agent, boolean>,
             [openChat(0, 'rest'), ...events, openChat(1, 'rest'), openChat(0, 'rest')],
-            latencyMs
+            { storeLatencyMs: latencyMs }
           )
         }),
         { numRuns: 3 }
@@ -764,6 +964,82 @@ describe('host wake — reference model', () => {
     },
     300_000
   )
+
+  // A chat whose host stays asleep while its resource says `active`: the read
+  // fails while the wake answers `active`, so only the availability wake that
+  // the failed read asks for can put the host in `waking` and lead to the
+  // "could not wake" banner with Retry. The opening first writes `offline`,
+  // and the catalog page of the agent switch is held back here until the
+  // opening settled. Its idle row cannot clear that `offline`: the session
+  // state machine drops a catalog page issued within the lag grace of a local
+  // event, and the opening's `offline` is one. So this path no longer tells
+  // whether the availability wake ran; it still checks that a late page
+  // leaves Retry on screen.
+  it('a late catalog page does not leave an asleep host without Retry', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        await runCommands(scheduler, { [A]: true, [B]: false } as Record<Agent, boolean>, [
+          setMode(A, 'cr-active'),
+          openChat(2, 'rest'),
+          // Past the catalog head's cooldown, so the switch asks again.
+          advanceClock(CATALOG_HEAD_COOLDOWN_MS + 15_000),
+          holdCatalog,
+          openChat(0, 'rest'),
+          releaseCatalog,
+        ])
+      }),
+      { numRuns: 3 }
+    )
+  }, 300_000)
+
+  // The same asleep host as above, with the catalog head landing past the lag
+  // grace: there its idle row does replace the opening's `offline`, so Retry
+  // stays on screen only if the opening spent its availability wake and the
+  // wake banner, not the session state machine, carries it.
+  it('a catalog head past the lag grace does not leave an asleep host without Retry', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        await runCommands(scheduler, { [A]: true, [B]: false } as Record<Agent, boolean>, [
+          setMode(A, 'cr-active'),
+          openChat(0, 'rest'),
+          focusPastLagGrace,
+        ])
+      }),
+      { numRuns: 3 }
+    )
+  }, 300_000)
+
+  // Opening another agent's chat sends its wake only once that agent's index
+  // is read; a pick made before then sends its own wake and cancels the
+  // opening. The window allows that one lost wake and no other.
+  it('an agent pick may cancel an opening that has not sent its wake yet', async () => {
+    const before = cancelledOpeningsAtRest
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        await runCommands(scheduler, { [A]: false, [B]: false } as Record<Agent, boolean>, [
+          openChat(2, 'raw'),
+          pickAgent(A, 'rest'),
+        ])
+      }),
+      { numRuns: 3 }
+    )
+    expect(cancelledOpeningsAtRest - before).toBeGreaterThan(0)
+  }, 300_000)
+
+  // A second pick sees the same pending opening: still at most one lost wake,
+  // so both picks' own wakes must go out.
+  it("two picks after a pending opening may lose only that opening's wake", async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        await runCommands(scheduler, { [A]: false, [B]: false } as Record<Agent, boolean>, [
+          openChat(2, 'raw'),
+          pickAgent(A, 'raw'),
+          pickAgent(A, 'rest'),
+        ])
+      }),
+      { numRuns: 3 }
+    )
+  }, 300_000)
 
   // Every path the invariants above talk about must have been walked.
   afterAll(() => {
@@ -775,6 +1051,8 @@ describe('host wake — reference model', () => {
     expect(stats.offlineIndicator).toBeGreaterThan(0)
     expect(stats.reemission).toBeGreaterThan(0)
     expect(stats.hostUp).toBeGreaterThan(0)
+    expect(stats.localPageAfterWake).toBeGreaterThan(0)
+    expect(stats.gestureDuringLocalRead).toBeGreaterThan(0)
   })
 })
 
