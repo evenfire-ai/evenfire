@@ -56,10 +56,8 @@ export declare function isValidHostRef(value: unknown): boolean
 /**
  * A chatId is any clean string of 1 to 256 code points, so `.` and `..` are
  * valid chatIds for the contract. They cannot be addressed as a URL path
- * segment: URL parsers and HTTP clients resolve dot segments, and the
- * external-rest-api path guard rejects them (encoded or not) with 400. Hide
- * such a session with `POST /me/sessions/hidden`, which carries the chatId in
- * the body, not with `DELETE /me/sessions/:agent/:chatId`.
+ * segment (URL parsers and HTTP clients resolve dot segments), which is why
+ * hiding goes through `POST /me/sessions/hidden` with the chatId in the body.
  */
 export declare function isValidChatId(value: unknown): boolean
 export declare function isValidNonce(value: unknown): value is string

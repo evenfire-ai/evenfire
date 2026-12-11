@@ -134,25 +134,5 @@ export function createExternalSessionCatalogRouter(deps: SessionCatalogReadDeps 
     }
   )
 
-  router.delete(
-    '/external/users/:userId/sessions/:agent/:chatId',
-    ...mutationGuards,
-    async (req, res, next) => {
-      try {
-        const item = { agent: req.params.agent, chatId: req.params.chatId }
-        if (!isValidHiddenItem(item)) return res.status(400).json({ error: 'invalid_item' })
-        const userId = (req as ExternalAuthedRequest).externalAuth!.userId
-        // A single hide has no per-item answer to carry the rejection, so a key
-        // that does not fit under the cap is a conflict with the user's state;
-        // an already hidden key still answers 204.
-        const outcome = await hideSessionCatalogItems(userId, [item], deps)
-        if (outcome.overLimit.length > 0) return res.status(409).json({ error: 'hidden_limit' })
-        return res.status(204).end()
-      } catch (error) {
-        return next(error)
-      }
-    }
-  )
-
   return router
 }
