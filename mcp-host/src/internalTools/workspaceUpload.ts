@@ -2,8 +2,12 @@ import { createHash } from 'node:crypto'
 import { constants as fsConstants } from 'node:fs'
 import * as fs from 'node:fs'
 import * as path from 'node:path'
-import { type ArtifactRedactionState, redactArtifactForDelivery } from '../artifacts/artifactBytes'
-import type { ArtifactSecretEntry } from '../artifacts/artifactRedaction'
+import {
+  type ArtifactRedactionState,
+  isBinaryArtifactFormat,
+  redactArtifactForDelivery,
+} from '../artifacts/artifactBytes'
+import { type ArtifactSecretEntry, redactArtifactBuffer } from '../artifacts/artifactRedaction'
 import { isWithinDirectory, validatePath } from '../core/tools/pathValidation'
 import { logger } from '../logger'
 import {
@@ -199,8 +203,18 @@ export async function readWorkspaceFileForUpload(
   }
 
   // Text is redacted wherever it lives; the binary formats the artifact
-  // download leaves intact are sent as they are, inside `.clerum-outputs` or not.
-  const delivered = redactArtifactForDelivery(path.extname(realFile), bytes, secretEntries)
+  // download leaves intact are sent as they are, inside `.clerum-outputs` or not,
+  // unless they hold a secret byte for byte: rewriting bytes inside a binary
+  // would corrupt it silently, so such a file is refused. The match is the
+  // text redaction's own (same bytes, same length floor); a secret encoded or
+  // compressed inside the file is not seen.
+  const format = path.extname(realFile)
+  if (
+    isBinaryArtifactFormat(format) &&
+    redactArtifactBuffer(bytes, secretEntries).redactedCount > 0
+  )
+    return refused('the file holds a configured secret and binary files cannot be redacted.')
+  const delivered = redactArtifactForDelivery(format, bytes, secretEntries)
   const sent = delivered.buffer
   // A redaction marker can be longer than the secret it replaces.
   if (sent.length > maxBytes)

@@ -60,6 +60,7 @@ interface FakeGfs {
   resources: GfscResource[]
   stored: Map<string, Buffer>
   mutations: number
+  requests: number
   maxBodyBytes?: number
 }
 
@@ -76,6 +77,7 @@ async function gfscFetch(input: string, init?: RequestInit): Promise<Response> {
   const url = new URL(input)
   const method = init?.method ?? 'GET'
   const raw = String(init?.body ?? '')
+  gfs.requests++
   if (method !== 'GET') gfs.mutations++
   if (gfs.maxBodyBytes !== undefined && Buffer.byteLength(raw) > gfs.maxBodyBytes) {
     const answer = producer.bodyTooLarge(gfs.maxBodyBytes)
@@ -133,8 +135,8 @@ function uploadTools(secrets = [SECRET]): Map<string, InternalToolDefinition> {
   return new Map(tools.map(tool => [tool.name, tool]))
 }
 
-async function createFromWorkspace(path: string) {
-  const result = await uploadTools()
+async function createFromWorkspace(path: string, secrets = [SECRET]) {
+  const result = await uploadTools(secrets)
     .get(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL)!
     .execute({ drive: DRIVE, path, parentResourceId: FOLDER_RID, name: 'out' }, '')
   if (!result.success) throw new Error(result.error)
@@ -167,6 +169,7 @@ beforeEach(() => {
     ],
     stored: new Map([[FILE_RID, Buffer.from('old')]]),
     mutations: 0,
+    requests: 0,
   }
 })
 
@@ -176,9 +179,35 @@ describe('what an upload sends to GFS', () => {
     fs.writeFileSync(join(root, 'chart.png'), png)
     const result = await createFromWorkspace('chart.png')
     expect(result.redaction).toBe('skipped:binary')
+    expect(result.inGfs.equals(png)).toBe(true)
     expect(result.sha256).toBe(sha256(result.inGfs))
     expect(result.sha256).toBe(sha256(png))
     expect(result.bytes).toBe(png.length)
+  })
+
+  it('a binary file holding a secret byte for byte is refused before anything reaches gfsc', async () => {
+    const png = Buffer.concat([
+      Buffer.from(PNG_2X2_BASE64, 'base64'),
+      Buffer.from(`KEY=${SECRET.value}\n`),
+    ])
+    fs.writeFileSync(join(root, 'env.png'), png)
+    const result = await uploadTools()
+      .get(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL)!
+      .execute({ drive: DRIVE, path: 'env.png', parentResourceId: FOLDER_RID, name: 'e' }, '')
+    expect(result).toEqual({
+      success: false,
+      error:
+        'Upload refused: the file holds a configured secret and binary files cannot be redacted.',
+    })
+    expect(gfs.requests).toBe(0)
+  })
+
+  it('a binary file holding a secret shorter than four characters arrives byte for byte', async () => {
+    const png = Buffer.concat([Buffer.from(PNG_2X2_BASE64, 'base64'), Buffer.from('id=abc')])
+    fs.writeFileSync(join(root, 'short.png'), png)
+    const result = await createFromWorkspace('short.png', [{ name: 'FIXTURE_SHORT', value: 'abc' }])
+    expect(result.redaction).toBe('skipped:binary')
+    expect(result.inGfs.equals(png)).toBe(true)
   })
 
   it('a text file larger than one model output arrives whole', async () => {

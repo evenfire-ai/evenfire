@@ -47,7 +47,8 @@ beforeAll(() => {
   fs.mkdirSync(join(root, 'dir'))
   execFileSync('mkfifo', [join(root, 'pipe')])
   fs.writeFileSync(join(outputs, 'report.md'), `token: ${SECRET.value}\n`)
-  fs.writeFileSync(join(outputs, 'doc.docx'), Buffer.from(`PK\u0003\u0004${SECRET.value}`))
+  fs.writeFileSync(join(outputs, 'doc.docx'), Buffer.from('PK\u0003\u0004generated package'))
+  fs.writeFileSync(join(outputs, 'leak.docx'), Buffer.from(`PK\u0003\u0004${SECRET.value}`))
   // A file, so a reader that took any `<name>/...` as `<name>` would send it.
   fs.writeFileSync(join(outputs, 'a'), 'generated')
 })
@@ -61,6 +62,7 @@ const roots = () => ({ workspaceRoot: root, outputRoot: root })
 const RESERVED_BY_VALIDATION = 'Reserved workspace path is not agent-accessible'
 const RESERVED_OUTPUTS = 'this workspace path is reserved and cannot be uploaded.'
 const IDENTITY = 'admin-managed identity files cannot be uploaded.'
+const BINARY_WITH_SECRET = 'the file holds a configured secret and binary files cannot be redacted.'
 
 describe('readWorkspaceFileForUpload refusals', () => {
   it('reads an ordinary workspace file (witness for the refusals below)', async () => {
@@ -175,6 +177,11 @@ describe('readWorkspaceFileForUpload in the generated documents folder', () => {
     expect(read.redaction).toBe('skipped:binary')
   })
 
+  it('refuses a generated docx that holds a secret byte for byte', async () => {
+    const read = await readWorkspaceFileForUpload('.clerum-outputs/leak.docx', roots(), [SECRET])
+    expect(read).toEqual({ ok: false, error: BINARY_WITH_SECRET })
+  })
+
   it.each([
     [
       'a traversal out of it',
@@ -257,13 +264,36 @@ describe('readWorkspaceFileForUpload redaction outside the generated documents f
     expect(read.redaction).toBe('scanned')
   })
 
-  it('sends a png that holds a secret byte for byte', async () => {
-    const png = Buffer.concat([
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-      Buffer.from(SECRET.value),
-    ])
+  const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
+  it('refuses a png that holds a secret byte for byte, whatever the extension case', async () => {
+    write('env.png', Buffer.concat([PNG_SIGNATURE, Buffer.from(`KEY=${SECRET.value}\n`)]))
+    write('env.PNG', Buffer.concat([PNG_SIGNATURE, Buffer.from(`KEY=${SECRET.value}\n`)]))
+    expect(await readWorkspaceFileForUpload('env.png', roots(), [SECRET])).toEqual({
+      ok: false,
+      error: BINARY_WITH_SECRET,
+    })
+    expect(await readWorkspaceFileForUpload('env.PNG', roots(), [SECRET])).toEqual({
+      ok: false,
+      error: BINARY_WITH_SECRET,
+    })
+  })
+
+  it('sends a png without a secret byte for byte', async () => {
+    const png = Buffer.concat([PNG_SIGNATURE, Buffer.from('pixels')])
     write('chart.png', png)
     const read = await readWorkspaceFileForUpload('chart.png', roots(), [SECRET])
+    if (!read.ok) throw new Error(read.error)
+    expect(read.bytes.equals(png)).toBe(true)
+    expect(read.redaction).toBe('skipped:binary')
+  })
+
+  it('sends a png holding a secret shorter than four characters, as the text redaction ignores it', async () => {
+    const png = Buffer.concat([PNG_SIGNATURE, Buffer.from('id=abc')])
+    write('short.png', png)
+    const read = await readWorkspaceFileForUpload('short.png', roots(), [
+      { name: 'FIXTURE_SHORT', value: 'abc' },
+    ])
     if (!read.ok) throw new Error(read.error)
     expect(read.bytes.equals(png)).toBe(true)
     expect(read.redaction).toBe('skipped:binary')
