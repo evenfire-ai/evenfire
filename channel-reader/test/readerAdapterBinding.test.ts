@@ -62,15 +62,22 @@ function warnings(): string[] {
   return warnSpy.mock.calls.map(([line]: unknown[]) => String(line))
 }
 
-function noKeyLine(medium: string, channel: string): string {
-  return `[Main] No ${medium} adapter key for CommunicationChannel channels/${channel}; no adapter bound`
+/** The fields of every warning logged under `event`, in order. */
+function warnedEvents(event: string): Array<Record<string, unknown>> {
+  return warnings()
+    .filter(line => line.startsWith('{'))
+    .map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(entry => entry.msg === event)
 }
 
-function notInitializedLine(medium: string, channel: string): string {
-  return (
-    `[Main] Adapter key ${medium}:channels/${channel} for ${medium} CommunicationChannel ` +
-    `channels/${channel} is not initialized; no adapter bound`
-  )
+function missingAdapter(channelType: string, channel: string, adapterKeyBound = false) {
+  return expect.objectContaining({
+    level: 'warn',
+    msg: 'channel_adapter_missing',
+    channelType,
+    communicationChannel: `channels/${channel}`,
+    adapterKeyBound,
+  })
 }
 
 type Lookups = {
@@ -198,8 +205,10 @@ describe('reader adapter binding', () => {
         expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
         expect(remember).toHaveBeenCalledTimes(1)
       } else {
-        expect(warnings()).toContain(noKeyLine('slack', 'slack-b'))
-        expect(warnings()).toContain(noKeyLine('teams', 'teams-b'))
+        expect(warnedEvents('channel_adapter_missing')).toEqual([
+          missingAdapter('slack', 'slack-b'),
+          missingAdapter('teams', 'teams-b'),
+        ])
       }
     }
   )
@@ -257,8 +266,10 @@ describe('reader adapter binding', () => {
       expect(skipLines).toEqual([
         '[Main] Skipping telegram provider event telegram:chat-c1:m-c1 for CommunicationChannel channels/c1: no adapter of its own',
       ])
-      expect(warnings()).toContain(noKeyLine('telegram', 'c1'))
-      for (const line of [...skipLines, noKeyLine('telegram', 'c1')]) {
+      expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 'c1')])
+      const missingLines = warnings().filter(line => line.includes('"channel_adapter_missing"'))
+      expect(missingLines).toHaveLength(1)
+      for (const line of [...skipLines, ...missingLines]) {
         expect(line).not.toContain(tokenOf(S1))
         expect(line).not.toContain('message m-c1')
       }
@@ -313,7 +324,7 @@ describe('reader adapter binding', () => {
       expect(warnings()).toContain(
         '[Main] Skipping unresolved-sender notice for telegram CommunicationChannel channels/c1: no adapter of its own'
       )
-      expect(warnings()).toContain(noKeyLine('telegram', 'c1'))
+      expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 'c1')])
       expect(c0Adapter.sendMessage).not.toHaveBeenCalled()
       expect(c1Adapter.sendMessage).not.toHaveBeenCalled()
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
@@ -367,6 +378,7 @@ describe('reader adapter binding', () => {
     await bindDirect(reader, [ta, tb])
     const taAdapter = telegramAdapterOf(reader, 't-a')!
     const pollLookup = vi.spyOn(lookups(reader), 'adapterForChannel')
+    const refLookup = vi.spyOn(lookups(reader), 'adapterForCommunicationChannelRef')
 
     for (let cycle = 1; cycle <= 2; cycle += 1) {
       await reader.pollCycle()
@@ -379,25 +391,37 @@ describe('reader adapter binding', () => {
         .filter(({ call }) => call[0] === 'telegram' && call[1].name === 't-b')
       expect(tbPollLookups).toHaveLength(cycle)
       expect(tbPollLookups.every(({ result }) => result === undefined)).toBe(true)
-      // Two lookups name t-b per cycle, each with the site-1 line: the poll's
-      // and the workflow notification poll's, which skips t-b's group too.
-      expect(warnings().filter(line => line === noKeyLine('telegram', 't-b'))).toHaveLength(
-        2 * cycle
-      )
+      // Two lookups name t-b per cycle, the poll's and the workflow
+      // notification poll's; only the first lookup of the test logs the miss.
       expect(
-        warnings().filter(
-          line =>
-            line.includes('"workflow_notification_group_skipped"') &&
-            line.includes('"communicationChannel":"channels/t-b"')
-        )
-      ).toHaveLength(cycle)
-      expect(
-        warnings().filter(line =>
-          line.startsWith('[Main] Skipping Telegram groups for channels/t-b: no telegram adapter')
-        )
-      ).toHaveLength(cycle)
+        refLookup.mock.calls.filter(([medium, ref]) => medium === 'telegram' && ref.name === 't-b')
+      ).toHaveLength(2 * cycle)
+      expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 't-b')])
     }
     expect(state.adapters).toHaveLength(1)
+  })
+
+  it('a missing adapter is logged once per adapter set', async () => {
+    const ta = telegramChannel('t-a', ownSecret('t-a'), { chatType: 'group' })
+    const tb = telegramChannel('t-b', ownSecret('t-b'), { chatType: 'group' })
+    state.secrets.set(ownSecret('t-a'), 'granted').set(ownSecret('t-b'), 404)
+    const reader = newReader()
+    const fetchedChats = () =>
+      state.adapters.flatMap(adapter => adapter.fetchMessages.mock.calls.map(([chat]) => chat))
+
+    await bindDirect(reader, [ta, tb])
+    for (let cycle = 0; cycle < 3; cycle += 1) await reader.pollCycle()
+    expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 't-b')])
+    // Witness: the three polls ran and fetched the channel that has an adapter.
+    expect(fetchedChats()).toEqual(['chat-t-a', 'chat-t-a', 'chat-t-a'])
+
+    await bindDirect(reader, [ta, tb])
+    await reader.pollCycle()
+    expect(warnedEvents('channel_adapter_missing')).toEqual([
+      missingAdapter('telegram', 't-b'),
+      missingAdapter('telegram', 't-b'),
+    ])
+    expect(fetchedChats()).toEqual(['chat-t-a', 'chat-t-a', 'chat-t-a', 'chat-t-a'])
   })
 
   it('email keeps its one bound adapter', async () => {
@@ -431,7 +455,7 @@ describe('reader adapter binding', () => {
     expect(lookups(reader).adapterForChannel('email', eb)).toBe(emailAdapter)
   })
 
-  it('site 1 keeps its two warning lines', async () => {
+  it('the missing-adapter line says whether a key is bound and is not repeated', async () => {
     const c1 = telegramChannel('c1', S1)
     const e1 = adapterTestChannel('email', 'e-1', {
       spec: { credentialsSecretRef: { name: ownSecret('e-1') } },
@@ -445,17 +469,19 @@ describe('reader adapter binding', () => {
     const lookup = vi.spyOn(lookups(reader), 'adapterForCommunicationChannelRef')
 
     expect(lookups(reader).adapterForChannel('telegram', c1)).toBeUndefined()
-    expect(warnings()).toContain(notInitializedLine('telegram', 'c1'))
+    expect(warnedEvents('channel_adapter_missing')).toEqual([
+      missingAdapter('telegram', 'c1', true),
+    ])
     expect(lookups(reader).adapterForChannel('email', e1)).toBeUndefined()
-    expect(warnings()).toContain(noKeyLine('email', 'e-1'))
+    const bothMissing = [missingAdapter('telegram', 'c1', true), missingAdapter('email', 'e-1')]
+    expect(warnedEvents('channel_adapter_missing')).toEqual(bothMissing)
 
     lookup.mockClear()
-    const before = warnings().length
     internals(reader).channels = [e1]
     await reader.pollCycle()
     expect(lookup).toHaveBeenCalledWith('email', e1)
     expect(lookup.mock.results.map(result => result.value)).toEqual([undefined])
-    expect(warnings().slice(before)).toContain(noKeyLine('email', 'e-1'))
+    expect(warnedEvents('channel_adapter_missing')).toEqual(bothMissing)
     expect(state.adapters.every(adapter => adapter.fetchMessages.mock.calls.length === 0)).toBe(
       true
     )
