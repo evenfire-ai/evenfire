@@ -2969,8 +2969,11 @@ export class ChannelReader {
     const target = this.senderNoticeTarget(msg)
     if (!target) return 'unsupported'
     // Slack sends the notice to the sender alone (ephemeral), so it is limited per
-    // sender. Teams and Telegram post it into the conversation, so one post per
-    // conversation per minute serves every sender there.
+    // sender. Teams and Telegram post it where others can read it, so it is limited
+    // per Teams channel or chat and per Telegram chat. All threads of a Teams channel
+    // share that limit, and the notice goes to the thread of the first message: a
+    // sender in another thread gets none within the minute. All topics of a Telegram
+    // forum share it too, and the notice is posted outside the sender's topic.
     const key =
       msg.channelType === 'slack'
         ? `${target.scope}:${target.userId}:${target.conversationId}`

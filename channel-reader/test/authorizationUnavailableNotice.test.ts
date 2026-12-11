@@ -242,7 +242,8 @@ describe('authorization-unavailable notice', () => {
   })
 
   // T3: the Slack notice is ephemeral, so each sender gets one. Teams and
-  // Telegram post into the conversation, so one post serves every sender there.
+  // Telegram post it where others can read it, so senders in one conversation
+  // share one post per minute.
   it.each([
     ['slack', 2, ['attempted', 'attempted']],
     ['teams', 1, ['attempted', 'suppressed_recent']],
