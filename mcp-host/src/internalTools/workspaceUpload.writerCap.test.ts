@@ -13,12 +13,32 @@ const host = fs.mkdtempSync(join(tmpdir(), 'workspace-upload-cap-'))
 const root = join(host, 'users', 'caller-a')
 fs.mkdirSync(root, { recursive: true })
 
+/**
+ * The writer body limit the deploy gives gfs-controller pods, read from the
+ * manifest that sets it (host-context-controller passes it through).
+ */
+function deployedWriterBodyBytes(): number {
+  const manifest = fs.readFileSync(
+    join(__dirname, '../../../deploy/base/control-plane/host-context-controller.yaml'),
+    'utf8'
+  )
+  const match = /name: GFS_MAX_WRITE_BODY_BYTES\s*\n\s*value: "(\d+)"/.exec(manifest)
+  if (!match) throw new Error('GFS_MAX_WRITE_BODY_BYTES is not set in the deploy manifest')
+  return Number(match[1])
+}
+
 afterAll(() => {
   delete process.env.MCP_HOST_GFS_MAX_FILE_BYTES
   fs.rmSync(host, { recursive: true, force: true })
 })
 
 describe('the upload size cap', () => {
+  it('fits a whole file, as base64 with room for the rest of the body, in the deployed writer limit', async () => {
+    const { UPLOAD_MAX_BYTES } = await import('./workspaceUpload')
+    const base64Bytes = Math.ceil(UPLOAD_MAX_BYTES / 3) * 4
+    expect(base64Bytes + 64 * 1024).toBeLessThanOrEqual(deployedWriterBodyBytes())
+  })
+
   it('is the writer payload when the GFS file limit is larger', async () => {
     const { GFS_FILE_LIMITS } = await import('./gfsFilePolicy')
     const { UPLOAD_MAX_BYTES, readWorkspaceFileForUpload } = await import('./workspaceUpload')

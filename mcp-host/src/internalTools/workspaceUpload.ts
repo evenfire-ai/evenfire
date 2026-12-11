@@ -16,10 +16,15 @@ import { isLockedPath } from '../workspace/service'
 import { GFS_FILE_LIMITS } from './gfsFilePolicy'
 
 /**
- * The largest file the upload sends. The deployed writer accepts a JSON body
- * of 24 MiB (GFS_MAX_WRITE_BODY_BYTES); the bytes travel as base64 (4/3) and
- * 64 KiB is left for the rest of the body. A larger file would only be read
- * into memory to be refused with a 413.
+ * The largest file the upload sends. The bytes travel as base64 (4/3) in a
+ * JSON body, with 64 KiB left for the rest of it; a larger file would only be
+ * read into memory to be refused with a 413.
+ *
+ * The writer's body limit (GFS_MAX_WRITE_BODY_BYTES) is not visible from here.
+ * This assumes the 24 MiB the deploy sets on gfs-controller pods, not
+ * gfs-controller's own 16 MiB default: a writer left on that default refuses
+ * files above about 12 MiB with a 413, which the tool reports as
+ * limit_exceeded. Lowering the deployed value means lowering this too.
  */
 export const UPLOAD_MAX_BYTES = Math.floor(((24 * 1024 * 1024 - 64 * 1024) * 3) / 4)
 
