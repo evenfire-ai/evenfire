@@ -1,5 +1,8 @@
 import { dirname, join } from 'node:path'
-import { normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
+import {
+  isLocalOnlyProfileUiOrigin,
+  normalizeProfileUiOrigin,
+} from '@clerum/desktop-app-links'
 import { parseVerifierMaterial } from '@clerum/jwt-key-policy'
 import { readDevVerifierMaterial, resolveDevKeyStoreDir } from '@clerum/jwt-key-policy/dev-store'
 
@@ -49,14 +52,40 @@ function requiredOrDevDefault(name: string, devDefault: string): string {
   return required(name)
 }
 
-// No dev default and no startup failure: without a usable origin the desktop
-// keeps resolving profile-ui on its own, which is safer than publishing a
-// loopback guess. The raw value is never logged because it may carry
-// credentials or a private hostname.
-function desktopProfileUiBaseUrlFromEnv(): string | null {
+// When the operator has not set a Profile UI origin, publish the same-environment
+// rewrite of this server's own public REST host: `api.X` becomes `profile.X`.
+// That is the dev and prod hostname convention, and it is not a hostname copied
+// from another environment. Loopback and any other host stay null: publishing a
+// loopback guess would be wrong for every overlay that forgot to set the
+// variable, and a non-`api.` host has no mechanical Profile UI name. An invalid
+// explicit value stays null and is not replaced by the rewrite, so a typo is
+// visible. The raw value is never logged because it may carry credentials or a
+// private hostname.
+function profileUiOriginDerivedFromPublicRest(publicRestBaseUrl: string): string | null {
+  let url: URL
+  try {
+    url = new URL(publicRestBaseUrl)
+  } catch {
+    return null
+  }
+  if (url.protocol !== 'https:' || !url.hostname.startsWith('api.')) return null
+  url.username = ''
+  url.password = ''
+  url.pathname = ''
+  url.search = ''
+  url.hash = ''
+  url.hostname = `profile.${url.hostname.slice('api.'.length)}`
+  const origin = normalizeProfileUiOrigin(url.origin)
+  if (!origin || isLocalOnlyProfileUiOrigin(origin)) return null
+  return origin
+}
+
+function desktopProfileUiBaseUrlFromEnv(publicRestBaseUrl: string): string | null {
   const name = 'EXTERNAL_REST_API_DESKTOP_PROFILE_UI_BASE_URL'
   const raw = process.env[name]
-  if (raw === undefined || raw.trim() === '') return null
+  if (raw === undefined || raw.trim() === '') {
+    return profileUiOriginDerivedFromPublicRest(publicRestBaseUrl)
+  }
 
   const origin = normalizeProfileUiOrigin(raw)
   if (origin === null) {
@@ -183,6 +212,11 @@ function resolveSessionJwtPublicKey(): string {
   return required(envName)
 }
 
+const publicRestBaseUrl = requiredOrDevDefault(
+  'EXTERNAL_REST_API_PUBLIC_BASE_URL',
+  'http://127.0.0.1:8091'
+).replace(/\/+$/, '')
+
 export const config: Config = {
   port: Number(process.env.EXTERNAL_REST_API_PORT || 8091),
   jsonBodyLimit: process.env.EXTERNAL_REST_API_JSON_BODY_LIMIT || '150mb',
@@ -214,15 +248,12 @@ export const config: Config = {
     'EXTERNAL_REST_API_PROFILE_SESSION_COOKIE_TTL_SECONDS',
     60 * 60 * 24 * 30
   ),
-  publicBaseUrl: requiredOrDevDefault(
-    'EXTERNAL_REST_API_PUBLIC_BASE_URL',
-    'http://127.0.0.1:8091'
-  ).replace(/\/+$/, ''),
+  publicBaseUrl: publicRestBaseUrl,
   desktopRpcProxyBaseUrl: requiredOrDevDefault(
     'EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL',
     'http://127.0.0.1:8094'
   ).replace(/\/+$/, ''),
-  desktopProfileUiBaseUrl: desktopProfileUiBaseUrlFromEnv(),
+  desktopProfileUiBaseUrl: desktopProfileUiBaseUrlFromEnv(publicRestBaseUrl),
   desktopAppName: process.env.EXTERNAL_REST_API_DESKTOP_APP_NAME || 'Evenfire',
   desktopReleaseBaseUrl: (
     process.env.EXTERNAL_REST_API_DESKTOP_RELEASE_BASE_URL ||
