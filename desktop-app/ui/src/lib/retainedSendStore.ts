@@ -35,7 +35,7 @@ export interface RetainedSendSnapshot {
   agentRef: string
   chatId: string | null
   userMessageId: string
-  /** Draft-owner id of the blank composer that supplied the send; null for a saved chat. */
+  /** Composer the send was issued from: a draft-owner id or a workspace chat tab id; see FailedAgentSend. */
   workspaceTabId?: string | null
   /** Task id once known; never used to release the snapshot on its own. */
   taskId?: string

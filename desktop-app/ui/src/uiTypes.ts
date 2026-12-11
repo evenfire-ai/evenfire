@@ -182,10 +182,12 @@ export type FailedAgentSend = {
   agentRef?: string
   chatId?: string | null
   /**
-   * Draft-owner id of the blank composer that supplied the send, or null when the
-   * send came from a saved chat. The name is historical: the value is the
-   * composer draft owner (a workspace tab's `draftOwnerId`), not a tab id. It is
-   * held in memory with the retained failure only; nothing is persisted.
+   * The composer the send was issued from, as the sender supplied it: the blank
+   * (or still attachment-live promoted) composer's draft-owner id, otherwise the
+   * workspace chat tab id of an ordinary saved-chat composer; null when neither
+   * was supplied. Only the draft-owner case matches a saved binding, so a tab id
+   * is inert for handoff handling. Held in memory with the failure; nothing is
+   * persisted.
    */
   workspaceTabId?: string | null
   userMessageId?: string
