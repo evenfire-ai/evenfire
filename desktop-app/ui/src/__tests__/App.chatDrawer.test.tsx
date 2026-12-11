@@ -194,7 +194,7 @@ vi.mock('@pages/ChatPage', async () => {
   return {
     ChatPage: () => {
       const activateChatLink = useChatLinkActivation()
-      const { activeChatId, composerFocusRequestId, workspaceChatTabId } =
+      const { activeChatId, composerFocusRequestId, workspaceChatTabId, composerDraftOwnerId } =
         useChatComposerStateContext()
       const { selectedAgent } = useNavigationContext()
       const semantic = useChatThreadStateContext()
@@ -202,7 +202,7 @@ vi.mock('@pages/ChatPage', async () => {
       const [draft, setDraft, ownerConflictTabId] = useComposerDraft(
         activeChatId,
         selectedAgent ?? undefined,
-        workspaceChatTabId
+        composerDraftOwnerId ?? workspaceChatTabId
       )
       return (
         <div
@@ -413,16 +413,29 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     selectedTeam: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
     clearAppsPicker,
     activateWorkspaceChatTab: noop,
+    navigationIntentSequence: 0,
+    isNavigationIntentCurrent: vi.fn(sequence => sequence === controller.navigationIntentSequence),
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     beginUserNavigationIntent: vi.fn(),
     openFilesSection,
     openPreviewSection,
     lastActiveChatTabId: null,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
@@ -772,6 +785,7 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
       const toasts = useToastController()
       Object.assign(controller, {
         beginUserNavigationIntent: navigation.beginUserNavigationIntent,
+        navigationIntentSequence: navigation.navigationIntentSequence,
         isNavigationIntentCurrent: navigation.isNavigationIntentCurrent,
         pushToast: toasts.pushToast,
         dismissToast: toasts.dismissToast,
@@ -911,7 +925,11 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     const destinationTabId = composer.getAttribute('data-workspace-chat-tab-id')
     expect(destinationTabId).toBeTruthy()
     await waitFor(() => expect(composer.getAttribute('data-composer-draft')).toBe(folder.gfsUri))
-    expect(getComposerDraft(null, 'agent-a', destinationTabId!)).toBe(folder.gfsUri)
+    const destination = currentController.workspaceTabs.tabs.find(
+      tab => tab.id === destinationTabId
+    )
+    expect(destination?.draftOwnerId).toBeTruthy()
+    expect(getComposerDraft(null, 'agent-a', destination!.draftOwnerId)).toBe(folder.gfsUri)
     expect(getComposerDraft(null, 'agent-a')).toBe('')
   })
 
@@ -2350,6 +2368,37 @@ describe('App chat drawer — universal availability (mini-spec 04a)', () => {
   })
 
   // R2: available on app/files/settings, never on chat.
+  it('does not select a same-ID successor from a stale drawer option', () => {
+    currentController.workspaceTabs = openFilesTab(
+      createWorkspaceTabsState('chat-tab-1', 'alpha'),
+      {
+        id: 'files-root',
+        path: null,
+      }
+    )
+    currentController.activeChatId = null
+    renderApp(<App />)
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    fireEvent.click(screen.getByRole('button', { name: 'Open chats' }))
+    const oldOption = screen.getByRole('option', { name: 'New chat' })
+    const original = currentController.workspaceTabs.tabs.find(tab => tab.id === 'chat-tab-1')!
+    const successor = createWorkspaceTabsState('chat-tab-1', 'beta').tabs[0]!
+    expect(successor.draftOwnerId).not.toBe(original.draftOwnerId)
+    vi.mocked(currentController.handleSelectChatAgent).mockClear()
+    act(() => {
+      currentController.setWorkspaceTabs(state => ({
+        ...state,
+        tabs: state.tabs.map(tab => (tab.id === original.id ? successor : tab)),
+      }))
+      fireEvent.click(oldOption)
+    })
+    expect(currentController.workspaceTabs.activeTabId).toBe('files-root')
+    expect(currentController.handleSelectChatAgent).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Open chats' }))
+    fireEvent.click(screen.getByRole('option', { name: 'New chat' }))
+    expect(currentController.handleSelectChatAgent).toHaveBeenCalledOnce()
+  })
+
   it('makes the drawer available on non-chat tabs and hides it on chat tabs (R2)', () => {
     renderApp(<App />)
     expect(appHeaderHarness.props?.drawerAvailable).toBe(false) // chat tab
