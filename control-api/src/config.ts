@@ -1365,8 +1365,10 @@ export const config: Config = {
   hostWakeCoalesceWindowMs: Number(process.env.CONTROL_API_HOST_WAKE_COALESCE_WINDOW_MS || 2000),
   // Per Host, after the JWT. Ingest batches follow the Host's own activity, so
   // the budget only stops a runaway publisher. Rebuild pages share a separate
-  // budget sized so the largest snapshot the service accepts (10 000 pages)
-  // still fits in the Host's 15 min rebuild hold; the polls count there too.
+  // budget sized so a first attempt of the largest snapshot the service accepts
+  // (10 000 pages) still fits in the Host's 15 min rebuild hold; the hold counts
+  // from the first start, so a retried attempt of that size may not. The polls
+  // count in this budget too.
   sessionCatalogIngestRlPerMin: positiveIntegerFromEnv(
     'CONTROL_API_SESSION_CATALOG_INGEST_RL_PER_MIN',
     600
