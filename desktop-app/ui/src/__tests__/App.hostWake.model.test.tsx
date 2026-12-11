@@ -3,7 +3,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import fc from 'fast-check'
 import type { AsyncCommand, Scheduler } from 'fast-check'
-import { CATALOG_HEAD_COOLDOWN_MS } from '@constants/sessionCatalog'
+import { CATALOG_HEAD_COOLDOWN_MS, CATALOG_LAG_GRACE_MS } from '@constants/sessionCatalog'
 import { serverSessionMessages } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import {
   ipcHostWaking,
@@ -757,6 +757,32 @@ const releaseCatalog = command(
   }
 )
 
+/**
+ * The window regains focus once the opening has been quiet for longer than the
+ * catalog's lag grace, so the head that `focus` asks for is issued past it and
+ * its rows reach the session state machine.
+ */
+const focusPastLagGrace = command(
+  'FocusPastLagGrace',
+  () => true,
+  async (_m, real) => {
+    await releaseAll(real)
+    await advance(real, CATALOG_LAG_GRACE_MS + 1_000)
+    await releaseAll(real)
+    const heads = real.bridge.catalog.listSessions.mock.calls.length
+    act(() => {
+      window.dispatchEvent(new Event('focus'))
+    })
+    await settle(2)
+    // A focus inside the head cooldown would ask nothing and test nothing.
+    expect(
+      real.bridge.catalog.listSessions.mock.calls.length,
+      'focus asked the catalog for no head'
+    ).toBeGreaterThan(heads)
+    await releaseAll(real)
+  }
+)
+
 /** Answers arrive on their own, between gestures, in the scheduler's order. */
 const releaseAnswers = (count: number) =>
   command(
@@ -937,6 +963,23 @@ describe('host wake — reference model', () => {
           holdCatalog,
           openChat(0, 'rest'),
           releaseCatalog,
+        ])
+      }),
+      { numRuns: 3 }
+    )
+  }, 300_000)
+
+  // The same asleep host as above, with the catalog head landing past the lag
+  // grace: there its idle row does replace the opening's `offline`, so Retry
+  // stays on screen only if the opening spent its availability wake and the
+  // wake banner, not the session state machine, carries it.
+  it('a catalog head past the lag grace does not leave an asleep host without Retry', async () => {
+    await fc.assert(
+      fc.asyncProperty(fc.scheduler(), async scheduler => {
+        await runCommands(scheduler, { [A]: true, [B]: false } as Record<Agent, boolean>, [
+          setMode(A, 'cr-active'),
+          openChat(0, 'rest'),
+          focusPastLagGrace,
         ])
       }),
       { numRuns: 3 }
