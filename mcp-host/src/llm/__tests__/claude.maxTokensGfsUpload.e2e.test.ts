@@ -132,7 +132,11 @@ const message = {
   hostRef: 'h',
 } as IncomingMessage
 
-/** The native registry a chat task with the Host GFS store builds for `message`. */
+/**
+ * The native registry built with a chat task's arguments for `message`, with
+ * the Host GFS store. taskExecutor.gfsUpload.test.ts checks that TaskExecutor
+ * itself builds the upload tools the same way.
+ */
 function chatRegistry(): { registry: NativeToolRegistry; root: string } {
   process.env[ACCESS_ENV] = encodedClaims(['gfs.read', 'gfs.write'])
   const binding = resolveCallerRootBinding(new ScopedWorkspaceProvider(hostBase), message)

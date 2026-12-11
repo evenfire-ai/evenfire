@@ -99,7 +99,12 @@ interface Build {
   secrets?: boolean
 }
 
-/** The registry as TaskExecutor builds it for `sourceMessage`. */
+/**
+ * The registry built with TaskExecutor's arguments for `sourceMessage`, by
+ * hand so each input can vary alone. taskExecutor.gfsUpload.test.ts checks
+ * the channel, cron and sender-less offers on the registry TaskExecutor
+ * itself builds.
+ */
 function registryFor({
   sourceMessage,
   scopes = ['gfs.write'],
