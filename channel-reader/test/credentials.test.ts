@@ -93,7 +93,7 @@ describe('CredentialsResolver', () => {
 
   it('throws a typed error on 403', async () => {
     const shapes = [
-      // What @kubernetes/client-node rejects with.
+      // The error class @kubernetes/client-node rejects with.
       new ApiException(403, 'Forbidden', '{"kind":"Status","code":403}', {}),
       // The other shape getErrorCode accepts.
       Object.assign(new Error('forbidden'), { response: { statusCode: 403 } }),
