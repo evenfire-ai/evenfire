@@ -1071,6 +1071,8 @@ export function createServer(cfg = config): http.Server {
             )
           } catch (err) {
             log.error('slack enrollment handoff crashed', {
+              targetId: slackTarget.targetId,
+              providerChannelId: enrollment.providerChannelId,
               error: err instanceof Error ? err.name : 'unknown_error',
             })
             writeJson(res, 200, { ok: true })
@@ -1128,6 +1130,8 @@ export function createServer(cfg = config): http.Server {
             )
           } catch (err) {
             log.error('slack message handoff crashed', {
+              targetId: slackTarget.targetId,
+              providerEventId: message.providerEventId,
               error: err instanceof Error ? err.name : 'unknown_error',
             })
             writeJson(res, 200, { ok: true })
