@@ -128,6 +128,39 @@ describe('useAppController: a send the server rejects', () => {
     expect(app.result.current.failedAgentSend).toBeNull()
   })
 
+  it('keeps the originating owner on a rejected send of the visible chat so Discard ends its handoff', async () => {
+    const { app, clerum } = await boot()
+    const blank = activeWorkspaceTab(app.result.current.workspaceTabs)
+    if (blank?.kind !== 'chat' || blank.chat?.chatId !== null || !blank.draftOwnerId) {
+      throw new Error('The test needs an owned blank composer')
+    }
+    const ownerId = blank.draftOwnerId
+    const { post, pendingSend } = await sendHeldAtPost(app, clerum, 'first message')
+    await waitFor(() => expect(app.result.current.activeChatId).not.toBeNull())
+    const chatId = app.result.current.activeChatId as string
+    // A newer draft in the promoted chat keeps the rejected payload out of the composer.
+    act(() => {
+      expect(setComposerDraft(chatId, 'a newer draft', AGENT)).toBe(true)
+    })
+
+    post.reject(await ipcGenericForbidden('rpc:invokeHostMessage'))
+    await act(async () => pendingSend)
+
+    await waitFor(() =>
+      expect(app.result.current.failedAgentSend).toMatchObject({
+        content: 'first message',
+        chatId,
+        workspaceTabId: ownerId,
+      })
+    )
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(true)
+
+    act(() => app.result.current.handleDiscardFailedAgentSend())
+
+    expect(isComposerDraftOwnerHandoffActive(ownerId)).toBe(false)
+    expect(app.result.current.failedAgentSend).toBeNull()
+  })
+
   it('recovers a promoted failure through the originating handoff owner', async () => {
     const { app, clerum } = await boot()
     const blank = activeWorkspaceTab(app.result.current.workspaceTabs)

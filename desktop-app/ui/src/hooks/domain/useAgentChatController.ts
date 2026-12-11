@@ -4023,6 +4023,29 @@ export function useAgentChatController({
       setFailedAgentSend(null)
       setAgentSending(true)
 
+      // Retains an undelivered send's failure in the store, and publishes it to the
+      // failed-send slot only while the send's own chat is the visible one. The
+      // slot carries the visible chat's banner state (and the owner Discard and
+      // Recover need), so a background chat's rejection must not replace it.
+      const retainUndeliveredFailure = (detail: string, kind: FailedAgentSend['kind']) => {
+        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+        if (!sendChatIsVisible()) return
+        setFailedAgentSend({
+          content: trimmedContent,
+          attachments: effectiveAttachments,
+          files: effectiveFiles,
+          references: effectiveReferences,
+          message: detail,
+          kind,
+          timestamp: Date.now(),
+          agentRef: sendAgent,
+          chatId: sendChatId,
+          workspaceTabId: originWorkspaceTabId ?? null,
+          userMessageId,
+          model: requestModelForRetention,
+        })
+      }
+
       // Ends a send the server never accepted, all or nothing: the payload goes
       // back to the composer when the draft of the send's chat is free and the
       // composer can take its attachments, and the retained snapshot is
@@ -4070,7 +4093,7 @@ export function useAgentChatController({
                   payload.content
                 ))
             ) {
-              failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+              retainUndeliveredFailure(detail, kind)
               return
             }
             keepAttachmentHandoff = Boolean(originWorkspaceTabId && movedBlankDraft)
@@ -4096,10 +4119,7 @@ export function useAgentChatController({
               JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
               hasPendingComposerAttachments(composerAttachmentOwnerKey)))
         )
-        // Store-only: this send may belong to a chat that is not the visible one,
-        // so it must not take over the failed-send slot that the visible chat's
-        // banner uses. The retained snapshot shows it when its chat is opened.
-        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+        retainUndeliveredFailure(detail, kind)
       }
       // Ends this send's activity entry and closes the agent's activity stream
       // when no other send or task of the agent uses it.
