@@ -134,6 +134,22 @@ export const CHANNEL_LABELS: Readonly<Record<(typeof CHANNEL_ORDER)[number], str
   email: 'Email',
 }
 
+/**
+ * The channel rows read the agent's approval settings for each channel type,
+ * not the channels connected to it: a type with no entry still reads as on,
+ * as mcp-host reads it.
+ */
+export const CHANNEL_SETTINGS_NOTE =
+  'Settings for each channel type, whether or not this agent has that channel connected.'
+
+/** Under the policy: what a channel row's value means. */
+export const CHANNEL_APPROVAL_ROWS_NOTE = `${CHANNEL_SETTINGS_NOTE} Allowed: people in that channel can approve tool calls.`
+
+/** A channel's `enabled`: whether its users can approve. */
+export function approvalsAllowedText(enabled: boolean): string {
+  return enabled ? 'allowed' : 'blocked'
+}
+
 export function onOff(value: boolean): string {
   return value ? 'on' : 'off'
 }
@@ -153,7 +169,7 @@ export const APPROVERS_LABEL = 'Approvers'
  * On an inheriting agent, the row that stands for every channel's `enabled`,
  * which the channel rows show as on or off.
  */
-export const CHANNELS_ENABLED_LABEL = 'Channels on or off'
+export const CHANNELS_ENABLED_LABEL = 'Channels that can approve'
 export const NO_APPROVERS_TEXT = 'No approvers listed'
 /** An email approver is matched on the From address. */
 export const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'

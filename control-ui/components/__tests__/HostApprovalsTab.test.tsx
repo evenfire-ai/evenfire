@@ -1115,6 +1115,9 @@ describe('HostApprovalsTab', () => {
       expect(rowValue('Channels that may run above Manual')).toBe(
         'Desktop always · Telegram off · Slack on · Teams on · Email on'
       )
+      expect(rowNotes('Channels that may run above Manual')).toEqual([
+        'Settings for each channel type, whether or not this agent has that channel connected.',
+      ])
       tab.unmount()
 
       const defaults = tabFake({})
@@ -1143,11 +1146,14 @@ describe('HostApprovalsTab', () => {
         })
       ).toBeInTheDocument()
       expect(rowValue('Policy')).toBe('Listed approvers only')
-      expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['on', ['123456789']])
-      expect([rowValue('Slack'), rowNotes('Slack')]).toEqual(['on', ['No approvers listed']])
-      expect([rowValue('Teams'), rowNotes('Teams')]).toEqual(['on', ['No approvers listed']])
+      expect(rowNotes('Policy')).toEqual([
+        'Settings for each channel type, whether or not this agent has that channel connected. Allowed: people in that channel can approve tool calls.',
+      ])
+      expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['allowed', ['123456789']])
+      expect([rowValue('Slack'), rowNotes('Slack')]).toEqual(['allowed', ['No approvers listed']])
+      expect([rowValue('Teams'), rowNotes('Teams')]).toEqual(['allowed', ['No approvers listed']])
       expect([rowValue('Email'), rowNotes('Email')]).toEqual([
-        'off',
+        'blocked',
         ['ana@example.com', EMAIL_APPROVER_NOTE],
       ])
       tab.unmount()
@@ -1175,7 +1181,7 @@ describe('HostApprovalsTab', () => {
       // Spec §6.6: policy, approvers and `enabled`, each named (review R45(9b)).
       expect(rowValue('Policy')).toBe(CLUSTER_DEFAULT)
       expect(rowValue('Approvers')).toBe(CLUSTER_DEFAULT)
-      expect(rowValue('Channels on or off')).toBe(CLUSTER_DEFAULT)
+      expect(rowValue('Channels that can approve')).toBe(CLUSTER_DEFAULT)
       expect(readRow('Telegram'), 'no channel rows of its own').toBeNull()
       tab.unmount()
     })

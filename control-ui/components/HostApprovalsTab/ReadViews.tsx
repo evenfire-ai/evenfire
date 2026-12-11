@@ -15,8 +15,10 @@ import {
   CEILING_NOT_SET_NOTE,
   CEILING_NOT_SET_TEXT,
   CHANNELS_ENABLED_LABEL,
+  CHANNEL_APPROVAL_ROWS_NOTE,
   CHANNEL_LABELS,
   CHANNEL_ORDER,
+  CHANNEL_SETTINGS_NOTE,
   CHANNEL_SWITCHES_LABEL,
   CLUSTER_DEFAULT_SKIP_TEXT,
   DESKTOP_SWITCH_TEXT,
@@ -31,6 +33,7 @@ import {
   NO_SKIP_TEXT,
   POLICY_LABEL,
   WHO_CAN_RAISE_TITLE,
+  approvalsAllowedText,
   manualDescription,
   neverAskSummary,
   onOff,
@@ -194,7 +197,11 @@ export function ApprovalModesView({ host, headingRef, ceilingBlock }: ApprovalMo
             value={judgeText(host, approval.shellClassifierModel)}
           />
         ) : null}
-        <ReadRow label={CHANNEL_SWITCHES_LABEL} value={channelSwitchesText(approval.channels)} />
+        <ReadRow
+          label={CHANNEL_SWITCHES_LABEL}
+          notes={[CHANNEL_SETTINGS_NOTE]}
+          value={channelSwitchesText(approval.channels)}
+        />
       </dl>
     </section>
   )
@@ -224,7 +231,11 @@ export function WhoCanRaiseView({ host }: ReadViewProps) {
           </>
         ) : (
           <>
-            <ReadRow label={POLICY_LABEL} value={policyText(approval.policy)} />
+            <ReadRow
+              label={POLICY_LABEL}
+              notes={[CHANNEL_APPROVAL_ROWS_NOTE]}
+              value={policyText(approval.policy)}
+            />
             {CHANNEL_ORDER.map(type => {
               const { approvers, enabled } = approval.channels[type]
               const notes = [approvers.join(', ') || NO_APPROVERS_TEXT]
@@ -234,7 +245,7 @@ export function WhoCanRaiseView({ host }: ReadViewProps) {
                   key={type}
                   label={CHANNEL_LABELS[type]}
                   notes={notes}
-                  value={onOff(enabled)}
+                  value={approvalsAllowedText(enabled)}
                 />
               )
             })}
