@@ -443,6 +443,11 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   - If you already deleted the retired shared channel-reader RBAC objects,
     re-apply them before you roll HCC back (see **Retired shared
     channel-reader RBAC** below).
+  - After HCC rolls back, ignore the `SecretResolved` condition on
+    CommunicationChannels. An earlier HCC does not write it, so the last value
+    stays: a channel can still read `SecretFound`, and Control UI can still show
+    **Credentials ready**, after its Secret is gone. HCC of this release
+    corrects the conditions when it runs again.
   - Roll HCC back to its previous Deployment revision, which restores image,
     env and labels together:
     `kubectl --context "$KCTX" -n control-plane rollout undo deployment/host-context-controller --to-revision=<n>`.
