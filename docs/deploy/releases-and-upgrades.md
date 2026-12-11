@@ -699,8 +699,8 @@ Before you roll the new HCC image:
 1. Apply the CRDs (`kubectl apply -f ./charts/clerum-crds/crds/`). The
    CommunicationChannel CRD now declares `status.conditions`.
 2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
-   gains `get`, `list`, `create`, `update` and `delete` on `serviceaccounts`,
-   `roles` and `rolebindings`, and `get` and `patch` on
+   gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
+   `rolebindings`, `update` on `roles` and `rolebindings`, and `get` and `patch` on
    `communicationchannels/status`. If your CD identity may not patch Roles,
    re-run `deploy/scripts/bootstrap-rbac.sh`, or the RBAC sync step of your
    deployment pipeline.

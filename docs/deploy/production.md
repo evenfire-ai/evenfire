@@ -375,9 +375,10 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
        ```
 
     2. Apply the HCC channels Role (`host-context-controller-channels-runtime`
-       in `deploy/base/channels/rbac.yaml`). It gains `get`, `list`, `create`,
-       `update` and `delete` on `serviceaccounts`, `roles` and `rolebindings`,
-       and `get` and `patch` on `communicationchannels/status`. Run
+       in `deploy/base/channels/rbac.yaml`). It gains `get`, `list`, `create`
+       and `delete` on `serviceaccounts`, `roles` and `rolebindings`, `update`
+       on `roles` and `rolebindings`, and `get` and `patch` on
+       `communicationchannels/status`. Run
        `deploy/scripts/bootstrap-rbac.sh` as above. Check with:
 
        ```bash

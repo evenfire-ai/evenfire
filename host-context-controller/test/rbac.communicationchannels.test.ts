@@ -72,13 +72,13 @@ function rulesFor(rules: PolicyRule[], apiGroup: string, resource: string): Poli
 }
 
 describe('host-context-controller-channels-runtime Role manages per-Host reader RBAC', () => {
-  it('grants exactly get/list/create/update/delete on serviceaccounts, roles and rolebindings', () => {
+  it('grants get/list/create/delete on the three kinds and update on roles and rolebindings only', () => {
     const role = loadChannelsRuntimeRole()
-    const expected = ['create', 'delete', 'get', 'list', 'update']
-    for (const [apiGroup, resource] of [
-      ['', 'serviceaccounts'],
-      ['rbac.authorization.k8s.io', 'roles'],
-      ['rbac.authorization.k8s.io', 'rolebindings'],
+    for (const [apiGroup, resource, expected] of [
+      // HCC never updates a ServiceAccount, so it holds no `update` on them.
+      ['', 'serviceaccounts', ['create', 'delete', 'get', 'list']],
+      ['rbac.authorization.k8s.io', 'roles', ['create', 'delete', 'get', 'list', 'update']],
+      ['rbac.authorization.k8s.io', 'rolebindings', ['create', 'delete', 'get', 'list', 'update']],
     ] as const) {
       const matching = rulesFor(role.rules, apiGroup, resource)
       // One rule per resource, so a second rule cannot widen the verbs unseen.

@@ -545,9 +545,10 @@ and by the periodic `fullReconcile`, not by such an event.
 **RBAC:** HCC's `host-context-controller-channels-runtime` Role grants
 `get/list/watch` on `communicationchannels.clerum.io` and `get/patch` on
 `communicationchannels/status` in the `channels` namespace, and
-`get/list/create/update/delete` on `serviceaccounts`, `roles` and
-`rolebindings` there. HCC uses the last three to give each Host's
-channel-reader its own identity: a ServiceAccount, Role and RoleBinding named
+`get/list/create/delete` on `serviceaccounts` and
+`get/list/create/update/delete` on `roles` and `rolebindings` there. HCC uses
+the last three to give each Host's channel-reader its own identity: a
+ServiceAccount, Role and RoleBinding named
 `channel-reader-<host>`, created on reconcile, rewritten when the granted Secret
 names change, and deleted on Host removal and by the orphan sweep. That Role
 grants `list/watch` on CommunicationChannels and `get` on only the own
