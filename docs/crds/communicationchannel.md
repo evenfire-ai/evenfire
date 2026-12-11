@@ -209,8 +209,10 @@ The stored condition stays as it is while HCC has not synced its list of
 CommunicationChannels. It also stays when a Host reconcile ends before the
 channel-reader step, for example because the Host's own Secret is missing, and,
 for a channel that names its own Secret, when the reconcile fails to read the
-credentials Secrets or to apply the channel-reader Deployment. HCC does not
-write to a channel whose Host does not exist.
+credentials Secrets or to apply the channel-reader Deployment. While the Host
+has no channel-reader Deployment, a change to a credentials Secret writes
+nothing; the next Host reconcile that reaches the channel-reader step writes the
+condition. HCC does not write to a channel whose Host does not exist.
 
 ## Additional Printer Columns
 

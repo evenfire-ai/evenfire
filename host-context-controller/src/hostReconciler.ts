@@ -3882,9 +3882,12 @@ export class HostReconciler {
    * are no-ops at the K8s layer.
    *
    * Strategic-merge-patch preserves any other annotations on the pod
-   * template. 404 on the Deployment is benign (no per-Host pod for that
-   * host yet — McpServerWatcher's fullReconcile will create one when the
-   * Host CRD is present).
+   * template.
+   *
+   * A Host without a channel-reader Deployment has no pod to roll: the turn
+   * ends there, before it writes reader RBAC, conditions or the gauge. The
+   * next Host reconcile that reaches its channel-reader step creates the
+   * Deployment and writes them.
    */
   async patchChannelReaderRevisionAnnotation(hostName: string): Promise<void> {
     const capturedAuthority = this.captureHostMutationAuthority()
@@ -3913,6 +3916,18 @@ export class HostReconciler {
             'CommunicationChannel inventory not authoritative; skipping channel-reader revision patch',
             { deployment: depName }
           )
+          return
+        }
+        try {
+          await this.appsApi.readNamespacedDeployment({
+            name: depName,
+            namespace: config.channelsNamespace,
+          })
+        } catch (err) {
+          if (getErrorCode(err) !== 404) throw err
+          log.info('No channel-reader Deployment; skipping revision patch', {
+            deployment: depName,
+          })
           return
         }
         try {

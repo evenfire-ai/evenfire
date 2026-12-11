@@ -901,7 +901,7 @@ describe('channel-reader revision patch path', () => {
     ).toHaveLength(1)
   })
 
-  it('a revision patch that answers 404 after reader RBAC resolves', async () => {
+  it('a revision patch without a Deployment ends before any write', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
     w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
@@ -909,14 +909,42 @@ describe('channel-reader revision patch path', () => {
     w.objects.delete(`Deployment/${READER}`)
     w.objects.delete(`Role/${READER}`)
     w.calls.length = 0
+    const infoLog = vi.spyOn(HostContextLogger.prototype, 'info')
 
     await expect(w.reconciler.patchChannelReaderRevisionAnnotation(H)).resolves.toBeUndefined()
 
-    expect(w.calls).toContain(`patch Deployment/${READER}`)
-    for (const kind of ['ServiceAccount', 'Role', 'RoleBinding']) {
-      expect(w.objects.has(`${kind}/${READER}`)).toBe(true)
-    }
-    expect(w.calls).toContain(`create Role/${READER}`)
+    expect(w.calls).toContain(`read Deployment/${READER}`)
+    expect(w.calls.filter(c => /^(create|replace|patch|delete) /.test(c))).toEqual([])
+    expect(w.objects.has(`Role/${READER}`)).toBe(false)
+    expect(
+      infoLog.mock.calls.filter(
+        ([message]) => message === 'No channel-reader Deployment; skipping revision patch'
+      )
+    ).toEqual([[expect.any(String), { deployment: READER }]])
+  })
+
+  it('a revision patch whose Deployment read fails is logged and writes nothing', async () => {
+    const w = createWorld()
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    w.calls.length = 0
+    errorLog.mockClear()
+    w.failNext(`read Deployment/${READER}`, apiError(500))
+
+    await expect(w.reconciler.patchChannelReaderRevisionAnnotation(H)).resolves.toBeUndefined()
+
+    expect(w.calls).toContain(`read Deployment/${READER}`)
+    expect(errorLog.mock.calls).toEqual([
+      [
+        'Failed to reconcile channel-reader credentials-revision',
+        { deployment: READER, err: expect.objectContaining({ code: 500 }) },
+      ],
+    ])
+    expect(
+      w.calls.filter(c => / (ServiceAccount|Role|RoleBinding)\//.test(c) || c.includes(' status '))
+    ).toEqual([])
+    expect(w.calls.filter(c => c.startsWith('patch Deployment/'))).toEqual([])
   })
 
   it('the revision patch path makes no RBAC call for an unadmitted Host', async () => {
@@ -1122,6 +1150,9 @@ describe('CommunicationChannel SecretResolved condition', () => {
   it('a revision patch turn alone marks the channels when reader RBAC fails', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
+    const deployment = (w.reconciler as any).buildChannelReaderDeployment(w.host, '', 1)
+    deployment.metadata.resourceVersion = '1'
+    w.objects.set(`Deployment/${READER}`, deployment)
     w.failNext(`create ServiceAccount/${READER}`, apiError(500))
 
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
@@ -1278,13 +1309,17 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(await gauge()).toBeUndefined()
     expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
 
-    // A later revision patch turn of a re-admitted Host sets the series again.
+    // A revision patch turn of a re-admitted Host finds no Deployment: the
+    // series stays gone until a Host reconcile creates one.
     w.reconciler.setResolveCurrentHost(() => w.host)
+    w.calls.length = 0
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
-    expect(await gauge()).toBe(1)
+    expect(w.calls).toContain(`read Deployment/${READER}`)
+    expect(await gauge()).toBeUndefined()
+    expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
   })
 
-  it('Host Secret missing removes reader RBAC and the revision patch recreates it', async () => {
+  it('Host Secret missing removes reader RBAC and the revision patch does not recreate it', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
     w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
@@ -1315,22 +1350,19 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(await gauge()).toBeUndefined()
     expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
 
-    // The revision patch turn grants the snapshot's names again; its
-    // Deployment patch answers 404 because the Deployment went with the bundle.
+    // The Deployment went with the bundle, so the revision patch turn has
+    // nothing to roll and grants, records and publishes nothing.
     w.calls.length = 0
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
 
-    expect(w.calls).toEqual(
-      expect.arrayContaining([
-        `create ServiceAccount/${READER}`,
-        `create Role/${READER}`,
-        `create RoleBinding/${READER}`,
-        `patch Deployment/${READER}`,
-      ])
-    )
-    expect(w.objects.has(`Deployment/${READER}`)).toBe(false)
-    expect(w.secretRule()?.resourceNames).toEqual([own('c1')])
-    expect(await gauge()).toBe(0)
+    expect(w.calls).toContain(`read Deployment/${READER}`)
+    expect(w.calls.filter(c => /^create (ServiceAccount|Role|RoleBinding)\//.test(c))).toEqual([])
+    expect(w.calls.filter(c => c.startsWith('patch Deployment/'))).toEqual([])
+    expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
+    for (const kind of ['ServiceAccount', 'Role', 'RoleBinding']) {
+      expect(w.objects.has(`${kind}/${READER}`)).toBe(false)
+    }
+    expect(await gauge()).toBeUndefined()
   })
 
   it('the orphan sweep clears the gauge', async () => {
@@ -1415,7 +1447,11 @@ describe('CommunicationChannel SecretResolved condition', () => {
       warnLog.mock.calls.filter(([message]) => String(message).includes(UNRESOLVED))
     ).toHaveLength(1)
 
-    // Revision patch path: the error goes to the existing catch and no status call is made.
+    // Revision patch path: the error goes to the existing catch and no status
+    // call is made. The failed reconcile created no Deployment, so seed one.
+    const deployment = (w.reconciler as any).buildChannelReaderDeployment(w.host, '', 2)
+    deployment.metadata.resourceVersion = '1'
+    w.objects.set(`Deployment/${READER}`, deployment)
     w.calls.length = 0
     w.customApi.getNamespacedCustomObjectStatus.mockClear()
     w.failNext('read Secret/cc-c1-credentials', apiError(503))
