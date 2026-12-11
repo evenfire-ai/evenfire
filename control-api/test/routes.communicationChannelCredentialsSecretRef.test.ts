@@ -180,6 +180,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
     expect(gatewayMock.createResource).not.toHaveBeenCalled()
     expect(res.body.error).toContain(OWN_REF_TEXT)
     expect(res.body.error).toContain(`names "${FOREIGN}"`)
+    expect(res.body.error).toContain(
+      'The channel reader is granted access to no other Secret. Set "spec.credentialsSecretRef" to '
+    )
   })
 
   it('POST with a foreign ref and an envelope', async () => {
