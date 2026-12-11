@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { ChannelReader, NoReadableChannelCredentialsError } from '../src/main'
+import { config } from '../src/config'
+import {
+  CHANNEL_RESYNC_INTERVAL_MS,
+  ChannelReader,
+  NoReadableChannelCredentialsError,
+} from '../src/main'
 import type { CommunicationChannelCRD } from '../src/types'
 import {
   type FakeAdapter,
@@ -11,6 +16,7 @@ import {
   loopDriver,
   makeResolver,
   makeRpc,
+  ownSecret,
   resetState,
   state,
   telegramChannel,
@@ -34,7 +40,9 @@ vi.mock('../src/channels', async () => (await import('./readerHarness')).fakeCha
  * events land inside the awaits of `start` and `restart`. Each pass is
  * replayed on a reference model from the view and the Secret answers that
  * pass read; the reader must agree with the model after every pass and at
- * rest.
+ * rest. The model also says at which loop iterations a pass runs: on the first
+ * one after a CC event or a failure, and after a doubling delay while a CC is
+ * denied.
  */
 
 let restoreConfig: () => void
@@ -48,6 +56,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.useRealTimers()
   state.schedule = undefined
   restoreConfig()
   vi.restoreAllMocks()
@@ -63,6 +72,7 @@ type ReaderPrivate = {
   adapterKeysByCommunicationChannel: Map<string, string>
   adapterKeysByRuntimeChannel: Map<string, string>
   startHandoffServer: () => Promise<void>
+  scheduleDeniedRetry: () => void
   drainConversationQueuesWithTimeout: (timeoutMs: number) => Promise<unknown>
 }
 
@@ -95,10 +105,13 @@ type Witness = {
   secretReads: number
   swaps: number
   denials: number
+  foreignDenials: number
   restChecks: number
   startRejections: number
   eventsInPass: number
   connectFailures: number
+  delayedCycles: number
+  deniedRetries: number
   busyWithSwap: number
   busyWithSkipOrThrow: number
 }
@@ -109,10 +122,13 @@ function newWitness(): Witness {
     secretReads: 0,
     swaps: 0,
     denials: 0,
+    foreignDenials: 0,
     restChecks: 0,
     startRejections: 0,
     eventsInPass: 0,
     connectFailures: 0,
+    delayedCycles: 0,
+    deniedRetries: 0,
     busyWithSwap: 0,
     busyWithSkipOrThrow: 0,
   }
@@ -120,6 +136,8 @@ function newWitness(): Witness {
 
 const key = (channel: CommunicationChannelCRD) => `${channel.namespace}/${channel.name}`
 const secretOf = (channel: CommunicationChannelCRD) => channel.spec.credentialsSecretRef?.name
+const namesForeignSecret = (channel: CommunicationChannelCRD) =>
+  Boolean(secretOf(channel)) && secretOf(channel) !== ownSecret(channel.name)
 const byName = (a: CommunicationChannelCRD, b: CommunicationChannelCRD) =>
   a.name.localeCompare(b.name, 'en')
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -143,10 +161,11 @@ function leftOrChanged(
 }
 
 /**
- * Reference model of one pass. The pass reads the Secret of each credentialed
- * CC of its view in order and stops at the first answer that is neither a
- * grant, a 403 nor a 404. A 403 excludes the CC, a 404 resolves to no
- * credentials. When every credentialed CC is denied, `start` fails and
+ * Reference model of one pass. The pass reads the Secret of each CC of its view
+ * that names its own, in order, and stops at the first answer that is neither a
+ * grant, a 403 nor a 404. A 403 denies the CC, a 404 resolves to no
+ * credentials. A CC that names another Secret is denied without a read. The
+ * denied CCs are excluded. When every credentialed CC is denied, `start` fails and
  * `restart` keeps the running set unless a running CC left the view or
  * changed its spec. A `restart` whose effective set equals the running set
  * after a completed swap keeps the adapters; otherwise the set is swapped and
@@ -161,11 +180,12 @@ function expectedPass(
   previous: { running: CommunicationChannelCRD[]; swapComplete: boolean }
 ): ExpectedPass {
   const credentialed = view.filter(channel => Boolean(secretOf(channel)))
-  expect(reads.length).toBeLessThanOrEqual(credentialed.length)
+  const reading = credentialed.filter(channel => !namesForeignSecret(channel))
+  expect(reads.length).toBeLessThanOrEqual(reading.length)
   const answers = new Map<string, SecretAnswer | undefined>()
   reads.forEach((read, index) => {
-    expect(read.secret).toBe(secretOf(credentialed[index]!))
-    answers.set(credentialed[index]!.name, read.answer)
+    expect(read.secret).toBe(secretOf(reading[index]!))
+    answers.set(reading[index]!.name, read.answer)
   })
   const kept = { running: previous.running, swapComplete: previous.swapComplete }
 
@@ -181,8 +201,10 @@ function expectedPass(
       failedSecret: reads[failedRead]!.secret,
     }
   }
-  expect(reads).toHaveLength(credentialed.length)
-  const denied = credentialed.filter(channel => answers.get(channel.name) === 403)
+  expect(reads).toHaveLength(reading.length)
+  const denied = credentialed.filter(
+    channel => namesForeignSecret(channel) || answers.get(channel.name) === 403
+  )
   const nothingResolvable = denied.length > 0 && denied.length === credentialed.length
   if (nothingResolvable && (kind === 'start' || !leftOrChanged(previous.running, view))) {
     expect(connects).toHaveLength(0)
@@ -234,6 +256,14 @@ class World {
   open: PassStart | undefined
   ref = { running: [] as CommunicationChannelCRD[], swapComplete: true }
   last: { outcome: Outcome; denied: string[]; fires: number } | undefined
+  /** When the loop may run the next pass, `firesAtEnd` being the CC events the last pass ended with. */
+  retry = { needed: false, delayMs: 0, notBefore: 0, firesAtEnd: 0 }
+  /** CC events so far when the open pass scheduled its denied retry. */
+  firesAtSchedule: number | undefined
+  /** Passes begun so far. */
+  passes = 0
+  /** The loop iteration in flight: what the model expects of it. */
+  iteration: { due: boolean; passes: number; fires: number } | undefined
   failures: unknown[] = []
   busyJobs = 0
   private nextId = 0
@@ -284,6 +314,11 @@ class World {
         state.events.push('drain:end')
       }
     }
+    const realSchedule = internal.scheduleDeniedRetry.bind(reader)
+    internal.scheduleDeniedRetry = () => {
+      realSchedule()
+      this.firesAtSchedule = state.fires
+    }
     const realShutdown = reader.shutdownAdapters.bind(reader)
     reader.shutdownAdapters = async () => {
       state.events.push('shutdown')
@@ -316,8 +351,50 @@ class World {
     ])
   }
 
+  /** Whether a loop iteration that starts at `now` runs a pass. */
+  private passDue(now: number): boolean {
+    if (state.fires > this.retry.firesAtEnd) return true
+    return this.retry.needed && now >= this.retry.notBefore
+  }
+
+  /**
+   * The retry the reader must schedule after a pass that began with
+   * `firesAtBegin` CC events. The wrapper of `restart` resumes some microtasks
+   * after the reader scheduled its retry; an event that lands between the two
+   * comes after the pass, so it starts the delay over.
+   */
+  private scheduleRetry(expected: ExpectedPass, threw: boolean, firesAtBegin: number): void {
+    const firesAtEnd = this.firesAtSchedule ?? state.fires
+    const eventInPass = firesAtEnd > firesAtBegin
+    const eventSinceLastPass = firesAtBegin > this.retry.firesAtEnd
+    let delayMs = eventInPass || eventSinceLastPass ? 0 : this.retry.delayMs
+    let notBefore = 0
+    const denialOnly = threw ? expected.outcome === 'none-readable' : expected.denied.length > 0
+    if (denialOnly) {
+      delayMs = Math.min(
+        delayMs === 0 ? config.pollIntervalSeconds * 1000 : 2 * delayMs,
+        CHANNEL_RESYNC_INTERVAL_MS
+      )
+      notBefore = Date.now() + delayMs
+    }
+    this.retry = {
+      needed: threw || denialOnly || eventInPass,
+      delayMs,
+      notBefore,
+      firesAtEnd,
+    }
+  }
+
   private beginPass(kind: PassStart['kind']): void {
     const internal = this.priv()
+    this.passes += 1
+    this.firesAtSchedule = undefined
+    if (kind === 'restart') {
+      if (!this.passDue(Date.now())) this.failures.push(new Error('a pass ran before it was due'))
+      if (state.fires === this.retry.firesAtEnd && this.retry.notBefore > 0) {
+        this.witness.deniedRetries += 1
+      }
+    }
     this.open = {
       kind,
       readIndex: state.readLog.length,
@@ -355,6 +432,7 @@ class World {
     const expected = expectedPass(pass.kind, view!, reads, connects, this.ref)
     this.witness.secretReads += reads.length
     if (expected.denied.length > 0) this.witness.denials += 1
+    if (expected.denied.some(namesForeignSecret)) this.witness.foreignDenials += 1
     if (state.fires > pass.fires) this.witness.eventsInPass += 1
     if (expected.outcome === 'connect-failed') this.witness.connectFailures += 1
 
@@ -476,6 +554,7 @@ class World {
       }
     }
 
+    this.scheduleRetry(expected, threw, pass.fires)
     this.last = {
       outcome: expected.outcome,
       denied: expected.denied.map(channel => channel.name),
@@ -510,6 +589,17 @@ class World {
     if (!this.drainModel) expect(this.scheduler.count()).toBe(0)
   }
 
+  /** The last loop iteration ran a pass exactly when the model said one was due. */
+  private checkIteration(): void {
+    const iteration = this.iteration
+    this.iteration = undefined
+    if (!iteration) return
+    const ran = this.passes - iteration.passes
+    if (iteration.due) expect(ran, 'a due pass ran').toBe(1)
+    // A CC event that lands before the iteration reads the flag makes a pass due.
+    else if (state.fires === iteration.fires) expect(ran, 'no pass ran early').toBe(0)
+  }
+
   begin(): void {
     this.pending = this.loop.start().catch(error => {
       if (!this.ended) this.failures.push(error)
@@ -523,6 +613,7 @@ class World {
       this.pending = undefined
     }
     this.throwFailures()
+    this.checkIteration()
     this.checkAtRest()
   }
 
@@ -530,6 +621,9 @@ class World {
     await this.settle()
     if (this.ended) return
     const target = this.loop.sleeps + 1
+    const due = this.passDue(Date.now() + config.pollIntervalSeconds * 1000)
+    if (!due && this.retry.needed) this.witness.delayedCycles += 1
+    this.iteration = { due, passes: this.passes, fires: state.fires }
     this.loop.release()
     this.pending = this.loop.untilSleep(target).catch(error => {
       this.failures.push(error)
@@ -564,9 +658,10 @@ class World {
 
   newChannel(credentialed: boolean, answer: SecretAnswer): CommunicationChannelCRD {
     this.nextId += 1
-    const secret = credentialed ? `s${this.nextId}` : undefined
+    const name = `cc${this.nextId}`
+    const secret = credentialed ? ownSecret(name) : undefined
     if (secret) state.secrets.set(secret, answer)
-    return telegramChannel(`cc${this.nextId}`, secret)
+    return telegramChannel(name, secret)
   }
 
   pickChannel(pick: number): CommunicationChannelCRD | undefined {
@@ -596,9 +691,10 @@ class World {
     return next
   }
 
+  /** Points a CC at a foreign Secret, or back at its own when it already names a foreign one. */
   rename(target: CommunicationChannelCRD, answer: SecretAnswer): CommunicationChannelCRD {
     this.nextEdit += 1
-    const secret = `${secretOf(target) ?? target.name}r${this.nextEdit}`
+    const secret = namesForeignSecret(target) ? ownSecret(target.name) : `foreign-r${this.nextEdit}`
     state.secrets.set(secret, answer)
     const next = clone(target)
     next.spec.credentialsSecretRef = { name: secret }
@@ -787,10 +883,13 @@ describe('reader credential denial model', () => {
     expect(witness.secretReads).toBeGreaterThan(0)
     expect(witness.swaps).toBeGreaterThan(0)
     expect(witness.denials).toBeGreaterThan(0)
+    expect(witness.foreignDenials).toBeGreaterThan(0)
     expect(witness.restChecks).toBeGreaterThan(0)
     expect(witness.startRejections).toBeGreaterThan(0)
     expect(witness.eventsInPass).toBeGreaterThan(0)
     expect(witness.connectFailures).toBeGreaterThan(0)
+    expect(witness.delayedCycles).toBeGreaterThan(0)
+    expect(witness.deniedRetries).toBeGreaterThan(0)
   }, 120_000)
 
   it('the drain guards only a teardown', async () => {

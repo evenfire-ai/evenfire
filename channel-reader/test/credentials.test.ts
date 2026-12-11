@@ -43,7 +43,7 @@ describe('CredentialsResolver', () => {
         'email-password': b64('mailpw'),
       },
     })
-    const out = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))
+    const out = await resolver.resolve(makeCC('a', 'cc-a-credentials'))
     expect(out).toEqual({
       telegramBotToken: 'tg-tok',
       slackBotToken: 'sl-tok',
@@ -61,7 +61,7 @@ describe('CredentialsResolver', () => {
     readNamespacedSecret.mockResolvedValue({
       data: { 'telegram-bot-token': b64('tg-only') },
     })
-    const out = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))
+    const out = await resolver.resolve(makeCC('a', 'cc-a-credentials'))
     expect(out).toEqual({
       telegramBotToken: 'tg-only',
       slackBotToken: undefined,
@@ -75,10 +75,10 @@ describe('CredentialsResolver', () => {
     readNamespacedSecret.mockRejectedValue(err)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
-      const out = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))
+      const out = await resolver.resolve(makeCC('a', 'cc-a-credentials'))
       expect(out).toEqual({})
       expect(warn).toHaveBeenCalledWith(
-        expect.stringContaining('[Credentials] CC cc-a references missing Secret cc-a-credentials')
+        expect.stringContaining('[Credentials] CC a references missing Secret cc-a-credentials')
       )
     } finally {
       warn.mockRestore()
@@ -88,7 +88,7 @@ describe('CredentialsResolver', () => {
   it('throws on non-404 errors', async () => {
     const err = Object.assign(new Error('boom'), { code: 500 })
     readNamespacedSecret.mockRejectedValue(err)
-    await expect(resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))).rejects.toThrow('boom')
+    await expect(resolver.resolve(makeCC('a', 'cc-a-credentials'))).rejects.toThrow('boom')
   })
 
   it('throws a typed error on 403', async () => {
@@ -101,7 +101,7 @@ describe('CredentialsResolver', () => {
     for (const err of shapes) {
       readNamespacedSecret.mockReset()
       readNamespacedSecret.mockRejectedValue(err)
-      const rejection = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials')).then(
+      const rejection = await resolver.resolve(makeCC('a', 'cc-a-credentials')).then(
         () => undefined,
         (caught: unknown) => caught
       )
@@ -109,8 +109,10 @@ describe('CredentialsResolver', () => {
       expect(rejection).toMatchObject({
         name: 'SecretAccessDeniedError',
         communicationChannelNamespace: 'channels',
-        communicationChannelName: 'cc-a',
+        communicationChannelName: 'a',
         secretName: 'cc-a-credentials',
+        message:
+          'Reading Secret cc-a-credentials of CommunicationChannel channels/a is denied: the API answered 403',
         cause: err,
       })
       expect(readNamespacedSecret).toHaveBeenCalledTimes(1)
@@ -120,7 +122,7 @@ describe('CredentialsResolver', () => {
     readNamespacedSecret.mockRejectedValue(Object.assign(new Error('not found'), { code: 404 }))
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
     try {
-      await expect(resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))).resolves.toEqual({})
+      await expect(resolver.resolve(makeCC('a', 'cc-a-credentials'))).resolves.toEqual({})
     } finally {
       warn.mockRestore()
     }
@@ -129,7 +131,7 @@ describe('CredentialsResolver', () => {
     readNamespacedSecret.mockReset()
     const serverError = Object.assign(new Error('boom'), { code: 500 })
     readNamespacedSecret.mockRejectedValue(serverError)
-    const failure = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials')).then(
+    const failure = await resolver.resolve(makeCC('a', 'cc-a-credentials')).then(
       () => undefined,
       (caught: unknown) => caught
     )
@@ -138,9 +140,34 @@ describe('CredentialsResolver', () => {
     expect(readNamespacedSecret).toHaveBeenCalledTimes(1)
   })
 
+  it("refuses a Secret that is not the channel's own without reading it", async () => {
+    readNamespacedSecret.mockResolvedValue({
+      data: { 'telegram-bot-token': Buffer.from('tg-a', 'utf8').toString('base64') },
+    })
+    const rejection = await resolver.resolve(makeCC('b', 'cc-a-credentials')).then(
+      () => undefined,
+      (caught: unknown) => caught
+    )
+    expect(rejection).toBeInstanceOf(SecretAccessDeniedError)
+    expect(rejection).toMatchObject({
+      communicationChannelNamespace: 'channels',
+      communicationChannelName: 'b',
+      secretName: 'cc-a-credentials',
+      message:
+        "Reading Secret cc-a-credentials of CommunicationChannel channels/b is denied: the channel's own Secret is cc-b-credentials",
+    })
+    expect(readNamespacedSecret).not.toHaveBeenCalled()
+
+    // Witness: the Secret's owner reads it through the same mock.
+    await expect(resolver.resolve(makeCC('a', 'cc-a-credentials'))).resolves.toMatchObject({
+      telegramBotToken: 'tg-a',
+    })
+    expect(readNamespacedSecret).toHaveBeenCalledTimes(1)
+  })
+
   it('handles missing/empty secret.data field', async () => {
     readNamespacedSecret.mockResolvedValue({})
-    const out = await resolver.resolve(makeCC('cc-a', 'cc-a-credentials'))
+    const out = await resolver.resolve(makeCC('a', 'cc-a-credentials'))
     expect(out).toEqual({})
   })
 })
@@ -211,7 +238,7 @@ describe('DevCredentialsResolver', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'sec' },
+        credentialsSecretRef: { name: 'cc-cc-b-credentials' },
         telegram: [{ channelId: '0', userIds: ['0'] }],
       },
     })

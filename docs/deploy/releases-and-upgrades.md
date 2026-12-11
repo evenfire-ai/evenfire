@@ -673,10 +673,12 @@ UI shows as the channel's credentials state.
 
 A CommunicationChannel whose `spec.credentialsSecretRef` names another Secret,
 for example one that several channels share, gets no grant for it. Its condition
-is `False` with reason `ReaderAccessNotGranted`. Once any channel of the Host has
-a provider entry or provider settings, the Host's reader reads the credentials of
-all of them: it leaves the refused channel out, and it does not start when every
-channel that names a Secret is refused. control-api answers 400 when you save the channel with
+is `False` with reason `ReaderAccessNotGranted`. The channel-reader of this
+release also refuses such a channel itself, without reading the Secret, so the
+refusal starts when the reader image rolls, even before the new HCC image. Once
+any channel of the Host has a provider entry or provider settings, the Host's
+reader reads the credentials of all of them: it leaves the refused channel out,
+and it does not start when every channel that names a Secret is refused. control-api answers 400 when you save the channel with
 that reference and 409 when you change its credentials.
 Channels created in Control UI already use their own Secret. List the others
 before you upgrade, in every namespace of the cluster: managed tenants keep their

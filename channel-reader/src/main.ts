@@ -760,7 +760,10 @@ export interface ChannelReaderOptions {
   credentialsResolver?: { resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials> }
 }
 
-/** A channel left out of the reader's set because its Secret may not be read. */
+/**
+ * A channel left out of the reader's set because it names a Secret that is not
+ * its own, or because the API answered 403 to the read.
+ */
 type DeniedChannel = { channel: CommunicationChannelCRD; secretName: string }
 
 /** Credentials prepared for a candidate channel set, before any adapter is touched. */
@@ -836,6 +839,10 @@ export class ChannelReader {
   private channels: CommunicationChannelCRD[] = []
   private running: boolean = false
   private needsRestart: boolean = false
+  /** The polling loop does not run `restart` before this time (Date.now()). */
+  private restartNotBefore: number = 0
+  /** Delay of the last retry scheduled for denied channels; 0 when the next one is the first. */
+  private deniedRetryDelayMs: number = 0
   /**
    * True when the last adapter swap of `restart` completed. `restart` sets it
    * false immediately before tearing the adapters down and true once
@@ -909,6 +916,8 @@ export class ChannelReader {
   private unresolvedNoticeCapLogged = false
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
+  /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
+  private loggedMissingAdapters: Set<string> = new Set()
   /** Adapter route key by provider + runtime channel id. */
   private adapterKeysByRuntimeChannel: Map<string, string> = new Map()
   /** Default adapter route key by provider, read only by runtime-source (cron) delivery. */
@@ -958,6 +967,8 @@ export class ChannelReader {
       this.watcher.onChange(channels => {
         console.log(`[Main] CommunicationChannel CRDs changed, scheduling restart...`)
         this.needsRestart = true
+        this.restartNotBefore = 0
+        this.deniedRetryDelayMs = 0
       })
     }
 
@@ -1004,9 +1015,10 @@ export class ChannelReader {
 
   /**
    * Resolve the credentials of a candidate channel set before any adapter is
-   * touched. A channel whose Secret the reader may not read (403) is logged and
-   * left out of `effective`; every other resolver error propagates. No Secret
-   * is read when the set has no Telegram, email, Slack or Teams channel.
+   * touched. A channel that names a Secret that is not its own, or whose Secret
+   * read answers 403, is logged and left out of `effective`; every other
+   * resolver error propagates. No Secret is read when the set has no Telegram,
+   * email, Slack or Teams channel.
    */
   private async prepareCredentials(view: CommunicationChannelCRD[]): Promise<PreparedCredentials> {
     const resolved = new Map<string, ResolvedCredentials>()
@@ -1062,6 +1074,7 @@ export class ChannelReader {
   async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<void> {
     console.log('[Main] Initializing channel adapters...')
     this.adapterKeysByCommunicationChannel.clear()
+    this.loggedMissingAdapters.clear()
     this.adapterKeysByRuntimeChannel.clear()
     this.defaultAdapterKeyByChannelType.clear()
 
@@ -1379,27 +1392,30 @@ export class ChannelReader {
   /**
    * The initialized adapter bound to this CommunicationChannel, or undefined.
    * Never another channel's adapter: the medium's default adapter belongs to
-   * another channel and would send with that channel's bot. Each caller skips
-   * a miss with its own log line or a 503 answer.
+   * another channel and would send with that channel's bot. The first miss of
+   * a pair is logged once per adapter set; callers skip or answer 503.
    */
   private adapterForCommunicationChannelRef(
     channelType: ChannelType,
     channel: CommunicationChannelRef
   ): ChannelAdapter | undefined {
-    const adapterKey = this.adapterKeysByCommunicationChannel.get(
-      this.communicationChannelAdapterMapKey(channelType, channel)
-    )
-    if (adapterKey) {
-      const adapter = this.adapters.get(adapterKey)
-      if (adapter) return adapter
-      console.warn(
-        `[Main] Adapter key ${adapterKey} for ${channelType} CommunicationChannel ` +
-          `${this.communicationChannelKey(channel)} is not initialized; no adapter bound`
-      )
-    } else {
-      console.warn(
-        `[Main] No ${channelType} adapter key for CommunicationChannel ` +
-          `${this.communicationChannelKey(channel)}; no adapter bound`
+    const mapKey = this.communicationChannelAdapterMapKey(channelType, channel)
+    const adapterKey = this.adapterKeysByCommunicationChannel.get(mapKey)
+    const adapter = adapterKey ? this.adapters.get(adapterKey) : undefined
+    if (adapter) return adapter
+    if (!this.loggedMissingAdapters.has(mapKey)) {
+      this.loggedMissingAdapters.add(mapKey)
+      logCaughtError(
+        'warn',
+        'channel_adapter_missing',
+        new Error(
+          "The channel's polls, replies and workflow notifications for this medium are skipped until it has an adapter"
+        ),
+        {
+          channelType,
+          communicationChannel: this.communicationChannelKey(channel),
+          adapterKeyBound: Boolean(adapterKey),
+        }
       )
     }
     return undefined
@@ -2161,17 +2177,7 @@ export class ChannelReader {
       //    one CommunicationChannel carrying telegram + email + slack.
       telegramGroups: if (spec.telegram?.length) {
         const adapter = this.adapterForChannel('telegram', channelCRD)
-        if (!adapter) {
-          // Previously silent, which is what made this hard to diagnose.
-          console.warn(
-            '[Main] Skipping Telegram groups for ' +
-              channelCRD.namespace +
-              '/' +
-              channelCRD.name +
-              ': no telegram adapter; other providers on this channel still poll'
-          )
-          break telegramGroups
-        }
+        if (!adapter) break telegramGroups
         const providerTarget = providerTargetFromChannel(channelCRD)
         if (!providerTarget) {
           console.warn(
@@ -2484,11 +2490,17 @@ export class ChannelReader {
           // fetched this message: nothing could send the reply, so the agent does
           // not run.
           const target = msg.providerIdentity?.providerTarget
-          console.warn(
-            `[Main] Skipping ${msg.channelType} provider event ` +
-              `${msg.providerIdentity?.providerEventId || msg.messageId || '(none)'} for ` +
-              `CommunicationChannel ${target ? `${target.communicationChannelNamespace}/${target.communicationChannelName}` : '(none)'}: ` +
-              'no adapter of its own'
+          logCaughtError(
+            'warn',
+            'provider_event_skipped_no_adapter',
+            new Error('CommunicationChannel has no adapter of its own'),
+            {
+              channelType: msg.channelType,
+              providerEventId: msg.providerIdentity?.providerEventId || msg.messageId || null,
+              communicationChannel: target
+                ? `${target.communicationChannelNamespace}/${target.communicationChannelName}`
+                : null,
+            }
           )
           continue
         }
@@ -2818,10 +2830,16 @@ export class ChannelReader {
     const adapter = this.adapterForMessage(msg)
     if (!adapter) {
       const target = msg.providerIdentity?.providerTarget
-      console.warn(
-        `[Main] Skipping unresolved-sender notice for ${msg.channelType} CommunicationChannel ` +
-          `${target ? `${target.communicationChannelNamespace}/${target.communicationChannelName}` : '(none)'}: ` +
-          'no adapter of its own'
+      logCaughtError(
+        'warn',
+        'unresolved_sender_notice_skipped_no_adapter',
+        new Error('CommunicationChannel has no adapter of its own'),
+        {
+          channelType: msg.channelType,
+          communicationChannel: target
+            ? `${target.communicationChannelNamespace}/${target.communicationChannelName}`
+            : null,
+        }
       )
       return
     }
@@ -4002,13 +4020,29 @@ export class ChannelReader {
   }
 
   /**
+   * Schedule the next pass while a channel is denied. HCC may grant a Secret
+   * after the channel event reached the reader, and no further event follows.
+   * The delay doubles from one poll interval up to CHANNEL_RESYNC_INTERVAL_MS;
+   * a channel event starts it over.
+   */
+  private scheduleDeniedRetry(): void {
+    this.needsRestart = true
+    this.deniedRetryDelayMs = Math.min(
+      Math.max(2 * this.deniedRetryDelayMs, config.pollIntervalSeconds * 1000),
+      CHANNEL_RESYNC_INTERVAL_MS
+    )
+    this.restartNotBefore = Date.now() + this.deniedRetryDelayMs
+  }
+
+  /**
    * Restart the reader with new channel configurations (production mode only).
    *
    * Credentials are prepared before any adapter is touched. A channel whose
-   * Secret is forbidden is left out of the set. The adapters are swapped only
+   * credentials are denied is left out of the set. The adapters are swapped only
    * when the effective set differs from the running one or the last swap did
    * not complete. When no credentialed channel can be read, the running set is
-   * kept unless a running channel left the view or changed its spec. Any
+   * kept unless a running channel left the view or changed its spec. A pass
+   * that leaves a channel denied is retried by `scheduleDeniedRetry`; any other
    * failure keeps `needsRestart` set so the next cycle retries.
    */
   async restart(): Promise<void> {
@@ -4027,11 +4061,9 @@ export class ChannelReader {
       }
 
       if (
-        this.adapterSwapComplete &&
-        channelSetFingerprint(prepared.effective) === channelSetFingerprint(this.channels)
+        !this.adapterSwapComplete ||
+        channelSetFingerprint(prepared.effective) !== channelSetFingerprint(this.channels)
       ) {
-        console.log('[Main] CommunicationChannel set unchanged; adapters kept')
-      } else {
         // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
         // bounded so a stuck job cannot block the restart (R1-M4).
         await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
@@ -4050,11 +4082,11 @@ export class ChannelReader {
         this.adapterSwapComplete = true
       }
 
-      // A denied channel is retried every cycle until its Secret is granted.
-      if (prepared.denied.length > 0) this.needsRestart = true
+      if (prepared.denied.length > 0) this.scheduleDeniedRetry()
       console.log('[Main] Restart complete')
     } catch (err) {
-      this.needsRestart = true
+      if (err instanceof NoReadableChannelCredentialsError) this.scheduleDeniedRetry()
+      else this.needsRestart = true
       throw err
     }
   }
@@ -4122,7 +4154,7 @@ export class ChannelReader {
     this.running = true
     this.lastChannelResyncAt = Date.now()
 
-    // A channel whose Secret is forbidden is left out and retried every cycle.
+    // A channel whose credentials are denied is left out and retried later.
     // When no credentialed channel can be read, or a Secret read fails for
     // another reason, start fails and the process exits.
     const prepared = await this.prepareCredentials(view)
@@ -4131,13 +4163,13 @@ export class ChannelReader {
     }
     this.channels = prepared.effective
     await this.initializeAdapters(prepared.resolved)
-    if (prepared.denied.length > 0) this.needsRestart = true
+    if (prepared.denied.length > 0) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 
     // Polling loop
     while (this.running) {
-      // Check if we need to restart due to CRD changes (production mode only)
-      if (!config.devMode && this.needsRestart) {
+      // Check if we need to restart due to CRD changes or a due retry (production mode only)
+      if (!config.devMode && this.needsRestart && Date.now() >= this.restartNotBefore) {
         try {
           await this.restart()
         } catch (err) {

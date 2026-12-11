@@ -174,18 +174,7 @@ export class WorkflowApprovalCoordinator {
           namespace: providerChannelGroup.communicationChannelNamespace,
           name: providerChannelGroup.communicationChannelName,
         })
-        if (!adapter) {
-          logCaughtError(
-            'warn',
-            'workflow_notification_group_skipped',
-            new Error('CommunicationChannel has no initialized adapter of its own'),
-            {
-              medium,
-              communicationChannel: `${providerChannelGroup.communicationChannelNamespace}/${providerChannelGroup.communicationChannelName}`,
-            }
-          )
-          continue
-        }
+        if (!adapter) continue
 
         let deliveries: NotificationDelivery[]
         try {

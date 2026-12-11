@@ -39,9 +39,13 @@ cannot share one.
   (`PUT` and key `DELETE`) answer 409 with code
   `communication_channel_credentials_secret_ref_foreign`. Deleting the channel
   leaves the other Secret in place.
-- A stored reference to another Secret does not switch the channel off. Until
-  you repair it, control-api still reads that Secret, for example to send
-  approval notifications and to check Slack signatures.
+- The Host's channel-reader refuses a channel that names another Secret, also
+  when that Secret belongs to another channel of the Host. It does not read the
+  Secret and leaves the channel out, so the agent neither receives nor answers
+  messages on that channel.
+- control-api does not refuse a stored reference to another Secret. Until you
+  repair it, control-api still reads that Secret, for example to send approval
+  notifications and to check Slack signatures.
 
 To repair a channel that names another Secret, create its own Secret first and
 then point the channel at it. The steps are the same before and after the

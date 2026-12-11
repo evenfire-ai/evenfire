@@ -320,7 +320,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'sec-z' },
+        credentialsSecretRef: { name: 'cc-cc-zebra-credentials' },
         telegram: [{ channelId: '0', userIds: ['0'] }],
       },
     }
@@ -329,7 +329,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'sec-a' },
+        credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
         telegram: [{ channelId: '1', userIds: ['1'] }],
       },
     }
@@ -418,7 +418,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-a' },
+          credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
           telegram: [{ channelId: 'apple-chat', chatType: 'private' }],
         },
       },
@@ -427,7 +427,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-z' },
+          credentialsSecretRef: { name: 'cc-cc-zebra-credentials' },
           telegram: [{ channelId: 'zebra-chat', chatType: 'private' }],
         },
       },
@@ -506,7 +506,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-a' },
+          credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
           telegram: [{ channelId: 'apple-chat', chatType: 'private' }],
         },
       },
@@ -515,7 +515,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-z' },
+          credentialsSecretRef: { name: 'cc-cc-zebra-credentials' },
           telegram: [{ channelId: 'zebra-chat', chatType: 'private' }],
         },
       },
@@ -613,7 +613,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
     )
   })
 
-  it('does NOT warn when multiple CCs reference the same Secret (same token)', async () => {
+  it('does NOT warn when the Secrets of multiple CCs hold the same token', async () => {
     const telegramConnect = vi.fn().mockResolvedValue(undefined)
     const adapters = new Map<string, ChannelAdapter>([
       [
@@ -633,7 +633,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'shared-secret' },
+        credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
         telegram: [{ channelId: '0', userIds: ['0'] }],
       },
     }
@@ -642,12 +642,12 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'shared-secret' },
+        credentialsSecretRef: { name: 'cc-cc-banana-credentials' },
         telegram: [{ channelId: '1', userIds: ['1'] }],
       },
     }
 
-    // Both CCs resolve to the SAME token (because shared Secret).
+    // Each CC's own Secret holds the same token.
     const resolver = {
       resolve: vi.fn().mockResolvedValue({ telegramBotToken: 'shared-token' }),
     }

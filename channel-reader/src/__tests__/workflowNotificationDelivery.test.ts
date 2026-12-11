@@ -590,26 +590,8 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
       getChannels: () => channels,
       sendReply: vi.fn(),
     })
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    try {
-      for (let cycle = 1; cycle <= 2; cycle++) {
-        await coordinator.pollNotifications()
-        const skipped = warn.mock.calls
-          .map(([line]) => String(line))
-          .filter(line => line.includes('"workflow_notification_group_skipped"'))
-        expect(skipped).toHaveLength(cycle)
-        for (const line of skipped) {
-          expect(JSON.parse(line)).toMatchObject({
-            level: 'warn',
-            msg: 'workflow_notification_group_skipped',
-            medium: 'telegram',
-            communicationChannel: 'channels/c-b',
-          })
-        }
-      }
-    } finally {
-      warn.mockRestore()
-    }
+    await coordinator.pollNotifications()
+    await coordinator.pollNotifications()
 
     const fetchedChannelIds = notificationDeliveryClient.fetchDeliveries.mock.calls.map(
       ([params]) => params.providerChannelIds
@@ -620,10 +602,12 @@ describe('WorkflowApprovalCoordinator notification delivery', () => {
     for (const call of boundAdapter.sendMessage.mock.calls) {
       expect(call[0]).toBe('chat-a')
     }
-    expect(getBoundAdapterForChannel).toHaveBeenCalledWith('telegram', {
-      namespace: 'channels',
-      name: 'c-b',
-    })
+    for (const name of ['c-a', 'c-b']) {
+      expect(getBoundAdapterForChannel).toHaveBeenCalledWith('telegram', {
+        namespace: 'channels',
+        name,
+      })
+    }
   })
 
   it('mentions the verified Telegram actor in shared chats with safe HTML', async () => {

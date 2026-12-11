@@ -556,7 +556,8 @@ credentials Secret, `cc-<channel-name>-credentials`, of each of the Host's
 CommunicationChannels whose `spec.credentialsSecretRef` names it
 (`resourceNames`). A CommunicationChannel that names another Secret gets no grant
 for it, so its `SecretResolved` condition is `False` with reason
-`ReaderAccessNotGranted`. The HCC Role lives in
+`ReaderAccessNotGranted`, and the channel-reader refuses that channel without
+reading the Secret. The HCC Role lives in
 `deploy/base/channels/rbac.yaml`, so the overlay apply creates it. Where the CD
 identity is not allowed to patch Roles, apply it out of band with
 [`deploy/scripts/bootstrap-rbac.sh`](../../deploy/scripts/bootstrap-rbac.sh)
