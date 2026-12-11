@@ -582,15 +582,26 @@ type ChannelResource = CommunicationChannelItem & {
   metadata: { name: string; namespace: string; resourceVersion: string }
 }
 
+/**
+ * A channel that names its own Secret, `cc-<name>-credentials`: the only name
+ * for which host-context-controller writes SecretFound or SecretNotFound.
+ */
 function channelResource(name: string): ChannelResource {
   return {
     metadata: { name, namespace: 'channels', resourceVersion: '41' },
     spec: {
       hostRef: 'agent-a',
-      credentialsSecretRef: { name: `${name}-credentials` },
+      credentialsSecretRef: { name: `cc-${name}-credentials` },
       telegramSettings: { botHandle: '@ops_bot' },
     },
   }
+}
+
+/** A channel that names no Secret: host-context-controller writes NoSecretRef for it. */
+function channelWithoutSecretRef(name: string): ChannelResource {
+  const resource = channelResource(name)
+  delete resource.spec.credentialsSecretRef
+  return resource
 }
 
 /** The first status write on a channel that has no status object yet. */
@@ -620,37 +631,37 @@ function secretResolved(
 
 const CREDENTIAL_STATES = [
   {
-    channel: 'missing-secret',
+    resource: channelResource('missing-secret'),
     condition: secretResolved(
       'False',
       'SecretNotFound',
-      'Secret "channels/missing-secret-credentials" was not found for Host "agent-a".'
+      'Secret "channels/cc-missing-secret-credentials" was not found for Host "agent-a".'
     ),
     label: 'Missing Secret',
     tone: 'error',
   },
   {
-    channel: 'access-denied',
+    resource: channelResource('access-denied'),
     condition: secretResolved(
       'False',
       'ReaderAccessNotGranted',
-      'The channel reader of Host "agent-a" was not granted access to Secret "channels/access-denied-credentials".'
+      'The channel reader of Host "agent-a" was not granted access to Secret "channels/cc-access-denied-credentials".'
     ),
     label: 'Reader access failed',
     tone: 'error',
   },
   {
-    channel: 'secret-found',
+    resource: channelResource('secret-found'),
     condition: secretResolved(
       'True',
       'SecretFound',
-      'Secret "channels/secret-found-credentials" is available to the channel reader of Host "agent-a".'
+      'Secret "channels/cc-secret-found-credentials" is available to the channel reader of Host "agent-a".'
     ),
     label: 'Credentials ready',
     tone: 'ready',
   },
   {
-    channel: 'no-secret-ref',
+    resource: channelWithoutSecretRef('no-secret-ref'),
     condition: secretResolved(
       'True',
       'NoSecretRef',
@@ -671,16 +682,14 @@ describe('credentials badge', () => {
   it('shows each reader-credentials state with its label, tone and condition message', () => {
     renderTable({
       items: [
-        ...CREDENTIAL_STATES.map(state =>
-          withFirstStatusWrite(channelResource(state.channel), [state.condition])
-        ),
+        ...CREDENTIAL_STATES.map(state => withFirstStatusWrite(state.resource, [state.condition])),
         channelResource('never-reconciled'),
       ],
     })
 
     expect(screen.getByRole('columnheader', { name: 'Credentials' })).toBeInTheDocument()
     for (const state of CREDENTIAL_STATES) {
-      const badge = within(credentialsCell(state.channel)).getByText(state.label)
+      const badge = within(credentialsCell(state.resource.metadata.name)).getByText(state.label)
       expect(badge).toHaveAttribute('title', state.condition.message)
       expect(badge).toHaveClass(`cu-connector-badge--status-${state.tone}`)
     }
@@ -737,6 +746,11 @@ describe('credentials badge', () => {
     )
   })
 })
+
+type PendingListRead = {
+  resolve: (value: { items: CommunicationChannelItem[] }) => void
+  reject: (error: Error) => void
+}
 
 describe('communication channels list status poll', () => {
   const LIST_PATH = '/api/v1/admin/communication-channels'

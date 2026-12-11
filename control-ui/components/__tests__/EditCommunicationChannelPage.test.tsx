@@ -1798,17 +1798,28 @@ type ChannelResource = {
 
 const STATUS_CHANNEL = 'telegram-alerts'
 
-/** The channel as control-api returns it: the stored object, unwrapped. */
+/**
+ * The channel as control-api returns it: the stored object, unwrapped. It names
+ * its own Secret, `cc-<name>-credentials`: the only name for which
+ * host-context-controller writes SecretFound or SecretNotFound.
+ */
 function statusChannelResource(resourceVersion = '41'): ChannelResource {
   return {
     metadata: { name: STATUS_CHANNEL, namespace: 'channels', resourceVersion },
     spec: {
       access: { users: [], teams: [] },
       hostRef: 'agent-a',
-      credentialsSecretRef: { name: `${STATUS_CHANNEL}-credentials` },
+      credentialsSecretRef: { name: `cc-${STATUS_CHANNEL}-credentials` },
       telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true },
     },
   }
+}
+
+/** The channel without a Secret: host-context-controller writes NoSecretRef for it. */
+function statusChannelWithoutSecretRef(): ChannelResource {
+  const resource = statusChannelResource()
+  delete resource.spec.credentialsSecretRef
+  return resource
 }
 
 /** The status write on a channel that has no status object yet. */
@@ -1857,17 +1868,17 @@ function secretResolved(
 const SECRET_NOT_FOUND = secretResolved(
   'False',
   'SecretNotFound',
-  'Secret "channels/telegram-alerts-credentials" was not found for Host "agent-a".'
+  'Secret "channels/cc-telegram-alerts-credentials" was not found for Host "agent-a".'
 )
 const READER_ACCESS_NOT_GRANTED = secretResolved(
   'False',
   'ReaderAccessNotGranted',
-  'The channel reader of Host "agent-a" was not granted access to Secret "channels/telegram-alerts-credentials".'
+  'The channel reader of Host "agent-a" was not granted access to Secret "channels/cc-telegram-alerts-credentials".'
 )
 const SECRET_FOUND = secretResolved(
   'True',
   'SecretFound',
-  'Secret "channels/telegram-alerts-credentials" is available to the channel reader of Host "agent-a".'
+  'Secret "channels/cc-telegram-alerts-credentials" is available to the channel reader of Host "agent-a".'
 )
 const NO_SECRET_REF = secretResolved(
   'True',
@@ -1900,31 +1911,43 @@ describe('EditCommunicationChannelPage credentials badge', () => {
   it.each([
     {
       state: 'SecretNotFound',
+      resource: statusChannelResource(),
       condition: SECRET_NOT_FOUND,
       label: 'Missing Secret',
       tone: 'error',
     },
     {
       state: 'ReaderAccessNotGranted',
+      resource: statusChannelResource(),
       condition: READER_ACCESS_NOT_GRANTED,
       label: 'Reader access failed',
       tone: 'error',
     },
-    { state: 'SecretFound', condition: SECRET_FOUND, label: 'Credentials ready', tone: 'ready' },
+    {
+      state: 'SecretFound',
+      resource: statusChannelResource(),
+      condition: SECRET_FOUND,
+      label: 'Credentials ready',
+      tone: 'ready',
+    },
     {
       state: 'NoSecretRef',
+      resource: statusChannelWithoutSecretRef(),
       condition: NO_SECRET_REF,
       label: 'No credentials Secret',
       tone: 'unknown',
     },
-  ])('shows $state as $label with the condition message', async ({ condition, label, tone }) => {
-    mockStatusChannel(async () => withFirstStatusWrite(statusChannelResource(), condition))
-    await renderLoadedPage()
+  ])(
+    'shows $state as $label with the condition message',
+    async ({ resource, condition, label, tone }) => {
+      mockStatusChannel(async () => withFirstStatusWrite(resource, condition))
+      await renderLoadedPage()
 
-    const badge = credentialsBadge(label)
-    expect(badge).toHaveAttribute('title', condition.message)
-    expect(badge).toHaveClass(`cu-connector-badge--status-${tone}`)
-  })
+      const badge = credentialsBadge(label)
+      expect(badge).toHaveAttribute('title', condition.message)
+      expect(badge).toHaveClass(`cu-connector-badge--status-${tone}`)
+    }
+  )
 
   it('shows Unknown for a channel without a status', async () => {
     mockStatusChannel(async () => statusChannelResource())
@@ -1935,6 +1958,11 @@ describe('EditCommunicationChannelPage credentials badge', () => {
     expect(badge).not.toHaveAttribute('title')
   })
 })
+
+type PendingChannelRead = {
+  resolve: (value: ChannelResource) => void
+  reject: (error: Error) => void
+}
 
 describe('EditCommunicationChannelPage credentials status poll', () => {
   const POLL_INTERVAL_MS = 10_000
