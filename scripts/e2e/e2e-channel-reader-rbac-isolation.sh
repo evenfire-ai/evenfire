@@ -6,10 +6,11 @@
 # Proves on a real API server that host-context-controller (HCC) gives each
 # Host's channel-reader its own identity, scoped to that Host's Secrets:
 #
-#   1. Host A's reader ServiceAccount may `get` the own credentials Secret
-#      (`cc-<channel>-credentials`) of each of A's CommunicationChannels,
-#      including one that does not exist yet, and may not `get` Host B's
-#      credentials Secret (and the reverse for B).
+#   1. Host A's reader ServiceAccount may `get` the Secret of each of A's
+#      CommunicationChannels that names its own one
+#      (`cc-<channel>-credentials`), including a Secret that does not exist
+#      yet, and may not `get` Host B's credentials Secret (and the reverse
+#      for B).
 #   2. Each reader pod runs as `channel-reader-<its host>`.
 #   3. No reader Role (label clerum.io/component=channel-reader) has a
 #      `secrets` rule without resourceNames.
