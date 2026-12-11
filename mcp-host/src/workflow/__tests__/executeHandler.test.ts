@@ -646,7 +646,9 @@ describe('POST /execute — tool calls cut at the output limit', () => {
     expect(assistant.content).toBe('Tool call: srv__write (truncated, not executed)')
     expect(user.content).toContain('[SYSTEM] output_truncated')
     expect(user.content).toContain('- srv__write: Error: output_truncated')
-    expect(user.content).toContain('Retry with smaller arguments.')
+    expect(user.content).toContain(
+      "- srv__write: Error: output_truncated — this tool call was cut off at the model's output limit and was NOT executed; nothing was written. Retry with smaller arguments. Issue exactly one tool call per response."
+    )
     expect(outcome.status).toBe('failed')
     expect(outcome.error).toContain('provider_output_length_exceeded')
     expect(outcome.toolsCalled).toEqual([])

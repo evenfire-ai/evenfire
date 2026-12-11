@@ -377,40 +377,58 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
         'shell_exec',
       ])
       expect(message).toBe(
-        "Error: output_truncated — this tool call was cut off at the model's output limit and was NOT executed; nothing was written. Retry with smaller arguments."
+        "Error: output_truncated — this tool call was cut off at the model's output limit and was NOT executed; nothing was written. Retry with smaller arguments. Issue exactly one tool call per response. Your response was cut at ~16384 output tokens; keep each part under ~5461 tokens (≈21 KB)."
       )
     })
   })
 
   describe('size guidance', () => {
-    async function gfsText(
+    // A tool without its own row (an MCP write, memory_write…) shares the
+    // output limit just the same, so it gets the same guidance.
+    const GUIDED_TOOLS = ['clerum__gfs_write', 'shell_exec']
+
+    async function cutText(
+      name: string,
       usage: Partial<Pick<ToolCompletionResponse, 'usage' | 'usage_reported'>>
     ): Promise<string> {
-      const h = run([cut([call('clerum__gfs_write')], usage), text()])
+      const h = run([cut([call(name)], usage), text()], [...FULL_CHAT_TOOLS, 'shell_exec'])
       await h.result
       return h.toolMessages(1)[0].content as string
     }
 
-    it('asks for one call per response and quotes a part size derived from the cut', async () => {
-      const message = await gfsText({})
-      expect(message).toContain(ONE_CALL)
-      expect(message).toContain(
-        'Your response was cut at ~16384 output tokens; keep each part under ~5461 tokens (≈21 KB).'
-      )
-    })
+    it.each(GUIDED_TOOLS)(
+      'asks a cut %s for one call per response and quotes a part size derived from the cut',
+      async name => {
+        const message = await cutText(name, {})
+        expect(message).toContain(ONE_CALL)
+        expect(message).toContain(
+          'Your response was cut at ~16384 output tokens; keep each part under ~5461 tokens (≈21 KB).'
+        )
+      }
+    )
 
-    it.each([
+    const unusableUsage: Array<
+      [string, Partial<Pick<ToolCompletionResponse, 'usage' | 'usage_reported'>>]
+    > = [
       [
         'no usage',
         { usage: undefined as unknown as ToolCompletionResponse['usage'], usage_reported: true },
       ],
       ['zero output tokens', { usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } }],
       ['unreported usage', { usage_reported: false }],
-    ])('omits the part size with %s but keeps the one-call rule', async (_label, usage) => {
-      const message = await gfsText(usage)
-      expect(message).toContain(ONE_CALL)
-      expect(message).not.toContain('Your response was cut at')
-    })
+    ]
+    it.each(
+      GUIDED_TOOLS.flatMap(name =>
+        unusableUsage.map(([label, usage]) => [name, label, usage] as const)
+      )
+    )(
+      'omits the part size of a cut %s with %s but keeps the one-call rule',
+      async (name, _label, usage) => {
+        const message = await cutText(name, usage)
+        expect(message).toContain(ONE_CALL)
+        expect(message).not.toContain('Your response was cut at')
+      }
+    )
 
     it('runs a later response with two healthy file_write calls', async () => {
       const h = run([
