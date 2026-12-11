@@ -2097,4 +2097,33 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
     expect(apiGetCount(CHANNEL_PATH)).toBe(3)
     expect(credentialsBadge('Credentials ready')).toHaveAttribute('title', SECRET_FOUND.message)
   })
+
+  it('a page load that resolves after a poll keeps the newer status', async () => {
+    const first = withFirstStatusWrite(statusChannelResource(), SECRET_NOT_FOUND)
+    const found = withNextStatusWrite(first, SECRET_FOUND)
+    let slowLoad!: PendingChannelRead
+    const reads = [
+      () =>
+        new Promise<ChannelResource>((resolve, reject) => {
+          slowLoad = { resolve, reject }
+        }),
+      async () => found,
+    ]
+    mockStatusChannel(() => reads.shift()!())
+
+    render(
+      <ToastProvider>
+        <EditCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await flush()
+    await tick()
+    expect(apiGetCount(CHANNEL_PATH)).toBe(2)
+
+    slowLoad.resolve(first)
+    await flush()
+
+    expect(credentialsBadge('Credentials ready')).toHaveAttribute('title', SECRET_FOUND.message)
+    expect(apiGetCount(CHANNEL_PATH)).toBe(2)
+  })
 })
