@@ -170,9 +170,14 @@ function installBridge() {
     if (uri === IMAGE_URI) return resolveResource(DIAGRAM)
     throw new Error(`unexpected resolve of ${uri}`)
   })
+  const resolve = vi.fn((uri: string) => resolveImpl(uri))
   bridge.gfs = {
     ...(bridge.gfs ?? {}),
-    resolve: vi.fn((uri: string) => resolveImpl(uri)),
+    resolve,
+    resolveWithEditorEvidence: vi.fn(async (uri: string) => ({
+      legacy: { kind: 'resolved', resource: await resolve(uri) },
+      editorEvidence: null,
+    })),
     downloadPreview: vi.fn(() => new Promise(() => undefined)),
     listAccessible: vi.fn(async () => listAccessiblePage([])),
     affordances: vi.fn(async () => affordancesResult(heldAffordances(['read']))),

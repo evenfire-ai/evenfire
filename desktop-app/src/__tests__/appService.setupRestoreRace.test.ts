@@ -220,7 +220,7 @@ describe('AppService setup and saved-session ownership', () => {
   })
 
   it('does not relabel a restored identity with a queued logout generation', async () => {
-    const { service } = await createNativeCommitTestHarness()
+    const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
     const restoredUser = {
       id: 'user-a',
       email: 'user-a@example.test',
@@ -254,6 +254,12 @@ describe('AppService setup and saved-session ownership', () => {
       authenticated: true,
       me: restoredUser,
       sessionGeneration: 1,
+      sandboxUiSessionEpoch: 0,
+      editorService: {
+        environmentKey: runtimeConfig.getActiveEnvKey(),
+        restRouteBase: restA.replace(/\/+$/, ''),
+        configuredRpcOrigin: new URL(runtimeConfig.config.rpcProxyBaseUrl).origin,
+      },
     })
     expect(app.getSessionGeneration()).toBe(3)
     expect(service.sessionToken).toBeNull()

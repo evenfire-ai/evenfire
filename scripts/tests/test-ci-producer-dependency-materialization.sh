@@ -11,6 +11,7 @@ fi
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 INSTALLER="${ROOT_DIR}/scripts/ci/install-test-producer-dependencies.sh"
 WORKFLOW="${1:-${ROOT_DIR}/.github/workflows/ci-public.yml}"
+SCHEDULER_WORKFLOW="${ROOT_DIR}/.github/workflows/desktop-scheduler-stall.yml"
 
 fail() {
   echo "FAIL: $*" >&2
@@ -24,12 +25,13 @@ require_job_installs() {
   local job="$1"
   local service="$2"
   local message="$3"
+  local workflow="${4:-${WORKFLOW}}"
   awk -v job="${job}" \
     -v want="        run: bash scripts/ci/install-test-producer-dependencies.sh ${service}" '
     /^  [a-z0-9-]+:$/ { current = substr($0, 3, length($0) - 3); next }
     current == job && $0 == want { found = 1 }
     END { exit(found ? 0 : 1) }
-  ' "${WORKFLOW}" || fail "${message}"
+  ' "${workflow}" || fail "${message}"
 }
 
 assert_packages() {
@@ -38,7 +40,7 @@ assert_packages() {
   local actual
   local expected
   actual="$(CI_TEST_PRODUCER_INSTALL_DRY_RUN=1 bash "${INSTALLER}" "${service}")"
-  expected="$(printf '%s\n' "$@" | sort)"
+  expected="$(printf '%s\n' "$@")"
   [[ "${actual}" == "${expected}" ]] || {
     printf 'FAIL: %s producer dependencies\nexpected:\n%s\nactual:\n%s\n' \
       "${service}" "${expected}" "${actual}" >&2
@@ -48,6 +50,10 @@ assert_packages() {
 
 [[ -f "${INSTALLER}" ]] || fail 'CI lacks the producer dependency installer'
 [[ -f "${WORKFLOW}" ]] || fail "workflow not found: ${WORKFLOW}"
+[[ -f "${SCHEDULER_WORKFLOW}" ]] || fail "workflow not found: ${SCHEDULER_WORKFLOW}"
+
+node "${ROOT_DIR}/scripts/tests/run-node-test-files.mjs" \
+  "${ROOT_DIR}/scripts/ci/discover-test-producers.test.mjs"
 
 grep -Fq \
   'bash scripts/ci/install-test-producer-dependencies.sh "${{ matrix.service }}"' \
@@ -56,19 +62,23 @@ require_job_installs control-api-migration control-api \
   'real PostgreSQL CI (control-api-migration) does not install discovered producer dependencies'
 require_job_installs desktop-app-shards desktop-app \
   'desktop-app-shards does not install discovered producer dependencies for desktop-app'
+require_job_installs stall-shards desktop-app \
+  'desktop scheduler-stall shards do not install discovered producer dependencies for desktop-app' \
+  "${SCHEDULER_WORKFLOW}"
 require_job_installs mcp-host-shards mcp-host \
   'mcp-host-shards does not install discovered producer dependencies for mcp-host'
 require_job_installs control-api-shards control-api \
   'control-api-shards does not install discovered producer dependencies for control-api'
 
 assert_packages rpc-proxy control-api
-assert_packages workflow-recipes control-api rpc-proxy
+assert_packages workflow-recipes control-api rpc-proxy gfs-controller
 assert_packages external-rest-api control-api profile-ui
 assert_packages mcp-host control-api rpc-proxy
-assert_packages control-api profile-ui workflow-recipes
+assert_packages control-api external-rest-api profile-ui rpc-proxy workflow-recipes gfs-controller
+assert_packages host-context-controller gfs-controller
 assert_packages packages/action-context-contracts
 assert_packages control-ui control-api
-assert_packages desktop-app
+assert_packages desktop-app control-api external-rest-api gfs-controller
 
 node --input-type=module - "${ROOT_DIR}" <<'NODE'
 import assert from 'node:assert/strict'

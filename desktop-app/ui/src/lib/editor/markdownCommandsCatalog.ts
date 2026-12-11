@@ -1,0 +1,50 @@
+import {
+  TextAreaCommandOrchestrator,
+  bold,
+  checkedListCommand,
+  code,
+  codeBlock,
+  comment,
+  hr,
+  image,
+  italic,
+  link,
+  orderedListCommand,
+  quote,
+  strikethrough,
+  table,
+  title1,
+  title2,
+  title3,
+  title4,
+  title5,
+  title6,
+  unorderedListCommand,
+} from '@uiw/react-md-editor/commands'
+
+// The upstream package also exports editor modes, help and fullscreen commands.
+// Those are owned by Desktop and must not become formatting actions here.
+export const commands = {
+  bold,
+  italic,
+  strikethrough,
+  title1,
+  title2,
+  title3,
+  title4,
+  title5,
+  title6,
+  hr,
+  link,
+  quote,
+  code,
+  codeBlock,
+  comment,
+  image,
+  table,
+  unorderedListCommand,
+  orderedListCommand,
+  checkedListCommand,
+} as const
+
+export { TextAreaCommandOrchestrator }

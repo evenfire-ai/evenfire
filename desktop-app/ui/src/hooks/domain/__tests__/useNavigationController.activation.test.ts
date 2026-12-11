@@ -373,6 +373,34 @@ describe('useNavigationController never activates an app tab', () => {
     }
   })
 
+  it('gives a retired blank owner a fresh birth through the conditional tab transition too', () => {
+    const { result, unmount } = renderHook(() => useNavigationController())
+    try {
+      const original = createWorkspaceTabsState('transition-chat', 'agent-a')
+      const originalOwner = original.tabs[0]!.draftOwnerId!
+      act(() => result.current.setWorkspaceTabs(original))
+      act(() => result.current.setWorkspaceTabs(createEmptyWorkspaceTabsState()))
+      expect(isComposerDraftOwnerRetired(originalOwner)).toBe(true)
+
+      let transition: ReturnType<typeof result.current.transitionWorkspaceTabs> | undefined
+      act(() => {
+        transition = result.current.transitionWorkspaceTabs(() => original)
+      })
+      expect(transition?.kind).toBe('committed')
+      const committed = result.current.workspaceTabs.tabs.find(tab => tab.id === 'transition-chat')
+      if (committed?.kind !== 'chat' || !committed.draftOwnerId) {
+        throw new Error('the transition did not commit the blank chat slot')
+      }
+      expect(transition?.after).toBe(result.current.workspaceTabs)
+      expect(committed.draftOwnerId).not.toBe(originalOwner)
+      expect(setComposerDraft(null, 'late retired input', 'agent-a', originalOwner)).toBe(false)
+      expect(setComposerDraft(null, 'fresh input', 'agent-a', committed.draftOwnerId)).toBe(true)
+      expect(getComposerDraft(null, 'agent-a', committed.draftOwnerId)).toBe('fresh input')
+    } finally {
+      unmount()
+    }
+  })
+
   it('does not restore a drawer pointer to a fresh birth under the same tab ID', () => {
     const { result, unmount } = renderHook(() => useNavigationController())
     try {

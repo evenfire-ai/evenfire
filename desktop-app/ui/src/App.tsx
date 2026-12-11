@@ -14,6 +14,7 @@ import {
   NotificationsContext,
   WorkspaceActionsProvider,
 } from '@contexts/index'
+import { hashKey } from '@tanstack/react-query'
 import { AppHeader } from '@components/AppHeader'
 import { BootSplash } from '@components/BootSplash'
 import { ChatDrawer } from '@components/ChatDrawer'
@@ -67,7 +68,7 @@ import { useTabReferenceSuggestion } from '@hooks/useTabReferenceSuggestion'
 import { useWindowFocusBridge } from '@hooks/useWindowFocusBridge'
 import { createChatLinkActivation } from '@lib/chatLinkActivation'
 import type { ChatLocalMatch } from '@lib/chatLocalSearch'
-import { buildLoadedChatSemanticModels } from '@lib/chatMessageSemantics'
+import { ChatSemanticFailureOwner } from '@lib/chatSemanticFailures'
 import {
   hasComposerAttachmentOwnerContent,
   hasComposerDraftForWorkspaceOwner,
@@ -75,6 +76,13 @@ import {
   releaseComposerDraftForWorkspaceTab,
 } from '@lib/composerDraftStore'
 import { findConversationEntry, openConversationTitle } from '@lib/conversationEntry'
+import { EditorCandidateController } from '@lib/editor/controller'
+import { isCurrentEditorTab as checkCurrentEditorTab } from '@lib/editor/currentEditorTab'
+import { editorDocumentOwner } from '@lib/editor/documentOwner'
+import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
+import { attachEditorTab } from '@lib/editor/navigationAttachment'
+import { EditorPresentationMount } from '@lib/editor/presentationMount'
+import type { EditorEntry } from '@lib/editor/registry.types'
 import type { Launch, LaunchId, LaunchOutcome } from '@lib/embedOwnership.types'
 import { createEmbedOwnershipMachine } from '@lib/embedOwnershipMachine'
 import type { EmbedRefreshErrorEvent } from '@lib/embedOwnershipMachine.types'
@@ -91,8 +99,10 @@ import type { GfsPreviewResource } from '@lib/gfsPreview'
 import { retireClosedGfsPreviewOwners } from '@lib/gfsPreviewRetryOwnership'
 import type { GfsResourceNavigationRequest } from '@lib/gfsResourceNavigationIntent'
 import { gfsSessionScope } from '@lib/gfsSessionAuthority'
+import { readGfsAccessState } from '@lib/gfsSessionAuthority'
 import { buildGfsWatchKeys, gfsWatchKey } from '@lib/gfsWatchKeys'
 import { purgeGfsSessionCache, refetchGfsAccess, refetchGfsRoots } from '@lib/gfsWatchReaction'
+import { presentationLifetimeFor } from '@lib/presentationLifetime'
 import { desktopQueryClient } from '@lib/queryClient'
 import {
   canProcessSandboxUiDeepLinks,
@@ -143,6 +153,7 @@ import type { WorkspaceTab, WorkspaceTabsState } from '@lib/workspaceTabs.types'
 import { AgentsPage } from '@pages/AgentsPage'
 import { AuthPage } from '@pages/AuthPage'
 import { ChatPage } from '@pages/ChatPage'
+import { EditorWorkspacePage } from '@pages/EditorWorkspacePage'
 import { FilePreviewPage } from '@pages/FilePreviewPage'
 import { FilesPage } from '@pages/FilesPage'
 import { McpServersPage } from '@pages/McpServersPage'
@@ -167,6 +178,7 @@ import {
   isDesktopCommandEligible,
   platformFromNavigator,
 } from '../../src/desktopCommands'
+import { type EditorSaveInput, editorServiceBinding } from '../../src/gfs/editorAuthority'
 
 type PendingSandboxUiDeepLinkLaunch = {
   linkId: number
@@ -206,7 +218,10 @@ const SANDBOX_UI_DEEP_LINK_CLOSE_RETRY_MESSAGE =
 const ACTIVE_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab' }
 // Closing a tab launches the app tab its commit activated, never one that was
 // already active (a failed one must wait for an explicit gesture).
-const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = { kind: 'activeTab', onlyIfActivated: true }
+const ACTIVATED_TAB_LAUNCH: EmbedLaunchPlan = {
+  kind: 'activeTab',
+  onlyIfActivated: true,
+}
 
 function hasBlockingDesktopDialog(): boolean {
   return Boolean(
@@ -307,6 +322,60 @@ function isSameWorkspaceTabForGesture(visible: WorkspaceTab, live: WorkspaceTab)
 export function App() {
   const vm = useAppController()
   const queryClient = desktopQueryClient
+  const editorOwner = editorDocumentOwner(document)
+  const editorOwnerRevision = React.useSyncExternalStore(
+    editorOwner.subscribe,
+    editorOwner.getSnapshot,
+    editorOwner.getSnapshot
+  )
+  const editorAccessScope = gfsSessionScope({
+    isAuthenticated: vm.isAuthenticated,
+    me: vm.me,
+    runtimeConfigState: vm.runtimeConfigState,
+  })
+  const editorAccessGeneration = vm.sessionGeneration
+  const editorAccessKey = React.useMemo(
+    () =>
+      editorAccessScope && isGfsSessionGeneration(editorAccessGeneration)
+        ? desktopQueryKeys.gfsAccessState(editorAccessScope, editorAccessGeneration)
+        : null,
+    [editorAccessGeneration, editorAccessScope]
+  )
+  const subscribeEditorAccess = React.useCallback(
+    (listener: () => void) => {
+      if (!editorAccessKey) return () => {}
+      const keyHash = hashKey(editorAccessKey)
+      return queryClient.getQueryCache().subscribe(event => {
+        if (event.query.queryHash === keyHash) listener()
+      })
+    },
+    [editorAccessKey, queryClient]
+  )
+  const editorAccessSnapshot = React.useCallback(
+    () => readGfsAccessState(queryClient, editorAccessScope, editorAccessGeneration),
+    [editorAccessGeneration, editorAccessScope, queryClient]
+  )
+  const editorAccessState = React.useSyncExternalStore(
+    subscribeEditorAccess,
+    editorAccessSnapshot,
+    editorAccessSnapshot
+  )
+  const editorCandidateController = React.useMemo(
+    () => new EditorCandidateController(editorOwner),
+    [editorOwner]
+  )
+  const editorPresentationMountRef = React.useRef<EditorPresentationMount | null>(null)
+  if (!editorPresentationMountRef.current)
+    editorPresentationMountRef.current = new EditorPresentationMount()
+  const editorPresentationMount = editorPresentationMountRef.current
+  const editorSignalsRevisionRef = React.useRef(0)
+  const editorAuthorityRevisionRef = React.useRef({ key: '', revision: 0 })
+  const editorAttributionRevisionRef = React.useRef({ key: '', revision: 0 })
+  const editorLiveStateRef = React.useRef({
+    vm,
+    workspaceTabs: vm.workspaceTabs,
+  })
+  editorLiveStateRef.current = { vm, workspaceTabs: vm.workspaceTabs }
   // Electron never fires `visibilitychange` on OS-window switching; bridge
   // DOM focus/blur so focus-aware query revalidation actually runs.
   useWindowFocusBridge()
@@ -379,6 +448,170 @@ export function App() {
   const [activeGfsDeepLink, setActiveGfsDeepLink] =
     React.useState<GfsResourceNavigationRequest | null>(null)
   const [gfsRouteDialogRequestId, setGfsRouteDialogRequestId] = React.useState(0)
+  const [editorCloseTarget, setEditorCloseTarget] = React.useState<{
+    tabId: string | null
+    workspaceId: string
+    entryId: string
+    source: 'tab' | 'document'
+    presentationIntent?: number
+    closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
+  } | null>(null)
+  const [editorCloseRiskAcknowledged, setEditorCloseRiskAcknowledged] = React.useState<{
+    workspaceId: string
+    entryId: string
+    revision: number
+  } | null>(null)
+  const editorClosePromptRef = React.useRef<{
+    promptId: string
+    workspaceId: string
+    entryId: string
+    entry: NonNullable<ReturnType<typeof editorOwner.getLiveEntryForLifecycle>>
+    closeHold: ReturnType<typeof editorOwner.holdCloseDecision>
+    navigationIntent: number
+  } | null>(null)
+  React.useEffect(() => {
+    if (
+      !editorCloseTarget ||
+      editorOwner.classifyEntry(editorCloseTarget.workspaceId, editorCloseTarget.entryId) === 'live'
+    )
+      return
+    editorCloseTarget.closeHold?.release()
+    setEditorCloseTarget(current => (current === editorCloseTarget ? null : current))
+    setEditorCloseRiskAcknowledged(current =>
+      current?.workspaceId === editorCloseTarget.workspaceId &&
+      current.entryId === editorCloseTarget.entryId
+        ? null
+        : current
+    )
+  }, [editorCloseTarget, editorOwner, editorOwnerRevision])
+  React.useLayoutEffect(
+    () => (editorCloseTarget ? editorCloseTarget.closeHold.release : undefined),
+    [editorCloseTarget, editorOwner]
+  )
+  React.useEffect(() => {
+    const request = (event: Event) => {
+      if (
+        editorCloseTarget ||
+        editorClosePromptRef.current ||
+        editorOwner.hasEditorCloseInteraction() ||
+        hasBlockingDesktopDialog()
+      )
+        return
+      const live = editorLiveStateRef.current
+      const currentTabs = live.vm.getWorkspaceTabsSnapshot?.() ?? live.workspaceTabs
+      const activeWorkspaceTab =
+        currentTabs.tabs.find(tab => tab.id === currentTabs.activeTabId) ?? null
+      const selectedEditorEntry =
+        activeWorkspaceTab?.kind === 'editor' ? activeWorkspaceTab.editor?.entryIncarnation : null
+      const requested = (event as CustomEvent<unknown>).detail
+      const detailTarget =
+        requested && typeof requested === 'object' && 'target' in requested
+          ? (requested as { target?: unknown }).target
+          : requested
+      const requestedTarget =
+        detailTarget &&
+        typeof detailTarget === 'object' &&
+        typeof (detailTarget as { workspaceId?: unknown }).workspaceId === 'string' &&
+        typeof (detailTarget as { entryId?: unknown }).entryId === 'string'
+          ? (detailTarget as { workspaceId: string; entryId: string })
+          : null
+      const requestedIntent =
+        requested &&
+        typeof requested === 'object' &&
+        typeof (requested as { navigationIntent?: unknown }).navigationIntent === 'number'
+          ? (requested as { navigationIntent: number }).navigationIntent
+          : null
+      if (requestedIntent !== null && !live.vm.isNavigationIntentCurrent(requestedIntent)) return
+      const target = requestedTarget ?? editorOwner.captureCloseTarget(selectedEditorEntry)
+      if (target && editorOwner.classifyEntry(target.workspaceId, target.entryId) === 'absent')
+        return
+      if (!target) return
+      const entry = editorOwner.getLiveEntryForLifecycle(target.workspaceId, target.entryId)
+      if (!entry) return
+      const promptId = crypto.randomUUID()
+      const closeHold = editorOwner.holdCloseDecision(target.workspaceId, target.entryId)
+      const navigationIntent = requestedIntent ?? live.vm.navigationIntentSequence
+      editorClosePromptRef.current = { promptId, ...target, entry, closeHold, navigationIntent }
+      void window.clerum.window.showEditorClosePrompt(promptId).then(
+        result => {
+          const pending = editorClosePromptRef.current
+          if (!pending || pending.promptId !== promptId) return
+          editorClosePromptRef.current = null
+          const lifecycleEntry = editorOwner.getLiveEntryForLifecycle(
+            pending.workspaceId,
+            pending.entryId
+          )
+          if (
+            result.kind !== 'resolve' ||
+            !live.vm.isNavigationIntentCurrent(pending.navigationIntent) ||
+            editorOwner.classifyEntry(pending.workspaceId, pending.entryId) === 'absent' ||
+            (lifecycleEntry !== null && lifecycleEntry !== pending.entry)
+          ) {
+            pending.closeHold.release()
+            return
+          }
+          setEditorCloseRiskAcknowledged(null)
+          setEditorCloseTarget({
+            workspaceId: pending.workspaceId,
+            entryId: pending.entryId,
+            tabId: null,
+            source: 'document',
+            closeHold: pending.closeHold,
+            presentationIntent: pending.navigationIntent,
+          })
+        },
+        error => {
+          if (editorClosePromptRef.current?.promptId === promptId) {
+            editorClosePromptRef.current.closeHold.release()
+            editorClosePromptRef.current = null
+          }
+          globalThis.reportError(
+            new Error('The editor close prompt could not be presented', {
+              cause: error,
+            })
+          )
+        }
+      )
+    }
+    window.addEventListener('editor:close-resolution-requested', request)
+    return () => window.removeEventListener('editor:close-resolution-requested', request)
+  }, [editorCloseTarget, editorOwner])
+  React.useEffect(() => {
+    const unsubscribe = editorOwner.subscribe(() => {
+      const pending = editorClosePromptRef.current
+      if (!pending || editorOwner.classifyEntry(pending.workspaceId, pending.entryId) === 'live')
+        return
+      editorClosePromptRef.current = null
+      pending.closeHold.release()
+      void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
+        globalThis.reportError(
+          new Error('The editor close prompt could not be canceled', {
+            cause: error,
+          })
+        )
+      })
+    })
+    return () => {
+      unsubscribe()
+    }
+  }, [editorOwner])
+  React.useEffect(
+    () => () => {
+      const pending = editorClosePromptRef.current
+      editorClosePromptRef.current = null
+      if (pending) {
+        pending.closeHold.release()
+        void window.clerum.window.cancelEditorClosePrompt(pending.promptId).catch(error => {
+          globalThis.reportError(
+            new Error('The editor close prompt could not be canceled', {
+              cause: error,
+            })
+          )
+        })
+      }
+    },
+    []
+  )
   const [sandboxUiDeepLinkRetryTick, setSandboxUiDeepLinkRetryTick] = React.useState(0)
   // The universal tab store lives in the controller (single writer; `vm.navItem`
   // is its projection). App composes the strip/reveal/reconcile over it.
@@ -386,9 +619,11 @@ export function App() {
   const visibleWorkspaceTabs = React.useMemo(
     () =>
       workspaceTabs.tabs.map(tab =>
-        tab.kind === 'chat' && tab.chat?.agentRef && vm.isHostAccessBlocked(tab.chat.agentRef)
-          ? { ...tab, title: 'Conversation unavailable' }
-          : tab
+        tab.kind === 'editor'
+          ? { ...tab, title: 'Editor' }
+          : tab.kind === 'chat' && tab.chat?.agentRef && vm.isHostAccessBlocked(tab.chat.agentRef)
+            ? { ...tab, title: 'Conversation unavailable' }
+            : tab
       ),
     [workspaceTabs.tabs, vm.hostAuthorityRevision, vm.isHostAccessBlocked]
   )
@@ -491,6 +726,78 @@ export function App() {
   availableSandboxUiAppsRef.current = availableSandboxUiApps
   const setWorkspaceTabsRef = React.useRef(setWorkspaceTabs)
   setWorkspaceTabsRef.current = setWorkspaceTabs
+  const editorExternalAuthorityKey = React.useCallback(() => {
+    const live = editorLiveStateRef.current
+    const workspace = editorOwner.getWorkspace()
+    const receipt = editorOwner.capture()
+    const scope = gfsSessionScope({
+      isAuthenticated: live.vm.isAuthenticated,
+      me: live.vm.me,
+      runtimeConfigState: live.vm.runtimeConfigState,
+    })
+    const generation = live.vm.sessionGeneration
+    return JSON.stringify([
+      receipt.resetFence,
+      receipt.bindingFence,
+      receipt.readFence,
+      receipt.publicationSequence,
+      workspace?.workspace.identity.workspaceIncarnation ?? null,
+      scope,
+      generation,
+      readGfsAccessState(queryClient, scope, generation),
+    ])
+  }, [editorOwner, queryClient])
+  const editorAuthorityRevision = React.useCallback(() => {
+    const key = editorExternalAuthorityKey()
+    const revision = editorAuthorityRevisionRef.current
+    if (revision.key !== key) {
+      revision.key = key
+      revision.revision += 1
+    }
+    return revision.revision
+  }, [editorExternalAuthorityKey])
+  const editorAttributionRevision = React.useCallback(() => {
+    const live = editorLiveStateRef.current
+    const workspace = editorOwner.getWorkspace()
+    const receipt = editorOwner.capture()
+    const scope = gfsSessionScope({
+      isAuthenticated: live.vm.isAuthenticated,
+      me: live.vm.me,
+      runtimeConfigState: live.vm.runtimeConfigState,
+    })
+    const key = JSON.stringify([
+      receipt.resetFence,
+      receipt.bindingFence,
+      receipt.publicationSequence,
+      workspace?.workspace.identity.workspaceIncarnation ?? null,
+      scope,
+      live.vm.sessionGeneration,
+    ])
+    const revision = editorAttributionRevisionRef.current
+    if (revision.key !== key) {
+      revision.key = key
+      revision.revision += 1
+    }
+    return revision.revision
+  }, [editorOwner])
+  const subscribeEditorSignals = React.useCallback(
+    (listener: () => void) => {
+      const notify = () => {
+        editorSignalsRevisionRef.current += 1
+        editorAuthorityRevision()
+        editorAttributionRevision()
+        listener()
+      }
+      const unsubscribeOwner = editorOwner.subscribe(notify)
+      const unsubscribeQueries = queryClient.getQueryCache().subscribe(notify)
+      return () => {
+        unsubscribeQueries()
+        unsubscribeOwner()
+      }
+    },
+    [editorAttributionRevision, editorAuthorityRevision, editorOwner, queryClient]
+  )
+  const editorSignalsSnapshot = React.useCallback(() => editorSignalsRevisionRef.current, [])
 
   // The app chrome tied to a live embed: what it was opened from and the shell
   // overlays raised over it.
@@ -527,7 +834,10 @@ export function App() {
         waiter?.resolve('failed')
       },
       onOwnerRefreshError: event =>
-        setEmbedRefreshError({ launchId: event.launchId, message: event.message }),
+        setEmbedRefreshError({
+          launchId: event.launchId,
+          message: event.message,
+        }),
       // The machine already drops recoveries of a launch that lost the embed;
       // matching the launch here keeps one from ever clearing another's error.
       onOwnerRefreshRecovered: event =>
@@ -586,7 +896,12 @@ export function App() {
   if (embedLifetimeRef.current === null) {
     let resolveUnmounted: () => void = () => {}
     const unmounted = new Promise<void>(resolve => (resolveUnmounted = resolve))
-    embedLifetimeRef.current = { mounts: 0, disposed: false, unmounted, resolveUnmounted }
+    embedLifetimeRef.current = {
+      mounts: 0,
+      disposed: false,
+      unmounted,
+      resolveUnmounted,
+    }
   }
   React.useEffect(() => {
     const lifetime = embedLifetimeRef.current!
@@ -741,7 +1056,10 @@ export function App() {
   // session) where the old one stood. It never comes from a re-click, which
   // leaves a live view alone.
   const relaunchActiveApp = React.useCallback(() => {
-    activateAndLaunch(state => state, undefined, { kind: 'activeTab', replace: true })
+    activateAndLaunch(state => state, undefined, {
+      kind: 'activeTab',
+      replace: true,
+    })
   }, [activateAndLaunch])
 
   // Refresh reloads a mounted view in place, so the app keeps its session
@@ -773,7 +1091,13 @@ export function App() {
       inDrawer = chatDrawerVisibleRef.current,
       navigationIntentAlreadyStarted = false
     ) => {
-      if (!tab || tab.kind === 'files' || tab.kind === 'settings' || tab.kind === 'preview') {
+      if (
+        !tab ||
+        tab.kind === 'files' ||
+        tab.kind === 'settings' ||
+        tab.kind === 'preview' ||
+        tab.kind === 'editor'
+      ) {
         if (!inDrawer) leaveSandboxForChat()
         return
       }
@@ -820,7 +1144,12 @@ export function App() {
         vm.handleSelectChatAgent(
           agentRef,
           chatId
-            ? { chatId, title: tab.title, selectLatest: false, ...navigationIntentOption }
+            ? {
+                chatId,
+                title: tab.title,
+                selectLatest: false,
+                ...navigationIntentOption,
+              }
             : { selectLatest: false, ...navigationIntentOption }
         )
       } else {
@@ -865,17 +1194,72 @@ export function App() {
     [revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
   )
 
+  const canCloseWorkspaceTab = React.useCallback((_tab: WorkspaceTab) => true, [])
+  const canCommitWorkspaceTabClose = React.useCallback(
+    (tab: WorkspaceTab, closeDecisionToken?: symbol) => {
+      if (
+        tab.kind === 'editor' &&
+        editorOwner.hasEditorCloseInteraction() &&
+        (!closeDecisionToken || !editorOwner.canCompleteCloseDecision(closeDecisionToken))
+      )
+        return false
+      if (
+        tab.kind !== 'editor' ||
+        !tab.editor ||
+        vm.classifyEditorEntry(tab.editor.workspaceIncarnation, tab.editor.entryIncarnation) ===
+          'absent'
+      )
+        return true
+      const entry = editorOwner.getLiveEntryForLifecycle(
+        tab.editor.workspaceIncarnation,
+        tab.editor.entryIncarnation
+      )
+      return !entry || !entry.value.reader.hasUnresolvedText()
+    },
+    [editorOwner, vm.classifyEditorEntry]
+  )
+
   const handleCloseWorkspaceTab = React.useCallback(
-    (id: string) => {
+    (id: string, closeDecisionToken?: symbol) => {
       const visibleTab = workspaceTabsRef.current.tabs.find(tab => tab.id === id)
       const current = vm.getWorkspaceTabs()
-      const closingTab = current.tabs.find(tab => tab.id === id)
-      if (!visibleTab || !closingTab || !isSameWorkspaceTabForGesture(visibleTab, closingTab))
+      const target = current.tabs.find(tab => tab.id === id)
+      if (!visibleTab || !target || !isSameWorkspaceTabForGesture(visibleTab, target)) return
+      if (!canCloseWorkspaceTab(target)) return
+      if (
+        target.kind === 'editor' &&
+        editorOwner.hasEditorCloseInteraction() &&
+        (!closeDecisionToken || !editorOwner.canCompleteCloseDecision(closeDecisionToken))
+      )
         return
+      if (target.kind === 'editor' && target.editor) {
+        const entry = editorOwner.getLiveEntryForLifecycle(
+          target.editor.workspaceIncarnation,
+          target.editor.entryIncarnation
+        )
+        if (entry?.value.reader.hasUnresolvedText()) {
+          setEditorCloseRiskAcknowledged(null)
+          setEditorCloseTarget({
+            tabId: id,
+            workspaceId: target.editor.workspaceIncarnation,
+            entryId: target.editor.entryIncarnation,
+            source: 'tab',
+            closeHold: editorOwner.holdCloseDecision(
+              target.editor.workspaceIncarnation,
+              target.editor.entryIncarnation
+            ),
+          })
+          if (current.activeTabId !== id) {
+            vm.beginUserNavigationIntent()
+            activateAndLaunch(state => selectWorkspaceTab(state, id))
+          }
+          return
+        }
+      }
       const wasActive = current.activeTabId === id
       const projected = closeWorkspaceTab(current, id)
       if (projected === current) return
-      releaseComposerDraftForWorkspaceTab(closingTab.draftOwnerId ?? id)
+      releaseComposerDraftForWorkspaceTab(target.draftOwnerId ?? id)
       if (wasActive || activeGfsDeepLinkRef.current?.ownerTabId === id) {
         vm.beginUserNavigationIntent()
       }
@@ -884,12 +1268,34 @@ export function App() {
       // launched is decided on the commit, not on App's last render: a pending
       // update may have made the closed tab the active one.
       activateAndLaunch(
-        state => closeWorkspaceTab(state, id),
+        state => {
+          const target = state.tabs.find(tab => tab.id === id)
+          return target && canCommitWorkspaceTabClose(target, closeDecisionToken)
+            ? closeWorkspaceTab(state, id)
+            : state
+        },
         wasActive ? () => revealWorkspaceTab(activeWorkspaceTab(projected), false) : undefined,
         ACTIVATED_TAB_LAUNCH
       )
+      const committed = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabsRef.current
+      if (target.kind === 'editor' && target.editor && !committed.tabs.some(tab => tab.id === id)) {
+        const entry = editorOwner.getLiveEntryForLifecycle(
+          target.editor.workspaceIncarnation,
+          target.editor.entryIncarnation
+        )
+        if (entry) editorOwner.retireReadEntry(target.editor.workspaceIncarnation, entry)
+      }
     },
-    [activateAndLaunch, revealWorkspaceTab, vm.beginUserNavigationIntent, vm.getWorkspaceTabs]
+    [
+      activateAndLaunch,
+      revealWorkspaceTab,
+      vm.beginUserNavigationIntent,
+      vm.getWorkspaceTabs,
+      vm.getWorkspaceTabsSnapshot,
+      canCloseWorkspaceTab,
+      canCommitWorkspaceTabClose,
+      editorOwner,
+    ]
   )
 
   // Session-only strip reorder (drag & drop / keyboard). It never changes the
@@ -971,6 +1377,159 @@ export function App() {
     setGfsRouteDialogRequestId(requestId)
     vm.openFilesSection(null)
   }, [vm.openFilesSection])
+
+  const isCurrentEditorEntry = React.useCallback(
+    (entry: EditorEntry<DocumentEditorEntry>) => {
+      const live = editorLiveStateRef.current.vm
+      const workspace = editorOwner.getWorkspace()
+      const identity = workspace?.workspace.identity
+      const scope = gfsSessionScope({
+        isAuthenticated: live.isAuthenticated,
+        me: live.me,
+        runtimeConfigState: live.runtimeConfigState,
+      })
+      const service = identity?.editorService
+      const currentConfig = live.runtimeConfigState?.currentConfig
+      const currentService =
+        currentConfig && live.runtimeConfigState
+          ? editorServiceBinding(
+              live.runtimeConfigState.envKey,
+              currentConfig.externalRestApiBaseUrl,
+              currentConfig.rpcProxyBaseUrl ?? ''
+            )
+          : null
+      return Boolean(
+        identity &&
+        workspace &&
+        scope &&
+        live.isAuthenticated === true &&
+        Number.isSafeInteger(live.sessionGeneration) &&
+        live.sessionGeneration! >= workspace.workspace.generationFloor &&
+        live.me?.id === identity.accountId &&
+        currentService?.environmentKey === service?.environmentKey &&
+        currentService?.restRouteBase === service?.restRouteBase &&
+        currentService?.configuredRpcOrigin === service?.configuredRpcOrigin &&
+        entry.workspaceId === identity.workspaceIncarnation &&
+        editorOwner.getLiveEntryForLifecycle(entry.workspaceId, entry.id) === entry
+      )
+    },
+    [editorOwner]
+  )
+
+  const handleEditGfsResource = React.useCallback(
+    async (resource: { gfsUri: string; name: string }) => {
+      const intent = vm.beginUserNavigationIntent()
+      const admittedWorkspace = editorOwner.getWorkspace()?.workspace
+      const workspaceIncarnation = admittedWorkspace?.identity.workspaceIncarnation ?? null
+      const currentAuthority = (entry?: EditorEntry<DocumentEditorEntry>) => {
+        if (entry) return isCurrentEditorEntry(entry)
+        const live = editorLiveStateRef.current.vm
+        const workspace = editorOwner.getWorkspace()
+        const identity = workspace?.workspace.identity
+        const scope = gfsSessionScope({
+          isAuthenticated: live.isAuthenticated,
+          me: live.me,
+          runtimeConfigState: live.runtimeConfigState,
+        })
+        const service = identity?.editorService
+        const currentConfig = live.runtimeConfigState?.currentConfig
+        const currentService =
+          currentConfig && live.runtimeConfigState
+            ? editorServiceBinding(
+                live.runtimeConfigState.envKey,
+                currentConfig.externalRestApiBaseUrl,
+                currentConfig.rpcProxyBaseUrl ?? ''
+              )
+            : null
+        if (
+          !identity ||
+          !workspace ||
+          !scope ||
+          !workspaceIncarnation ||
+          identity.workspaceIncarnation !== workspaceIncarnation ||
+          live.isAuthenticated !== true ||
+          !Number.isSafeInteger(live.sessionGeneration) ||
+          live.sessionGeneration! < workspace.workspace.generationFloor ||
+          live.me?.id !== identity.accountId ||
+          currentService?.environmentKey !== service?.environmentKey ||
+          currentService?.restRouteBase !== service?.restRouteBase ||
+          currentService?.configuredRpcOrigin !== service?.configuredRpcOrigin
+        )
+          return false
+        return identity.workspaceIncarnation === workspaceIncarnation
+      }
+      if (!workspaceIncarnation || !currentAuthority()) {
+        vm.pushToast('The file is not available in the current signed-in workspace.', 'error')
+        return
+      }
+      let admittedEntry: EditorEntry<DocumentEditorEntry> | null = null
+      const result = await editorCandidateController.edit({
+        uri: resource.gfsUri,
+        isIntentCurrent: () => editorLiveStateRef.current.vm.isNavigationIntentCurrent(intent),
+        canRead: () => currentAuthority(admittedEntry ?? undefined),
+        canExpose: () => currentAuthority(admittedEntry ?? undefined),
+        captureDisplayFence: () => {
+          const receipt = editorOwner.capture()
+          const entry = admittedEntry
+          const live = editorLiveStateRef.current.vm
+          const scope = gfsSessionScope({
+            isAuthenticated: live.isAuthenticated,
+            me: live.me,
+            runtimeConfigState: live.runtimeConfigState,
+          })
+          const generation = live.sessionGeneration
+          const key =
+            entry && scope && generation !== null
+              ? desktopQueryKeys.gfsAffordances(
+                  scope,
+                  entry.key.resourceId,
+                  entry.key.drive,
+                  generation
+                )
+              : null
+          const queryState = key ? queryClient.getQueryState(key) : undefined
+          const data = queryState?.data
+          const updateCount = queryState?.dataUpdateCount
+          const current = () => {
+            const now = editorOwner.capture()
+            const sameOwner =
+              now.slot === receipt.slot &&
+              now.resetFence === receipt.resetFence &&
+              now.bindingFence === receipt.bindingFence &&
+              now.readFence === receipt.readFence &&
+              now.publicationSequence === receipt.publicationSequence
+            const nowState = key ? queryClient.getQueryState(key) : undefined
+            const currentLive = editorLiveStateRef.current.vm
+            const nowScope = gfsSessionScope({
+              isAuthenticated: currentLive.isAuthenticated,
+              me: currentLive.me,
+              runtimeConfigState: currentLive.runtimeConfigState,
+            })
+            return Boolean(
+              scope &&
+              generation !== null &&
+              currentAuthority(entry ?? undefined) &&
+              currentLive.sessionGeneration === generation &&
+              nowScope === scope &&
+              sameOwner &&
+              nowState?.data === data &&
+              nowState?.dataUpdateCount === updateCount
+            )
+          }
+          return { current, release: current }
+        },
+      })
+      if (result.kind !== 'admitted') {
+        if (result.kind === 'failure')
+          vm.pushToast('The file could not be opened in the editor.', 'error')
+        return
+      }
+      admittedEntry = result.entry
+      const attached = attachEditorTab(vm, editorOwner, result, intent)
+      if (attached.kind !== 'attached') vm.pushToast('The editor tab could not be opened.', 'error')
+    },
+    [editorCandidateController, editorOwner, isCurrentEditorEntry, queryClient, vm]
+  )
 
   const handleGfsRouteDialogRequestHandled = React.useCallback((requestId: number) => {
     setGfsRouteDialogRequestId(current => (current === requestId ? 0 : current))
@@ -1381,7 +1940,10 @@ export function App() {
     path: null,
   })
   if (filesSeedRef.current.id !== activeFilesTabId) {
-    filesSeedRef.current = { id: activeFilesTabId, path: activeFilesTab?.files?.path ?? null }
+    filesSeedRef.current = {
+      id: activeFilesTabId,
+      path: activeFilesTab?.files?.path ?? null,
+    }
   }
   const filesSeedPath = filesSeedRef.current.path
   // Keep browser updates tied to the files tab and navigation intent that own
@@ -1458,7 +2020,6 @@ export function App() {
     scope: previewSessionScope,
     generation: previewSessionGeneration,
   }
-
   const refreshOpenPreview = React.useCallback(
     async (gfsUri: string, fromRetry = false) => {
       const ownsAuthority = () =>
@@ -1486,7 +2047,24 @@ export function App() {
       const isCurrentGeneration = () =>
         previewRefreshGenerationRef.current.get(gfsUri) === generation && ownsAuthority()
       try {
-        const resource = await window.clerum.gfs.resolve(gfsUri)
+        const editorWorkspace = editorOwner.getWorkspace()?.workspace
+        let resource: Awaited<ReturnType<typeof window.clerum.gfs.resolve>>
+        if (editorWorkspace) {
+          const resolved = await window.clerum.gfs.resolveWithEditorEvidence(
+            gfsUri,
+            editorWorkspace.identity
+          )
+          if (!isCurrentGeneration()) return
+          if (resolved.editorEvidence === 'session_expired')
+            editorOwner.purgeReadEntries(editorWorkspace.identity.workspaceIncarnation)
+          if (resolved.legacy.kind === 'error') throw new Error(resolved.legacy.message)
+          resource = {
+            ...resolved.legacy.resource,
+            pathCache: resolved.legacy.resource.pathCache ?? null,
+          }
+        } else {
+          resource = await window.clerum.gfs.resolve(gfsUri)
+        }
         if (!isCurrentGeneration()) return
         const preview =
           resource.kind === 'file'
@@ -1647,18 +2225,73 @@ export function App() {
   const activeFilesLocation = shownLocation?.kind === 'files' ? shownLocation.location : null
   const activeFilesLocationKind = activeFilesLocation?.kind === 'file' ? 'file' : 'dir'
   const activeFilesLocationUri = activeFilesLocation?.gfsUri ?? null
+  const watchEditorTab =
+    vm.navItem === DESKTOP_ROUTES.editor && vm.activeWorkspaceTab?.kind === 'editor'
+      ? vm.activeWorkspaceTab
+      : null
+  const watchEditorEntry = watchEditorTab?.editor
+    ? editorOwner.getLiveEntryForLifecycle(
+        watchEditorTab.editor.workspaceIncarnation,
+        watchEditorTab.editor.entryIncarnation
+      )
+    : null
+  const attachedEditorEntries = React.useMemo(
+    () =>
+      vm.workspaceTabs.tabs.flatMap(tab => {
+        if (tab.kind !== 'editor' || !tab.editor) return []
+        const entry = editorOwner.getLiveEntryForLifecycle(
+          tab.editor.workspaceIncarnation,
+          tab.editor.entryIncarnation
+        )
+        return entry ? [entry] : []
+      }),
+    [editorOwner, vm.workspaceTabs.tabs]
+  )
+  const editorEntriesByWatchKey = React.useMemo(() => {
+    const entries = new Map<string, typeof attachedEditorEntries>()
+    for (const entry of attachedEditorEntries) {
+      const uri = `gfs://${entry.key.drive}/${entry.key.resourceId.replace(/-/g, '').toLowerCase()}`
+      const key = gfsWatchKey('file', uri)
+      if (!key) continue
+      const matches = entries.get(key) ?? []
+      matches.push(entry)
+      entries.set(key, matches)
+    }
+    return entries
+  }, [attachedEditorEntries])
+  const watchEditorUri = watchEditorEntry
+    ? `gfs://${watchEditorEntry.key.drive}/${watchEditorEntry.key.resourceId.replace(/-/g, '').toLowerCase()}`
+    : null
+  const editorWatchSequenceRef = React.useRef(new WeakMap<object, number>())
+  const deliverEditorWatch = React.useCallback(
+    (key: string) => {
+      for (const entry of editorEntriesByWatchKey.get(key) ?? []) {
+        const sequence = editorWatchSequenceRef.current.get(entry) ?? 0
+        if (sequence >= Number.MAX_SAFE_INTEGER) continue
+        const next = sequence + 1
+        editorWatchSequenceRef.current.set(entry, next)
+        editorOwner.deliverWatch(entry.workspaceId, entry.id, entry.key, next)
+      }
+    },
+    [editorEntriesByWatchKey, editorOwner]
+  )
   const gfsWatchKeys = React.useMemo(
     () =>
       buildGfsWatchKeys([
+        { kind: 'file', uri: watchEditorUri },
         { kind: 'file', uri: activeWatchedPreviewUri },
         { kind: 'file', uri: pluginGfsPreview?.gfsUri },
         { kind: activeFilesLocationKind, uri: activeFilesLocationUri },
-        ...sidebarWatchedFolderUris.map(uri => ({ kind: 'dir' as const, uri })),
+        ...sidebarWatchedFolderUris.map(uri => ({
+          kind: 'dir' as const,
+          uri,
+        })),
       ]),
     [
       activeFilesLocationKind,
       activeFilesLocationUri,
       activeWatchedPreviewUri,
+      watchEditorUri,
       pluginGfsPreview?.gfsUri,
       sidebarWatchedFolderUris,
     ]
@@ -1727,7 +2360,10 @@ export function App() {
     [vm.addSuggestedFileReference, vm.addSuggestedLocationReference, vm.pushToast]
   )
   const tabReferenceSuggestionValue = React.useMemo<TabReferenceSuggestionValue>(
-    () => ({ candidate: tabReferenceSuggestion.candidate, accept: acceptTabReference }),
+    () => ({
+      candidate: tabReferenceSuggestion.candidate,
+      accept: acceptTabReference,
+    }),
     [acceptTabReference, tabReferenceSuggestion.candidate]
   )
 
@@ -1735,15 +2371,26 @@ export function App() {
     keys: gfsWatchKeys,
     userId: vm.isAuthenticated ? (vm.me?.id ?? null) : null,
     sessionKey: gfsWatchSessionKey,
+    onApplicableSessionExpired: () => {
+      const owner = editorDocumentOwner(document)
+      const workspace = owner.getWorkspace()
+      if (workspace) owner.purgeReadEntries(workspace.workspace.identity.workspaceIncarnation)
+    },
     onEvent: event => {
       switch (event.type) {
         case 'changed':
         case 'resync':
           for (const uri of fileUrisOfWatchEvent(event)) invalidateTabReference(uri)
-          for (const key of event.keys) reactToGfsWatchKey(key)
+          for (const key of event.keys) {
+            deliverEditorWatch(key)
+            reactToGfsWatchKey(key)
+          }
           return
         case 'rejected':
-          for (const key of event.keys) reactToGfsWatchKey(key)
+          for (const key of event.keys) {
+            deliverEditorWatch(key)
+            reactToGfsWatchKey(key)
+          }
           return
         case 'accessChanged':
           // Roots and open sharing dialogs re-read. Watched keys are not
@@ -1769,6 +2416,445 @@ export function App() {
     vm.activeWorkspaceTab?.kind === 'preview' ? vm.activeWorkspaceTab : undefined
   const activePreviewTabId = activePreviewTab?.id ?? null
   const activePreviewPayload = activePreviewTab?.preview ?? null
+  const activeEditorTab =
+    vm.activeWorkspaceTab?.kind === 'editor' ? vm.activeWorkspaceTab : undefined
+  const activeEditorWorkspace = editorOwner.getWorkspace()
+  const activeEditorEntry =
+    activeEditorTab?.editor && activeEditorWorkspace
+      ? editorOwner.getLiveEntryForLifecycle(
+          activeEditorTab.editor.workspaceIncarnation,
+          activeEditorTab.editor.entryIncarnation
+        )
+      : null
+  const activeEditorBinding = React.useMemo(
+    () =>
+      activeEditorEntry
+        ? {
+            entry: activeEditorEntry,
+            name: activeEditorEntry.value.name ?? 'Editor',
+            isCurrent: () => isCurrentEditorEntry(activeEditorEntry),
+          }
+        : null,
+    [activeEditorEntry, isCurrentEditorEntry]
+  )
+  const activeEditorVisible = Boolean(
+    activeEditorEntry &&
+    activeEditorBinding?.isCurrent() &&
+    activeEditorEntry.value.reader.presentation().kind === 'visible'
+  )
+  const editorPresentationHostRef = React.useRef<HTMLDivElement | null>(null)
+  const isEditorTabCurrent = React.useCallback(
+    (entry: EditorEntry<DocumentEditorEntry>, binding: { isCurrent(): boolean }) => {
+      const live = editorLiveStateRef.current.vm
+      const workspace = editorOwner.getWorkspace()
+      return checkCurrentEditorTab({
+        readSnapshot: live.getWorkspaceTabsSnapshot,
+        isTargetActive: state => {
+          const active = state.tabs.find(tab => tab.id === state.activeTabId)
+          return (
+            active?.kind === 'editor' &&
+            active.editor?.workspaceIncarnation === entry.workspaceId &&
+            active.editor.entryIncarnation === entry.id
+          )
+        },
+        navigationIntent: live.navigationIntentSequence,
+        isNavigationIntentCurrent: live.isNavigationIntentCurrent,
+        isRouteCurrent: () => live.navItem === DESKTOP_ROUTES.editor,
+        isBindingCurrent: () => {
+          const currentWorkspace = editorOwner.getWorkspace()
+          return Boolean(
+            binding.isCurrent() &&
+            currentWorkspace?.workspace === workspace?.workspace &&
+            currentWorkspace?.registry === workspace?.registry &&
+            workspace?.registry.getById(entry.workspaceId, entry.id) === entry
+          )
+        },
+        isVisible: () => entry.value.reader.view().kind === 'visible',
+      })
+    },
+    [editorOwner]
+  )
+  const startEditorSave = React.useCallback(
+    (
+      entry: EditorEntry<DocumentEditorEntry>,
+      binding: { isCurrent(): boolean },
+      intent: 'ordinary' | 'recovery' = 'ordinary'
+    ) => {
+      const workspace = editorOwner.getWorkspace()?.workspace.identity
+      if (!workspace) return
+      entry.value.reader.startSave({
+        intent,
+        budgetMs: 300_000,
+        canSave: () => isEditorTabCurrent(entry, binding),
+        eligibilityRevision: editorAuthorityRevision,
+        canAttribute: () => binding.isCurrent(),
+        attributionRevision: editorAttributionRevision,
+        send: (snapshot, budget) => {
+          const request: EditorSaveInput = {
+            workspace,
+            entryIncarnation: entry.id,
+            requestId: crypto.randomUUID(),
+            drive: entry.key.drive,
+            resourceId: entry.key.resourceId,
+            ...budget,
+            text: snapshot.text,
+            codec: snapshot.codec,
+            ifMatch: snapshot.ifMatch,
+          }
+          return window.clerum.gfs.editorSave(request)
+        },
+      })
+    },
+    [editorAttributionRevision, editorAuthorityRevision, editorOwner, isEditorTabCurrent]
+  )
+  React.useLayoutEffect(() => {
+    if (
+      !activeEditorEntry ||
+      !activeEditorBinding?.isCurrent() ||
+      activeEditorEntry.value.reader.status() !== 'idle'
+    )
+      return
+    activeEditorEntry.value.reader.start()
+  }, [activeEditorBinding, activeEditorEntry, vm.editorWorkspaceRevision])
+  React.useLayoutEffect(() => {
+    if (
+      !activeEditorEntry ||
+      !activeEditorBinding ||
+      !activeEditorTab ||
+      !activeEditorVisible ||
+      !editorPresentationHostRef.current
+    )
+      return
+    const entry = activeEditorEntry
+    const binding = activeEditorBinding
+    const current = () => isEditorTabCurrent(entry, binding)
+    const save = (intent?: 'ordinary' | 'recovery') =>
+      startEditorSave(entry, binding, intent ?? 'ordinary')
+    const resolveConflict = (receipt: object) => {
+      if (!entry.value.reader.continueObserved(receipt, current)) return
+    }
+    const presented = editorPresentationMount.present(
+      editorPresentationHostRef.current,
+      <EditorWorkspacePage
+        entry={entry}
+        name={binding.name}
+        isCurrent={current}
+        subscribe={subscribeEditorSignals}
+        snapshot={editorSignalsSnapshot}
+        hasCloseDecisionHold={editorOwner.hasCloseDecisionHold}
+        eligibilityRevision={editorAuthorityRevision}
+        save={save}
+        retry={() => {
+          if (current()) entry.value.reader.startReload()
+        }}
+        resolveConflict={resolveConflict}
+      />,
+      current,
+      subscribeEditorSignals
+    )
+    const token = presented ? editorPresentationMount.currentToken() : null
+    return () => {
+      if (token) editorPresentationMount.conceal(token)
+    }
+  }, [
+    activeEditorBinding,
+    activeEditorEntry,
+    activeEditorTab?.id,
+    activeEditorVisible,
+    editorAuthorityRevision,
+    editorAccessState,
+    editorPresentationHostRef,
+    editorPresentationMount,
+    editorSignalsSnapshot,
+    isEditorTabCurrent,
+    startEditorSave,
+    subscribeEditorSignals,
+  ])
+
+  const editorCloseDialog = (() => {
+    if (!editorCloseTarget) return null
+    const tabs = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabs
+    const tab = editorCloseTarget.tabId
+      ? tabs.tabs.find(
+          candidate =>
+            candidate.id === editorCloseTarget.tabId &&
+            candidate.kind === 'editor' &&
+            candidate.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+            candidate.editor.entryIncarnation === editorCloseTarget.entryId
+        )
+      : null
+    const entry = editorOwner.getLiveEntryForLifecycle(
+      editorCloseTarget.workspaceId,
+      editorCloseTarget.entryId
+    )
+    if ((editorCloseTarget.source === 'tab' && !tab) || !entry) return null
+    const reader = entry.value.reader
+    const projection = reader.presentation()
+    const visible = projection.kind === 'visible'
+    const compositionPending = reader.captureComposition() !== null
+    const unresolved = reader.hasUnresolvedText()
+    const writeRestricted = reader.writeRestrictionState().active
+    const saveRisk = reader.captureSaveRisk()
+    const remoteRisk = saveRisk.requiresWarning
+    const riskAcknowledged =
+      editorCloseRiskAcknowledged?.workspaceId === editorCloseTarget.workspaceId &&
+      editorCloseRiskAcknowledged.entryId === editorCloseTarget.entryId &&
+      editorCloseRiskAcknowledged.revision === saveRisk.revision
+    const closeCurrent = () => {
+      const current = vm.getWorkspaceTabsSnapshot?.() ?? workspaceTabsRef.current
+      const currentTab = editorCloseTarget.tabId
+        ? current.tabs.find(candidate => candidate.id === editorCloseTarget.tabId)
+        : null
+      return (
+        editorOwner.getLiveEntryForLifecycle(
+          editorCloseTarget.workspaceId,
+          editorCloseTarget.entryId
+        ) === entry &&
+        (editorCloseTarget.source === 'document' ||
+          Boolean(
+            currentTab?.kind === 'editor' &&
+            currentTab.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+            currentTab.editor.entryIncarnation === editorCloseTarget.entryId
+          ))
+      )
+    }
+    const revealTab =
+      editorCloseTarget.source === 'document' && visible
+        ? workspaceTabsRef.current.tabs.find(
+            candidate =>
+              candidate.kind === 'editor' &&
+              candidate.editor?.workspaceIncarnation === editorCloseTarget.workspaceId &&
+              candidate.editor.entryIncarnation === editorCloseTarget.entryId
+          )
+        : undefined
+    const closeResolvedTab = () => {
+      if (!closeCurrent() || reader.hasUnresolvedText()) return
+      setEditorCloseTarget(null)
+      setEditorCloseRiskAcknowledged(null)
+      if (editorCloseTarget.tabId)
+        handleCloseWorkspaceTab(editorCloseTarget.tabId, editorCloseTarget.closeHold.token)
+    }
+    if (!visible) {
+      return (
+        <ConfirmDialog
+          title="Editor unavailable"
+          body={
+            <>
+              <p>
+                The editor contents are concealed, so no file name or text is shown. Retry current
+                access or cancel to keep the draft.
+              </p>
+              <Button
+                onClick={() => {
+                  if (closeCurrent())
+                    editorOwner.requestConcealedProof(
+                      editorCloseTarget.workspaceId,
+                      editorCloseTarget.entryId
+                    )
+                }}
+              >
+                Retry current access
+              </Button>
+              {remoteRisk && <p>An earlier Save may still finish on the server.</p>}
+              {remoteRisk && (
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={riskAcknowledged}
+                    onChange={event =>
+                      setEditorCloseRiskAcknowledged(
+                        event.currentTarget.checked
+                          ? {
+                              workspaceId: editorCloseTarget.workspaceId,
+                              entryId: editorCloseTarget.entryId,
+                              revision: reader.captureSaveRisk().revision,
+                            }
+                          : null
+                      )
+                    }
+                  />
+                  I understand the earlier Save may still change the file.
+                </label>
+              )}
+            </>
+          }
+          cancelLabel="Keep editor work"
+          confirmLabel={
+            compositionPending ? 'Abandon unfinished composition' : 'Abandon hidden editor work'
+          }
+          onCancel={() => {
+            setEditorCloseTarget(null)
+            setEditorCloseRiskAcknowledged(null)
+          }}
+          onConfirm={() => {
+            if (compositionPending) {
+              const receipt = editorOwner.captureEntryComposition(
+                editorCloseTarget.workspaceId,
+                editorCloseTarget.entryId
+              )
+              if (receipt)
+                editorOwner.abandonEntryComposition(
+                  editorCloseTarget.workspaceId,
+                  editorCloseTarget.entryId,
+                  receipt
+                )
+              return
+            }
+            if (!closeCurrent() || (remoteRisk && !riskAcknowledged)) return
+            const receipt = editorOwner.captureHiddenAbandonment(
+              editorCloseTarget.workspaceId,
+              editorCloseTarget.entryId,
+              editorAuthorityRevision
+            )
+            if (!receipt) return
+            const applied = editorOwner.applyHiddenAbandonment(
+              editorCloseTarget.workspaceId,
+              editorCloseTarget.entryId,
+              receipt,
+              riskAcknowledged,
+              closeCurrent
+            )
+            if (applied) {
+              setEditorCloseTarget(null)
+              setEditorCloseRiskAcknowledged(null)
+              if (editorCloseTarget.tabId)
+                handleCloseWorkspaceTab(editorCloseTarget.tabId, editorCloseTarget.closeHold.token)
+            }
+          }}
+          tone="danger"
+        />
+      )
+    }
+    const activeBinding = activeEditorEntry === entry ? activeEditorBinding : null
+    return (
+      <ConfirmDialog
+        title={
+          editorCloseTarget.source === 'document'
+            ? 'Resolve editor work before closing'
+            : unresolved
+              ? 'Resolve editor work before closing'
+              : 'Close editor tab?'
+        }
+        body={
+          <>
+            <p>
+              {unresolved
+                ? writeRestricted
+                  ? `Unsaved work in ${projection.name}. Write access could not be confirmed. Attempt Save may modify the file; Discard restores the saved local base.`
+                  : `Unsaved work in ${projection.name}. Save is a real conditional file write. Discard restores the saved local base.`
+                : editorCloseTarget.source === 'document'
+                  ? 'The selected editor work is saved.'
+                  : `The work in ${projection.name} is saved. You can close this editor tab.`}
+            </p>
+            {compositionPending && (
+              <p>
+                The editor has unfinished text composition. Abandoning it keeps previously accepted
+                text.
+              </p>
+            )}
+            {remoteRisk && (
+              <>
+                <p>
+                  An earlier Save may still finish on the server after its local result became
+                  uncertain.
+                </p>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={riskAcknowledged}
+                    onChange={event =>
+                      setEditorCloseRiskAcknowledged(
+                        event.currentTarget.checked
+                          ? {
+                              workspaceId: editorCloseTarget.workspaceId,
+                              entryId: editorCloseTarget.entryId,
+                              revision: reader.captureSaveRisk().revision,
+                            }
+                          : null
+                      )
+                    }
+                  />
+                  I understand the earlier Save may still change the file.
+                </label>
+              </>
+            )}
+            {revealTab && (
+              <Button
+                onClick={() => {
+                  const intent = editorCloseTarget.presentationIntent
+                  if (
+                    intent === undefined ||
+                    !vm.isNavigationIntentCurrent(intent) ||
+                    !closeCurrent() ||
+                    editorOwner.getLiveEntryForLifecycle(
+                      editorCloseTarget.workspaceId,
+                      editorCloseTarget.entryId
+                    ) !== entry
+                  )
+                    return
+                  vm.beginUserNavigationIntent()
+                  setEditorCloseTarget(null)
+                  setEditorCloseRiskAcknowledged(null)
+                  activateAndLaunch(state => selectWorkspaceTab(state, revealTab.id))
+                }}
+              >
+                Reveal
+              </Button>
+            )}
+            {unresolved && !compositionPending && (
+              <Button
+                disabled={!activeBinding?.isCurrent() || reader.hasActiveSave()}
+                onClick={() => {
+                  if (closeCurrent() && activeBinding?.isCurrent())
+                    startEditorSave(entry, activeBinding, writeRestricted ? 'recovery' : 'ordinary')
+                }}
+              >
+                {writeRestricted ? 'Attempt Save (may modify file)' : 'Save draft'}
+              </Button>
+            )}
+          </>
+        }
+        cancelLabel="Keep editing"
+        confirmLabel={
+          compositionPending
+            ? 'Abandon unfinished composition'
+            : unresolved
+              ? editorCloseTarget.source === 'document'
+                ? 'Discard draft'
+                : 'Discard and close tab'
+              : editorCloseTarget.source === 'document'
+                ? 'Continue'
+                : 'Close tab'
+        }
+        onCancel={() => {
+          setEditorCloseTarget(null)
+          setEditorCloseRiskAcknowledged(null)
+        }}
+        onConfirm={() => {
+          if (!closeCurrent()) return
+          if (compositionPending) {
+            reader.abandonVisibleComposition()
+            return
+          }
+          if (remoteRisk && !riskAcknowledged) return
+          if (unresolved) {
+            if (
+              !reader.discardVisibleDraft({
+                riskRevision: saveRisk.revision,
+                warningAcknowledged: riskAcknowledged,
+              })
+            )
+              return
+          }
+          if (editorCloseTarget.source === 'document') {
+            setEditorCloseTarget(null)
+            setEditorCloseRiskAcknowledged(null)
+          } else closeResolvedTab()
+        }}
+        tone={unresolved && !compositionPending ? 'danger' : 'primary'}
+      />
+    )
+  })()
 
   const closePluginGfsPreview = React.useCallback(() => {
     setPluginGfsPreview(null)
@@ -2050,7 +3136,12 @@ export function App() {
     ): LaunchId | null => {
       const tabId = nextChatTabId()
       return activateAndLaunch(
-        state => openAppTab(state, { id: tabId, appRef: app.appRef, title: app.label }),
+        state =>
+          openAppTab(state, {
+            id: tabId,
+            appRef: app.appRef,
+            title: app.label,
+          }),
         () => seedLaunchConversation(conversationOrigin),
         { kind: 'newTab', tabId, app }
       )
@@ -3183,6 +4274,7 @@ export function App() {
     setChatSwitcherFocusRequestId(0)
   }, [vm.authenticatedPrincipalIdentity])
 
+  const commandActiveTab = workspaceTabs.tabs.find(tab => tab.id === workspaceTabs.activeTabId)
   const desktopCommandContext = React.useMemo(
     () => ({
       tabCount: workspaceTabs.tabs.length,
@@ -3205,10 +4297,21 @@ export function App() {
       appMounted:
         vm.navItem === DESKTOP_ROUTES.apps && Boolean(activeSandboxUiApp) && sandboxUiMounted,
       applicationBusy: vm.busy,
+      editorWorkAvailable: editorOwner.hasOffscreenUnresolvedWork(
+        commandActiveTab?.kind === 'editor'
+          ? (commandActiveTab.editor?.workspaceIncarnation ?? null)
+          : null,
+        commandActiveTab?.kind === 'editor'
+          ? (commandActiveTab.editor?.entryIncarnation ?? null)
+          : null
+      ),
     }),
     [
       activeSandboxUiApp,
       chatDrawerVisible,
+      commandActiveTab,
+      editorOwner,
+      editorOwnerRevision,
       sandboxUiMounted,
       vm.activeChatId,
       vm.busy,
@@ -3282,6 +4385,26 @@ export function App() {
           setCommandPaletteReturnToSandbox(origin === 'shortcut-sandbox')
           setCommandPaletteOpen(true)
         }
+        return
+      }
+      if (commandId === 'editor.unsavedEdits') {
+        const current = workspaceTabsRef.current
+        const active = current.tabs.find(tab => tab.id === current.activeTabId)
+        const target = editorOwner.captureNextOffscreenCloseTarget(
+          active?.kind === 'editor' ? (active.editor?.workspaceIncarnation ?? null) : null,
+          active?.kind === 'editor' ? (active.editor?.entryIncarnation ?? null) : null
+        )
+        if (!target) return
+        const navigationIntent = vm.navigationIntentSequence
+        setCommandPaletteOpen(false)
+        setCommandPaletteReturnToSandbox(false)
+        requestAnimationFrame(() => {
+          window.dispatchEvent(
+            new CustomEvent('editor:close-resolution-requested', {
+              detail: { target, navigationIntent },
+            })
+          )
+        })
         return
       }
       if (origin === 'palette') {
@@ -3625,6 +4748,7 @@ export function App() {
       statusTone: vm.statusTone,
       isAuthenticated: vm.isAuthenticated,
       sessionGeneration: vm.sessionGeneration,
+      presentationLifetimeId: vm.presentationLifetimeId,
       me: vm.me,
       email: vm.email,
       password: vm.password,
@@ -3701,6 +4825,7 @@ export function App() {
       vm.hasDependencyOutage,
       vm.isAuthenticated,
       vm.sessionGeneration,
+      vm.presentationLifetimeId,
       vm.loadSession,
       vm.loginScreen,
       vm.me,
@@ -3939,10 +5064,56 @@ export function App() {
     ]
   )
 
-  const chatSemanticModels = React.useMemo(
-    () => buildLoadedChatSemanticModels(vm.activeMessages),
-    [vm.activeMessages]
+  const chatPresentationLifetime = presentationLifetimeFor(document)
+  const chatPresentationIdentity = React.useSyncExternalStore(
+    chatPresentationLifetime.subscribe,
+    chatPresentationLifetime.current,
+    chatPresentationLifetime.current
   )
+  const chatPresentationRevision = vm.chatPresentationRevision
+  const isChatPresentationCurrent = vm.isChatPresentationCurrent
+  const semanticChatId = vm.activeChatId
+  const semanticAgent = vm.selectedAgent
+  const semanticScope = vm.artifactPresentationScope
+  const semanticScopeRevision = vm.artifactPresentationRevision
+  const checkSemanticScope = vm.isArtifactPresentationScopeCurrent
+  const chatHostEpoch =
+    vm.selectedAgent && vm.getHostAuthorityEpoch ? vm.getHostAuthorityEpoch(vm.selectedAgent) : null
+  const chatSemanticOwner = React.useMemo(
+    () =>
+      new ChatSemanticFailureOwner(() =>
+        Boolean(
+          chatPresentationIdentity &&
+          chatPresentationLifetime.current() === chatPresentationIdentity &&
+          semanticAgent &&
+          semanticScope !== undefined &&
+          semanticScopeRevision !== undefined &&
+          chatHostEpoch !== null &&
+          isChatPresentationCurrent?.(semanticChatId, semanticAgent, chatPresentationRevision) &&
+          checkSemanticScope?.(semanticScope, semanticScopeRevision, semanticAgent, chatHostEpoch)
+        )
+      ),
+    [
+      chatPresentationIdentity,
+      chatPresentationLifetime,
+      semanticAgent,
+      semanticChatId,
+      semanticScope,
+      semanticScopeRevision,
+      checkSemanticScope,
+      chatHostEpoch,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+    ]
+  )
+  const chatSemanticStage = React.useMemo(
+    () => chatSemanticOwner.stage(vm.activeMessages, vm.chatMessagesLoading),
+    [chatSemanticOwner, vm.activeMessages, vm.chatMessagesLoading]
+  )
+  React.useLayoutEffect(() => {
+    chatSemanticOwner.commit(chatSemanticStage)
+  }, [chatSemanticOwner, chatSemanticStage])
+  const chatSemanticModels = chatSemanticStage.models
 
   const chatThreadStateValue = React.useMemo(
     () => ({
@@ -3957,6 +5128,16 @@ export function App() {
       progressByMessageId: vm.progressByMessageId,
       localSearchQuery: chatLocalSearchOpen ? chatLocalSearchState.query : '',
       localSearchCurrentMatch: chatLocalSearchOpen ? chatLocalSearchState.currentMatch : null,
+      artifactPresentationScope: vm.artifactPresentationScope,
+      artifactPresentationRevision: vm.artifactPresentationRevision,
+      hostAuthorityRevision: vm.hostAuthorityRevision,
+      getHostAuthorityEpoch: vm.getHostAuthorityEpoch,
+      isArtifactPresentationScopeCurrent: vm.isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+      semanticFailuresByMessageId: chatSemanticStage.failures,
+      canShowSemanticFailure: (messageId: string, source: string) =>
+        chatSemanticOwner.mayPresent(chatSemanticStage, messageId, source),
       semanticModelsByMessageId: new Map(
         chatSemanticModels.map(model => [model.messageId, model] as const)
       ),
@@ -3971,6 +5152,15 @@ export function App() {
       vm.handleLoadOlderMessages,
       vm.activityByMessageId,
       vm.progressByMessageId,
+      vm.artifactPresentationScope,
+      vm.artifactPresentationRevision,
+      vm.hostAuthorityRevision,
+      vm.getHostAuthorityEpoch,
+      vm.isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+      chatSemanticOwner,
+      chatSemanticStage,
       chatLocalSearchOpen,
       chatLocalSearchState,
       chatSemanticModels,
@@ -4069,7 +5259,7 @@ export function App() {
         <>
           <p>
             You are signed in to the REST API host{' '}
-            <strong>{pendingSwitchCurrentHost || 'unknown'}</strong>. The Profile UI link requests{' '}
+            <strong>{pendingSwitchCurrentHost || 'unknown'}</strong>. The Profile UI link requests
             the REST API host <strong>{pendingSwitchTargetHost || 'unknown'}</strong>. Switching
             will sign you out and interrupt activity in the current environment.
           </p>
@@ -4222,6 +5412,7 @@ export function App() {
                                       onSelect={handleSidebarNavSelect}
                                       onOpenFilesSection={vm.openFilesSection}
                                       onOpenPreviewSection={vm.openPreviewSection}
+                                      onEditFile={handleEditGfsResource}
                                       onVisibleExpandedFoldersChange={setSidebarWatchedFolderUris}
                                       pushToast={vm.pushToast}
                                       toggleRequestId={sidebarToggleRequestId}
@@ -4339,6 +5530,7 @@ export function App() {
                                               vm.appsPickerActive ? null : workspaceTabs.activeTabId
                                             }
                                             onClose={handleCloseWorkspaceTab}
+                                            canClose={canCloseWorkspaceTab}
                                             onReorder={handleReorderWorkspaceTab}
                                             onSelect={handleSelectWorkspaceTab}
                                             panelId={
@@ -4391,6 +5583,7 @@ export function App() {
                                           <FilesPage
                                             key={activeFilesTabId ?? 'files'}
                                             pushToast={vm.pushToast}
+                                            onEdit={handleEditGfsResource}
                                             titlebarLeadingTarget={titlebarLeadingRoot}
                                             workspaceTabId={activeFilesTabId ?? undefined}
                                             pendingGfsUri={filesSeedPath}
@@ -4433,6 +5626,7 @@ export function App() {
                                               reloadVersion={activePreviewPayload.reloadVersion}
                                               unavailable={activePreviewPayload.unavailable}
                                               pushToast={vm.pushToast}
+                                              onEdit={handleEditGfsResource}
                                               onOpenRoute={handleOpenGfsRoute}
                                               onRenameCommitted={renamedUri => {
                                                 void refreshOpenPreview(renamedUri)
@@ -4440,6 +5634,64 @@ export function App() {
                                               titlebarLeadingTarget={titlebarLeadingRoot}
                                             />
                                           )}
+                                        {vm.navItem === DESKTOP_ROUTES.editor &&
+                                          activeEditorTab &&
+                                          activeEditorEntry &&
+                                          activeEditorBinding &&
+                                          activeEditorVisible && (
+                                            <div
+                                              ref={editorPresentationHostRef}
+                                              className="editor-presentation-host"
+                                            />
+                                          )}
+                                        {vm.navItem === DESKTOP_ROUTES.editor &&
+                                          activeEditorTab &&
+                                          (!activeEditorTab.editor ||
+                                            !activeEditorEntry ||
+                                            !activeEditorBinding ||
+                                            !activeEditorVisible) &&
+                                          (activeEditorEntry &&
+                                          activeEditorBinding?.isCurrent() &&
+                                          activeEditorEntry.value.reader.status() === 'loading' ? (
+                                            <section className="page" aria-label="Editor">
+                                              <p role="status">Loading editor…</p>
+                                            </section>
+                                          ) : (
+                                            <section
+                                              className="page"
+                                              aria-label="Editor unavailable"
+                                            >
+                                              <h2>Editor unavailable</h2>
+                                              {activeEditorEntry && activeEditorBinding ? (
+                                                <>
+                                                  <p role="status">
+                                                    The file is unavailable until current access can
+                                                    be confirmed.
+                                                  </p>
+                                                  <Button
+                                                    onClick={() =>
+                                                      activeEditorEntry.value.reader.start()
+                                                    }
+                                                    disabled={!activeEditorBinding.isCurrent()}
+                                                  >
+                                                    Retry
+                                                  </Button>
+                                                </>
+                                              ) : !activeEditorTab.editor ||
+                                                editorOwner.classifyEntry(
+                                                  activeEditorTab.editor.workspaceIncarnation,
+                                                  activeEditorTab.editor.entryIncarnation
+                                                ) === 'absent' ? (
+                                                <Button
+                                                  onClick={() =>
+                                                    handleCloseWorkspaceTab(activeEditorTab.id)
+                                                  }
+                                                >
+                                                  Close
+                                                </Button>
+                                              ) : null}
+                                            </section>
+                                          ))}
                                         {vm.navItem === DESKTOP_ROUTES.connectors && (
                                           <McpServersPage />
                                         )}
@@ -4575,6 +5827,7 @@ export function App() {
                                   {environmentSetupSuccessDialog}
                                   {sandboxUiDeepLinkDialog}
                                   {gfsDeepLinkDialog}
+                                  {editorCloseDialog}
                                   {pluginConsentPrompt ? (
                                     <PluginConsentModal
                                       request={pluginConsentPrompt}

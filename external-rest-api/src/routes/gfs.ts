@@ -512,6 +512,10 @@ export function createGfsRouter(options: GfsRouterOptions = {}): Router {
         })
       )
       res.status(upstream.status)
+      if (upstream.status >= 200 && upstream.status < 300) {
+        const version = upstream.headers.get('x-gfs-version')
+        if (version) res.setHeader('x-gfs-version', version)
+      }
       for (const header of STREAM_HEADERS) {
         const value = upstream.headers.get(header)
         if (value) res.setHeader(header, value)
@@ -527,6 +531,7 @@ export function createGfsRouter(options: GfsRouterOptions = {}): Router {
         res
       )
     } catch (error) {
+      if (!res.headersSent) res.removeHeader('x-gfs-version')
       forwardControlApiError(error, res, next)
     }
   })

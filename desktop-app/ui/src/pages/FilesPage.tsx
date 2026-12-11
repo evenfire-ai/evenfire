@@ -115,6 +115,7 @@ import {
   runGfsUpload,
 } from '@/gfs/resourceActionRunners'
 import type { GfsActionRunnerDeps } from '@/gfs/resourceActionRunners.types'
+import { MAX_EDITOR_BYTES, isEditorSupportedName } from '../../../src/gfs/editorPolicy'
 import type { FilesPageProps, GfsDriveResource } from './FilesPage.types'
 
 function hasBit(affordances: { held?: string[] } | null | undefined, bit: string): boolean {
@@ -236,6 +237,7 @@ export function FilesPage({
   onResolvedLocationChange,
   onLocationChange,
   onOpenPreview,
+  onEdit,
   onOpenPendingGfsPreview,
   routeDialogRequestId = 0,
   onRouteDialogRequestHandled,
@@ -2418,6 +2420,17 @@ export function FilesPage({
             share: () => openManage(resource),
             delete: () => openDeleteTarget(resource),
             preview: () => void openFilePreview(resource),
+            edit:
+              onEdit &&
+              resource.kind === 'file' &&
+              availability.canWrite &&
+              isEditorSupportedName(resource.name) &&
+              typeof resource.bytes === 'number' &&
+              Number.isSafeInteger(resource.bytes) &&
+              resource.bytes >= 0 &&
+              resource.bytes <= MAX_EDITOR_BYTES
+                ? () => onEdit(resource)
+                : undefined,
             download: () => void handleDownload(resource.gfsUri, resource.name),
             'download-zip': () => void handleFolderZipDownload(resource),
           },

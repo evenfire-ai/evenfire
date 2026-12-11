@@ -10,6 +10,7 @@ export const DESKTOP_ROUTES = {
   connectors: 'mcp-servers',
   files: 'files',
   preview: 'preview',
+  editor: 'editor',
   settings: 'settings',
 } as const
 

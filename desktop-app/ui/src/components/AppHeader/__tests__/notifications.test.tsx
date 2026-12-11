@@ -28,7 +28,17 @@ const RENDERER_SRC = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 
 
 function AuthContextTestWrapper({ children }: PropsWithChildren) {
   return (
-    <AuthContext.Provider value={{ me: null } as AuthContextValue}>{children}</AuthContext.Provider>
+    <AuthContext.Provider
+      value={
+        {
+          isAuthenticated: true,
+          me: null,
+          presentationLifetimeId: 'notification-test-lifetime',
+        } as unknown as AuthContextValue
+      }
+    >
+      {children}
+    </AuthContext.Provider>
   )
 }
 

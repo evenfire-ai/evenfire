@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import { useAgentChatActionsContext } from '@contexts/AgentChatActionsContext'
 import { useChatComposerStateContext } from '@contexts/ChatComposerStateContext'
@@ -33,7 +34,10 @@ import { HTML_PREVIEW_INLINE_MAX_BYTES } from '@constants/htmlPreview'
 import { useConfirmedChatDelete } from '@hooks/useConfirmedChatDelete'
 import { useInlineRename } from '@hooks/useInlineRename'
 import type { AccessCatalog, ChatMessageAttachment } from '../../../../src/types'
+import { ArtifactPresentationOwner } from '../../lib/artifactPresentation'
+import { extractArtifactNames } from '../../lib/artifacts'
 import { estimateBase64DecodedLength } from '../../lib/base64Size'
+import { ChatBodyFailureOwner } from '../../lib/chatBodyFailure'
 import { chatMessageDomId } from '../../lib/chatLocalSearch'
 import {
   getChatMessageAttachmentTypeLabel,
@@ -47,9 +51,11 @@ import {
   formatRelativeTime,
   looksLikeJson,
 } from '../../lib/format'
+import { presentationLifetimeFor } from '../../lib/presentationLifetime'
 import { resolveTaskActionState } from '../../pages/AgentsPage.helpers'
 import type { AgentChatMessage, ProgressStep, TaskProgress } from '../../uiTypes'
 import { ProgressStepper } from '../ProgressStepper'
+import { ChatMarkdownBoundary } from './ChatMarkdownBoundary'
 import { ChatMarkdownContent } from './ChatMarkdownContent'
 import { ChatStateBadge } from './ChatStateBadge'
 import { InFlightAssistantPlaceholder } from './InFlightAssistantPlaceholder'
@@ -317,6 +323,14 @@ export function ChatThread({
     localSearchQuery,
     localSearchCurrentMatch,
     semanticModelsByMessageId,
+    semanticFailuresByMessageId,
+    canShowSemanticFailure,
+    artifactPresentationScope,
+    artifactPresentationRevision,
+    getHostAuthorityEpoch,
+    isArtifactPresentationScopeCurrent,
+    chatPresentationRevision,
+    isChatPresentationCurrent,
   } = useChatThreadStateContext()
   const {
     chatList,
@@ -334,6 +348,113 @@ export function ChatThread({
     handleAddComposerReferenceAttachments: onAddComposerReferenceAttachments,
   } = useAgentChatActionsContext()
   const { cancelTask: onCancelTask } = useMcpRuntimeContext()
+
+  const presentationLifetime = presentationLifetimeFor(document)
+  const presentationIdentity = useSyncExternalStore(
+    presentationLifetime.subscribe,
+    presentationLifetime.current,
+    presentationLifetime.current
+  )
+  const hostEpoch =
+    selectedAgent && getHostAuthorityEpoch ? getHostAuthorityEpoch(selectedAgent) : null
+  const artifactOwner = useMemo(
+    () =>
+      new ArtifactPresentationOwner(() =>
+        Boolean(
+          presentationIdentity &&
+          presentationLifetime.current() === presentationIdentity &&
+          (!isChatPresentationCurrent ||
+            (chatPresentationRevision !== undefined &&
+              isChatPresentationCurrent(activeChatId, selectedAgent, chatPresentationRevision))) &&
+          (!isArtifactPresentationScopeCurrent ||
+            (artifactPresentationScope !== undefined &&
+              selectedAgent &&
+              artifactPresentationRevision !== undefined &&
+              hostEpoch !== null &&
+              isArtifactPresentationScopeCurrent(
+                artifactPresentationScope,
+                artifactPresentationRevision,
+                selectedAgent,
+                hostEpoch
+              )))
+        )
+      ),
+    [
+      activeChatId,
+      selectedAgent,
+      presentationIdentity,
+      presentationLifetime,
+      artifactPresentationScope,
+      artifactPresentationRevision,
+      hostEpoch,
+      isArtifactPresentationScopeCurrent,
+      chatPresentationRevision,
+      isChatPresentationCurrent,
+    ]
+  )
+  const chatBodyOwner = useMemo(
+    () => new ChatBodyFailureOwner(() => artifactOwner.isLive()),
+    [artifactOwner]
+  )
+  const artifactOwners = useRef(new Map<ArtifactPresentationOwner, number>())
+  useEffect(() => {
+    const owners = artifactOwners.current
+    owners.set(artifactOwner, (owners.get(artifactOwner) ?? 0) + 1)
+    return () => {
+      owners.set(artifactOwner, (owners.get(artifactOwner) ?? 1) - 1)
+      // StrictMode immediately remounts effects; retire only an owner that stayed detached.
+      queueMicrotask(() => {
+        if (owners.get(artifactOwner) === 0) {
+          owners.delete(artifactOwner)
+          const errors: unknown[] = []
+          try {
+            artifactOwner.dispose()
+          } catch (error) {
+            errors.push(error)
+          }
+          try {
+            chatBodyOwner.dispose()
+          } catch (error) {
+            errors.push(error)
+          }
+          if (errors.length === 1) throw errors[0]
+          if (errors.length > 1)
+            throw new AggregateError(errors, 'chat presentation cleanup failed')
+        }
+      })
+    }
+  }, [artifactOwner, chatBodyOwner])
+  const artifactMessages = useRef<{
+    owner: ArtifactPresentationOwner
+    ids: Set<string>
+    markdownIds: Set<string>
+  } | null>(null)
+  useEffect(() => {
+    if (chatMessagesLoading) return
+    const ids = new Set(activeMessages.map(message => message.id))
+    const markdownIds = new Set(
+      activeMessages
+        .filter(
+          message =>
+            message.role === 'assistant' && !message.isError && !looksLikeJson(message.content)
+        )
+        .map(message => message.id)
+    )
+    const previous = artifactMessages.current
+    if (previous?.owner === artifactOwner) {
+      for (const id of previous.ids)
+        if (!ids.has(id)) {
+          artifactOwner.retireMessage(id)
+          chatBodyOwner.retireMessage(id)
+        }
+      for (const id of previous.markdownIds)
+        if (ids.has(id) && !markdownIds.has(id)) chatBodyOwner.retireMessage(id)
+    }
+    if (selectedAgent)
+      for (const message of activeMessages)
+        artifactOwner.retainNames(message.id, selectedAgent, extractArtifactNames(message.content))
+    artifactMessages.current = { owner: artifactOwner, ids, markdownIds }
+  }, [activeMessages, artifactOwner, chatBodyOwner, chatMessagesLoading, selectedAgent])
 
   const [copiedMessageKey, setCopiedMessageKey] = useState<string | null>(null)
   const [showAllSessions, setShowAllSessions] = useState(false)
@@ -767,7 +888,8 @@ export function ChatThread({
                         message.role === 'user' ? parseChatMessageDisplay(message.content) : null
                       const displayContent = parsedUserMessage?.content ?? message.content
                       const semanticModel = semanticModelsByMessageId.get(message.id)
-                      if (!semanticModel) return null
+                      const semanticFailure = semanticFailuresByMessageId?.get(message.id)
+                      if (!semanticModel && semanticFailure?.source !== message.content) return null
                       const activeSearchOccurrence =
                         localSearchCurrentMatch?.messageId === message.id
                           ? localSearchCurrentMatch.occurrence
@@ -848,7 +970,7 @@ export function ChatThread({
                                 <div className="error-bubble-message">
                                   {localSearchQuery ? (
                                     <ChatMarkdownContent
-                                      model={semanticModel}
+                                      model={semanticModel!}
                                       query={localSearchQuery}
                                       activeOccurrence={activeSearchOccurrence}
                                     />
@@ -877,7 +999,7 @@ export function ChatThread({
                               {isJson ? (
                                 <pre className="message-block json-content">
                                   <ChatMarkdownContent
-                                    model={semanticModel}
+                                    model={semanticModel!}
                                     query={localSearchQuery}
                                     activeOccurrence={activeSearchOccurrence}
                                   />
@@ -888,16 +1010,39 @@ export function ChatThread({
                                     className="chat-md-root"
                                     onClick={handleAssistantMarkdownClick}
                                   >
-                                    <ChatMarkdownContent
-                                      model={semanticModel}
-                                      query={localSearchQuery}
-                                      activeOccurrence={activeSearchOccurrence}
-                                    />
+                                    {semanticModel ? (
+                                      <ChatMarkdownBoundary
+                                        owner={presentationIdentity ? chatBodyOwner : undefined}
+                                        messageId={message.id}
+                                        source={semanticModel.contentRevision}
+                                      >
+                                        <ChatMarkdownContent
+                                          model={semanticModel}
+                                          query={localSearchQuery}
+                                          activeOccurrence={activeSearchOccurrence}
+                                        />
+                                      </ChatMarkdownBoundary>
+                                    ) : canShowSemanticFailure?.(message.id, message.content) ? (
+                                      <p role="status">Could not display Markdown.</p>
+                                    ) : null}
                                   </div>
                                   {selectedAgent && !hasResponseFileAttachment && (
                                     <MessageArtifactActions
+                                      key={JSON.stringify([
+                                        activeChatId,
+                                        selectedAgent,
+                                        presentationIdentity?.id ?? null,
+                                        artifactPresentationScope ?? null,
+                                        artifactPresentationRevision ?? null,
+                                        hostEpoch,
+                                        chatPresentationRevision ?? null,
+                                      ])}
                                       hostRef={selectedAgent}
                                       content={displayContent}
+                                      messageId={message.id}
+                                      presentationOwner={
+                                        presentationIdentity ? artifactOwner : undefined
+                                      }
                                     />
                                   )}
                                   {workflowArtifactScopeForAssistant ? (
@@ -909,7 +1054,7 @@ export function ChatThread({
                               ) : displayContent ? (
                                 <p className="message-block">
                                   <ChatMarkdownContent
-                                    model={semanticModel}
+                                    model={semanticModel!}
                                     query={localSearchQuery}
                                     activeOccurrence={activeSearchOccurrence}
                                   />
