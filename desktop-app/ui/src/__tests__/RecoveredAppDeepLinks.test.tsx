@@ -8011,11 +8011,30 @@ describe('App deep-link orchestration', () => {
       const realController: { current: AppController | null } = { current: null }
       // Returning to a saved chat selects it provisionally; Send is refused until the
       // selection settles, so wait for the confirmed transcript before sending.
-      const settleSavedChatSelection = async () => {
-        await waitFor(() => expect(realController.current?.chatMessagesLoading).toBe(false))
-        await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+      const settleSavedChatSelection = async (chatId: string, selectionRead: number) => {
+        await waitFor(() => {
+          expect(
+            clerum.chat.loadMessages.mock.calls
+              .slice(selectionRead)
+              .some(([, requestedChatId]) => requestedChatId === chatId)
+          ).toBe(true)
+        })
+        const completedRead = clerum.chat.loadMessages.mock.results
+          .slice(selectionRead)
+          .find((result, index) => {
+            const call = clerum.chat.loadMessages.mock.calls[selectionRead + index]
+            return call?.[1] === chatId && result.type === 'return'
+          })
+        if (!completedRead || completedRead.type !== 'return') {
+          throw new Error(`Saved chat ${chatId} did not start its local transcript read`)
+        }
         await act(async () => {
-          await new Promise(resolve => setTimeout(resolve, 0))
+          await completedRead.value
+        })
+        await waitFor(() => {
+          expect(realController.current?.activeChatId).toBe(chatId)
+          expect(realController.current?.selectedAgent).toBe('agent-x')
+          expect(realController.current?.chatMessagesLoading).toBe(false)
         })
       }
       vi.mocked(useAppController).mockImplementation(() => {
@@ -8222,6 +8241,7 @@ describe('App deep-link orchestration', () => {
         })
         if (navigateAway) {
           await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+          const selectionRead = clerum.chat.loadMessages.mock.calls.length
           await act(async () => {
             realController.current?.handleSelectChatAgent('agent-x', {
               chatId: createdChatId,
@@ -8229,7 +8249,7 @@ describe('App deep-link orchestration', () => {
             })
           })
           await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
-          await settleSavedChatSelection()
+          await settleSavedChatSelection(createdChatId, selectionRead)
         }
         if (_action === 'edit') {
           expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.attachments).toEqual([
@@ -8262,6 +8282,7 @@ describe('App deep-link orchestration', () => {
             expect(realController.current?.composerFileAttachments).toEqual([])
             expect(realController.current?.composerImageAttachments).toEqual([])
             expect(realController.current?.composerReferenceAttachments).toEqual([])
+            const selectionRead = clerum.chat.loadMessages.mock.calls.length
             await act(async () => {
               realController.current?.handleSelectChatAgent('agent-x', {
                 chatId: createdChatId,
@@ -8269,7 +8290,7 @@ describe('App deep-link orchestration', () => {
               })
             })
             await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
-            await settleSavedChatSelection()
+            await settleSavedChatSelection(createdChatId, selectionRead)
             expect(realController.current?.composerFileAttachments).toContainEqual(
               expect.objectContaining({ filename: 'later-edit.txt', status: 'ready' })
             )
