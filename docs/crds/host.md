@@ -51,7 +51,7 @@ represents a single LLM agent instance (an "agent" in Control UI and the Desktop
 | `spec.desktop` | object | no | Desktop environment configuration. |
 | `spec.desktop.browser` | boolean | no | Enable Playwright browser tools (`browser_open`, `browser_screenshot`, etc.). |
 | `spec.desktop.x11` | boolean | no | Enable X11 desktop tools (`desktop_screenshot`, `desktop_click`, `desktop_type`, etc.). |
-| `spec.lifecycle.stateless` | boolean | no | Default `false`. Enables the stateless lifecycle: session state is persisted to the workspace volume and the controller may scale the agent to zero while idle (`status.lifecycle.state: suspended`). Rejected at reconcile (condition `StatelessEnableRejected`) for Hosts with channels or a desktop. |
+| `spec.lifecycle.stateless` | boolean | no | Default `false`. Enables the stateless lifecycle: session state is persisted to the workspace volume and the controller may scale the agent to zero while idle (`status.lifecycle.state: suspended`). Rejected at reconcile (condition `StatelessEnableRejected`) for Hosts with channels or a desktop. Control UI labels `true` **Stateless** and absent or `false` **Stateful**. |
 | `spec.personalization` | object | no | Identity files (admin-managed, read-only to the agent). |
 | `spec.personalization.enabled` | boolean | no | Whether mcp-host should reconcile identity files from this block. |
 | `spec.personalization.identity` | string | no | Content of `IDENTITY.md` (system-prompt section "## Identity"). |
