@@ -376,9 +376,37 @@ type CleanupCandidate = { owner: string | undefined; kind: string; name: string 
 /** One pass's view of a Host's CommunicationChannels, taken from the cache. */
 type ChannelReaderSnapshot = {
   ccCount: number
-  /** Distinct credentials Secret names, sorted. */
+  /**
+   * The Secrets the channel reader is granted: the own credentials Secret of
+   * each channel whose ref names it. Distinct, sorted.
+   */
   secretNames: string[]
+  /** `secretName` is the name the channel's ref carries, granted or not. */
   channels: Array<{ name: string; namespace: string; secretName?: string }>
+}
+
+/**
+ * Name of a CommunicationChannel's own credentials Secret. control-api's
+ * `ccCredentialsSecretName` creates the Secret under this name; both sides are
+ * pinned to `tests/contracts/communication-channel-credentials-secret-names.json`.
+ */
+export function communicationChannelCredentialsSecretName(ccName: string): string {
+  return `cc-${ccName}-credentials`
+}
+
+/**
+ * The Secret a channel's ref lets its Host's channel reader get: the ref's name
+ * when it is exactly the channel's own credentials Secret, undefined otherwise.
+ * Granting any other name would let whoever writes a channel spec hand the
+ * reader any Secret of the channels namespace.
+ */
+function grantedCredentialsSecretName(channel: {
+  name: string
+  secretName?: string
+}): string | undefined {
+  return channel.secretName === communicationChannelCredentialsSecretName(channel.name)
+    ? channel.secretName
+    : undefined
 }
 
 /** What the per-channel SecretResolved condition is derived from in one turn. */
@@ -390,7 +418,7 @@ type ChannelSecretConditionInput = {
    * has no such verdict: RBAC failed, or (in a reconcile) the revision or the
    * Deployment step threw. A revision patch passes the computed set even when
    * its Deployment patch throws. While undefined and RBAC did not fail,
-   * channels that name a Secret get no verdict (logged) and the
+   * channels that name their own credentials Secret get no verdict and the
    * unavailable-credentials gauge is left unchanged.
    */
   notFoundSecretNames: ReadonlySet<string> | undefined
@@ -3549,7 +3577,7 @@ export class HostReconciler {
     const secretNames = [
       ...new Set(
         channels
-          .map(channel => channel.secretName)
+          .map(grantedCredentialsSecretName)
           .filter((name): name is string => name !== undefined)
       ),
     ].sort()
@@ -3567,7 +3595,8 @@ export class HostReconciler {
   /**
    * Ensure the per-Host channel-reader ServiceAccount, Role and RoleBinding in
    * the channels namespace for one snapshot. The Role lets the reader list and
-   * watch CommunicationChannels and get exactly the Host's credentials Secrets.
+   * watch CommunicationChannels and get exactly the snapshot's granted Secrets:
+   * the own credentials Secrets its Host's channels name.
    *
    * Stricter than the Host-namespace RBAC helpers: these objects live in the
    * shared channels namespace, so an object that HCC does not own for this
@@ -3753,7 +3782,7 @@ export class HostReconciler {
    * Idempotent reconcile of the per-Host channel-reader Deployment. Mirrors
    * the PVC create-or-replace pattern at hostReconciler.ts:497-519.
    *
-   * - Reads existing per-host credentials Secret to seed the
+   * - Reads the credentials Secrets the reader is granted to seed the
    *   clerum.io/credentials-revision pod template annotation, so the initial
    *   pod boots with the right hash and doesn't get rolled twice when
    *   SecretInformer fires later.
@@ -3848,8 +3877,8 @@ export class HostReconciler {
   /**
    * Patch the `clerum.io/credentials-revision` annotation on the per-Host
    * channel-reader Deployment so K8s rolls the pod. Revision = sha256 of
-   * the host's credentials Secret content (empty when no per-CC Secret
-   * resolves yet). Idempotent on unchanged input — patches the same value
+   * the content of the credentials Secrets the reader is granted (empty when
+   * it is granted none). Idempotent on unchanged input — patches the same value
    * are no-ops at the K8s layer.
    *
    * Strategic-merge-patch preserves any other annotations on the pod
@@ -3950,7 +3979,7 @@ export class HostReconciler {
 
   /**
    * Compute the revision for a host by hashing the data of the credentials
-   * Secrets its snapshot names. Returns '' when the snapshot names none, and
+   * Secrets its snapshot grants. Returns '' when the snapshot grants none, and
    * the names whose read answered 404 (they are left out of the hash). Any
    * other read failure rejects.
    */
@@ -4016,6 +4045,15 @@ export class HostReconciler {
             status: 'True',
             reason: 'NoSecretRef',
             message: `No credentials Secret is referenced; the channel reader of Host "${hostName}" needs none.`,
+          },
+        })
+      } else if (grantedCredentialsSecretName(channel) === undefined) {
+        verdicts.push({
+          channel,
+          condition: {
+            status: 'False',
+            reason: 'ReaderAccessNotGranted',
+            message: `Secret "${namespace}/${secretName}" is not this channel's credentials Secret ("${namespace}/${communicationChannelCredentialsSecretName(channel.name)}"). HCC grants the channel reader of Host "${hostName}" access to a channel's own credentials Secret only, so this reference grants none.`,
           },
         })
       } else if (rbacFailed) {
@@ -4176,10 +4214,10 @@ export class HostReconciler {
    * configured channelsNamespace are interesting (this avoids spurious
    * cache lookups when the informer fires for unrelated Secrets).
    *
-   * A single Secret can map to multiple hosts (operators can share a
-   * Secret across CCs of different Hosts via raw YAML); each affected host
-   * is patched once even if it owns multiple CCs that reference the same
-   * Secret.
+   * A single Secret can map to multiple hosts (raw YAML can name one
+   * Secret on CCs of different Hosts, although only the channel that owns it
+   * by name gets a grant); each affected host is patched once even if it owns
+   * multiple CCs that reference the same Secret.
    *
    * When no CC references the Secret, this is a no-op — the Secret is
    * either orphaned or owned by a different subsystem.
@@ -4199,8 +4237,8 @@ export class HostReconciler {
     // Addendum 2: each affected Host patches only its own `channel-reader-<host>`
     // Deployment annotation — a disjoint, order-independent, idempotent write set
     // per Host (§10.4 inventory). Fan out through the bounded worker pool
-    // (reusing HCC_HOST_FULL_RECONCILE_CONCURRENCY) so a shared credentials-Secret
-    // change touching many Hosts is not head-of-line blocked, while never issuing
+    // (reusing HCC_HOST_FULL_RECONCILE_CONCURRENCY) so a change of a Secret that
+    // channels of many Hosts name is not head-of-line blocked, while never issuing
     // an unbounded burst at the K8s API. patchChannelReaderRevisionAnnotation
     // still swallows its own per-Host errors, so this method continues not to
     // throw (runBoundedHostWorkers never rethrows).

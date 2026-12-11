@@ -15,7 +15,9 @@
  * Properties are checked when each write reaches the store and again at rest
  * (no scheduled call, no command or watch delivery in flight), against a
  * reference model: the CommunicationChannels and Secrets the store holds and
- * the Hosts the watcher admits.
+ * the Hosts the watcher admits. The model writes the name of a channel's own
+ * credentials Secret as a literal template, not through HCC's function, so a
+ * wrong name in HCC differs from it.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
@@ -160,7 +162,13 @@ vi.mock('../src/gfsHostBinding', () => ({
 const NS = 'channels'
 const HOSTS = ['h1', 'h2'] as const
 const CHANNELS = ['c1', 'c2', 'c3'] as const
-const SECRETS = ['cred-a', 'cred-b', 'cred-c'] as const
+/** The own Secret of each channel, and one no channel owns. Any channel may name any of them. */
+const SECRETS = [
+  'cc-c1-credentials',
+  'cc-c2-credentials',
+  'cc-c3-credentials',
+  'cred-shared',
+] as const
 const CC_WATCH_PATH = `/apis/clerum.io/v1alpha1/namespaces/${NS}/communicationchannels`
 const REVISION_ANNOTATION = 'clerum.io/credentials-revision'
 const MANAGED_BY = 'clerum.io/managed-by'
@@ -205,6 +213,16 @@ const witness = {
   deploymentWritesByReplicas: { 0: 0, 1: 0 } as Record<number, number>,
   zeroCrossingsInReaderWindow: 0,
   readerWindowsReached: 0,
+  /** Channels at rest whose own Secret is in their Host's Role. */
+  ownRefGranted: 0,
+  /** Channels at rest that name another Secret, with the verdict and without the grant. */
+  foreignRefDenied: 0,
+  /** Channels at rest that name the own Secret of another channel while it exists. */
+  foreignIsOtherChannelsOwn: 0,
+  /** Secret events for a Secret that only channels which do not own it name. */
+  secretEventOnForeignOnly: 0,
+  /** Role writes whose own-name check saw at least one Secret name. */
+  roleWritesWithNames: 0,
 }
 
 /**
@@ -722,6 +740,19 @@ function createSystem(scheduler: fc.Scheduler) {
             world.violations.push(`Role of ${host} grants secrets with no resourceNames`)
           }
         }
+        // Every granted name is the own Secret of a channel of the turn's
+        // snapshot: the store may already have lost that channel.
+        const names: string[] = (body.rules ?? [])
+          .filter((rule: Obj) => rule.resources?.includes('secrets'))
+          .flatMap((rule: Obj) => rule.resourceNames ?? [])
+        if (names.length > 0) witness.roleWritesWithNames += 1
+        for (const name of names) {
+          if (!snapshot.channels.some(cc => name === `cc-${cc.name}-credentials`)) {
+            world.violations.push(
+              `Role ${verb} of ${host} grants ${name}, the own Secret of none of its channels`
+            )
+          }
+        }
       }
       if (kind === 'RoleBinding' && body) {
         const name = readerName(host)
@@ -923,6 +954,10 @@ class DeliverStatusEvent implements fc.AsyncCommand<Model, System> {
 
 /** A Secret event as the channels-namespace Secret informer delivers it. */
 function secretEvent(sys: System, name: string) {
+  const naming: Obj[] = sys.w.findCommunicationChannelsByCredentialsSecretName(name)
+  if (naming.length > 0 && naming.every(cc => name !== `cc-${cc.name}-credentials`)) {
+    witness.secretEventOnForeignOnly += 1
+  }
   sys.run(
     causes.run({ cause: 'command', skippable: false }, () =>
       sys.watcher.reconcileChannelReaderRevision(name, NS)
@@ -1158,7 +1193,11 @@ const conditionCommands = [
 function desiredFor(sys: System, model: Model, hostName: string) {
   const ccs = [...model.ccs.entries()].filter(([, cc]) => cc.hostRef === hostName)
   const secretNames = [
-    ...new Set(ccs.map(([, cc]) => cc.secret).filter((s): s is string => s !== undefined)),
+    ...new Set(
+      ccs
+        .filter(([name, cc]) => cc.secret === `cc-${name}-credentials`)
+        .map(([name]) => `cc-${name}-credentials`)
+    ),
   ].sort()
   const combined: Record<string, Record<string, string>> = {}
   for (const name of secretNames) {
@@ -1219,13 +1258,20 @@ function readerStateProblems(sys: System, model: Model, hostName: string): strin
 async function conditionProblems(sys: System, model: Model, hostName: string): Promise<string[]> {
   const problems: string[] = []
   let unavailable = 0
+  const granted: string[] =
+    sys.world.objects
+      .get(`Role/${readerName(hostName)}`)
+      ?.rules?.find((r: Obj) => r.resources?.includes('secrets'))?.resourceNames ?? []
   for (const [name, cc] of model.ccs) {
     if (cc.hostRef !== hostName) continue
+    const foreign = cc.secret !== undefined && cc.secret !== `cc-${name}-credentials`
     const expected = !cc.secret
       ? { status: 'True', reason: 'NoSecretRef' }
-      : model.secrets.has(cc.secret)
-        ? { status: 'True', reason: 'SecretFound' }
-        : { status: 'False', reason: 'SecretNotFound' }
+      : foreign
+        ? { status: 'False', reason: 'ReaderAccessNotGranted' }
+        : model.secrets.has(cc.secret)
+          ? { status: 'True', reason: 'SecretFound' }
+          : { status: 'False', reason: 'SecretNotFound' }
     if (expected.status === 'False') unavailable += 1
     const stored = (sys.world.channels.get(name)?.status?.conditions ?? []).filter(
       (c: Obj) => c.type === 'SecretResolved'
@@ -1238,6 +1284,23 @@ async function conditionProblems(sys: System, model: Model, hostName: string): P
       problems.push(
         `${name}: condition ${JSON.stringify(stored)} is not ${JSON.stringify(expected)}`
       )
+    }
+    if (cc.secret && !foreign && granted.includes(cc.secret)) witness.ownRefGranted += 1
+    if (
+      cc.secret &&
+      foreign &&
+      !granted.includes(cc.secret) &&
+      stored[0]?.reason === 'ReaderAccessNotGranted'
+    ) {
+      witness.foreignRefDenied += 1
+    }
+    if (
+      cc.secret &&
+      foreign &&
+      model.secrets.has(cc.secret) &&
+      [...model.ccs.keys()].some(other => cc.secret === `cc-${other}-credentials`)
+    ) {
+      witness.foreignIsOtherChannelsOwn += 1
     }
   }
   const { values } = await channelReaderCredentialsUnavailable.get()
@@ -1455,6 +1518,11 @@ describe('channel-reader RBAC model', () => {
     expect(witness.zeroCrossingsInReaderWindow).toBeGreaterThan(0)
     expect(witness.secretRefEventTurns.P1).toBeGreaterThan(0)
     expect(witness.secretRefEventTurns.P2).toBeGreaterThan(0)
+    expect(witness.ownRefGranted).toBeGreaterThan(0)
+    expect(witness.foreignRefDenied).toBeGreaterThan(0)
+    expect(witness.foreignIsOtherChannelsOwn).toBeGreaterThan(0)
+    expect(witness.secretEventOnForeignOnly).toBeGreaterThan(0)
+    expect(witness.roleWritesWithNames).toBeGreaterThan(0)
   }, 120_000)
 
   it('a status event for a channel the cache does not hold runs both turns and writes no condition', async () => {
@@ -1464,8 +1532,8 @@ describe('channel-reader RBAC model', () => {
       fc.asyncProperty(fc.scheduler(), async scheduler => {
         channelReaderCredentialsUnavailable.reset()
         const { sys } = await startSystem(scheduler, {
-          ccs: [['c1', 'h1', 'cred-a']],
-          secrets: ['cred-a'],
+          ccs: [['c1', 'h1', 'cc-c1-credentials']],
+          secrets: ['cc-c1-credentials'],
         })
         try {
           // The startup pass wrote the condition; its MODIFIED event is still owed.

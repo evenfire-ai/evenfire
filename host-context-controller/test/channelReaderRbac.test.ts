@@ -103,6 +103,14 @@ const READER = `channel-reader-${H}`
 const H2 = 'beta-host'
 const NS = 'channels'
 const WAITING = 'channel-reader: waiting for CommunicationChannel inventory'
+/** The credentials Secret control-api creates for a channel. */
+const own = (channel: string) => `cc-${channel}-credentials`
+/** A Secret of the channels namespace that belongs to another workload. */
+const FOREIGN = 'workflow-approval-request-reader-credentials'
+/** The condition message of a channel whose ref names a Secret that is not its own. */
+const foreignMessage = (channel: string, ref: string, host = H) =>
+  `Secret "${NS}/${ref}" is not this channel's credentials Secret ("${NS}/${own(channel)}"). HCC grants the channel reader of Host "${host}" access to a channel's own credentials Secret only, so this reference grants none.`
+const UNRESOLVED = 'were not resolved in this turn'
 
 function makeHost(): HostCRD {
   return {
@@ -234,7 +242,7 @@ function createWorld() {
 
   const originalSecretRead = coreApi.readNamespacedSecret.getMockImplementation()
   coreApi.readNamespacedSecret.mockImplementation(async (req: Obj, ...rest: unknown[]) => {
-    if (req.namespace === NS && req.name.startsWith('cred-')) {
+    if (req.namespace === NS) {
       calls.push(`read Secret/${req.name}`)
       maybeFail(`read Secret/${req.name}`)
       const data = secrets.get(req.name)
@@ -320,8 +328,13 @@ function createWorld() {
   }
   const condition = (name: string): Condition | undefined =>
     channels.get(name)?.status?.conditions?.find((c: Condition) => c.type === 'SecretResolved')
-  const role = () => objects.get(`Role/${READER}`)
-  const secretRule = () => role()?.rules?.find((rule: Obj) => rule.resources?.includes('secrets'))
+  const role = (hostName = H) => objects.get(`Role/channel-reader-${hostName}`)
+  const secretRule = (hostName = H) =>
+    role(hostName)?.rules?.find((rule: Obj) => rule.resources?.includes('secrets'))
+  const revision = (): string | undefined =>
+    objects.get(`Deployment/${READER}`)?.spec.template.metadata?.annotations?.[
+      'clerum.io/credentials-revision'
+    ]
   const writes = (kind: string) =>
     calls.filter(c => /^(create|replace|patch|delete) /.test(c) && c.includes(` ${kind}/`))
 
@@ -344,6 +357,7 @@ function createWorld() {
     condition,
     role,
     secretRule,
+    revision,
     writes,
   }
 }
@@ -387,36 +401,151 @@ describe('channel-reader RBAC', () => {
     expect(deployment?.spec.template.spec.serviceAccountName).toBe(READER)
   })
 
-  it("Role grants exactly the Host's Secret names", async () => {
+  it("grants only each channel's own credentials Secret", async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-b')
-    w.addChannel('c2', 'cred-a')
-    w.addChannel('c3', 'cred-b')
-    w.addChannel('other', 'cred-z', 'other-host')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
-    w.secrets.set('cred-b', { token: 'fixture-secret-data' })
+    // A Role written by a version that granted every Secret the channels name.
+    await w.reconciler.reconcile(w.host)
+    w.role()!.rules.push({
+      apiGroups: [''],
+      resources: ['secrets'],
+      resourceNames: ['cc-c1-credentials', 'cc-c3-credentials', 'cred-x', FOREIGN],
+      verbs: ['get'],
+    })
+    w.addChannel('c3', 'cc-c3-credentials')
+    w.addChannel('c1', 'cc-c1-credentials')
+    w.addChannel('c2', FOREIGN)
+    w.addChannel('c4', 'cred-x')
+    w.secrets.set('cc-c1-credentials', { token: 'fixture-secret-data' })
+    w.secrets.set(FOREIGN, { token: 'fixture-secret-data' })
+    w.calls.length = 0
 
     await w.reconciler.reconcile(w.host)
 
-    expect(w.calls).toContain(`read Role/${READER}`)
+    expect(w.calls).toContain(`replace Role/${READER}`)
     expect(w.secretRule()).toEqual({
       apiGroups: [''],
       resources: ['secrets'],
-      resourceNames: ['cred-a', 'cred-b'],
+      resourceNames: ['cc-c1-credentials', 'cc-c3-credentials'],
       verbs: ['get'],
     })
     expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(1)
+    expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(w.condition('c3')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
+    for (const [channel, ref] of [
+      ['c2', FOREIGN],
+      ['c4', 'cred-x'],
+    ]) {
+      expect(w.condition(channel)).toMatchObject({
+        status: 'False',
+        reason: 'ReaderAccessNotGranted',
+        message: foreignMessage(channel, ref),
+      })
+      expect(w.calls).not.toContain(`read Secret/${ref}`)
+    }
+    expect(w.calls).toContain('read Secret/cc-c1-credentials')
+    expect(await gauge()).toBe(3)
+  })
+
+  it("another channel's own Secret is not granted across channels or Hosts", async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cc-c1-credentials')
+    w.addChannel('c2', 'cc-c1-credentials')
+    w.addChannel('c5', 'cc-c1-credentials', H2)
+    w.secrets.set('cc-c1-credentials', { token: 'fixture-secret-data' })
+
+    await w.reconciler.reconcile(w.host)
+    await w.reconciler.reconcile(w.host2)
+
+    expect(w.secretRule(H)?.resourceNames).toEqual(['cc-c1-credentials'])
+    expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(w.condition('c2')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c2', 'cc-c1-credentials'),
+    })
+    expect(w.calls).toContain(`read Role/channel-reader-${H2}`)
+    expect(w.calls).toContain(`create Role/channel-reader-${H2}`)
+    expect(w.role(H2)).toBeDefined()
+    expect(w.secretRule(H2)).toBeUndefined()
+    expect(w.condition('c5')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c5', 'cc-c1-credentials', H2),
+    })
+  })
+
+  it('a ref that goes foreign, own, foreign', async () => {
+    const w = createWorld()
+    w.secrets.set('cc-c1-credentials', { token: 'fixture-secret-data' })
+    w.secrets.set(FOREIGN, { token: 'fixture-secret-data' })
+
+    w.addChannel('c1', FOREIGN)
+    await w.reconciler.reconcile(w.host)
+    expect(w.objects.has(`Deployment/${READER}`)).toBe(true)
+    expect(w.revision()).toBeUndefined()
+    expect(w.secretRule()).toBeUndefined()
+    expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'ReaderAccessNotGranted' })
+
+    w.addChannel('c1', 'cc-c1-credentials')
+    w.appsApi.replaceNamespacedDeployment.mockClear()
+    await w.reconciler.reconcile(w.host)
+    const written = w.appsApi.replaceNamespacedDeployment.mock.calls
+      .map(([req]) => req as Obj)
+      .filter(req => req.name === READER)
+    expect(written).toHaveLength(1)
+    expect(
+      written[0].body.spec.template.metadata.annotations['clerum.io/credentials-revision']
+    ).toMatch(/^[0-9a-f]{64}$/)
+    expect(w.revision()).toMatch(/^[0-9a-f]{64}$/)
+    expect(w.secretRule()?.resourceNames).toEqual(['cc-c1-credentials'])
+    expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+
+    w.addChannel('c1', FOREIGN)
+    w.calls.length = 0
+    await w.reconciler.reconcile(w.host)
+    expect(w.calls).toContain(`replace Role/${READER}`)
+    expect(w.calls).toContain(`replace Deployment/${READER}`)
+    expect(w.revision()).toBeUndefined()
+    expect(w.secretRule()).toBeUndefined()
+    expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'ReaderAccessNotGranted' })
+  })
+
+  it('a Host whose only channel names a foreign Secret', async () => {
+    const w = createWorld()
+    w.addChannel('c1', FOREIGN)
+    w.secrets.set(FOREIGN, { token: 'fixture-secret-data' })
+
+    await w.reconciler.reconcile(w.host)
+
+    expect(w.calls).toContain(`create Role/${READER}`)
+    expect(w.role()).toBeDefined()
+    expect(w.secretRule()).toBeUndefined()
+    expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(1)
+    expect(w.revision()).toBeUndefined()
+    expect(w.condition('c1')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c1', FOREIGN),
+    })
+
+    w.calls.length = 0
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+
+    expect(w.calls).toContain(`patch Deployment/${READER}`)
+    expect(w.revision()).toBe('')
+    expect(w.role()).toBeDefined()
+    expect(w.secretRule()).toBeUndefined()
   })
 
   it('new Secret granted before the roll', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     w.calls.length = 0
 
-    w.addChannel('c2', 'cred-b')
-    w.secrets.set('cred-b', { token: 'fixture-secret-data' })
+    w.addChannel('c2', own('c2'))
+    w.secrets.set(own('c2'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
 
     const roleUpdate = w.calls.indexOf(`replace Role/${READER}`)
@@ -424,12 +553,12 @@ describe('channel-reader RBAC', () => {
     expect(roleUpdate).toBeGreaterThanOrEqual(0)
     expect(deploymentUpdate).toBeGreaterThanOrEqual(0)
     expect(roleUpdate).toBeLessThan(deploymentUpdate)
-    expect(w.secretRule()?.resourceNames).toEqual(['cred-a', 'cred-b'])
+    expect(w.secretRule()?.resourceNames).toEqual([own('c1'), own('c2')])
   })
 
   it('a cache change during a pass waits for the next pass', async () => {
     const w = createWorld()
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     // The Host's first channel arrives while the pass is inside the RBAC step,
     // after the snapshot was taken.
     const storeRead = w.rbacApi.readNamespacedRole.getMockImplementation()!
@@ -437,7 +566,7 @@ describe('channel-reader RBAC', () => {
     w.rbacApi.readNamespacedRole.mockImplementation(async (req: Obj) => {
       if (req.name === READER && !added) {
         added = true
-        w.addChannel('c1', 'cred-a')
+        w.addChannel('c1', own('c1'))
       }
       return storeRead(req)
     })
@@ -451,12 +580,12 @@ describe('channel-reader RBAC', () => {
     await w.reconciler.reconcile(w.host)
 
     expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(1)
-    expect(w.secretRule()?.resourceNames).toEqual(['cred-a'])
+    expect(w.secretRule()?.resourceNames).toEqual([own('c1')])
   })
 
   it('cache not authoritative', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.synced.current = false
     const enqueue = vi.spyOn(w.reconciler as any, 'enqueueControllerError')
     const service = vi.spyOn(w.reconciler as any, 'reconcileChannelReaderService')
@@ -486,7 +615,7 @@ describe('channel-reader RBAC', () => {
 
   it('a Service failure while waiting for the inventory stays loud', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.synced.current = false
     const enqueue = vi.spyOn(w.reconciler as any, 'enqueueControllerError')
     const service = vi.spyOn(w.reconciler as any, 'reconcileChannelReaderService')
@@ -523,7 +652,7 @@ describe('channel-reader RBAC', () => {
 
   it('foreign SA refused', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.objects.set(`ServiceAccount/${READER}`, {
       metadata: { name: READER, namespace: NS, resourceVersion: '5', labels: {} },
     })
@@ -547,8 +676,8 @@ describe('channel-reader RBAC', () => {
 
   it('a reader ServiceAccount recreated without HCC labels is refused on the next pass', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     w.objects.set(`ServiceAccount/${READER}`, {
       metadata: { name: READER, namespace: NS, resourceVersion: '77', labels: {} },
@@ -591,7 +720,7 @@ describe('channel-reader RBAC', () => {
 
   it('a reader RBAC failure leaves the Deployment untouched', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.failNext(`create Role/${READER}`, apiError(500))
 
     await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
@@ -603,10 +732,10 @@ describe('channel-reader RBAC', () => {
   it('Role replace re-read finds a relabelled or deleted Role', async () => {
     for (const change of ['relabel', 'delete'] as const) {
       const w = createWorld()
-      w.addChannel('c1', 'cred-a')
-      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+      w.addChannel('c1', own('c1'))
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
-      w.addChannel('c2', 'cred-b')
+      w.addChannel('c2', own('c2'))
       w.calls.length = 0
       const deploymentWritesBefore = w.writes('Deployment').length
       // The first replace of the reader Role loses a race: the Role changes under it.
@@ -637,8 +766,8 @@ describe('channel-reader RBAC', () => {
   it('RoleBinding replace re-read finds a relabelled or deleted RoleBinding', async () => {
     for (const change of ['relabel', 'delete'] as const) {
       const w = createWorld()
-      w.addChannel('c1', 'cred-a')
-      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+      w.addChannel('c1', own('c1'))
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
       // Drifted subjects make the next pass replace the binding.
       w.objects.get(`RoleBinding/${READER}`)!.subjects = []
@@ -730,8 +859,8 @@ describe('channel-reader revision patch path', () => {
   it('the revision patch path stops when reader RBAC fails', async () => {
     for (const code of [500, 404]) {
       const w = createWorld()
-      w.addChannel('c1', 'cred-a')
-      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+      w.addChannel('c1', own('c1'))
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
       w.objects.delete(`ServiceAccount/${READER}`)
       w.calls.length = 0
@@ -755,7 +884,7 @@ describe('channel-reader revision patch path', () => {
 
   it('the revision patch path waits for the cache', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     await w.reconciler.reconcile(w.host)
     w.synced.current = false
     w.calls.length = 0
@@ -773,8 +902,8 @@ describe('channel-reader revision patch path', () => {
 
   it('a revision patch that answers 404 after reader RBAC resolves', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     w.objects.delete(`Deployment/${READER}`)
     w.objects.delete(`Role/${READER}`)
@@ -791,7 +920,7 @@ describe('channel-reader revision patch path', () => {
 
   it('the revision patch path makes no RBAC call for an unadmitted Host', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     const resolve = vi.fn(() => undefined)
     w.reconciler.setResolveCurrentHost(resolve)
 
@@ -803,30 +932,77 @@ describe('channel-reader revision patch path', () => {
 
   it('a Secret event alone updates the condition', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     expect(w.condition('c1')?.reason).toBe('SecretFound')
     const reconcileCore = vi.spyOn(w.reconciler as any, 'reconcileCore')
 
-    w.secrets.delete('cred-a')
+    w.secrets.delete(own('c1'))
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
     expect(w.calls).toContain(`patch Deployment/${READER}`)
     expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
     expect(await gauge()).toBe(1)
 
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
     expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
     expect(await gauge()).toBe(0)
 
     // The same when the Deployment patch answers 404.
-    w.secrets.delete('cred-a')
+    w.secrets.delete(own('c1'))
     w.failNext(`patch Deployment/${READER}`, apiError(404))
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
     expect(w.condition('c1')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
     expect(await gauge()).toBe(1)
     expect(reconcileCore).not.toHaveBeenCalled()
+  })
+
+  it('a revision patch with a foreign ref', async () => {
+    const patchWorld = () => {
+      const w = createWorld()
+      w.addChannel('c1', 'cc-c1-credentials')
+      w.addChannel('c2', FOREIGN)
+      w.secrets.set('cc-c1-credentials', { token: 'fixture-secret-data' })
+      w.secrets.set(FOREIGN, { token: 'fixture-secret-data' })
+      const deployment = (w.reconciler as any).buildChannelReaderDeployment(w.host, '', 2)
+      deployment.metadata.resourceVersion = '1'
+      w.objects.set(`Deployment/${READER}`, deployment)
+      return w
+    }
+
+    const complete = patchWorld()
+    await complete.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(complete.calls).toContain(`patch Deployment/${READER}`)
+    expect(complete.secretRule()?.resourceNames).toEqual(['cc-c1-credentials'])
+    expect(complete.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(complete.condition('c2')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c2', FOREIGN),
+    })
+
+    // The revision computation throws: the turn ends before the conditions.
+    const unread = patchWorld()
+    unread.failNext('read Secret/cc-c1-credentials', apiError(503))
+    await unread.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(unread.calls).toContain('read Secret/cc-c1-credentials')
+    expect(unread.condition('c1')).toBeUndefined()
+    expect(unread.condition('c2')).toBeUndefined()
+    expect(unread.customApi.patchNamespacedCustomObjectStatus).not.toHaveBeenCalled()
+
+    // The Deployment patch throws after the Secret reads: every verdict is known.
+    const unpatched = patchWorld()
+    unpatched.failNext(`patch Deployment/${READER}`, apiError(500))
+    await unpatched.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(unpatched.calls).toContain(`patch Deployment/${READER}`)
+    expect(unpatched.revision()).toBeUndefined()
+    expect(unpatched.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
+    expect(unpatched.condition('c2')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c2', FOREIGN),
+    })
   })
 })
 
@@ -837,10 +1013,10 @@ describe('CommunicationChannel SecretResolved condition', () => {
   it('CC conditions for found, missing and unreferenced Secrets', async () => {
     for (const lane of ['reconcile', 'patch'] as const) {
       const w = createWorld()
-      w.addChannel('c1', 'cred-a')
-      w.addChannel('c2', 'cred-missing')
+      w.addChannel('c1', own('c1'))
+      w.addChannel('c2', own('c2'))
       w.addChannel('c3')
-      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
       if (lane === 'patch') {
         w.objects.set(
           `Deployment/${READER}`,
@@ -855,12 +1031,12 @@ describe('CommunicationChannel SecretResolved condition', () => {
       expect(w.condition('c1')).toMatchObject({
         status: 'True',
         reason: 'SecretFound',
-        message: found('cred-a'),
+        message: found(own('c1')),
       })
       expect(w.condition('c2')).toMatchObject({
         status: 'False',
         reason: 'SecretNotFound',
-        message: `Secret "${NS}/cred-missing" was not found for Host "${H}".`,
+        message: `Secret "${NS}/cc-c2-credentials" was not found for Host "${H}".`,
       })
       expect(w.condition('c3')).toMatchObject({
         status: 'True',
@@ -878,12 +1054,12 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
   it('a later changed verdict replaces only the conditions', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     w.customApi.patchNamespacedCustomObjectStatus.mockClear()
 
-    w.secrets.delete('cred-a')
+    w.secrets.delete(own('c1'))
     await w.reconciler.reconcile(w.host)
 
     expect(w.customApi.patchNamespacedCustomObjectStatus).toHaveBeenCalledOnce()
@@ -896,7 +1072,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
   it("a reader RBAC failure marks the Host's channels", async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.addChannel('c2')
     w.failNext(`create Role/${READER}`, apiError(500))
 
@@ -906,7 +1082,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.condition('c1')).toMatchObject({
       status: 'False',
       reason: 'ReaderAccessNotGranted',
-      message: `The channel reader of Host "${H}" was not granted access to Secret "${NS}/cred-a".`,
+      message: `The channel reader of Host "${H}" was not granted access to Secret "${NS}/cc-c1-credentials".`,
     })
     expect(w.condition('c2')?.reason).toBe('NoSecretRef')
     expect(await gauge()).toBe(1)
@@ -920,9 +1096,31 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
   })
 
+  it('a reader RBAC failure with a foreign ref', async () => {
+    const w = createWorld()
+    w.addChannel('c1', 'cc-c1-credentials')
+    w.addChannel('c2', FOREIGN)
+    w.failNext(`create Role/${READER}`, apiError(500))
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+    expect(w.reconciler.getStatus(H)?.message).toBe('channel-reader: HTTP 500')
+    expect(w.condition('c1')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: `The channel reader of Host "${H}" was not granted access to Secret "${NS}/cc-c1-credentials".`,
+    })
+    expect(w.condition('c2')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c2', FOREIGN),
+    })
+    expect(await gauge()).toBe(2)
+  })
+
   it('a revision patch turn alone marks the channels when reader RBAC fails', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.failNext(`create ServiceAccount/${READER}`, apiError(500))
 
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
@@ -934,7 +1132,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
   it('no condition without the inventory', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.synced.current = false
     channelReaderCredentialsUnavailable.set({ host: H }, 4)
     // A retained runtime-token scope lets the reconcile reach the reader block.
@@ -966,9 +1164,9 @@ describe('CommunicationChannel SecretResolved condition', () => {
   it('gauge follows unchanged conditions', async () => {
     for (const lane of ['reconcile', 'patch'] as const) {
       const w = createWorld()
-      w.addChannel('c1', 'cred-a')
-      w.addChannel('c2', 'cred-missing')
-      w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+      w.addChannel('c1', own('c1'))
+      w.addChannel('c2', own('c2'))
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
       await w.reconciler.reconcile(w.host)
       channelReaderCredentialsUnavailable.reset()
       w.calls.length = 0
@@ -984,8 +1182,8 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
   it('a deleted or moved CC', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-missing')
-    w.addChannel('c2', 'cred-missing')
+    w.addChannel('c1', own('c1'))
+    w.addChannel('c2', own('c2'))
     await w.reconciler.reconcile(w.host)
     expect(await gauge(H)).toBe(2)
 
@@ -1011,7 +1209,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.condition('c1')).toMatchObject({
       status: 'False',
       reason: 'SecretNotFound',
-      message: `Secret "${NS}/cred-missing" was not found for Host "${H2}".`,
+      message: `Secret "${NS}/cc-c1-credentials" was not found for Host "${H2}".`,
     })
     expect(await gauge(H2)).toBe(1)
     expect(await gauge(H)).toBe(0)
@@ -1020,8 +1218,8 @@ describe('CommunicationChannel SecretResolved condition', () => {
   it('a newer CC spec wins', async () => {
     // Moved to another Host after the snapshot and before the status read.
     const moved = createWorld()
-    moved.addChannel('c1', 'cred-a')
-    moved.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    moved.addChannel('c1', own('c1'))
+    moved.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     const realGet = moved.customApi.getNamespacedCustomObjectStatus.getMockImplementation()!
     moved.customApi.getNamespacedCustomObjectStatus.mockImplementationOnce(async (req: Obj) => {
       moved.channels.get('c1')!.spec.hostRef = 'other-host'
@@ -1035,13 +1233,13 @@ describe('CommunicationChannel SecretResolved condition', () => {
     // Secret renamed between the status read and the patch: the patch answers 422
     // and the next read sees the newer spec, so no verdict of the old spec lands.
     const renamed = createWorld()
-    renamed.addChannel('c1', 'cred-a')
-    renamed.secrets.set('cred-a', { token: 'fixture-secret-data' })
-    renamed.secrets.set('cred-b', { token: 'fixture-secret-data' })
+    renamed.addChannel('c1', own('c1'))
+    renamed.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+    renamed.secrets.set(FOREIGN, { token: 'fixture-secret-data' })
     const realPatch = renamed.customApi.patchNamespacedCustomObjectStatus.getMockImplementation()!
     renamed.customApi.patchNamespacedCustomObjectStatus.mockImplementationOnce(async (req: Obj) => {
       const live = renamed.channels.get('c1')!
-      live.spec.credentialsSecretRef = { name: 'cred-b' }
+      live.spec.credentialsSecretRef = { name: FOREIGN }
       live.metadata.resourceVersion = `${live.metadata.resourceVersion}-renamed`
       return realPatch(req)
     })
@@ -1054,13 +1252,16 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
     // The rename's own turn stores the verdict of the newer spec.
     await renamed.reconciler.reconcile(renamed.host)
-    expect(renamed.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
-    expect(renamed.condition('c1')?.message).toContain('cred-b')
+    expect(renamed.condition('c1')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c1', FOREIGN),
+    })
   })
 
   it('Host removal clears the gauge', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-missing')
+    w.addChannel('c1', own('c1'))
     await w.reconciler.reconcile(w.host)
     expect(await gauge()).toBe(1)
     const deleteBundle = vi.spyOn(w.reconciler as any, 'deleteHostRuntimeResources')
@@ -1084,8 +1285,8 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
   it('Host Secret missing removes reader RBAC and the revision patch recreates it', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     await w.reconciler.reconcile(w.host)
     expect(w.objects.has(`Role/${READER}`)).toBe(true)
     expect(await gauge()).toBe(0)
@@ -1127,13 +1328,13 @@ describe('CommunicationChannel SecretResolved condition', () => {
       ])
     )
     expect(w.objects.has(`Deployment/${READER}`)).toBe(false)
-    expect(w.secretRule()?.resourceNames).toEqual(['cred-a'])
+    expect(w.secretRule()?.resourceNames).toEqual([own('c1')])
     expect(await gauge()).toBe(0)
   })
 
   it('the orphan sweep clears the gauge', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-missing')
+    w.addChannel('c1', own('c1'))
     await w.reconciler.reconcile(w.host)
     expect(await gauge()).toBe(1)
     const deleteBundle = vi.spyOn(w.reconciler as any, 'deleteHostRuntimeResources')
@@ -1158,31 +1359,29 @@ describe('CommunicationChannel SecretResolved condition', () => {
 
   it('no verdict when a Secret read fails', async () => {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
+    w.addChannel('c1', own('c1'))
     w.addChannel('c2')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
     channelReaderCredentialsUnavailable.set({ host: H }, 2)
-    w.failNext('read Secret/cred-a', apiError(503))
+    w.failNext('read Secret/cc-c1-credentials', apiError(503))
 
     await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
 
-    expect(w.calls).toContain('read Secret/cred-a')
+    expect(w.calls).toContain('read Secret/cc-c1-credentials')
     expect(w.condition('c1')).toBeUndefined()
     expect(w.calls).not.toContain('patch status CommunicationChannel/c1')
     expect(w.condition('c2')?.reason).toBe('NoSecretRef')
     expect(await gauge()).toBe(2)
     expect(
-      warnLog.mock.calls.filter(([message]) =>
-        String(message).includes('were not resolved in this turn')
-      )
+      warnLog.mock.calls.filter(([message]) => String(message).includes(UNRESOLVED))
     ).toHaveLength(1)
 
     // Revision patch path: the error goes to the existing catch and no status call is made.
     w.calls.length = 0
     w.customApi.getNamespacedCustomObjectStatus.mockClear()
-    w.failNext('read Secret/cred-a', apiError(503))
+    w.failNext('read Secret/cc-c1-credentials', apiError(503))
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
-    expect(w.calls).toContain('read Secret/cred-a')
+    expect(w.calls).toContain('read Secret/cc-c1-credentials')
     expect(w.customApi.getNamespacedCustomObjectStatus).not.toHaveBeenCalled()
   })
 })
@@ -1198,10 +1397,10 @@ describe('CommunicationChannel status write failures', () => {
 
   function twoChannelWorld() {
     const w = createWorld()
-    w.addChannel('c1', 'cred-a')
-    w.addChannel('c2', 'cred-b')
-    w.secrets.set('cred-a', { token: 'fixture-secret-data' })
-    w.secrets.set('cred-b', { token: 'fixture-secret-data' })
+    w.addChannel('c1', own('c1'))
+    w.addChannel('c2', own('c2'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+    w.secrets.set(own('c2'), { token: 'fixture-secret-data' })
     return w
   }
 
@@ -1252,7 +1451,7 @@ describe('CommunicationChannel status write failures', () => {
       // Revision patch: the annotation patch is still sent.
       w.calls.length = 0
       warnLog.mockClear()
-      w.secrets.set('cred-a', { token: 'fixture-secret-data-rotated' })
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data-rotated' })
       w.failNext('patch status CommunicationChannel/c1', apiError(code))
 
       await w.reconciler.patchChannelReaderRevisionAnnotation(H)

@@ -2164,7 +2164,10 @@ describe('buildChannelReaderDeployment', () => {
             {
               name: 'cc-2',
               namespace: 'channels',
-              spec: { hostRef: 'alpha-host', credentialsSecretRef: { name: 'sec-b' } },
+              spec: {
+                hostRef: 'alpha-host',
+                credentialsSecretRef: { name: 'cc-cc-2-credentials' },
+              },
             },
             {
               name: 'cc-3',
@@ -2176,7 +2179,7 @@ describe('buildChannelReaderDeployment', () => {
     })
     const snapshot = (reconciler as any).takeReaderSnapshot('alpha-host')
     expect(captured).toEqual(['alpha-host'])
-    expect(snapshot).toMatchObject({ ccCount: 3, secretNames: ['sec-a', 'sec-b'] })
+    expect(snapshot).toMatchObject({ ccCount: 3, secretNames: ['cc-cc-2-credentials'] })
   })
 })
 
