@@ -601,34 +601,55 @@ A `{"success":true}` moves the task to `completed` and drains the queue.
 ## Upgrade order
 
 A release that changes the Slack path is deployed in this order: control-api,
-then `workflow-approval-request-reader`, then `channel-reader`, then
-control-ui. control-api goes first because it answers a reader that does not
-ask for the bot identity as before, without reading it. control-ui goes after
-the reader because the Slack app manifest it generates subscribes to
-`app_home_opened`.
+then `channel-reader` on every Host, then `workflow-approval-request-reader`
+(the reader), then control-ui. `channel-reader` runs as the per-Host
+`channel-reader-<host>` Deployments that host-context-controller creates from
+its `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` image.
+
+- control-api goes first because it answers a reader that does not ask for the
+  bot identity as before, without reading it.
+- `channel-reader` goes before the reader because the reader answers Slack only
+  after `channel-reader` has answered it.
+- control-ui goes after the reader because the Slack app manifest it generates
+  subscribes to `app_home_opened`.
 
 A release that also changes the Telegram approval commands deploys `mcp-host`
 after `channel-reader`; see
 [Upgrade order in Connect Telegram](connect-telegram.md#upgrade-order).
 
-Each wrong order leaves a window until the missing service is deployed:
+Each combination of versions below leaves a window until the older service is
+updated. When every service runs v0.13.0 or later, only the first one applies:
 
-- **New reader, old control-api.** The reader asks control-api for the bot's
-  user id for every message or mention from a person, and the old control-api
-  does not send it. The reader answers Slack with
+- **New reader, `channel-reader` from v0.13.0 or earlier.** That
+  `channel-reader` confirms an enrollment, or delivers a workflow result, before
+  it answers the reader. The reader must answer Slack within 2.5 seconds. When
+  `channel-reader` takes longer, the reader answers `503 channel_reader_retry`
+  while `channel-reader` finishes the work. Slack sends the enrollment event
+  again, so the user can get "Slack identity confirmed." and then "Slack
+  verification failed. Check that the code is active and try again." Slack does
+  not send a button click again: it shows the user an error although the result
+  is delivered, and a second click can deliver it twice.
+- **New reader, control-api from before v0.13.0.** The reader asks control-api
+  for the bot's user id for every message or mention from a person, and that
+  control-api does not send it. The reader answers Slack with
   `502 slack_bot_user_id_missing`, so those messages, `verify` codes included,
   do not reach the agent. The `url_verification` challenge, button clicks and
   other events do not ask for the bot identity and keep working.
-- **New `channel-reader`, old reader.** The old reader does not say whether a
-  message mentioned the bot, and `channel-reader` counts that as no mention.
-  A typed approval command in a channel or group DM then decides nothing, even
-  when it mentions the bot, and the commands `channel-reader` recognises get
-  the mention notice (see [Typed approval commands](#typed-approval-commands)).
-  Typed commands in a 1:1 DM and the Approve and Deny buttons keep working.
-- **New control-ui, old reader.** An app created from the new manifest sends
-  `app_home_opened`, and the old reader answers it with
+- **New `channel-reader`, reader from before v0.13.0** (the order above passes
+  through this window). That reader does not say whether a message mentioned the
+  bot, and `channel-reader` counts that as no mention. A typed approval command
+  in a channel or group DM then decides nothing, even when it mentions the bot,
+  and the commands `channel-reader` recognises get the mention notice (see
+  [Typed approval commands](#typed-approval-commands)). Typed commands in a 1:1
+  DM and the Approve and Deny buttons keep working.
+- **New control-ui, reader from before v0.13.0.** An app created from the new
+  manifest sends `app_home_opened`, and that reader answers it with
   `400 invalid_decision_payload`, which Slack retries, until the reader is
   updated.
+
+A reader from v0.13.0 or earlier answers Slack before `channel-reader` answers
+it. When `channel-reader` refuses a hand-off, that reader logs the refusal and
+Slack does not send the event again.
 
 ## Troubleshooting
 
