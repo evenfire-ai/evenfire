@@ -7,6 +7,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { anthropicMaxTokensResponse } from '../../../llm/__tests__/anthropicMaxTokensResponse'
+import captured from '../../../llm/__tests__/fixtures/anthropicMessagesMaxTokensToolUse.forcedToolChoice.json'
+import { ClaudeProvider } from '../../../llm/claude'
 import { parseArguments } from '../../../llm/openaiFamily/shared'
 import { logger } from '../../../logger'
 import { makeFakeConversation } from '../../conversation/__testing__/makeFakeConversation'
@@ -75,6 +77,19 @@ async function cut(
     { outputTokens: 16384 }
   )
   return { ...response, ...override }
+}
+
+/** The claude driver's response to an end_turn that carries no content blocks. */
+async function empty(): Promise<ToolCompletionResponse> {
+  const response = structuredClone(captured) as Record<string, unknown>
+  response.content = []
+  response.stop_reason = 'end_turn'
+  const create = vi.fn().mockResolvedValue(response)
+  const provider = new ClaudeProvider(
+    { baseURL: 'https://api.anthropic.com', messages: { create } } as never,
+    captured.model
+  )
+  return provider.completeSingleTurnWithTools([{ role: 'user', content: 'empty fixture' }], [])
 }
 
 function sane(calls: ToolCall[]): ToolCompletionResponse {
@@ -236,6 +251,31 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
     expect(h.completeWithTools).toHaveBeenCalledTimes(4)
     expect(result).toMatchObject({ type: 'response', content: 'finished' })
     expect(h.executed('file_write')).toBe(1)
+  })
+
+  it('keeps the consecutive count across a recovered error response', async () => {
+    // A recovered error is not a healthy response: the model produced nothing
+    // usable, so the next cut is still the second in a row.
+    const h = run([
+      cut([call('clerum__gfs_write')]),
+      empty(),
+      cut([call('clerum__gfs_write')]),
+      text('should not be reached'),
+    ])
+
+    const result = await h.result
+
+    expect(h.completeWithTools).toHaveBeenCalledTimes(3)
+    // Witness: the empty response was recovered from, not returned.
+    expect(
+      h
+        .sentMessages(2)
+        .some(m => m.role === 'user' && /previous assistant turn/i.test(String(m.content)))
+    ).toBe(true)
+    expect(result.type).toBe('error')
+    if (result.type !== 'error') return
+    expect((result.error as LlmError).code).toBe(LlmErrorCode.OutputTruncated)
+    expect(h.executed('clerum__gfs_write')).toBe(0)
   })
 
   it('ends the turn on the fifth cut response even when each one is followed by a healthy one', async () => {
