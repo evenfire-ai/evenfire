@@ -421,13 +421,13 @@ describe('channel-reader RBAC', () => {
 
     await w.reconciler.reconcile(w.host)
 
-    expect(w.calls).toContain(`replace Role/${READER}`)
     expect(w.secretRule()).toEqual({
       apiGroups: [''],
       resources: ['secrets'],
       resourceNames: ['cc-c1-credentials', 'cc-c3-credentials'],
       verbs: ['get'],
     })
+    expect(w.calls).toContain(`replace Role/${READER}`)
     expect(w.objects.get(`Deployment/${READER}`)?.spec.replicas).toBe(1)
     expect(w.condition('c1')).toMatchObject({ status: 'True', reason: 'SecretFound' })
     expect(w.condition('c3')).toMatchObject({ status: 'False', reason: 'SecretNotFound' })
