@@ -5,7 +5,8 @@ import {
   ChannelReader,
   type ChannelReaderOptions,
 } from '../src/main'
-import type { ChannelAdapter, Message } from '../src/types'
+import { RPCClient } from '../src/rpcClient'
+import type { ChannelAdapter, Message, ProviderIdentity } from '../src/types'
 
 const mockCfg = vi.hoisted(() => ({
   devMode: true,
@@ -43,6 +44,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   vi.restoreAllMocks()
 })
 
@@ -397,4 +399,52 @@ describe('authorization-unavailable notice', () => {
       expect(h.create).toHaveBeenCalledTimes(1)
     }
   )
+})
+
+// T9: each way an answered authorize call decides nothing leaves one line with
+// the status. A call that throws logs provider_authorization_failed instead.
+describe('authorizeProviderMessage logs an answer that decides nothing', () => {
+  const identity: ProviderIdentity = {
+    medium: 'slack',
+    providerUserId: 'U1',
+    providerWorkspaceId: 'T1',
+    providerChannelId: 'C1',
+  }
+
+  async function authorizeWith(status: number, body: unknown) {
+    const fetch = vi.fn(async () => new Response(JSON.stringify(body), { status }))
+    vi.stubGlobal('fetch', fetch)
+    const result = await new RPCClient('http://mcp-host.test').authorizeProviderMessage(identity)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    return result
+  }
+
+  function authorizationLines(): unknown[] {
+    return warnLines()
+      .filter(line => line.includes('provider_authorization_'))
+      .map(line => JSON.parse(line))
+  }
+
+  it.each([
+    ['a 503', 503, { error: 'unavailable' }, 'provider_authorization_not_ok'],
+    ['a 200 with no known field', 200, {}, 'provider_authorization_body_undecided'],
+    ['a 200 whose body is not an object', 200, null, 'provider_authorization_body_undecided'],
+    [
+      "mcp-host's own error reason",
+      200,
+      { authorized: false, reason: 'error' },
+      'provider_authorization_body_undecided',
+    ],
+  ])('%s', async (_name, status, body, msg) => {
+    expect(await authorizeWith(status, body)).toEqual({ authorized: false, reason: 'error' })
+    expect(authorizationLines()).toEqual([{ level: 'warn', msg, medium: 'slack', status }])
+  })
+
+  it.each([
+    ['authorized', { authorized: true }],
+    ['unresolved', { authorized: false, reason: 'unresolved' }],
+  ])('logs nothing for a decision (%s)', async (_name, body) => {
+    expect(await authorizeWith(200, body)).toEqual(body)
+    expect(authorizationLines()).toEqual([])
+  })
 })

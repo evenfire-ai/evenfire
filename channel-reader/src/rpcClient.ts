@@ -643,13 +643,40 @@ export class RPCClient {
         }),
         body: JSON.stringify({ providerIdentity: identity }),
       })
-      if (!response.ok) return { authorized: false, reason: 'error' }
+      if (!response.ok) {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_not_ok',
+            medium: identity.medium,
+            status: response.status,
+          })
+        )
+        return { authorized: false, reason: 'error' }
+      }
       const body = (await response.json()) as { authorized?: unknown; reason?: unknown } | null
-      if (!body || typeof body !== 'object') return { authorized: false, reason: 'error' }
+      if (!body || typeof body !== 'object') {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_body_undecided',
+            medium: identity.medium,
+            status: response.status,
+          })
+        )
+        return { authorized: false, reason: 'error' }
+      }
       if (body.authorized === true) return { authorized: true }
-      return body.reason === 'unresolved'
-        ? { authorized: false, reason: 'unresolved' }
-        : { authorized: false, reason: 'error' }
+      if (body.reason === 'unresolved') return { authorized: false, reason: 'unresolved' }
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'provider_authorization_body_undecided',
+          medium: identity.medium,
+          status: response.status,
+        })
+      )
+      return { authorized: false, reason: 'error' }
     } catch (error) {
       logCaughtError('warn', 'provider_authorization_failed', error)
       return { authorized: false, reason: 'error' }
