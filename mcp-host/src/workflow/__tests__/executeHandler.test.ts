@@ -3,6 +3,8 @@ import { LlmErrorCode } from '../../core/errors'
 import { FinishReason, type ToolCompletionResponse } from '../../core/types'
 import type { SingleTurnProvider } from '../../llm'
 import { openAiFamilyLengthResponse } from '../../llm/__tests__/openAiFamilyLengthResponse'
+import { anthropicApiError } from '../../llm/__tests__/sdkErrorFixtures'
+import { ClaudeProvider } from '../../llm/claude'
 import type { McpClientConnection, McpClientFactory } from '../stepRouter'
 import { WorkflowService } from '../workflowService'
 
@@ -707,6 +709,38 @@ describe('POST /execute — tool calls cut at the output limit', () => {
     expect(outcome.error).toContain('provider_output_length_exceeded')
   })
 
+  it('fails a non-required step cut on the iteration before the one that withholds tools', async () => {
+    const llm = mockLlmProvider([cutCall(), { content: 'I will now write part 1.' }])
+    const client = mockMcpClient([{ name: 'write' }])
+    const svc = createConfiguredService(llm, new Map([['srv', client]]))
+
+    const outcome = await svc.executeStep({
+      stepId: 'write-report',
+      instruction: 'write the report',
+      mcpServers: [{ name: 'srv', url: 'http://srv' }],
+      maxIterations: 2,
+    })
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(1)
+    expect(client.callTool).not.toHaveBeenCalled()
+    expect(outcome.status).toBe('failed')
+    expect(outcome.error).toContain('provider_output_length_exceeded')
+  })
+
+  it('lets a required step that has not called a tool recover a cut on the iteration before its last', async () => {
+    const { llm, client, outcome } = await requiredStep(
+      [cutCall(), saneCall(), { content: 'unreachable' }],
+      2
+    )
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(2)
+    const offeredOnRetry = (llm.completeSingleTurnWithTools as ReturnType<typeof vi.fn>).mock
+      .calls[1][1] as unknown[]
+    expect(offeredOnRetry.length).toBeGreaterThan(0)
+    expect(client.callTool).toHaveBeenCalledTimes(1)
+    expect(outcome.status).toBe('completed')
+  })
+
   it('keeps an artifact the step already produced when the cut budget runs out', async () => {
     const artifact = {
       success: true,
@@ -786,6 +820,51 @@ describe('POST /execute — tool calls cut at the output limit', () => {
     expect(outcome.status).toBe('failed')
     expect(outcome.error).toContain('provider_output_length_exceeded')
     expect(second.client.callTool).toHaveBeenCalledTimes(4)
+  })
+
+  it('names the fallback pair that served the cut responses in tool_calls_truncated', async () => {
+    // The primary is the real claude driver failing with a retryable overload,
+    // so the step's failover provider moves to the fallback, which cuts twice.
+    const create = vi
+      .fn()
+      .mockRejectedValue(anthropicApiError(529, 'overloaded_error', 'overloaded'))
+    const primary = new ClaudeProvider(
+      { baseURL: 'https://api.anthropic.com', messages: { create } } as never,
+      'claude-test'
+    )
+    const fallback = mockLlmProvider([cutCall(), cutCall()])
+    const svc = new WorkflowService('test-recipe', {
+      llmFactory: (_provider, _model, apiKey) =>
+        apiKey === 'fake-primary-key' ? primary : fallback,
+      mcpClientFactory: () => mockMcpClient([{ name: 'write' }]),
+    })
+    svc.configure({
+      provider: 'claude',
+      model: 'claude-test',
+      apiKey: 'fake-primary-key',
+      llmPolicy: {
+        fallbacks: [{ provider: 'openai', model: 'gpt-4.1', apiKey: 'fake-fallback-key' }],
+      },
+    })
+    const { logger } = await import('../../logger')
+    const warn = vi.spyOn(logger, 'warn')
+
+    const outcome = await svc.executeStep({
+      stepId: 'write-report',
+      instruction: 'write the report',
+      mcpServers: [{ name: 'srv', url: 'http://srv' }],
+    })
+
+    const entries = warn.mock.calls
+      .filter(([, msg]) => msg === 'tool_calls_truncated')
+      .map(([fields]) => fields)
+    warn.mockRestore()
+    expect(fallback.completeSingleTurnWithTools).toHaveBeenCalledTimes(2)
+    expect(outcome.error).toContain('provider_output_length_exceeded')
+    expect(entries).toEqual([
+      expect.objectContaining({ provider: 'openai', model: 'gpt-4.1', outcome: 'recovered' }),
+      expect.objectContaining({ provider: 'openai', model: 'gpt-4.1', outcome: 'terminal' }),
+    ])
   })
 
   it('logs tool_calls_truncated with the step id and outcome', async () => {

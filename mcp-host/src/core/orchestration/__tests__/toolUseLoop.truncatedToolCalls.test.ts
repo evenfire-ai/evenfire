@@ -28,6 +28,7 @@ import { FinishReason } from '../../types'
 import { SimpleEventEmitter } from '../eventEmitter'
 import { buildLoopConfig } from '../loopConfig'
 import { runToolUseLoop } from '../toolUseLoop'
+import { truncationOutputTokens } from '../truncatedToolCalls'
 
 const OUTPUT_TRUNCATED = 'Error: output_truncated'
 const NOT_EXECUTED = 'Error: not_executed'
@@ -452,10 +453,6 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
     const unusableUsage: Array<
       [string, Partial<Pick<ToolCompletionResponse, 'usage' | 'usage_reported'>>]
     > = [
-      [
-        'no usage',
-        { usage: undefined as unknown as ToolCompletionResponse['usage'], usage_reported: true },
-      ],
       ['zero output tokens', { usage: { input_tokens: 1, output_tokens: 0, total_tokens: 1 } }],
       ['unreported usage', { usage_reported: false }],
     ]
@@ -471,6 +468,16 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
         expect(message).not.toContain('Your response was cut at')
       }
     )
+
+    // No driver returns a cut without usage, so this guard is checked on the
+    // function itself rather than through a fabricated response.
+    it('derives no part size when the result carries no usage', () => {
+      expect(truncationOutputTokens(undefined, true)).toBeUndefined()
+      expect(truncationOutputTokens(undefined, undefined)).toBeUndefined()
+      expect(
+        truncationOutputTokens({ input_tokens: 1, output_tokens: 16384, total_tokens: 16385 }, true)
+      ).toBe(16384)
+    })
 
     it('runs a later response with two healthy file_write calls', async () => {
       const h = run([

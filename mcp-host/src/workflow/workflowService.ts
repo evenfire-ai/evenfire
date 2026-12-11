@@ -1337,13 +1337,19 @@ export class WorkflowService {
               consecutive: consecutiveTruncations,
               thisTurn: truncationsThisStep,
             })
-            // On the last iteration there is no next response to recover in.
+            // On the last iteration there is no next response to recover in,
+            // and when the next iteration withholds tools to force a final text
+            // answer (the shouldForceFinalText rule one iteration ahead) the
+            // re-issued call could never be made.
             const lastIteration = i >= MAX_ITERATIONS - 1
-            const terminal = budgetSpent || lastIteration
+            const nextWithholdsTools =
+              MAX_ITERATIONS - (i + 1) <= 1 && (!requiresToolCall || toolsCalled.length > 0)
+            const terminal = budgetSpent || lastIteration || nextWithholdsTools
+            const served = this.currentServedPair()
             logToolCallsTruncated({
               component: LOG_COMPONENT,
-              provider: this.currentProviderName ?? undefined,
-              model: this.currentModel ?? undefined,
+              provider: served.provider || undefined,
+              model: served.model || undefined,
               stepId: req.stepId,
               toolNames: response.tool_calls.map(call => call.name),
               iteration: i + 1,
@@ -1358,7 +1364,7 @@ export class WorkflowService {
                 finalOutput = artifactSourceOfTruthOutput(toolsCalled)
                 break
               }
-              if (budgetSpent) {
+              if (budgetSpent || nextWithholdsTools) {
                 providerOutputLengthExceeded = true
                 break
               }

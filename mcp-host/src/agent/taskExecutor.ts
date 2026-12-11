@@ -2353,6 +2353,11 @@ export class TaskExecutor {
     })
     loopConfig.abortSignal = this.abortController.signal
     loopConfig.providerName = this.deps.llmProvider.getProviderType()
+    // Only a wrapped port reports the served pair's model, so only then may the
+    // provider come from the engine.
+    if (effectiveLlmPort !== llmPort) {
+      loopConfig.servedProviderName = () => this.deps.failover?.engine.servedBy()?.provider
+    }
     loopConfig.visualInput = {
       budget: this.executionBudget.visualInputs,
       resolveCapability: signal =>
