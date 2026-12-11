@@ -8,8 +8,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { anthropicMaxTokensResponse } from '../../../llm/__tests__/anthropicMaxTokensResponse'
 import captured from '../../../llm/__tests__/fixtures/anthropicMessagesMaxTokensToolUse.forcedToolChoice.json'
+import { openAiFamilyLengthResponse } from '../../../llm/__tests__/openAiFamilyLengthResponse'
 import { ClaudeProvider } from '../../../llm/claude'
-import { parseArguments } from '../../../llm/openaiFamily/shared'
 import { logger } from '../../../logger'
 import { makeFakeConversation } from '../../conversation/__testing__/makeFakeConversation'
 import { LlmError, LlmErrorCode } from '../../errors'
@@ -388,20 +388,22 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
     })
 
     it('gives a deferred call with unparseable arguments the generic instruction', async () => {
-      // The decoder an OpenAI-family driver applies to a call cut mid-JSON.
-      const decoded = parseArguments(
-        '{"name": "clerum__gfs_write", "arguments": {"drive": "main", "content": "abc'
+      // An OpenAI-family cut: the call keeps its arguments string cut mid-JSON.
+      const openAiFamilyCut = await openAiFamilyLengthResponse(
+        [
+          {
+            id: 'call_deferred',
+            name: 'clerum__tool_call',
+            arguments:
+              '{"name": "clerum__gfs_write", "arguments": {"drive": "main", "content": "abc',
+          },
+        ],
+        { completionTokens: 16384 }
       )
-      expect(Object.keys(decoded)).toEqual(['_raw'])
-      const deferred = call('clerum__tool_call', decoded)
-      // An OpenAI-family cut: the arguments are the decoder's, not Anthropic's.
-      const openAiFamilyCut: ToolCompletionResponse = {
-        content: null,
-        tool_calls: [deferred],
-        usage: { input_tokens: 10, output_tokens: 16384, total_tokens: 16394 },
-        usage_reported: true,
-        finish_reason: FinishReason.Length,
-      }
+      expect(openAiFamilyCut.finish_reason).toBe(FinishReason.Length)
+      const [deferred] = openAiFamilyCut.tool_calls ?? []
+      // Witness: the driver could not parse the target name out of the cut JSON.
+      expect(Object.keys(deferred.arguments)).toEqual(['_raw'])
       const message = await lastToolText(
         deferred,
         [...FULL_CHAT_TOOLS, 'clerum__tool_call'],
