@@ -1,66 +1,27 @@
 /**
  * The single rule for what of a stored catalog projection may leave the host,
  * shared by the live publisher (outbox events) and the rebuilder (snapshot
- * rows): contract fields only, the title redacted, the result validated with
- * the shared contract and bound to this host. A title that does not survive
- * redaction or validation travels absent, so the session is kept. A
- * `pendingConnect` the contract drops travels absent too, and is removed
- * before the title is ever considered: an optional hint must not cost the
- * title. Anything else invalid does not leave the host.
+ * rows): the shared contract's serializer shapes it, the title is redacted
+ * first, and the result is validated with the shared contract and bound to
+ * this host. A title that does not survive redaction or validation travels
+ * absent, so the session is kept. A `pendingConnect` the contract drops
+ * travels absent too, and is removed before the title is ever considered: an
+ * optional hint must not cost the title. Anything else invalid does not leave
+ * the host.
  */
 import {
-  type CatalogDeleteFieldsV1,
   type CatalogEventKind,
-  type CatalogFieldsV1,
+  type CatalogSessionInput,
   type ValidateCatalogEventResult,
   checkEventBinding,
+  serializeCatalogEvent,
+  serializeCatalogRow,
   validateCatalogEvent,
   validateCatalogRow,
 } from '@clerum/session-catalog-contract'
 import { logger } from '../logger'
 import { sessionCatalogPendingConnectDroppedTotal } from './metrics'
 import type { UnvalidatedCatalogRow } from './outboxEvent'
-
-// Only what the contract defines leaves the host: a column added to the
-// stored projection later must not ride along unnoticed.
-const UPSERT_FIELDS = [
-  'hostRef',
-  'userId',
-  'chatId',
-  'title',
-  'startedAt',
-  'lastActivityAt',
-  'turnCount',
-  'messageCount',
-  'state',
-  'activeTaskId',
-  'pendingApproval',
-  'pendingConnect',
-] as const satisfies ReadonlyArray<keyof CatalogFieldsV1>
-const DELETE_FIELDS = [
-  'hostRef',
-  'userId',
-  'chatId',
-  'startedAt',
-  'lastActivityAt',
-] as const satisfies ReadonlyArray<keyof CatalogDeleteFieldsV1>
-
-// A field added to the contract must be added above, or this stops compiling.
-type MissingFields<All, Listed> = Exclude<keyof All, Listed>
-const upsertFieldsComplete: MissingFields<
-  CatalogFieldsV1,
-  (typeof UPSERT_FIELDS)[number]
-> extends never
-  ? true
-  : never = true
-const deleteFieldsComplete: MissingFields<
-  CatalogDeleteFieldsV1,
-  (typeof DELETE_FIELDS)[number]
-> extends never
-  ? true
-  : never = true
-void upsertFieldsComplete
-void deleteFieldsComplete
 
 /** An outbox event carries its `kind`; a snapshot row is always a full upsert projection. */
 export interface WireCandidate extends UnvalidatedCatalogRow {
@@ -79,32 +40,57 @@ export type WirePreparation =
   /** `code` is a fixed reason code, never data from the row. */
   | { ok: false; code: string }
 
+/**
+ * The stored projection read back as the serializer's input. Typed against
+ * the contract's input so a field added there stops this compiling until it
+ * is mapped. The values are unchecked on purpose: the serializer is a pure
+ * projection and validation runs on its output.
+ */
+function sessionInputOf(fields: Record<string, unknown>, title: unknown): CatalogSessionInput {
+  const input: Record<keyof CatalogSessionInput, unknown> = {
+    userId: fields.userId,
+    hostRef: fields.hostRef,
+    chatId: fields.chatId,
+    title,
+    startedAtMs: fields.startedAt,
+    lastActivityAtMs: fields.lastActivityAt,
+    turnCount: fields.turnCount,
+    messageCount: fields.messageCount,
+    state: fields.state,
+    activeTaskId: fields.activeTaskId,
+    pendingApproval: fields.pendingApproval,
+    pendingConnect: fields.pendingConnect,
+  }
+  return input as CatalogSessionInput
+}
+
 export function prepareCatalogWire(
   candidate: WireCandidate,
   options: { hostRef: string; redactTitle: (title: string) => string }
 ): WirePreparation {
-  const isDelete = candidate.kind === 'delete'
-  const fields: Record<string, unknown> = {}
-  for (const key of isDelete ? DELETE_FIELDS : UPSERT_FIELDS) {
-    if (candidate.fields[key] !== undefined) fields[key] = candidate.fields[key]
+  const { kind } = candidate
+  // The serializer throws on an unknown kind; the row goes to quarantine instead.
+  if (kind !== undefined && kind !== 'upsert' && kind !== 'delete') {
+    return { ok: false, code: 'invalid_event:invalid_kind' }
   }
+  let title = kind === 'delete' ? undefined : candidate.fields.title
   let redactionFailed = false
-  if (!isDelete && typeof fields.title === 'string') {
-    const redacted = safeRedact(options.redactTitle, fields.title, options.hostRef)
-    if (redacted === undefined) {
-      delete fields.title
-      redactionFailed = true
-    } else fields.title = redacted
+  if (typeof title === 'string') {
+    title = safeRedact(options.redactTitle, title, options.hostRef)
+    redactionFailed = title === undefined
   }
-  const wire: WireShape =
-    candidate.kind === undefined
-      ? { version: candidate.version, sessionKey: candidate.sessionKey, fields }
-      : {
-          version: candidate.version,
-          kind: candidate.kind,
-          sessionKey: candidate.sessionKey,
-          fields,
-        }
+  const session = sessionInputOf(candidate.fields, title)
+  const serialized =
+    kind === undefined
+      ? serializeCatalogRow(session, candidate.version)
+      : serializeCatalogEvent({ kind, version: candidate.version, session })
+  // The serializer derives the key from the fields; the host's stored key is
+  // what is sent, so checkEventBinding still catches fields that disagree with it.
+  const wire: WireShape = {
+    ...serialized,
+    sessionKey: candidate.sessionKey,
+    fields: { ...serialized.fields },
+  }
   const validate = (shape: WireShape): ValidateCatalogEventResult =>
     shape.kind === undefined ? validateCatalogRow(shape) : validateCatalogEvent(shape)
 
