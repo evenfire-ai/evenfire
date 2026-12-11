@@ -249,8 +249,8 @@ export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
 /**
  * Limiter key prefix for a provider identity with no workspace/tenant scope.
  * Only Telegram ever reaches this: Slack and Teams identities always carry a
- * real workspaceId (sendUnresolvedSenderNotice returns early otherwise), so
- * this literal can never collide with an actual workspace or tenant id.
+ * real workspaceId (senderNoticeTarget returns null otherwise), so this literal
+ * can never collide with an actual workspace or tenant id.
  */
 const UNRESOLVED_NOTICE_NO_WORKSPACE_KEY = 'no-workspace'
 const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
@@ -2777,38 +2777,108 @@ export class ChannelReader {
   }
 
   /**
-   * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
-   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
-   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   * Who a sender notice goes to and what scopes its limiter key, or null when
+   * the message cannot get one: another medium, no user or channel id, or a
+   * Slack or Teams identity without its workspace or tenant id.
    */
-  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+  private senderNoticeTarget(
+    msg: Message
+  ): { scope: string; userId: string; channelId: string; conversationId: string } | null {
     if (
       msg.channelType !== 'slack' &&
       msg.channelType !== 'teams' &&
       msg.channelType !== 'telegram'
     )
-      return
+      return null
     const identity = msg.providerIdentity
     const userId = identity?.providerUserId?.trim()
     const workspaceId = identity?.providerWorkspaceId?.trim()
     const channelId = msg.channelId?.trim()
-    if (!userId || !channelId) return
+    if (!userId || !channelId) return null
     // Slack and Teams identities are scoped to a workspace/tenant an admin
-    // controls, and the limiter key below relies on that scope. Telegram has no
+    // controls, and the limiter keys rely on that scope. Telegram has no
     // such concept: every real Telegram message carries providerWorkspaceId: null,
     // so requiring one here would silently drop the notice for every Telegram
     // sender.
-    if (msg.channelType !== 'telegram' && !workspaceId) return
+    if (msg.channelType !== 'telegram' && !workspaceId) return null
+
+    // The SEND targets msg.channelId, which is what replyChannelId hands every
+    // other outbound Slack call; only the limiter identity is provider-scoped.
+    const conversationId = identity?.providerChannelId?.trim() || channelId
+    return {
+      scope: workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY,
+      userId,
+      channelId,
+      conversationId,
+    }
+  }
+
+  /**
+   * Make one attempt to send a notice to the sender of `msg`, and contain its
+   * failure. `attempted` means the adapter call returned, not that the provider
+   * took the notice: SlackAdapter swallows its own failures, so a failed Slack
+   * notice shows only in the adapter's own log line, and Telegram returns
+   * without sending when it has no bot. `send_failed` can occur on Teams and
+   * Telegram only.
+   */
+  private async deliverSenderNotice(
+    msg: Message,
+    target: { userId: string; channelId: string },
+    content: string,
+    noticeName: string
+  ): Promise<'attempted' | 'no_adapter' | 'unsupported' | 'send_failed'> {
+    const { userId, channelId } = target
+    const adapter = this.adapterForMessage(msg)
+    if (!adapter) return 'no_adapter'
+    try {
+      if (msg.channelType === 'teams') {
+        await adapter.sendMessage(
+          channelId,
+          content,
+          msg.replyToMessageId || msg.threadId || msg.messageId
+        )
+      } else if (msg.channelType === 'telegram') {
+        // No reply id: the spec fixes this as sendMessage(channelId, content) for
+        // Telegram, with no threading. Group and supergroup chats do have a
+        // channel-wide audience (see telegramOperationalMessage.ts), so this is
+        // not a threading-is-pointless argument; the copy itself is deliberately
+        // terse so a top-level post leaks nothing meaningful, and threading here
+        // is a possible follow-up.
+        await adapter.sendMessage(channelId, content)
+      } else {
+        if (!adapter.sendEphemeral) return 'unsupported'
+        await adapter.sendEphemeral(channelId, userId, content)
+      }
+      return 'attempted'
+    } catch (error) {
+      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
+      // the ChannelAdapter interface promises nothing, and this runs inside the
+      // per-message loop in handleMessages: an adapter that ever throws would
+      // abort the rest of the batch over a notice that is best-effort by design.
+      console.warn(
+        `[Main] Could not send ${noticeName} notice to ${userId} in ${channelId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      )
+      return 'send_failed'
+    }
+  }
+
+  /**
+   * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
+   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
+   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   */
+  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+    const target = this.senderNoticeTarget(msg)
+    if (!target) return
 
     // Scope the limiter by provider identity: workspace, user and provider
     // conversation. The key leaves out the receiving bot and its
     // CommunicationChannel on purpose (pendingApprovalChannelScope keeps the bot
     // for Telegram and the channel otherwise): the limiter only throttles this
     // notice, so two bots in one conversation send one notice per user per TTL.
-    // The SEND still targets msg.channelId, which is what replyChannelId hands
-    // every other outbound Slack call; only the dedupe identity is provider-scoped.
-    const conversationId = identity?.providerChannelId?.trim() || channelId
-    const key = `${workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY}:${userId}:${conversationId}`
+    const key = `${target.scope}:${target.userId}:${target.conversationId}`
     if (this.unresolvedNoticesSent.has(key)) return
     if (this.unresolvedNoticesSent.size >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
       // Log only on the transition into the capped state, not on every blocked
@@ -2830,8 +2900,6 @@ export class ChannelReader {
     // must not produce one outbound call per inbound message.
     this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
 
-    const adapter = this.adapterForMessage(msg)
-    if (!adapter) return
     let content: string
     if (msg.channelType === 'telegram') {
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
@@ -2843,36 +2911,7 @@ export class ChannelReader {
         ? `${baseCopy} ${profileSocialChannelUrl(profileUrl, msg.channelType)}`
         : baseCopy
     }
-    try {
-      if (msg.channelType === 'teams') {
-        await adapter.sendMessage(
-          channelId,
-          content,
-          msg.replyToMessageId || msg.threadId || msg.messageId
-        )
-      } else if (msg.channelType === 'telegram') {
-        // No reply id: the spec fixes this as sendMessage(channelId, content) for
-        // Telegram, with no threading. Group and supergroup chats do have a
-        // channel-wide audience (see telegramOperationalMessage.ts), so this is
-        // not a threading-is-pointless argument; the copy itself is deliberately
-        // terse so a top-level post leaks nothing meaningful, and threading here
-        // is a possible follow-up.
-        await adapter.sendMessage(channelId, content)
-      } else {
-        if (!adapter.sendEphemeral) return
-        await adapter.sendEphemeral(channelId, userId, content)
-      }
-    } catch (error) {
-      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
-      // the ChannelAdapter interface promises nothing, and this runs inside the
-      // per-message loop in handleMessages: an adapter that ever throws would
-      // abort the rest of the batch over a notice that is best-effort by design.
-      console.warn(
-        `[Main] Could not send unresolved-sender notice to ${userId} in ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
-    }
+    await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
   }
 
   private pendingApprovalChannelScope(msg: Message): string {
