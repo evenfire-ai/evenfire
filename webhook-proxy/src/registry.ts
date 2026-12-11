@@ -15,8 +15,8 @@ interface CachedEntry {
  * hammer control-api on every request.
  *
  * Expired entries are removed on insert, at most once per TTL, so the cache
- * holds only the keys looked up in the last two TTLs, whatever ids senders
- * invent.
+ * holds at most the keys inserted in the two TTLs before the last insert,
+ * whatever ids senders invent.
  */
 export class RegistryClient {
   private readonly cache = new Map<string, CachedEntry>()
