@@ -73,7 +73,7 @@ five steps live together.
    on context). See
    [Configure approvals](../how-to/configure-approvals.md).
 
-   ![Control UI Approvals tab of an agent: Set to Manual now, the approval modes, who can approve, or run above Manual, from a channel, and per-tool overrides with http_request set to Skip and shell_exec Required](../assets/control-ui-approvals-tab.webp)
+   ![Control UI Approvals tab of an agent: Set to Manual now, the approval modes with the highest mode and the channels that may run above Manual, who can run above Manual from a channel, and per-tool overrides with http_request set to Skip and shell_exec Required](../assets/control-ui-approvals-tab.webp)
    _Local cluster, demo agent._
 
 4. **Constrain it** — `EgressEditor` (`components/EgressEditor.tsx`, model in
