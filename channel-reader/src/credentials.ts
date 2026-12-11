@@ -78,7 +78,9 @@ function decode(b64: string | undefined): string | undefined {
 // Mirror: control-api has an equivalent per-channel Secret reader at
 // `control-api/src/services/communicationChannelCredentialsResolver.ts` (Figure
 // D delivery worker). Intentionally NOT shared as a package — divergent
-// lifecycles. Keep the two in sync by hand. See Figure D PR1 plan (Option C).
+// lifecycles. Keep in sync by hand only the Secret keys both read (Telegram,
+// Slack, Teams) and the Secret 404 that resolves to no credentials. See Figure D
+// PR1 plan (Option C).
 // The typed denial error exists only in the reader; control-api's resolver keeps rethrowing every non-404 error.
 // Only the reader refuses a ref that is not the channel's own Secret; control-api's resolver reads the stored ref.
 export class CredentialsResolver {
