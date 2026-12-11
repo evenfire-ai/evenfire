@@ -10,12 +10,19 @@ import {
   ApprovalDecisionResult,
   BrowserSignInSnapshot,
   BrowserSignInStartResult,
+  CatalogHideItem,
+  CatalogHideResult,
+  CatalogSessionsPage,
+  CatalogSessionsQuery,
   ChatAuthorityScope,
   ChatDeleteFence,
   ChatDeleteResult,
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatTombstoneAck,
+  ChatTombstoneKey,
+  ChatTombstoneListing,
   ContextBreakdownResult,
   DeepLinkAcknowledgmentAuthority,
   DesktopAppInfo,
@@ -873,6 +880,17 @@ declare global {
         dismissOnboarding: (agentRef: string) => Promise<void>
         markUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
         clearUnreadTerminal: (agentRef: string, chatId: string) => Promise<void>
+        listTombstones: () => Promise<ChatTombstoneListing>
+        listUnackedTombstones: (scope: ChatAuthorityScope) => Promise<ChatTombstoneKey[]>
+        ackTombstones: (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) => Promise<void>
+      }
+      catalog: {
+        /** Both reject on HTTP failure; a 429 message ends in ` catalogRetryAfterMs=<n>`. */
+        listSessions: (query?: CatalogSessionsQuery) => Promise<CatalogSessionsPage>
+        hideSessions: (
+          scope: ChatAuthorityScope,
+          items: CatalogHideItem[]
+        ) => Promise<CatalogHideResult>
       }
       sandboxUi: {
         listApps: () => Promise<{

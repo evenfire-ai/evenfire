@@ -1,6 +1,8 @@
 import { makeTaskKey } from '@contexts/AgentTaskTrackerContext'
+import { CATALOG_LAG_GRACE_MS } from '@constants/sessionCatalog'
 import type { ApprovalInputPreview } from '@/uiTypes'
 import type {
+  CatalogSessionItem,
   PendingApprovalLite as RpcPendingApprovalLite,
   SessionLifecycleState,
   SessionTokensLite,
@@ -66,8 +68,13 @@ export interface SessionFsmState {
    *  arrives after the decision. NOT projected to the UI. */
   decision?: { requestId: string; approval?: PendingApprovalLite; superseded: boolean }
   /** GAP-N3 dedupe — the last approval for which a notification was emitted.
+   *  A missing `requestId` matches any request of the task: the badge already
+   *  showed that approval, so its first live descriptor must not notify again.
    *  NOT projected. */
-  notified?: { taskId: string; requestId: string }
+  notified?: { taskId: string; requestId?: string }
+  /** 'catalog' when the last phase change came from a session catalog page; such
+   *  an entry is a badge the user has not touched here. NOT projected. */
+  source?: 'catalog' | 'local'
 }
 
 export const initialSessionFsmState: SessionFsmState = {
@@ -109,6 +116,16 @@ export type SessionFsmEvent =
   | { type: 'CHAT_OPENED' }
   | { type: 'CHAT_DELETED' }
   | { type: 'RESET' }
+  /** One session catalog row; `issueSeq`/`issuedAt` are taken when the page was requested. */
+  | {
+      type: 'CATALOG_SNAPSHOT'
+      state: string | null
+      activeTaskId?: string
+      pendingApproval: boolean
+      tokens?: SessionTokensLite
+      issueSeq: number
+      issuedAt: number
+    }
 
 export type SessionFsmEffect =
   | { type: 'emit_approval_notification'; taskId: string; requestId: string; displayName: string }
@@ -121,6 +138,32 @@ export interface SessionFsmReducerResult {
   /** `null` means the entry is torn down (removed from the store map). */
   state: SessionFsmState | null
   effects: SessionFsmEffect[]
+  /** Set for a `CATALOG_SNAPSHOT` that the catalog rules let through. */
+  catalogApplied?: boolean
+  /** Set when the event was dropped as obsolete (R1, or R2 by epoch). */
+  discarded?: boolean
+}
+
+/**
+ * Per-chat bookkeeping for the session catalog, kept by the store next to the
+ * projected state: changing it must not re-render the badges, and it outlives a
+ * `RESET` (a held or revoked Host) so a page the outbox has not caught up with
+ * still cannot revive what this device just saw. Removed with the chat
+ * (`CHAT_DELETED`) and by `store.reset()` (a new authority scope). After a scope
+ * reset the sequence floor refuses pages requested earlier, but a page requested
+ * later is not held back by the grace, so within the outbox lag it can still
+ * show an approval this device decided before the scope changed.
+ */
+export interface SessionFsmCatalogClock {
+  /** Wall clock of the last event other than `CATALOG_SNAPSHOT`, or null. */
+  lastLocalEventAt: number | null
+  /** `issueSeq` of the last `CATALOG_SNAPSHOT` applied. */
+  lastCatalogSeq: number
+}
+
+export const initialSessionFsmCatalogClock: SessionFsmCatalogClock = {
+  lastLocalEventAt: null,
+  lastCatalogSeq: 0,
 }
 
 function mapServerStateToPhase(state: SessionLifecycleState): SessionPhase {
@@ -170,9 +213,134 @@ function markDecisionSuperseded(
   return { ...decision, superseded: true }
 }
 
+/**
+ * A catalog page lags behind what this device saw while the outbox catches up.
+ * It replaces the phase (also downwards, unlike `SERVER_SNAPSHOT`) only when it
+ * is newer than the last page applied and no local event falls within that lag.
+ */
+function reduceCatalogSnapshot(
+  state: SessionFsmState,
+  event: Extract<SessionFsmEvent, { type: 'CATALOG_SNAPSHOT' }>,
+  clock: SessionFsmCatalogClock
+): SessionFsmReducerResult {
+  if (event.issueSeq <= clock.lastCatalogSeq) return { state, effects: [] }
+  if (
+    clock.lastLocalEventAt !== null &&
+    event.issuedAt - clock.lastLocalEventAt < CATALOG_LAG_GRACE_MS
+  ) {
+    return { state, effects: [] }
+  }
+  // A live approval of the same task keeps its descriptor and its dedupe: the
+  // page only knows a request is pending, not which one.
+  if (
+    event.pendingApproval &&
+    state.phase === 'awaiting_approval' &&
+    event.activeTaskId !== undefined &&
+    event.activeTaskId === state.activeTaskId
+  ) {
+    return { state, effects: [], catalogApplied: true }
+  }
+  // A badge-armed dedupe belongs to one task: another task's page drops it.
+  const keptNotified =
+    isBadgeDedupe(state.notified) && state.notified?.taskId !== event.activeTaskId
+      ? undefined
+      : state.notified
+  const next: SessionFsmState = {
+    ...state,
+    phase: event.pendingApproval
+      ? 'awaiting_approval'
+      : mapServerStateToPhase(event.state as SessionLifecycleState),
+    activeTaskId: event.activeTaskId,
+    // The page carries no descriptor; the card's detail arrives when the chat opens.
+    pendingApproval: undefined,
+    tokens: event.tokens ?? state.tokens,
+    offlineUnderlying: undefined,
+    decision: markDecisionSuperseded(state.decision),
+    notified: keptNotified,
+    source: 'catalog',
+  }
+  // The dedupe is keyed by task: a page without one arms nothing, so the first
+  // live descriptor of that approval notifies once more.
+  if (event.pendingApproval && event.activeTaskId !== undefined && !state.pendingApproval) {
+    next.notified = { taskId: event.activeTaskId }
+  }
+  const settled = expireBadgeDedupe(next)
+  // The same page again changes nothing: keep the entry, so no badge re-renders.
+  return {
+    state: sameVisibleState(state, settled) ? state : settled,
+    effects: [],
+    catalogApplied: true,
+  }
+}
+
+/** A dedupe armed by a catalog badge: it names the task but not the request. */
+function isBadgeDedupe(notified: SessionFsmState['notified']): boolean {
+  return notified !== undefined && notified.requestId === undefined
+}
+
+/** The phase beneath `offline`, which going offline and back does not change. */
+function underlyingPhase(state: SessionFsmState): SessionPhase {
+  return state.phase === 'offline'
+    ? mapServerStateToPhase(state.offlineUnderlying ?? 'idle')
+    : state.phase
+}
+
+/**
+ * A badge-armed dedupe only stands for the approval the badge showed: once the
+ * entry leaves `awaiting_approval`, that approval was resolved somewhere, and
+ * the next one of the same task must notify.
+ */
+function expireBadgeDedupe(next: SessionFsmState): SessionFsmState {
+  if (!isBadgeDedupe(next.notified)) return next
+  if (underlyingPhase(next) === 'awaiting_approval') return next
+  return { ...next, notified: undefined }
+}
+
+function sameVisibleState(a: SessionFsmState, b: SessionFsmState): boolean {
+  return (
+    a.phase === b.phase &&
+    a.activeTaskId === b.activeTaskId &&
+    a.pendingApproval === b.pendingApproval &&
+    a.tokens === b.tokens &&
+    a.offlineUnderlying === b.offlineUnderlying &&
+    a.source === b.source &&
+    a.notified?.taskId === b.notified?.taskId &&
+    a.notified?.requestId === b.notified?.requestId &&
+    a.decision?.requestId === b.decision?.requestId &&
+    a.decision?.superseded === b.decision?.superseded
+  )
+}
+
+/** Events that prove this device is following the chat itself (not a catalog page). */
+const LOCAL_LIFE_EVENTS: ReadonlySet<SessionFsmEvent['type']> = new Set([
+  'SEND_STARTED',
+  'TASK_CREATED',
+  'STREAM_SUSPENDED',
+  'STREAM_RESUMED',
+  'STREAM_TERMINAL',
+  'SERVER_SNAPSHOT',
+  'APPROVAL_DECIDED',
+  'APPROVAL_DECISION_FAILED',
+])
+
 export function sessionFsmReducer(
   state: SessionFsmState,
-  event: SessionFsmEvent
+  event: SessionFsmEvent,
+  clock: SessionFsmCatalogClock = initialSessionFsmCatalogClock
+): SessionFsmReducerResult {
+  if (event.type === 'CATALOG_SNAPSHOT') return reduceCatalogSnapshot(state, event, clock)
+  const result = reduceLocalEvent(state, event)
+  if (result.discarded || result.state === null) return result
+  let next = expireBadgeDedupe(result.state)
+  if (LOCAL_LIFE_EVENTS.has(event.type) && next.source === 'catalog') {
+    next = { ...next, source: 'local' }
+  }
+  return next === result.state ? result : { ...result, state: next }
+}
+
+function reduceLocalEvent(
+  state: SessionFsmState,
+  event: Exclude<SessionFsmEvent, { type: 'CATALOG_SNAPSHOT' }>
 ): SessionFsmReducerResult {
   switch (event.type) {
     case 'SEND_STARTED':
@@ -208,11 +376,12 @@ export function sessionFsmReducer(
       }
 
     case 'STREAM_SUSPENDED': {
-      if (isStale(state, event.taskId)) return { state, effects: [] }
+      if (isStale(state, event.taskId)) return { state, effects: [], discarded: true }
       const effects: SessionFsmEffect[] = []
       const alreadyNotified =
         state.notified?.taskId === event.taskId &&
-        state.notified?.requestId === event.approval.requestId
+        (state.notified.requestId === undefined ||
+          state.notified.requestId === event.approval.requestId)
       const next: SessionFsmState = {
         ...state,
         phase: 'awaiting_approval',
@@ -238,12 +407,15 @@ export function sessionFsmReducer(
           displayName: event.approval.displayName,
         })
         next.notified = { taskId: event.taskId, requestId: event.approval.requestId }
+      } else if (alreadyNotified && state.notified?.requestId === undefined) {
+        // The badge's approval now has its request: a second one of the task notifies.
+        next.notified = { taskId: event.taskId, requestId: event.approval.requestId }
       }
       return { state: next, effects }
     }
 
     case 'STREAM_RESUMED': {
-      if (isStale(state, event.taskId)) return { state, effects: [] }
+      if (isStale(state, event.taskId)) return { state, effects: [], discarded: true }
       return {
         state: {
           ...state,
@@ -258,7 +430,7 @@ export function sessionFsmReducer(
     }
 
     case 'STREAM_TERMINAL': {
-      if (isStale(state, event.taskId)) return { state, effects: [] }
+      if (isStale(state, event.taskId)) return { state, effects: [], discarded: true }
       const effects: SessionFsmEffect[] = []
       const next: SessionFsmState = {
         ...state,
@@ -280,7 +452,11 @@ export function sessionFsmReducer(
     case 'SERVER_SNAPSHOT': {
       // R2: a snapshot captured before a newer local send must not win.
       if (event.snapshotEpoch != null && event.snapshotEpoch < state.epoch) {
-        return { state: state.syncing ? { ...state, syncing: false } : state, effects: [] }
+        return {
+          state: state.syncing ? { ...state, syncing: false } : state,
+          effects: [],
+          discarded: true,
+        }
       }
       const snapLive = event.state === 'processing' || event.state === 'awaiting_approval'
       const liveInFlight =
@@ -458,6 +634,17 @@ export interface SessionFsmStore {
   getState(chatKey: string): SessionFsmState | undefined
   getSnapshot(): Record<string, SessionFsmState>
   subscribe(listener: () => void): () => void
+  /** The chat's catalog bookkeeping (see `SessionFsmCatalogClock`). */
+  getCatalogClock(chatKey: string): SessionFsmCatalogClock
+  /**
+   * Refuses every catalog page issued at or below `issueSeq`: an authority scope
+   * change must not let a page requested in the previous scope land in the new one.
+   */
+  raiseCatalogSequenceFloor(issueSeq: number): void
+  /**
+   * Drops every entry and its bookkeeping (a new authority scope) and raises the
+   * catalog floor to the last sequence issued.
+   */
   reset(): void
 }
 
@@ -496,8 +683,46 @@ export function seedSessionSnapshots(
   }
 }
 
-export function createSessionFsmStore(): SessionFsmStore {
+/**
+ * Seed the badges of one published catalog page. Unlike `seedSessionSnapshots`,
+ * a catalog row may lower a phase, so it only lands on an entry this device has
+ * left alone for the outbox grace (see `reduceCatalogSnapshot`).
+ *
+ * Pass only rows a feed published, after its tombstone mask: deleting a chat
+ * drops its bookkeeping, so a lagging page that still lists it would otherwise
+ * recreate its entry.
+ */
+export function seedCatalogSnapshots(
+  fsm: SessionFsmStore,
+  items: readonly CatalogSessionItem[],
+  page: { issueSeq: number; issuedAt: number }
+): void {
+  for (const item of items) {
+    fsm.dispatch(makeTaskKey(item.agent, item.chatId), {
+      type: 'CATALOG_SNAPSHOT',
+      state: item.state,
+      activeTaskId: item.activeTaskId,
+      pendingApproval: item.pendingApproval,
+      issueSeq: page.issueSeq,
+      issuedAt: page.issuedAt,
+    })
+  }
+}
+
+export interface SessionFsmStoreOptions {
+  /** Wall clock for `lastLocalEventAt`. */
+  now?: () => number
+  /** The last catalog request sequence issued (`currentCatalogSequence`). */
+  currentCatalogSequence?: () => number
+}
+
+export function createSessionFsmStore(options: SessionFsmStoreOptions = {}): SessionFsmStore {
+  const now = options.now ?? Date.now
+  const currentCatalogSequence = options.currentCatalogSequence ?? (() => 0)
   let map: Record<string, SessionFsmState> = {}
+  const clocks = new Map<string, SessionFsmCatalogClock>()
+  // Pages requested at or below this sequence belong to an earlier authority scope.
+  let catalogSequenceFloor = 0
   const listeners = new Set<() => void>()
 
   const notify = () => {
@@ -506,14 +731,37 @@ export function createSessionFsmStore(): SessionFsmStore {
 
   return {
     dispatch(chatKey, event) {
+      const known = chatKey in map
       const prev = map[chatKey] ?? initialSessionFsmState
-      const { state, effects } = sessionFsmReducer(prev, event)
+      const clock = clocks.get(chatKey) ?? initialSessionFsmCatalogClock
+      const { state, effects, catalogApplied, discarded } = sessionFsmReducer(prev, event, {
+        ...clock,
+        lastCatalogSeq: Math.max(clock.lastCatalogSeq, catalogSequenceFloor),
+      })
+      if (event.type === 'CHAT_DELETED') {
+        clocks.delete(chatKey)
+      } else if (event.type === 'CATALOG_SNAPSHOT') {
+        if (catalogApplied) clocks.set(chatKey, { ...clock, lastCatalogSeq: event.issueSeq })
+      } else if (event.type !== 'RESET' && !discarded) {
+        // A reset or a deletion does not show this device anything newer than the
+        // catalog, and an obsolete event shows nothing at all.
+        clocks.set(chatKey, { ...clock, lastLocalEventAt: now() })
+      }
       if (state === null) {
-        if (chatKey in map) {
+        if (known) {
           const { [chatKey]: _removed, ...rest } = map
           map = rest
           notify()
         }
+        return effects
+      }
+      // An idle catalog row for a chat with no state projects the same as no entry.
+      if (
+        !known &&
+        event.type === 'CATALOG_SNAPSHOT' &&
+        state.phase === 'idle' &&
+        !state.notified
+      ) {
         return effects
       }
       if (state !== prev) {
@@ -534,7 +782,15 @@ export function createSessionFsmStore(): SessionFsmStore {
         listeners.delete(listener)
       }
     },
+    getCatalogClock(chatKey) {
+      return clocks.get(chatKey) ?? initialSessionFsmCatalogClock
+    },
+    raiseCatalogSequenceFloor(issueSeq) {
+      catalogSequenceFloor = Math.max(catalogSequenceFloor, issueSeq)
+    },
     reset() {
+      clocks.clear()
+      catalogSequenceFloor = Math.max(catalogSequenceFloor, currentCatalogSequence())
       if (Object.keys(map).length === 0) return
       map = {}
       notify()

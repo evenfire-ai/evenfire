@@ -1,4 +1,9 @@
 import type { FileReferenceV1, LocationReferenceV1 } from '@clerum/gfs-interaction-policy'
+import type {
+  HiddenItemV1,
+  HideRejectionCode,
+  SessionCatalogItemV1,
+} from '@clerum/session-catalog-contract'
 // Type-only cycle, erased at compile time: browserSignInModel.ts imports its types from here.
 import type { DesktopLoginRefusalReason } from './browserSignInModel.js'
 import type { ImageInputDecision } from './imageInputDecision'
@@ -1142,6 +1147,33 @@ export interface ChatDeleteFence {
 export interface ChatDeleteTombstone {
   chatId: string
   authorityScope: ChatAuthorityScope
+  /**
+   * ISO time the hide was settled: hidden by the catalog or rejected, including
+   * an `invalid_item` main refused before sending. Absent while it is owed.
+   */
+  serverHiddenAt?: string
+  /** Rejection code the catalog (or main's pre-check) returned for this hide. */
+  serverHideRejected?: CatalogHideRejectionCode
+}
+
+/** A deleted chat as the session catalog names it. */
+export interface ChatTombstoneKey {
+  agent: string
+  chatId: string
+}
+
+/**
+ * Tombstones of the bound env + user across every local agent. An agent whose
+ * index cannot be read is listed in `failedAgents` instead of failing the call.
+ */
+export interface ChatTombstoneListing {
+  tombstones: ChatTombstoneKey[]
+  failedAgents: string[]
+}
+
+export interface ChatTombstoneAck extends ChatTombstoneKey {
+  /** Set when the hide was rejected; the tombstone is acknowledged either way. */
+  rejectedCode?: CatalogHideRejectionCode
 }
 
 export interface ChatIndex {
@@ -1252,6 +1284,32 @@ export interface SessionsListQuery {
   limit?: number
   cursor?: string
 }
+
+export interface CatalogSessionsQuery {
+  agent?: string
+  limit?: number
+  cursor?: string
+}
+
+export type CatalogSessionItem = SessionCatalogItemV1
+
+export type CatalogHideItem = HiddenItemV1
+
+export interface CatalogSessionsPage {
+  items: CatalogSessionItem[]
+  nextCursor?: string
+}
+
+export type CatalogHideRejectionCode = HideRejectionCode
+
+export type CatalogHideResult =
+  | {
+      status: 'ok'
+      hidden: number
+      /** `index` is the position in the batch the renderer sent. */
+      rejected: Array<{ index: number; code: CatalogHideRejectionCode }>
+    }
+  | { status: 'scope_changed' }
 
 export interface SessionsListResult {
   items: Array<{
