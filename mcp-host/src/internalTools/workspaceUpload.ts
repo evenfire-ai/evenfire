@@ -101,7 +101,8 @@ function workspaceTarget(
 
 /**
  * Reads a caller workspace file for an upload to GFS and redacts it as the
- * artifact download does. Every refusal is fixed text: no host path reaches
+ * artifact download does, except that a binary file holding a secret is
+ * refused instead of sent. Every refusal is fixed text: no host path reaches
  * the model.
  *
  * The file is opened by its resolved path with O_NOFOLLOW, so a link swapped
