@@ -48,8 +48,8 @@ beforeAll(() => {
   execFileSync('mkfifo', [join(root, 'pipe')])
   fs.writeFileSync(join(outputs, 'report.md'), `token: ${SECRET.value}\n`)
   fs.writeFileSync(join(outputs, 'doc.docx'), Buffer.from(`PK\u0003\u0004${SECRET.value}`))
-  fs.mkdirSync(join(outputs, 'a'))
-  fs.writeFileSync(join(outputs, 'a', 'b'), 'nested')
+  // A file, so a reader that took any `<name>/...` as `<name>` would send it.
+  fs.writeFileSync(join(outputs, 'a'), 'generated')
 })
 
 afterAll(() => {
@@ -58,6 +58,10 @@ afterAll(() => {
 
 const roots = () => ({ workspaceRoot: root, outputRoot: root })
 
+const RESERVED_BY_VALIDATION = 'Reserved workspace path is not agent-accessible'
+const RESERVED_OUTPUTS = 'this workspace path is reserved and cannot be uploaded.'
+const IDENTITY = 'admin-managed identity files cannot be uploaded.'
+
 describe('readWorkspaceFileForUpload refusals', () => {
   it('reads an ordinary workspace file (witness for the refusals below)', async () => {
     const read = await readWorkspaceFileForUpload('notes.txt', roots(), NO_SECRETS)
@@ -65,22 +69,20 @@ describe('readWorkspaceFileForUpload refusals', () => {
   })
 
   it.each([
-    ['parent traversal', '../outside.txt', 'Directory traversal'],
-    ['absolute path', '/etc/hostname', 'Absolute paths'],
-    ['governed downloads', '.gfs-downloads/copy.txt', 'Reserved'],
-    ['platform state', '.clerum-state/session.json', 'Reserved'],
-    ['state database', 'state.db', 'Reserved'],
-    ['identity file', 'IDENTITY.md', 'admin-managed'],
-    ['link to an identity file', 'notes.md', 'admin-managed'],
-    ['link outside the workspace', 'out.txt', 'outside workspace'],
-    ['directory', 'dir', 'not a regular file'],
-    ['missing file', 'nope.txt', 'not found'],
-  ])('refuses a %s', async (_label, requested, message) => {
+    ['parent traversal', '../outside.txt', 'Directory traversal (..) not allowed'],
+    ['absolute path', '/etc/hostname', 'Absolute paths not allowed'],
+    ['governed downloads', '.gfs-downloads/copy.txt', RESERVED_BY_VALIDATION],
+    ['platform state', '.clerum-state/session.json', RESERVED_BY_VALIDATION],
+    ['state database', 'state.db', RESERVED_BY_VALIDATION],
+    ['identity file', 'IDENTITY.md', IDENTITY],
+    ['link to an identity file', 'notes.md', IDENTITY],
+    ['link outside the workspace', 'out.txt', 'Path resolves outside workspace (symlink)'],
+    ['directory', 'dir', 'not a regular file.'],
+    ['missing file', 'nope.txt', 'file not found in the workspace.'],
+  ])('refuses a %s', async (_label, requested, error) => {
     const read = await readWorkspaceFileForUpload(requested, roots(), NO_SECRETS)
-    expect(read.ok).toBe(false)
-    expect(!read.ok && read.error).toContain(message)
-    // No host path reaches the model.
-    expect(!read.ok && read.error).not.toContain(host)
+    // The exact text also proves no host path reaches the model.
+    expect(read).toEqual({ ok: false, error })
   })
 
   it('refuses a FIFO at once instead of waiting for a writer', async () => {
@@ -174,22 +176,24 @@ describe('readWorkspaceFileForUpload in the generated documents folder', () => {
   })
 
   it.each([
-    ['a traversal out of it', '.clerum-outputs/../notes.txt'],
-    ['a subfolder', '.clerum-outputs/a/b'],
-    ['the folder itself', '.clerum-outputs'],
-  ])('refuses %s', async (_label, requested) => {
+    [
+      'a traversal out of it',
+      '.clerum-outputs/../notes.txt',
+      'Directory traversal (..) not allowed',
+    ],
+    // `a` is a generated file: only the exact `<name>` shape keeps it from being sent.
+    ['a path under a generated file', '.clerum-outputs/a/b', RESERVED_OUTPUTS],
+    ['the folder itself', '.clerum-outputs', RESERVED_OUTPUTS],
+  ])('refuses %s', async (_label, requested, error) => {
     const read = await readWorkspaceFileForUpload(requested, roots(), [SECRET])
-    expect(read.ok).toBe(false)
+    expect(read).toEqual({ ok: false, error })
   })
 
   it('refuses a link inside the folder, even to a file of the same workspace', async () => {
     fs.symlinkSync(join(root, 'notes.txt'), join(outputs, 'linked.md'))
     try {
       const read = await readWorkspaceFileForUpload('.clerum-outputs/linked.md', roots(), [SECRET])
-      expect(read).toEqual({
-        ok: false,
-        error: 'this workspace path is reserved and cannot be uploaded.',
-      })
+      expect(read).toEqual({ ok: false, error: RESERVED_OUTPUTS })
     } finally {
       fs.rmSync(join(outputs, 'linked.md'))
     }
