@@ -104,7 +104,8 @@ export enum LlmErrorCode {
   ModelNotAllowed = 'LLM_MODEL_NOT_ALLOWED',
   /**
    * The model kept stopping at its output limit in the middle of a tool call,
-   * so the call's arguments were incomplete and nothing was executed. Raised by
+   * so the call's arguments were incomplete and the calls of the cut responses
+   * were not executed (calls from earlier, complete responses may have run). Raised by
    * the tool-use loop once its truncation budget is spent. Terminal: the same
    * request reproduces the cut, so it is never retryable and never fails over.
    */

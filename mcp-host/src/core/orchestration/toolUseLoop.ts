@@ -481,7 +481,7 @@ export async function runToolUseLoop(
             return {
               type: 'error',
               error: new LlmError(
-                `Model output was cut at its output limit while emitting tool calls ${truncationsThisTurn} time(s) this turn; no tool was executed`,
+                `Model output was cut at its output limit while emitting tool calls ${truncationsThisTurn} time(s) this turn; the tool calls in the cut responses were not executed`,
                 provider ?? 'unknown',
                 LlmErrorCode.OutputTruncated,
                 false
