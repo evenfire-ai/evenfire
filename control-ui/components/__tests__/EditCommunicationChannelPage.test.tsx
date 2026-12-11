@@ -1873,7 +1873,7 @@ const SECRET_NOT_FOUND = secretResolved(
 const READER_ACCESS_NOT_GRANTED = secretResolved(
   'False',
   'ReaderAccessNotGranted',
-  'The channel reader of Host "agent-a" was not granted access to Secret "channels/cc-telegram-alerts-credentials".'
+  'Secret "channels/shared-bot-credentials" is not this channel\'s credentials Secret ("channels/cc-telegram-alerts-credentials"). HCC grants the channel reader of Host "agent-a" access to a channel\'s own credentials Secret only, so this reference grants none.'
 )
 const SECRET_FOUND = secretResolved(
   'True',

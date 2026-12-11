@@ -76,6 +76,10 @@ const readExclusions: Record<string, readonly [number, string]> = {
     1,
     'Status observation',
   ],
+  'hostReconciler.ts::patchChannelReaderRevisionAnnotation::readNamespacedDeployment': [
+    1,
+    'Gate: a revision patch turn stops when the Deployment is absent',
+  ],
   'hostReconciler.ts::deleteRuntimeResources::readNamespacedDeployment': [
     1,
     'Ownership before deletion',
@@ -279,7 +283,7 @@ function assertReadInventory(sources: Record<string, string>): void {
     expect(excluded[id], `Stale or changed read exclusion: ${id}`).toBe(count)
   }
   expect(Object.values(wrapped).reduce((sum, count) => sum + count, 0)).toBe(29)
-  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(50)
+  expect(Object.values(excluded).reduce((sum, count) => sum + count, 0)).toBe(51)
 }
 
 it('classifies every direct dot-property production SDK read as observed or explicitly excluded', () => {

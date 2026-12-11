@@ -329,11 +329,18 @@ function createWorld(scheduler: fc.Scheduler) {
     }
     if (verb === 'patch') {
       if (!live) throw apiError(404)
-      const annotations = req.body?.spec?.template?.metadata?.annotations ?? {}
-      live.spec.template.metadata = {
-        ...live.spec.template.metadata,
-        annotations: { ...live.spec.template.metadata?.annotations, ...annotations },
-      }
+      // As the API server does: an undefined value is lost on the wire, null
+      // deletes the key, and an emptied map is not stored.
+      const body = JSON.parse(JSON.stringify(req.body))
+      const { annotations: stored, ...metadata } = live.spec.template.metadata ?? {}
+      const annotations = Object.fromEntries(
+        Object.entries({
+          ...stored,
+          ...body.spec?.template?.metadata?.annotations,
+        }).filter(([, value]) => value !== null)
+      )
+      live.spec.template.metadata =
+        Object.keys(annotations).length > 0 ? { ...metadata, annotations } : metadata
       live.metadata.resourceVersion = nextRv()
       return structuredClone(live)
     }
@@ -1248,7 +1255,7 @@ function readerStateProblems(sys: System, model: Model, hostName: string): strin
     )
   }
   const annotation = deployment?.spec?.template?.metadata?.annotations?.[REVISION_ANNOTATION]
-  if ((annotation || undefined) !== revision) {
+  if (annotation !== revision) {
     problems.push(`${hostName}: credentials revision ${annotation} is not the store's ${revision}`)
   }
   return problems

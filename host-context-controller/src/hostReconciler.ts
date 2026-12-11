@@ -412,14 +412,14 @@ function grantedCredentialsSecretName(channel: {
 /** What the per-channel SecretResolved condition is derived from in one turn. */
 type ChannelSecretConditionInput = {
   snapshot: ChannelReaderSnapshot
-  rbacFailed: boolean
   /**
    * Secret names whose read answered 404 in this turn. Undefined when the turn
-   * has no such verdict: RBAC failed, or (in a reconcile) the revision or the
+   * has no such verdict: in a reconcile, the reader RBAC, the revision or the
    * Deployment step threw. A revision patch passes the computed set even when
-   * its Deployment patch throws. While undefined and RBAC did not fail,
-   * channels that name their own credentials Secret get no verdict (logged)
-   * and the unavailable-credentials gauge is left unchanged.
+   * its Deployment patch throws, and writes no condition when its RBAC step or
+   * a Secret read throws. While undefined, channels that name their own
+   * credentials Secret get no verdict (logged), so their stored condition
+   * stays, and the unavailable-credentials gauge is left unchanged.
    */
   notFoundSecretNames: ReadonlySet<string> | undefined
 }
@@ -3348,9 +3348,9 @@ export class HostReconciler {
    *   - env       = CLERUM_HOST_REF=<host>
    *   - annotation clerum.io/credentials-revision=<sha256> when provided
    *
-   * `secretRevision` is sha256(canonicalJSON(secret.data)); empty string
-   * means "no Secret yet — boot with optional envFrom; SecretInformer will
-   * patch the annotation later, triggering a roll".
+   * `secretRevision` is the sha256 of the Host's credentials Secrets; empty
+   * string means no channel of the Host names its own Secret, and the
+   * annotation is left out.
    */
   private buildChannelReaderDeployment(
     host: HostCRD,
@@ -3877,14 +3877,18 @@ export class HostReconciler {
   /**
    * Patch the `clerum.io/credentials-revision` annotation on the per-Host
    * channel-reader Deployment so K8s rolls the pod. Revision = sha256 of
-   * the content of the credentials Secrets the reader is granted (empty when
-   * it is granted none). Idempotent on unchanged input — patches the same value
-   * are no-ops at the K8s layer.
+   * the content of the credentials Secrets the reader is granted. When it is
+   * granted none the annotation is removed, as a Host reconcile does.
+   * Idempotent on unchanged input — patches the same value are no-ops at the
+   * K8s layer.
    *
    * Strategic-merge-patch preserves any other annotations on the pod
-   * template. 404 on the Deployment is benign (no per-Host pod for that
-   * host yet — McpServerWatcher's fullReconcile will create one when the
-   * Host CRD is present).
+   * template.
+   *
+   * A Host without a channel-reader Deployment has no pod to roll: the turn
+   * ends there, before it writes reader RBAC, conditions or the gauge. The
+   * next Host reconcile that reaches its channel-reader step creates the
+   * Deployment and writes them.
    */
   async patchChannelReaderRevisionAnnotation(hostName: string): Promise<void> {
     const capturedAuthority = this.captureHostMutationAuthority()
@@ -3916,6 +3920,18 @@ export class HostReconciler {
           return
         }
         try {
+          await this.appsApi.readNamespacedDeployment({
+            name: depName,
+            namespace: config.channelsNamespace,
+          })
+        } catch (err) {
+          if (getErrorCode(err) !== 404) throw err
+          log.info('No channel-reader Deployment; skipping revision patch', {
+            deployment: depName,
+          })
+          return
+        }
+        try {
           await this.ensureChannelReaderRbac(hostName, snapshot.secretNames, revalidate)
         } catch (err) {
           // Logged here whatever its code: a 404-coded failure (a create in a
@@ -3923,11 +3939,6 @@ export class HostReconciler {
           log.error('Failed to ensure channel-reader RBAC; skipping revision patch', {
             deployment: depName,
             err,
-          })
-          await this.writeChannelSecretConditions(hostName, revalidate, {
-            snapshot,
-            rbacFailed: true,
-            notFoundSecretNames: undefined,
           })
           return
         }
@@ -3943,7 +3954,8 @@ export class HostReconciler {
             spec: {
               template: {
                 metadata: {
-                  annotations: { 'clerum.io/credentials-revision': revision },
+                  // null deletes the key in a strategic merge patch.
+                  annotations: { 'clerum.io/credentials-revision': revision || null },
                 },
               },
             },
@@ -3963,7 +3975,6 @@ export class HostReconciler {
         } finally {
           await this.writeChannelSecretConditions(hostName, revalidate, {
             snapshot,
-            rbacFailed: false,
             notFoundSecretNames,
           })
         }
@@ -4018,20 +4029,25 @@ export class HostReconciler {
    * reader can use the credentials Secret (`SecretResolved` condition), and
    * publish the count of channels that cannot.
    *
-   * Runs last in a reconcile's reader block and in a revision patch turn. It
-   * derives every verdict from the turn's own inputs, never from the cache or
-   * the Host status. Nothing raised here leaves this method: a failed write is
-   * logged and the next channel is written, and a failed admission check ends
-   * the method, so the caller's result is the same as without it.
+   * Runs last in a reconcile's reader block and in a revision patch turn that
+   * reached its Deployment patch. It derives every verdict from the turn's own
+   * inputs, never from the cache or the Host status. A turn that did not
+   * resolve the credentials Secrets, for example because its reader RBAC step
+   * failed, does not know what the stored Role grants: it gives no verdict for
+   * a channel that names its own Secret and leaves the count unchanged.
+   *
+   * Nothing raised here leaves this method: a failed write is logged and the
+   * next channel is written, and a failed admission check ends the method, so
+   * the caller's result is the same as without it.
    */
   private async writeChannelSecretConditions(
     hostName: string,
     revalidate: () => void,
     input: ChannelSecretConditionInput
   ): Promise<void> {
-    const { snapshot, rbacFailed, notFoundSecretNames } = input
+    const { snapshot, notFoundSecretNames } = input
     const namespace = config.channelsNamespace
-    const verdictsComplete = rbacFailed || notFoundSecretNames !== undefined
+    const verdictsComplete = notFoundSecretNames !== undefined
     const verdicts: Array<{
       channel: ChannelReaderSnapshot['channels'][number]
       condition: ChannelSecretCondition
@@ -4054,15 +4070,6 @@ export class HostReconciler {
             status: 'False',
             reason: 'ReaderAccessNotGranted',
             message: `Secret "${namespace}/${secretName}" is not this channel's credentials Secret ("${namespace}/${communicationChannelCredentialsSecretName(channel.name)}"). HCC grants the channel reader of Host "${hostName}" access to a channel's own credentials Secret only, so this reference grants none.`,
-          },
-        })
-      } else if (rbacFailed) {
-        verdicts.push({
-          channel,
-          condition: {
-            status: 'False',
-            reason: 'ReaderAccessNotGranted',
-            message: `The channel reader of Host "${hostName}" was not granted access to Secret "${namespace}/${secretName}".`,
           },
         })
       } else if (notFoundSecretNames === undefined) {
@@ -6770,7 +6777,6 @@ export class HostReconciler {
     this.setStatus(host.name, { ...prev, channelReader: channelReaderStatus })
     await this.writeChannelSecretConditions(host.name, revalidateHostMutationBoundary, {
       snapshot: readerSnapshot,
-      rbacFailed,
       notFoundSecretNames,
     })
     throwCleanupFailures(
@@ -7329,8 +7335,8 @@ function preserveHostDeploymentAnnotations(
 /**
  * Preserve operational annotations without retaining the channel-reader
  * revision when HCC intentionally omits it from the desired pod template.
- * That annotation is controller-owned and must be cleared when no backing
- * CommunicationChannel Secret is resolvable.
+ * That annotation is controller-owned and must be cleared when no channel of
+ * the Host names its own Secret.
  */
 function preserveChannelReaderDeploymentAnnotations(
   desired: k8s.V1Deployment,
