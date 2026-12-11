@@ -61,7 +61,9 @@ All configuration is via environment variables (`src/config.ts`):
 
 ## Security
 
-Defense-in-depth, applied in order before any registry lookup:
+Defense-in-depth. The request limits, the namespace pin, the segment
+revalidation and the raw path matching all act before any registry lookup; the
+first bullet says where the limits sit among the other checks.
 
 - **Request limits per client address** — a request is counted when it is
   about to be forwarded to the reader or looked up in the registry: provider
