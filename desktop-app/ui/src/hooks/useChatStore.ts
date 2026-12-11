@@ -1,6 +1,5 @@
 import { useCallback } from 'react'
 import type {
-  CatalogHideItem,
   CatalogSessionsPage,
   CatalogSessionsQuery,
   ChatAuthorityScope,
@@ -156,17 +155,6 @@ export function useChatStore() {
     []
   )
   const getIndex = useCallback((agentRef: string) => window.clerum.chat.getIndex(agentRef), [])
-  const listTombstones = useCallback(() => window.clerum.chat.listTombstones(), [])
-
-  const listCatalogSessions = useCallback(
-    (query: CatalogSessionsQuery = {}) => listCatalogSessionsPage(query),
-    []
-  )
-  const hideCatalogSessions = useCallback(
-    (scope: ChatAuthorityScope, items: CatalogHideItem[]) =>
-      window.clerum.catalog.hideSessions(scope, items),
-    []
-  )
 
   const loadSessionMessages = useCallback(
     (hostRef: string, agent: string, chatId: string, query: SessionMessagesQuery = {}) =>
@@ -260,9 +248,6 @@ export function useChatStore() {
     clearUnreadTerminal,
     setLastActive,
     getIndex,
-    listTombstones,
-    listCatalogSessions,
-    hideCatalogSessions,
     loadSessionMessages,
     getContextBreakdown,
     getHostModels,

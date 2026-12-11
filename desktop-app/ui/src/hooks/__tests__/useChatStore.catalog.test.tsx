@@ -4,7 +4,7 @@ import { renderHook } from '@testing-library/react'
 import { parseSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { dbRow, pageOf } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import type { CatalogSessionsPage } from '../../../../src/types'
-import { nextCatalogSequence, useChatStore } from '../useChatStore'
+import { listCatalogSessionsPage, nextCatalogSequence, useChatStore } from '../useChatStore'
 
 /** A page as `catalog:listSessions` resolves it: the producer's page, parsed by main. */
 function mainPage(rows: Parameters<typeof pageOf>[0]): CatalogSessionsPage {
@@ -41,11 +41,10 @@ describe('useChatStore catalog reads', () => {
       .mockReturnValueOnce(first.promise)
       .mockReturnValueOnce(second.promise)
     installClerum({ catalog: { listSessions } })
-    const { result } = renderHook(() => useChatStore())
 
     const query = { agent: 'agent-a', limit: 50 }
-    const pendingFirst = result.current.listCatalogSessions(query)
-    const pendingSecond = result.current.listCatalogSessions(query)
+    const pendingFirst = listCatalogSessionsPage(query)
+    const pendingSecond = listCatalogSessionsPage(query)
     // A rename settling while both pages fly is newer than both.
     const settledAfterBoth = nextCatalogSequence()
     const page = mainPage([dbRow('agent-a', 'chat-1', Date.parse('2026-11-30T10:00:00Z'))])
@@ -58,21 +57,6 @@ describe('useChatStore catalog reads', () => {
     expect(answeredLast.items).toEqual(page.items)
     expect(answeredLast.issueSeq).toBeLessThan(answeredFirst.issueSeq)
     expect(answeredFirst.issueSeq).toBeLessThan(settledAfterBoth)
-  })
-
-  it('passes the hide batch and the tombstone listing through to main', async () => {
-    const hideResult = { status: 'ok', hidden: 1, rejected: [] }
-    const listing = { tombstones: [{ agent: 'agent-a', chatId: 'chat-1' }], failedAgents: [] }
-    const hideSessions = vi.fn(async () => hideResult)
-    const listTombstones = vi.fn(async () => listing)
-    installClerum({ catalog: { hideSessions }, chat: { listTombstones } })
-    const { result } = renderHook(() => useChatStore())
-    const scope = { environmentKey: 'env', userId: 'user-a', teamId: null }
-    const items = [{ agent: 'agent-a', chatId: 'chat-1' }]
-
-    await expect(result.current.hideCatalogSessions(scope, items)).resolves.toBe(hideResult)
-    await expect(result.current.listTombstones()).resolves.toBe(listing)
-    expect(hideSessions).toHaveBeenCalledWith(scope, items)
   })
 
   it('forwards the creation options', async () => {
