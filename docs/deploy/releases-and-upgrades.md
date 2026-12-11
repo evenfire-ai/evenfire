@@ -938,21 +938,21 @@ session's owner). At `allow_all` these sessions show no approval card: a
 guardrail `ask` and a `cron_manage` `create` or `enable` on a stateless Host
 are refused, and every other gated call runs.
 
-Control UI never sets `modeCeiling`, so a Host managed only through Control UI
-has no ceiling (it may carry `spec.approval.tools`). Each such Host with an
-active Telegram, Slack or Teams channel moves to `allow_all` in those channels.
-Desktop and email sessions do not change: they read an absent ceiling as
-`manual`.
+A Host whose `modeCeiling` was never set has no ceiling. That includes one
+whose approval settings come only from Control UI's per-tool overrides (it may
+carry `spec.approval.tools`). Each such Host with an active Telegram, Slack or
+Teams channel moves to `allow_all` in those channels. Desktop and email
+sessions do not change: they read an absent ceiling as `manual`.
 
 To keep cards in those three channels:
 
 1. Apply the Host CRD first (see [General order](#general-order)); an older
    CRD prunes `modeCeiling`.
-2. Set `modeCeiling` on the Host before upgrading control-api and mcp-host.
-   The earlier control-api accepts the field. Once the new control-api runs,
-   it refuses adding `modeCeiling: manual` or `auto` to a Host with an active
-   Telegram, Slack or Teams channel; write the Host CR directly (`kubectl`)
-   instead.
+2. Set `modeCeiling` on the Host before upgrading mcp-host, through
+   control-api or by writing the Host CR directly (`kubectl`). While a
+   Telegram, Slack or Teams channel of the Host is active, the new control-api
+   accepts the field and answers with a warning that those sessions get
+   approval cards again.
 
 See [Configure approvals](../how-to/configure-approvals.md#ceiling) and the
 [Kill switch](../how-to/configure-approvals.md#kill-switch).

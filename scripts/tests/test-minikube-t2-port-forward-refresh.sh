@@ -126,6 +126,42 @@ fi
 unset -f make t2_kc
 T2_PROJECT_DIR="$SAVED_PROJECT_DIR"
 
+# A lane using T2_CONTEXT instead of CONTROL_API_REAL_PG_CONTEXT must send
+# the same profile and context to the T0 receipt producer and pre-gate.
+(
+  # shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
+  source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+  minikube_test_fixture_repo_init "$ROOT" "$WORK/t0-context"
+  trap minikube_test_assert_host_unchanged EXIT
+  T2_PROJECT_DIR="$MINIKUBE_TEST_PROJECT_DIR"
+  T2_HEAD="$MINIKUBE_TEST_HEAD"
+  T2_ORIGIN_DEV="$MINIKUBE_TEST_ORIGIN_DEV"
+  T2_TMP_ROOT="$WORK"
+  T2_RUN_T0=true
+  T2_T0_COMMAND=''
+  T2_PLAN_STATE=full-bootstrap
+  export MINIKUBE_PROFILE="$T2_PROFILE" T2_CONTEXT="$T2_PROFILE" CONTROL_API_REAL_PG_CONTEXT=''
+  mkdir -p "$T2_PROJECT_DIR/scripts/minikube" "$T2_PROJECT_DIR/scripts/tests"
+  cat >"$T2_PROJECT_DIR/scripts/minikube/t0.sh" <<'STUB_T0'
+set -euo pipefail
+test "$MINIKUBE_PROFILE" = "$T2_CONTEXT"
+test "$CONTROL_API_REAL_PG_CONTEXT" = "$T2_CONTEXT"
+printf '%064x\n' 42 >&3
+STUB_T0
+  : >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-contract.sh"
+  : >"$T2_PROJECT_DIR/scripts/tests/test-minikube-t2-setup-handoff.sh"
+  t2_marker_check() { return 0; }
+  make() {
+    [[ "$MINIKUBE_PROFILE" == "$T2_CONTEXT" && "$CONTROL_API_REAL_PG_CONTEXT" == "$T2_CONTEXT" ]] ||
+      fail 'pre-gate did not receive the resolved context'
+    [[ "$T2_MCP_UNIT_INPUTS" == "$(printf '%064x' 42)" ]] ||
+      fail 'pre-gate did not receive the passing T0 receipt'
+  }
+  run_t0
+  run_pre_gate
+)
+printf '%s\n' 'PASS: T0 receipt and pre-gate use the same resolved context'
+
 # pre-gate-sync did not run (already-synced): the hold is not touched.
 reset_case
 T2_PRE_GATE_SYNC_RAN=false
