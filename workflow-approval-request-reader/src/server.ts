@@ -895,15 +895,25 @@ export function createServer(cfg = config): http.Server {
       // where the reader acts on it: right before a handoff or a decision submission. The
       // bucket is keyed by the channel control-api resolved, so every target id that
       // resolves to one channel shares it. A repeated delivery of one event is acted on, so
-      // it consumes the bucket too. Answers 429 when the bucket is spent.
-      const slackRateLimited = (): boolean => {
+      // it consumes the bucket too. When the bucket is spent, answers 429 and logs
+      // `slack_rate_limited`: an error at Slack's last retry, after which no delivery
+      // follows, and a warning otherwise. `retryNum` is null for a `block_actions`
+      // delivery, which Slack never retries.
+      const slackRateLimited = (retryNum: number | null): boolean => {
         if (!auth.slackTarget) throw new Error('slack_rate_limit_without_authenticated_target')
-        if (rateLimitAllowed(cfg, `slack:${auth.slackTarget.communicationChannelRef}`)) return false
+        const communicationChannelRef = auth.slackTarget.communicationChannelRef
+        if (rateLimitAllowed(cfg, `slack:${communicationChannelRef}`)) return false
+        const fields = { communicationChannelRef, targetId, retryNum }
+        if (retryNum !== null && retryNum >= SLACK_LAST_RETRY_NUM) {
+          log.error('slack_rate_limited', fields)
+        } else {
+          log.warn('slack_rate_limited', fields)
+        }
         writeJson(res, 429, { error: 'rate_limited' })
         return true
       }
-      // Read once for every Slack request, before the limiter and the handoff. Only the
-      // last-retry cap reads the number; the hand-off does not carry it.
+      // Read once for every Slack request, before the limiter and the handoff. The
+      // limiter's log and the last-retry cap read the number; the hand-off does not carry it.
       let slackRetryNum = 0
       if (medium === 'slack') {
         const parsedRetryNum = parseSlackRetryNum(req)
@@ -1148,7 +1158,7 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (slackRateLimited()) return
+            if (slackRateLimited(slackRetryNum)) return
             await handoffSlackEnrollment(enrollment, slackRetryNum)
             return
           }
@@ -1172,7 +1182,7 @@ export function createServer(cfg = config): http.Server {
               writeJson(res, 200, { ok: true, ignored: true })
               return
             }
-            if (slackRateLimited()) return
+            if (slackRateLimited(slackRetryNum)) return
             await handoffSlackMessage(
               handoffMessage,
               slackEventMentionsTargetBot(payload, botUserId),
@@ -1196,14 +1206,14 @@ export function createServer(cfg = config): http.Server {
         // which keeps the decision path's answer). None of these reads a mention.
         const actionEnrollment = normalizeSlackActionEnrollment(payload)
         if (actionEnrollment) {
-          if (slackRateLimited()) return
+          if (slackRateLimited(null)) return
           // A `block_actions` delivery: Slack never retries it, so it is never capped.
           await handoffSlackEnrollment(actionEnrollment, null)
           return
         }
         const actionMessage = normalizeSlackActionMessage(payload)
         if (actionMessage) {
-          if (slackRateLimited()) return
+          if (slackRateLimited(null)) return
           await handoffSlackMessage(actionMessage, false, null)
           return
         }
@@ -1334,7 +1344,7 @@ export function createServer(cfg = config): http.Server {
             : command
 
       if (medium === 'slack' && isSlackBlockActions(payload)) {
-        if (slackRateLimited()) return
+        if (slackRateLimited(null)) return
         stage = 'background_message'
         submitSlackDecisionInBackground(
           cfg,
@@ -1361,7 +1371,7 @@ export function createServer(cfg = config): http.Server {
         return
       }
 
-      if (medium === 'slack' && slackRateLimited()) return
+      if (medium === 'slack' && slackRateLimited(slackRetryNum)) return
       stage = 'mcp_host'
       const result = await submitMcpHostDecision(cfg, routedCommand)
       const { status, ...body } = result

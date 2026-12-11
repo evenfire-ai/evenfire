@@ -118,6 +118,7 @@ describe('Slack rate limit after authentication', () => {
   let mcpHost: FakeMcpHost
   let cfg: ReaderConfig
   let consoleWarn: ReturnType<typeof vi.spyOn>
+  let consoleError: ReturnType<typeof vi.spyOn>
   let tsSequence = 0
 
   function nextTs(): string {
@@ -183,6 +184,13 @@ describe('Slack rate limit after authentication', () => {
     })
   }
 
+  /** The reader's structured log entries with this message, in order. */
+  function logEntries(spy: typeof consoleWarn, msg: string): Record<string, unknown>[] {
+    return spy.mock.calls
+      .map(call => JSON.parse(String(call[0])) as Record<string, unknown>)
+      .filter(entry => entry.msg === msg)
+  }
+
   function verifyCallsFor(targetId: string): number {
     return controlApi.slackVerifyCalls.filter(id => id === targetId).length
   }
@@ -214,10 +222,12 @@ describe('Slack rate limit after authentication', () => {
     channelReader.endings.length = 0
     mcpHost.decisions.length = 0
     consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
   })
 
   afterEach(() => {
     consoleWarn.mockRestore()
+    consoleError.mockRestore()
   })
 
   // S7 (R11, R19, R20, R22, R23, R36, R73, K-3); S10 (pr01-slack-accept-mark R8, R21, R25).
@@ -259,11 +269,11 @@ describe('Slack rate limit after authentication', () => {
     expect(channelReader.handoffs).toHaveLength(0)
     expect(mcpHost.decisions).toHaveLength(0)
 
-    // Five acted-on requests across both spellings spend the channel's bucket of five: a
-    // message, its app_mention twin, a Slack retry of it, a decision click and a
-    // synchronous decision.
+    // Six acted-on requests across both spellings spend the channel's bucket of six: a
+    // message, its app_mention twin, a Slack retry of it, a decision click, a synchronous
+    // decision and an enrollment click.
     const limitedCfg = cfg
-    cfg = { ...cfg, rateLimitMaxRequests: 5 }
+    cfg = { ...cfg, rateLimitMaxRequests: 6 }
     try {
       const ts = nextTs()
       const text = `${mention(BOT_A_USER_ID)} status of the deploy`
@@ -291,6 +301,16 @@ describe('Slack rate limit after authentication', () => {
         trigger_id: 'limiter-decision-2',
       })
       expect(synchronous.status).toBe(200)
+      const enrollmentClick = {
+        type: 'block_actions',
+        actions: [{ value: 'workflow_approval_link:123456' }],
+        user: { id: HUMAN_USER_ID },
+        team: { id: SLACK_TEAM_ID },
+        channel: { id: SLACK_CHANNEL_ID },
+        trigger_id: 'limiter-click-enrollment',
+      }
+      expect(await deliverClick(TARGET.targetId, enrollmentClick)).toEqual(ACCEPTED)
+      expect(logEntries(consoleWarn, 'slack_rate_limited')).toHaveLength(0)
 
       // The bucket is spent for both spellings; the bot's own post still spends nothing.
       expect(await deliver(TARGET_ALIAS.targetId, humanMessage())).toEqual(RATE_LIMITED)
@@ -298,17 +318,55 @@ describe('Slack rate limit after authentication', () => {
       expect(
         await deliver(TARGET.targetId, slackBotPostEvent({ ts: nextTs(), botUserId: BOT_A_USER_ID }))
       ).toEqual(IGNORED)
+
+      // Each refusal is logged (SEC-A1), and the ignored bot post logs nothing.
+      const communicationChannelRef = `${TARGET.namespace}/${TARGET.name}`
+      const refusedMessages = [
+        { level: 'warn', communicationChannelRef, targetId: TARGET_ALIAS.targetId, retryNum: 0 },
+        { level: 'warn', communicationChannelRef, targetId: TARGET.targetId, retryNum: 0 },
+      ].map(entry => expect.objectContaining(entry))
+      expect(logEntries(consoleWarn, 'slack_rate_limited')).toEqual(refusedMessages)
+      expect(logEntries(consoleError, 'slack_rate_limited')).toHaveLength(0)
+
+      // Slack's last retry: no delivery follows, so the refusal is an error. A click, which
+      // Slack never retries, is a warning without a retry number.
+      expect(await deliver(TARGET.targetId, humanMessage(), '3')).toEqual(RATE_LIMITED)
+      expect(await deliverClick(TARGET.targetId, enrollmentClick)).toEqual(RATE_LIMITED)
+      expect(logEntries(consoleError, 'slack_rate_limited')).toEqual([
+        expect.objectContaining({
+          level: 'error',
+          communicationChannelRef,
+          targetId: TARGET.targetId,
+          retryNum: 3,
+        }),
+      ])
+      expect(logEntries(consoleWarn, 'slack_rate_limited')).toEqual([
+        ...refusedMessages,
+        expect.objectContaining({
+          level: 'warn',
+          communicationChannelRef,
+          targetId: TARGET.targetId,
+          retryNum: null,
+        }),
+      ])
+      expect(logEntries(consoleError, 'slack_handoff_dropped')).toHaveLength(0)
     } finally {
       cfg = limitedCfg
     }
 
-    // Witnesses: the three message deliveries were handed off with one event id, and both
-    // decisions reached mcp-host; the refused requests reached neither.
-    const handoffs = await waitForHandoffs(channelReader, 3)
-    expect(handoffs).toHaveLength(3)
-    expect(new Set(handoffs.map(handoff => handoff.body.providerEventId)).size).toBe(1)
+    // Witnesses: the three message deliveries were handed off with one event id, the
+    // enrollment click was handed off as an enrollment, and both decisions reached mcp-host;
+    // the refused requests reached neither.
+    const handoffs = await waitForHandoffs(channelReader, 4)
+    expect(handoffs).toHaveLength(4)
+    const isEnrollment = (handoff: (typeof handoffs)[number]) =>
+      handoff.body.kind === 'slack.enrollment'
+    const messageHandoffs = handoffs.filter(handoff => !isEnrollment(handoff))
+    expect(messageHandoffs).toHaveLength(3)
+    expect(new Set(messageHandoffs.map(handoff => handoff.body.providerEventId)).size).toBe(1)
+    expect(handoffs.filter(isEnrollment)).toHaveLength(1)
     await vi.waitFor(() => expect(mcpHost.decisions).toHaveLength(2))
-    expect(verifyCallsFor(TARGET.targetId)).toBe(2.5 * rounds + 5)
+    expect(verifyCallsFor(TARGET.targetId)).toBe(2.5 * rounds + 8)
     expect(verifyCallsFor(TARGET_ALIAS.targetId)).toBe(1.5 * rounds + 3)
   })
 
