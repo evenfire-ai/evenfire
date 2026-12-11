@@ -533,4 +533,28 @@ describe('admin communicationchannels — credentials cascade', () => {
     expect(errorSpy).toHaveBeenCalled()
     errorSpy.mockRestore()
   })
+
+  it('DELETE: a failure to disable the account rows after CC delete fails the request', async () => {
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1' },
+    })
+    gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
+    identityMocks.disableCommunicationChannelAccounts.mockRejectedValue(
+      new Error('account rows not disabled')
+    )
+
+    const res = await request(makeApp()).delete('/admin/communicationchannels/foo')
+
+    expect(res.status).toBe(500)
+    // Witness: the request failed at the account rows, after the CC was deleted.
+    expect(gatewayMock.deleteResource).toHaveBeenCalledExactlyOnceWith(
+      'communicationchannels',
+      'foo',
+      'channels'
+    )
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
+      'channels/foo'
+    )
+  })
 })
