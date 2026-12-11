@@ -197,6 +197,11 @@ export async function readWorkspaceFileForUpload(
   // download leaves intact are sent as they are, inside `.clerum-outputs` or not.
   const delivered = redactArtifactForDelivery(path.extname(realFile), bytes, secretEntries)
   const sent = delivered.buffer
+  // A redaction marker can be longer than the secret it replaces.
+  if (sent.length > maxBytes)
+    return refused(
+      `the file is larger than the ${maxBytes} bytes an upload accepts once secrets are redacted.`
+    )
   const redaction = delivered.redactionState
   return {
     ok: true,
