@@ -144,21 +144,23 @@ function safeEqual(a: string, b: string): boolean {
   return aBuf.length === bBuf.length && timingSafeEqual(aBuf, bBuf)
 }
 
+/** A Slack request timestamp within 300 seconds of now, on either side. */
+function isFreshSlackTimestamp(timestamp: string): boolean {
+  const requestTime = Number(timestamp)
+  return (
+    timestamp !== '' &&
+    Number.isFinite(requestTime) &&
+    Math.abs(Date.now() / 1000 - requestTime) <= 300
+  )
+}
+
 function verifySlackSignature(params: {
   signingSecret: string
   timestamp: string
   signature: string
   rawBody: Buffer
 }): boolean {
-  const requestTime = Number(params.timestamp)
-  if (
-    !params.timestamp ||
-    !Number.isFinite(requestTime) ||
-    !params.signature ||
-    Math.abs(Date.now() / 1000 - requestTime) > 300
-  ) {
-    return false
-  }
+  if (!params.signature || !isFreshSlackTimestamp(params.timestamp)) return false
   const expected = `v0=${createHmac('sha256', params.signingSecret)
     .update(`v0:${params.timestamp}:${params.rawBody.toString('utf8')}`)
     .digest('hex')}`
@@ -693,10 +695,8 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           res.status(400).json({ error: 'invalid_signature_payload' })
           return
         }
-        // The same parse and comparison as verifySlackSignature, which still
-        // runs after the reads.
-        const requestTime = Number(timestamp)
-        if (!Number.isFinite(requestTime) || Math.abs(Date.now() / 1000 - requestTime) > 300) {
+        // verifySlackSignature applies the same check again after the reads.
+        if (!isFreshSlackTimestamp(timestamp)) {
           res.status(401).json({ error: 'invalid_provider_signature' })
           return
         }
