@@ -55,12 +55,22 @@ function storedChannel(spec: Record<string, unknown>): Record<string, unknown> {
   }
 }
 
+/** Compares all Secret calls at once, so a failure shows every one the route made. */
 function expectNoSecretCall(): void {
-  expect(gatewayMock.getSecret).not.toHaveBeenCalled()
-  expect(gatewayMock.createSecret).not.toHaveBeenCalled()
-  expect(gatewayMock.mergeSecret).not.toHaveBeenCalled()
-  expect(gatewayMock.removeSecretKey).not.toHaveBeenCalled()
-  expect(gatewayMock.deleteSecret).not.toHaveBeenCalled()
+  const { getSecret, createSecret, mergeSecret, removeSecretKey, deleteSecret } = gatewayMock
+  expect({
+    getSecret: getSecret.mock.calls,
+    createSecret: createSecret.mock.calls,
+    mergeSecret: mergeSecret.mock.calls,
+    removeSecretKey: removeSecretKey.mock.calls,
+    deleteSecret: deleteSecret.mock.calls,
+  }).toEqual({
+    getSecret: [],
+    createSecret: [],
+    mergeSecret: [],
+    removeSecretKey: [],
+    deleteSecret: [],
+  })
 }
 
 function expectChannelRead(): void {
@@ -136,8 +146,8 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
 
     expect(res.status).toBe(400)
     expect(res.body.error).toMatch(/requires credentials/)
-    expect(res.body.error).toContain(OWN)
     expect(res.body.error).not.toContain('to an existing Secret')
+    expect(res.body.error).toContain(OWN)
   })
 
   it('POST with the own ref', async () => {
@@ -165,11 +175,11 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       })
 
     // The own-ref test above reaches the Secret read and the create with the same fixture.
-    expect(res.status).toBe(400)
+    expect.soft(res.status).toBe(400)
+    expectNoSecretCall()
+    expect(gatewayMock.createResource).not.toHaveBeenCalled()
     expect(res.body.error).toContain(OWN_REF_TEXT)
     expect(res.body.error).toContain(`names "${FOREIGN}"`)
-    expect(gatewayMock.createResource).not.toHaveBeenCalled()
-    expectNoSecretCall()
   })
 
   it('POST with a foreign ref and an envelope', async () => {
@@ -182,10 +192,10 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       })
 
     // The envelope test above reaches both creates with the same fixture.
-    expect(res.status).toBe(400)
-    expect(res.body.error).toContain(OWN_REF_TEXT)
-    expect(gatewayMock.createResource).not.toHaveBeenCalled()
+    expect.soft(res.status).toBe(400)
     expectNoSecretCall()
+    expect(gatewayMock.createResource).not.toHaveBeenCalled()
+    expect(res.body.error).toContain(OWN_REF_TEXT)
   })
 
   // ── Create and update ────────────────────────────────────────────────────
@@ -291,12 +301,12 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
         .put(`${CHANNELS}/foo`)
         .send({ spec: { ...TELEGRAM_SPEC, credentialsSecretRef: { name: FOREIGN } } })
 
-      expect(res.status).toBe(400)
-      expect(res.body.error).toContain(OWN_REF_TEXT)
-      expect(res.body.error).toContain(`names "${FOREIGN}"`)
+      expect.soft(res.status).toBe(400)
       expect(gatewayMock.getResource).not.toHaveBeenCalled()
       expect(gatewayMock.updateResource).not.toHaveBeenCalled()
       expectNoSecretCall()
+      expect(res.body.error).toContain(OWN_REF_TEXT)
+      expect(res.body.error).toContain(`names "${FOREIGN}"`)
     })
 
     it('stored, with no ref in the request', async () => {
@@ -306,12 +316,12 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
 
       const res = await request(makeApp()).put(`${CHANNELS}/foo`).send({ spec: TELEGRAM_SPEC })
 
-      expect(res.status).toBe(400)
-      expect(res.body.error).toContain(OWN_REF_TEXT)
-      expect(res.body.error).toContain(`names "${FOREIGN}"`)
+      expect.soft(res.status).toBe(400)
       expectChannelRead()
       expect(gatewayMock.updateResource).not.toHaveBeenCalled()
       expectNoSecretCall()
+      expect(res.body.error).toContain(OWN_REF_TEXT)
+      expect(res.body.error).toContain(`names "${FOREIGN}"`)
     })
   })
 
@@ -411,12 +421,12 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
 
       const res = await request(makeApp()).put(`${CHANNELS}/foo/credentials`).send(ENVELOPE)
 
-      expect(res.status).toBe(409)
+      expect.soft(res.status).toBe(409)
+      expectChannelRead()
+      expectNoSecretCall()
+      expect(gatewayMock.updateResource).not.toHaveBeenCalled()
       expect(res.body.code).toBe(FOREIGN_REF_CODE)
       expect(res.body.error).toContain(OWN_REF_TEXT)
-      expectChannelRead()
-      expect(gatewayMock.updateResource).not.toHaveBeenCalled()
-      expectNoSecretCall()
     })
 
     it('and merges into the own Secret', async () => {
@@ -442,11 +452,11 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
 
       const res = await request(makeApp()).delete(`${CHANNELS}/foo/credentials/telegram-bot-token`)
 
-      expect(res.status).toBe(409)
-      expect(res.body.code).toBe(FOREIGN_REF_CODE)
-      expect(res.body.error).toContain(OWN_REF_TEXT)
+      expect.soft(res.status).toBe(409)
       expectChannelRead()
       expectNoSecretCall()
+      expect(res.body.code).toBe(FOREIGN_REF_CODE)
+      expect(res.body.error).toContain(OWN_REF_TEXT)
     })
 
     it('and removes the key from the own Secret', async () => {
