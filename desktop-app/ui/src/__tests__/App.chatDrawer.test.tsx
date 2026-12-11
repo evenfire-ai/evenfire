@@ -969,6 +969,75 @@ describe('App chat drawer — reopen preserves the last-viewed chat', () => {
     expect(currentController.navItem).toBe(DESKTOP_ROUTES.apps)
   })
 
+  // A keyboard shortcut on the agent already selected is not a choice to wake
+  // its host: with no chat in the drawer, the selection it makes must carry
+  // `wake: false` (the controller then asks no wake; sending handles a cold
+  // host). The positive witness is the same command with a chat, which opens
+  // that chat through the chat switch instead.
+  it('composer.focus in the drawer without a chat selects the agent without waking it', () => {
+    currentController = makeController({
+      selectedAgent: 'alpha',
+      activeChatId: 'chat-1',
+      navItem: DESKTOP_ROUTES.chat,
+      chatList: CHAT_LIST,
+    } as Partial<AppController>)
+    let commandCb: ((commandId: string, source: string) => void) | null = null
+    Object.defineProperty(window, 'clerum', {
+      configurable: true,
+      value: {
+        shortcuts: {
+          onCommand: vi.fn((cb: (commandId: string, source: string) => void) => {
+            commandCb = cb
+            return vi.fn()
+          }),
+        },
+        app: { rendererReady: vi.fn().mockResolvedValue(undefined) },
+        sandboxUi: {
+          listApps: vi.fn().mockResolvedValue({ apps: [] }),
+          listPendingDeepLinks: vi.fn().mockResolvedValue({ links: [] }),
+          clearPendingDeepLinks: vi.fn().mockResolvedValue(undefined),
+          onDeepLink: vi.fn(() => vi.fn()),
+          onSessionInvalidated: vi.fn(() => vi.fn()),
+          setVisible: vi.fn().mockResolvedValue(undefined),
+          setBounds: vi.fn().mockResolvedValue(undefined),
+          focusActive: vi.fn().mockResolvedValue(true),
+          close: vi.fn().mockResolvedValue(undefined),
+        },
+      } as unknown as Window['clerum'],
+    })
+
+    renderApp(<App />)
+
+    // Launch from chat-1: drawer opens over the live embed with chat-1 active.
+    act(() => {
+      sidebarHarness.props?.onOpenSandboxUiApp?.({
+        appRef: 'ns/app',
+        label: 'App',
+        defaultPath: '/',
+      })
+    })
+    expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true)
+    expect(currentController.navItem).toBe(DESKTOP_ROUTES.apps)
+
+    // The drawer's chat is closed (e.g. deleted): only the agent stays selected.
+    act(() => {
+      currentController.activeChatId = null
+      forceControllerRender()
+    })
+
+    // Ignore any selection the launch itself performed; assert only on the command.
+    vi.mocked(currentController.handleSelectChatAgent).mockClear()
+
+    act(() => commandCb?.('composer.focus', 'shortcut-host'))
+
+    // Observable: the command was eligible in the drawer and reached in-drawer
+    // chat selection (keepNavItem — it must not eject to the full-screen route).
+    const [agent, options] = vi.mocked(currentController.handleSelectChatAgent).mock.calls.at(-1)!
+    expect(agent).toBe('alpha')
+    expect(options).toMatchObject({ keepNavItem: true, wake: false })
+    expect(options?.chatId).toBeUndefined()
+  })
+
   it('reverts the notification tray to overlay form while the chat drawer is visible', () => {
     currentController = makeController({
       selectedAgent: 'alpha',

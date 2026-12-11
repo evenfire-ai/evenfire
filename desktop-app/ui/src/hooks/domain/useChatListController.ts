@@ -15,6 +15,7 @@ import {
   noteHostApprovalModeFromSession,
   snapshotFromSessionRead,
 } from '@lib/hostApprovalModeStore'
+import { type HostWakeStore, PROBE_TIMEOUT_MS } from '@lib/hostWakeStore'
 import type { PendingRename } from '@lib/resolveSessionTitle'
 import type {
   ChatAuthorityScope,
@@ -193,6 +194,8 @@ interface UseChatListControllerParams {
   hostAuthorityRevision: number
   onHostAccessRevoked: (agentRef: string) => void
   onHostAuthorityUncertain: (agentRef: string) => void
+  /** Each proof of life of a host retries that host's `offline` renames. */
+  hostWakeStore?: Pick<HostWakeStore, 'subscribeHostAlive'>
 }
 
 function sortableTimestamp(value: string): number {
@@ -369,6 +372,7 @@ export function useChatListController({
   hostAuthorityRevision,
   onHostAccessRevoked,
   onHostAuthorityUncertain,
+  hostWakeStore,
 }: UseChatListControllerParams) {
   // Keep the visible owner current before React evaluates any queued Latest
   // state updater during this render. Stale windows must observe a scope change
@@ -1363,14 +1367,15 @@ export function useChatListController({
           ) {
             return
           }
-          let readSucceeded = false
+          // Wake-free probe with the send's tolerance: only an authorization
+          // answer says anything about access. A sleeping host answers 500 (504
+          // on a timeout) to the forward after access already resolved, which
+          // is no data, not a reason to hold the host.
+          let readDenied = false
           try {
-            await chatStore.listSessions(
-              entry.agentRef,
-              { agent: entry.agentRef, limit: 1 },
-              { force: true }
-            )
-            readSucceeded = true
+            await window.clerum.rpc.getHostStatus(entry.agentRef, undefined, {
+              timeoutMs: PROBE_TIMEOUT_MS,
+            })
           } catch (readError) {
             if (!requestStillCurrent() || isHostAccessBlocked(entry.agentRef)) return
             if (isConfirmedHostAccessRevoked(readError)) {
@@ -1378,6 +1383,7 @@ export function useChatListController({
               settlePendingRename(key, entry)
               return
             }
+            readDenied = isAuthorizationError(readError)
           }
           if (
             !requestStillCurrent() ||
@@ -1386,7 +1392,7 @@ export function useChatListController({
           ) {
             return
           }
-          if (readSucceeded) {
+          if (!readDenied) {
             if (settlePendingRename(key, entry) && entry.previousTitle) {
               await applyLocalTitleOnly(entry.agentRef, entry.chatId, entry.previousTitle)
             }
@@ -1394,8 +1400,8 @@ export function useChatListController({
             return
           }
           // Only the structured host denial proves revocation. A generic 403
-          // may be a stale/missing write capability. If the read check also
-          // fails, preserve the existing uncertain-authority handling.
+          // may be a stale/missing write capability. If the probe is denied
+          // too, preserve the existing uncertain-authority handling.
           onHostAuthorityUncertain(entry.agentRef)
           if (pendingRenamesRef.current.get(key) === entry) {
             entry.state = 'offline'
@@ -1583,6 +1589,17 @@ export function useChatListController({
       void flushPendingRenames(serverChatKeys, agentRef)
     }
   }, [flushPendingRenames])
+
+  // E16: a host that just answered can take the renames that failed while it
+  // slept. Only that host's `offline` entries: an `in-flight` one (404) waits
+  // for its session to be listed. It shares the per-entry `sending` guard with
+  // the per-page flush, so both firing together issue one PATCH.
+  useEffect(() => {
+    if (!hostWakeStore) return
+    return hostWakeStore.subscribeHostAlive(agentRef => {
+      void flushPendingRenames(undefined, agentRef)
+    })
+  }, [flushPendingRenames, hostWakeStore])
 
   const captureChatDeleteFence = useCallback(
     async (

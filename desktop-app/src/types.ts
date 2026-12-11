@@ -939,24 +939,43 @@ export type HostRuntimeHealth = {
 }
 
 /**
- * Result of a client-initiated pre-warm of a (possibly suspended) stateless
- * host. `requested` is true when the wake route answered with one of its
- * terminal contract statuses (200 `active`, 202 `wake-requested`,
- * 409 `not-stateless`). `skipped: 'cooldown'` means a recent attempt for the
- * same hostRef suppressed the HTTP call entirely; `skipped: 'in-flight'`
- * means that attempt's bounded re-emission loop is still running (structural
- * single-loop-per-host guarantee). `skipped: 'auth-changed'` means the
- * authenticated owner changed or is changing before a wake can be issued.
- * `error` carries the failure message for any other outcome — the caller treats prewarm as
- * fire-and-forget, so failures surface here (and in main-process logs), never
- * as a thrown error.
+ * Why a host wake gave no answer about the host. None of these proves or
+ * disproves access: the renderer keeps any hold it has and lets the next
+ * reconcile classify the host.
+ *  - `timeout`: token issuance, the wake request and its token refresh did not
+ *    finish inside the wake deadline.
+ *  - `auth-transition`: the signed-in owner is changing; no request was sent.
+ *  - `token-rate-limited`: issuing the RPC token hit a 429, before the wake route.
+ *  - `rate-limited-admission`: a 429 on the wake URL that the wake handler did
+ *    not write (an admission layer in front of it).
+ *  - `token-failed`: the RPC token (or the team it is issued for) could not be
+ *    obtained.
+ *  - `http-error`: any other non-2xx answer (404 unknown host, 5xx, a contract
+ *    violation).
+ *  - `network-error`: the request did not reach rpc-proxy or the body was lost.
  */
-export type PrewarmHostResult = {
-  requested: boolean
-  status?: string
-  skipped?: 'cooldown' | 'in-flight' | 'auth-changed'
-  error?: string
-}
+export type WakeUnavailableReason =
+  | 'timeout'
+  | 'auth-transition'
+  | 'token-rate-limited'
+  | 'rate-limited-admission'
+  | 'token-failed'
+  | 'http-error'
+  | 'network-error'
+
+/**
+ * Answer of `rpc:wakeHost`. `ageMs` is the monotonic time from the emission of
+ * the request that produced the answer until main returned it, so a cached or
+ * shared answer carries its age and the renderer can place the emission on its
+ * own clock. 401/403 are not results: they are thrown with the host-access
+ * message, like any other host RPC.
+ */
+export type WakeHostResult =
+  | { status: 'active' | 'wake-requested' | 'not-stateless'; ageMs: number }
+  | { status: 'rate-limited'; ageMs: number; retryAfterMs: number }
+  | { status: 'unavailable'; ageMs: number; reason: WakeUnavailableReason }
+
+export type WakeHostStatus = WakeHostResult['status']
 
 export type HostStatusStreamEvent =
   | { type: 'open'; hostRef: string; observedAt: string }

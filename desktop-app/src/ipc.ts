@@ -120,6 +120,12 @@ export function registerDeepLinkAcknowledgmentHandlers(
   register('gfs:acknowledgeDeepLink', queues.gfsQueue, 'Invalid EvenDrive deep-link id')
 }
 
+/** A positive whole-ms probe deadline; AppService caps it at the app request timeout. */
+function sanitizeProbeTimeoutMs(input: unknown): number | undefined {
+  if (typeof input !== 'number' || !Number.isFinite(input) || input <= 0) return undefined
+  return Math.ceil(input)
+}
+
 function sanitizeString(input: unknown): string {
   return String(input || '').trim()
 }
@@ -1544,28 +1550,37 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
 
   ipcMain.handle(
     'rpc:getHostStatus',
-    async (event, payload: { hostRef: string; hostRefs?: string[] }) => {
+    async (event, payload: { hostRef: string; hostRefs?: string[]; timeoutMs?: number }) => {
       assertTrustedSender(event)
       const hostRef = sanitizeString(payload?.hostRef)
       if (!hostRef) throw new Error('hostRef is required')
       const hostRefs = Array.isArray(payload?.hostRefs)
         ? payload.hostRefs.map(v => String(v).trim()).filter(Boolean)
         : undefined
-      return service.getHostStatus(hostRef, hostRefs)
+      const timeoutMs = sanitizeProbeTimeoutMs(payload?.timeoutMs)
+      return timeoutMs === undefined
+        ? service.getHostStatus(hostRef, hostRefs)
+        : service.getHostStatus(hostRef, hostRefs, { timeoutMs })
     }
   )
   ipcMain.handle(
-    'rpc:prewarmHost',
-    async (event, payload: { hostRef: string; hostRefs?: string[] }) => {
+    'rpc:wakeHost',
+    async (event, payload: { hostRef: string; hostRefs?: string[]; fresh?: boolean }) => {
       assertTrustedSender(event)
       const hostRef = sanitizeString(payload?.hostRef)
       if (!hostRef) throw new Error('hostRef is required')
       const hostRefs = Array.isArray(payload?.hostRefs)
         ? payload.hostRefs.map(v => String(v).trim()).filter(Boolean)
         : undefined
-      return service.prewarmHost(hostRef, hostRefs)
+      return service.wakeHost(hostRef, { fresh: payload?.fresh === true, hostRefs })
     }
   )
+  ipcMain.handle('rpc:invalidateWake', async (event, payload: { hostRef: string }) => {
+    assertTrustedSender(event)
+    const hostRef = sanitizeString(payload?.hostRef)
+    if (!hostRef) throw new Error('hostRef is required')
+    service.invalidateWake(hostRef)
+  })
   ipcMain.handle(
     'rpc:getHostActivity',
     async (

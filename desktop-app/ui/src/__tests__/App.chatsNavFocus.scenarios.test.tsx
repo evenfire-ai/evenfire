@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, screen } from '@testing-library/react'
 import { DESKTOP_ROUTES } from '@constants/navigation'
 import { deferred } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
-import { ipcGenericForbidden } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
-import type { SessionsListResult } from '../../../src/types'
+import { ipcGenericForbidden, ipcWakeAnswer } from '@hooks/domain/__tests__/__fixtures__/ipcErrors'
+import type { SessionsListResult, WakeHostResult } from '../../../src/types'
 import {
   A,
   B,
@@ -21,6 +21,13 @@ import {
   tearDownShellEnvironment,
 } from './__fixtures__/appShellHarness'
 import type { AppRecorder, AppSnapshot } from './__fixtures__/appViewModelRecorder'
+
+// main's answers to a wake, built by the real RpcProxyClient.
+const wakeAnswers = {} as { notStateless: WakeHostResult; wakeRequested: WakeHostResult }
+beforeAll(async () => {
+  wakeAnswers.notStateless = await ipcWakeAnswer('not-stateless')
+  wakeAnswers.wakeRequested = await ipcWakeAnswer('wake-requested')
+})
 
 /**
  * Scenarios for the sidebar "Chats" item (`nav-chat`) when the last chat tab is a
@@ -99,10 +106,61 @@ function clickChats() {
   return clickIndex
 }
 
+/**
+ * A held read of a host: a catalog page, or an access check of a held host
+ * (a fresh wake for an explicit pick, a wake-free status probe for the
+ * implicit default). `pass` answers it with a success of its own channel and
+ * `fail` with a 403 that does not confirm revocation, built by that channel's
+ * real producer.
+ */
 type HeldRead = {
   params: unknown
-  resolve: (page: SessionsListResult) => void
-  reject: (error: unknown) => void
+  pass: () => void
+  fail: () => void
+}
+
+type HeldChannel = 'rpc:listSessions' | 'rpc:wakeHost' | 'rpc:getHostStatus'
+
+function holdRead(
+  held: HeldRead[],
+  channel: HeldChannel,
+  params: unknown,
+  success: () => unknown
+): Promise<unknown> {
+  const d = deferred<unknown>()
+  held.push({
+    params,
+    pass: () => d.resolve(success()),
+    fail: () => void ipcGenericForbidden(channel).then(d.reject),
+  })
+  return d.promise
+}
+
+/**
+ * Hold the reads of `agentRef` while `isHeld()`: its catalog pages, its fresh
+ * wakes and its status probes. A non-fresh wake (opening a chat) answers at
+ * once: it is not an access check.
+ */
+function holdHostReads(
+  bridge: ShellBridge,
+  agentRef: string,
+  isHeld: () => boolean,
+  held: HeldRead[]
+) {
+  bridge.rpc.listSessions = vi.fn((ref: string, _cursor: unknown, params: unknown) => {
+    if (ref !== agentRef || !isHeld()) return Promise.resolve(sessionsFor(ref))
+    return holdRead(held, 'rpc:listSessions', params, () => sessionsFor(ref))
+  })
+  bridge.rpc.wakeHost = vi.fn((ref: string, options?: { fresh?: boolean }) => {
+    if (ref !== agentRef || !isHeld() || options?.fresh !== true) {
+      return Promise.resolve(wakeAnswers.notStateless)
+    }
+    return holdRead(held, 'rpc:wakeHost', { check: 'wake' }, () => wakeAnswers.wakeRequested)
+  })
+  bridge.rpc.getHostStatus = vi.fn((ref: string) => {
+    if (ref !== agentRef || !isHeld()) return Promise.resolve({ hostRef: ref })
+    return holdRead(held, 'rpc:getHostStatus', { check: 'status' }, () => ({ hostRef: ref }))
+  })
 }
 
 type ShellBridge = ReturnType<typeof installShellBridge>
@@ -156,12 +214,7 @@ async function startWithAHeldAndBSelected() {
   const bridge = installShellBridge()
   const holdA = { value: false }
   const heldA: HeldRead[] = []
-  bridge.rpc.listSessions = vi.fn((agentRef: string, _cursor: unknown, params: unknown) => {
-    if (agentRef !== A || !holdA.value) return Promise.resolve(sessionsFor(agentRef))
-    const d = deferred<SessionsListResult>()
-    heldA.push({ params, resolve: d.resolve, reject: d.reject })
-    return d.promise
-  })
+  holdHostReads(bridge, A, () => holdA.value, heldA)
   await bootApp()
 
   // Start from B: opening X then switches the selection to A and loads A's chat
@@ -181,9 +234,8 @@ async function startWithAHeldAndBSelected() {
   // error: the real catalog continuation puts A on an uncertain hold while B
   // stays selected.
   mark('hold-a')
-  const forbidden = await ipcGenericForbidden('rpc:listSessions')
   for (let pass = 0; pass < 4 && heldA.length; pass += 1) {
-    heldA.splice(0).forEach(read => read.reject(forbidden))
+    heldA.splice(0).forEach(read => read.fail())
     await settle()
   }
   expectState('A held, B kept', [latest().selectedAgent, latest().navItem], [B, 'agents'])
@@ -204,15 +256,16 @@ function expectFirstCommitClearsAgent(clickIndex: number) {
   expectState('commit of the Chats batch', [first?.navItem, first?.selectedAgent], ['chat', null])
 }
 
-/** Order (b): E1 and the ChatPage autoselect (E7, picks A) each check A once. */
+/**
+ * Order (b): E1 and the ChatPage autoselect (E7, picks A) each check A once.
+ * E1 resumes X explicitly (a fresh wake); the autoselect is implicit and only
+ * probes the host's status, without waking it.
+ */
 function expectTwoAccessChecksOfA(heldA: HeldRead[]) {
   expectState(
     'two access checks of A in flight',
     heldA.map(read => read.params),
-    [
-      { agent: A, limit: 1 },
-      { agent: A, limit: 1 },
-    ]
+    [{ check: 'wake' }, { check: 'status' }]
   )
 }
 
@@ -286,7 +339,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       mark('verify-ok')
       ctx.holdA.value = false
       // E1 issued its check first, so it resolves first.
-      ctx.heldA.splice(0).forEach(read => read.resolve(sessionsFor(A)))
+      ctx.heldA.splice(0).forEach(read => read.pass())
       await settle()
 
       expectBaseTraceForOrderB(ctx.xTabId, clickIndex, ipcMark, ctx.bridge)
@@ -301,8 +354,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       expectTwoAccessChecksOfA(ctx.heldA)
 
       mark('verify-fail')
-      const forbidden = await ipcGenericForbidden('rpc:listSessions')
-      ctx.heldA.splice(0).forEach(read => read.reject(forbidden))
+      ctx.heldA.splice(0).forEach(read => read.fail())
       await settle()
 
       expectBaseTraceForOrderB(ctx.xTabId, clickIndex, ipcMark, ctx.bridge)
@@ -326,7 +378,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
 
       mark('verify-ok')
       ctx.holdA.value = false
-      ctx.heldA.splice(0).forEach(read => read.resolve(sessionsFor(A)))
+      ctx.heldA.splice(0).forEach(read => read.pass())
       await settle()
       return { ...ctx, clickIndex, tabsBefore }
     }
@@ -406,12 +458,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       // Reads of B are held while `holdB` is set; A always answers.
       let holdB = false
       const heldB: HeldRead[] = []
-      bridge.rpc.listSessions = vi.fn((agentRef: string, _cursor: unknown, params: unknown) => {
-        if (agentRef !== B || !holdB) return Promise.resolve(sessionsFor(agentRef))
-        const d = deferred<SessionsListResult>()
-        heldB.push({ params, resolve: d.resolve, reject: d.reject })
-        return d.promise
-      })
+      holdHostReads(bridge, B, () => holdB, heldB)
       await bootApp()
       await openChatXFromSidebar()
 
@@ -430,9 +477,8 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
 
       // The 403 that does not confirm revocation puts B on an uncertain hold.
       mark('hold-b')
-      const forbidden = await ipcGenericForbidden('rpc:listSessions')
       for (let pass = 0; pass < 4 && heldB.length; pass += 1) {
-        heldB.splice(0).forEach(read => read.reject(forbidden))
+        heldB.splice(0).forEach(read => read.fail())
         await settle()
       }
       expectState(
@@ -450,7 +496,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       expectState(
         'access check of B in flight',
         heldB.map(read => read.params),
-        [{ agent: B, limit: 1 }]
+        [{ check: 'wake' }]
       )
       const tabsBefore = latest().tabs
       expect(tabsBefore, 'no settings tab before the race').not.toMatch(/:settings/)
@@ -463,7 +509,7 @@ describe('sidebar "Chats" resumes the last chat tab of another agent', () => {
       const handleNavSelect = recorder.vm!.handleNavSelect
       await act(async () => {
         holdB = false
-        heldB.splice(0).forEach(read => read.resolve(sessionsFor(B)))
+        heldB.splice(0).forEach(read => read.pass())
         for (let tick = 0; tick < 20; tick += 1) await Promise.resolve()
         handleNavSelect(DESKTOP_ROUTES.chat)
       })

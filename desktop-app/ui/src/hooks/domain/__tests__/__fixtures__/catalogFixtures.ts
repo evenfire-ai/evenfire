@@ -41,7 +41,9 @@ export function serverSessions(
 export async function serverSessionMessages(
   agent: string,
   chatId: string,
-  fields: Partial<Pick<SessionMessagesResult, 'state' | 'totalTurns'>> = {}
+  fields: Partial<
+    Pick<SessionMessagesResult, 'state' | 'totalTurns' | 'activeTaskId' | 'turns'>
+  > = {}
 ): Promise<SessionMessagesResult> {
   const fetchMock = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
     ok: true,

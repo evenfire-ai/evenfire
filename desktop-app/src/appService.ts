@@ -107,7 +107,6 @@ import {
   LoginResult,
   PasswordLoginResult,
   PendingWorkflowApproval,
-  PrewarmHostResult,
   ProfileSettingsOpenOptions,
   RpcAllowedServersResult,
   RpcConnectorsResult,
@@ -127,6 +126,8 @@ import {
   TokenMetadata,
   UpdateNotificationPreferencesInput,
   UserNotificationPreferences,
+  WakeHostResult,
+  WakeUnavailableReason,
   WorkflowApprovalDecisionResult,
   WorkflowNotificationStreamEvent,
   WorkflowRecipeListResult,
@@ -233,7 +234,8 @@ async function openExternalDataUrl(
  *   - `model`: writing the per-session selection (POST /model) is gated by the
  *     dedicated write scope (the swap's blast radius is the caller's own
  *     session); wake is added so selecting a model on a suspended Host brings it
- *     up. Reading the model list (GET /models) rides the `session` family.
+ *     up. Reading the model list (GET /models) of a chat rides the `session`
+ *     family; without a chat it rides the observability `models` entry instead.
  *   - `approval`: the tool-call surface only (approveToolCall/denyToolCall).
  *     `decideWorkflowApproval` (`host:workflow-approval:decide`) is a separate
  *     surface and is intentionally NOT in this matrix.
@@ -255,9 +257,13 @@ const HOST_FINITE_OPERATION_SCOPES: Record<
  * stay suspended under polling/streaming, or observability would defeat
  * scale-to-zero. The negative scope tests assert no entry here carries wake.
  */
-const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity', RpcScope[]> = {
+const HOST_OBSERVABILITY_SCOPES: Record<'status' | 'activity' | 'models', RpcScope[]> = {
   status: ['host:status:read'],
   activity: ['host:activity:read'],
+  // The model list read with no chat: the composer of an agent without a chat
+  // loads it on mount and on every window focus, neither of which is a user
+  // gesture that may wake the host. A suspended host answers it with an error.
+  models: ['host:session:read'],
 }
 
 // Named views onto the matrices so existing call sites stay byte-identical.
@@ -297,26 +303,93 @@ const SANDBOX_UI_VIEW_SCOPES: RpcScope[] = ['sandbox:ui:view']
 // path doesn't read hostRefs; the cookie + path pair is the per-recipe gate.
 const SANDBOX_UI_HOST_REF_SENTINEL = 'sandbox-ui'
 
-// Pre-warm cooldown: client-side hygiene so catalog refreshes or rapid app
-// reloads don't spam the wake route (control-api rate-limits anyway). Attempts —
-// including failed ones — are recorded up front so a failing wake is never
-// silently retried by the next catalog refresh inside the window.
-const PREWARM_COOLDOWN_MS = 60_000
-// Bounded map: evict the oldest attempt entry past this many distinct hosts.
-const PREWARM_COOLDOWN_MAX_HOSTS = 256
-// Bounded wake re-emission: HCC's raw watch is known to lose events, and a
-// single projected wake annotation then goes unseen until the ~300s resync.
-// The reactive message path compensates by re-triggering every 15s while
-// holding (rpc-proxy wakeAndHold); prewarm mirrors that backstop with a
-// BOUNDED loop tied to one catalog-driven invocation: while the wake route
-// answers 202 wake-requested (HCC has not acted — the CR is still suspended),
-// re-POST up to this many more times at this interval. The interval exceeds
-// control-api's 2s coalesce window, so each re-POST bumps the Postgres
-// generation and re-projects a fresh watch event. 200 active is the
-// acknowledgment that HCC acted — stop immediately, as on any other status
-// or error. Never a persistent loop, never coupled to the status stream.
-const PREWARM_REEMIT_MAX_ATTEMPTS = 2
-const PREWARM_REEMIT_INTERVAL_MS = 10_000
+// Wake cache: one wake HTTP per host per window, for answers and failures alike.
+// A failure is cached too, so a host that keeps failing is not re-asked by every
+// chat the user opens inside the window. `fresh` callers skip it.
+const WAKE_CACHE_TTL_MS = 60_000
+// Bounded map: evict the oldest entry past this many distinct hosts.
+const WAKE_CACHE_MAX_HOSTS = 256
+// Bounds the whole wake (token issuance, the POST and its token refresh). The
+// wake route answers without holding, so 10s only cuts a half-open connection
+// or a stuck token queue, which would otherwise wait out undici's 300s.
+export const WAKE_REQUEST_TIMEOUT_MS = 10_000
+// A `fresh` wake younger than this returns the answer already in hand when it
+// is a host answer (200/202/409/rate-limited), so a renderer clicking Retry in a
+// loop cannot turn into one wake POST per click. Failures are always re-asked.
+// Well under the store's 45s re-emission, which therefore always asks again.
+export const WAKE_FRESH_MIN_INTERVAL_MS = 5_000
+
+type WakeAnswer =
+  | {
+      status: 'active' | 'wake-requested' | 'not-stateless'
+      retryAfterMs?: undefined
+      reason?: undefined
+    }
+  | { status: 'rate-limited'; retryAfterMs: number; reason?: undefined }
+  | { status: 'unavailable'; reason: WakeUnavailableReason; retryAfterMs?: undefined }
+
+/** A wake answer without its age, or the 401/403 to re-throw to every caller. */
+type WakeOutcome = { kind: 'result'; result: WakeAnswer } | { kind: 'access-error'; error: unknown }
+
+type WakeCacheEntry = {
+  authEpoch: number
+  /** `wakeClock()` at the emission of the request that produced the outcome. */
+  issuedAt: number
+  expiresAt: number
+  outcome: WakeOutcome
+}
+
+type WakeInFlight = { authEpoch: number; issuedAt: number; promise: Promise<WakeOutcome> }
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Runs `operation` against a deadline that covers all of it. On expiry the
+ * operation's signal is aborted and `onTimeout` decides the outcome (return a
+ * value or throw); a late settlement of the operation is ignored.
+ */
+function raceWithDeadline<T>(
+  operation: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T
+): Promise<T> {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      try {
+        resolve(onTimeout())
+      } catch (error) {
+        reject(error)
+      }
+    }, timeoutMs)
+  })
+  const run = operation(controller.signal)
+  // The loser of the race must not surface as an unhandled rejection.
+  run.catch(() => undefined)
+  return Promise.race([run, deadline]).finally(() => clearTimeout(timer))
+}
+
+/** 200/202/409 or the wake handler's own 429: not a failure to reach the host. */
+function isWakeAnswerFromHost(outcome: WakeOutcome): boolean {
+  return outcome.kind === 'result' && outcome.result.status !== 'unavailable'
+}
+
+function classifyWakeFailure(hostRef: string, error: unknown): WakeOutcome {
+  if (error instanceof ApiError && (error.status === 401 || error.status === 403)) {
+    return { kind: 'access-error', error }
+  }
+  console.warn(`[AppService] wakeHost failed host=${hostRef}: ${errorText(error)}`)
+  if (error instanceof ApiError) {
+    const reason: WakeUnavailableReason =
+      error.status === 429 ? 'rate-limited-admission' : 'http-error'
+    return { kind: 'result', result: { status: 'unavailable', reason } }
+  }
+  return { kind: 'result', result: { status: 'unavailable', reason: 'network-error' } }
+}
 
 function retryAfterDelayMs(error: unknown): number {
   if (!(error instanceof ApiError) || error.status !== 429 || !error.retryAfter) return 0
@@ -1017,11 +1090,13 @@ export class AppService {
   private sandboxUiLifecycleQueue: Promise<void> = Promise.resolve()
   private workflowApprovalTeamById = new Map<string, string>()
   private workflowTeamByKey = new Map<string, string>()
-  private readonly prewarmAttemptAtByHostRef = new Map<string, number>()
-  private readonly prewarmReemitLoopHostRefs = new Set<string>()
-  private readonly prewarmReemitAbortControllers = new Map<string, AbortController>()
-  private prewarmAuthEpoch = 0
-  private prewarmAuthTransitionCount = 0
+  private readonly wakeCacheByHostRef = new Map<string, WakeCacheEntry>()
+  private readonly wakeInFlightByHostRef = new Map<string, WakeInFlight>()
+  private readonly wakeInvalidatedAtByHostRef = new Map<string, number>()
+  private wakeAuthEpoch = 0
+  private wakeAuthTransitionCount = 0
+  /** Monotonic clock for wake ages; injectable so tests stay deterministic. */
+  private wakeClock: () => number = () => performance.now()
   private hostStatusStreams = new Map<
     string,
     {
@@ -1587,6 +1662,8 @@ export class AppService {
               // session. Publish it as a new session before releasing the owner,
               // then rebind session-scoped consumers to the token that remains.
               this.sessionGeneration += 1
+              // The wake cache belongs to the outgoing team's session.
+              this.resetWakeCache()
               this.gfsWatch.onSessionToken(this.sessionToken)
             }
             if (restoreFailed && !operationFailed) throw restoreFailure
@@ -1700,7 +1777,7 @@ export class AppService {
     this.gfsAuthEpoch += 1
     this.gfsDispatchBlocked = true
     this.gfsScopeIdentity = null
-    this.cancelPrewarmReemissions()
+    this.resetWakeCache()
     this.stopAllStreams()
     this.sessionToken = null
     this.me = null
@@ -1807,23 +1884,22 @@ export class AppService {
     this.gfsScopeIdentity = identityOverride ?? (this.me ? desktopGfsUploadIdentity(this.me) : null)
   }
 
-  private cancelPrewarmReemissions(): void {
-    this.prewarmAuthEpoch += 1
-    this.prewarmAttemptAtByHostRef.clear()
-    this.prewarmReemitLoopHostRefs.clear()
-    for (const controller of this.prewarmReemitAbortControllers.values()) controller.abort()
-    this.prewarmReemitAbortControllers.clear()
+  private resetWakeCache(): void {
+    this.wakeAuthEpoch += 1
+    this.wakeCacheByHostRef.clear()
+    this.wakeInFlightByHostRef.clear()
+    this.wakeInvalidatedAtByHostRef.clear()
   }
 
-  private beginPrewarmAuthTransition(): () => void {
-    this.prewarmAuthTransitionCount += 1
-    this.cancelPrewarmReemissions()
+  private beginWakeAuthTransition(): () => void {
+    this.wakeAuthTransitionCount += 1
+    this.resetWakeCache()
     let released = false
     return () => {
       if (released) return
       released = true
-      this.cancelPrewarmReemissions()
-      this.prewarmAuthTransitionCount -= 1
+      this.resetWakeCache()
+      this.wakeAuthTransitionCount -= 1
     }
   }
 
@@ -2123,7 +2199,7 @@ export class AppService {
     expectedSessionGeneration: number
   ): Promise<SessionState> {
     this.assertSessionGeneration(expectedSessionGeneration)
-    const releasePrewarm = this.beginPrewarmAuthTransition()
+    const releaseWake = this.beginWakeAuthTransition()
     try {
       const previousToken = this.sessionToken
       const previousMe = this.me
@@ -2174,7 +2250,7 @@ export class AppService {
       }
       return { authenticated: true, me: result.me, sessionGeneration: this.sessionGeneration }
     } finally {
-      releasePrewarm()
+      releaseWake()
     }
   }
 
@@ -2288,7 +2364,7 @@ export class AppService {
     const oldLegacyEnvKeys = getActiveLegacyEnvKeys()
     const oldSessionToken = this.sessionToken
     const oldMe = this.me
-    const releasePrewarm = this.beginPrewarmAuthTransition()
+    const releaseWake = this.beginWakeAuthTransition()
     try {
       const hadAuthenticatedScope = Boolean(this.sessionToken && this.me)
       this.gfsWatch.onEnvSwitchStart()
@@ -2344,7 +2420,7 @@ export class AppService {
       // that did not clear the session would drop a session that is still valid.
       // First, so that nothing thrown below leaves the watch switching for good.
       this.gfsWatch.onEnvSwitchEnd(!environmentUnchanged)
-      releasePrewarm()
+      releaseWake()
     }
   }
 
@@ -3269,7 +3345,7 @@ export class AppService {
       const logoutGeneration = this.sessionGeneration
       const logoutToken = this.sessionToken
       const logoutMe = this.me
-      const releasePrewarm = this.beginPrewarmAuthTransition()
+      const releaseWake = this.beginWakeAuthTransition()
       try {
         const envKey = getActiveEnvKey()
         const legacyEnvKeys = getActiveLegacyEnvKeys()
@@ -3289,7 +3365,7 @@ export class AppService {
         tryGetPluginSdkRuntime()?.notifySessionChanged(false)
         return this.sessionGeneration
       } finally {
-        releasePrewarm()
+        releaseWake()
       }
     })
   }
@@ -4598,8 +4674,8 @@ export class AppService {
     const targetTeamId = String(teamId || '').trim()
     if (!targetTeamId) throw new Error('teamId is required')
     // Explicit team changes fence opportunistic wake immediately. A failed
-    // switch can safely leave prewarm canceled; the message path remains live.
-    const releasePrewarm = this.beginPrewarmAuthTransition()
+    // switch can safely leave the wake cache cleared; the message path remains live.
+    const releaseWake = this.beginWakeAuthTransition()
     // Keep the new team token fenced until the old GFS jobs have been
     // suspended. The native owner spans the entire deliberate transition so
     // another team-context operation cannot commit between token installation
@@ -4647,7 +4723,7 @@ export class AppService {
         return { authenticated: true, me: this.me, sessionGeneration: this.sessionGeneration }
       })
     } finally {
-      releasePrewarm()
+      releaseWake()
       releaseTransientHop()
     }
   }
@@ -5028,162 +5104,229 @@ export class AppService {
     }
   }
 
-  async getHostStatus(hostRef: string, hostRefs?: string[]): Promise<HostRuntimeStatus> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) {
-      throw new Error('hostRef is required')
-    }
-    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
-    try {
-      return await this.rpcClient.getHostStatus(rpc.token, targetHostRef)
-    } catch (error) {
-      if (AppService.shouldRefreshRpcToken(error)) {
-        this.rpcTokenManager.clear()
-        const retried = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
-        return this.rpcClient.getHostStatus(retried.token, targetHostRef)
-      }
-      throw error
-    }
-  }
-
   /**
-   * Fire-and-forget pre-warm of a (possibly suspended) stateless host.
-   *
-   * POSTs the rpc-proxy wake route with the same RPC token the app already
-   * uses for messages so the pod is Ready by the time the user types. Every
-   * response on the wake contract is terminal (200 active / 202
-   * wake-requested / 409 not-stateless) — no polling. A 202 means HCC has NOT
-   * acted yet and its raw watch can lose the single projected event, so a
-   * bounded background re-emission ({@link runPrewarmReemissionLoop}) re-POSTs
-   * while 202 persists — up to PREWARM_REEMIT_MAX_ATTEMPTS times, then gives
-   * up to the reactive message path. Failures are
-   * warn-logged here (hostRef + reason, never the token) and returned as a
-   * structured result instead of thrown, so the renderer's login/catalog path
-   * can never be blocked or broken by prewarm.
-   *
-   * MUST only be invoked from authenticated access-catalog paths — never from
-   * the host status stream lifecycle, whose ~300s token-TTL reconnects would
-   * resurrect a suspended host forever.
+   * `timeoutMs` bounds the whole read, token issuance and refresh included, not
+   * only the HTTP request: the wake-free probes use it to keep their deadline.
    */
-  async prewarmHost(hostRef: string, hostRefs?: string[]): Promise<PrewarmHostResult> {
-    const targetHostRef = String(hostRef || '').trim()
-    if (!targetHostRef) {
-      throw new Error('hostRef is required')
-    }
-    if (this.prewarmAuthTransitionCount > 0) {
-      return { requested: false, skipped: 'auth-changed' }
-    }
-    const authEpoch = this.prewarmAuthEpoch
-    const now = Date.now()
-    const lastAttemptAt = this.prewarmAttemptAtByHostRef.get(targetHostRef)
-    if (lastAttemptAt !== undefined && now - lastAttemptAt < PREWARM_COOLDOWN_MS) {
-      return { requested: false, skipped: 'cooldown' }
-    }
-    if (this.prewarmReemitLoopHostRefs.has(targetHostRef)) {
-      // Structural backstop behind the cooldown gate: even if this host's
-      // cooldown entry was evicted from the bounded map, never run two
-      // re-emission loops for the same host at once.
-      return { requested: false, skipped: 'in-flight' }
-    }
-    this.prewarmAttemptAtByHostRef.delete(targetHostRef)
-    if (this.prewarmAttemptAtByHostRef.size >= PREWARM_COOLDOWN_MAX_HOSTS) {
-      const oldestHostRef = this.prewarmAttemptAtByHostRef.keys().next().value
-      if (oldestHostRef !== undefined) {
-        this.prewarmAttemptAtByHostRef.delete(oldestHostRef)
-      }
-    }
-    this.prewarmAttemptAtByHostRef.set(targetHostRef, now)
-    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    try {
-      const rpc = await this.issueRpcTokenForHostRefs(
-        HOST_WAKEABLE_OPERATION_SCOPES,
-        effectiveHostRefs
-      )
-      if (this.prewarmAuthEpoch !== authEpoch || this.prewarmAuthTransitionCount > 0) {
-        return { requested: false, skipped: 'auth-changed' }
-      }
-      const result = await this.rpcClient.prewarmHost(rpc.token, targetHostRef)
-      if (
-        result.status === 'wake-requested' &&
-        this.prewarmAuthEpoch === authEpoch &&
-        this.prewarmAuthTransitionCount === 0
-      ) {
-        // HCC has not acted yet and its watch may have lost the event. Run
-        // the bounded background re-emission tied to THIS catalog-driven
-        // invocation — the renderer never awaits it, and the cooldown gate
-        // (checked above, not refreshed by re-emits) keeps it single-flight.
-        this.prewarmReemitLoopHostRefs.add(targetHostRef)
-        const controller = new AbortController()
-        this.prewarmReemitAbortControllers.set(targetHostRef, controller)
-        void this.runPrewarmReemissionLoop(targetHostRef, rpc.token, authEpoch, controller.signal)
-      }
-      return { requested: true, status: result.status }
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[AppService] prewarmHost failed host=${targetHostRef}: ${message}`)
-      return { requested: false, error: message }
-    }
-  }
-
-  /** Injectable so tests stay deterministic; fake timers advance it. */
-  private prewarmReemitDelay = (ms: number, signal?: AbortSignal): Promise<void> =>
-    new Promise(resolve => {
-      if (signal?.aborted) {
-        resolve()
-        return
-      }
-      const timer = setTimeout(() => {
-        signal?.removeEventListener('abort', abort)
-        resolve()
-      }, ms)
-      const abort = () => {
-        clearTimeout(timer)
-        signal?.removeEventListener('abort', abort)
-        resolve()
-      }
-      signal?.addEventListener('abort', abort, { once: true })
-    })
-
-  /**
-   * Bounded background wake re-emission (see PREWARM_REEMIT_* constants).
-   * Re-POSTs the wake while the route keeps answering 202 wake-requested;
-   * stops immediately on 200 active (HCC acted), on any other status, on any
-   * error, or after the bounded attempts — then the reactive message path is
-   * the backstop. Runs at most once per hostRef (prewarmReemitLoopHostRefs)
-   * and never touches the cooldown map, so re-emits cannot extend or refresh
-   * the cooldown window. Deliberately NOT reachable from the host status
-   * stream lifecycle — the anti-flap invariant is unchanged.
-   */
-  private async runPrewarmReemissionLoop(
+  async getHostStatus(
     hostRef: string,
-    rpcToken: string,
+    hostRefs?: string[],
+    options: { timeoutMs?: number } = {}
+  ): Promise<HostRuntimeStatus> {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) {
+      throw new Error('hostRef is required')
+    }
+    const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
+    // The renderer may shorten a probe's deadline, never extend it past the app default.
+    const timeoutMs =
+      options.timeoutMs === undefined
+        ? undefined
+        : Math.min(options.timeoutMs, config.requestTimeoutMs)
+    const read = async (signal?: AbortSignal): Promise<HostRuntimeStatus> => {
+      const rpc = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
+      try {
+        return await this.rpcClient.getHostStatus(rpc.token, targetHostRef, { timeoutMs, signal })
+      } catch (error) {
+        if (AppService.shouldRefreshRpcToken(error)) {
+          this.rpcTokenManager.clear()
+          const retried = await this.issueRpcTokenForHostRefs(HOST_STATUS_SCOPES, effectiveHostRefs)
+          return this.rpcClient.getHostStatus(retried.token, targetHostRef, { timeoutMs, signal })
+        }
+        throw error
+      }
+    }
+    if (timeoutMs === undefined) return read()
+    return raceWithDeadline(read, timeoutMs, () => {
+      throw new Error(`Host status timeout after ${timeoutMs}ms for host=${targetHostRef}`)
+    })
+  }
+
+  /**
+   * Wakes a (possibly suspended) stateless host, at most once per host per
+   * window. Concurrent callers share one request; a cached answer or failure
+   * of the same auth epoch is returned without HTTP for WAKE_CACHE_TTL_MS
+   * (a rate-limited answer for at least its Retry-After). `fresh` skips the
+   * cache and shares only a request issued after the host's last
+   * {@link invalidateWake}, so a hold is never released by an answer from
+   * before it. 401/403 are thrown (and cached as a failure); every other
+   * failure is an `unavailable` result.
+   *
+   * MUST NOT be called from the host status stream lifecycle: its ~300s
+   * token-TTL reconnects would resurrect a suspended host forever.
+   */
+  async wakeHost(
+    hostRef: string,
+    options: { fresh?: boolean; hostRefs?: string[] } = {}
+  ): Promise<WakeHostResult> {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) {
+      throw new Error('hostRef is required')
+    }
+    if (this.wakeAuthTransitionCount > 0) {
+      return { status: 'unavailable', reason: 'auth-transition', ageMs: 0 }
+    }
+    const authEpoch = this.wakeAuthEpoch
+    const fresh = options.fresh === true
+    const invalidatedAt = this.wakeInvalidatedAtByHostRef.get(targetHostRef)
+
+    const inFlight = this.wakeInFlightByHostRef.get(targetHostRef)
+    if (
+      inFlight &&
+      inFlight.authEpoch === authEpoch &&
+      (!fresh || invalidatedAt === undefined || inFlight.issuedAt > invalidatedAt)
+    ) {
+      return this.settleWakeOutcome(await inFlight.promise, inFlight.issuedAt)
+    }
+
+    // A cached entry is never older than the host's last invalidation: the
+    // invalidation deletes it and a pre-invalidation answer is never written.
+    // A fresh caller only takes a recent answer from the host; a cached failure
+    // is what Retry and the hold re-verify are asking past, so it is re-asked.
+    const cached = this.wakeCacheByHostRef.get(targetHostRef)
+    const now = this.wakeClock()
+    if (
+      cached &&
+      cached.authEpoch === authEpoch &&
+      now < cached.expiresAt &&
+      (!fresh ||
+        (isWakeAnswerFromHost(cached.outcome) &&
+          now - cached.issuedAt < WAKE_FRESH_MIN_INTERVAL_MS))
+    ) {
+      return this.settleWakeOutcome(cached.outcome, cached.issuedAt)
+    }
+
+    const effectiveHostRefs =
+      options.hostRefs && options.hostRefs.length > 0 ? options.hostRefs : [targetHostRef]
+    const issuedAt = this.wakeClock()
+    const promise = raceWithDeadline(
+      signal => this.performWake(targetHostRef, effectiveHostRefs, authEpoch, signal),
+      WAKE_REQUEST_TIMEOUT_MS,
+      (): WakeOutcome => {
+        console.warn(
+          `[AppService] wakeHost timeout host=${targetHostRef} after ${WAKE_REQUEST_TIMEOUT_MS}ms`
+        )
+        return { kind: 'result', result: { status: 'unavailable', reason: 'timeout' } }
+      }
+    ).then(outcome => {
+      this.recordWakeOutcome(targetHostRef, authEpoch, issuedAt, outcome)
+      return outcome
+    })
+    const record: WakeInFlight = { authEpoch, issuedAt, promise }
+    this.wakeInFlightByHostRef.set(targetHostRef, record)
+    try {
+      return this.settleWakeOutcome(await promise, issuedAt)
+    } finally {
+      if (this.wakeInFlightByHostRef.get(targetHostRef) === record) {
+        this.wakeInFlightByHostRef.delete(targetHostRef)
+      }
+    }
+  }
+
+  /**
+   * Drops the host's cached wake answer and marks the instant, so the next
+   * `fresh` wake neither reads it nor joins a request issued before it. Called
+   * when the renderer puts the host on hold.
+   */
+  invalidateWake(hostRef: string): void {
+    const targetHostRef = String(hostRef || '').trim()
+    if (!targetHostRef) return
+    this.wakeCacheByHostRef.delete(targetHostRef)
+    this.wakeInvalidatedAtByHostRef.delete(targetHostRef)
+    // Accepted: past 256 held hosts the oldest mark is lost, and a fresh wake of
+    // that host may then join a request issued before its hold.
+    if (this.wakeInvalidatedAtByHostRef.size >= WAKE_CACHE_MAX_HOSTS) {
+      const oldestHostRef = this.wakeInvalidatedAtByHostRef.keys().next().value
+      if (oldestHostRef !== undefined) this.wakeInvalidatedAtByHostRef.delete(oldestHostRef)
+    }
+    this.wakeInvalidatedAtByHostRef.set(targetHostRef, this.wakeClock())
+  }
+
+  private settleWakeOutcome(outcome: WakeOutcome, issuedAt: number): WakeHostResult {
+    if (outcome.kind === 'access-error') throw outcome.error
+    return { ...outcome.result, ageMs: Math.max(0, this.wakeClock() - issuedAt) } as WakeHostResult
+  }
+
+  private recordWakeOutcome(
+    hostRef: string,
+    authEpoch: number,
+    issuedAt: number,
+    outcome: WakeOutcome
+  ): void {
+    // Also excludes every `auth-transition` result: one is only produced after
+    // the epoch moved.
+    if (authEpoch !== this.wakeAuthEpoch || this.wakeAuthTransitionCount > 0) return
+    // An answer to a request issued before the host's hold must not outlive it.
+    const invalidatedAt = this.wakeInvalidatedAtByHostRef.get(hostRef)
+    if (invalidatedAt !== undefined && issuedAt <= invalidatedAt) return
+    const ttlMs =
+      outcome.kind === 'result' && outcome.result.status === 'rate-limited'
+        ? Math.max(outcome.result.retryAfterMs ?? 0, WAKE_CACHE_TTL_MS)
+        : WAKE_CACHE_TTL_MS
+    this.wakeCacheByHostRef.delete(hostRef)
+    if (this.wakeCacheByHostRef.size >= WAKE_CACHE_MAX_HOSTS) {
+      const oldestHostRef = this.wakeCacheByHostRef.keys().next().value
+      if (oldestHostRef !== undefined) this.wakeCacheByHostRef.delete(oldestHostRef)
+    }
+    this.wakeCacheByHostRef.set(hostRef, {
+      authEpoch,
+      issuedAt,
+      // From the emission, so a cached answer is never served older than its TTL.
+      expiresAt: issuedAt + ttlMs,
+      outcome,
+    })
+  }
+
+  private async performWake(
+    hostRef: string,
+    hostRefs: string[],
     authEpoch: number,
     signal: AbortSignal
-  ): Promise<void> {
+  ): Promise<WakeOutcome> {
+    const issueToken = async (): Promise<string | WakeOutcome> => {
+      try {
+        const rpc = await this.issueRpcTokenForHostRefs(HOST_WAKEABLE_OPERATION_SCOPES, hostRefs)
+        return rpc.token
+      } catch (error) {
+        const reason: WakeUnavailableReason =
+          error instanceof ApiError && error.status === 429 ? 'token-rate-limited' : 'token-failed'
+        console.warn(`[AppService] wakeHost token failed host=${hostRef}: ${errorText(error)}`)
+        return { kind: 'result', result: { status: 'unavailable', reason } }
+      }
+    }
+    const authChanged = (): boolean =>
+      this.wakeAuthEpoch !== authEpoch || this.wakeAuthTransitionCount > 0
+    const transition: WakeOutcome = {
+      kind: 'result',
+      result: { status: 'unavailable', reason: 'auth-transition' },
+    }
+    const timedOut: WakeOutcome = {
+      kind: 'result',
+      result: { status: 'unavailable', reason: 'timeout' },
+    }
+
+    const token = await issueToken()
+    if (typeof token !== 'string') return token
+    if (authChanged()) return transition
     try {
-      for (let attempt = 1; attempt <= PREWARM_REEMIT_MAX_ATTEMPTS; attempt++) {
-        await this.prewarmReemitDelay(PREWARM_REEMIT_INTERVAL_MS, signal)
-        if (signal.aborted || this.prewarmAuthEpoch !== authEpoch) return
-        const result = await this.rpcClient.prewarmHost(rpcToken, hostRef)
-        console.info(
-          `[AppService] prewarmHost re-emit host=${hostRef} attempt=${attempt} status=${result.status}`
-        )
-        if (result.status !== 'wake-requested') {
-          return
-        }
-      }
-      console.warn(
-        `[AppService] prewarmHost re-emission gave up host=${hostRef} after ${PREWARM_REEMIT_MAX_ATTEMPTS} re-emits: wake still unacknowledged; the reactive message path will cover the user's message`
-      )
+      return { kind: 'result', result: await this.rpcClient.wakeHost(token, hostRef, { signal }) }
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      console.warn(`[AppService] prewarmHost re-emit failed host=${hostRef}: ${message}`)
-    } finally {
-      if (this.prewarmReemitAbortControllers.get(hostRef)?.signal === signal) {
-        this.prewarmReemitLoopHostRefs.delete(hostRef)
-        this.prewarmReemitAbortControllers.delete(hostRef)
+      // Aborted by the deadline, whose own outcome (and warning) already won.
+      if (signal.aborted) return timedOut
+      if (!AppService.shouldRefreshRpcToken(error)) return classifyWakeFailure(hostRef, error)
+    }
+    this.rpcTokenManager.clear()
+    const retriedToken = await issueToken()
+    if (typeof retriedToken !== 'string') return retriedToken
+    if (authChanged()) return transition
+    try {
+      return {
+        kind: 'result',
+        result: await this.rpcClient.wakeHost(retriedToken, hostRef, { signal }),
       }
+    } catch (error) {
+      if (signal.aborted) return timedOut
+      return classifyWakeFailure(hostRef, error)
     }
   }
 
@@ -5964,16 +6107,24 @@ export class AppService {
         query
       )
     } catch (error) {
+      // rpc-proxy's 503 after the wake hold says the host is still waking: the
+      // renderer's reconcile keys its wake handling off this projection.
+      const availabilityError = AppService.toHostAvailabilityError(targetHostRef, error)
+      if (availabilityError) throw availabilityError
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
         const retried = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
-        return this.rpcClient.loadSessionMessages(
-          retried.token,
-          targetHostRef,
-          agent,
-          chatId,
-          query
-        )
+        try {
+          return await this.rpcClient.loadSessionMessages(
+            retried.token,
+            targetHostRef,
+            agent,
+            chatId,
+            query
+          )
+        } catch (retryError) {
+          throw AppService.toHostAvailabilityError(targetHostRef, retryError) ?? retryError
+        }
       }
       throw error
     }
@@ -6013,8 +6164,9 @@ export class AppService {
 
   /**
    * Lists the models selectable for a host's active provider plus the current
-   * per-session selection (R2). Uses the same `host:session:read` scope and
-   * token issuance as {@link getContextBreakdown}. Returns `null` when the host
+   * per-session selection (R2). With a chat it uses the same wake-capable
+   * session scope as {@link getContextBreakdown}; without one it only reads, so
+   * a suspended host stays down. Returns `null` when the host
    * predates the endpoint (404/501) so the UI hides the selector (R2.6 compat).
    */
   async getHostModels(
@@ -6032,7 +6184,8 @@ export class AppService {
       throw new Error('hostRef is required')
     }
     const effectiveHostRefs = hostRefs && hostRefs.length > 0 ? hostRefs : [targetHostRef]
-    const rpc = await this.issueRpcTokenForHostRefs(HOST_SESSION_SCOPES, effectiveHostRefs)
+    const scopes = targetChatId ? HOST_SESSION_SCOPES : HOST_OBSERVABILITY_SCOPES.models
+    const rpc = await this.issueRpcTokenForHostRefs(scopes, effectiveHostRefs)
     try {
       return await this.rpcClient.getHostModels(rpc.token, targetHostRef, targetChatId)
     } catch (error) {

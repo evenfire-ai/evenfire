@@ -319,7 +319,6 @@ export function extendMockClerumForAppController(
 
   Object.assign(bridge.rpc as object, {
     listServers: vi.fn(async () => ({ servers: [] })),
-    prewarmHost: vi.fn(async () => ({ status: 'ok' })),
     approveToolCall: vi.fn(async () => undefined),
     denyToolCall: vi.fn(async () => undefined),
     // The coordinator now owns the connectors panel's initial load (post-auth

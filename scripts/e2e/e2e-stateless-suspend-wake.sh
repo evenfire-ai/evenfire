@@ -31,7 +31,7 @@
 #   false-positive on a security-property assertion.
 #
 # All user turns go through rpc-proxy (POST /rpc/hosts/:hostRef/messages).
-# Explicit prewarm also uses the existing Desktop rpc-proxy route (POST
+# The explicit wake also uses the existing Desktop rpc-proxy route (POST
 # /rpc/hosts/:hostRef/wake); rpc-proxy owns the control-api hop. The E2E
 # runner never calls mcp-host or control-api's internal rpc facade directly.
 # Tokens are minted the Desktop App way (password-login on external-rest-api

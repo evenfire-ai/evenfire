@@ -175,24 +175,29 @@ describe('rename pending queue (spec 15 §2.5)', () => {
     {
       label: 'read also denied',
       renameError: () => ipcGenericForbidden('rpc:renameSession'),
-      readError: () => ipcGenericForbidden('rpc:listSessions'),
+      readError: () => ipcGenericForbidden('rpc:getHostStatus'),
       shouldRevoke: false,
       shouldBeUncertain: true,
     },
     {
       label: 'read revoked',
       renameError: () => ipcGenericForbidden('rpc:renameSession'),
-      readError: () => ipcHostAccessRevoked('rpc:listSessions'),
+      readError: () => ipcHostAccessRevoked('rpc:getHostStatus'),
       shouldRevoke: true,
       shouldBeUncertain: false,
     },
     {
+      // A failed probe that is not an authorization answer is no data about
+      // access (a sleeping host answers 500, or 504 on a timeout): the rename
+      // is refused without holding the host.
       label: 'read unavailable',
       renameError: () => ipcGenericForbidden('rpc:renameSession'),
       readError: () =>
-        ipcHttpError('rpc:listSessions', 503, 'Service Unavailable', { error: 'unavailable' }),
+        ipcHttpError('rpc:getHostStatus', 500, 'Internal Server Error', {
+          error: 'Internal Server Error',
+        }),
       shouldRevoke: false,
-      shouldBeUncertain: true,
+      shouldBeUncertain: false,
     },
   ])(
     '$label applies the transcript authority decision',
@@ -203,12 +208,8 @@ describe('rename pending queue (spec 15 §2.5)', () => {
       const readFailure = readError ? await readError() : null
       clerum.chat.getIndex.mockResolvedValue(localIndex([{ id: 'c1', title: 'old' }]))
       clerum.rpc.renameSession.mockRejectedValue(renameFailure)
-      clerum.rpc.listSessions.mockImplementation(
-        async (_hostRef: string, _teamId: string | undefined, query?: { limit?: number }) => {
-          if (query?.limit === 1 && readFailure !== null) throw readFailure
-          return reportedSessions([{ chatId: 'c1', title: 'old' }])
-        }
-      )
+      clerum.rpc.listSessions.mockResolvedValue(reportedSessions([{ chatId: 'c1', title: 'old' }]))
+      if (readFailure !== null) clerum.rpc.getHostStatus.mockRejectedValue(readFailure)
       const { result, spies } = renderController({
         selectedAgent: 'agent-x',
         agentNames: ['agent-x'],

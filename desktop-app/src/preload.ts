@@ -566,10 +566,19 @@ const clerum = Object.freeze({
     ) => ipcRenderer.invoke('rpc:invokeHostMessage', { hostRef, payload, hostRefs, options }),
     getTaskResult: (hostRef: string, taskId: string, hostRefs?: string[]) =>
       ipcRenderer.invoke('rpc:getTaskResult', { hostRef, taskId, hostRefs }),
-    getHostStatus: (hostRef: string, hostRefs?: string[]) =>
-      ipcRenderer.invoke('rpc:getHostStatus', { hostRef, hostRefs }),
-    prewarmHost: (hostRef: string, hostRefs?: string[]) =>
-      ipcRenderer.invoke('rpc:prewarmHost', { hostRef, hostRefs }),
+    getHostStatus: (hostRef: string, hostRefs?: string[], options?: { timeoutMs?: number }) =>
+      ipcRenderer.invoke('rpc:getHostStatus', {
+        hostRef,
+        hostRefs,
+        timeoutMs: options?.timeoutMs,
+      }),
+    wakeHost: (hostRef: string, options?: { fresh?: boolean; hostRefs?: string[] }) =>
+      ipcRenderer.invoke('rpc:wakeHost', {
+        hostRef,
+        hostRefs: options?.hostRefs,
+        fresh: options?.fresh === true,
+      }),
+    invalidateWake: (hostRef: string) => ipcRenderer.invoke('rpc:invalidateWake', { hostRef }),
     getHostActivity: (
       hostRef: string,
       limit?: number,

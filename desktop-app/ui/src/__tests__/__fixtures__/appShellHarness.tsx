@@ -235,11 +235,35 @@ export async function flushFrames() {
   }
 }
 
+/**
+ * Real `setImmediate`, captured before any test fakes timers: the chat store
+ * under the bridge writes real files, so a settle on a fake clock must still
+ * yield real event-loop turns for that I/O to finish.
+ */
+const realSetImmediate = globalThis.setImmediate
+let fakeClockSettle = false
+
+/**
+ * For suites that run on fake timers without `shouldAdvanceTime`: `settle`
+ * then runs only timers already due (`advanceTimersByTimeAsync(0)`) plus real
+ * I/O turns, so the fake clock moves only when the suite advances it.
+ * `setUpShellEnvironment` turns it off again.
+ */
+export function useFakeClockSettle(enabled: boolean) {
+  fakeClockSettle = enabled
+}
+
 export async function settle(rounds = 12) {
   for (let i = 0; i < rounds; i += 1) {
     await flushFrames()
     await act(async () => {
-      await new Promise(resolve => setTimeout(resolve, 5))
+      if (fakeClockSettle) {
+        await vi.advanceTimersByTimeAsync(0)
+        await new Promise(resolve => realSetImmediate(resolve))
+        await new Promise(resolve => realSetImmediate(resolve))
+      } else {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
     })
   }
 }
@@ -288,6 +312,7 @@ export function formatTimeline(recorder: AppRecorder, label: string) {
 }
 
 export function setUpShellEnvironment(recorder: AppRecorder) {
+  fakeClockSettle = false
   frames.length = 0
   chatTimes = { ...DEFAULT_CHAT_TIMES }
   extraChats = []
@@ -332,6 +357,7 @@ export function setUpShellEnvironment(recorder: AppRecorder) {
 }
 
 export async function tearDownShellEnvironment() {
+  fakeClockSettle = false
   cleanup()
   await new Promise(resolve => window.setTimeout(resolve, 0))
   vi.restoreAllMocks()
