@@ -4759,12 +4759,14 @@ export function useAgentChatController({
       message: snapshot.failure.message,
       kind: snapshot.failure.kind,
       answeredWithoutFiles: snapshot.reason === 'host_files_dropped',
-      // The retained snapshot names the composer that supplied the send, so the
-      // owner survives the view state (typing, attachments, chat switches) that
-      // clears the transient failed-send slot.
-      workspaceTabId: snapshot.workspaceTabId ?? null,
+      workspaceTabId:
+        failedAgentSend?.userMessageId === snapshot.userMessageId &&
+        failedAgentSend.agentRef === snapshot.agentRef &&
+        failedAgentSend.chatId === snapshot.chatId
+          ? failedAgentSend.workspaceTabId
+          : null,
     } satisfies FailedAgentSend
-  }, [retainedSends, retainedRevision, selectedAgent, activeChatId])
+  }, [retainedSends, retainedRevision, selectedAgent, activeChatId, failedAgentSend])
   // The alert for a retained failure. Reason `post_failed` records either the
   // error the send threw (while opening the activity stream, in the call to the
   // main process, or in a later step of the send), or the fixed
