@@ -1034,7 +1034,9 @@ per-recipe gateway sees the request. The proxy only emits
 `Access-Control-Allow-Origin` after the internal registry confirms that the
 webhook exists and the request `Origin` is an exact allowlist match. Unknown
 webhooks, malformed route segments, disallowed origins, and webhooks without a
-CORS allowlist do not receive an origin echo.
+CORS allowlist do not receive an origin echo. Neither does the 429 of the
+per-client request limit, which is answered before the registry lookup: browser
+JavaScript sees a network error, not the status.
 
 Allowed origins are exact `scheme://host[:port]` strings. Wildcards, paths,
 query strings, fragments, trailing slashes, and raw header patterns are not
