@@ -10,8 +10,6 @@ export type RateLimitDecision =
 
 export interface RateLimiter {
   check: (address: string) => RateLimitDecision
-  /** Number of addresses currently held in memory. */
-  size: () => number
   stop: () => void
 }
 
@@ -48,7 +46,6 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
         firstRefusal: bucket.count === maxRequests + 1,
       }
     },
-    size: () => buckets.size,
     stop: () => clearInterval(cleanup),
   }
 }
@@ -60,8 +57,6 @@ export type SlotDecision =
 
 export interface ConcurrencyLimiter {
   acquire: (address: string) => SlotDecision
-  /** Number of addresses with a request in progress. */
-  size: () => number
 }
 
 /** Requests in progress per address, in memory and per pod. */
@@ -86,7 +81,6 @@ export function createConcurrencyLimiter(maxConcurrent: number): ConcurrencyLimi
         },
       }
     },
-    size: () => active.size,
   }
 }
 

@@ -164,18 +164,21 @@ describe('createRateLimiter', () => {
 
   it('removes expired addresses from memory and keeps current ones', () => {
     vi.useFakeTimers()
+    const deleted = vi.spyOn(Map.prototype, 'delete')
+    const removed = () =>
+      deleted.mock.calls.map(([key]) => key).filter(key => key === SENDER_A || key === SENDER_B)
     const limiter = createRateLimiter({ windowMs: 60_000, maxRequests: 2 })
     cleanups.push(() => limiter.stop())
 
     limiter.check(SENDER_A)
     vi.advanceTimersByTime(30_000)
     limiter.check(SENDER_B)
-    expect(limiter.size()).toBe(2)
+    expect(removed()).toEqual([])
 
     vi.advanceTimersByTime(30_000)
-    expect(limiter.size()).toBe(1)
+    expect(removed()).toEqual([SENDER_A])
     vi.advanceTimersByTime(60_000)
-    expect(limiter.size()).toBe(0)
+    expect(removed()).toEqual([SENDER_A, SENDER_B])
   })
 
   it('stops its clean-up timer', () => {
@@ -196,11 +199,10 @@ describe('createConcurrencyLimiter', () => {
     expect(limiter.acquire(SENDER_A)).toEqual({ acquired: false, firstRefusal: true })
     expect(limiter.acquire(SENDER_A)).toEqual({ acquired: false, firstRefusal: false })
     expect(limiter.acquire(SENDER_B)).toMatchObject({ acquired: true })
-    expect(limiter.size()).toBe(2)
 
     first.release()
-    expect(limiter.size()).toBe(1)
     expect(limiter.acquire(SENDER_A)).toMatchObject({ acquired: true })
+    // A first refusal again: the entry of the idle address was removed.
     expect(limiter.acquire(SENDER_A)).toEqual({ acquired: false, firstRefusal: true })
   })
 })
