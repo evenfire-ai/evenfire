@@ -455,13 +455,22 @@ at all: the click dies in Slack, nothing reaches the cluster, and every service
 log stays silent. Slack marks the buttons with a warning tooltip reading "This
 app is not configured to handle interactive responses."
 
+A Slack session runs at `allow_all` unless the Host's ceiling or the Slack
+cap is lower (see [Configure approvals](configure-approvals.md#approval-modes)).
+At `allow_all` it has no approval step: a guardrail `ask` and a `cron_manage`
+`create` or `enable` on a stateless Host are refused, and every other tool
+call runs with no card. The tool, shell, forced cron and guardrail cards
+below, and typed `/approve` and `/deny` for them, apply only to a Slack
+session that the ceiling or the Slack cap keeps below `allow_all`. An OAuth
+connect card still shows at `allow_all`.
+
 A tool approval posts **Approve** and **Deny**. **Always approve** is added
 only when the Host card can store a lasting grant
 (`channel-reader/src/main.ts`, `toolApprovalMessageOptions`):
 
 | Button             | Value      | Effect on the conversation                                                                                                                                           |
 | ------------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Approve**        | `tool:a:…` | Runs that call only. For `cron_manage`, and in manual for `shell_exec` or `http_request`, covers that tool for the rest of the task                                  |
+| **Approve**        | `tool:a:…` | Runs that call only. For `cron_manage`, and in manual for `shell_exec`, `http_request` or `git_read`, covers that tool for the rest of the task (a `shell_exec` approval also covers `git_read`) |
 | **Always approve** | `tool:l:…` | Runs the call and allowlists that exact tool name for later turns while the conversation stays in memory. Omitted when the Host sets `alwaysApproveAllowed` to false |
 | **Deny**           | `tool:d:…` | Cancels the call and blocks that tool name until it is approved                                                                                                      |
 
@@ -533,6 +542,17 @@ same three with a backslash (`\approve`, `\approve always`, `\deny`), and
 Once the mentions of this app are removed, the message must hold nothing but
 the command: a mention of another app or of a person makes it an ordinary
 message, not a command.
+
+In Slack the approval mode is fixed: a Slack session runs at `allow_all`, up
+to the ceiling and the Slack cap. A message that is exactly
+`approval-mode manual`, `approval-mode auto` or `approval-mode allow-all` is
+not sent to the agent and changes nothing; the Host answers
+`Approval mode is fixed at allow_all on this channel and cannot be changed. Effective mode is <mode>.`,
+where the mode is the lowest of `allow_all`, the Host ceiling and the sender's
+channel cap. In a channel set to **Only reply when mentioned**, the mention of
+this app that the channel requires is removed before that check. In a 1:1 DM,
+or in a channel that does not require the mention, `@bot approval-mode …` is
+not exactly the command and is sent to the agent as typed.
 
 Without the mention, in a channel or group DM, the app approves or denies nothing and
 replies to a confirmed sender:

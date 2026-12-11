@@ -191,6 +191,7 @@ async function scenario(
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,
+      hostLoaded: true,
     }),
     guardrailsConfig: guardrailAsk
       ? {

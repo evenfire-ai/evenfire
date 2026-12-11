@@ -1,7 +1,8 @@
 # Minikube: the profile-ui origin that GET /api/v1/desktop/environment publishes
-# as profileUiBaseUrl, matching CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL in
-# configmaps/control-api-config.yaml. A branch profile rewrites only this value
-# (to its own Profile UI port) and leaves the control-api one on 3001.
+# as profileUiBaseUrl, matching CONTROL_API_DESKTOP_PROFILE_UI_BASE_URL, which
+# the generated patches/profile-ui-origin.yaml sets for control-api-config. On a
+# branch profile that patch carries the branch's own Profile UI port, and this
+# literal is rewritten to the same port right after every overlay apply.
 #
 # deploy/base leaves it unset on purpose: a loopback default there would be
 # published by every overlay that forgets to override it, and the desktop would
@@ -12,7 +13,8 @@
 # control-api-config (control-plane), so the value is a literal Deployment env
 # entry. Branch profiles rewrite it together with EXTERNAL_REST_API_CORS_ORIGIN,
 # EXTERNAL_REST_API_PUBLIC_BASE_URL and EXTERNAL_REST_API_DESKTOP_RPC_PROXY_BASE_URL
-# (scripts/minikube/sync-external-rest-api-cors-origin.sh).
+# (scripts/minikube/sync-external-rest-api-cors-origin.sh --write-era-only),
+# resolving the origin with the same rules as the generated patch.
 #
 # The published origin must also be an allowed browser origin of this same
 # container: Profile UI forwards the browser Origin unchanged, and the browser

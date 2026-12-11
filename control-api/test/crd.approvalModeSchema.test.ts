@@ -59,6 +59,18 @@ describe('host.yaml approval mode schema', () => {
   const document = parse(raw)
   const approval = approvalProperties(document)
 
+  // Contract pin: control-api's HostApprovalSchema is strict over the same five
+  // keys. A CRD key the zod schema lacks would turn every echoed save into 422.
+  it('spec.approval declares exactly the known approval keys', () => {
+    expect(Object.keys(approval).sort()).toEqual([
+      'channels',
+      'defaultPolicy',
+      'modeCeiling',
+      'shellClassifierModel',
+      'tools',
+    ])
+  })
+
   it('modeCeiling is exactly manual, auto, and allow_all', () => {
     expect(asRecord(approval.modeCeiling)?.enum).toEqual([...APPROVAL_MODES])
   })
