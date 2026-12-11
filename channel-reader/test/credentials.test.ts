@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import { CredentialsResolver, SecretAccessDeniedError } from '../src/credentials'
 import type { CommunicationChannelCRD } from '../src/types'
 
@@ -92,7 +93,9 @@ describe('CredentialsResolver', () => {
 
   it('throws a typed error on 403', async () => {
     const shapes = [
-      Object.assign(new Error('forbidden'), { code: 403 }),
+      // What @kubernetes/client-node rejects with.
+      new ApiException(403, 'Forbidden', '{"kind":"Status","code":403}', {}),
+      // The other shape getErrorCode accepts.
       Object.assign(new Error('forbidden'), { response: { statusCode: 403 } }),
     ]
     for (const err of shapes) {
