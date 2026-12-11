@@ -40,11 +40,43 @@ cannot share one.
   `communication_channel_credentials_secret_ref_foreign`. Deleting the channel
   leaves the other Secret in place.
 
-To repair a channel that names another Secret when its own Secret exists, send a
-`PUT` of the channel with `spec.credentialsSecretRef.name` set to
-`cc-<ccname>-credentials`. When its own Secret does not exist, delete the channel
-and create it again with its credentials. In Control UI always delete and create
-it, because the edit page sends the stored reference back.
+To repair a channel that names another Secret, create its own Secret first and
+then point the channel at it. The steps are the same before and after the
+upgrade to this release. Do not delete the channel to repair it: an earlier
+control-api also deletes the Secret that the channel names, even when other
+channels use it.
+
+1. Copy the provider credentials into the channel's own Secret. Leave out of the
+   list the keys of providers that this channel does not use:
+
+   ```bash
+   CHANNEL='<ccname>'
+   OTHER_SECRET='<name in spec.credentialsSecretRef>'
+   kubectl -n channels get secret "$OTHER_SECRET" -o json \
+     | jq --arg name "cc-$CHANNEL-credentials" '{apiVersion, kind, type: "Opaque",
+         metadata: {name: $name, namespace: "channels"},
+         data: (.data | with_entries(select(.key | IN(
+           "telegram-bot-token", "slack-bot-token", "slack-signing-secret",
+           "teams-app-password", "email-username", "email-password"))))}' \
+     | kubectl create -f -
+   ```
+
+   If `kubectl create` answers `AlreadyExists`, the channel already has its own
+   Secret. Whether you copied it or it already existed, check before step 2 that
+   the Secret holds the channel's provider keys with their current values: a
+   Secret without them leaves the channel without credentials. If the other
+   Secret does not exist, create `cc-<ccname>-credentials` (type `Opaque`) with
+   the channel's provider keys instead of copying it.
+
+2. Point the channel at its own Secret:
+
+   ```bash
+   kubectl -n channels patch communicationchannels.clerum.io "$CHANNEL" --type merge \
+     -p "{\"spec\":{\"credentialsSecretRef\":{\"name\":\"cc-$CHANNEL-credentials\"}}}"
+   ```
+
+The other Secret stays in place. The edit page in Control UI cannot make this
+repair, because it sends the stored reference back.
 
 ### Telegram
 
