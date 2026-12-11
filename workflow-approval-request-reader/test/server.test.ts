@@ -819,6 +819,167 @@ describe('workflow approval request reader server', () => {
     }
   })
 
+  // Expired buckets are removed at most once per window. Each target id resolves to its
+  // own channel, so each callback writes its own bucket, `slack:<channel ref>`.
+  it('removes expired rate limit buckets from memory and keeps current ones', async () => {
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: `channels/sweep-${params.targetId.slice('slack:sweep-'.length)}`,
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })(cfg, params)
+    )
+    const slackBody = (triggerId: string) =>
+      JSON.stringify({
+        actions: [{ value: `approve:${APPROVAL_ID}` }],
+        user: { id: 'U123' },
+        team: { id: 'T123' },
+        channel: { id: 'C123' },
+        trigger_id: triggerId,
+      })
+    const cfg = { ...baseConfig, rateLimitWindowMs: 60_000 }
+    const headers = {
+      'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+      'x-slack-signature': 'v0=signature',
+    }
+    const click = (n: number) =>
+      postWebhook(cfg, 'slack', slackBody(`slack-sweep-event-${n}`), headers, `slack:sweep-${n}`)
+    const deleted = vi.spyOn(Map.prototype, 'delete')
+    const set = vi.spyOn(Map.prototype, 'set')
+    const keysOf = (spy: typeof deleted | typeof set) =>
+      spy.mock.calls
+        .map(([key]) => key)
+        .filter(key => typeof key === 'string' && key.startsWith('slack:channels/sweep-'))
+    // The module instance is shared by every test of this file, and an earlier Telegram
+    // test runs one day ahead. Two days ahead, every older bucket has expired and the
+    // sweep that test scheduled is due.
+    const start = Date.now() + 2 * 24 * 60 * 60 * 1000
+    const now = vi.spyOn(Date, 'now')
+    let setKeys: unknown[] = []
+    let deletedKeys: unknown[] = []
+    try {
+      now.mockReturnValue(start)
+      expect((await click(1)).status).toBe(200)
+      now.mockReturnValue(start + 30_000)
+      expect((await click(2)).status).toBe(200)
+      now.mockReturnValue(start + 61_000)
+      expect((await click(3)).status).toBe(200)
+      expect(keysOf(deleted)).toEqual(['slack:channels/sweep-1'])
+
+      // The sweep at start + 61s set the next one for start + 121s. At start + 95s the
+      // bucket of channel 2 has expired, and it stays until that next sweep.
+      now.mockReturnValue(start + 95_000)
+      expect((await click(4)).status).toBe(200)
+      expect(keysOf(deleted)).toEqual(['slack:channels/sweep-1'])
+      now.mockReturnValue(start + 121_000)
+      expect((await click(5)).status).toBe(200)
+      setKeys = keysOf(set)
+      deletedKeys = keysOf(deleted)
+    } finally {
+      now.mockRestore()
+      deleted.mockRestore()
+      set.mockRestore()
+    }
+
+    expect(setKeys).toEqual([
+      'slack:channels/sweep-1',
+      'slack:channels/sweep-2',
+      'slack:channels/sweep-3',
+      'slack:channels/sweep-4',
+      'slack:channels/sweep-5',
+    ])
+    expect(deletedKeys).toEqual([
+      'slack:channels/sweep-1',
+      'slack:channels/sweep-2',
+      'slack:channels/sweep-3',
+    ])
+    // Liveness: every click was verified, so each one reached the limiter.
+    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(5)
+  })
+
+  // A bucket whose window has ended starts a new window even before the sweep removes it.
+  it('starts a new window for an expired bucket that the sweep has not removed yet', async () => {
+    const telegramBody = (eventId: string) =>
+      JSON.stringify({
+        callback_query: {
+          id: eventId,
+          data: `approve:${APPROVAL_ID}`,
+          from: { id: 123 },
+          message: { chat: { id: 456 } },
+        },
+      })
+    const cfg = {
+      ...baseConfig,
+      telegramWebhookSecret: 'telegram-secret',
+      rateLimitWindowMs: 60_000,
+      rateLimitMaxRequests: 1,
+    }
+    const telegram = { 'x-telegram-bot-api-secret-token': 'telegram-secret' }
+    // Slack callbacks only move the sweep clock: each target id has its own channel.
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (cfgArg: unknown, params: { targetId: string; botIdentity: string }) =>
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: `channels/window-${params.targetId.slice('slack:window-'.length)}`,
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })(cfgArg, params)
+    )
+    const slack = {
+      'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+      'x-slack-signature': 'v0=signature',
+    }
+    const slackClick = (n: number) =>
+      postWebhook(
+        cfg,
+        'slack',
+        JSON.stringify({
+          actions: [{ value: `approve:${APPROVAL_ID}` }],
+          user: { id: 'U123' },
+          team: { id: 'T123' },
+          channel: { id: 'C123' },
+          trigger_id: `slack-window-event-${n}`,
+        }),
+        slack,
+        `slack:window-${n}`
+      )
+    // Three days ahead: past the earlier tests' windows and every sweep they scheduled
+    // (one Telegram test runs one day ahead, the sweep test two days ahead).
+    const start = Date.now() + 3 * 24 * 60 * 60 * 1000
+    const now = vi.spyOn(Date, 'now')
+    try {
+      // A sweep runs at start; the next one is due at start + 60s.
+      now.mockReturnValue(start)
+      expect((await slackClick(1)).status).toBe(200)
+      // The Telegram bucket opens at start + 10s and is spent.
+      now.mockReturnValue(start + 10_000)
+      expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-1'), telegram)).status).toBe(200)
+      now.mockReturnValue(start + 11_000)
+      expect(await postWebhook(cfg, 'telegram', telegramBody('tg-window-2'), telegram)).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
+      // The sweep at start + 60s keeps the Telegram bucket (its window ends at start + 70s)
+      // and sets the next sweep for start + 120s.
+      now.mockReturnValue(start + 60_000)
+      expect((await slackClick(2)).status).toBe(200)
+      // At start + 75s the Telegram window has ended and no sweep is due: the request
+      // opens a new window instead of counting against the old one.
+      now.mockReturnValue(start + 75_000)
+      expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status).toBe(200)
+    } finally {
+      now.mockRestore()
+    }
+    // Liveness: both Slack clicks and both allowed Telegram decisions were submitted.
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(4)
+  })
+
   // pr01-slack-accept-mark X8 (R21, R25): the Slack bucket is keyed by the channel
   // control-api resolved, so two target ids of one channel share it, and a target id of
   // another channel has its own.

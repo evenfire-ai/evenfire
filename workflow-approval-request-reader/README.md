@@ -17,7 +17,8 @@ Endpoints (plain `node:http`, no framework):
 In the cluster, provider traffic reaches these routes through `webhook-proxy`
 (`/webhooks/telegram` and `/webhooks/slack/:targetId` are forwarded to this
 service — the path-forwarding rule lives in
-`webhook-proxy/src/server.ts:181-184`; the proxy deployment is
+`isWorkflowApprovalReaderRoute` in `webhook-proxy/src/server.ts`; the proxy
+deployment is
 `../deploy/base/webhook-ingress/webhook-proxy.yaml`).
 
 Each Telegram and Teams request goes through: 1 MB body cap → provider auth →
@@ -158,12 +159,15 @@ Neither record carries a token, a signature, a body or a Slack user or channel i
   binding is enforced again by control-api at transmission time.
 - **Abuse controls**: fixed-window in-memory rate limit (`429`) on authenticated
   requests only, keyed per Slack channel (consumed only by Slack requests the
-  reader acts on), per Teams target, or once for Telegram; buckets whose window
-  has ended are deleted at the next consumption. A Slack request refused by a
-  spent bucket is logged as `slack_rate_limited`, at error level on Slack's last
-  retry and at warn level otherwise. The reader has no request-rate
-  bound before authentication: a bound on unauthenticated traffic belongs at the
-  edge, see `docs/deploy/production.md`, section "How users reach the platform",
+  reader acts on), per Teams target, or once for Telegram; a bucket whose window
+  has ended starts a new window when it is next consumed, and a sweep that runs
+  at most once per window deletes the buckets whose window has ended. A Slack
+  request refused by a spent bucket is logged as `slack_rate_limited`, at error
+  level on Slack's last retry and at warn level otherwise. The reader has no
+  request-rate bound before authentication: `webhook-proxy` limits the requests
+  of each client address before it forwards them, and a bound on unauthenticated
+  traffic spread over many addresses belongs at the edge, see
+  `docs/deploy/production.md`, section "How users reach the platform",
   paragraph "Rate-limit the webhook hostname at the edge". The other controls
   are a 1 MB body cap (`413`) and a 10-minute provider-event dedupe — applied to Teams
   enrollment, message and file-consent events, keyed by the channel that

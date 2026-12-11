@@ -67,6 +67,9 @@ type RequestStage =
   | 'slack_handoff'
   | 'background_message'
 const rateLimitBuckets = new Map<string, { windowStartedAt: number; count: number }>()
+// Expired buckets are removed at most once per window (rateLimitAllowed): the key
+// holds a target id or channel the sender chooses, so the map must not keep them.
+let rateLimitSweepAt = 0
 // In-memory dedupe of Teams provider events is a best-effort retry guard only. A rolling
 // restart can allow a Teams retry through again; downstream approval handling must remain
 // idempotent and authorization-backed. Each entry is its expiry time. Slack deliveries
@@ -195,26 +198,24 @@ function writeJson(res: http.ServerResponse, status: number, body: unknown): voi
  * Consumes one request from the bucket of `key` and answers whether the request is within
  * the budget. The caller builds the key from an authenticated provider result only, so no
  * bucket is written for a request that did not authenticate. Expired buckets are deleted
- * first, in the same synchronous step: the map holds one entry per key consumed within the
- * last window.
+ * at most once per window, in the same synchronous step, so an expired bucket can stay in
+ * the map until the next sweep; a bucket whose window has ended starts a new window.
  */
 function rateLimitAllowed(cfg: typeof config, key: string): boolean {
   const now = Date.now()
-  pruneExpiredRateLimitBuckets(cfg, now)
+  if (now >= rateLimitSweepAt) {
+    for (const [bucketKey, bucket] of rateLimitBuckets) {
+      if (now - bucket.windowStartedAt >= cfg.rateLimitWindowMs) rateLimitBuckets.delete(bucketKey)
+    }
+    rateLimitSweepAt = now + cfg.rateLimitWindowMs
+  }
   const bucket = rateLimitBuckets.get(key)
-  if (!bucket) {
+  if (!bucket || now - bucket.windowStartedAt >= cfg.rateLimitWindowMs) {
     rateLimitBuckets.set(key, { windowStartedAt: now, count: 1 })
     return true
   }
   bucket.count += 1
   return bucket.count <= cfg.rateLimitMaxRequests
-}
-
-/** Deletes every bucket whose window has ended. */
-function pruneExpiredRateLimitBuckets(cfg: typeof config, now: number): void {
-  for (const [key, bucket] of rateLimitBuckets) {
-    if (now - bucket.windowStartedAt >= cfg.rateLimitWindowMs) rateLimitBuckets.delete(key)
-  }
 }
 
 function safeEqual(a: string, b: string): boolean {
