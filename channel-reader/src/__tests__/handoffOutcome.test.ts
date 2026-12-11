@@ -6,7 +6,7 @@ import type {
   SlackMessageHandoff,
   TeamsMessageHandoff,
 } from '../handoffServer'
-import { ChannelReader } from '../main'
+import { AUTHORIZATION_UNAVAILABLE_NOTICE, ChannelReader } from '../main'
 import type { ProgressStreamOptions } from '../progressClient'
 import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message } from '../types'
@@ -619,12 +619,12 @@ describe('authorization outcomes inside the job', () => {
     undecided.map(([row, answer]) => [column, row, build, answer] as const)
   )
 
-  // S202 (R203, R204): no job mark and no reply. A Teams or Telegram repeat is
-  // authorized again. A Slack repeat is refused by the accept mark the first
-  // hand-off wrote, before the queue, and stays silent (R12: the user gets no
-  // reply after a transient authorize refusal).
+  // S202 (R203, R204): no job mark, and one authorization-unavailable notice. A
+  // Teams or Telegram repeat is authorized again, and the notice limiter holds
+  // its second notice. A Slack repeat is refused by the accept mark the first
+  // hand-off wrote, before the queue, so it gets no second notice either.
   it.each(rows)(
-    'an undecided or refused authorization ends the job with no job mark and no reply (%s, %s)',
+    'an undecided or refused authorization ends the job with no job mark and one notice (%s, %s)',
     async (_column, _row, build, answer) => {
       quietLogs()
       const host = new FakeMcpHost()
@@ -634,7 +634,7 @@ describe('authorization outcomes inside the job', () => {
       await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(1)
       expect(host.createCount).toBe(0)
-      expect(column.replies()).toEqual([])
+      expect(column.replies()).toEqual([AUTHORIZATION_UNAVAILABLE_NOTICE])
       expect(column.marks()).toBe(column.acceptMarks)
 
       await expect(column.handOff()).resolves.toEqual({ ok: true })
@@ -642,7 +642,7 @@ describe('authorization outcomes inside the job', () => {
       expect(host.authorizeCount).toBe(column.acceptMarks === 1 ? 1 : 2)
       expect(column.acceptRefusals()).toBe(column.acceptMarks)
       expect(host.createCount).toBe(0)
-      expect(column.replies()).toEqual([])
+      expect(column.replies()).toEqual([AUTHORIZATION_UNAVAILABLE_NOTICE])
     }
   )
 
@@ -651,7 +651,7 @@ describe('authorization outcomes inside the job', () => {
   // ephemeral message, Teams and Telegram with sendMessage). A Slack event also
   // holds its accept mark, so its repeat is refused before the queue.
   it.each(columns)(
-    'an undecided or refused authorization ends the job with no job mark and no reply (%s, unresolved: marked, one notice)',
+    'an unresolved sender ends the job with a job mark and one unresolved-sender notice (%s)',
     async (_column, build) => {
       quietLogs()
       const host = new FakeMcpHost()
@@ -831,9 +831,10 @@ describe('jobs of one sender run in order', () => {
       `[Main] Duplicate provider message ignored: ${acceptKey('ev-repeat')}`,
     ])
 
-    // Variant (R203, R12): the first authorize answers 503, so the first job
-    // leaves no job mark and no reply. The repeat is still refused by the accept
-    // mark: no second job runs, and the user gets no reply.
+    // Variant (R203): the first authorize answers 503, so the first job leaves
+    // no job mark and no answer, only the authorization-unavailable notice. The
+    // repeat is still refused by the accept mark: no second job runs, and the
+    // user gets no second notice.
     const variant = harness()
     const answers = [json(503, { error: 'unavailable' }), json(200, { authorized: true })]
     variant.host.authorize = async () => answers.shift() ?? json(500, { error: 'unexpected' })
@@ -845,6 +846,7 @@ describe('jobs of one sender run in order', () => {
     expect(variant.host.createCount).toBe(0)
     expect(variant.entries.has(entryKey('ev-repeat'))).toBe(false)
     expect(variant.shown()).toEqual([])
+    expect(variant.ephemeral.map(e => e.content)).toEqual([AUTHORIZATION_UNAVAILABLE_NOTICE])
     expect(duplicateLines()).toEqual([
       `[Main] Duplicate provider message ignored: ${acceptKey('ev-repeat')}`,
       `[Main] Duplicate provider message ignored: ${acceptKey('ev-repeat')}`,

@@ -253,6 +253,18 @@ export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
  * can never collide with an actual workspace or tenant id.
  */
 const UNRESOLVED_NOTICE_NO_WORKSPACE_KEY = 'no-workspace'
+/** One authorization-unavailable notice per key per minute (see the key in sendAuthorizationUnavailableNotice). */
+const AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS = 60 * 1000
+/** Ceiling on live notice records. Exported so tests assert against the real value. */
+export const AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP = 50
+/**
+ * Sent on Slack, Teams and Telegram alike. It names no product, no link and no
+ * account state: the authorization was not decided, so it must not say that the
+ * sender is unlinked or lacks access.
+ */
+export const AUTHORIZATION_UNAVAILABLE_NOTICE =
+  'Messages and button clicks sent here are not reaching the assistant right now. ' +
+  'Wait a minute, then try again. If this keeps happening, contact your administrator.'
 const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
@@ -864,6 +876,12 @@ export class ChannelReader {
    * trip into the cap logs again instead of staying silent forever.
    */
   private unresolvedNoticeCapLogged = false
+  /**
+   * Authorization-unavailable notices sent in the last minute. Kept apart from
+   * unresolvedNoticesSent: in one map, an outage notice would suppress the "not
+   * linked" notice for 24 hours, and the reverse.
+   */
+  private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
   /** Adapter route key by provider + runtime channel id. */
@@ -2364,16 +2382,32 @@ export class ChannelReader {
         if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
           const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
           if (!authorization.authorized) {
-            // Strictly gate processedProviderEvents caching on `reason === 'unresolved'`
-            // so transient `'error'` / `undefined` failures never suppress retries (R81).
             if (authorization.reason === 'unresolved') {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
               await this.sendUnresolvedSenderNotice(msg)
+              console.warn(
+                `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
+              )
+              continue
             }
+            // The authorization could not be decided: mcp-host unreachable, a non-ok
+            // answer, an unusable body, or mcp-host's own 'error' reason. The message is
+            // not processed, and channel-reader tries to tell the sender, at most once a
+            // minute per key. No `provider:` mark is written, so a repeat of the event is
+            // authorized again. Slack sends no repeat: the hand-off was accepted before
+            // this job ran.
+            const notice = await this.sendAuthorizationUnavailableNotice(msg)
             console.warn(
-              `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
+              JSON.stringify({
+                level: 'warn',
+                msg: 'provider_authorization_undecided',
+                channelType: msg.channelType,
+                channelId: msg.channelId,
+                sender: msg.sender,
+                notice,
+              })
             )
             continue
           }
@@ -2912,6 +2946,54 @@ export class ChannelReader {
         : baseCopy
     }
     await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+  }
+
+  /**
+   * Try to tell a Slack, Teams or Telegram sender that their message was not
+   * processed because its authorization could not be decided: at most one notice
+   * per key per AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS, and never past
+   * AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP live records. Returns what
+   * happened to the notice, for the caller's log line.
+   */
+  private async sendAuthorizationUnavailableNotice(
+    msg: Message
+  ): Promise<
+    | 'attempted'
+    | 'suppressed_recent'
+    | 'suppressed_cap'
+    | 'no_adapter'
+    | 'unsupported'
+    | 'send_failed'
+  > {
+    const target = this.senderNoticeTarget(msg)
+    if (!target) return 'unsupported'
+    // Slack sends the notice to the sender alone (ephemeral), so it is limited per
+    // sender. Teams and Telegram post it into the conversation, so one post per
+    // conversation per minute serves every sender there.
+    const key =
+      msg.channelType === 'slack'
+        ? `${target.scope}:${target.userId}:${target.conversationId}`
+        : `${target.scope}:${target.conversationId}`
+    const now = Date.now()
+    const prior = this.authorizationUnavailableNoticesSent.get(key)
+    if (prior && now - prior.seenAt <= AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
+      return 'suppressed_recent'
+    }
+    if (
+      !prior &&
+      this.authorizationUnavailableNoticesSent.size >= AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP
+    ) {
+      return 'suppressed_cap'
+    }
+    // Recorded on attempt, like the unresolved notice: a conversation the provider
+    // keeps rejecting must not get one outbound call per inbound message.
+    this.authorizationUnavailableNoticesSent.set(key, { seenAt: now })
+    return this.deliverSenderNotice(
+      msg,
+      target,
+      AUTHORIZATION_UNAVAILABLE_NOTICE,
+      'authorization-unavailable'
+    )
   }
 
   private pendingApprovalChannelScope(msg: Message): string {
@@ -4013,6 +4095,11 @@ export class ChannelReader {
     for (const [key, notice] of this.unresolvedNoticesSent) {
       if (now - notice.seenAt > UNRESOLVED_NOTICE_TTL_MS) {
         this.unresolvedNoticesSent.delete(key)
+      }
+    }
+    for (const [key, notice] of this.authorizationUnavailableNoticesSent) {
+      if (now - notice.seenAt > AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
+        this.authorizationUnavailableNoticesSent.delete(key)
       }
     }
     // A later trip into the cap must warn again, so once eviction above drains
