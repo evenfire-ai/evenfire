@@ -5,6 +5,8 @@ import { TOOL_PARITY_EXCLUSIONS } from '../../components/HostApprovalSection/con
 import {
   APPROVAL_TOOL_CATALOG,
   type ApprovalToolAsks,
+  GFS_DOWNLOAD_REGISTERED_WHEN,
+  GFS_UPLOAD_REGISTERED_WHEN,
   neverAskTools,
   skipOverrides,
 } from '../approvalToolCatalog'
@@ -35,6 +37,10 @@ function derive(name: string): 'always' | 'never' | 'conditional' {
 
 function kindOf(asks: ApprovalToolAsks): 'always' | 'never' | 'conditional' {
   return typeof asks === 'string' ? asks : 'conditional'
+}
+
+function registeredWhenOf(name: string): string | undefined {
+  return APPROVAL_TOOL_CATALOG.find(entry => entry.name === name)?.registeredWhen
 }
 
 /** Contexts (as recorded, not a grid) where the tool is registered. */
@@ -89,7 +95,22 @@ describe('APPROVAL_TOOL_CATALOG', () => {
       context => context.gfsDownloadStore && ['read', 'read-write'].includes(context.gfsScopes)
     )
     expect(contexts).toEqual(expected)
+    expect(registeredWhenOf('clerum__gfs_download')).toBe(GFS_DOWNLOAD_REGISTERED_WHEN)
   })
+
+  it.each(['clerum__gfs_create_file_from_workspace', 'clerum__gfs_write_from_workspace'])(
+    '%s is registered exactly where a store is present and gfs.write is held',
+    name => {
+      const contexts = registeredIn(name)
+      expect(contexts.length).toBeGreaterThan(0)
+      const expected = WIRE.contexts.filter(
+        context => context.gfsDownloadStore && ['write', 'read-write'].includes(context.gfsScopes)
+      )
+      expect(contexts).toEqual(expected)
+      // Registered in only some contexts, so the never-ask list must say where.
+      expect(registeredWhenOf(name)).toBe(GFS_UPLOAD_REGISTERED_WHEN)
+    }
+  )
 })
 
 describe('neverAskTools', () => {
@@ -124,7 +145,9 @@ describe('neverAskTools', () => {
   it('every conditions text describes the default behaviour, with no override or mode', () => {
     const withText = never.filter(entry => entry.conditions !== undefined)
     expect(withText.map(entry => entry.name)).toEqual([
+      'clerum__gfs_create_file_from_workspace',
       'clerum__gfs_download',
+      'clerum__gfs_write_from_workspace',
       'cron_manage',
       'workflow_trigger',
     ])

@@ -391,7 +391,15 @@ describe('the asks table this oracle reads', () => {
     expect(TOOL_FOLLOWS).toEqual(TABLE.follows)
     // Partner: the map is not empty, so the follower checks below run.
     expect(followersOf('shell_exec')).toEqual(['git_read'])
-    expect(followersOf('file_read')).toEqual(['git_read'])
+    expect(followersOf('file_read')).toEqual([
+      'clerum__gfs_create_file_from_workspace',
+      'clerum__gfs_write_from_workspace',
+      'git_read',
+    ])
+    expect(followersOf('clerum__gfs_create_file')).toEqual([
+      'clerum__gfs_create_file_from_workspace',
+    ])
+    expect(followersOf('clerum__gfs_write')).toEqual(['clerum__gfs_write_from_workspace'])
   })
 
   it('covers every native row, one custom name and one server__tool name, leaving out only clerum__tool_call', () => {
@@ -444,13 +452,15 @@ describe('looseningItems against the oracle, single path', () => {
     expect(malformed).toEqual([])
     expect(missing).toEqual([])
     expect(unexplained).toEqual([])
-    // Partners: 59 tools × 6 changes × 12 Hosts were compared; on each
-    // changed path the function and the oracle agree on 1,428 loosening
+    // Partners: 61 tools × 6 changes × 12 Hosts were compared; on each
+    // changed path the function and the oracle agree on 1,476 loosening
     // cases, and 60 items are excused. git_read added its 72 changes and 32
     // agreed cases: Required or Default to Skip on every Host (24), and
-    // Required to Default on the 8 Hosts above Manual.
-    expect(outcomes).toHaveLength(4248)
-    expect(agreed).toBe(1428)
+    // Required to Default on the 8 Hosts above Manual. The two workspace
+    // uploads, Skip by default, added 24 each: Required to Default or Skip on
+    // every Host.
+    expect(outcomes).toHaveLength(4392)
+    expect(agreed).toBe(1476)
     expect(excused).toBe(60)
   })
 
@@ -471,8 +481,10 @@ describe('looseningItems against the oracle, single path', () => {
     expect(extra).toEqual([])
     // Partner: shell_exec or file_read Required → Default or Skip loosens a
     // git_read left at Default where auto can run (above Manual): 2 leaders ×
-    // 2 changes × 8 Hosts.
-    expect(agreed).toBe(32)
+    // 2 changes × 8 Hosts (32). An upload left at Default runs without a card
+    // on every Host once its inline write tool or file_read loses Required:
+    // 2 uploads × 2 leaders × 2 changes × 12 Hosts (96).
+    expect(agreed).toBe(128)
   })
 
   it("followers at every own override and the other leader's state: listed exactly where they loosen", () => {
