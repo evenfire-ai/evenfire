@@ -187,7 +187,12 @@ describe('a turn ended by repeated output-limit cuts', () => {
     expect(run.failTurn).toHaveBeenCalled()
     expect(run.deps.onComplete).not.toHaveBeenCalled()
     const { error, attachments } = failure(run.deps)
-    expect(error).toMatchObject({ code: 'LLM_OUTPUT_TRUNCATED', retryable: false })
+    // The executor names the session's provider; the loop alone would say 'unknown'.
+    expect(error).toMatchObject({
+      code: 'LLM_OUTPUT_TRUNCATED',
+      retryable: false,
+      provider: 'claude',
+    })
     expect(attachments).toEqual([
       expect.objectContaining({ sourceTool: 'clerum__generate_markdown', filename: 'part-1.md' }),
     ])
