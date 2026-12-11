@@ -36,8 +36,8 @@ export const state = {
    * function's returned promise does (a fast-check scheduler in the model test).
    */
   schedule: undefined as undefined | (<T>(task: Promise<T>, label: string) => Promise<T>),
-  /** Every Secret read with the answer it got, in call order. */
-  readLog: [] as Array<{ secret: string; answer: SecretAnswer | undefined }>,
+  /** Every Secret read with the answer it got and its time (Date.now()), in call order. */
+  readLog: [] as Array<{ secret: string; answer: SecretAnswer | undefined; at: number }>,
   /** Every adapter connect with its Telegram token and outcome, in call order. */
   connectLog: [] as Array<{ token: string; ok: boolean }>,
   /** A copy of the view each `listChannels` or `getChannels` call returned. */
@@ -146,7 +146,7 @@ async function answerSecretRead(name: string) {
   const held = state.heldSecrets.get(name)
   if (held) await held
   const answer = state.secrets.get(name)
-  state.readLog.push({ secret: name, answer })
+  state.readLog.push({ secret: name, answer, at: Date.now() })
   if (answer === 'granted') {
     const encode = (value: string) => Buffer.from(value, 'utf8').toString('base64')
     return {
@@ -323,8 +323,13 @@ export type RestartOutcome = { ok: true } | { ok: false; error: unknown }
  * first loop iteration, then parks in `sleep`; each `cycle` lets one more
  * iteration run (restart when needed, then the poll). Restart outcomes are
  * recorded, since the loop logs a failed restart and carries on.
+ *
+ * `Date` is faked: it stands still while an iteration runs and moves by the
+ * loop's own sleep time when the next one starts. The test file restores the
+ * real clock after each test.
  */
 export function loopDriver(reader: ChannelReader) {
+  vi.useFakeTimers({ toFake: ['Date'] })
   let resume: (() => void) | undefined
   let sleeps = 0
   const sleepWaiters: Array<() => void> = []
@@ -341,9 +346,12 @@ export function loopDriver(reader: ChannelReader) {
       throw error
     }
   }
-  ;(reader as unknown as { sleepImpl: (ms: number) => Promise<void> }).sleepImpl = () =>
+  ;(reader as unknown as { sleepImpl: (ms: number) => Promise<void> }).sleepImpl = ms =>
     new Promise<void>(resolve => {
-      resume = resolve
+      resume = () => {
+        vi.setSystemTime(Date.now() + ms)
+        resolve()
+      }
       sleeps += 1
       for (const waiter of sleepWaiters.splice(0)) waiter()
     })
@@ -466,6 +474,11 @@ export async function until(read: () => boolean, what: string, bound = 200): Pro
     await new Promise<void>(resolve => setImmediate(resolve))
   }
   throw new Error(`timed out waiting for ${what}`)
+}
+
+/** Seconds from `from` at which the fake API answered a read of `secret`. */
+export function readSeconds(secret: string, from: number): number[] {
+  return state.readLog.filter(read => read.secret === secret).map(read => (read.at - from) / 1000)
 }
 
 /** A promise the test releases by hand. */

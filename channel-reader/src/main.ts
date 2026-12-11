@@ -839,6 +839,10 @@ export class ChannelReader {
   private channels: CommunicationChannelCRD[] = []
   private running: boolean = false
   private needsRestart: boolean = false
+  /** The polling loop does not run `restart` before this time (Date.now()). */
+  private restartNotBefore: number = 0
+  /** Delay of the last retry scheduled for denied channels; 0 when the next one is the first. */
+  private deniedRetryDelayMs: number = 0
   /**
    * True when the last adapter swap of `restart` completed. `restart` sets it
    * false immediately before tearing the adapters down and true once
@@ -961,6 +965,8 @@ export class ChannelReader {
       this.watcher.onChange(channels => {
         console.log(`[Main] CommunicationChannel CRDs changed, scheduling restart...`)
         this.needsRestart = true
+        this.restartNotBefore = 0
+        this.deniedRetryDelayMs = 0
       })
     }
 
@@ -4006,13 +4012,29 @@ export class ChannelReader {
   }
 
   /**
+   * Schedule the next pass while a channel is denied. HCC may grant a Secret
+   * after the channel event reached the reader, and no further event follows.
+   * The delay doubles from one poll interval up to CHANNEL_RESYNC_INTERVAL_MS;
+   * a channel event starts it over.
+   */
+  private scheduleDeniedRetry(): void {
+    this.needsRestart = true
+    this.deniedRetryDelayMs = Math.min(
+      Math.max(2 * this.deniedRetryDelayMs, config.pollIntervalSeconds * 1000),
+      CHANNEL_RESYNC_INTERVAL_MS
+    )
+    this.restartNotBefore = Date.now() + this.deniedRetryDelayMs
+  }
+
+  /**
    * Restart the reader with new channel configurations (production mode only).
    *
    * Credentials are prepared before any adapter is touched. A channel whose
    * credentials are denied is left out of the set. The adapters are swapped only
    * when the effective set differs from the running one or the last swap did
    * not complete. When no credentialed channel can be read, the running set is
-   * kept unless a running channel left the view or changed its spec. Any
+   * kept unless a running channel left the view or changed its spec. A pass
+   * that leaves a channel denied is retried by `scheduleDeniedRetry`; any other
    * failure keeps `needsRestart` set so the next cycle retries.
    */
   async restart(): Promise<void> {
@@ -4054,11 +4076,11 @@ export class ChannelReader {
         this.adapterSwapComplete = true
       }
 
-      // A denied channel is retried every cycle until its Secret is granted.
-      if (prepared.denied.length > 0) this.needsRestart = true
+      if (prepared.denied.length > 0) this.scheduleDeniedRetry()
       console.log('[Main] Restart complete')
     } catch (err) {
-      this.needsRestart = true
+      if (err instanceof NoReadableChannelCredentialsError) this.scheduleDeniedRetry()
+      else this.needsRestart = true
       throw err
     }
   }
@@ -4126,7 +4148,7 @@ export class ChannelReader {
     this.running = true
     this.lastChannelResyncAt = Date.now()
 
-    // A channel whose credentials are denied is left out and retried every cycle.
+    // A channel whose credentials are denied is left out and retried later.
     // When no credentialed channel can be read, or a Secret read fails for
     // another reason, start fails and the process exits.
     const prepared = await this.prepareCredentials(view)
@@ -4135,13 +4157,13 @@ export class ChannelReader {
     }
     this.channels = prepared.effective
     await this.initializeAdapters(prepared.resolved)
-    if (prepared.denied.length > 0) this.needsRestart = true
+    if (prepared.denied.length > 0) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 
     // Polling loop
     while (this.running) {
-      // Check if we need to restart due to CRD changes (production mode only)
-      if (!config.devMode && this.needsRestart) {
+      // Check if we need to restart due to CRD changes or a due retry (production mode only)
+      if (!config.devMode && this.needsRestart && Date.now() >= this.restartNotBefore) {
         try {
           await this.restart()
         } catch (err) {

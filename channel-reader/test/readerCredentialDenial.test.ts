@@ -20,6 +20,7 @@ import {
   makeRpc,
   ownSecret,
   readNamespacedSecret,
+  readSeconds,
   resetState,
   secretReads,
   state,
@@ -99,6 +100,14 @@ function changeLogs(): number {
   ).length
 }
 
+/** JSON log lines `reader_restart_failed` written to console.error. */
+function restartFailures(): Array<Record<string, unknown>> {
+  return errorSpy.mock.calls
+    .map(([line]: unknown[]) => String(line))
+    .filter((line: string) => line.includes('"reader_restart_failed"'))
+    .map((line: string) => JSON.parse(line) as Record<string, unknown>)
+}
+
 function drainSpy(reader: ChannelReader) {
   return vi.spyOn(
     reader as unknown as { drainConversationQueuesWithTimeout: (ms: number) => Promise<unknown> },
@@ -151,7 +160,7 @@ describe('reader credential denial', () => {
     const reader = newReader()
     const loop = loopDriver(reader)
 
-    // The start pass plus the first loop iteration.
+    // The start pass plus the first loop iteration, which is too early for a retry.
     await loop.start()
     expect(channelNames(reader)).toEqual(['c1'])
     expect(internals(reader).needsRestart).toBe(true)
@@ -165,9 +174,9 @@ describe('reader credential denial', () => {
     expect(disconnectCalls()).toBe(0)
     expect(channelNames(reader)).toEqual(['c1'])
     expect(internals(reader).needsRestart).toBe(true)
-    // Witness: the denied Secret is read again on every pass.
-    expect(secretReads(S2)).toBe(3)
-    expect(loop.outcomes).toEqual([{ ok: true }, { ok: true }])
+    // Witness: the second iteration retried the denied Secret.
+    expect(secretReads(S2)).toBe(2)
+    expect(loop.outcomes).toEqual([{ ok: true }])
     await loop.end()
   })
 
@@ -182,14 +191,14 @@ describe('reader credential denial', () => {
     const c1Adapter = telegramAdapterOf(reader, 'c1')!
     const fetchesBefore = c1Adapter.fetchMessages.mock.calls.length
 
+    const from = Date.now()
     fireWatch([c1, c2])
-    await loop.cycle()
-    await loop.cycle()
-    await loop.cycle()
-    expect(c1Adapter.fetchMessages.mock.calls.length - fetchesBefore).toBe(3)
+    for (let cycle = 0; cycle < 4; cycle += 1) await loop.cycle()
+    expect(c1Adapter.fetchMessages.mock.calls.length - fetchesBefore).toBe(4)
     expect(c1Adapter.disconnect).not.toHaveBeenCalled()
     expect(channelNames(reader)).toEqual(['c1'])
-    expect(secretReads(S2)).toBe(3)
+    // The event's pass on the first cycle, then retries after 2 s and 4 s.
+    expect(readSeconds(S2, from)).toEqual([2, 4, 8])
     await loop.end()
   })
 
@@ -330,7 +339,7 @@ describe('reader credential denial', () => {
     await loop.end()
   })
 
-  it('the cycle after the grant swaps to the full view', async () => {
+  it('the retry after the grant swaps to the full view', async () => {
     const c1 = telegramChannel('c1', S1)
     const c2 = telegramChannel('c2', S2)
     state.view = [c1, c2]
@@ -450,13 +459,14 @@ describe('reader credential denial', () => {
 
       const connects = connectCalls()
       const disconnects = disconnectCalls()
+      // Retries on the first and the third of these cycles.
       await loop.cycle()
       await loop.cycle()
       await loop.cycle()
       expect(connectCalls()).toBe(connects)
       expect(disconnectCalls()).toBe(disconnects)
       expect(internals(reader).needsRestart).toBe(true)
-      expect(secretReads(S2)).toBe(s2Before + 4)
+      expect(secretReads(S2)).toBe(s2Before + 3)
       await loop.end()
     }
   )
@@ -706,9 +716,12 @@ describe('reader credential denial', () => {
       expectDenialNamed(denialLogs(errorSpy).slice(denialsBefore), 'c2', S2)
 
       const connectsAfterSwap = connectCalls()
+      const passesAfterSwap = loop.outcomes.length
+      // Retries on the first and the third of these cycles.
       await loop.cycle()
       await loop.cycle()
-      const failures = loop.outcomes.slice(-2)
+      await loop.cycle()
+      const failures = loop.outcomes.slice(passesAfterSwap)
       expect(failures).toHaveLength(2)
       for (const outcome of failures) {
         expect(outcome.ok).toBe(false)
@@ -722,12 +735,13 @@ describe('reader credential denial', () => {
       expect(channelNames(reader)).toEqual([])
 
       state.secrets.set(S2, 'granted')
-      await loop.cycle()
+      // The next retry comes 8 s after the last one.
+      for (let cycle = 0; cycle < 4; cycle += 1) await loop.cycle()
       expect(channelNames(reader)).toEqual(['c2'])
       expect(internals(reader).needsRestart).toBe(false)
       expect(telegramAdapterOf(reader, 'c2')?.connect).toHaveBeenCalledTimes(1)
 
-      // Witness: s2 was read on each of the four cycles; c1's Secret never again.
+      // Witness: c2's Secret was read on each of the four passes; c1's never again.
       expect(secretReads(S2)).toBe(s2ReadsBefore + 4)
       expect(secretReads(S1)).toBe(s1ReadsBefore)
       await loop.end()
@@ -810,11 +824,113 @@ describe('reader credential denial', () => {
 
     const connects = connectCalls()
     const disconnects = disconnectCalls()
+    // Retries on the first and the third of these cycles.
+    await loop.cycle()
     await loop.cycle()
     await loop.cycle()
     expect(connectCalls()).toBe(connects)
     expect(disconnectCalls()).toBe(disconnects)
     expect(secretReads(S1)).toBe(s1Before + 3)
+    await loop.end()
+  })
+
+  it('a denied Secret is read again after a delay that doubles up to 60 s', async () => {
+    const c1 = telegramChannel('c1', S1)
+    const c2 = telegramChannel('c2', S2)
+    state.view = [c1, c2]
+    state.secrets.set(S1, 'granted').set(S2, 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    const from = Date.now()
+    await loop.start()
+    const c1Adapter = telegramAdapterOf(reader, 'c1')!
+
+    for (let cycle = 1; cycle <= 70; cycle += 1) {
+      const fetches = c1Adapter.fetchMessages.mock.calls.length
+      await loop.cycle()
+      expect(c1Adapter.fetchMessages.mock.calls.length).toBe(fetches + 1)
+    }
+    expect(Date.now() - from).toBe(140_000)
+    expect(readSeconds(S2, from)).toEqual([0, 2, 6, 14, 30, 62, 122])
+    expect(denialLogs(errorSpy)).toHaveLength(7)
+    expect(telegramAdapterOf(reader, 'c1')).toBe(c1Adapter)
+    expect(connectCalls()).toBe(1)
+    await loop.end()
+  })
+
+  it('a channel event during the delay is applied on the next cycle and starts the delay over', async () => {
+    const c1 = telegramChannel('c1', S1)
+    const c2 = telegramChannel('c2', S2)
+    state.view = [c1, c2]
+    state.secrets.set(S1, 'granted').set(S2, 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    const from = Date.now()
+    await loop.start()
+    await loop.cycle()
+    expect(readSeconds(S2, from)).toEqual([0, 2])
+
+    // Without the event the next pass would run at 6 s.
+    const edited = withUserIds(c1, ['222'])
+    fireWatch([edited, c2])
+    await loop.cycle()
+    expect(internals(reader).channels).toEqual([edited])
+    expect(readSeconds(S2, from)).toEqual([0, 2, 4])
+
+    for (let cycle = 0; cycle < 3; cycle += 1) await loop.cycle()
+    expect(readSeconds(S2, from)).toEqual([0, 2, 4, 6, 10])
+    await loop.end()
+  })
+
+  it('a restart that can read no Secret is logged and retried with the same delays', async () => {
+    const c1 = telegramChannel('c1', S1)
+    state.view = [c1]
+    state.secrets.set(S1, 'granted')
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    const from = Date.now()
+    await loop.start()
+
+    state.secrets.set(S1, 403)
+    fireWatch([c1])
+    const failedAt: number[] = []
+    for (let cycle = 1; cycle <= 8; cycle += 1) {
+      const failures = restartFailures().length
+      await loop.cycle()
+      if (restartFailures().length > failures) failedAt.push((Date.now() - from) / 1000)
+    }
+    expect(failedAt).toEqual([2, 4, 8, 16])
+    expect(restartFailures()).toHaveLength(4)
+    for (const line of restartFailures()) {
+      expect(line).toMatchObject({ name: 'NoReadableChannelCredentialsError' })
+    }
+    expect(readSeconds(S1, from)).toEqual([0, 2, 4, 8, 16])
+    expect(channelNames(reader)).toEqual(['c1'])
+    await loop.end()
+  })
+
+  it.each([
+    ['alone', false],
+    ['after a denial in the same pass', true],
+  ])('a Secret read that fails with 500 is retried every cycle (%s)', async (_label, denial) => {
+    const c1 = telegramChannel('c1', S1)
+    const c2 = telegramChannel('c2', S2)
+    const c3 = telegramChannel('c3', S3)
+    state.view = [c1]
+    state.secrets.set(S1, 'granted').set(S2, 403).set(S3, 500)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+    const from = Date.now()
+    await loop.start()
+
+    fireWatch(denial ? [c1, c2, c3] : [c1, c3])
+    for (let cycle = 1; cycle <= 4; cycle += 1) {
+      await loop.cycle()
+      expect((loop.outcomes.at(-1) as { error: unknown }).error).toBe(state.errorsBySecret.get(S3))
+      expect(secretReads(S3)).toBe(cycle)
+    }
+    expect(readSeconds(S3, from)).toEqual([2, 4, 6, 8])
+    expect(readSeconds(S2, from)).toEqual(denial ? [2, 4, 6, 8] : [])
     await loop.end()
   })
 
