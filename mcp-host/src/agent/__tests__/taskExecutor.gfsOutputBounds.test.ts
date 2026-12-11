@@ -182,6 +182,7 @@ function makeScenario(options: {
     approvalConfigProvider: () => ({
       effective: deps.approvalConfig,
       hostSpec: deps.approvalConfig,
+      hostLoaded: true,
     }),
     config: {
       maxTaskDuration: 300_000,
@@ -420,7 +421,7 @@ it('rehydrates a waiting GFS shell approval into a fresh executor', async () => 
       redactToolError: (_tool, text) => text,
       redactTitle: text => text,
       // No Host approval config and no Host model, as main.ts reports them.
-      approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined }),
+      approvalSnapshot: () => ({ effective: undefined, hostSpec: undefined, hostLoaded: false }),
       sessionModel: () => ({ providerType: 'unknown', modelName: 'unknown' }),
     })
     const snapshot = await handlers.handleSessionMessages(

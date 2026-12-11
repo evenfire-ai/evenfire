@@ -209,7 +209,11 @@ function buildRuntime(real: Omit<Real, 'rt'>, dbPath: string): Runtime {
   })
   agent.setConversationStore(store)
   agent.setPendingTaskResults(pendingTaskResults)
-  agent.setApprovalConfig({ defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never)
+  agent.setApprovalConfig(
+    { defaultPolicy: 'allow_all', tools: { [GATED_TOOL]: true } } as never,
+    undefined,
+    false
+  )
 
   for (const method of ['persistSuspend', 'persistApprovalResolved'] as const) {
     const original = (store[method] as (...a: unknown[]) => Promise<unknown>).bind(store)

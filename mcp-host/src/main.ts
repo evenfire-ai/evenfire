@@ -65,7 +65,8 @@ import { SessionSearchService } from './core/sessionSearch'
 import { SpilloverStorage } from './core/spillover'
 import { FsSpilloverResolver } from './core/spillover/fsResolver'
 import { isInternalGeneratedArtifactAttachment } from './core/tools/generatedArtifactAttachments'
-import { NativeToolRegistry } from './core/tools/nativeToolRegistry'
+import { probeGitRead } from './core/tools/gitRead/probe'
+import { knownNativeToolNames as knownNativeToolNamesFor } from './core/tools/nativeToolRegistry'
 import { WorkflowResultTool } from './core/tools/workflow'
 import type { Attachment } from './core/types'
 import { ConversationState } from './core/types'
@@ -339,9 +340,10 @@ let governedRunReporter: GovernedRunReporter | null = null
 // "unknown" by validateApprovalConfig if an operator overrides them here. v1
 // scope (http_request and the other always-on tools) is unaffected. Widen this
 // snapshot if/when overrides are extended past the always-registered set.
-const knownNativeToolNames: Set<string> = new Set(
-  new NativeToolRegistry(config.nativeTool, '').listDefinitions().map(d => d.name)
-)
+// git_read: one synchronous git probe at startup (at most 3 s), memoised, so
+// the tool list never changes between tasks.
+config.nativeTool.gitRead = probeGitRead()
+const knownNativeToolNames: Set<string> = knownNativeToolNamesFor(config.nativeTool)
 
 /**
  * Stores final responses or intermediate approval notifications for tasks
@@ -1000,7 +1002,7 @@ function publishApproval(host: HostCRD): void {
   if (!agent) return
   const effective = host.spec.approval || config.approvalConfig
   const hostSpec = config.devMode ? config.approvalConfig : host.spec.approval
-  agent.setApprovalConfig(effective, hostSpec)
+  agent.setApprovalConfig(effective, hostSpec, true)
   validateApprovalConfig(effective, knownNativeToolNames, config.nativeTool.httpAllowlist)
 }
 
@@ -2017,7 +2019,15 @@ async function initializeAgent(): Promise<void> {
   const approvalCfg = currentHost?.spec.approval || config.approvalConfig
   if (currentHost) publishApproval(currentHost)
   else {
-    agent.setApprovalConfig(approvalCfg, config.devMode ? config.approvalConfig : undefined)
+    // Defensive default with no production producer: both boot paths
+    // (startDevMode, startProductionMode) set `currentHost` before
+    // `initializeAgent()`. Outside dev mode `hostLoaded` is false here, so the
+    // ceiling would read manual until the first Host event.
+    agent.setApprovalConfig(
+      approvalCfg,
+      config.devMode ? config.approvalConfig : undefined,
+      config.devMode
+    )
     validateApprovalConfig(approvalCfg, knownNativeToolNames, config.nativeTool.httpAllowlist)
   }
 

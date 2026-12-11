@@ -378,6 +378,92 @@ describe('evaluateDerivedFileReads (file_read rules over another tool’s reads)
     expect(decisionOf(rules, { paths: ['c:'], subtrees: true })).toBe('deny')
   })
 
+  // Issue #1703: a rule counted for a directory or the whole workspace must be
+  // able to match `file_read {path}` for some file there.
+  const denyReadsWith = (id: string, predicate: Record<string, unknown>): GuardrailRule[] => [
+    allowNative,
+    {
+      id,
+      action: 'deny',
+      match: {
+        tool: { provenance: 'native', name: 'file_read' },
+        arguments: [predicate as never],
+      },
+    },
+  ]
+
+  it('a url rule on the path applies to a subtree only when its files can parse as URLs', () => {
+    const rules = denyReadsWith('deny-http', {
+      type: 'url',
+      pointer: '/path',
+      op: 'scheme_in',
+      value: ['http'],
+    })
+    // No file under README.md or pub parses as a URL: file_read allows each.
+    expect(decisionOf(rules, { paths: ['README.md/a'] })).toBe('allow')
+    expect(decisionOf(rules, { paths: ['README.md'], subtrees: true })).toBe('allow')
+    expect(decisionOf(rules, { paths: ['pub'], subtrees: true })).toBe('allow')
+    // A directory whose first segment is a scheme holds files that parse as URLs.
+    expect(decisionOf(rules, { paths: ['http:/a'] })).toBe('deny')
+    expect(decisionOf(rules, { paths: ['http:'] })).toBe('allow')
+    expect(decisionOf(rules, { paths: ['http:'], subtrees: true })).toBe('deny')
+    expect(decisionOf(rules, { paths: ['./http:'], subtrees: true })).toBe('deny')
+  })
+
+  it('a rule on the whole arguments applies to a subtree only through a path it names', () => {
+    // `{path}` is an object: these shapes never match any file_read call.
+    const neverMatching: Array<[string, Record<string, unknown>]> = [
+      ['deny-contains', { type: 'json', pointer: '', op: 'contains', value: 'secret' }],
+      ['deny-path', { type: 'path', pointer: '', op: 'under', value: 'pub' }],
+      ['deny-url', { type: 'url', pointer: '', op: 'scheme_in', value: ['http'] }],
+      ['deny-command', { type: 'command', pointer: '', op: 'executable_is', value: 'cat' }],
+    ]
+    for (const [id, predicate] of neverMatching) {
+      const rules = denyReadsWith(id, predicate)
+      expect(decisionOf(rules, { paths: ['pub/secret/a'] }), id).toBe('allow')
+      expect(decisionOf(rules, { paths: ['pub'], subtrees: true }), id).toBe('allow')
+      expect(decisionOf(rules, { paths: ['.'], wholeWorkspace: true }), id).toBe('allow')
+      expect(decisionOf(rules, { paths: [], wholeWorkspace: true }), id).toBe('allow')
+    }
+    // A rule that names a file inside still applies (review R3-F1).
+    const named = denyReadsWith('deny-named', {
+      type: 'json',
+      pointer: '',
+      op: 'equals',
+      value: { path: 'pub/secret/a' },
+    })
+    expect(decisionOf(named, { paths: ['pub'], subtrees: true })).toBe('deny')
+    expect(decisionOf(named, { paths: [], wholeWorkspace: true })).toBe('deny')
+  })
+
+  it('a whole-workspace read skips path predicates that never match a path string', () => {
+    const neverMatching: Array<[string, Record<string, unknown>]> = [
+      ['deny-command', { type: 'command', pointer: '/path', op: 'executable_is', value: 'cat' }],
+      ['deny-json-number', { type: 'json', pointer: '/path', op: 'equals', value: 7 }],
+      ['deny-json-one-of', { type: 'json', pointer: '/path', op: 'one_of', value: [7, null] }],
+      ['deny-json-contains', { type: 'json', pointer: '/path', op: 'contains', value: 7 }],
+    ]
+    for (const [id, predicate] of neverMatching) {
+      const rules = denyReadsWith(id, predicate)
+      expect(decisionOf(rules, { paths: ['pub/a'] }), id).toBe('allow')
+      expect(decisionOf(rules, { paths: ['.'], wholeWorkspace: true }), id).toBe('allow')
+      expect(decisionOf(rules, { paths: ['pub'], subtrees: true }), id).toBe('allow')
+    }
+    // Predicates that can match some path still apply to the whole workspace.
+    const canMatch: Array<[string, Record<string, unknown>]> = [
+      ['deny-under', { type: 'path', pointer: '/path', op: 'under', value: 'secrets' }],
+      ['deny-json-contains', { type: 'json', pointer: '/path', op: 'contains', value: 'secret' }],
+      // A workspace directory named `http:` holds files that parse as URLs.
+      ['deny-http', { type: 'url', pointer: '/path', op: 'scheme_in', value: ['http'] }],
+    ]
+    for (const [id, predicate] of canMatch) {
+      expect(
+        decisionOf(denyReadsWith(id, predicate), { paths: ['.'], wholeWorkspace: true }),
+        id
+      ).toBe('deny')
+    }
+  })
+
   it('rules for other tools never contribute', () => {
     const rules: GuardrailRule[] = [
       allowNative,

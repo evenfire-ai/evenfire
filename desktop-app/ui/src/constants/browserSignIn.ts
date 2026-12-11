@@ -7,7 +7,7 @@ import type { DesktopLoginRefusalReason } from '../../../src/browserSignInModel'
 export const BROWSER_SIGN_IN_COPY = Object.freeze({
   loadingMethods: 'Loading sign-in options…',
   continueWith: (label: string) => `Continue with ${label}`,
-  passwordHeading: 'Sign in with a password',
+  passwordOption: 'Sign in with a password',
   waiting: 'Finish signing in in your browser',
   cancel: 'Cancel',
   redeeming: 'Finishing sign-in…',

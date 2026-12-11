@@ -5,11 +5,14 @@ import { effectiveApprovalMode } from '../approval/approvalMode'
 import type { ApprovalMode } from '../approval/approvalMode'
 import { type ModeDecision, decideApproval } from '../approval/decideApproval'
 import type { GateCause } from '../approval/gateCause'
+import { GIT_REDIRECT_TEXT, matchTypedGitRead } from '../approval/gitRedirect'
 import { approvalLogId, syncEffectiveMode } from '../approval/grantMemory'
+import { nativeApprovalCause } from '../approval/nativeApprovalCause'
 import { shellCardDescriptor } from '../approval/shellCard'
 import type { ShellVerdict } from '../approval/shellClassifier'
 import { isDenied } from '../conversation/denialPolicy'
 import { oneShotMatches } from '../extensions/approvalMatch'
+import { STATELESS_CRON_GATED_ACTIONS } from '../extensions/mcpApprovalGateController'
 import {
   type ToolGuardrailDecision,
   type ToolIdentity,
@@ -19,15 +22,28 @@ import {
   resolveToolIdentityFromRegistry,
 } from '../guardrails'
 import type { RequestImageUsage } from '../interfaces'
+import { gitReadReturnsContent } from '../tools/gitRead/definition'
 import type { PendingApproval, ToolCall, ToolResult, ValidationResult } from '../types'
 import type { LoopConfig } from './loopConfig'
 import { nonObjectArgumentsRefusal } from './toolArguments'
 import { executeSingleTool } from './toolUseLoopSingleTool'
 
 const CANCELLED_TEXT = 'Not executed: the task was cancelled.'
+const GIT_READ = 'git_read'
+const STATELESS_SCHEDULE_DENIED_TEXT =
+  'Blocked: "cron_manage" cannot create or enable a scheduled task on a stateless agent from this channel.'
+
+/** The guardrail `ask` a gate came from. Its metric is recorded once the outcome is known. */
+type GuardrailAsk = { source: string; reasonCode: string }
+
+type AdmissionGate =
+  | 'proceed'
+  | 'skip'
+  | { type: 'suspend'; approval: PendingApproval; cause?: GateCause; guardrail?: GuardrailAsk }
 
 export type ToolCallAdmission =
-  | { kind: 'result'; toolResult: ToolResult; stopBatch?: boolean }
+  /** `report`: emit tool start and complete progress for this result (the git redirect). */
+  | { kind: 'result'; toolResult: ToolResult; stopBatch?: boolean; report?: true }
   | { kind: 'suspend'; approval: PendingApproval; cause?: GateCause }
   | { kind: 'execute'; call: ToolCall; toolIdentity?: ToolIdentity; cause?: GateCause }
 
@@ -107,7 +123,7 @@ export async function admitToolCall(
   }
 
   let toolIdentity: ToolIdentity | undefined
-  let gate: 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause }
+  let gate: AdmissionGate
   if (config.guardrails) {
     toolIdentity = resolveToolIdentityFromRegistry(call.name, config.toolRegistry, call.arguments)
     const key = `${toolIdentity.provenance}:${toolIdentity.server ?? ''}:${toolIdentity.name}:${JSON.stringify(call.arguments)}`
@@ -197,10 +213,10 @@ export async function admitToolCall(
           },
         }
       } else {
-        recordDecision('tool', 'ask', decision.source, 'ask', decision.reasonCode, mode)
         gate = {
           ...guardrailSuspension(call, config, decision, denied),
           cause: 'guardrail_ask',
+          guardrail: { source: decision.source, reasonCode: decision.reasonCode },
         }
       }
     } else {
@@ -221,6 +237,17 @@ export async function admitToolCall(
   if (!config.approvalMode) {
     if (gate === 'skip') return skipped(call)
     if (typeof gate === 'object' && gate.type === 'suspend') {
+      if (gate.guardrail) {
+        const { source, reasonCode } = gate.guardrail
+        recordDecision(
+          'tool',
+          'ask',
+          source,
+          'ask',
+          reasonCode,
+          config.executionMode ?? 'interactive'
+        )
+      }
       return {
         kind: 'suspend',
         approval: gate.approval,
@@ -234,9 +261,9 @@ export async function admitToolCall(
 
 /**
  * Applies the Host's `file_read` rules (rules only; hooks are not called) to
- * the files a native tool call declares with `Tool.fileReads`. Today only
- * `json_transform {file}` declares reads; a tool that reads files without
- * declaring them is not covered. Only a strictly stricter result replaces the
+ * the files a native tool call declares with `Tool.fileReads`. Today
+ * `json_transform {file}` and `git_read` declare reads; a tool that reads
+ * files without declaring them is not covered. Only a strictly stricter result replaces the
  * call's own decision, marked `fromFileReads`; the deny and ask branches then
  * act on it as usual.
  */
@@ -302,7 +329,7 @@ function noteEffectiveMode(config: LoopConfig): ApprovalMode | undefined {
       {
         event: 'L2',
         session: approvalLogId(config.conversation.id),
-        storedMode: stored,
+        requestedMode: stored,
         previousEffectiveMode: synced.previous,
         effectiveApprovalMode: effective,
       },
@@ -339,10 +366,17 @@ function readDecision(
   const mode = noteEffectiveMode(config) ?? 'manual'
   const inputs = config.approvalMode!
   const command = typeof call.arguments.command === 'string' ? call.arguments.command : undefined
+  // The action as the stateless cron gate reads it.
+  const action = typeof call.arguments.action === 'string' ? call.arguments.action : ''
   return decideApproval({
     mode,
+    channelType: inputs.channelType(),
     toolName: call.name,
     cause,
+    statelessCronSchedule:
+      inputs.statelessLifecycle() &&
+      call.name === 'cron_manage' &&
+      STATELESS_CRON_GATED_ACTIONS.has(action),
     grants: {
       task: config.conversation.task_approved_tools ?? new Set<string>(),
       always: config.conversation.auto_approved_tools ?? new Set<string>(),
@@ -352,6 +386,7 @@ function readDecision(
       },
     },
     ...(command !== undefined ? { command } : {}),
+    ...(call.name === GIT_READ ? { contentRead: gitReadReturnsContent(call.arguments) } : {}),
     classifierAvailable: inputs.classifierAvailable(call.arguments),
     ...(verdict ? { verdict } : {}),
   })
@@ -363,9 +398,11 @@ function materialize(
   config: LoopConfig,
   cause: GateCause | undefined,
   approval: PendingApproval | undefined,
-  toolIdentity: ToolIdentity | undefined
+  toolIdentity: ToolIdentity | undefined,
+  guardrail: GuardrailAsk | undefined
 ): ToolCallAdmission {
   if (decision.kind === 'stop' || decision.kind === 'classify') return stopAdmission(call)
+  if (decision.kind === 'deny') return deniedAdmission(decision.cell, call, guardrail)
   if (decision.kind === 'run') {
     if (decision.cell === 'X1') {
       logger.info(
@@ -408,16 +445,59 @@ function materialize(
   return { kind: 'suspend', approval: card, ...(cause !== undefined ? { cause } : {}) }
 }
 
+/**
+ * A call Telegram, Slack or Teams in allow_all cannot ask about: a tool result,
+ * not a card, and the batch goes on. Neither text carries an argument value.
+ */
+function deniedAdmission(
+  cell: 'X3' | 'X4',
+  call: ToolCall,
+  guardrail: GuardrailAsk | undefined
+): ToolCallAdmission {
+  let content = STATELESS_SCHEDULE_DENIED_TEXT
+  if (cell === 'X3') {
+    // decideApproval returns X3 only for cause guardrail_ask, which only the
+    // guardrail ask arm of admitToolCall produces, with its decision attached.
+    if (!guardrail) throw new Error('X3 deny without the guardrail decision it refuses')
+    content =
+      `Blocked by guardrail policy (${guardrail.reasonCode}): "${call.name}" needs an ` +
+      'approval and this channel has no approval step.'
+  }
+  return {
+    kind: 'result',
+    toolResult: { tool_call_id: call.id, name: call.name, content, is_error: true },
+  }
+}
+
 async function applyApprovalMode(
   call: ToolCall,
   config: LoopConfig,
-  gate: 'proceed' | 'skip' | { type: 'suspend'; approval: PendingApproval; cause?: GateCause },
+  gate: AdmissionGate,
   toolIdentity: ToolIdentity | undefined
 ): Promise<ToolCallAdmission> {
   if (gate === 'skip') return skipped(call)
   let cause: GateCause | undefined = gate === 'proceed' ? 'none' : gate.cause
   let approval = gate === 'proceed' ? undefined : gate.approval
+  const guardrail = gate === 'proceed' ? undefined : gate.guardrail
   let decision = readDecision(config, call, cause)
+  if (guardrail) {
+    // The guardrail ask is recorded once, with the outcome the mode decided.
+    const executionMode = config.executionMode ?? 'interactive'
+    if (decision.kind === 'deny') {
+      recordDecision(
+        'tool',
+        'deny',
+        guardrail.source,
+        'denied',
+        'approval_unavailable',
+        executionMode
+      )
+    } else {
+      recordDecision('tool', 'ask', guardrail.source, 'ask', guardrail.reasonCode, executionMode)
+    }
+  }
+  const redirected = typedGitRedirect(config, call, decision)
+  if (redirected) return redirected
   if (decision.kind === 'classify') {
     const verdict = await config.approvalMode!.classify(call, approval?.description ?? '')
     if (verdict === 'CANCELLED') return stopAdmission(call)
@@ -432,7 +512,88 @@ async function applyApprovalMode(
     }
     decision = readDecision(config, call, cause, verdict)
   }
-  return materialize(decision, call, config, cause, approval, toolIdentity)
+  return materialize(decision, call, config, cause, approval, toolIdentity, guardrail)
+}
+
+/**
+ * True when `git_read` would run with no card in auto for any arguments:
+ * registered for this task, no tool-lane guardrails (its verdict would depend
+ * on arguments the redirect does not have), not denied, and its CRD cause
+ * (`approvalAlso` included) gives a run cell.
+ */
+function gitReadCardFree(config: LoopConfig): boolean {
+  const tool = config.toolRegistry.get(GIT_READ)
+  if (!tool) return false
+  if (config.guardrails !== undefined) return false
+  if (isDenied(config.conversation, GIT_READ)) return false
+  const approvalTools = config.approvalMode?.approvalTools
+  if (!approvalTools) return false
+  const decision = decideApproval({
+    mode: 'auto',
+    channelType: config.approvalMode?.channelType(),
+    toolName: GIT_READ,
+    cause: nativeApprovalCause(tool, GIT_READ, {}, approvalTools()),
+    // git_read is not cron_manage.
+    statelessCronSchedule: false,
+    grants: {
+      task: config.conversation.task_approved_tools ?? new Set<string>(),
+      always: config.conversation.auto_approved_tools ?? new Set<string>(),
+      autoShell: { wholeTool: false, commands: new Set<string>() },
+    },
+    // The redirect points only names-only commands to git_read.
+    contentRead: false,
+    classifierAvailable: false,
+  })
+  return decision.kind === 'run'
+}
+
+/**
+ * In auto, a typed read-only git shell command that would be classified or
+ * carded as A3 is answered with a fixed text that points to `git_read`, once
+ * per command text per task. A shell the user denied (A5) is never
+ * redirected: the redirect must not steer around a denial. Grants,
+ * admin-forced, live and guardrail causes, and every manual or allow-all cell
+ * keep today's path.
+ */
+function typedGitRedirect(
+  config: LoopConfig,
+  call: ToolCall,
+  decision: ModeDecision
+): ToolCallAdmission | undefined {
+  if (call.name !== 'shell_exec') return undefined
+  const command = call.arguments.command
+  if (typeof command !== 'string') return undefined
+  const eligible =
+    decision.cell === 'A3' && (decision.kind === 'classify' || decision.kind === 'card')
+  if (!eligible) return undefined
+  // Only names-only commands git_read can run: it cards content reads in
+  // auto too, and a pointer for a flag it lacks only costs a turn.
+  const typed = matchTypedGitRead(command)
+  if (typed === null || typed.content || !typed.expressible) return undefined
+  // A directory git_read cannot take (outside the workspace, or rewritten by
+  // the shell) would only cost a turn.
+  if (typed.directory === null) return undefined
+  const conversation = config.conversation
+  // Whitespace variants are the same command: re-sending one is the escape.
+  const key = command.trim().split(/\s+/).join(' ')
+  if (conversation.task_git_redirected?.has(key) === true) return undefined
+  if (!gitReadCardFree(config)) return undefined
+  ;(conversation.task_git_redirected ??= new Set()).add(key)
+  conversation.git_redirect_pending = true
+  logger.info(
+    { event: 'git_redirect', session: approvalLogId(conversation.id) },
+    'Typed git command redirected to git_read'
+  )
+  return {
+    kind: 'result',
+    report: true,
+    toolResult: {
+      tool_call_id: call.id,
+      name: call.name,
+      content: GIT_REDIRECT_TEXT,
+      is_error: false,
+    },
+  }
 }
 
 /**

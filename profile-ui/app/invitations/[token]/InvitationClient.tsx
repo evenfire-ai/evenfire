@@ -10,6 +10,7 @@ import {
   useState,
 } from 'react'
 import { Button } from '@components/Button'
+import { OidcButtonContent } from '@components/OidcButtonContent'
 import { PROFILE_ROUTES } from '@constants/routes'
 import {
   AuthExpiredError,
@@ -474,6 +475,15 @@ export function InvitationClient({
           </div>
         ) : null}
 
+        {oidcMethod && providerSignInOffered ? (
+          <form method="post" action={PROFILE_ROUTES.oidcStart}>
+            <input type="hidden" name="invitationToken" value={invitationToken} />
+            <Button type="submit" className="cu-btn--block cu-oidc-button">
+              <OidcButtonContent label={oidcMethod.label} />
+            </Button>
+          </form>
+        ) : null}
+
         {panelMode === 'link-error' ? (
           <InvitationActionPanel mode="link-error" loginHref={profileLoginHref} />
         ) : panelMode === 'password-updated' ? (
@@ -524,17 +534,9 @@ export function InvitationClient({
             busy={busy}
             submitting={submitting}
             onAcceptAction={handleAcceptAction}
+            oidcAvailable={Boolean(oidcMethod && providerSignInOffered)}
           />
         )}
-
-        {oidcMethod && providerSignInOffered ? (
-          <form method="post" action={PROFILE_ROUTES.oidcStart}>
-            <input type="hidden" name="invitationToken" value={invitationToken} />
-            <Button type="submit" variant="secondary" className="cu-btn--block">
-              Continue with {oidcMethod.label}
-            </Button>
-          </form>
-        ) : null}
       </section>
     </main>
   )

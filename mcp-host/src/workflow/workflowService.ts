@@ -1111,12 +1111,13 @@ export class WorkflowService {
       // only caps a single Retry-After.
       if (requestedGfsToolNames.size > 0 && gfsScopes.size > 0 && hasGfsRuntimeAccess(gfsEnv)) {
         const gfsClient = createGfscClient(gfsEnv, { maxRetryWaitMs: timeoutMs })
+        const webLinks = { webLinkBase: config.profileUiBaseUrl }
         const scopedGfsTools = [
           // A workflow step has no incoming message, so no file reference pins a version.
           ...(gfsScopes.has('gfs.read')
-            ? buildGfsReadTools(gfsClient, { referencedFiles: new Map() })
+            ? buildGfsReadTools(gfsClient, { referencedFiles: new Map(), ...webLinks })
             : []),
-          ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient) : []),
+          ...(gfsScopes.has('gfs.write') ? buildGfsWriteTools(gfsClient, webLinks) : []),
         ].filter(tool => requestedGfsToolNames.has(tool.name))
         internalTools.push(...scopedGfsTools)
       }

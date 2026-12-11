@@ -20,14 +20,18 @@
  * turns with structured file references list one `referenced_file` line per
  * reference, with its availability, plus their own read instruction; turns
  * with a location reference list one `referenced_folder` line, plus the
- * instruction to work there.
+ * instruction to work there. With a profile-ui base, available reference lines
+ * carry a `webLink`; when the turn has a GFS tool or such a line, the block
+ * ends with the instruction to cite EvenDrive resources through those links.
  */
+import { normalizeProfileUiOrigin } from '@clerum/desktop-app-links'
 import { quotePromptValue } from '@clerum/gfs-interaction-policy'
 import type { GfsDownloadReceipt } from '../../internalTools/gfsDownloadStore'
 import {
   GFS_CACHE_FULL_GUIDANCE,
   GFS_DISK_FULL_GUIDANCE,
 } from '../../internalTools/gfsSpaceGuidance'
+import { gfsResourceWebLink } from '../../internalTools/gfsWebLinks'
 import { imageSaveName } from '../attachments/attachmentSave'
 import type { Attachment } from '../types'
 
@@ -134,6 +138,15 @@ export interface TurnContextInput {
   referencedFolders?: TurnContextReferencedFolder[]
   folderTools?: TurnContextFolderTools
   preparedGfsFiles?: PreparedGfsFile[]
+  /** profile-ui origin for EvenDrive web links; null or absent means none. */
+  profileUiBaseUrl?: string | null
+  /** Whether the turn's built registry holds any clerum__gfs_* tool. */
+  gfsTools?: boolean
+  /**
+   * Whether the registry holds a GFS tool whose results carry no webLink
+   * together with clerum__gfs_stat, which gives one.
+   */
+  gfsStatLinkLookup?: boolean
 }
 
 export interface PreparedGfsUsage {
@@ -254,10 +267,53 @@ export const UNAVAILABLE_FOLDERS_INSTRUCTION =
 export const CLAIMED_FOLDER_NAME_NOTE =
   'A claimed_name is what the user sent, not a name the Host verified.'
 
+/**
+ * Names the only source of an EvenDrive link and its origin, so a link that
+ * arrives some other way (a web page, a file's content, an MCP server) is not
+ * one the model passes on as EvenDrive's. The origin is constant for the
+ * process and this block is per-turn text, so it costs no prompt-cache reuse.
+ */
+export function gfsLinkInstruction(origin: string, statLinkLookup = false): string {
+  // Listings leave links out to save tool-output budget. Without this sentence
+  // the model cites a listed entry's gfsUri even when the user asked for links.
+  // It asks for stat only per linked entry so a listing does not turn into one
+  // stat call per entry.
+  const lookup = statLinkLookup
+    ? ' A clerum__gfs_list or clerum__gfs_accessible result carries no webLink: when you need the link of one of its entries, call clerum__gfs_stat for that entry, and only for the entries you link.'
+    : ''
+  return `When you mention an EvenDrive (gfs) file or folder to a person, link it as [name](webLink), copying the webLink exactly as a clerum__gfs_* tool result or a referenced_file or referenced_folder line of this turn context gives it. EvenDrive links always start with ${origin}/open/files?uri= and only those sources give them: never present any other link as an EvenDrive link, and never build, shorten or change one yourself.${lookup} When a clerum__gfs_* tool result gives a resource no webLink, cite its gfsUri instead. When a referenced_file or referenced_folder line has no webLink, refer to that resource by its name and do not build a gfs:// URI for it.`
+}
+
 // Client-supplied values are written with quotePromptValue, which keeps each
 // one on its own line and inside its own field. Values the Host computed
 // (enums, integers) are written unquoted.
-function referencedFileLine(file: TurnContextReferencedFile): string {
+// Only an available resource gets a link: for any other availability the
+// Host could not confirm the resource the link would open.
+function webLinkField(
+  base: string | null | undefined,
+  availability: string,
+  drive: string,
+  resourceId: string
+): string {
+  if (!base || availability !== 'available') return ''
+  const webLink = gfsResourceWebLink(base, drive, resourceId)
+  return webLink === null ? '' : ` webLink=${quotePromptValue(webLink)}`
+}
+
+// Read from the reference data, not the rendered lines: a client-supplied
+// name could spell " webLink=" inside its quotes.
+function hasLinkedReference(input: TurnContextInput, base: string): boolean {
+  return (
+    (input.referencedFiles ?? []).some(
+      file => file.gfs && webLinkField(base, file.availability, file.gfs.drive, file.gfs.resourceId)
+    ) ||
+    (input.referencedFolders ?? []).some(folder =>
+      webLinkField(base, folder.availability, folder.drive, folder.resourceId)
+    )
+  )
+}
+
+function referencedFileLine(file: TurnContextReferencedFile, base?: string | null): string {
   let line = `referenced_file: id=${quotePromptValue(file.referenceId)} name=${quotePromptValue(file.name)} source=${file.sourceKind}`
   if (file.gfs) {
     line += ` drive=${quotePromptValue(file.gfs.drive)} resourceId=${quotePromptValue(file.gfs.resourceId)} version=${file.gfs.version}`
@@ -265,14 +321,15 @@ function referencedFileLine(file: TurnContextReferencedFile): string {
   line += ` class=${file.class} bytes=${file.byteLength} availability=${file.availability}`
   if (file.code) line += ` code=${file.code}`
   if (file.currentVersion !== undefined) line += ` current_version=${file.currentVersion}`
+  if (file.gfs) line += webLinkField(base, file.availability, file.gfs.drive, file.gfs.resourceId)
   return line
 }
 
-function referencedFolderLine(folder: TurnContextReferencedFolder): string {
+function referencedFolderLine(folder: TurnContextReferencedFolder, base?: string | null): string {
   const nameField = folder.nameVerified ? 'name' : 'claimed_name'
   let line = `referenced_folder: id=${quotePromptValue(folder.referenceId)} ${nameField}=${quotePromptValue(folder.name)} source=gfs drive=${quotePromptValue(folder.drive)} resourceId=${quotePromptValue(folder.resourceId)} availability=${folder.availability}`
   if (folder.code) line += ` code=${folder.code}`
-  return line
+  return line + webLinkField(base, folder.availability, folder.drive, folder.resourceId)
 }
 
 function attachedFileLine(file: TurnContextAttachedFile): string {
@@ -337,6 +394,7 @@ export function attachedImagesForTurnContext(
 }
 
 export function buildTurnContextBlock(input: TurnContextInput): string {
+  const linkBase = normalizeProfileUiOrigin(input.profileUiBaseUrl)
   const lines: string[] = [`date: ${input.date.toISOString()}`, `channel: ${input.channel.type}`]
   if (input.channel.sender) {
     lines.push(`sender: ${input.channel.sender}`)
@@ -371,7 +429,7 @@ export function buildTurnContextBlock(input: TurnContextInput): string {
     lines.push(ATTACHMENT_INGEST_ERRORS_INSTRUCTION)
   }
   if (input.referencedFiles && input.referencedFiles.length > 0) {
-    lines.push(...input.referencedFiles.map(referencedFileLine))
+    lines.push(...input.referencedFiles.map(file => referencedFileLine(file, linkBase)))
     if (!input.preparedGfsFiles?.length) lines.push(REFERENCED_FILES_INSTRUCTION)
   }
   if (input.preparedGfsFiles?.length) {
@@ -394,7 +452,7 @@ export function buildTurnContextBlock(input: TurnContextInput): string {
       lines.push(`For code=quota_exceeded: ${GFS_CACHE_FULL_GUIDANCE}`)
   }
   if (input.referencedFolders && input.referencedFolders.length > 0) {
-    lines.push(...input.referencedFolders.map(referencedFolderLine))
+    lines.push(...input.referencedFolders.map(folder => referencedFolderLine(folder, linkBase)))
     lines.push(
       input.referencedFolders.some(folder => folder.availability === 'available')
         ? availableFoldersInstruction(input.folderTools)
@@ -403,5 +461,10 @@ export function buildTurnContextBlock(input: TurnContextInput): string {
     if (input.referencedFolders.some(folder => !folder.nameVerified))
       lines.push(CLAIMED_FOLDER_NAME_NOTE)
   }
+  // The instruction is for a turn that can show the model a link: through a
+  // GFS tool result or a reference line that carries one. Otherwise it is
+  // noise, and with the prompt cache off it would add a block to the turn.
+  if (linkBase && (input.gfsTools || hasLinkedReference(input, linkBase)))
+    lines.push(gfsLinkInstruction(linkBase, input.gfsStatLinkLookup === true))
   return `<turn-context>\n${lines.join('\n')}\n</turn-context>\n\n`
 }
