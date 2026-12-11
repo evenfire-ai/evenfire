@@ -25,7 +25,7 @@
 //
 // Runs: SESSION_CATALOG_MODEL_RUNS (default 40), up to MAX_COMMANDS commands
 // each, about 30 s on a local PostgreSQL.
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
@@ -78,6 +78,20 @@ import {
 import { RebuildHarness } from './helpers/sessionCatalogRebuildHarness.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
+
+// The limiter's Postgres counter runs on its own pool, outside this suite's
+// database; here it lets every request through.
+vi.mock('../src/services/rateLimiterService.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/rateLimiterService.js')>()),
+  checkAndIncrement: vi.fn(async () => ({
+    allowed: true,
+    remaining: 99,
+    resetMs: Date.now() + 60_000,
+    windowStartMs: Date.now(),
+    count: 1,
+    backendAvailable: true,
+  })),
+}))
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip

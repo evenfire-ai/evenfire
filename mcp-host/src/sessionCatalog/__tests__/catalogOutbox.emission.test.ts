@@ -109,6 +109,10 @@ describe('session catalog emission (C2)', () => {
 
     expect(outboxCount(h.db)).toBe(0)
     expect(nextVersion(h.db)).toBe(1)
+    // Control: emission is on, an ordinary rpc chat on the same store does emit.
+    const chat = await openRpcSession(h, USER_A, 'chat-control')
+    expect(outboxRow(h.db, chat.conv.id)).toMatchObject({ kind: 'upsert', version: 1 })
+    expect(outboxCount(h.db)).toBe(1)
   })
 
   it('U-C2-persist_turn_boundary + update_session_state: a turn moves state, task and counters', async () => {
@@ -403,7 +407,7 @@ describe('session catalog emission (C2)', () => {
   })
 
   it('does not emit for approval mode, prompt hash or model selection writes', async () => {
-    const { conv } = await openRpcSession(h, USER_A, 'chat-quiet')
+    const { conv, key } = await openRpcSession(h, USER_A, 'chat-quiet')
     const versionBefore = nextVersion(h.db)
     await h.handle.store.persistApprovalMode(conv, 'auto')
     await h.handle.persistQueue.enqueueSync({
@@ -418,6 +422,11 @@ describe('session catalog emission (C2)', () => {
       model: 'gpt',
     })
     expect(nextVersion(h.db)).toBe(versionBefore)
+    // Control: an ordinary write on the same session does emit.
+    h.manager.setTitle(conv, 'control title')
+    await h.handle.persistQueue.drainSessionKey(key)
+    expect(outboxRow(h.db, conv.id)).toMatchObject({ version: versionBefore })
+    expect(nextVersion(h.db)).toBe(versionBefore + 1)
   })
 
   // An rpc session refuses the end (U-C2-end_obsolete_approval_session), so it
@@ -449,7 +458,9 @@ describe('session catalog emission (C2)', () => {
     await h.manager.startTurn(conv, 'x', 'task-1')
     await h.manager.suspendForApproval(conv, approvalFor('req-closed'))
     expect(await attemptEnd(h, { sessionId: conv.id })).toEqual(REFUSED)
-    const beforeSweep = outboxRow(h.db, conv.id)!
+    const beforeSweep = outboxRow(h.db, conv.id)
+    // Control: the session did emit, so an unchanged row below is not just an empty outbox.
+    expect(beforeSweep).toMatchObject({ kind: 'upsert' })
     const cutoffEpoch = Date.now() / 1000 + 365 * 24 * 3600
 
     for (let pass = 0; pass < 2; pass += 1) {

@@ -883,7 +883,7 @@ function decodeSessionCatalogCursor(raw, query) {
 }
 
 // Omitted, never thrown, when invalid: the DDL bounds the pair's lengths but
-// not control characters, so a writer that bypasses the validator (a manual
+// not control or format characters, so a writer that bypasses the validator (a manual
 // SQL fix) must cost the hint, not the whole page or the item on the client.
 function readItemPendingConnect(raw, pendingApproval) {
   if (raw === null || raw === undefined || pendingApproval !== true) return null
