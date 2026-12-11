@@ -472,6 +472,27 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
   }
 
   /**
+   * An uncommitted copy of the projected row of `CONV` on `ref`: the production
+   * insert of that row waits until the returned transaction ends.
+   */
+  async function holdRowInsert(userId: string, ref: string): Promise<OpenTransaction> {
+    const holder = await openTransaction()
+    try {
+      await holder.client.query(
+        `INSERT INTO workflow_approval_medium_accounts
+           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
+            communication_channel_ref, verified_at, projected)
+         VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)`,
+        [userId, SENDER, WORKSPACE, CONV, ref]
+      )
+    } catch (err) {
+      await holder.rollback()
+      throw err
+    }
+    return holder
+  }
+
+  /**
    * Runs `link` (which writes the row of `CONV` on slack-a) so that it loses
    * the identity insert to a concurrent link of the same user, and unlinks the
    * key while `link` waits at its own row insert. Both outcomes of the unlink
@@ -481,18 +502,10 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     userId: string,
     link: () => Promise<T>
   ): Promise<{ linked: T; unlinked: boolean }> {
-    const rowHolder = await openTransaction()
+    const rowHolder = await holdRowInsert(userId, `${NS}/slack-a`)
     const identityHolder = await openTransaction()
     const started: Array<Promise<unknown>> = []
     try {
-      // An uncommitted copy of the row `link` writes makes its insert wait.
-      await rowHolder.client.query(
-        `INSERT INTO workflow_approval_medium_accounts
-           (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id,
-            communication_channel_ref, verified_at, projected)
-         VALUES ($1, 'slack', $2, $3, $4, $5, now(), true)`,
-        [userId, SENDER, WORKSPACE, CONV, `${NS}/slack-a`]
-      )
       await identityHolder.client.query(
         `INSERT INTO external_channel_identities
            (user_id, medium, provider_scope_id, provider_account_id, origin)
@@ -1173,5 +1186,55 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
       ['channels/slack-a', false],
       ['channels/slack-b', false],
     ])
+  })
+
+  it('an account row committed after its channel delete answers 403 on that channel and is disabled by an unlink of the key', async () => {
+    const ana = await insertUser('ana@example.test')
+    const ref = addChannel('slack-a', [ana])
+    await seedIdentity(ana)
+
+    const rowHolder = await holdRowInsert(ana, ref)
+    let projectionSettled: Promise<unknown> = Promise.resolve()
+    try {
+      const projection = resolve('slack-a')
+      projectionSettled = Promise.allSettled([projection])
+      await waitFor(
+        async () => (await blockedBy(rowHolder.pid)).length === 1,
+        'the projection waiting at its row insert'
+      )
+      channels.delete(ref)
+      await expect(disableCommunicationChannelAccounts(ref)).resolves.toBe(0)
+      await rowHolder.rollback()
+      await expect(projection).resolves.toEqual(resolved(ana))
+    } finally {
+      await rowHolder.rollback()
+      await projectionSettled
+    }
+
+    // The state under test: an active row that names the deleted channel.
+    const late = await pool.query<{ id: string; communication_channel_ref: string }>(
+      `SELECT id, communication_channel_ref
+         FROM workflow_approval_medium_accounts WHERE disabled_at IS NULL`
+    )
+    expect(late.rows).toEqual([{ id: expect.any(String), communication_channel_ref: ref }])
+
+    await expect(resolve('slack-a')).resolves.toEqual({
+      status: 403,
+      body: { error: 'communication_channel_access_denied' },
+    })
+    addChannel('slack-a', [ana])
+    await expect(resolve('slack-a')).resolves.toEqual(resolved(ana))
+
+    await expect(
+      disableVerifiedMediumAccountWithTelegramAssociations({
+        gateway,
+        userId: ana,
+        accountId: late.rows[0]!.id,
+      })
+    ).resolves.toBe(true)
+    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+      [ref, false],
+    ])
+    expect(slack.usersInfoCalls).toBe(0)
   })
 })
