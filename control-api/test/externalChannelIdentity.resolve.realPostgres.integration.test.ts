@@ -1061,7 +1061,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('deleting channel A disables its rows, clears pointers and its unmatched rows; B and the identity it keeps active stay', async () => {
+  it('deleting channel A disables its rows, clears pointers and its unmatched rows; B and the identity stay', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
@@ -1124,42 +1124,62 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it("deleting the channel that holds the key's only active rows disables the identity with channel_deleted", async () => {
+  it("deleting the channel that holds the key's only active rows disables the rows and leaves the identity active", async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     slack.email = 'ana@example.test'
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
-    expect(await identities()).toEqual([
-      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
-    ])
+    const linked = await pool.query(`SELECT * FROM external_channel_identities`)
+    expect(linked.rows).toHaveLength(1)
+    await pool.query(
+      `INSERT INTO user_notification_preferences(user_id, preferred_account_id)
+       SELECT user_id, id FROM workflow_approval_medium_accounts`
+    )
+    await pool.query(
+      `INSERT INTO external_channel_unmatched_senders
+         (communication_channel_ref, medium, provider_scope_id, provider_account_id,
+          attempt_count, first_seen_at, last_seen_at, looked_up_at)
+       VALUES ('channels/slack-a', 'slack', $1, 'U0OTHER1', 1, now(), now(), now())`,
+      [WORKSPACE]
+    )
 
     await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(1)
 
     expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
       ['channels/slack-a', false],
     ])
+    const pref = await pool.query(
+      `SELECT preferred_account_id FROM user_notification_preferences WHERE user_id = $1`,
+      [ana]
+    )
+    expect(pref.rows).toEqual([{ preferred_account_id: null }])
+    expect(await unmatched()).toEqual([])
     expect(await identities()).toEqual([
-      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
     ])
+    expect((await pool.query(`SELECT * FROM external_channel_identities`)).rows).toEqual(
+      linked.rows
+    )
   })
 
-  it('a code confirm after channel_deleted inserts a new code identity; the channel_deleted row stays disabled', async () => {
+  it('a code confirm after the delete of the last channel keeps the identity and writes the row', async () => {
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
     slack.email = 'ana@example.test'
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    const linked = await pool.query(`SELECT id, origin FROM external_channel_identities`)
+    expect(linked.rows).toEqual([{ id: expect.any(String), origin: 'email' }])
     await expect(disableCommunicationChannelAccounts('channels/slack-a')).resolves.toBe(1)
-    expect(await identities()).toEqual([
-      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
-    ])
 
     expect(await codeLink(ana, 'slack-b')).toMatchObject({ ok: true })
 
     expect(await identities()).toEqual([
-      { user_id: ana, origin: 'email', disabled_reason: 'channel_deleted', active: false },
-      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
     ])
+    expect((await pool.query(`SELECT id, origin FROM external_channel_identities`)).rows).toEqual(
+      linked.rows
+    )
     expect(
       (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
     ).toEqual([

@@ -12,8 +12,8 @@ import { userCanAccessSlackCommunicationChannel } from './workflowApprovalMedium
  * active identity maps a Slack key (workspace, provider user) to one Evenfire
  * user. This module holds the Slack sender resolve
  * (`resolveExternalChannelSender`, extracted from the mcp-host resolve route),
- * the email match, the unmatched-sender store and the key-wide disablers the
- * unlink, retire and channel-delete paths share.
+ * the email match, the unmatched-sender store, the key-wide disable the unlink
+ * and retire paths share, and the account-row disable of a deleted channel.
  *
  * Nothing here logs an email address, a token or a `users.info` body.
  */
@@ -22,11 +22,7 @@ const log = rootLogger.child({ module: 'external-channel-identity' })
 const SLACK_EMAIL_SCOPE = 'users:read.email'
 const UNMATCHED_LOOKUP_INTERVAL = "interval '1 day'"
 
-export type ExternalChannelDisableReason =
-  | 'user_unlink'
-  | 'admin_removal'
-  | 'retire'
-  | 'channel_deleted'
+export type ExternalChannelDisableReason = 'user_unlink' | 'admin_removal' | 'retire'
 
 export type SlackIdentityKey = { providerScopeId: string; providerAccountId: string }
 
@@ -664,11 +660,8 @@ export async function clearPreferredAccounts(db: DbClient, accountIds: string[])
 /**
  * After a CommunicationChannel is deleted, its active account rows are
  * disabled, preferences pointing at them cleared and its unmatched rows
- * deleted, in one transaction. A Slack identity whose key has no active
- * account row left is disabled with `channel_deleted` in the same transaction:
- * the key's active identities are locked first, then the key's active rows
- * are counted in a new statement, so a row another transaction committed
- * while it held the identity is counted.
+ * deleted, in one transaction. Identities stay: this function neither reads
+ * nor locks one.
  */
 export async function disableCommunicationChannelAccounts(ref: string): Promise<number> {
   return withTransaction(async db => {
@@ -676,97 +669,17 @@ export async function disableCommunicationChannelAccounts(ref: string): Promise<
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = now(), updated_at = now()
         WHERE communication_channel_ref = $1 AND disabled_at IS NULL
-        RETURNING id, medium,
-                  provider_workspace_id AS "providerScopeId",
-                  provider_user_id AS "providerAccountId"`,
+        RETURNING id`,
       [ref]
     )
-    const rows = disabled.rows as Array<{
-      id: string
-      medium: string
-      providerScopeId: string | null
-      providerAccountId: string
-    }>
-    const ids = rows.map(row => row.id)
+    const ids = (disabled.rows as Array<{ id: string }>).map(row => row.id)
     await clearPreferredAccounts(db, ids)
     await db.query(
       `DELETE FROM external_channel_unmatched_senders WHERE communication_channel_ref = $1`,
       [ref]
     )
-    const keys = new Map<string, SlackIdentityKey>()
-    for (const row of rows) {
-      if (row.medium !== 'slack' || row.providerScopeId === null) continue
-      keys.set(JSON.stringify([row.providerScopeId, row.providerAccountId]), {
-        providerScopeId: row.providerScopeId,
-        providerAccountId: row.providerAccountId,
-      })
-    }
-    if (keys.size > 0) await disableIdentitiesLeftWithoutRow(db, [...keys.values()])
     return ids.length
   })
-}
-
-/**
- * Locks the active Slack identities of `keys`, then counts each locked key's
- * active Slack account rows in a new statement and disables the identities
- * whose count is 0 with `channel_deleted`.
- */
-async function disableIdentitiesLeftWithoutRow(
-  db: DbClient,
-  keys: SlackIdentityKey[]
-): Promise<void> {
-  const locked = await db.query(
-    `SELECT eci.id,
-            eci.provider_scope_id AS "providerScopeId",
-            eci.provider_account_id AS "providerAccountId"
-       FROM external_channel_identities eci
-      WHERE eci.medium = 'slack'
-        AND eci.disabled_at IS NULL
-        AND (eci.provider_scope_id, eci.provider_account_id) IN (
-              SELECT scope, account FROM unnest($1::text[], $2::text[]) AS k(scope, account)
-            )
-      ORDER BY eci.provider_scope_id, eci.provider_account_id
-        FOR UPDATE`,
-    [keys.map(key => key.providerScopeId), keys.map(key => key.providerAccountId)]
-  )
-  const identities = locked.rows as Array<{
-    id: string
-    providerScopeId: string
-    providerAccountId: string
-  }>
-  if (identities.length === 0) return
-  const counts = await db.query(
-    `SELECT k.scope AS "providerScopeId", k.account AS "providerAccountId",
-            count(w.id)::int AS active
-       FROM unnest($1::text[], $2::text[]) AS k(scope, account)
-       LEFT JOIN workflow_approval_medium_accounts w
-         ON w.medium = 'slack'
-        AND w.provider_workspace_id = k.scope
-        AND w.provider_user_id = k.account
-        AND w.disabled_at IS NULL
-      GROUP BY k.scope, k.account`,
-    [
-      identities.map(identity => identity.providerScopeId),
-      identities.map(identity => identity.providerAccountId),
-    ]
-  )
-  const keysWithoutRow = new Set(
-    (counts.rows as Array<{ providerScopeId: string; providerAccountId: string; active: number }>)
-      .filter(row => row.active === 0)
-      .map(row => JSON.stringify([row.providerScopeId, row.providerAccountId]))
-  )
-  const toDisable = identities
-    .filter(identity =>
-      keysWithoutRow.has(JSON.stringify([identity.providerScopeId, identity.providerAccountId]))
-    )
-    .map(identity => identity.id)
-  if (toDisable.length === 0) return
-  await db.query(
-    `UPDATE external_channel_identities
-        SET disabled_at = now(), disabled_reason = 'channel_deleted'
-      WHERE id = ANY($1::uuid[]) AND disabled_at IS NULL`,
-    [toDisable]
-  )
 }
 
 export type SlackEmailPermissionState = 'granted' | 'missing' | 'unknown'

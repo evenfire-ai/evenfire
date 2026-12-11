@@ -1079,46 +1079,35 @@ describeRealPostgres(
       expect(await unmatched()).toEqual([])
     })
 
-    it('after the delete of the last channel, a matching email links again and a non-matching one is recorded as unmatched', async () => {
+    it('after the delete of the last channel, the next message through another channel resolves through the identity with no lookup', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
+      channels.set(`${NS}/slack-b`, { users: [MEMBER_U], hostRef: HOST })
       await linkMemberUByEmail()
+      const linked = await pool.query(`SELECT * FROM external_channel_identities`)
+      channels.delete(`${NS}/slack-a`)
       await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
-      expect(await identities()).toEqual([
-        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'channel_deleted', active: false },
-      ])
 
-      // channel_deleted does not block the key: the lookup runs and links again.
       await expect(
-        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-b') })
       ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
-      expect(slack.usersInfoCalls).toBe(2)
+
+      expect(slack.usersInfoCalls).toBe(1)
       expect(await identities()).toEqual([
-        { user_id: MEMBER_U, origin: 'email', disabled_reason: 'channel_deleted', active: false },
         { user_id: MEMBER_U, origin: 'email', disabled_reason: null, active: true },
       ])
-      expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
-        ['channels/slack-a', false],
-        ['channels/slack-a', true],
-      ])
-
-      // Deleted again; the Slack email no longer matches anyone: 404 and an
-      // unmatched row.
-      await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
-      slack.email = 'nobody@example.test'
-      await expect(
-        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
-      ).resolves.toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
-      expect(slack.usersInfoCalls).toBe(3)
-      expect(await unmatched()).toEqual([
-        { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
-      ])
-      expect((await identities()).map(identity => identity.disabled_reason)).toEqual([
-        'channel_deleted',
-        'channel_deleted',
+      expect((await pool.query(`SELECT * FROM external_channel_identities`)).rows).toEqual(
+        linked.rows
+      )
+      expect(
+        (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+      ).toEqual([
+        ['channels/slack-a', true, false],
+        ['channels/slack-b', true, true],
       ])
     })
 
-    it('after the delete of the last channel, a key whose history has a user unlink answers 404 without a lookup', async () => {
+    it('after the delete of the last channel, a key one user unlinked and another linked by code resolves to the second user with no lookup', async () => {
+      channels.set(`${NS}/slack-b`, { users: [MEMBER_U, MEMBER_V], hostRef: HOST })
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       await insertUser(MEMBER_V, MEMBER_V_EMAIL)
       await linkMemberUByEmail()
@@ -1148,19 +1137,31 @@ describeRealPostgres(
           },
         })
       ).resolves.toMatchObject({ ok: true })
+      const linked = await pool.query(
+        `SELECT * FROM external_channel_identities WHERE disabled_at IS NULL`
+      )
+      expect(linked.rows).toHaveLength(1)
+      channels.delete(`${NS}/slack-a`)
       await expect(disableCommunicationChannelAccounts(`${NS}/slack-a`)).resolves.toBe(1)
 
-      const answer = await resolveThroughRoute([HOST], {
-        providerIdentity: slackIdentity('slack-a'),
-      })
+      await expect(
+        resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-b') })
+      ).resolves.toEqual({ status: 200, body: { userId: MEMBER_V } })
 
-      expect(answer).toEqual({ status: 404, body: { error: 'medium_account_not_found' } })
       expect(slack.usersInfoCalls).toBe(1)
-      // Witness: the key's history rows read back.
       expect(await identities()).toEqual([
         { user_id: MEMBER_U, origin: 'email', disabled_reason: 'user_unlink', active: false },
-        { user_id: MEMBER_V, origin: 'code', disabled_reason: 'channel_deleted', active: false },
+        { user_id: MEMBER_V, origin: 'code', disabled_reason: null, active: true },
       ])
+      expect(
+        (await pool.query(`SELECT * FROM external_channel_identities WHERE disabled_at IS NULL`))
+          .rows
+      ).toEqual(linked.rows)
+      expect(
+        (await accounts())
+          .filter(row => row.active)
+          .map(row => [row.user_id, row.communication_channel_ref, row.projected])
+      ).toEqual([[MEMBER_V, 'channels/slack-b', true]])
     })
 
     it('matches every answer of this run with the shared fixture file', async () => {

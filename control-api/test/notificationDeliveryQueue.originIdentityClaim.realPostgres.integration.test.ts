@@ -394,9 +394,9 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     }
   }
 
-  // The seed is an identity with no account row of its key, a state that the
-  // resolve and the channel delete no longer produce (invariant I1); the test
-  // keeps pinning the matcher and the claim on that input.
+  // The seed is an identity with no account row of its key. The matcher and the
+  // claim read active rows only, so it stands for a key whose last channel was
+  // deleted: its identity stays and its rows are disabled.
   it('each event type is claimed once by the binding ref through an email identity with no account row in the origin', async () => {
     const s = scenario()
     const userId = await createUser()
@@ -771,7 +771,7 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
     expect(reclaimed.map(row => row.id)).toEqual([failed])
   })
 
-  it("after the delete of the key's last channel, ack and fail answer 404 and the delivery is not claimed until the key is linked again", async () => {
+  it("after the delete of the key's last channel, ack and fail of the claimed deliveries answer 204 and the failed one is claimed again", async () => {
     const s = scenario()
     const userId = await createUser()
     await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-S27' })
@@ -832,58 +832,28 @@ describeRealPostgres('Slack approval delivery matched through identities', () =>
       .post(`/workflow-approval-notifications/deliveries/${failed}/fail`)
       .send({ ...fields(failed), error: 'slack_post_failed' })
       .set('Authorization', `Bearer ${token}`)
-    expect(ack.status).toBe(404)
-    expect(fail.status).toBe(404)
+    expect(ack.status).toBe(204)
+    expect(fail.status).toBe(204)
+    const rows = await pool.query<{ id: string; status: string; attempts: number }>(
+      `SELECT id, status, attempts FROM notification_deliveries WHERE id = ANY($1::uuid[])`,
+      [[acked, failed]]
+    )
+    const state = new Map(rows.rows.map(row => [row.id, row]))
+    expect(state.get(acked)).toMatchObject({ status: 'sent', attempts: 1 })
+    expect(state.get(failed)).toMatchObject({ status: 'retrying', attempts: 1 })
 
-    // A control user with an active identity and row on the polled channel.
-    const controlUser = await createUser()
-    await createIdentity({
-      userId: controlUser,
-      workspaceId: s.workspaceId,
-      accountId: 'U-S27-CTRL',
-    })
-    await createAccountRow({
-      userId: controlUser,
-      workspaceId: s.workspaceId,
-      accountId: 'U-S27-CTRL',
-      channelId: `${s.channelId}-CTRL`,
-      ref: s.ref,
-    })
-    const control = await requestedDelivery({
-      hostRef: s.hostRef,
-      audience: { userId: controlUser },
-      binding,
-    })
+    // The key still has no active account row; the retry is claimed through the
+    // identity.
     await pool.query(
       `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])`,
       [[acked, failed]]
     )
-    const whileUnlinked = await claimSlack({
+    const reclaimed = await claimSlack({
       ref: s.ref,
       workspaceId: s.workspaceId,
       hostRef: s.hostRef,
     })
-    expect(whileUnlinked.map(row => row.id)).toEqual([control])
-
-    // A new link of the key: an identity and an active row again.
-    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-S27' })
-    await createAccountRow({
-      userId,
-      workspaceId: s.workspaceId,
-      accountId: 'U-S27',
-      channelId: s.channelId,
-      ref: s.otherRef,
-    })
-    await pool.query(
-      `UPDATE notification_deliveries SET next_attempt_at = now() - INTERVAL '1 minute' WHERE id = ANY($1::uuid[])`,
-      [[acked, failed]]
-    )
-    const relinked = await claimSlack({
-      ref: s.ref,
-      workspaceId: s.workspaceId,
-      hostRef: s.hostRef,
-    })
-    expect(relinked.map(row => row.id).sort()).toEqual([acked, failed].sort())
+    expect(reclaimed.map(row => row.id)).toEqual([failed])
   })
 
   // The same test runs on the base SHA and on the change; Teams keeps the
