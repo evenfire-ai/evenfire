@@ -511,6 +511,8 @@ describe('authorization outcomes inside the job', () => {
     handOff: () => Promise<unknown>
     /** Replies and notices sent, by every send path the column uses. */
     replies: () => string[]
+    /** The text an unresolved sender gets on this medium, without a profile UI URL. */
+    unresolvedNotice: string
     /** Every entry of processedProviderEvents: job marks and accept marks. */
     marks: () => number
     /**
@@ -540,6 +542,10 @@ describe('authorization outcomes inside the job', () => {
         return answer
       },
       replies: () => [...h.sent.map(s => s.content), ...h.ephemeral.map(e => e.content)],
+      unresolvedNotice:
+        "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
+        'profile UI, open Social channels > Slack and choose Connect Slack. ' +
+        'If you think you should already have access, contact your admin.',
       marks: () => h.entries.size,
       acceptMarks: 1,
       acceptRefusals: () => acceptDuplicateLines().length,
@@ -555,6 +561,10 @@ describe('authorization outcomes inside the job', () => {
         return answer
       },
       replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+      unresolvedNotice:
+        "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
+        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+        'If you think you should already have access, contact your admin.',
       marks: () => t.entries.size,
       acceptMarks: 0,
       acceptRefusals: () => acceptDuplicateLines().length,
@@ -569,6 +579,8 @@ describe('authorization outcomes inside the job', () => {
         return { ok: true }
       },
       replies: () => vi.mocked(t.adapter.sendMessage).mock.calls.map(call => String(call[1])),
+      unresolvedNotice:
+        "I can't accept messages from this account. If you think that is wrong, contact your administrator.",
       marks: () => t.entries.size,
       acceptMarks: 0,
       acceptRefusals: () => acceptDuplicateLines().length,
@@ -653,21 +665,23 @@ describe('authorization outcomes inside the job', () => {
   it.each(columns)(
     'an unresolved sender ends the job with a job mark and one unresolved-sender notice (%s)',
     async (_column, build) => {
-      quietLogs()
-      const host = new FakeMcpHost()
-      host.authorize = async () => json(200, { authorized: false, reason: 'unresolved' })
-      const column = build(host)
+      await withProfileUiUrl(undefined, async () => {
+        quietLogs()
+        const host = new FakeMcpHost()
+        host.authorize = async () => json(200, { authorized: false, reason: 'unresolved' })
+        const column = build(host)
 
-      await expect(column.handOff()).resolves.toEqual({ ok: true })
-      expect(host.authorizeCount).toBe(1)
-      expect(column.replies()).toHaveLength(1)
-      expect(column.marks()).toBe(1 + column.acceptMarks)
+        await expect(column.handOff()).resolves.toEqual({ ok: true })
+        expect(host.authorizeCount).toBe(1)
+        expect(column.replies()).toEqual([column.unresolvedNotice])
+        expect(column.marks()).toBe(1 + column.acceptMarks)
 
-      await expect(column.handOff()).resolves.toEqual({ ok: true })
-      expect(host.authorizeCount).toBe(1)
-      expect(host.createCount).toBe(0)
-      expect(column.replies()).toHaveLength(1)
-      expect(column.acceptRefusals()).toBe(column.acceptMarks)
+        await expect(column.handOff()).resolves.toEqual({ ok: true })
+        expect(host.authorizeCount).toBe(1)
+        expect(host.createCount).toBe(0)
+        expect(column.replies()).toEqual([column.unresolvedNotice])
+        expect(column.acceptRefusals()).toBe(column.acceptMarks)
+      })
     }
   )
 })
