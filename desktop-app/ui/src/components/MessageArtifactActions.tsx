@@ -132,7 +132,11 @@ function OwnedMessageArtifactActions({
   const [catalogLoading, setCatalogLoading] = useState(false)
   const [downloadingFile, setDownloadingFile] = useState<string | null>(null)
   const [downloadingAll, setDownloadingAll] = useState(false)
-  const [loadingPreviewFile, setLoadingPreviewFile] = useState<string | null>(null)
+  const [loadingPreview, setLoadingPreview] = useState<{
+    filename: string
+    request: object
+  } | null>(null)
+  const loadingPreviewFile = loadingPreview?.filename ?? null
   const [actionError, setActionError] = useState<string | null>(null)
   const [previewOpenByFile, setPreviewOpenByFile] = useState<Record<string, boolean>>({})
   const [htmlPreviewByFile, setHtmlPreviewByFile] = useState<Record<string, string>>({})
@@ -303,8 +307,12 @@ function OwnedMessageArtifactActions({
     const receipt = claim ? presentationOwner!.beginRead(claim) : null
     const stillCurrent = () =>
       !claim || presentationOwner?.current(messageId!, hostRef, filename)?.claim === claim
+    // Each opened preview supersedes the loading state of any earlier request; a settled
+    // request clears it only while its own request identity is still the loading one.
+    const request = {}
     setPreviewOpenByFile({ [filename]: true })
     if (isHtmlArtifact(filename) && htmlPreviewByFile[filename]) {
+      setLoadingPreview(null)
       setFullscreenHtmlFile(filename)
       return
     }
@@ -312,11 +320,12 @@ function OwnedMessageArtifactActions({
       markdownPreviewByFile[filename] ??
       (messageId ? presentationOwner?.cachedSource(messageId, hostRef, filename) : null)
     if (htmlPreviewByFile[filename] || cachedMarkdown) {
+      setLoadingPreview(null)
       if (receipt && cachedMarkdown) presentationOwner?.accept(receipt, cachedMarkdown)
       return
     }
 
-    setLoadingPreviewFile(filename)
+    setLoadingPreview({ filename, request })
     setActionError(null)
     try {
       const buffer = await fetchArtifactBuffer(filename)
@@ -350,12 +359,11 @@ function OwnedMessageArtifactActions({
       })
     } catch (error) {
       if (!stillCurrent()) return
-      setLoadingPreviewFile(null)
       if (claim) presentationOwner?.hide(claim)
       setActionError(error instanceof Error ? error.message : String(error))
       setPreviewOpenByFile(previous => ({ ...previous, [filename]: false }))
     } finally {
-      if (!claim || stillCurrent()) setLoadingPreviewFile(null)
+      setLoadingPreview(current => (current?.request === request ? null : current))
     }
   }
 
