@@ -69,7 +69,7 @@ assert_packages control-api profile-ui workflow-recipes
 assert_packages workflow-approval-request-reader channel-reader control-api
 assert_packages channel-reader
 assert_packages packages/action-context-contracts
-assert_packages control-ui
+assert_packages control-ui control-api
 assert_packages desktop-app
 
 node --input-type=module - "${ROOT_DIR}" <<'NODE'
