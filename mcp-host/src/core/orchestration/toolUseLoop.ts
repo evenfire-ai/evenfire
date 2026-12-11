@@ -464,8 +464,10 @@ export async function runToolUseLoop(
             consecutive: consecutiveTruncations,
             thisTurn: truncationsThisTurn,
           })
+          // The model is the one that served the call, so the provider must be too.
+          const provider = config.servedProviderName?.() ?? config.providerName
           logToolCallsTruncated({
-            provider: config.providerName,
+            provider,
             model: result.model,
             toolNames: result.calls.map(call => call.name),
             iteration,
@@ -480,7 +482,7 @@ export async function runToolUseLoop(
               type: 'error',
               error: new LlmError(
                 `Model output was cut at its output limit while emitting tool calls ${truncationsThisTurn} time(s) this turn; no tool was executed`,
-                config.providerName ?? 'unknown',
+                provider ?? 'unknown',
                 LlmErrorCode.OutputTruncated,
                 false
               ),

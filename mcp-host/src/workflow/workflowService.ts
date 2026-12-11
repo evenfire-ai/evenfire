@@ -1345,10 +1345,11 @@ export class WorkflowService {
             const nextWithholdsTools =
               MAX_ITERATIONS - (i + 1) <= 1 && (!requiresToolCall || toolsCalled.length > 0)
             const terminal = budgetSpent || lastIteration || nextWithholdsTools
+            const served = this.currentServedPair()
             logToolCallsTruncated({
               component: LOG_COMPONENT,
-              provider: this.currentProviderName ?? undefined,
-              model: this.currentModel ?? undefined,
+              provider: served.provider || undefined,
+              model: served.model || undefined,
               stepId: req.stepId,
               toolNames: response.tool_calls.map(call => call.name),
               iteration: i + 1,

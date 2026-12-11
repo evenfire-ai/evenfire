@@ -16,11 +16,19 @@ import type { Attachment, ToolCall, ToolCompletionResponse } from '../../core/ty
 import { FinishReason } from '../../core/types'
 import { TaskLifecycle } from '../../lifecycle/taskLifecycle'
 import { anthropicMaxTokensResponse } from '../../llm/__tests__/anthropicMaxTokensResponse'
+import { openAiFamilyLengthResponse } from '../../llm/__tests__/openAiFamilyLengthResponse'
+import { anthropicApiError } from '../../llm/__tests__/sdkErrorFixtures'
+import { ClaudeProvider } from '../../llm/claude'
+import { ALL_FAILOVER_CLASSES } from '../../llm/failover/classify'
+import { FailoverEngine } from '../../llm/failover/engine'
+import type { LlmPolicy } from '../../llm/failover/types'
 import type { SingleTurnProvider } from '../../llm/types'
+import { logger } from '../../logger'
 import { MessageQueue } from '../../queue'
 import type { Task, TaskError } from '../../queue/types'
 import { CronScheduler } from '../cronScheduler'
 import { TaskExecutor, type TaskExecutorDeps, resolveTaskSessionKey } from '../taskExecutor'
+import type { ExecutorFailoverSupport } from '../types'
 
 // statfs reports the volume sized to its free space, so the disk's occupancy
 // never meets the free-space floor of the caller's folder.
@@ -69,7 +77,8 @@ function cut(call: ToolCall): Promise<ToolCompletionResponse> {
 
 async function startExecutor(
   responses: Array<ToolCompletionResponse | Promise<ToolCompletionResponse>>,
-  approvalMode: 'manual' | 'allow_all'
+  approvalMode: 'manual' | 'allow_all',
+  wiring: Pick<Partial<TaskExecutorDeps>, 'llmProvider' | 'failover'> = {}
 ) {
   // Generators only write under a managed `<host>/users/<key>` caller root.
   const hostBase = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'output-truncated-')))
@@ -152,6 +161,7 @@ async function startExecutor(
     onApprovalNeeded: vi.fn(),
     onComplete: vi.fn(),
     onFail: vi.fn(),
+    ...wiring,
   }
   const executor = new TaskExecutor(task, deps)
   await executor.run()
@@ -203,5 +213,57 @@ describe('a turn ended by repeated output-limit cuts', () => {
     expect(attachments).toEqual([
       expect.objectContaining({ sourceTool: 'clerum__generate_markdown', filename: 'part-1.md' }),
     ])
+  })
+
+  it('names the fallback provider that served the cut responses', async () => {
+    // The primary is the real claude driver failing with a retryable overload,
+    // so the real engine moves the turn to the fallback, which cuts twice.
+    const create = vi
+      .fn()
+      .mockRejectedValue(anthropicApiError(529, 'overloaded_error', 'overloaded'))
+    const primary = new ClaudeProvider(
+      { baseURL: 'https://api.anthropic.com', messages: { create } } as never,
+      'claude-test'
+    )
+    const cutResponse = () =>
+      openAiFamilyLengthResponse([
+        { id: 'call_w', name: 'file_write', arguments: '{"path": "part-2.md", "content": "par' },
+      ])
+    const fallbackCalls = vi.fn()
+    fallbackCalls.mockResolvedValueOnce(await cutResponse())
+    fallbackCalls.mockResolvedValueOnce(await cutResponse())
+    fallbackCalls.mockRejectedValue(new Error('unexpected extra model call'))
+    const fallback: SingleTurnProvider = {
+      getProviderType: () => 'openai',
+      classifyError: () => ({ code: 'LLM_UNKNOWN', retryable: false }) as never,
+      completeSingleTurn: vi.fn(),
+      completeSingleTurnWithTools: fallbackCalls,
+    }
+    const policy: LlmPolicy = {
+      cooldownSeconds: 300,
+      triggerOn: [...ALL_FAILOVER_CLASSES],
+      fallbacks: [{ provider: 'openai', model: 'gpt-4.1' }],
+    }
+    const failover: ExecutorFailoverSupport = {
+      engine: new FailoverEngine(policy, { metricInc: () => {} }),
+      policy,
+      buildProvider: () => fallback,
+    }
+    const warn = vi.spyOn(logger, 'warn')
+
+    const run = await startExecutor([], 'allow_all', { llmProvider: primary, failover })
+
+    expect(failover.engine.servedBy()).toMatchObject({ provider: 'openai', fallback: true })
+    expect(fallbackCalls).toHaveBeenCalledTimes(2)
+    const { error } = failure(run.deps)
+    expect(error).toMatchObject({ code: 'LLM_OUTPUT_TRUNCATED', provider: 'openai' })
+    const logged = warn.mock.calls
+      .filter(([, msg]) => msg === 'tool_calls_truncated')
+      .map(([fields]) => fields)
+    expect(logged).toEqual([
+      expect.objectContaining({ provider: 'openai', model: 'gpt-4.1', outcome: 'recovered' }),
+      expect.objectContaining({ provider: 'openai', model: 'gpt-4.1', outcome: 'terminal' }),
+    ])
+    warn.mockRestore()
   })
 })
