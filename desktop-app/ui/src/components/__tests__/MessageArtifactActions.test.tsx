@@ -123,6 +123,71 @@ describe('MessageArtifactActions', () => {
     expect(downloadArtifact).toHaveBeenCalledWith('chatllm', 'output.html', ['chatllm'])
   })
 
+  it('reuses cached HTML without reopening it after a stale request completes', async () => {
+    const pendingHtml: Array<(text: string) => void> = []
+    const downloadArtifact = vi.fn().mockImplementation((_host: string, name: string) => {
+      if (name === 'a.html') {
+        return new Promise<Uint8Array>(resolve => {
+          pendingHtml.push(text => resolve(new TextEncoder().encode(text)))
+        })
+      }
+      return Promise.resolve(new TextEncoder().encode('# Cached markdown'))
+    })
+    setupWindowClerum({
+      listArtifacts: vi.fn().mockResolvedValue({
+        artifacts: [
+          { name: 'a.html', format: 'html', sizeBytes: 16, createdAt: '2026-05-08T00:00:00.000Z' },
+          { name: 'b.md', format: 'md', sizeBytes: 16, createdAt: '2026-05-08T00:00:00.000Z' },
+        ],
+      }),
+      downloadArtifact,
+    })
+
+    render(
+      <MessageArtifactActions
+        hostRef="chatllm"
+        content="Generated: a.html and b.md"
+        messageId="message-1"
+        presentationOwner={new ArtifactPresentationOwner()}
+      />
+    )
+
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Preview b.md' })).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Preview b.md' }))
+    await waitFor(() => expect(screen.getByText('Cached markdown')).toBeTruthy())
+    fireEvent.click(screen.getByRole('button', { name: 'Hide b.md' }))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview a.html' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Preview b.md' }))
+    expect(screen.getByText('Cached markdown')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Preview a.html' }))
+    expect(pendingHtml).toHaveLength(2)
+
+    await act(async () => {
+      pendingHtml[1]('<html><body>current html</body></html>')
+      await new Promise(done => setTimeout(done, 0))
+    })
+    expect(screen.getByRole('dialog', { name: 'Artifact preview: a.html' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+    expect(screen.queryByRole('dialog', { name: 'Artifact preview: a.html' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview a.html' }))
+    expect(screen.getByRole('dialog', { name: 'Artifact preview: a.html' })).toBeTruthy()
+    expect(downloadArtifact).toHaveBeenCalledTimes(3)
+    fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
+
+    await act(async () => {
+      pendingHtml[0]('<html><body>obsolete html</body></html>')
+      await new Promise(done => setTimeout(done, 0))
+    })
+    expect(screen.queryByRole('dialog', { name: 'Artifact preview: a.html' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview a.html' }))
+    const cachedFrame = screen.getByTitle('Artifact preview: a.html') as HTMLIFrameElement
+    expect(cachedFrame.srcdoc).toBe('<html><body>current html</body></html>')
+    expect(downloadArtifact).toHaveBeenCalledTimes(3)
+  })
+
   it('falls back to message filenames when listArtifacts fails', async () => {
     const { downloadArtifact } = setupWindowClerum({
       listArtifacts: vi.fn().mockRejectedValue(new Error('catalog unavailable')),

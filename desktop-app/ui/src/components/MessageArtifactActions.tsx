@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -136,6 +136,7 @@ function OwnedMessageArtifactActions({
     filename: string
     request: object
   } | null>(null)
+  const currentPreviewRequest = useRef<{ filename: string; request: object } | null>(null)
   const loadingPreviewFile = loadingPreview?.filename ?? null
   const [actionError, setActionError] = useState<string | null>(null)
   const [previewOpenByFile, setPreviewOpenByFile] = useState<Record<string, boolean>>({})
@@ -228,12 +229,12 @@ function OwnedMessageArtifactActions({
   }, [filenames])
 
   const closeFullscreenHtml = () => {
-    setFullscreenHtmlFile(previous => {
-      if (previous) {
-        setPreviewOpenByFile(current => ({ ...current, [previous]: false }))
-      }
-      return null
-    })
+    if (fullscreenHtmlFile) {
+      if (currentPreviewRequest.current?.filename === fullscreenHtmlFile)
+        currentPreviewRequest.current = null
+      setPreviewOpenByFile(current => ({ ...current, [fullscreenHtmlFile]: false }))
+    }
+    setFullscreenHtmlFile(null)
   }
 
   useEffect(() => {
@@ -290,6 +291,8 @@ function OwnedMessageArtifactActions({
     const shared = messageId ? presentationOwner?.current(messageId, hostRef, filename) : null
     if (shared || previewOpenByFile[filename]) {
       if (shared) presentationOwner?.hide(shared.claim)
+      if (currentPreviewRequest.current?.filename === filename) currentPreviewRequest.current = null
+      if (fullscreenHtmlFile === filename) setFullscreenHtmlFile(null)
       setPreviewOpenByFile(previous => ({ ...previous, [filename]: false }))
       return
     }
@@ -310,10 +313,11 @@ function OwnedMessageArtifactActions({
     // Each opened preview supersedes the loading state of any earlier request; a settled
     // request clears it only while its own request identity is still the loading one.
     const request = {}
+    currentPreviewRequest.current = { filename, request }
     setPreviewOpenByFile({ [filename]: true })
     if (isHtmlArtifact(filename) && htmlPreviewByFile[filename]) {
       setLoadingPreview(null)
-      setFullscreenHtmlFile(filename)
+      if (currentPreviewRequest.current.request === request) setFullscreenHtmlFile(filename)
       return
     }
     const cachedMarkdown =
@@ -344,8 +348,10 @@ function OwnedMessageArtifactActions({
       }
       if (isHtmlArtifact(filename)) {
         const html = decodeText(buffer)
-        setHtmlPreviewByFile(previous => ({ ...previous, [filename]: html }))
-        setFullscreenHtmlFile(filename)
+        if (currentPreviewRequest.current?.request === request && stillCurrent()) {
+          setHtmlPreviewByFile(previous => ({ ...previous, [filename]: html }))
+          setFullscreenHtmlFile(filename)
+        }
       } else if (isMarkdownArtifact(filename)) {
         const markdown = decodeText(buffer)
         if (receipt && !presentationOwner?.accept(receipt, markdown)) return
