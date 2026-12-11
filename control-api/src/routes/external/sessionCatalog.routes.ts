@@ -92,7 +92,7 @@ export function createExternalSessionCatalogRouter(deps: SessionCatalogReadDeps 
           : null
       const outcome = await listSessionCatalogPage(
         { userId: claims.userId, teamId, agent: agent.value, limit, cursor: cursor.value },
-        deps
+        { ...deps, log: req.log?.child({ module: 'session-catalog' }) ?? deps.log }
       )
       if (outcome.kind === 'invalid_cursor') {
         return res.status(400).json({ error: 'invalid_cursor' })

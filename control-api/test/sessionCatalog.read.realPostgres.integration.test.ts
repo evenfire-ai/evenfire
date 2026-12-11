@@ -13,6 +13,8 @@ import {
 } from '@clerum/session-catalog-contract'
 import { config } from '../src/config.js'
 import { initDb } from '../src/db.js'
+import type { Logger } from '../src/observability/logger.js'
+import { sessionCatalogTitleUnreadableTotal } from '../src/observability/metrics.js'
 import { createExternalSessionCatalogRouter } from '../src/routes/external/sessionCatalog.routes.js'
 import {
   MAX_HIDDEN_SESSIONS_PER_USER,
@@ -226,6 +228,92 @@ describeRealPostgres('session catalog read and hide (C7/C8) on real PostgreSQL',
         expect(item).toMatchObject({ agent: hostRef, chatId: 't' })
         expect(item).not.toHaveProperty('title')
       }
+    })
+  })
+
+  describe('C7 unreadable titles', () => {
+    async function unreadableCount(reason: string): Promise<number> {
+      const metric = await sessionCatalogTitleUnreadableTotal.get()
+      return metric.values.find(v => v.labels.reason === reason)?.value ?? 0
+    }
+
+    it('counts a page with unreadable titles once per reason and logs counts without identities', async () => {
+      const userId = await db.seedUser()
+      const hostRef = newHostRef()
+      await grantUserAgent(db.admin, userId, hostRef)
+      await ingest(hostRef, [
+        upsertEvent(1, session({ userId, hostRef, chatId: 'a', title: 'first' })),
+        upsertEvent(2, session({ userId, hostRef, chatId: 'b', title: 'second' })),
+        upsertEvent(3, session({ userId, hostRef, chatId: 'c' })),
+      ])
+
+      const cases = [
+        { reason: 'key_version', crypto: { ...TEST_TITLE_KEY, keyVersion: 'v2' } },
+        {
+          reason: 'auth_failed',
+          crypto: { ...TEST_TITLE_KEY, key: Buffer.from('cd'.repeat(32), 'hex') },
+        },
+        { reason: 'key_unavailable', crypto: { available: false as const } },
+      ]
+      for (const { reason, crypto } of cases) {
+        const warn = vi.fn()
+        const before = await unreadableCount(reason)
+        const outcome = await listSessionCatalogPage(
+          { userId, teamId: null, agent: hostRef, limit: 50, cursor: null },
+          { pool: db.runtime, titleCrypto: crypto, log: { warn } as unknown as Logger }
+        )
+        if (outcome.kind !== 'page') throw new Error(outcome.kind)
+        expect(outcome.page.items.map(i => i.chatId).sort()).toEqual(['a', 'b', 'c'])
+        expect(outcome.page.items.every(i => !('title' in i))).toBe(true)
+        expect((await unreadableCount(reason)) - before).toBe(1)
+        expect(warn).toHaveBeenCalledOnce()
+        expect(warn.mock.calls[0]![0]).toEqual({
+          event: 'session_catalog_title_unreadable',
+          counts: { [reason]: 2 },
+        })
+        const logged = JSON.stringify(warn.mock.calls[0])
+        for (const identity of [userId, hostRef, 'first', 'second']) {
+          expect(logged).not.toContain(identity)
+        }
+      }
+
+      // Only the served rows count: the extra row that tells a next page exists does not.
+      const warn = vi.fn()
+      await listSessionCatalogPage(
+        { userId, teamId: null, agent: hostRef, limit: 1, cursor: null },
+        {
+          pool: db.runtime,
+          titleCrypto: { ...TEST_TITLE_KEY, keyVersion: 'v2' },
+          log: { warn } as unknown as Logger,
+        }
+      )
+      expect(warn.mock.calls.map(call => (call[0] as { counts: unknown }).counts)).toEqual([
+        { key_version: 1 },
+      ])
+    })
+
+    it('a page whose titles all read, or were stored without one, counts and logs nothing', async () => {
+      const userId = await db.seedUser()
+      const hostRef = newHostRef()
+      await grantUserAgent(db.admin, userId, hostRef)
+      await ingest(hostRef, [
+        upsertEvent(1, session({ userId, hostRef, chatId: 'a', title: 'first' })),
+        upsertEvent(2, session({ userId, hostRef, chatId: 'b' })),
+      ])
+      const warn = vi.fn()
+      const before = await Promise.all(
+        ['key_version', 'auth_failed', 'key_unavailable'].map(unreadableCount)
+      )
+      const outcome = await listSessionCatalogPage(
+        { userId, teamId: null, agent: hostRef, limit: 50, cursor: null },
+        { pool: db.runtime, titleCrypto: TEST_TITLE_KEY, log: { warn } as unknown as Logger }
+      )
+      if (outcome.kind !== 'page') throw new Error(outcome.kind)
+      expect(outcome.page.items.find(i => i.chatId === 'a')).toMatchObject({ title: 'first' })
+      expect(warn).not.toHaveBeenCalled()
+      expect(
+        await Promise.all(['key_version', 'auth_failed', 'key_unavailable'].map(unreadableCount))
+      ).toEqual(before)
     })
   })
 
