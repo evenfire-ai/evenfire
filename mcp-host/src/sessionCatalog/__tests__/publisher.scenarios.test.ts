@@ -564,6 +564,9 @@ describe('SessionCatalogPublisher', () => {
     await openRpcSession(r.h, USER_A, 'chat-binding')
     r.net.responders.push(() => ({ status: 403, body: buildBindingMismatchError(0) }))
     await r.cycle()
+    // The batch was really sent and refused: an idle publisher has the same state.
+    expect(r.net.bodies).toHaveLength(1)
+    expect(bodyVersions(r.net.bodies[0])).toHaveLength(1)
     expect(r.publisher.getState()).toMatchObject({ endpointAbsent: false, pendingCount: 1 })
     expect(r.publisher.wantsHold(r.clock.now)).toBe(true)
   })
