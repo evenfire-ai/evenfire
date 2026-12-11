@@ -299,8 +299,17 @@ const S110_CRDS = [
   },
 ] as unknown as NonNullable<ChannelReaderOptions['channels']>
 
+/** Numbers the generated runs of this file, so that each run has its own task ids. */
+let s110Runs = 0
+
 class S110Real {
   readonly reader: ChannelReader
+  /**
+   * This run's number, part of its mcp-host task ids. The result polls of a
+   * finished run stay on their timers and reach the fetch stub of a later run,
+   * which answers them 404.
+   */
+  private readonly run = ++s110Runs
   readonly violations: string[] = []
   readonly answers: Array<Promise<unknown>> = []
   /** Hand-off seqs whose job entered handleMessages, and those whose job ended. */
@@ -487,12 +496,21 @@ class S110Real {
       this.createSeqs.push(seq)
       // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts).
       return this.schedule(`create ${seq}`, () =>
-        s110JsonResponse(200, { success: true, taskId: `task-${seq}`, status: 'pending' })
+        s110JsonResponse(200, {
+          success: true,
+          taskId: `task-${this.run}-${seq}`,
+          status: 'pending',
+        })
       )
     }
-    const taskResult = /^\/v1\/runtime\/tasks\/task-(\d+)\/result$/.exec(url.pathname)
+    const taskResult = /^\/v1\/runtime\/tasks\/task-(\d+)-(\d+)\/result$/.exec(url.pathname)
     if (taskResult) {
-      const seq = Number.parseInt(taskResult[1]!, 10)
+      // A poll of a finished run: 404 ends its loop (pollResults), and nothing of
+      // it enters this run's scheduler.
+      if (Number.parseInt(taskResult[1]!, 10) !== this.run) {
+        return s110JsonResponse(404, { error: 'not_found' })
+      }
+      const seq = Number.parseInt(taskResult[2]!, 10)
       return this.schedule(`result ${seq}`, () =>
         s110JsonResponse(200, { success: true, status: 'completed', response: `reply ${seq}` })
       )
@@ -861,7 +879,7 @@ class S110Real {
     const original = internals.slackMessageFromHandoff(request)
     if (!original) throw new Error(`click fixture ${seq} is not a valid Slack hand-off`)
     internals.pendingApprovals.set(`s110-click-${seq}`, {
-      taskId: `task-${seq}`,
+      taskId: `task-${this.run}-${seq}`,
       requestId: `req-${seq}`,
       userId: original.sender,
       channelType: 'slack',
