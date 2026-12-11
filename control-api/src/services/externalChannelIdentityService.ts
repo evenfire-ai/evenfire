@@ -570,8 +570,10 @@ export async function selectIdentitiesOfKeyForUpdate(
 /**
  * Inserts an active identity; a concurrent insert of the key wins through the
  * active-key unique index, and the re-select returns whichever user holds it.
- * The re-select locks that row, inserted here or not, so a disable of the key
- * waits until the account row the caller writes next is committed.
+ * The re-select locks that row. If another transaction had committed it, a
+ * disable of the key waits until this transaction ends, with the account row
+ * the caller writes next, if any. If this call inserted it, a disable sees it
+ * only once this transaction commits.
  * `inserted` is true when this call created the row.
  */
 export async function insertIdentity(
