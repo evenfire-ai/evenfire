@@ -2,7 +2,6 @@ import {
   ControlApiError,
   type ControlApiQuery,
   controlApiRequest,
-  controlApiRequestWithStatus,
   isControlApiInvalidSession,
 } from '../controlApiClient.js'
 import { ChannelMapping, TeamDirectoryResult, TeamRole, UserAgentsResponse } from '../types.js'
@@ -184,19 +183,6 @@ export async function listMySessions(
     query,
     userSessionToken: sessionToken,
   })
-}
-
-export async function hideMySession(
-  userId: string,
-  agent: string,
-  chatId: string,
-  sessionToken: string
-): Promise<void> {
-  await controlApiRequestWithStatus<unknown>(
-    'DELETE',
-    `/external/users/${userId}/sessions/${encodeURIComponent(agent)}/${encodeURIComponent(chatId)}`,
-    { userSessionToken: sessionToken }
-  )
 }
 
 export async function hideMySessions(

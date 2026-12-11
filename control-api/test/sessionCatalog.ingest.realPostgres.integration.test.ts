@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { Pool } from 'pg'
 import request from 'supertest'
@@ -8,6 +8,7 @@ import {
   parseInvalidBatchError,
   parseStaleEpochError,
 } from '@clerum/session-catalog-contract'
+import { config } from '../src/config.js'
 import { initDb } from '../src/db.js'
 import {
   sessionCatalogEpochAdoptedTotal,
@@ -37,6 +38,22 @@ import {
 } from './helpers/sessionCatalogRealPostgres.js'
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
+
+// The limiter's Postgres counter runs on its own pool, outside this suite's
+// database. It answers "allowed" here, or "backend unavailable" when a test
+// needs the limiter's own in-process counter to count for real.
+const limiterBackend = vi.hoisted(() => ({ available: true }))
+vi.mock('../src/services/rateLimiterService.js', async importOriginal => ({
+  ...(await importOriginal<typeof import('../src/services/rateLimiterService.js')>()),
+  checkAndIncrement: vi.fn(async () => ({
+    allowed: limiterBackend.available,
+    remaining: 99,
+    resetMs: Date.now() + 60_000,
+    windowStartMs: Date.now(),
+    count: 1,
+    backendAvailable: limiterBackend.available,
+  })),
+}))
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -155,6 +172,38 @@ describeRealPostgres('session catalog ingest (C3/C4) on real PostgreSQL', () => 
       expect(parseBindingMismatchError(res.body)).toMatchObject({ ok: true, eventIndex: 0 })
       expect(await db.rows('some-recipe')).toEqual([])
     })
+  })
+
+  it('a Host past its ingest budget gets 429 without a write; another Host keeps its own budget', async () => {
+    const budget = config.sessionCatalogIngestRlPerMin
+    config.sessionCatalogIngestRlPerMin = 2
+    limiterBackend.available = false
+    try {
+      // The limiter's own counter is per router instance: one app for the whole test.
+      const app = db.app()
+      const hostRef = newHostRef()
+      const other = newHostRef()
+      const epoch = `${dbId()}.1`
+      const batch = (host: string, version: number, chatId: string) =>
+        postBatch(
+          app,
+          {
+            hostEpoch: epoch,
+            events: [upsertEvent(version, session({ userId, hostRef: host, chatId }))],
+          },
+          hostToken(host)
+        )
+      expect((await batch(hostRef, 1, 'a')).status).toBe(200)
+      expect((await batch(hostRef, 2, 'b')).status).toBe(200)
+      const limited = await batch(hostRef, 3, 'c')
+      expect(limited.status).toBe(429)
+      expect(Number(limited.headers['retry-after'])).toBeGreaterThan(0)
+      expect((await db.rows(hostRef)).map(r => r.chatId)).toEqual(['a', 'b'])
+      expect((await batch(other, 1, 'a')).status).toBe(200)
+    } finally {
+      config.sessionCatalogIngestRlPerMin = budget
+      limiterBackend.available = true
+    }
   })
 
   it('S-2 (H2): a retried batch over existing rows is ignored by version and answers the same', async () => {

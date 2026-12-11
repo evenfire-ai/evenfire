@@ -7,14 +7,24 @@ import {
   decodeSessionCatalogCursor,
 } from '@clerum/session-catalog-contract'
 import { pool as corePool, withTransaction } from '../../db.js'
+import { type Logger, rootLogger } from '../../observability/logger.js'
+import { sessionCatalogTitleUnreadableTotal } from '../../observability/metrics.js'
 import { msToTimestamptz, resolveTitleCrypto } from './ingestService.js'
-import { type SessionCatalogTitleCryptoConfig, decryptTitle } from './titleCrypto.js'
+import {
+  type SessionCatalogTitleCryptoConfig,
+  type TitleUnreadableReason,
+  readTitle,
+} from './titleCrypto.js'
+
+const moduleLog = rootLogger.child({ module: 'session-catalog' })
 
 type Queryable = Pick<Pool, 'query'>
 
 export type SessionCatalogReadDeps = {
   pool?: Pool
   titleCrypto?: SessionCatalogTitleCryptoConfig
+  /** The request's logger, so these lines keep its correlationId. */
+  log?: Logger
 }
 
 export type SessionCatalogListRequest = {
@@ -107,14 +117,39 @@ export async function listSessionCatalogPage(
     position?.h ?? null,
     position?.c ?? null,
   ])
-  const rows: SessionCatalogDbRow[] = result.rows.map(row => ({
-    hostRef: row.host_ref,
-    chatId: row.chat_id,
-    title: decryptTitle(
+  const unreadable = new Map<TitleUnreadableReason, number>()
+  const rows: SessionCatalogDbRow[] = result.rows.map((row, index) => {
+    const read = readTitle(
       titleCrypto,
       { hostRef: row.host_ref, userId: request.userId, chatId: row.chat_id },
       { ciphertext: row.title_ct, nonce: row.title_nonce, keyVersion: row.title_key_version }
-    ),
+    )
+    // The extra row only tells whether a next page exists; it is not served.
+    if (read.unreadable !== null && index < request.limit) {
+      unreadable.set(read.unreadable, (unreadable.get(read.unreadable) ?? 0) + 1)
+    }
+    return projectRow(row, read.title)
+  })
+  if (unreadable.size > 0) reportUnreadableTitles(unreadable, deps.log ?? moduleLog)
+  return { kind: 'page', page: buildSessionCatalogPage(rows, { ...query, limit: request.limit }) }
+}
+
+// A rotated or regenerated key makes every stored title unreadable at once,
+// which the catalog serves as "no title" without failing: this is the only
+// signal of it. Counts only, never an identity of the rows.
+function reportUnreadableTitles(counts: Map<TitleUnreadableReason, number>, log: Logger): void {
+  for (const reason of counts.keys()) sessionCatalogTitleUnreadableTotal.inc({ reason })
+  log.warn(
+    { event: 'session_catalog_title_unreadable', counts: Object.fromEntries(counts) },
+    'session catalog titles unreadable under the current title key'
+  )
+}
+
+function projectRow(row: ListRow, title: string | null): SessionCatalogDbRow {
+  return {
+    hostRef: row.host_ref,
+    chatId: row.chat_id,
+    title,
     lastActivityAt: Number(row.last_activity_ms),
     turnCount: row.turn_count,
     messageCount: row.message_count,
@@ -125,8 +160,7 @@ export async function listSessionCatalogPage(
       row.pending_connect_server === null
         ? null
         : { mcpServerName: row.pending_connect_server, requestId: row.pending_connect_request_id! },
-  }))
-  return { kind: 'page', page: buildSessionCatalogPage(rows, { ...query, limit: request.limit }) }
+  }
 }
 
 /**

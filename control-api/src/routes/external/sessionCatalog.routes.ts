@@ -92,7 +92,7 @@ export function createExternalSessionCatalogRouter(deps: SessionCatalogReadDeps 
           : null
       const outcome = await listSessionCatalogPage(
         { userId: claims.userId, teamId, agent: agent.value, limit, cursor: cursor.value },
-        deps
+        { ...deps, log: req.log?.child({ module: 'session-catalog' }) ?? deps.log }
       )
       if (outcome.kind === 'invalid_cursor') {
         return res.status(400).json({ error: 'invalid_cursor' })
@@ -128,26 +128,6 @@ export function createExternalSessionCatalogRouter(deps: SessionCatalogReadDeps 
         }
         rejected.sort((a, b) => a.index - b.index)
         return res.status(200).json(buildHideBatchResponse({ hidden: outcome.hidden, rejected }))
-      } catch (error) {
-        return next(error)
-      }
-    }
-  )
-
-  router.delete(
-    '/external/users/:userId/sessions/:agent/:chatId',
-    ...mutationGuards,
-    async (req, res, next) => {
-      try {
-        const item = { agent: req.params.agent, chatId: req.params.chatId }
-        if (!isValidHiddenItem(item)) return res.status(400).json({ error: 'invalid_item' })
-        const userId = (req as ExternalAuthedRequest).externalAuth!.userId
-        // A single hide has no per-item answer to carry the rejection, so a key
-        // that does not fit under the cap is a conflict with the user's state;
-        // an already hidden key still answers 204.
-        const outcome = await hideSessionCatalogItems(userId, [item], deps)
-        if (outcome.overLimit.length > 0) return res.status(409).json({ error: 'hidden_limit' })
-        return res.status(204).end()
       } catch (error) {
         return next(error)
       }
