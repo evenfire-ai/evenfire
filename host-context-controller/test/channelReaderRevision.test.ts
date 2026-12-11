@@ -62,7 +62,7 @@ describe('reconcileChannelReaderRevision (cache-based)', () => {
     expect(appsApi.patchNamespacedDeployment).not.toHaveBeenCalled()
   })
 
-  it('patches each affected host exactly once when multiple CCs share a secret', async () => {
+  it('patches each affected host exactly once when multiple CCs name the same Secret', async () => {
     const sharedCCs: CommunicationChannelCRD[] = [
       {
         name: 'cc-1',
