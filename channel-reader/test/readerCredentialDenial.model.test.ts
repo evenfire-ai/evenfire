@@ -72,6 +72,7 @@ type ReaderPrivate = {
   adapterKeysByCommunicationChannel: Map<string, string>
   adapterKeysByRuntimeChannel: Map<string, string>
   startHandoffServer: () => Promise<void>
+  scheduleDeniedRetry: () => void
   drainConversationQueuesWithTimeout: (timeoutMs: number) => Promise<unknown>
 }
 
@@ -257,6 +258,8 @@ class World {
   last: { outcome: Outcome; denied: string[]; fires: number } | undefined
   /** When the loop may run the next pass, `firesAtEnd` being the CC events the last pass ended with. */
   retry = { needed: false, delayMs: 0, notBefore: 0, firesAtEnd: 0 }
+  /** CC events so far when the open pass scheduled its denied retry. */
+  firesAtSchedule: number | undefined
   /** Passes begun so far. */
   passes = 0
   /** The loop iteration in flight: what the model expects of it. */
@@ -311,6 +314,11 @@ class World {
         state.events.push('drain:end')
       }
     }
+    const realSchedule = internal.scheduleDeniedRetry.bind(reader)
+    internal.scheduleDeniedRetry = () => {
+      realSchedule()
+      this.firesAtSchedule = state.fires
+    }
     const realShutdown = reader.shutdownAdapters.bind(reader)
     reader.shutdownAdapters = async () => {
       state.events.push('shutdown')
@@ -349,9 +357,15 @@ class World {
     return this.retry.needed && now >= this.retry.notBefore
   }
 
-  /** The retry the reader must schedule after a pass that began with `firesAtBegin` CC events. */
+  /**
+   * The retry the reader must schedule after a pass that began with
+   * `firesAtBegin` CC events. The wrapper of `restart` resumes some microtasks
+   * after the reader scheduled its retry; an event that lands between the two
+   * comes after the pass, so it starts the delay over.
+   */
   private scheduleRetry(expected: ExpectedPass, threw: boolean, firesAtBegin: number): void {
-    const eventInPass = state.fires > firesAtBegin
+    const firesAtEnd = this.firesAtSchedule ?? state.fires
+    const eventInPass = firesAtEnd > firesAtBegin
     const eventSinceLastPass = firesAtBegin > this.retry.firesAtEnd
     let delayMs = eventInPass || eventSinceLastPass ? 0 : this.retry.delayMs
     let notBefore = 0
@@ -367,13 +381,14 @@ class World {
       needed: threw || denialOnly || eventInPass,
       delayMs,
       notBefore,
-      firesAtEnd: state.fires,
+      firesAtEnd,
     }
   }
 
   private beginPass(kind: PassStart['kind']): void {
     const internal = this.priv()
     this.passes += 1
+    this.firesAtSchedule = undefined
     if (kind === 'restart') {
       if (!this.passDue(Date.now())) this.failures.push(new Error('a pass ran before it was due'))
       if (state.fires === this.retry.firesAtEnd && this.retry.notBefore > 0) {
