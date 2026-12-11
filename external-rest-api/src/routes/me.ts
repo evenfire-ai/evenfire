@@ -20,7 +20,6 @@ import {
   getMyAgents,
   getMyContexts,
   getMyTeamDirectory,
-  hideMySession,
   hideMySessions,
   listMySessions,
   listTeams,
@@ -193,21 +192,6 @@ export function createMeRouter(): Router {
       next(error)
     }
   })
-
-  router.delete(
-    '/me/sessions/:agent/:chatId',
-    requireAuth,
-    async (req: AuthedRequest, res, next) => {
-      try {
-        const auth = req.auth!
-        await hideMySession(auth.userId, req.params.agent, req.params.chatId, extractAuthToken(req))
-        res.status(204).end()
-      } catch (error) {
-        if (relaySessionCatalogRateLimit(error, res)) return
-        next(error)
-      }
-    }
-  )
 
   router.put(
     '/me/profile',

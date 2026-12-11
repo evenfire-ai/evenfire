@@ -354,8 +354,12 @@ describe('SessionCatalogRebuildRegistrar', () => {
 
   it('H40: without either annotation there is no read at all', async () => {
     const { api, make, reconcile } = setup()
-    await reconcile(make(), {})
+    const registrar = make()
+    await reconcile(registrar, {})
     expect(api.calls).toEqual([])
+    // Control: the same registrar does call control-api once an annotation shows up.
+    await reconcile(registrar, { [REBUILD_REQUEST_ANNOTATION]: N1 })
+    expect(api.posts()).toEqual([N1])
   })
 
   it('U-C7-10: a terminal read keeps reading while the cached result is still an older value', async () => {

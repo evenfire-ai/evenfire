@@ -14,8 +14,10 @@ import {
   checkEventBinding,
   parseRebuildPhase,
 } from '@clerum/session-catalog-contract'
+import { config } from '../../config.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import { requireMcpHostJwt } from '../../middleware/mcpHostJwtAuth.js'
+import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
 import {
   type PageProblem,
@@ -24,6 +26,7 @@ import {
   applySessionCatalogRebuildPhase,
   pollSessionCatalogRebuild,
 } from '../../services/sessionCatalog/rebuildService.js'
+import { mcpHostRateLimitBucketKey } from '../../utils/auth/mcpHostJwtToken.js'
 import { bodyParserRejectionReason } from './sessionCatalog.routes.js'
 
 export const SESSION_CATALOG_REBUILD_PATH = '/mcp-host/session-catalog/rebuild'
@@ -158,11 +161,20 @@ export function createMcpHostSessionCatalogRebuildRoutes(deps: SessionCatalogReb
   // The app-wide parser skips this path (app.ts): pages are capped like
   // ingest batches, and the rebuilder splits a page past the cap.
   const phaseBodyParser = express.json({ limit: MAX_INGEST_BODY_BYTES, inflate: false })
+  // One budget per Host for the poll and every phase; the rebuilder retries a
+  // 429 with backoff within its hold window.
+  const rebuildRateLimit = rateLimitMiddleware({
+    bucketType: 'session_catalog_rebuild',
+    maxPerMinute: config.sessionCatalogRebuildRlPerMin,
+    getBucketKey: req => mcpHostRateLimitBucketKey('session-catalog-rebuild', req.mcpHostJwt),
+    onBackendUnavailable: 'process-memory',
+  })
 
   router.get(
     SESSION_CATALOG_REBUILD_PATH,
     mcpHostHttpMetrics('mcp_host_session_catalog_rebuild_poll'),
     requireMcpHostJwt,
+    rebuildRateLimit,
     (req: Request, res: Response, next: NextFunction) => {
       void (async () => {
         try {
@@ -215,6 +227,7 @@ export function createMcpHostSessionCatalogRebuildRoutes(deps: SessionCatalogReb
       next()
     },
     requireMcpHostJwt,
+    rebuildRateLimit,
     (req: Request, res: Response, next: NextFunction) => {
       void (async () => {
         try {

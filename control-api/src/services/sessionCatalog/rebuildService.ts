@@ -1,5 +1,6 @@
 import type { Pool } from 'pg'
 import {
+  MAX_ATTEMPTS,
   type ParsedCatalogEvent,
   type ParsedRebuildEndPhase,
   type ParsedRebuildPhase,
@@ -493,7 +494,7 @@ async function applyStart(
   ) {
     return { kind: 'started', attempt: row.attempt }
   }
-  if (row.attempt >= 3) {
+  if (row.attempt >= MAX_ATTEMPTS) {
     const failed = await finish(
       db,
       hostRef,
