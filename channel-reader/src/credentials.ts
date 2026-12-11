@@ -7,7 +7,7 @@
  * keys by channel type. HCC owns the "react to Secret content change" path
  * via Deployment annotation rolls; channel-reader itself only needs
  * `secrets: get` on each channel's own Secret, `cc-<channel-name>-credentials`.
- * HCC grants no other name, so a channel that names one is answered 403.
+ * A channel that names another Secret is refused here, before the API is called.
  */
 import type { CoreV1Api, V1Secret } from '@kubernetes/client-node'
 import type { CommunicationChannelCRD } from './types'
@@ -26,9 +26,18 @@ function getErrorCode(err: unknown): number | undefined {
 }
 
 /**
- * The reader's ServiceAccount may not read the Secret a CommunicationChannel
- * names (the API answered 403). The reader leaves that channel out of its
- * channel set instead of failing every channel of the Host.
+ * Name of a CommunicationChannel's own credentials Secret. Pinned, with the
+ * copies in control-api and HCC, to
+ * `tests/contracts/communication-channel-credentials-secret-names.json`.
+ */
+export function communicationChannelCredentialsSecretName(ccName: string): string {
+  return `cc-${ccName}-credentials`
+}
+
+/**
+ * The reader did not get the Secret a CommunicationChannel names: the Secret
+ * is not the channel's own, or the API answered 403. The reader leaves that
+ * channel out of its channel set instead of failing every channel of the Host.
  */
 export class SecretAccessDeniedError extends Error {
   readonly communicationChannelNamespace: string
@@ -38,11 +47,12 @@ export class SecretAccessDeniedError extends Error {
   constructor(
     communicationChannel: { namespace: string; name: string },
     secretName: string,
+    reason: string,
     options?: { cause?: unknown }
   ) {
     super(
       `Reading Secret ${secretName} of CommunicationChannel ` +
-        `${communicationChannel.namespace}/${communicationChannel.name} is forbidden`,
+        `${communicationChannel.namespace}/${communicationChannel.name} is denied: ${reason}`,
       options
     )
     this.name = 'SecretAccessDeniedError'
@@ -61,7 +71,8 @@ function decode(b64: string | undefined): string | undefined {
 // `control-api/src/services/communicationChannelCredentialsResolver.ts` (Figure
 // D delivery worker). Intentionally NOT shared as a package — divergent
 // lifecycles. Keep the two in sync by hand. See Figure D PR1 plan (Option C).
-// The typed 403 error exists only in the reader; control-api's resolver keeps rethrowing every non-404 error.
+// The typed denial error exists only in the reader; control-api's resolver keeps rethrowing every non-404 error.
+// Only the reader refuses a ref that is not the channel's own Secret; control-api's resolver reads the stored ref.
 export class CredentialsResolver {
   constructor(
     private readonly coreApi: Pick<CoreV1Api, 'readNamespacedSecret'>,
@@ -71,6 +82,17 @@ export class CredentialsResolver {
   async resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials> {
     const ref = cc.spec.credentialsSecretRef
     if (!ref?.name) return {}
+
+    // The reader's Role grants Secret names, not (channel, name) pairs: it lists
+    // this name when another channel of the Host owns it.
+    const ownSecretName = communicationChannelCredentialsSecretName(cc.name)
+    if (ref.name !== ownSecretName) {
+      throw new SecretAccessDeniedError(
+        cc,
+        ref.name,
+        `the channel's own Secret is ${ownSecretName}`
+      )
+    }
 
     let secret: V1Secret
     try {
@@ -86,7 +108,7 @@ export class CredentialsResolver {
         return {}
       }
       if (getErrorCode(err) === 403) {
-        throw new SecretAccessDeniedError(cc, ref.name, { cause: err })
+        throw new SecretAccessDeniedError(cc, ref.name, 'the API answered 403', { cause: err })
       }
       throw err
     }

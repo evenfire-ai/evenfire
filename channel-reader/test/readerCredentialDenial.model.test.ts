@@ -11,6 +11,7 @@ import {
   loopDriver,
   makeResolver,
   makeRpc,
+  ownSecret,
   resetState,
   state,
   telegramChannel,
@@ -95,6 +96,7 @@ type Witness = {
   secretReads: number
   swaps: number
   denials: number
+  foreignDenials: number
   restChecks: number
   startRejections: number
   eventsInPass: number
@@ -109,6 +111,7 @@ function newWitness(): Witness {
     secretReads: 0,
     swaps: 0,
     denials: 0,
+    foreignDenials: 0,
     restChecks: 0,
     startRejections: 0,
     eventsInPass: 0,
@@ -120,6 +123,8 @@ function newWitness(): Witness {
 
 const key = (channel: CommunicationChannelCRD) => `${channel.namespace}/${channel.name}`
 const secretOf = (channel: CommunicationChannelCRD) => channel.spec.credentialsSecretRef?.name
+const namesForeignSecret = (channel: CommunicationChannelCRD) =>
+  Boolean(secretOf(channel)) && secretOf(channel) !== ownSecret(channel.name)
 const byName = (a: CommunicationChannelCRD, b: CommunicationChannelCRD) =>
   a.name.localeCompare(b.name, 'en')
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -143,10 +148,11 @@ function leftOrChanged(
 }
 
 /**
- * Reference model of one pass. The pass reads the Secret of each credentialed
- * CC of its view in order and stops at the first answer that is neither a
- * grant, a 403 nor a 404. A 403 excludes the CC, a 404 resolves to no
- * credentials. When every credentialed CC is denied, `start` fails and
+ * Reference model of one pass. The pass reads the Secret of each CC of its view
+ * that names its own, in order, and stops at the first answer that is neither a
+ * grant, a 403 nor a 404. A 403 denies the CC, a 404 resolves to no
+ * credentials. A CC that names another Secret is denied without a read. The
+ * denied CCs are excluded. When every credentialed CC is denied, `start` fails and
  * `restart` keeps the running set unless a running CC left the view or
  * changed its spec. A `restart` whose effective set equals the running set
  * after a completed swap keeps the adapters; otherwise the set is swapped and
@@ -161,11 +167,12 @@ function expectedPass(
   previous: { running: CommunicationChannelCRD[]; swapComplete: boolean }
 ): ExpectedPass {
   const credentialed = view.filter(channel => Boolean(secretOf(channel)))
-  expect(reads.length).toBeLessThanOrEqual(credentialed.length)
+  const reading = credentialed.filter(channel => !namesForeignSecret(channel))
+  expect(reads.length).toBeLessThanOrEqual(reading.length)
   const answers = new Map<string, SecretAnswer | undefined>()
   reads.forEach((read, index) => {
-    expect(read.secret).toBe(secretOf(credentialed[index]!))
-    answers.set(credentialed[index]!.name, read.answer)
+    expect(read.secret).toBe(secretOf(reading[index]!))
+    answers.set(reading[index]!.name, read.answer)
   })
   const kept = { running: previous.running, swapComplete: previous.swapComplete }
 
@@ -181,8 +188,10 @@ function expectedPass(
       failedSecret: reads[failedRead]!.secret,
     }
   }
-  expect(reads).toHaveLength(credentialed.length)
-  const denied = credentialed.filter(channel => answers.get(channel.name) === 403)
+  expect(reads).toHaveLength(reading.length)
+  const denied = credentialed.filter(
+    channel => namesForeignSecret(channel) || answers.get(channel.name) === 403
+  )
   const nothingResolvable = denied.length > 0 && denied.length === credentialed.length
   if (nothingResolvable && (kind === 'start' || !leftOrChanged(previous.running, view))) {
     expect(connects).toHaveLength(0)
@@ -355,6 +364,7 @@ class World {
     const expected = expectedPass(pass.kind, view!, reads, connects, this.ref)
     this.witness.secretReads += reads.length
     if (expected.denied.length > 0) this.witness.denials += 1
+    if (expected.denied.some(namesForeignSecret)) this.witness.foreignDenials += 1
     if (state.fires > pass.fires) this.witness.eventsInPass += 1
     if (expected.outcome === 'connect-failed') this.witness.connectFailures += 1
 
@@ -564,9 +574,10 @@ class World {
 
   newChannel(credentialed: boolean, answer: SecretAnswer): CommunicationChannelCRD {
     this.nextId += 1
-    const secret = credentialed ? `s${this.nextId}` : undefined
+    const name = `cc${this.nextId}`
+    const secret = credentialed ? ownSecret(name) : undefined
     if (secret) state.secrets.set(secret, answer)
-    return telegramChannel(`cc${this.nextId}`, secret)
+    return telegramChannel(name, secret)
   }
 
   pickChannel(pick: number): CommunicationChannelCRD | undefined {
@@ -596,9 +607,10 @@ class World {
     return next
   }
 
+  /** Points a CC at a foreign Secret, or back at its own when it already names a foreign one. */
   rename(target: CommunicationChannelCRD, answer: SecretAnswer): CommunicationChannelCRD {
     this.nextEdit += 1
-    const secret = `${secretOf(target) ?? target.name}r${this.nextEdit}`
+    const secret = namesForeignSecret(target) ? ownSecret(target.name) : `foreign-r${this.nextEdit}`
     state.secrets.set(secret, answer)
     const next = clone(target)
     next.spec.credentialsSecretRef = { name: secret }
@@ -787,6 +799,7 @@ describe('reader credential denial model', () => {
     expect(witness.secretReads).toBeGreaterThan(0)
     expect(witness.swaps).toBeGreaterThan(0)
     expect(witness.denials).toBeGreaterThan(0)
+    expect(witness.foreignDenials).toBeGreaterThan(0)
     expect(witness.restChecks).toBeGreaterThan(0)
     expect(witness.startRejections).toBeGreaterThan(0)
     expect(witness.eventsInPass).toBeGreaterThan(0)

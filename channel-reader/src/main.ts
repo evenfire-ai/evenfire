@@ -760,7 +760,10 @@ export interface ChannelReaderOptions {
   credentialsResolver?: { resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials> }
 }
 
-/** A channel left out of the reader's set because its Secret may not be read. */
+/**
+ * A channel left out of the reader's set because it names a Secret that is not
+ * its own, or because the API answered 403 to the read.
+ */
 type DeniedChannel = { channel: CommunicationChannelCRD; secretName: string }
 
 /** Credentials prepared for a candidate channel set, before any adapter is touched. */
@@ -1004,9 +1007,10 @@ export class ChannelReader {
 
   /**
    * Resolve the credentials of a candidate channel set before any adapter is
-   * touched. A channel whose Secret the reader may not read (403) is logged and
-   * left out of `effective`; every other resolver error propagates. No Secret
-   * is read when the set has no Telegram, email, Slack or Teams channel.
+   * touched. A channel that names a Secret that is not its own, or whose Secret
+   * read answers 403, is logged and left out of `effective`; every other
+   * resolver error propagates. No Secret is read when the set has no Telegram,
+   * email, Slack or Teams channel.
    */
   private async prepareCredentials(view: CommunicationChannelCRD[]): Promise<PreparedCredentials> {
     const resolved = new Map<string, ResolvedCredentials>()
@@ -4005,7 +4009,7 @@ export class ChannelReader {
    * Restart the reader with new channel configurations (production mode only).
    *
    * Credentials are prepared before any adapter is touched. A channel whose
-   * Secret is forbidden is left out of the set. The adapters are swapped only
+   * credentials are denied is left out of the set. The adapters are swapped only
    * when the effective set differs from the running one or the last swap did
    * not complete. When no credentialed channel can be read, the running set is
    * kept unless a running channel left the view or changed its spec. Any
@@ -4122,7 +4126,7 @@ export class ChannelReader {
     this.running = true
     this.lastChannelResyncAt = Date.now()
 
-    // A channel whose Secret is forbidden is left out and retried every cycle.
+    // A channel whose credentials are denied is left out and retried every cycle.
     // When no credentialed channel can be read, or a Secret read fails for
     // another reason, start fails and the process exits.
     const prepared = await this.prepareCredentials(view)

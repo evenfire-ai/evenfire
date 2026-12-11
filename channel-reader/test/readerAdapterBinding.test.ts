@@ -12,6 +12,7 @@ import {
   internals,
   makeResolver,
   makeRpc,
+  ownSecret,
   resetState,
   secretReads,
   state,
@@ -29,6 +30,9 @@ vi.hoisted(() => {
 
 vi.mock('../src/k8sClient', async () => (await import('./readerHarness')).fakeWatcherModule())
 vi.mock('../src/channels', async () => (await import('./readerHarness')).fakeChannelsModule())
+
+const S0 = ownSecret('c0')
+const S1 = ownSecret('c1')
 
 let restoreConfig: () => void
 let warnSpy: ReturnType<typeof vi.spyOn>
@@ -82,12 +86,16 @@ function lookups(reader: ChannelReader): Lookups {
   return reader as unknown as Lookups
 }
 
-function slackChannel(name: string, secret: string): CommunicationChannelCRD {
-  return adapterTestChannel('slack', name, { spec: { credentialsSecretRef: { name: secret } } })
+function slackChannel(name: string): CommunicationChannelCRD {
+  return adapterTestChannel('slack', name, {
+    spec: { credentialsSecretRef: { name: ownSecret(name) } },
+  })
 }
 
-function teamsChannel(name: string, secret: string): CommunicationChannelCRD {
-  return adapterTestChannel('teams', name, { spec: { credentialsSecretRef: { name: secret } } })
+function teamsChannel(name: string): CommunicationChannelCRD {
+  return adapterTestChannel('teams', name, {
+    spec: { credentialsSecretRef: { name: ownSecret(name) } },
+  })
 }
 
 let handoffSeq = 0
@@ -147,11 +155,15 @@ describe('reader adapter binding', () => {
   ])(
     'a handoff for a CC with no adapter of its own is refused before it is enqueued (%s)',
     async (_label, withSibling) => {
-      const slackA = slackChannel('slack-a', 'sa')
-      const slackB = slackChannel('slack-b', 'sb')
-      const teamsA = teamsChannel('teams-a', 'ta')
-      const teamsB = teamsChannel('teams-b', 'tb')
-      state.secrets.set('sa', 'granted').set('sb', 404).set('ta', 'granted').set('tb', 404)
+      const slackA = slackChannel('slack-a')
+      const slackB = slackChannel('slack-b')
+      const teamsA = teamsChannel('teams-a')
+      const teamsB = teamsChannel('teams-b')
+      state.secrets
+        .set(ownSecret('slack-a'), 'granted')
+        .set(ownSecret('slack-b'), 404)
+        .set(ownSecret('teams-a'), 'granted')
+        .set(ownSecret('teams-b'), 404)
       const rpc = makeRpc()
       const reader = newReader(rpc)
       await bindDirect(reader, withSibling ? [slackA, slackB, teamsA, teamsB] : [slackB, teamsB])
@@ -195,9 +207,9 @@ describe('reader adapter binding', () => {
   describe('a queued job whose CC lost its adapter is skipped before the agent runs', () => {
     async function excludedWhileHeld(content: string, authorization = { authorized: true }) {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
-      const c0 = telegramChannel('c0', 's0')
-      const c1 = telegramChannel('c1', 's1')
-      state.secrets.set('s0', 'granted').set('s1', 'granted')
+      const c0 = telegramChannel('c0', S0)
+      const c1 = telegramChannel('c1', S1)
+      state.secrets.set(S0, 'granted').set(S1, 'granted')
       const held = gate()
       const rpc = makeRpc({
         authorizeProviderMessage: vi.fn(async (identity: { providerChannelId: string }) => {
@@ -219,10 +231,10 @@ describe('reader adapter binding', () => {
       await reader.pollCycle()
       await until(() => rpc.authorizeProviderMessage.mock.calls.length === 1, 'the job to start')
 
-      state.secrets.set('s1', 403)
+      state.secrets.set(S1, 403)
       fireWatch([c0, c1])
       const restarting = reader.restart()
-      await until(() => secretReads('s1') === 2, 'the pass to read s1')
+      await until(() => secretReads(S1) === 2, 'the pass to read s1')
       await vi.advanceTimersByTimeAsync(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
       await restarting
       expect(warnings().some(line => line.includes('Conversation queue drain timed_out'))).toBe(
@@ -247,7 +259,7 @@ describe('reader adapter binding', () => {
       ])
       expect(warnings()).toContain(noKeyLine('telegram', 'c1'))
       for (const line of [...skipLines, noKeyLine('telegram', 'c1')]) {
-        expect(line).not.toContain(tokenOf('s1'))
+        expect(line).not.toContain(tokenOf(S1))
         expect(line).not.toContain('message m-c1')
       }
       expect(rpc.sendMessage).not.toHaveBeenCalled()
@@ -321,7 +333,7 @@ describe('reader adapter binding', () => {
       )
       expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
 
-      state.secrets.set('s1', 'granted')
+      state.secrets.set(S1, 'granted')
       fireWatch([c0, c1])
       await reader.restart()
       expect(channelNames(reader)).toEqual(['c0', 'c1'])
@@ -348,9 +360,9 @@ describe('reader adapter binding', () => {
   })
 
   it('a Telegram CC with no Secret is not polled through a sibling', async () => {
-    const ta = telegramChannel('t-a', 'sa', { chatType: 'group' })
+    const ta = telegramChannel('t-a', ownSecret('t-a'), { chatType: 'group' })
     const tb = telegramChannel('t-b', undefined, { chatType: 'group' })
-    state.secrets.set('sa', 'granted')
+    state.secrets.set(ownSecret('t-a'), 'granted')
     const reader = newReader()
     await bindDirect(reader, [ta, tb])
     const taAdapter = telegramAdapterOf(reader, 't-a')!
@@ -390,12 +402,12 @@ describe('reader adapter binding', () => {
 
   it('email keeps its one bound adapter', async () => {
     const ea = adapterTestChannel('email', 'e-a', {
-      spec: { credentialsSecretRef: { name: 'se' } },
+      spec: { credentialsSecretRef: { name: ownSecret('e-a') } },
     })
     const eb = adapterTestChannel('email', 'e-b', {
-      spec: { credentialsSecretRef: { name: 'se' } },
+      spec: { credentialsSecretRef: { name: ownSecret('e-b') } },
     })
-    state.secrets.set('se', 'granted')
+    state.secrets.set(ownSecret('e-a'), 'granted').set(ownSecret('e-b'), 'granted')
     const rpc = makeRpc()
     const reader = newReader(rpc)
     await bindDirect(reader, [ea, eb])
@@ -420,12 +432,12 @@ describe('reader adapter binding', () => {
   })
 
   it('site 1 keeps its two warning lines', async () => {
-    const c1 = telegramChannel('c1', 's1')
+    const c1 = telegramChannel('c1', S1)
     const e1 = adapterTestChannel('email', 'e-1', {
-      spec: { credentialsSecretRef: { name: 'se' } },
+      spec: { credentialsSecretRef: { name: ownSecret('e-1') } },
     })
-    state.secrets.set('s1', 'granted').set('se', 404)
-    state.connectFailures.set(tokenOf('s1'), 1)
+    state.secrets.set(S1, 'granted').set(ownSecret('e-1'), 404)
+    state.connectFailures.set(tokenOf(S1), 1)
     const reader = newReader()
     // c1's key is bound before its connect, and the connect fails: the key has
     // no initialized adapter. e-1's Secret is missing, so it has no key at all.

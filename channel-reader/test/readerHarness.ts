@@ -165,6 +165,11 @@ async function answerSecretRead(name: string) {
   throw err
 }
 
+/** The only credentials Secret the reader reads for the channel `name`. */
+export function ownSecret(name: string): string {
+  return `cc-${name}-credentials`
+}
+
 /** Telegram token the fake API returns for a granted Secret. */
 export function tokenOf(secret: string): string {
   return `fixture-telegram-token-${secret}`
@@ -188,7 +193,7 @@ export function resetState(): void {
   readNamespacedSecret.mockClear()
 }
 
-/** A Telegram CommunicationChannel with one chat, reading `secret` when given. */
+/** A Telegram CommunicationChannel with one chat, naming `secret` when given. */
 export function telegramChannel(
   name: string,
   secret: string | undefined,
