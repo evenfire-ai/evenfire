@@ -42,6 +42,7 @@ import {
   ExecuteStepRequest,
   ExecuteStepResponse,
   PluginWorkloadSdkBootstrapRequest,
+  SuspiciousOutputRule,
   ToolCallRecord,
 } from './types'
 import { type McpHostRuntimeAuth, gateStep, refreshWithRecovery } from './userApprovalRequester'
@@ -835,10 +836,13 @@ export class WorkflowService {
    * Patterns detected:
    * 1. Contains XML-like tool call fragments (model tried to call tool as text)
    * 2. Very short output after many tool calls (model lost context)
-   * 3. Output is just a URL or code fragment
+   * 3. Output is just a URL
    */
-  private static isSuspiciousOutput(content: string, toolCallCount: number): boolean {
-    if (!content || content.length === 0) return true
+  private static isSuspiciousOutput(
+    content: string,
+    toolCallCount: number
+  ): SuspiciousOutputRule | null {
+    if (!content || content.length === 0) return 'empty'
 
     // Pattern 1: XML-like tool call fragments
     const hasToolCallFragment =
@@ -847,16 +851,108 @@ export class WorkflowService {
       /<\/tool_call>/.test(content) ||
       /^Tool call:\s/i.test(content.trim())
 
-    if (hasToolCallFragment) return true
+    if (hasToolCallFragment) return 'tool-call-fragment'
 
     // Pattern 2: Extremely short output after substantial tool usage
     // If the model made 5+ tool calls but produced < 100 chars, it likely lost context
-    if (toolCallCount >= 5 && content.length < 100) return true
+    if (toolCallCount >= 5 && content.length < 100) return 'short-after-tools'
 
     // Pattern 3: Output is just a URL
-    if (/^https?:\/\/\S+$/.test(content.trim())) return true
+    if (/^https?:\/\/\S+$/.test(content.trim())) return 'bare-url'
 
-    return false
+    return null
+  }
+
+  /** Call markup outside quoted code, `Tool call:` lines and their arguments, or a JSON call. */
+  private static isToolCallText(content: string): boolean {
+    // Markup quoted in code is not a call, unless the whole text is one fenced block.
+    const fence = /^```\w*\n([\s\S]*)\n```$/.exec(content.trim())
+    const body = fence && !fence[1].includes('\n```') ? fence[1] : content
+    const outsideCode = body.replace(/```[\s\S]*?```|`[^`\n]*`/g, ' ')
+    return (
+      /<tool_call[\s>]|<arg_key>|<arg_value>|<function=|<parameter=/.test(outsideCode) ||
+      WorkflowService.isToolCallLines(outsideCode) ||
+      WorkflowService.isToolCallJson(content.replace(/<\/tool_call>/g, ''))
+    )
+  }
+
+  /** `Tool call:` lines, each alone or with its JSON arguments, and under 100 other characters. */
+  private static isToolCallLines(text: string): boolean {
+    // `[ \t]` here and in isRealAnswer, not the rule's `\s`: a match must not take the next line.
+    const parts = text.split(/^Tool call:[ \t].*$/im)
+    if (parts.length < 2) return false
+    const other = parts.filter(part => WorkflowService.parseJsonValue(part.trim()) === undefined)
+    return other.join('').trim().length < 100
+  }
+
+  /**
+   * Not a call, and unflagged once stray tags and copied `Tool call:` lines are removed. They are
+   * removed only for this check: a real answer is returned as the model wrote it.
+   */
+  private static isRealAnswer(content: string, toolCallCount: number): boolean {
+    const plain = content
+      .replace(/<\/?(?:tool_call|arg_key|arg_value)>/g, '')
+      .replace(/^Tool call:[ \t].*$/gim, '')
+    return (
+      !WorkflowService.isToolCallText(content) &&
+      plain.trim() !== '' &&
+      WorkflowService.isSuspiciousOutput(plain, toolCallCount) === null
+    )
+  }
+
+  /** A JSON call alone, alone in a fence, or as a block that ends the text, fenced or not. */
+  private static isToolCallJson(text: string): boolean {
+    const trimmed = text.trim()
+    const fenced = /^```(?:json)?\n([\s\S]*)\n```$/.exec(trimmed)
+    const candidates = [fenced ? fenced[1] : trimmed]
+    const body = trimmed.endsWith('\n```') ? trimmed.slice(0, -4) : trimmed
+    // A block starts a line with { or [; only the last three such lines are tried.
+    for (let end = body.length; candidates.length < 4 && end > 0; ) {
+      const lineStart = body.lastIndexOf('\n', end - 1) + 1
+      if (lineStart > 0 && (body[lineStart] === '{' || body[lineStart] === '[')) {
+        candidates.push(body.slice(lineStart))
+      }
+      end = lineStart - 1
+    }
+    return candidates.some(WorkflowService.parsesAsToolCall)
+  }
+
+  private static parseJsonValue(text: string): unknown {
+    if (!text.startsWith('{') && !text.startsWith('[')) return undefined
+    try {
+      return JSON.parse(text)
+    } catch {
+      return undefined // model text that is not JSON is expected, not an error
+    }
+  }
+
+  private static parsesAsToolCall(candidate: string): boolean {
+    const parsed = WorkflowService.parseJsonValue(candidate)
+    if (parsed === undefined) return false
+    return (Array.isArray(parsed) ? parsed : [parsed]).some(call => {
+      if (typeof call !== 'object' || call === null) return false
+      const fn = (call as { function?: unknown }).function
+      const target = typeof fn === 'object' && fn !== null ? fn : call
+      return (
+        typeof (target as { name?: unknown }).name === 'string' &&
+        ('arguments' in target || 'parameters' in target)
+      )
+    })
+  }
+
+  private static suspiciousOutputCorrective(rule: SuspiciousOutputRule): string {
+    if (rule === 'tool-call-fragment') {
+      return (
+        '[SYSTEM] Your last reply looked like a tool call written as text. ' +
+        'To call a tool, use the tool-calling interface. If that reply was your final answer, ' +
+        'send it again in full without tool-call markup.'
+      )
+    }
+    return (
+      '[SYSTEM] Your previous response appears to be a malformed tool call or truncated output. ' +
+      'Instead, produce a comprehensive final response that summarizes ALL the information ' +
+      'you have gathered from your previous tool calls. Write the full analysis now.'
+    )
   }
 
   async executeStep(
@@ -945,6 +1041,56 @@ export class WorkflowService {
     let lengthContinuationAttempted = false
     let lengthPartialOutput = ''
     let providerOutputLengthExceeded = false
+    // One corrective per step; the flagged answer is kept as a fallback.
+    let correctiveRule: SuspiciousOutputRule | null = null
+    let keptOutput: string | null = null
+    let keptIsRealAnswer = false
+    let keptIsToolCall = false
+    let toolsResumedAfterCorrective = false
+    let outputRecovery: ExecuteStepResponse['outputRecovery']
+    let iterationsUsed = 0
+
+    /**
+     * After the corrective, any failure returns a real kept answer, unless the caller left or a
+     * required tool call never succeeded.
+     */
+    const keptAnswerOnFailure = (reason: string): ExecuteStepResponse | null => {
+      const rule = correctiveRule
+      const kept = keptOutput
+      if (
+        rule === null ||
+        kept === null ||
+        !keptIsRealAnswer ||
+        options.signal?.aborted ||
+        (req.toolChoice === 'required' && !toolsCalled.some(toolCallSucceeded))
+      ) {
+        return null
+      }
+      logger.info(
+        {
+          component: LOG_COMPONENT,
+          stepId: req.stepId,
+          rule,
+          outputLength: kept.length,
+          reason: sanitizeErrorMessage(reason),
+        },
+        'Step failed after the corrective; returning the kept answer'
+      )
+      return {
+        stepId: req.stepId,
+        status: 'completed',
+        output: kept,
+        toolsCalled,
+        tokensUsed: {
+          input: totalInputTokens,
+          output: totalOutputTokens,
+          total: totalInputTokens + totalOutputTokens,
+        },
+        completedAt: new Date().toISOString(),
+        durationMs: Date.now() - startTime,
+        outputRecovery: { rule, keptOriginal: true },
+      }
+    }
     const workflowExecutionId = WorkflowService.getWorkflowExecutionId(req.contextVars)
     const workflowTeamId = WorkflowService.getWorkflowTeamId(req.contextVars)
     const workflowUserId = WorkflowService.getWorkflowUserId(req.contextVars)
@@ -1210,13 +1356,17 @@ export class WorkflowService {
       const requiresToolCall = req.toolChoice === 'required'
 
       for (let i = 0; i < MAX_ITERATIONS; i++) {
+        iterationsUsed = i + 1
         onProgress?.({ iteration: i + 1 })
 
         if (abortController.signal.aborted) {
+          const reason = abortReason(abortController.signal)
+          const kept = keptAnswerOnFailure(reason)
+          if (kept) return kept
           return {
             stepId: req.stepId,
             status: 'failed',
-            error: abortReason(abortController.signal),
+            error: reason,
             toolsCalled,
             durationMs: Date.now() - startTime,
           }
@@ -1298,6 +1448,7 @@ export class WorkflowService {
           )
 
           if (response.tool_calls && response.tool_calls.length > 0) {
+            if (correctiveRule !== null) toolsResumedAfterCorrective = true
             // Process tool calls
             for (const call of response.tool_calls) {
               onProgress?.({ iteration: i + 1, toolCall: call.name })
@@ -1376,34 +1527,85 @@ export class WorkflowService {
             providerOutputLengthExceeded = true
             break
           }
-          const isSuspicious = WorkflowService.isSuspiciousOutput(
-            candidateOutput,
+          // First answer: judged by its last part, as before. Later answers: judged whole.
+          const answer = [lengthPartialOutput, candidateOutput].filter(Boolean).join('\n')
+          const suspiciousRule = WorkflowService.isSuspiciousOutput(
+            correctiveRule === null ? candidateOutput : answer,
             toolsCalled.length
           )
 
-          if (isSuspicious && i < MAX_ITERATIONS - 1) {
+          if (suspiciousRule && correctiveRule === null && i < MAX_ITERATIONS - 1) {
+            correctiveRule = suspiciousRule
+            if (answer.trim()) {
+              keptOutput = answer
+              keptIsRealAnswer = WorkflowService.isRealAnswer(answer, toolsCalled.length)
+              keptIsToolCall = WorkflowService.isToolCallText(answer)
+            }
+            // A later continuation belongs to the retry.
+            lengthPartialOutput = ''
             logger.info(
               {
                 component: LOG_COMPONENT,
                 stepId: req.stepId,
                 iteration: i + 1,
-                outputLength: candidateOutput.length,
+                outputLength: answer.length,
+                rule: suspiciousRule,
               },
               'Step response looks suspicious; requesting proper summary'
             )
             messages.push({ role: 'assistant', content: candidateOutput })
             messages.push({
               role: 'user',
-              content:
-                '[SYSTEM] Your previous response appears to be a malformed tool call or truncated output. ' +
-                'Do NOT attempt to call any more tools. Instead, produce a comprehensive final response ' +
-                'that summarizes ALL the information you have gathered from your previous tool calls. ' +
-                'Write the full analysis now.',
+              content: WorkflowService.suspiciousOutputCorrective(suspiciousRule),
             })
             continue // Retry with corrective prompt
           }
 
-          finalOutput = [lengthPartialOutput, candidateOutput].filter(Boolean).join('\n')
+          // After the corrective, a blank answer, or a call that is flagged or competes with a
+          // real kept answer, is no answer, and a kept call never wins. A real kept answer
+          // yields only to a clean answer of 100+ characters or, after more tool use, to a
+          // flagged answer that is still real. Once tools resume, other kept answers give way,
+          // and no answer on the last iteration hits the iteration limit.
+          const blank = answer.trim() === ''
+          const shieldsKept =
+            correctiveRule !== null && keptIsRealAnswer && suspiciousRule === null && !blank
+          const laterIsToolCall =
+            correctiveRule !== null &&
+            (suspiciousRule !== null || shieldsKept) &&
+            WorkflowService.isToolCallText(answer)
+          const laterIsNoAnswer = blank || laterIsToolCall
+          const laterIsShortNote = shieldsKept && !laterIsToolCall && answer.trim().length < 100
+          const laterIsRealAnswer =
+            suspiciousRule !== null && WorkflowService.isRealAnswer(answer, toolsCalled.length)
+          const keptLoses =
+            keptIsToolCall ||
+            (toolsResumedAfterCorrective
+              ? !keptIsRealAnswer ||
+                laterIsRealAnswer ||
+                (laterIsNoAnswer && i === MAX_ITERATIONS - 1)
+              : laterIsRealAnswer && !keptIsRealAnswer)
+          const kept =
+            (suspiciousRule !== null || laterIsNoAnswer || laterIsShortNote) &&
+            keptOutput !== null &&
+            !keptLoses
+              ? keptOutput
+              : null
+          if (kept !== null) {
+            logger.info(
+              {
+                component: LOG_COMPONENT,
+                stepId: req.stepId,
+                iteration: i + 1,
+                outputLength: answer.length,
+                rule: suspiciousRule,
+              },
+              'Step answer after the corrective is no better; keeping the first answer'
+            )
+          }
+          finalOutput = kept ?? (correctiveRule !== null && laterIsNoAnswer ? '' : answer)
+          if (correctiveRule) {
+            outputRecovery = { rule: correctiveRule, keptOriginal: kept !== null }
+          }
           break
         } else {
           // No tools — single LLM call
@@ -1449,6 +1651,8 @@ export class WorkflowService {
       }
 
       if (providerOutputLengthExceeded) {
+        const kept = keptAnswerOnFailure(PROVIDER_LENGTH_ERROR)
+        if (kept) return kept
         return {
           stepId: req.stepId,
           status: 'failed',
@@ -1482,17 +1686,30 @@ export class WorkflowService {
       // than failing the entire workflow — the collected tool results are still valuable.
       if (!finalOutput) {
         const toolSummary = toolsCalled.map(t => `${t.serverName}__${t.toolName}`).join(', ')
+        // Only an early end after the corrective gets the no-answer note.
+        const endedEarly = correctiveRule !== null && iterationsUsed < MAX_ITERATIONS
+        const ranOut = !endedEarly
         finalOutput =
-          `[Note: Research reached the iteration limit (${MAX_ITERATIONS} iterations, ${toolsCalled.length} tool calls: ${toolSummary}). ` +
+          (ranOut
+            ? `[Note: Research reached the iteration limit (${MAX_ITERATIONS} iterations, ${toolsCalled.length} tool calls: ${toolSummary}). `
+            : `[Note: The model returned no final answer (${iterationsUsed} of ${MAX_ITERATIONS} iterations, ${toolsCalled.length} tool calls: ${toolSummary}). `) +
           `The information gathered above represents partial results. A follow-up step can synthesize these findings.]`
+        // Note first so consumers see an incomplete output; a kept call is never appended.
+        const appendKept =
+          correctiveRule !== null && keptOutput !== null && ranOut && !keptIsToolCall
+        if (appendKept) finalOutput += `\n\n${keptOutput}`
+        if (correctiveRule) outputRecovery = { rule: correctiveRule, keptOriginal: appendKept }
         logger.info(
           {
             component: LOG_COMPONENT,
             stepId: req.stepId,
             maxIterations: MAX_ITERATIONS,
+            iteration: iterationsUsed,
             toolCallCount: toolsCalled.length,
           },
-          'Step reached max iterations; returning partial results'
+          ranOut
+            ? 'Step reached max iterations; returning partial results'
+            : 'Step ended without a final answer; returning partial results'
         )
       }
 
@@ -1508,6 +1725,9 @@ export class WorkflowService {
         },
         completedAt: new Date().toISOString(),
         durationMs: Date.now() - startTime,
+        ...(correctiveRule
+          ? { outputRecovery: outputRecovery ?? { rule: correctiveRule, keptOriginal: false } }
+          : {}),
       }
     } catch (err) {
       const rawError = err instanceof Error ? err.message : String(err)
@@ -1526,6 +1746,8 @@ export class WorkflowService {
         },
         'Step caught error'
       )
+      const kept = keptAnswerOnFailure(rawError)
+      if (kept) return kept
       // F-9 fix: surface timeout errors with canonical error code (matches abort-check at loop top)
       if (rawError === 'step-timeout') {
         return {
