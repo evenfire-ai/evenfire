@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react'
 import {
   type TaskKey,
   type TaskState,
@@ -12,6 +20,7 @@ import {
   COMPOSER_MAX_NON_IMAGE_BODY_BYTES,
   COMPOSER_MAX_REQUEST_BODY_BYTES,
   COMPOSER_MAX_TOTAL_FILE_BASE64_BYTES,
+  composerImageBudget,
 } from '@constants/attachments'
 import { LOCATION_REFERENCE_LIMIT_REASON } from '@constants/tabReferenceSuggestion'
 import {
@@ -22,10 +31,22 @@ import { runChatSwitchRequest } from '@lib/chatSwitchRequest'
 import type { PendingChatSwitchRequest, ProvisionalSelection } from '@lib/chatSwitchRequest.types'
 import { truncateTitle } from '@lib/chatTitle'
 import {
+  beginComposerDraftHandoff,
   clearAllComposerDrafts,
   clearComposerDraft,
+  clearComposerDraftOwner,
+  discardComposerDraft,
+  discardComposerDraftHandoff,
+  endAllComposerDraftHandoffs,
+  endComposerDraftHandoff,
+  finishComposerDraftSend,
   getComposerDraft,
   getComposerDraftRevision,
+  isComposerDraftOwnerActiveForAgent,
+  isComposerDraftOwnerAttachmentLive,
+  moveComposerDraftOwnerToSaved,
+  releaseMovedComposerDraftReturn,
+  restoreMovedComposerDraft,
   setComposerDraft,
 } from '@lib/composerDraftStore'
 import {
@@ -39,6 +60,7 @@ import {
   composerRequestBaseContent,
   mapComposerAttachmentsToHostRequest,
 } from '@lib/composerHostRequest'
+import { composerImageBudgetError } from '@lib/composerImageValidation'
 import { buildComposerLocationReferences } from '@lib/composerLocationReferences'
 import { buildComposerRequestContent } from '@lib/composerReferencesPrompt'
 import {
@@ -401,6 +423,11 @@ const EMPTY_PROGRESS_MAP: Record<string, TaskProgress> = Object.freeze({})
 
 interface UseAgentChatControllerParams {
   selectedAgent: string | null
+  composerOwnerId?: string | null
+  resolveComposerOwnerId?: (agentRef: string | null, chatId: string | null) => string | null
+  getComposerOwnerAgent?: (ownerId: string) => string | null
+  isComposerOwnerLive?: (ownerId: string) => boolean
+  liveComposerOwnerIds?: readonly string[]
   agentNames: string[]
   currentUserId?: string
   currentTeamId: string
@@ -435,6 +462,13 @@ interface UseAgentChatControllerParams {
   getHostAuthorityEpoch: (agentRef: string) => number
   /** Changes whenever a Host is held, released, or the authority scope resets. */
   hostAuthorityRevision: number
+  isCurrentBlankDraftOwner?: (ownerId: string, agentRef: string) => boolean
+  publishFirstSendChat?: (
+    ownerId: string,
+    agentRef: string,
+    chatId: string,
+    title?: string
+  ) => boolean
   /**
    * The authenticated principal's own team (`me.teamId`), with no directory
    * fallback. The chat delete fence and its tombstones are scoped to it, the
@@ -445,6 +479,11 @@ interface UseAgentChatControllerParams {
 
 export function useAgentChatController({
   selectedAgent,
+  composerOwnerId,
+  resolveComposerOwnerId,
+  getComposerOwnerAgent,
+  isComposerOwnerLive,
+  liveComposerOwnerIds,
   agentNames,
   currentUserId,
   currentTeamId,
@@ -465,6 +504,8 @@ export function useAgentChatController({
   isHostAccessBlocked,
   getHostAuthorityEpoch,
   hostAuthorityRevision,
+  isCurrentBlankDraftOwner,
+  publishFirstSendChat,
   chatAuthorityTeamId,
 }: UseAgentChatControllerParams) {
   const chatStore = useChatStore()
@@ -490,6 +531,17 @@ export function useAgentChatController({
 
   const [activeChatId, setActiveChatId] = useState<string | null>(null)
   const selectionIntentRevisionRef = useRef(0)
+  const committedNavItemRef = useRef(navItem)
+  const composerViewIntentRevisionRef = useRef(0)
+  useLayoutEffect(() => {
+    if (committedNavItemRef.current === navItem) return
+    committedNavItemRef.current = navItem
+    composerViewIntentRevisionRef.current += 1
+  }, [navItem])
+  const invalidateComposerViewIntent = useCallback(() => {
+    endAllComposerDraftHandoffs()
+    composerViewIntentRevisionRef.current += 1
+  }, [])
   // Effects can share an in-flight execution or its successful same-intent
   // result. A previously rejected execution instead permits an independent retry.
   const pendingChatSwitchRequestRef = useRef<PendingChatSwitchRequest | null>(null)
@@ -543,6 +595,11 @@ export function useAgentChatController({
     onHostAccessRevoked: onCatalogHostAccessRevoked,
     onHostAuthorityUncertain: onCatalogHostAuthorityUncertain,
   })
+  const resolvedComposerOwnerId =
+    resolveComposerOwnerId?.(selectedAgent, activeChatId) ?? composerOwnerId
+  const composerOwnerAgent = resolvedComposerOwnerId
+    ? (getComposerOwnerAgent?.(resolvedComposerOwnerId) ?? null)
+    : null
   const {
     chatList,
     chatListLoading,
@@ -628,6 +685,7 @@ export function useAgentChatController({
   }, [cancelOlderMessagesLoad])
   const beginSelectionIntent = useCallback(
     (startsHistoryLoad = false) => {
+      endAllComposerDraftHandoffs()
       // A switch that follows keeps the view; it inherits a live mark itself.
       if (startsHistoryLoad) provisionalSelectionRef.current = null
       else withdrawProvisionalSelection()
@@ -755,6 +813,10 @@ export function useAgentChatController({
     navItem,
     selectedAgent,
   })
+  const isChatProjectionCurrent = useCallback((agentRef: string, chatId: string | null) => {
+    const visible = activeChatVisibilityRef.current
+    return visible.selectedAgent === agentRef && visible.activeChatId === chatId
+  }, [])
   // #1091 A9: per-mount, like the FSM store, so test renders stay isolated.
   const transcriptMemoRef = useRef<ReturnType<typeof createTranscriptMemo> | null>(null)
   if (!transcriptMemoRef.current) {
@@ -925,12 +987,18 @@ export function useAgentChatController({
   )
 
   const {
+    composerAttachmentOwnerKey,
     composerImageAttachments,
     composerFileAttachments,
     composerFileRefusals,
-    composerAttachmentRevisionRef,
+    getComposerAttachmentRevision,
+    captureComposerAttachmentSnapshot,
+    composerAttachmentResetReadyRef,
     composerReferenceAttachments,
     resetComposerAttachments,
+    consumeComposerAttachments,
+    hasPendingComposerAttachments,
+    captureComposerImageReadOwner,
     clearComposerDraft,
     handleAddComposerImageAttachments,
     handleUpdateComposerImageAttachment,
@@ -944,7 +1012,14 @@ export function useAgentChatController({
     addSuggestedLocationReference,
     restoreComposerImageAttachments,
     restoreComposerReferenceAttachments,
-  } = useComposerAttachments({ selectedAgent, clearSendError: clearComposerSendError })
+  } = useComposerAttachments({
+    ownerId: resolvedComposerOwnerId,
+    isComposerOwnerLive,
+    liveComposerOwnerIds,
+    acceptedDestinationAgent: composerOwnerAgent,
+    selectedAgent,
+    clearSendError: clearComposerSendError,
+  })
 
   // R2-M1 — cancel-restorations parked while their originating chat is not the
   // active one, keyed `${agentRef}::${chatId}`. Memory-only, same lifetime as
@@ -1661,7 +1736,7 @@ export function useAgentChatController({
   // §5d: chat CRUD (handleCreateChat / handleRename[ForAgent] / handleDelete[ForAgent])
   // now lives in `useChatListController` — it owns both lists and mutates them
   // in sync. The active-chat concerns it needs (switchToChat, scrollChatToBottom,
-  // dispatchSession, clearComposerDraft, the live activeChatId) reach it through
+  // dispatchSession, discardComposerDraft, the live activeChatId) reach it through
   // `chatListHostRef`, assigned just below now that switchToChat is defined.
   const {
     handleCreateChat,
@@ -1681,7 +1756,7 @@ export function useAgentChatController({
       clearActiveChat,
       scrollChatToBottom,
       dispatchSession,
-      clearComposerDraft,
+      discardComposerDraft,
       getActiveChatId: () => activeChatVisibilityRef.current.activeChatId,
       getChatSwitchInFlight: () => {
         const view = activeChatVisibilityRef.current
@@ -2879,6 +2954,11 @@ export function useAgentChatController({
         // `deps.telemetry`) with the real outcome, so no manual log here.
         const applyFallback = () => {
           if (!terminalStillAuthorized()) return
+          const retained = retainedSends.getRetainedSendSnapshot(
+            agentRef,
+            chatId,
+            state.userMessageId
+          )
           dropActivity()
           liveDepsRef.current.pushToast(`Message to ${agentRef} failed.`, 'error')
           updateMessageProgress(agentRef, state.userMessageId, () => ({
@@ -2906,6 +2986,10 @@ export function useAgentChatController({
               message: result.message,
               kind: 'network',
               timestamp: Date.now(),
+              agentRef,
+              chatId,
+              workspaceTabId: retained?.workspaceTabId ?? null,
+              userMessageId: state.userMessageId,
             })
           }
           setIdle()
@@ -3475,8 +3559,19 @@ export function useAgentChatController({
       files: ReadyComposerFileAttachment[] = readyComposerFiles,
       references: ComposerReferenceAttachment[] = composerReferenceAttachments,
       preserveComposer = false,
-      originWorkspaceTabId?: string | null
+      originWorkspaceTabId?: string | null,
+      capturedAttachmentRevision?: number,
+      carriedImageIds: readonly string[] = []
     ) => {
+      if (
+        resolvedComposerOwnerId &&
+        (!composerOwnerAgent || composerOwnerAgent !== selectedAgent)
+      ) {
+        setAgentError(
+          'This draft is not accepted for the selected agent. Select the agent for this draft before sending.'
+        )
+        return
+      }
       const sendScope = sendScopeGeneration.current
       const sendScopeIdentity = currentAuthScopeRef.current
       const originalDraftChat = activeChatVisibilityRef.current.activeChatId
@@ -3486,11 +3581,13 @@ export function useAgentChatController({
         originalDraftAgent ?? undefined,
         originWorkspaceTabId
       )
-      const originalAttachmentRevision = composerAttachmentRevisionRef.current
+      const originalAttachmentRevision =
+        capturedAttachmentRevision ?? getComposerAttachmentRevision(composerAttachmentOwnerKey)
       const trimmedContent = content.trim()
       const effectiveAttachments = [...attachments]
       const effectiveFiles = [...files]
       const effectiveReferences = [...references]
+      if (!composerAttachmentResetReadyRef.current) return
       if (
         !selectedAgent ||
         isHostAccessBlocked(selectedAgent) ||
@@ -3505,6 +3602,17 @@ export function useAgentChatController({
       // Read the chat id from the ref (updated synchronously by auto-create /
       // switchToChat) rather than state, which may not have committed yet.
       const currentChatId = activeChatVisibilityRef.current.activeChatId
+      if (
+        activeChatVisibilityRef.current.selectedAgent !== selectedAgent ||
+        (currentChatId !== null && currentChatId !== activeChatId)
+      )
+        return
+      if (
+        !currentChatId &&
+        (!originWorkspaceTabId ||
+          !isComposerDraftOwnerActiveForAgent(originWorkspaceTabId, selectedAgent))
+      )
+        return
       if (currentChatId && isChatDeleted(selectedAgent, currentChatId)) return
       // An unconfirmed selection is read-only; the draft stays in the composer.
       if (currentChatId && provisionalSelectionFor(selectedAgent, currentChatId)) return
@@ -3514,7 +3622,9 @@ export function useAgentChatController({
       const sendSetupOwner = { id: Symbol('agent-send-setup'), agentRef: sendAgent }
       agentSendSetupOwnerRef.current = sendSetupOwner
       agentSendInFlightRef.current = true
+      let releaseMovedReturn = () => {}
       const releaseSendSetup = () => {
+        releaseMovedReturn()
         if (agentSendSetupOwnerRef.current !== sendSetupOwner) return
         agentSendSetupOwnerRef.current = null
         agentSendInFlightRef.current = false
@@ -3546,6 +3656,19 @@ export function useAgentChatController({
         // carry exactly this identity (no re-reading an intent after the awaits).
         visualModelForSend = selection.intentModel ?? selection.effectiveModel ?? undefined
         visualModelRevisionForSend = selection.confirmedRevision ?? undefined
+        if (carriedImageIds.length) {
+          const imageBlocker = composerImageBudgetError(
+            effectiveAttachments,
+            composerImageBudget(selection.data?.provider),
+            carriedImageIds
+          )
+          if (imageBlocker) {
+            setAgentError(imageBlocker)
+            pushToast(imageBlocker, 'error')
+            releaseSendSetup()
+            return
+          }
+        }
       }
       // #666 — build the structured references before anything is cleared or
       // created. A selection past the shared limit (or an invalid reference)
@@ -3622,7 +3745,11 @@ export function useAgentChatController({
       // list response cannot replace the chat created by this send. Capture this
       // intent only after validation has accepted the exact request.
       let sendChatId = currentChatId
+      let movedBlankDraft = false
+      let shouldPreserveComposerAttachmentHandoff = false
+      let preserveComposerAttachmentHandoff = false
       const sendSelectionIntentRevision = currentChatId ? null : beginSelectionIntent()
+      const sendComposerViewIntentRevision = composerViewIntentRevisionRef.current
       if (sendSelectionIntentRevision !== null) clearPendingSelection(sendAgent)
       const sendAuthScopeIsCurrent = () =>
         sendScope === sendScopeGeneration.current &&
@@ -3636,6 +3763,7 @@ export function useAgentChatController({
       // Captured for the retention snapshot: the model this attempt actually
       // asked for (issue #654), readable from the catch below.
       let requestModelForRetention: string | undefined
+      let keepAttachmentHandoff = false
       // B10: when a chat is auto-created by this send, the `chatList` captured in
       // this closure predates it, so the auto-title lookup below would miss it and
       // never title the chat on message 1 (then mis-title it on message 2). Keep
@@ -3650,6 +3778,31 @@ export function useAgentChatController({
           if (!sendStillAuthorized()) {
             releaseSendSetup()
             return
+          }
+          const canPromoteCreatedChat =
+            wasSendChatVisible &&
+            sendSelectionIntentRevision !== null &&
+            composerViewIntentRevisionRef.current === sendComposerViewIntentRevision &&
+            selectionIntentRevisionRef.current === sendSelectionIntentRevision &&
+            activeChatVisibilityRef.current.selectedAgent === sendAgent &&
+            activeChatVisibilityRef.current.activeChatId === null &&
+            (!originWorkspaceTabId ||
+              !isCurrentBlankDraftOwner ||
+              isCurrentBlankDraftOwner(originWorkspaceTabId, sendAgent))
+          const movedDraft =
+            originalDraftChat !== null ||
+            (canPromoteCreatedChat &&
+              Boolean(originWorkspaceTabId) &&
+              moveComposerDraftOwnerToSaved(
+                originWorkspaceTabId!,
+                sendAgent,
+                chatId,
+                originalDraftRevision
+              ))
+          movedBlankDraft = originalDraftChat === null && movedDraft
+          if (movedBlankDraft && originWorkspaceTabId) {
+            releaseMovedReturn = () =>
+              releaseMovedComposerDraftReturn(originWorkspaceTabId, sendAgent, chatId)
           }
           chatStore.clearCachedRemoteData()
           autoCreatedMeta = meta
@@ -3666,13 +3819,7 @@ export function useAgentChatController({
             chatStore.clearPreChatModel(sendAgent)
           }
           migrateHeldApprovalMode(sendAgent, chatId)
-          if (
-            wasSendChatVisible &&
-            sendSelectionIntentRevision !== null &&
-            selectionIntentRevisionRef.current === sendSelectionIntentRevision &&
-            activeChatVisibilityRef.current.selectedAgent === sendAgent &&
-            activeChatVisibilityRef.current.activeChatId === null
-          ) {
+          if (canPromoteCreatedChat && movedDraft) {
             activeChatVisibilityRef.current = {
               ...activeChatVisibilityRef.current,
               activeChatId: chatId,
@@ -3681,6 +3828,10 @@ export function useAgentChatController({
             setActiveChatId(chatId)
             activeChatLocalPageRequestRef.current = null
             setChatMessages([])
+            if (movedBlankDraft && originWorkspaceTabId) {
+              publishFirstSendChat?.(originWorkspaceTabId, sendAgent, chatId, meta.title)
+              beginComposerDraftHandoff(originWorkspaceTabId)
+            }
           }
           await chatStore.setLastActive(sendAgent, chatId)
           if (!sendStillAuthorized()) {
@@ -3810,6 +3961,7 @@ export function useAgentChatController({
         agentRef: sendAgent,
         chatId: sendChatId ?? null,
         userMessageId,
+        workspaceTabId: originWorkspaceTabId ?? null,
         content: trimmedContent,
         attachments: effectiveAttachments,
         files: effectiveFiles,
@@ -3824,27 +3976,75 @@ export function useAgentChatController({
       // belong to the selected agent. Navigation can change the visible chat
       // without changing either owner.
       const canConsumeComposer = !preserveComposer && sendStillAuthorized()
-      const shouldClearOriginDraft =
+      const usesBlankDraftOwner = originalDraftChat === null && Boolean(originWorkspaceTabId)
+      const attachmentOwnerUnchangedAtStage =
         canConsumeComposer &&
-        getComposerDraftRevision(
-          originalDraftChat,
-          originalDraftAgent ?? undefined,
-          originWorkspaceTabId
-        ) === originalDraftRevision
-      const shouldResetAttachments =
-        canConsumeComposer && composerAttachmentRevisionRef.current === originalAttachmentRevision
-      if (shouldClearOriginDraft) {
-        clearComposerDraft(originalDraftChat, originalDraftAgent ?? undefined, originWorkspaceTabId)
+        getComposerAttachmentRevision(composerAttachmentOwnerKey) === originalAttachmentRevision
+      let movedDraftClearRevision: number | null = null
+      if (canConsumeComposer) {
+        if (usesBlankDraftOwner) {
+          const cleared = clearComposerDraftOwner(originWorkspaceTabId!, originalDraftRevision)
+          if (cleared && movedBlankDraft && sendChatId) {
+            movedDraftClearRevision = getComposerDraftRevision(sendChatId, sendAgent)
+          }
+        } else if (
+          originWorkspaceTabId &&
+          composerAttachmentOwnerKey ===
+            JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+          isComposerDraftOwnerAttachmentLive(originWorkspaceTabId)
+        ) {
+          clearComposerDraftOwner(originWorkspaceTabId, originalDraftRevision)
+        } else
+          clearComposerDraft(
+            originalDraftChat,
+            originalDraftAgent ?? undefined,
+            originWorkspaceTabId,
+            originalDraftRevision
+          )
       }
-      if (shouldResetAttachments) resetComposerAttachments()
-      // The composer's attachments still belong to this send while their
-      // revision stays at the value the clear above gave it.
-      const attachmentRevisionAfterClear = shouldResetAttachments
-        ? composerAttachmentRevisionRef.current
+      if (canConsumeComposer)
+        consumeComposerAttachments(
+          composerAttachmentOwnerKey,
+          effectiveAttachments,
+          effectiveFiles,
+          effectiveReferences
+        )
+      shouldPreserveComposerAttachmentHandoff =
+        (canConsumeComposer || preserveComposer) &&
+        Boolean(originWorkspaceTabId) &&
+        Boolean(sendChatId)
+      // A failed dispatch can return this payload only if no newer edit had
+      // already changed the exact owner when the staged send consumed its
+      // captured members.
+      const attachmentRevisionAfterClear = canConsumeComposer
+        ? getComposerAttachmentRevision(composerAttachmentOwnerKey)
         : null
       setAgentError(null)
       setFailedAgentSend(null)
       setAgentSending(true)
+
+      // Retains an undelivered send's failure in the store, and publishes it to the
+      // failed-send slot only while the send's own chat is the visible one. The
+      // slot carries the visible chat's banner state (and the owner Discard and
+      // Recover need), so a background chat's rejection must not replace it.
+      const retainUndeliveredFailure = (detail: string, kind: FailedAgentSend['kind']) => {
+        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+        if (!sendChatIsVisible()) return
+        setFailedAgentSend({
+          content: trimmedContent,
+          attachments: effectiveAttachments,
+          files: effectiveFiles,
+          references: effectiveReferences,
+          message: detail,
+          kind,
+          timestamp: Date.now(),
+          agentRef: sendAgent,
+          chatId: sendChatId,
+          workspaceTabId: originWorkspaceTabId ?? null,
+          userMessageId,
+          model: requestModelForRetention,
+        })
+      }
 
       // Ends a send the server never accepted, all or nothing: the payload goes
       // back to the composer when the draft of the send's chat is free and the
@@ -3868,18 +4068,58 @@ export function useAgentChatController({
           payload.references.length > 0
         const draftIsFree =
           !payload.content || !getComposerDraft(sendChatId, sendAgent, originWorkspaceTabId)
+        const draftAlreadyMatchesPayload =
+          Boolean(payload.content) &&
+          getComposerDraft(sendChatId, sendAgent, originWorkspaceTabId) === payload.content
         const attachmentsCanReturn =
           !hasAttachments ||
           (attachmentsUsable &&
+            attachmentOwnerUnchangedAtStage &&
             attachmentRevisionAfterClear !== null &&
-            composerAttachmentRevisionRef.current === attachmentRevisionAfterClear &&
+            getComposerAttachmentRevision(composerAttachmentOwnerKey) ===
+              attachmentRevisionAfterClear &&
             sendChatIsVisible())
-        if (draftIsFree && attachmentsCanReturn) {
-          restoreComposerPayload(sendChatId, sendAgent, originWorkspaceTabId, payload)
+        if ((draftIsFree || draftAlreadyMatchesPayload) && attachmentsCanReturn) {
+          if (usesBlankDraftOwner) {
+            if (
+              !sendChatId ||
+              movedDraftClearRevision === null ||
+              (draftIsFree &&
+                !restoreMovedComposerDraft(
+                  sendChatId,
+                  sendAgent,
+                  originWorkspaceTabId!,
+                  movedDraftClearRevision,
+                  payload.content
+                ))
+            ) {
+              retainUndeliveredFailure(detail, kind)
+              return
+            }
+            keepAttachmentHandoff = Boolean(originWorkspaceTabId && movedBlankDraft)
+            if (originWorkspaceTabId && movedBlankDraft)
+              beginComposerDraftHandoff(originWorkspaceTabId)
+            restoreComposerPayload(sendChatId, sendAgent, originWorkspaceTabId, {
+              ...payload,
+              content: '',
+            })
+          } else {
+            restoreComposerPayload(sendChatId, sendAgent, originWorkspaceTabId, payload)
+          }
           releaseRetainedSend(sendAgent, sendChatId, userMessageId)
           return
         }
-        failRetainedSend(sendAgent, sendChatId, userMessageId, 'post_failed', detail, kind)
+        // The moved blank owner can still contain newer edits that were not in
+        // this failed request. Keep it live until the user returns to the chat
+        // and resolves the retained send; retiring it here would strand them.
+        keepAttachmentHandoff = Boolean(
+          originWorkspaceTabId &&
+          (movedBlankDraft ||
+            (composerAttachmentOwnerKey ===
+              JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+              hasPendingComposerAttachments(composerAttachmentOwnerKey)))
+        )
+        retainUndeliveredFailure(detail, kind)
       }
       // Ends this send's activity entry and closes the agent's activity stream
       // when no other send or task of the agent uses it.
@@ -4157,6 +4397,7 @@ export function useAgentChatController({
             pushToast(filesNotDeliveredMessage, 'error')
           }
         }
+        preserveComposerAttachmentHandoff = shouldPreserveComposerAttachmentHandoff && ackOk
 
         if (!taskId) {
           // Synchronous (non-async) response — a direct reply or a structured error.
@@ -4390,9 +4631,17 @@ export function useAgentChatController({
           timestamp: Date.now(),
           agentRef: sendAgent,
           chatId: sendChatId ?? null,
+          workspaceTabId: originWorkspaceTabId ?? null,
           userMessageId,
           model: requestModelForRetention,
         })
+        keepAttachmentHandoff = Boolean(
+          originWorkspaceTabId &&
+          (movedBlankDraft ||
+            (composerAttachmentOwnerKey ===
+              JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+              hasPendingComposerAttachments(composerAttachmentOwnerKey)))
+        )
         updateMessageActivity(sendAgent, userMessageId, previous => ({
           ...previous,
           status: 'error',
@@ -4407,6 +4656,24 @@ export function useAgentChatController({
         await keepUndeliveredTurn()
       } finally {
         releaseApprovalModeFirstSend()
+        if (
+          preserveComposerAttachmentHandoff &&
+          !keepAttachmentHandoff &&
+          originWorkspaceTabId &&
+          composerAttachmentOwnerKey ===
+            JSON.stringify(['workspace-composer', originWorkspaceTabId]) &&
+          hasPendingComposerAttachments(composerAttachmentOwnerKey)
+        )
+          // Unsent remainder belongs to the originating composer. Keep it out
+          // of the shared saved-chat lane until a later send consumes it.
+          keepAttachmentHandoff = true
+        if (sendChatId)
+          finishComposerDraftSend(
+            sendChatId,
+            sendAgent,
+            originWorkspaceTabId,
+            keepAttachmentHandoff
+          )
         // A send that handed its activity entry to no task releases it here,
         // whichever exit it took.
         if (!activityHandedToTask) releaseSendActivity()
@@ -4417,6 +4684,12 @@ export function useAgentChatController({
     },
     [
       selectedAgent,
+      resolvedComposerOwnerId,
+      composerOwnerAgent,
+      composerAttachmentOwnerKey,
+      activeChatId,
+      isCurrentBlankDraftOwner,
+      publishFirstSendChat,
       beginSelectionIntent,
       clearPendingSelection,
       isHostAccessBlocked,
@@ -4427,6 +4700,10 @@ export function useAgentChatController({
       composerImageAttachments,
       readyComposerFiles,
       composerReferenceAttachments,
+      composerAttachmentResetReadyRef,
+      consumeComposerAttachments,
+      hasPendingComposerAttachments,
+      getComposerAttachmentRevision,
       chatList,
       chatStore,
       resetComposerAttachments,
@@ -4451,8 +4728,24 @@ export function useAgentChatController({
 
   const handleSendAgentMessage = useCallback(
     async (text: string, workspaceTabId?: string | null) => {
-      // A document still being read is not part of the message yet: sending
-      // now would silently leave it out.
+      if (resolvedComposerOwnerId) {
+        if (!composerOwnerAgent || composerOwnerAgent !== selectedAgent) return
+        const ownerKey = JSON.stringify(['workspace-composer', resolvedComposerOwnerId])
+        const snapshot = captureComposerAttachmentSnapshot(ownerKey)
+        if (!snapshot || snapshot.files.some(file => file.status !== 'ready')) return
+        const readyFiles = snapshot.files.filter(file => file.status === 'ready')
+        await sendAgentMessage(
+          text,
+          snapshot.images,
+          readyFiles,
+          snapshot.references,
+          false,
+          workspaceTabId,
+          snapshot.revision,
+          snapshot.carriedImageIds
+        )
+        return
+      }
       if (composerFilesBlockSend) return
       await sendAgentMessage(
         text,
@@ -4465,6 +4758,10 @@ export function useAgentChatController({
     },
     [
       composerFilesBlockSend,
+      resolvedComposerOwnerId,
+      composerOwnerAgent,
+      selectedAgent,
+      captureComposerAttachmentSnapshot,
       composerImageAttachments,
       readyComposerFiles,
       composerReferenceAttachments,
@@ -4482,8 +4779,14 @@ export function useAgentChatController({
       message: snapshot.failure.message,
       kind: snapshot.failure.kind,
       answeredWithoutFiles: snapshot.reason === 'host_files_dropped',
+      workspaceTabId:
+        failedAgentSend?.userMessageId === snapshot.userMessageId &&
+        failedAgentSend.agentRef === snapshot.agentRef &&
+        failedAgentSend.chatId === snapshot.chatId
+          ? failedAgentSend.workspaceTabId
+          : null,
     } satisfies FailedAgentSend
-  }, [retainedSends, retainedRevision, selectedAgent, activeChatId])
+  }, [retainedSends, retainedRevision, selectedAgent, activeChatId, failedAgentSend])
   // The alert for a retained failure. Reason `post_failed` records either the
   // error the send threw (while opening the activity stream, in the call to the
   // main process, or in a later step of the send), or the fixed
@@ -4517,6 +4820,13 @@ export function useAgentChatController({
     // The Host already answered this text; only its documents are recoverable.
     if (!visibleFailure || visibleFailure.answeredWithoutFiles) return
     const previous = visibleFailure
+    if (
+      (previous.agentRef !== undefined &&
+        previous.agentRef !== activeChatVisibilityRef.current.selectedAgent) ||
+      (previous.chatId !== undefined &&
+        previous.chatId !== activeChatVisibilityRef.current.activeChatId)
+    )
+      return
     const retainedBefore = lastRetainedSendIdRef.current
     // The retained files are already read and hashed: a retry never reads them again.
     await sendAgentMessage(
@@ -4524,7 +4834,8 @@ export function useAgentChatController({
       previous.attachments,
       previous.files,
       previous.references,
-      true
+      true,
+      previous.workspaceTabId
     )
     // A retry refused before dispatch (image guard, running task, a send already
     // in flight) retained nothing, so the old snapshot is still the only copy of
@@ -4539,27 +4850,49 @@ export function useAgentChatController({
     setFailedAgentSend(null)
   }, [visibleFailure, sendAgentMessage, releaseRetainedSend])
 
-  const handleDiscardFailedAgentSend = useCallback(() => {
-    if (visibleFailure?.agentRef && visibleFailure.userMessageId) {
-      releaseRetainedSend(
-        visibleFailure.agentRef,
-        visibleFailure.chatId ?? null,
-        visibleFailure.userMessageId
-      )
-      // The visible failure is the newest one of this chat; the older failures
-      // behind it would otherwise resurface one by one after each discard. An
-      // older snapshot holding documents the Host never received stays: those
-      // files exist nowhere else, so it resurfaces with Recover files.
-      releaseRetainedFailuresForChat(
-        visibleFailure.agentRef,
-        visibleFailure.chatId ?? null,
-        visibleFailure.timestamp,
-        { keepUndeliveredFiles: true }
-      )
-    }
-    setFailedAgentSend(null)
-    setAgentError(null)
-  }, [visibleFailure, releaseRetainedSend, releaseRetainedFailuresForChat])
+  const handleDiscardFailedAgentSend = useCallback(
+    (keepAttachmentHandoff = false) => {
+      if (visibleFailure?.workspaceTabId && !keepAttachmentHandoff) {
+        const ownerKey = JSON.stringify(['workspace-composer', visibleFailure.workspaceTabId])
+        if (
+          visibleFailure.chatId &&
+          visibleFailure.agentRef &&
+          !hasPendingComposerAttachments(ownerKey)
+        )
+          discardComposerDraftHandoff(
+            visibleFailure.chatId,
+            visibleFailure.agentRef,
+            visibleFailure.workspaceTabId
+          )
+        else endComposerDraftHandoff(visibleFailure.workspaceTabId)
+      }
+      if (visibleFailure?.agentRef && visibleFailure.userMessageId) {
+        releaseRetainedSend(
+          visibleFailure.agentRef,
+          visibleFailure.chatId ?? null,
+          visibleFailure.userMessageId
+        )
+        // The visible failure is the newest one of this chat; the older failures
+        // behind it would otherwise resurface one by one after each discard. An
+        // older snapshot holding documents the Host never received stays: those
+        // files exist nowhere else, so it resurfaces with Recover files.
+        releaseRetainedFailuresForChat(
+          visibleFailure.agentRef,
+          visibleFailure.chatId ?? null,
+          visibleFailure.timestamp,
+          { keepUndeliveredFiles: true }
+        )
+      }
+      setFailedAgentSend(null)
+      setAgentError(null)
+    },
+    [
+      visibleFailure,
+      hasPendingComposerAttachments,
+      releaseRetainedSend,
+      releaseRetainedFailuresForChat,
+    ]
+  )
 
   const handleRecoverFailedAgentSend = useCallback(
     (workspaceTabId?: string | null) => {
@@ -4595,13 +4928,14 @@ export function useAgentChatController({
         pushToast('Keep or clear the current draft before recovering the earlier input.', 'error')
         return
       }
+      if (visibleFailure.workspaceTabId) beginComposerDraftHandoff(visibleFailure.workspaceTabId)
       restoreComposerPayload(
         activeChatId,
         selectedAgent ?? undefined,
         workspaceTabId,
         visibleFailure
       )
-      handleDiscardFailedAgentSend()
+      handleDiscardFailedAgentSend(true)
     },
     [
       visibleFailure,
@@ -4901,6 +5235,7 @@ export function useAgentChatController({
     // THIS store so all four decision surfaces converge the same FSM projection.
     sessionFsmStore: fsm,
     progressByAgentMessage,
+    composerAttachmentOwnerKey,
     composerImageAttachments,
     composerFileAttachments,
     composerFileRefusals,
@@ -4917,9 +5252,11 @@ export function useAgentChatController({
     progressByMessageId,
     groupedMessages,
     switchToChat,
+    isChatProjectionCurrent,
     reconcileChat,
     stopAllActivityStreams,
     teardownTeamActivity,
+    invalidateComposerViewIntent,
     resetChat,
     setPendingChatSelection,
     clearActiveChat,
@@ -4939,6 +5276,7 @@ export function useAgentChatController({
     handleDiscardFailedAgentSend,
     clearComposerSendError,
     handleAddComposerImageAttachments,
+    captureComposerImageReadOwner,
     handleUpdateComposerImageAttachment,
     handleRemoveComposerImageAttachment,
     handleAddComposerFiles,

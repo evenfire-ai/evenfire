@@ -11,6 +11,7 @@ import { QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { ComposerPanel } from '@components/agents/ComposerPanel'
 import { AGENT_WORKSPACE_ROUTES, DESKTOP_ROUTES } from '@constants/navigation'
+import { activeWorkspaceTab } from '@lib/workspaceTabs'
 import type { AccessCatalog } from '../../../../src/types'
 import type { AppNotification } from '../../uiTypes'
 import {
@@ -62,6 +63,7 @@ function controllerComposerElement(
     .handleSendAgentMessage
 ) {
   const view = app.result.current
+  const activeTab = activeWorkspaceTab(view.workspaceTabs)
   const noOp = () => undefined
   const navigationValue = {
     navItem: view.navItem,
@@ -93,7 +95,14 @@ function controllerComposerElement(
     <QueryClientProvider client={app.queryClient}>
       <NavigationContext.Provider value={navigationValue}>
         <AgentChatActionsProvider value={actionValue}>
-          <ChatComposerStateProvider value={emptyComposerState}>
+          <ChatComposerStateProvider
+            value={{
+              ...emptyComposerState,
+              workspaceChatTabId: activeTab?.kind === 'chat' ? activeTab.id : null,
+              composerDraftOwnerId:
+                activeTab?.kind === 'chat' ? (activeTab.draftOwnerId ?? null) : null,
+            }}
+          >
             <McpRuntimeProvider value={runtimeValue}>
               <ComposerPanel inline />
             </McpRuntimeProvider>
