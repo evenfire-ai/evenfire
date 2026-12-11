@@ -470,6 +470,14 @@ describe('Slack inbound, reader and channel-reader joined over HTTP', () => {
       // One queue slot: one job, one mcp-host call.
       expect(providerEventLines(providerEventId)).toHaveLength(1)
       expect(joint.rpc.sendMessage).toHaveBeenCalledTimes(1)
+      // One answer in the channel: the run's result replaces the progress message.
+      await vi.waitFor(() => expect(slackApi.update).toHaveBeenCalledTimes(1))
+      expect(slackApi.postMessage).toHaveBeenCalledTimes(1)
+      expect(slackApi.update.mock.calls[0]?.[0]).toMatchObject({
+        channel: SLACK_CHANNEL_ID,
+        ts: '1810100999.000100',
+        text: COMPLETED.response,
+      })
     } finally {
       await joint.close()
     }
