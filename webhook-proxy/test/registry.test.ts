@@ -116,6 +116,18 @@ describe('RegistryClient', () => {
     now.mockReturnValue(start + 52)
     await client.lookup(ids('b'))
     expect(fetcher).toHaveBeenCalledTimes(3)
+
+    // The sweep at start + 51 set the next one for start + 101. 'b' expires at
+    // start + 75 and stays in memory until that next sweep.
+    now.mockReturnValue(start + 80)
+    await client.lookup(ids('d'))
+    expect(fetcher).toHaveBeenCalledTimes(4)
+    expect(client.size()).toBe(3)
+    now.mockReturnValue(start + 101)
+    await client.lookup(ids('e'))
+    expect(fetcher).toHaveBeenCalledTimes(5)
+    // 'b' (start + 75) and 'c' (start + 101) are removed; 'd' is current.
+    expect(client.size()).toBe(2)
     now.mockRestore()
   })
 
