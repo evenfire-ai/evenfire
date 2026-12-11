@@ -1,3 +1,4 @@
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
 import { decodeSlackTargetId, encodeSlackTargetId } from '../utils/slackTargetId.js'
@@ -254,7 +255,8 @@ export async function listSlackApprovalTargets(params: {
               {
                 event: 'slack_target_secret_unreadable',
                 secret: cacheKey,
-                err: error instanceof Error ? error.message : String(error),
+                // A K8s ApiException's raw message carries the response headers.
+                err: safeErrorLogMessage(error),
               },
               'Slack target hidden: cannot read its Secret'
             )

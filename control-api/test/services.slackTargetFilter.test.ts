@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { secretKeyNames } from '../src/services/secretKeyNames.js'
 import { listSlackApprovalTargets } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
@@ -227,6 +228,36 @@ describe('listSlackApprovalTargets Secret filtering', () => {
         event: 'slack_target_secret_unreadable',
         secret: 'channels/agent-a-unreadable-credentials',
         err: 'secrets "agent-a-unreadable-credentials" unreadable',
+      },
+      'Slack target hidden: cannot read its Secret'
+    )
+  })
+
+  it('keeps the apiserver response headers and body out of that warning', async () => {
+    // What gateway.getSecret throws in production: the message of a
+    // @kubernetes/client-node ApiException embeds the Status body and every
+    // response header, and secretKeyNames rethrows it unchanged.
+    const statusMessage = 'secrets "agent-a-unreadable-credentials" is forbidden'
+    const error = new ApiException(
+      403,
+      'Forbidden',
+      JSON.stringify({ kind: 'Status', message: statusMessage, details: { uid: 'body-detail' } }),
+      { 'audit-id': 'header-detail' }
+    )
+    expect(error.message).toContain('header-detail')
+    expect(error.message).toContain('body-detail')
+    mockedSecretKeyNames.mockRejectedValue(error)
+    const gateway = new MockGateway('channels')
+    await seedSlackChannel(gateway, { name: 'agent-a-unreadable' })
+
+    await listSlackApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
+
+    expect(slackLog.warn).toHaveBeenCalledTimes(1)
+    expect(slackLog.warn).toHaveBeenCalledWith(
+      {
+        event: 'slack_target_secret_unreadable',
+        secret: 'channels/agent-a-unreadable-credentials',
+        err: statusMessage,
       },
       'Slack target hidden: cannot read its Secret'
     )
