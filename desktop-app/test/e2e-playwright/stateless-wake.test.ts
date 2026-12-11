@@ -223,9 +223,12 @@ async function recordHostIpc(app: ElectronApplication): Promise<void> {
 }
 
 async function hostIpcCalls(app: ElectronApplication): Promise<HostIpcCall[]> {
-  return app.evaluate(
-    () => (globalThis as { __hostIpcCalls?: HostIpcCall[] }).__hostIpcCalls?.slice() ?? []
-  )
+  return app.evaluate(() => {
+    const calls = (globalThis as { __hostIpcCalls?: HostIpcCall[] }).__hostIpcCalls
+    // A missing recorder must not read as "no host was called".
+    if (!calls) throw new Error('[stateless-wake] the host-call recorder is not installed')
+    return calls.slice()
+  })
 }
 
 /** The agent of the active row of the session list, if any. */
@@ -239,20 +242,17 @@ async function activeSessionAgent(appPage: Page): Promise<string | null> {
 
 /**
  * Every agent whose chat the boot auto-select opened, once the selection held
- * still for three samples. A list with no sessions has nothing to open: it is
- * waited for, but its absence is not a failure.
+ * still for three samples. The list must be on screen first: the bash phase's
+ * turns leave sessions in the catalog, so an empty list means the scenario would
+ * watch a host sleep with nothing shown that could wake it.
  */
 async function settledBootSelection(appPage: Page): Promise<Set<string>> {
   const opened = new Set<string>()
-  const listed = await appPage
-    .getByTestId('latest-session-row')
-    .first()
-    .waitFor({ state: 'visible', timeout: 30_000 })
-    .then(
-      () => true,
-      () => false
-    )
-  if (!listed) return opened
+  await expect(
+    appPage.getByTestId('latest-session-row').first(),
+    '[stateless-wake] The session list must show the catalog sessions the bash phase created ' +
+      'before Scenario 0 can claim that showing it leaves the host asleep.'
+  ).toBeVisible({ timeout: 30_000 })
   let previous = await activeSessionAgent(appPage)
   if (previous) opened.add(previous)
   let stable = 0
@@ -396,6 +396,20 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
         intervals: [500, 1_000, 2_000],
         message: `Selecting a chat of "${HOST_REF}" must wake its host.`,
       })
+      .toBe(true)
+    // Positive control for the recorder: the empty list of host calls above
+    // only counts if a call it should see is seen.
+    await expect
+      .poll(
+        async () =>
+          (await hostIpcCalls(sharedApp)).some(
+            call => call.channel === 'rpc:wakeHost' && call.hostRef === HOST_REF
+          ),
+        {
+          timeout: 10_000,
+          message: `The host-call recorder must record the wake that selecting "${HOST_REF}" sent.`,
+        }
+      )
       .toBe(true)
   })
 
