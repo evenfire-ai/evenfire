@@ -2876,8 +2876,9 @@ async function handleProviderWorkflowApprovalDecision(
 /**
  * An unlinked or access-denied identity reaches us as a THROWN 404/403 from the
  * broker, not as a null context. Only these map to 'unresolved'; everything else
- * (5xx, timeouts, network failures, unrecognized codes) is 'error', which keeps
- * channel-reader silent so a control-api outage never tells linked users they are
+ * (5xx, timeouts, network failures, unrecognized codes) is 'error'. channel-reader
+ * then does not process the message and tries to tell the sender so, without saying
+ * they are unlinked, so a control-api outage never tells linked users they are
  * unlinked.
  */
 export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'error' {
@@ -2916,7 +2917,7 @@ export async function handleProviderMessageAuthorization(
     }
     // A null context is unreachable for validated Slack traffic: channel-reader's
     // handoff validation already rejects malformed provider identities before this
-    // runs. Treat it as 'error' (fail closed, stay silent) rather than invent a
+    // runs. Treat it as 'error' (fail closed, never reported as unlinked) rather than invent a
     // reason we cannot substantiate.
     return { authorized: false, reason: 'error' }
   } catch (error) {
