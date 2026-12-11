@@ -21,8 +21,10 @@ import {
 import { config } from '../src/config.js'
 import { initDb } from '../src/db.js'
 import {
+  sessionCatalogEpochAdoptedTotal,
   sessionCatalogIngestDroppedTotal,
   sessionCatalogPendingConnectDroppedTotal,
+  sessionCatalogRebuildTotal,
   sessionCatalogTitleUnavailableTotal,
 } from '../src/observability/metrics.js'
 import {
@@ -151,6 +153,13 @@ const TIMEOUT_MS = 60_000
 
 type CounterLike = {
   get(): Promise<{ values: Array<{ value: number; labels: Record<string, unknown> }> }>
+}
+
+async function counterValue(counter: CounterLike, labels: Record<string, string> = {}) {
+  const match = (await counter.get()).values.find(v =>
+    Object.entries(labels).every(([k, want]) => v.labels[k] === want)
+  )
+  return match?.value ?? 0
 }
 
 function newHostRef(): string {
@@ -640,8 +649,10 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     await h.register(hostRef, nonce)
     const attempt = await started(await h.start(hostRef, nonce, `${dbId()}.1`, 0))
     h.gateway.failPatches = 1
+    const failedBefore = await counterValue(sessionCatalogResultAnnotationFailedTotal)
     expect((await h.end(hostRef, nonce, attempt, 0)).status).toBe(200)
     expect(h.gateway.values(hostRef)).toEqual([])
+    expect((await counterValue(sessionCatalogResultAnnotationFailedTotal)) - failedBefore).toBe(1)
     await statusOf(hostRef)
     expect(h.gateway.values(hostRef)).toEqual([`${nonce}:completed:0:-`])
   })
@@ -1163,8 +1174,16 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     const nonce = newNonce()
     const d = dbId()
     await h.ingest(hostRef, `${d}.1`, [upsertEvent(7, s(hostRef, 'c1'))])
+    const entered = async () => ({
+      pending: await counterValue(sessionCatalogRebuildTotal, { status: 'pending' }),
+      running: await counterValue(sessionCatalogRebuildTotal, { status: 'running' }),
+      completed: await counterValue(sessionCatalogRebuildTotal, { status: 'completed' }),
+    })
+    const enteredBefore = await entered()
+    const adoptedBefore = await counterValue(sessionCatalogEpochAdoptedTotal)
     await h.register(hostRef, nonce)
     const attempt = await started(await h.start(hostRef, nonce, `${d}.2`, 7))
+    expect((await counterValue(sessionCatalogEpochAdoptedTotal)) - adoptedBefore).toBe(1)
     expect(await db.host(hostRef)).toMatchObject({
       currentEpochSeq: 2,
       lastAppliedVersion: 0,
@@ -1177,6 +1196,14 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
     await h.end(hostRef, nonce, attempt, 1)
     expect(await db.host(hostRef)).toMatchObject({ currentEpochSeq: 2, needsRebuild: false })
     expect(await statusOf(hostRef)).toMatchObject({ status: 'completed', needsRebuild: false })
+    // The end does not adopt; each status the rebuild entered counts once.
+    expect((await counterValue(sessionCatalogEpochAdoptedTotal)) - adoptedBefore).toBe(1)
+    const enteredAfter = await entered()
+    expect({
+      pending: enteredAfter.pending - enteredBefore.pending,
+      running: enteredAfter.running - enteredBefore.running,
+      completed: enteredAfter.completed - enteredBefore.completed,
+    }).toEqual({ pending: 1, running: 1, completed: 1 })
   })
 
   it('S-30 (H39): a start behind the current seq gets 409 with currentEpochSeq and leaves the rebuild pending', async () => {
