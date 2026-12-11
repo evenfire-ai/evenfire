@@ -47,6 +47,8 @@ async function startProxy(limit?: number, maxConcurrent?: number) {
   const readerPaths: string[] = []
   /** While true the reader keeps its requests open; `releaseReader` answers them. */
   const hold = { enabled: false }
+  /** While true the reader closes the connection without an answer. */
+  const broken = { enabled: false }
   const held: Array<() => void> = []
   const registryUrls: string[] = []
   const [httpPort, metricsPort, readerPort] = await freePorts(3)
@@ -57,6 +59,10 @@ async function startProxy(limit?: number, maxConcurrent?: number) {
     req.resume()
     req.on('end', () => {
       readerPaths.push(req.url || '')
+      if (broken.enabled) {
+        req.socket.destroy()
+        return
+      }
       const answer = () => {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end('{"ok":true}')
@@ -134,6 +140,7 @@ async function startProxy(limit?: number, maxConcurrent?: number) {
     readerStarted: () => started,
     registryUrls,
     hold,
+    broken,
     releaseReader,
   }
 }
@@ -431,6 +438,16 @@ describe('concurrent reader requests per address', () => {
 
     sender.destroy()
     await vi.waitFor(async () => expect((await proxy.call(slack, from(SENDER_A))).status).toBe(200))
+  })
+
+  it('frees the slot when the reader fails', async () => {
+    const proxy = await startProxy(undefined, 1)
+    proxy.broken.enabled = true
+    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(502)
+
+    proxy.broken.enabled = false
+    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(200)
+    expect(proxy.readerPaths).toHaveLength(2)
   })
 
   it('logs one line for repeated refusals, without the address or the URL', async () => {
