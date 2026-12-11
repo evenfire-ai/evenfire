@@ -87,10 +87,10 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  *
  * Left to scenario tests: access holds and their release, auth or team
  * changes, sends and activity events as proofs of life, the one availability
- * wake per opening, and main's HTTP cache. The session catalog enters only
- * through two fixed paths below (a late page within the lag grace, a focus
- * head past it); in the random runs `catalog.listSessions` answers in the
- * scheduler's order and is neither a wake nor a proof of life.
+ * wake per opening, and main's HTTP cache. The session catalog is exercised
+ * deliberately only through two fixed paths below (a late page within the lag
+ * grace, a focus head past it); in the random runs `catalog.listSessions`
+ * answers in the scheduler's order and is neither a wake nor a proof of life.
  *
  * Runs: WAKE_MODEL_RUNS (default 60) × up to 16 commands, plus fixed paths.
  */
@@ -764,16 +764,25 @@ const PAST_LAG_GRACE_MS = CATALOG_LAG_GRACE_MS + 10_000
 
 /**
  * The window regains focus once the opening has been quiet for longer than the
- * catalog's lag grace, so the head that `focus` asks for is issued past it and
- * its rows reach the session state machine.
+ * catalog's lag grace, so the head that `focus` asks for is issued past it.
+ * Checks that the head's idle row replaced the open chat's `offline` session
+ * state, which the wake banner hides from the composer.
  */
 const focusPastLagGrace = command(
   'FocusPastLagGrace',
-  () => true,
-  async (_m, real) => {
+  m => m.active !== null,
+  async (m, real) => {
+    const offlineMode = () =>
+      recorder.vm?.sessionStateByChatId[m.active!.chatId]?.offlineMode === true
     await releaseAll(real)
     await advance(real, PAST_LAG_GRACE_MS)
     await releaseAll(real)
+    // Path guard: an opening that did not leave the chat offline gives the
+    // head nothing to replace.
+    expect(
+      offlineMode(),
+      formatTimeline(recorder, 'path guard: the chat is not offline before the head')
+    ).toBe(true)
     const heads = real.bridge.catalog.listSessions.mock.calls.length
     act(() => {
       window.dispatchEvent(new Event('focus'))
@@ -785,15 +794,15 @@ const focusPastLagGrace = command(
       'focus asked the catalog for no head'
     ).toBeGreaterThan(heads)
     await releaseAll(real)
-    // The page must have been applied, not dropped by the lag grace: its idle
-    // row clears the chat's `offline`, so no "Offline" indicator is left. With
-    // the wake banner up the indicator is hidden anyway; without it, a dropped
-    // page would leave the indicator (and its Retry) on screen and the final
-    // rest would pass without testing the page.
+    // Path guard: a head dropped by the lag grace (or by anything else) would
+    // leave the chat offline and the final rest would not test the page.
     expect(
-      composerDock()?.querySelector('.agent-chat-sync-indicator--offline') ?? null,
-      formatTimeline(recorder, 'the focus head was dropped: the chat is still offline')
-    ).toBeNull()
+      offlineMode(),
+      formatTimeline(
+        recorder,
+        'path guard: the past-grace head was not applied; the chat is still offline'
+      )
+    ).toBe(false)
   }
 )
 
