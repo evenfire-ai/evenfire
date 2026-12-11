@@ -49,6 +49,7 @@ All configuration is via environment variables (`src/config.ts`):
 | `WEBHOOK_PROXY_UPSTREAM_TIMEOUT_MS`               | `30000`                                                                   | Timeout for the gateway/reader forward                                                                                   |
 | `WEBHOOK_PROXY_MAX_BODY_BYTES_CEILING`            | `10485760`                                                                | Declared `Content-Length` pre-check (chunked bodies without `Content-Length` pass through to the gateway's streamed cap) |
 | `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE`             | `600`                                                                     | Requests per minute accepted from one client address, per pod; more get a 429                                            |
+| `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` | `40`                                                                      | Requests to the reader in progress at once from one client address, per pod; more get a 429                              |
 
 ## Ports
 
@@ -68,6 +69,12 @@ Defense-in-depth, applied in order before any registry lookup:
   registry is asked. The address is the last `X-Forwarded-For` entry, which
   cloudflared adds, or the socket address without that header. The first
   refusal of each address and window logs `rate_limited: path=<reader|recipe|other>`.
+- **Concurrent reader requests per client address** — the reader needs the whole
+  body before it can authenticate the sender, so one address may have at most
+  `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` requests to the provider
+  routes in progress per pod. The next one gets 429 `rate_limited` with
+  `Retry-After: 1` and logs `concurrency_limited: path=reader` once until that
+  address has none left in progress. Recipe webhooks are not counted.
 - **Namespace pin** — `:recipeNs` must equal `WEBHOOK_PROXY_SANDBOX_NAMESPACE`
   or the request gets a generic 404 `webhook_not_found`.
 - **Segment revalidation** — `:webhookId` is checked against `WEBHOOK_ID_RE`
@@ -100,7 +107,7 @@ Defense-in-depth, applied in order before any registry lookup:
 
 The vitest suites cover registry caching semantics, route validation,
 method/body-size enforcement, the CORS matrix (`test/registry.test.ts`,
-`test/server.e2e.test.ts`) and the request limit (`test/rateLimit.test.ts`):
+`test/server.e2e.test.ts`) and the request limits (`test/rateLimit.test.ts`):
 
 ```bash
 cd webhook-proxy

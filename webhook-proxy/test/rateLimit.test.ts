@@ -4,7 +4,7 @@ import http, { type IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
 import { loadConfig } from '../src/config'
-import { clientAddress, createRateLimiter } from '../src/rateLimit'
+import { clientAddress, createConcurrencyLimiter, createRateLimiter } from '../src/rateLimit'
 import { RegistryClient } from '../src/registry'
 import { start } from '../src/server'
 
@@ -40,17 +40,26 @@ async function freePorts(count: number): Promise<number[]> {
 }
 
 /** Own proxy per test, because a test that uses up the budget affects the next one. */
-async function startProxy(limit?: number) {
+async function startProxy(limit?: number, maxConcurrent?: number) {
   const readerPaths: string[] = []
+  /** While true the reader keeps its requests open; `releaseReader` answers them. */
+  const hold = { enabled: false }
+  const held: Array<() => void> = []
   const registryUrls: string[] = []
   const [httpPort, metricsPort, readerPort] = await freePorts(3)
 
+  let started = 0
   const reader = http.createServer((req, res) => {
+    started++
     req.resume()
     req.on('end', () => {
       readerPaths.push(req.url || '')
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end('{"ok":true}')
+      const answer = () => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end('{"ok":true}')
+      }
+      if (hold.enabled) held.push(answer)
+      else answer()
     })
   })
   await new Promise<void>(done => reader.listen(readerPort, done))
@@ -64,6 +73,7 @@ async function startProxy(limit?: number) {
     workflowApprovalReaderBaseUrl: `http://127.0.0.1:${readerPort}`,
   }
   if (limit !== undefined) config.rateLimitPerMinute = limit
+  if (maxConcurrent !== undefined) config.readerMaxConcurrentPerAddress = maxConcurrent
   const registry = new RegistryClient(config, async url => {
     registryUrls.push(url)
     return { status: 404, body: JSON.stringify({ exists: false, reason: 'webhook_not_found' }) }
@@ -92,7 +102,37 @@ async function startProxy(limit?: number) {
     })
   }
 
-  return { call, readerPaths, registryUrls }
+  function releaseReader() {
+    hold.enabled = false
+    for (const answer of held.splice(0)) answer()
+  }
+
+  /** A request the test ends or abandons itself. */
+  function open(path: string, headers: Record<string, string>) {
+    const req = http.request({
+      host: '127.0.0.1',
+      port: httpPort,
+      method: 'POST',
+      path,
+      agent: false,
+      headers,
+    })
+    req.on('error', (err: NodeJS.ErrnoException) => {
+      // `destroy()` before an answer reports the closed socket here.
+      if (err.code !== 'ECONNRESET') throw err
+    })
+    return req
+  }
+
+  return {
+    call,
+    open,
+    readerPaths,
+    readerStarted: () => started,
+    registryUrls,
+    hold,
+    releaseReader,
+  }
 }
 
 function from(address: string): Record<string, string> {
@@ -141,6 +181,24 @@ describe('createRateLimiter', () => {
     expect(vi.getTimerCount()).toBe(1)
     limiter.stop()
     expect(vi.getTimerCount()).toBe(0)
+  })
+})
+
+describe('createConcurrencyLimiter', () => {
+  it('refuses above the maximum, reports the first refusal once and forgets idle addresses', () => {
+    const limiter = createConcurrencyLimiter(1)
+    const first = limiter.acquire(SENDER_A)
+    if (!first.acquired) throw new Error('the first request must get a slot')
+
+    expect(limiter.acquire(SENDER_A)).toEqual({ acquired: false, firstRefusal: true })
+    expect(limiter.acquire(SENDER_A)).toEqual({ acquired: false, firstRefusal: false })
+    expect(limiter.acquire(SENDER_B)).toMatchObject({ acquired: true })
+    expect(limiter.size()).toBe(2)
+
+    first.release()
+    expect(limiter.size()).toBe(1)
+    expect(limiter.acquire(SENDER_A)).toMatchObject({ acquired: true })
+    expect(limiter.acquire(SENDER_A)).toEqual({ acquired: false, firstRefusal: true })
   })
 })
 
@@ -244,5 +302,108 @@ describe('request limit per address', () => {
       .split(/^---$/m)
       .find(doc => /^kind: ConfigMap$/m.test(doc) && /^ {2}name: webhook-proxy-config$/m.test(doc))
     expect(configMap).toMatch(/^ {2}WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE: "600"$/m)
+    expect(configMap).toMatch(/^ {2}WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS: "40"$/m)
+  })
+})
+
+describe('concurrent reader requests per address', () => {
+  const slack = '/webhooks/slack/one'
+
+  it('refuses a request above the maximum without forwarding it, and accepts again when one ends', async () => {
+    const proxy = await startProxy(undefined, 2)
+    proxy.hold.enabled = true
+    const open = [
+      proxy.call(slack, from(SENDER_A)),
+      proxy.call('/webhooks/telegram', from(SENDER_A)),
+    ]
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(2))
+
+    const refused = await proxy.call('/webhooks/teams/refused', from(SENDER_A))
+    expect(refused.status).toBe(429)
+    expect(JSON.parse(refused.body)).toEqual({ error: 'rate_limited' })
+    expect(refused.headers['retry-after']).toBe('1')
+    expect(proxy.readerPaths).not.toContain('/webhooks/teams/refused')
+
+    proxy.releaseReader()
+    expect((await Promise.all(open)).map(reply => reply.status)).toEqual([200, 200])
+    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(200)
+  })
+
+  it('does not count other addresses or recipe webhooks', async () => {
+    const proxy = await startProxy(undefined, 1)
+    proxy.hold.enabled = true
+    const open = proxy.call(slack, from(SENDER_A))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(1))
+    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(429)
+
+    const other = proxy.call(slack, from(SENDER_B))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(2))
+    const recipe = '/api/v1/webhook/sandbox-recipes/recipe/one'
+    expect((await proxy.call(recipe, from(SENDER_A))).status).toBe(404)
+    expect(proxy.registryUrls).toHaveLength(1)
+
+    proxy.releaseReader()
+    expect((await open).status).toBe(200)
+    expect((await other).status).toBe(200)
+  })
+
+  it('keeps the slot until the reader answers when the sender leaves after sending the body', async () => {
+    const proxy = await startProxy(undefined, 1)
+    proxy.hold.enabled = true
+    const sender = proxy.open(slack, from(SENDER_A))
+    sender.end('{}')
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(1))
+
+    sender.destroy()
+    for (let i = 0; i < 5; i++) {
+      expect((await proxy.call(slack, from(SENDER_A))).status).toBe(429)
+    }
+    expect(proxy.readerPaths).toHaveLength(1)
+
+    proxy.releaseReader()
+    await vi.waitFor(async () => expect((await proxy.call(slack, from(SENDER_A))).status).toBe(200))
+  })
+
+  it('frees the slot when the sender leaves before the body is complete', async () => {
+    const proxy = await startProxy(undefined, 1)
+    const sender = proxy.open(slack, { ...from(SENDER_A), 'content-length': '10' })
+    sender.write('{')
+    await vi.waitFor(() => expect(proxy.readerStarted()).toBe(1))
+    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(429)
+
+    sender.destroy()
+    await vi.waitFor(async () => expect((await proxy.call(slack, from(SENDER_A))).status).toBe(200))
+  })
+
+  it('logs one line for repeated refusals, without the address or the URL', async () => {
+    const proxy = await startProxy(undefined, 1)
+    const output = vi.spyOn(console, 'log').mockImplementation(() => {})
+    proxy.hold.enabled = true
+    const open = proxy.call('/webhooks/slack/private-id', from(SENDER_A))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(1))
+
+    for (let i = 0; i < 3; i++) {
+      expect((await proxy.call('/webhooks/slack/private-id', from(SENDER_A))).status).toBe(429)
+    }
+    proxy.releaseReader()
+    await open
+
+    const lines = output.mock.calls.map(([line]) => String(line))
+    expect(lines.map(line => JSON.parse(line).msg)).toEqual(['concurrency_limited: path=reader'])
+    expect(lines[0]).not.toContain('private-id')
+    expect(lines[0]).not.toContain(SENDER_A)
+  })
+
+  it('takes the maximum from the environment', async () => {
+    expect(loadConfig().readerMaxConcurrentPerAddress).toBe(40)
+    vi.stubEnv('WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS', '1')
+    const proxy = await startProxy()
+    proxy.hold.enabled = true
+    const open = proxy.call(slack, from(SENDER_A))
+    await vi.waitFor(() => expect(proxy.readerPaths).toHaveLength(1))
+
+    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(429)
+    proxy.releaseReader()
+    expect((await open).status).toBe(200)
   })
 })

@@ -52,6 +52,43 @@ export function createRateLimiter(options: { windowMs: number; maxRequests: numb
   }
 }
 
+export type SlotDecision =
+  | { acquired: true; release: () => void }
+  /** `firstRefusal` is true once until the address has no request left in progress. */
+  | { acquired: false; firstRefusal: boolean }
+
+export interface ConcurrencyLimiter {
+  acquire: (address: string) => SlotDecision
+  /** Number of addresses with a request in progress. */
+  size: () => number
+}
+
+/** Requests in progress per address, in memory and per pod. */
+export function createConcurrencyLimiter(maxConcurrent: number): ConcurrencyLimiter {
+  const active = new Map<string, { count: number; refused: boolean }>()
+
+  return {
+    acquire(address) {
+      const entry = active.get(address) ?? { count: 0, refused: false }
+      if (entry.count >= maxConcurrent) {
+        const firstRefusal = !entry.refused
+        entry.refused = true
+        return { acquired: false, firstRefusal }
+      }
+      entry.count++
+      active.set(address, entry)
+      return {
+        acquired: true,
+        release: () => {
+          entry.count--
+          if (entry.count === 0) active.delete(address)
+        },
+      }
+    },
+    size: () => active.size,
+  }
+}
+
 /**
  * Address the request is counted against. cloudflared is the only caller the
  * NetworkPolicy admits to the public port and it appends the real client to

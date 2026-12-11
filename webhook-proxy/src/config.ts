@@ -5,7 +5,7 @@
  *   - the control-api base URL + service token used for registry lookups
  *   - the recipe namespace pin (defense-in-depth; control-api also pins)
  *   - the registry cache TTL (default 5s — same value mcp-proxy uses)
- *   - the per-address request limit (counters live in this pod's memory)
+ *   - the per-address request limits (counters live in this pod's memory)
  */
 export interface ProxyConfig {
   /** Public-facing port (HTTP — TLS termination is at the cluster ingress). */
@@ -28,6 +28,8 @@ export interface ProxyConfig {
   maxBodyBytesCeiling: number
   /** Requests per minute accepted from one client address, per pod. */
   rateLimitPerMinute: number
+  /** Requests to the reader in progress at once from one client address, per pod. */
+  readerMaxConcurrentPerAddress: number
 }
 
 function intFromEnv(name: string, fallback: number): number {
@@ -57,6 +59,10 @@ export function loadConfig(): ProxyConfig {
     upstreamTimeoutMs: intFromEnv('WEBHOOK_PROXY_UPSTREAM_TIMEOUT_MS', 30_000),
     maxBodyBytesCeiling: intFromEnv('WEBHOOK_PROXY_MAX_BODY_BYTES_CEILING', 10 * 1024 * 1024),
     rateLimitPerMinute: intFromEnv('WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE', 600),
+    readerMaxConcurrentPerAddress: intFromEnv(
+      'WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS',
+      40
+    ),
   }
 }
 
