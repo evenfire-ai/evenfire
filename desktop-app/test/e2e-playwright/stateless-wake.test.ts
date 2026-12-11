@@ -317,7 +317,9 @@ test('Scenario 0 — the session list leaves a suspended agent asleep until a ch
   // belongs to the stateless agent, its "suspended" samples cannot measure
   // anything, so they stop asserting, the window still runs in full for the
   // other hosts, and the scenario ends as skipped once their calls are
-  // asserted, instead of passing without a measurement.
+  // asserted, instead of passing without a measurement. Playwright still exits
+  // 0 on a skip; the bash gate reads its JSON report and prints the scenario as
+  // SKIPPED (not measured), never as PASSED.
   const bootOpened = await settledBootSelection(appPage)
   const statelessChatOpenedReason =
     `[stateless-wake] The session list auto-selected a chat of "${HOST_REF}", which wakes it by ` +

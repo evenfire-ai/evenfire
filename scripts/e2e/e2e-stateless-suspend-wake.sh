@@ -1512,15 +1512,43 @@ if [ "$E2E_SKIP_DESKTOP_PHASE" = "1" ]; then
   print_results
   exit 3
 fi
+# Playwright exits 0 when a scenario ends in test.skip, so its exit code cannot
+# tell a measured pass from a scenario that measured nothing. Each pass also
+# writes a JSON report: PASSED counts only the scenarios that ran to their
+# assertions, and every skipped one is reported as SKIPPED (not measured).
+PW_NOT_MEASURED=0
+report_playwright_pass() {
+  local label=$1 report=$2 passed skipped
+  if ! passed="$(jq -er '.stats.expected' "$report" 2>/dev/null)" ||
+     ! skipped="$(jq -er '.stats.skipped' "$report" 2>/dev/null)"; then
+    fail "Desktop Playwright stateless-wake ${label}: exit 0 but no readable JSON report at ${report} -- cannot tell a pass from a skip"
+    return 1
+  fi
+  if [ "$skipped" -gt 0 ]; then
+    PW_NOT_MEASURED=$((PW_NOT_MEASURED + skipped))
+    warn "Desktop Playwright stateless-wake ${label}: ${skipped} scenario(s) SKIPPED -- not measured:"
+    jq -r '.. | objects | select(has("specs")) | .specs[] | .title as $title | .tests[]
+             | select(.status == "skipped")
+             | "\($title) -- \((.annotations // []) | map(select(.type == "skip"))[0].description // "no reason given")"' \
+      "$report" | while IFS= read -r line; do warn "  ${line}"; done
+  fi
+  if [ "$passed" -gt 0 ]; then
+    ok "Desktop Playwright stateless-wake ${label}: ${passed} scenario(s) PASSED"
+  fi
+}
+PW_REPORTERS="--reporter=list,html,json"
+
 force_idle_and_suspend || { print_results; exit 1; }
 log "Handing off to Playwright (cycle 1) with E2E_HOST_REF=${HOST_REF}"
 # Cycle 1 -- every scenario EXCEPT the repeat-cycle one, which requires its own
 # fresh suspension and is run in the second pass below. Scenario 5 is excluded
 # here by its title ("second cycle").
+PW_REPORT_CYCLE1="${SCRATCH}/playwright-cycle1.json"
 if E2E_HOST_REF="$HOST_REF" E2E_STATELESS_HOST_REF="$HOST_REF" E2E_STATELESS_SUSPENDED=1 \
    E2E_STATELESS_CYCLE=1 E2E_STATELESS_RUN_ID="$RUN_ID" \
-   bash "${SCRIPT_DIR}/playwright-dev.sh" stateless-wake.test.ts --grep-invert "second cycle"; then
-  ok "Desktop Playwright stateless-wake cycle 1 PASSED"
+   PLAYWRIGHT_JSON_OUTPUT_FILE="$PW_REPORT_CYCLE1" PLAYWRIGHT_HTML_OPEN=never \
+   bash "${SCRIPT_DIR}/playwright-dev.sh" stateless-wake.test.ts --grep-invert "second cycle" "$PW_REPORTERS"; then
+  report_playwright_pass "cycle 1" "$PW_REPORT_CYCLE1" || { print_results; exit 1; }
 else
   pw_rc=$?
   fail "Desktop Playwright stateless-wake cycle 1 FAILED (exit ${pw_rc}). If Electron/display is unavailable, rerun with E2E_SKIP_DESKTOP_PHASE=1 for an explicit, loud opt-out."
@@ -1540,10 +1568,12 @@ fi
 header "Phase 2 (cycle 2) -- repeat suspend/wake (stateless-wake.test.ts -g 'second cycle')"
 force_idle_and_suspend || { print_results; exit 1; }
 log "Handing off to Playwright (cycle 2) with E2E_HOST_REF=${HOST_REF}"
+PW_REPORT_CYCLE2="${SCRATCH}/playwright-cycle2.json"
 if E2E_HOST_REF="$HOST_REF" E2E_STATELESS_HOST_REF="$HOST_REF" E2E_STATELESS_SUSPENDED=1 \
    E2E_STATELESS_CYCLE=2 E2E_STATELESS_RUN_ID="$RUN_ID" E2E_SKIP_DESKTOP_BUILD=1 \
-   bash "${SCRIPT_DIR}/playwright-dev.sh" stateless-wake.test.ts -g "second cycle"; then
-  ok "Desktop Playwright stateless-wake cycle 2 (repeat suspend/wake) PASSED"
+   PLAYWRIGHT_JSON_OUTPUT_FILE="$PW_REPORT_CYCLE2" PLAYWRIGHT_HTML_OPEN=never \
+   bash "${SCRIPT_DIR}/playwright-dev.sh" stateless-wake.test.ts -g "second cycle" "$PW_REPORTERS"; then
+  report_playwright_pass "cycle 2 (repeat suspend/wake)" "$PW_REPORT_CYCLE2" || { print_results; exit 1; }
 else
   pw_rc=$?
   fail "Desktop Playwright stateless-wake cycle 2 FAILED (exit ${pw_rc}). The repeat suspend/wake cycle did not prove continuity across a second suspension."
@@ -1551,4 +1581,9 @@ else
   exit 1
 fi
 
-print_results
+results_rc=0
+print_results || results_rc=$?
+if [ "$PW_NOT_MEASURED" -gt 0 ]; then
+  echo -e "${YELLOW}${BOLD}${PW_NOT_MEASURED} Desktop scenario(s) SKIPPED -- not measured by this run (see the WARN lines above)${NC}"
+fi
+exit "$results_rc"
