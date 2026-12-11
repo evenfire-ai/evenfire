@@ -1273,13 +1273,21 @@ export function createAdminResourcesRouter(
       // roll. Tradeoff: if Secret delete fails after CC delete, an orphan
       // Secret survives. That's harmless (Secrets without referencing CCs
       // do nothing) and easier to clean up than an orphan CC.
+      // A ref that names another Secret is not cleaned up: that Secret is not
+      // this channel's, so it is neither read nor deleted.
       let ccSecretRefName: string | undefined
+      let foreignSecretRefName: string | undefined
       if (plural === 'communicationchannels') {
         try {
-          const cc = (await gateway.getResource(plural, name, ns)) as {
+          const { spec } = (await gateway.getResource(plural, name, ns)) as {
             spec?: { credentialsSecretRef?: { name?: string } }
           }
-          ccSecretRefName = cc.spec?.credentialsSecretRef?.name
+          const storedRefName = spec?.credentialsSecretRef?.name
+          if (storedRefName && communicationChannelCredentialsSecretRefError(name, spec)) {
+            foreignSecretRefName = storedRefName
+          } else {
+            ccSecretRefName = storedRefName
+          }
         } catch (err) {
           if (extractK8sStatusCode(err) !== 404) {
             throw err
@@ -1298,6 +1306,18 @@ export function createAdminResourcesRouter(
       const deleted = await gateway.deleteResource(plural, name, ns)
       if (plural === 'contexts') {
         await purgeContextSharedGrants(oauthDb, req.log ?? log, name, [], 'context_delete')
+      }
+
+      if (foreignSecretRefName) {
+        log.warn(
+          {
+            channel: name,
+            secretName: foreignSecretRefName,
+            namespace: ns,
+            reason: 'foreign-credentials-secret-ref',
+          },
+          'Skipped CommunicationChannel credentials Secret cleanup'
+        )
       }
 
       if (plural === 'communicationchannels' && ccSecretRefName && ccSecretCleanup) {

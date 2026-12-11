@@ -1,9 +1,9 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import express from 'express'
 import request from 'supertest'
 import { clerumErrorHandler } from '../src/http/errorHandler.js'
 import type { K8sGateway } from '../src/k8s.js'
-import { createAdminResourcesRouter } from '../src/routes/admin/resources.js'
+import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 
 const gatewayMock = {
@@ -22,6 +22,7 @@ const CHANNELS = '/admin/communication-channels'
 const OWN = 'cc-foo-credentials'
 const FOREIGN = 'workflow-approval-request-reader-credentials'
 const OWN_REF_TEXT = `must reference the credentials Secret "${OWN}"`
+const CLEANUP_SKIPPED = 'Skipped CommunicationChannel credentials Secret cleanup'
 const ENVELOPE = { 'telegram-bot-token': 'fixture-telegram-token' }
 const IDENTITY = { uid: 'uid-secret', resourceVersion: '7' }
 
@@ -94,6 +95,10 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
     gatewayMock.mergeSecret.mockResolvedValue({})
     gatewayMock.removeSecretKey.mockResolvedValue({})
     gatewayMock.deleteSecret.mockResolvedValue({})
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
   })
 
   // ── Create ───────────────────────────────────────────────────────────────
@@ -324,5 +329,71 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
       expect.objectContaining({ spec }),
       'channels'
     )
+  })
+
+  // ── Channel delete ───────────────────────────────────────────────────────
+
+  describe('channel DELETE leaves a foreign Secret alone', () => {
+    beforeEach(() => {
+      gatewayMock.getResource.mockResolvedValue(
+        storedChannel({ ...BARE_SPEC, credentialsSecretRef: { name: FOREIGN } })
+      )
+    })
+
+    it('deletes the channel and logs the skipped cleanup', async () => {
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo`)
+
+      expect(res.status).toBe(200)
+      expectChannelRead()
+      expect(gatewayMock.deleteResource).toHaveBeenCalledWith(
+        'communicationchannels',
+        'foo',
+        'channels'
+      )
+      expectNoSecretCall()
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(warn).toHaveBeenCalledWith(
+        expect.objectContaining({
+          channel: 'foo',
+          secretName: FOREIGN,
+          namespace: 'channels',
+          reason: 'foreign-credentials-secret-ref',
+        }),
+        CLEANUP_SKIPPED
+      )
+    })
+
+    it('logs nothing when the channel delete fails', async () => {
+      // The test above proves this spy sees the warning once the delete succeeds.
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+      gatewayMock.deleteResource.mockRejectedValue(new Error('channel delete failed'))
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo`)
+
+      expect(res.status).toBe(500)
+      expectChannelRead()
+      expect(gatewayMock.deleteResource).toHaveBeenCalledWith(
+        'communicationchannels',
+        'foo',
+        'channels'
+      )
+      expectNoSecretCall()
+      expect(warn).not.toHaveBeenCalled()
+    })
+  })
+
+  it('channel DELETE removes the own Secret', async () => {
+    const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+    gatewayMock.getResource.mockResolvedValue(
+      storedChannel({ ...BARE_SPEC, credentialsSecretRef: { name: OWN } })
+    )
+
+    const res = await request(makeApp()).delete(`${CHANNELS}/foo`)
+
+    expect(res.status).toBe(200)
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith(OWN, 'channels', IDENTITY)
+    expect(warn).not.toHaveBeenCalled()
   })
 })

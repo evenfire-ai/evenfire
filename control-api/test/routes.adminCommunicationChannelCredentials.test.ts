@@ -448,7 +448,7 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('DELETE: Secret 404 after CC delete is tolerated', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'gone' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
     // The Secret is present at capture time and disappears before the cascade
     // delete lands — that race is exactly what this test covers. Without the
@@ -456,7 +456,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     // without ever exercising the 404 tolerance the test name claims.
     gatewayMock.getSecret.mockResolvedValue({
       metadata: {
-        name: 'gone',
+        name: 'cc-foo-credentials',
         namespace: 'channels',
         uid: 'uid-gone',
         resourceVersion: '3',
@@ -477,7 +477,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     )
     // Liveness witness: the 200 only means "tolerated" if the delete was
     // actually attempted and rejected. A skipped delete also yields 200.
-    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('gone', 'channels', {
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
       uid: 'uid-gone',
       resourceVersion: '3',
     })
