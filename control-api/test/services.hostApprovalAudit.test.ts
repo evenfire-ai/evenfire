@@ -320,7 +320,7 @@ describe('buildHostApprovalChange', () => {
       expect(parsed.truncated).toBeUndefined()
     })
 
-    // 57 natives, every field, and a model of escape-heavy characters on both sides.
+    // Every native, every field, and a model of escape-heavy characters on both sides.
     const worstChange = (modelLength: number, extraTools: string[] = []) => {
       const toolsBefore: Record<string, boolean> = {}
       const toolsAfter: Record<string, boolean> = {}
@@ -351,25 +351,16 @@ describe('buildHostApprovalChange', () => {
     }
 
     // The headroom measured for this worst case (every field changed, four
-    // channels, escape-heavy model): with two more native tools, and with
-    // three, the summary still fits in tier 2; with four it falls to tier 3.
-    const SYNTHETIC = ['synthetic_native_a', 'synthetic_native_b']
-    const syntheticNative = (name: string): boolean =>
-      MCP_HOST_NATIVE_TOOL_NAMES.includes(name) || SYNTHETIC.includes(name)
-
-    it.each([
-      [16, 2],
-      [128, 0],
-      [128, 2],
-    ])(
-      'a %i-character escape-heavy model with %i extra natives never hides the ceiling raise or the policy widening',
-      (modelLength, extraCount) => {
-        const extra = SYNTHETIC.slice(0, extraCount)
-        const { before, after } = worstChange(modelLength, extra)
+    // channels, escape-heavy model): the registered natives alone still fit in
+    // tier 2, with almost no room left; one more native tool falls to tier 3,
+    // which the next test pins. If a new native tool lands, this case moves to
+    // tier 3 and must be re-measured.
+    it.each([16, 128])(
+      'a %i-character escape-heavy model with every native never hides the ceiling raise or the policy widening',
+      modelLength => {
+        const { before, after } = worstChange(modelLength)
         const change = buildHostApprovalChange({ before, after })
-        const text = serializeApprovalChangeSummary(change as NonNullable<typeof change>, {
-          isNative: syntheticNative,
-        })
+        const text = serializeApprovalChangeSummary(change as NonNullable<typeof change>)
         expect(text.length).toBeLessThanOrEqual(4096)
         const parsed = JSON.parse(text) as Parsed
         expect(parsed.truncated).toBeUndefined()
@@ -380,13 +371,13 @@ describe('buildHostApprovalChange', () => {
         })
         expect(parsed.fields['channels.slack.allowModeChange']).toEqual({ old: true, new: false })
         expect(Object.keys(parsed.fields)).toHaveLength(11)
-        expect(parsed.tools).toHaveLength(MCP_HOST_NATIVE_TOOL_NAMES.length + extra.length)
+        expect(parsed.tools).toHaveLength(MCP_HOST_NATIVE_TOOL_NAMES.length)
         expect(parsed.fields.shellClassifierModel?.new).toBe('(value too long)')
         expect(parsed.valuesShortened).toBe(true)
       }
     )
 
-    it.each([4, 10])(
+    it.each([1, 4, 10])(
       'tier 3 with %i extra natives keeps the ceiling and policy values beside the counts',
       extraCount => {
         const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)
