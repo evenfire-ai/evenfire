@@ -60,6 +60,19 @@ import {
 import './realPostgres.requirement.js'
 import { waitForDatabaseConnectionsToClose } from './realPostgresCleanup.ts'
 
+// The attempt cap the rebuild service reads from the contract. Lowered by one
+// test to prove the service takes it from MAX_ATTEMPTS and not from a literal.
+const attemptCap = vi.hoisted(() => ({ override: undefined as number | undefined }))
+vi.mock('@clerum/session-catalog-contract', async importOriginal => {
+  const actual = await importOriginal<typeof import('@clerum/session-catalog-contract')>()
+  return {
+    ...actual,
+    get MAX_ATTEMPTS() {
+      return attemptCap.override ?? actual.MAX_ATTEMPTS
+    },
+  }
+})
+
 // The production routes reach the wake generation through the core pool. It
 // answers from this suite's database only while `target` is set, and is the
 // real core pool otherwise.
@@ -1026,6 +1039,24 @@ describeRealPostgres('session catalog rebuild (C5/C5.1/C6) on real PostgreSQL', 
       rebuildError: 'timeout',
     })
     expect(h.gateway.last(hostRef)).toBe(`${nonce2}:failed:0:timeout`)
+  })
+
+  it('S-26 (H29): the attempt cap is the contract MAX_ATTEMPTS', async () => {
+    const hostRef = newHostRef()
+    const d = dbId()
+    const nonce = newNonce()
+    attemptCap.override = 2
+    try {
+      await h.register(hostRef, nonce)
+      expect(await started(await h.start(hostRef, nonce, `${d}.1`, 0))).toBe(1)
+      expect(await started(await h.start(hostRef, nonce, `${d}.2`, 0))).toBe(2)
+      expect(notActive(await h.start(hostRef, nonce, `${d}.3`, 0))).toMatchObject({
+        status: 'failed',
+        rebuildError: 'attempts_exhausted',
+      })
+    } finally {
+      attemptCap.override = undefined
+    }
   })
 
   it('S-27 (H30): a retried start with the same pair gets the same attempt and its rows are accepted', async () => {
