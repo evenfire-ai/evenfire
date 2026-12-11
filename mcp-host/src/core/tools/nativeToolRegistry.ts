@@ -711,8 +711,10 @@ export class NativeToolRegistry implements ToolRegistry {
  * Native tool names an approval config may name (`tools.<name>`): the tools a
  * registry built from `config` alone registers, plus `git_read`, which a task
  * registers only when the probe passed and its roots are equal, plus the GFS
- * uploads whenever the inline write is there: a task registers them only with
- * the caller's roots and secrets, which a registry built from `config` lacks.
+ * uploads whenever the inline write is there. A task registers the uploads
+ * only with the Host's GFS store and the caller's roots and secrets, so on a
+ * Host without the store they are named here and never registered: an
+ * override on them is not flagged there, and has nothing to apply to.
  */
 export function knownNativeToolNames(config: NativeToolConfig): Set<string> {
   const names = new NativeToolRegistry(config, '').listDefinitions().map(d => d.name)
