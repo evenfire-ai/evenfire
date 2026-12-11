@@ -1163,16 +1163,15 @@ export class EditorDocumentOwner {
       !(this.slot.current || this.slot.recoveryEligible)
     )
       return false
-    this.fenceReadEntries(this.slot, { releaseCloseDecisionHolds: false })
+    this.fenceReadEntries(this.slot)
     return true
   }
 
-  private fenceReadEntries(
-    slot: WorkspaceSlot,
-    options: { releaseCloseDecisionHolds?: boolean } = {}
-  ): void {
-    if (options.releaseCloseDecisionHolds !== false)
-      this.releaseCloseDecisionHolds(slot.workspace.identity.workspaceIncarnation)
+  /**
+   * Reversible concealment: entries stay live and recoverable, so displayed close
+   * decisions keep their holds. Only terminal retirement or disposal releases them.
+   */
+  private fenceReadEntries(slot: WorkspaceSlot): void {
     this.readFence += 1
     // A nested call occurs only from a notification in the active transaction,
     // after its entire entry snapshot has already been fenced.

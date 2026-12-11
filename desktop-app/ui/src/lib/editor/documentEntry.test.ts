@@ -2625,3 +2625,243 @@ it('releases an external display fence when its current check throws', async () 
     owner.destroy()
   }
 })
+
+const editorService = {
+  environmentKey: 'dev',
+  restRouteBase: 'https://service.example.test',
+  configuredRpcOrigin: null,
+}
+const memberSession = (sessionGeneration: number, sandboxUiSessionEpoch = 1) =>
+  ({
+    authenticated: true,
+    me: { id: 'member' },
+    sessionGeneration,
+    sandboxUiSessionEpoch,
+    editorService,
+  }) as never
+// Both reversible publication fences: the slot becomes ineligible but stays recoverable.
+const reversibleFences = [
+  [
+    'an authenticated publication without its principal',
+    { authenticated: true, me: null, sessionGeneration: 2, sandboxUiSessionEpoch: 1 },
+  ],
+  [
+    'a same-lifetime rejected publication',
+    {
+      authenticated: true,
+      me: { id: 'other-member' },
+      sessionGeneration: 2,
+      sandboxUiSessionEpoch: 1,
+      editorService,
+    },
+  ],
+] as const
+const admitDirtyEntry = async (
+  owner: EditorDocumentOwner,
+  resource = key,
+  draft = 'private draft'
+) => {
+  const workspace = owner.getWorkspace()!
+  const admitted = owner.admitReadEntry(
+    workspace.workspace.identity.workspaceIncarnation,
+    workspace.registry.begin()!,
+    resource,
+    () => true,
+    deps()
+  )
+  if (admitted.kind !== 'admitted') throw new Error('expected admission')
+  expect(admitted.entry.value.reader.start()).toBe('started')
+  await flush()
+  const input = admitted.entry.value.reader.attachInput(
+    () => true,
+    () => 0
+  )!
+  expect(input.accept(0, draft)).toBe(true)
+  return { entry: admitted.entry, input }
+}
+
+it.each(reversibleFences)(
+  'keeps the displayed close hold across %s and its matching restoration',
+  async (_event, fence) => {
+    const owner = setup()
+    const workspaceId = owner.getWorkspace()!.workspace.identity.workspaceIncarnation
+    const { entry } = await admitDirtyEntry(owner)
+    const reader = entry.value.reader
+    const hold = owner.holdCloseDecision(workspaceId, entry.id)
+    try {
+      expect(owner.canCompleteCloseDecision(hold.token)).toBe(true)
+      owner.publish(fence as never, owner.capture())
+      // The publication fenced the slot: no eligible workspace, concealed reader.
+      expect(owner.getWorkspace()).toBeNull()
+      expect(reader.view()).toEqual({ kind: 'concealed' })
+      expect(owner.classifyEntry(workspaceId, entry.id)).toBe('live')
+      expect(owner.hasCloseDecisionHold()).toBe(true)
+      expect(owner.hasEditorCloseInteraction()).toBe(true)
+      expect(owner.canCompleteCloseDecision(hold.token)).toBe(true)
+
+      owner.publish(memberSession(2), owner.capture())
+      expect(owner.getWorkspace()?.workspace.identity.workspaceIncarnation).toBe(workspaceId)
+      expect(reader.start()).toBe('started')
+      await flush()
+      expect(reader.view()).toMatchObject({ kind: 'visible', text: 'private draft' })
+      expect(reader.hasUnresolvedText()).toBe(true)
+      expect(owner.classifyEntry(workspaceId, entry.id)).toBe('live')
+      expect(owner.hasEditorCloseInteraction()).toBe(true)
+      expect(owner.canCompleteCloseDecision(hold.token)).toBe(true)
+    } finally {
+      hold.release()
+      owner.destroy()
+    }
+  }
+)
+
+it.each(reversibleFences)(
+  'completes the exact held close after %s and restoration, releasing only that entry hold',
+  async (_event, fence) => {
+    const owner = setup()
+    const workspaceId = owner.getWorkspace()!.workspace.identity.workspaceIncarnation
+    const closing = await admitDirtyEntry(owner)
+    const sibling = await admitDirtyEntry(owner, { drive: 'main', resourceId: 'sibling' })
+    const closingHold = owner.holdCloseDecision(workspaceId, closing.entry.id)
+    const siblingHold = owner.holdCloseDecision(workspaceId, sibling.entry.id)
+    try {
+      owner.publish(fence as never, owner.capture())
+      expect(closing.entry.value.reader.view()).toEqual({ kind: 'concealed' })
+      owner.publish(memberSession(2), owner.capture())
+      expect(closing.entry.value.reader.start()).toBe('started')
+      await flush()
+      expect(closing.entry.value.reader.view()).toMatchObject({
+        kind: 'visible',
+        text: 'private draft',
+      })
+      // The user's Cancel on the sibling releases exactly its token.
+      siblingHold.release()
+      expect(owner.canCompleteCloseDecision(closingHold.token)).toBe(true)
+      // Abandon: discard the draft, then the exact committed removal closes the entry.
+      expect(closing.entry.value.reader.discardVisibleDraft()).toBe(true)
+      expect(closing.entry.value.reader.hasUnresolvedText()).toBe(false)
+      expect(owner.canCompleteCloseDecision(closingHold.token)).toBe(true)
+      const laterSiblingHold = owner.holdCloseDecision(workspaceId, sibling.entry.id)
+      expect(owner.retireReadEntry(workspaceId, closing.entry)).toBe(true)
+      expect(owner.classifyEntry(workspaceId, closing.entry.id)).toBe('absent')
+      expect(owner.canCompleteCloseDecision(closingHold.token)).toBe(false)
+      expect(owner.classifyEntry(workspaceId, sibling.entry.id)).toBe('live')
+      expect(owner.canCompleteCloseDecision(laterSiblingHold.token)).toBe(true)
+      laterSiblingHold.release()
+      expect(owner.hasCloseDecisionHold()).toBe(false)
+    } finally {
+      closingHold.release()
+      siblingHold.release()
+      owner.destroy()
+    }
+  }
+)
+
+it.each(reversibleFences)(
+  'keeps a pending conflict decision deferred behind the close hold across %s',
+  async (_event, fence) => {
+    const owner = setup()
+    const workspaceId = owner.getWorkspace()!.workspace.identity.workspaceIncarnation
+    const { entry } = await admitDirtyEntry(owner)
+    const reader = entry.value.reader
+    const hold = owner.holdCloseDecision(workspaceId, entry.id)
+    // The page presents a conflict decision only while no close hold exists.
+    const conflictPresented = () => !owner.hasCloseDecisionHold()
+    try {
+      expect(conflictPresented()).toBe(false)
+      owner.publish(fence as never, owner.capture())
+      expect(reader.view()).toEqual({ kind: 'concealed' })
+      expect(conflictPresented()).toBe(false)
+      expect(owner.hasEditorCloseInteraction()).toBe(true)
+      owner.publish(memberSession(2), owner.capture())
+      expect(reader.start()).toBe('started')
+      await flush()
+      expect(reader.view()).toMatchObject({ kind: 'visible', text: 'private draft' })
+      expect(conflictPresented()).toBe(false)
+      expect(owner.hasEditorCloseInteraction()).toBe(true)
+      hold.release()
+      expect(conflictPresented()).toBe(true)
+      expect(owner.hasEditorCloseInteraction()).toBe(false)
+    } finally {
+      hold.release()
+      owner.destroy()
+    }
+  }
+)
+
+it.each([
+  [
+    'a signed-out publication',
+    (owner: EditorDocumentOwner) =>
+      owner.publish(
+        { authenticated: false, me: null, sessionGeneration: 2 } as never,
+        owner.capture()
+      ),
+  ],
+  [
+    'a newer-lifetime rejected publication',
+    (owner: EditorDocumentOwner) =>
+      owner.publish(
+        {
+          authenticated: true,
+          me: { id: 'member' },
+          sessionGeneration: 2,
+          sandboxUiSessionEpoch: 2,
+        } as never,
+        owner.capture()
+      ),
+  ],
+  ['owner destruction', (owner: EditorDocumentOwner) => owner.destroy()],
+])('releases every close hold on terminal retirement by %s', async (_event, terminate) => {
+  const owner = setup()
+  const workspaceId = owner.getWorkspace()!.workspace.identity.workspaceIncarnation
+  const { entry } = await admitDirtyEntry(owner)
+  const entryHold = owner.holdCloseDecision(workspaceId, entry.id)
+  const documentHold = owner.holdCloseDecision()
+  try {
+    expect(owner.classifyEntry(workspaceId, entry.id)).toBe('live')
+    expect(owner.hasCloseDecisionHold()).toBe(true)
+    terminate(owner)
+    expect(owner.getWorkspace()).toBeNull()
+    expect(owner.classifyEntry(workspaceId, entry.id)).toBe('absent')
+    expect(entry.value.reader.view()).not.toMatchObject({ text: 'private draft' })
+    expect(owner.hasCloseDecisionHold()).toBe(false)
+    expect(owner.canCompleteCloseDecision(entryHold.token)).toBe(false)
+    expect(owner.canCompleteCloseDecision(documentHold.token)).toBe(false)
+  } finally {
+    entryHold.release()
+    documentHold.release()
+    owner.destroy()
+  }
+})
+
+it('releases only the replaced workspace holds on successor replacement', async () => {
+  const owner = setup()
+  const oldWorkspaceId = owner.getWorkspace()!.workspace.identity.workspaceIncarnation
+  const { entry } = await admitDirtyEntry(owner)
+  const oldHold = owner.holdCloseDecision(oldWorkspaceId, entry.id)
+  const successorHolds: Array<ReturnType<EditorDocumentOwner['holdCloseDecision']>> = []
+  let displayed = false
+  // A subscriber reacting to the successor's birth displays a decision for it.
+  const unsubscribe = owner.subscribe(() => {
+    const successor = owner.getWorkspace()?.workspace.identity.workspaceIncarnation
+    if (displayed || !successor || successor === oldWorkspaceId) return
+    displayed = true
+    successorHolds.push(owner.holdCloseDecision(successor, 'successor-entry'))
+  })
+  try {
+    owner.publish(memberSession(2, 2), owner.capture())
+    const successorId = owner.getWorkspace()!.workspace.identity.workspaceIncarnation
+    expect(successorId).not.toBe(oldWorkspaceId)
+    expect(owner.classifyEntry(oldWorkspaceId, entry.id)).toBe('absent')
+    expect(owner.canCompleteCloseDecision(oldHold.token)).toBe(false)
+    expect(successorHolds).toHaveLength(1)
+    expect(owner.hasCloseDecisionHold()).toBe(true)
+    expect(owner.canCompleteCloseDecision(successorHolds[0]!.token)).toBe(true)
+  } finally {
+    unsubscribe()
+    oldHold.release()
+    for (const hold of successorHolds) hold.release()
+    owner.destroy()
+  }
+})
