@@ -226,10 +226,12 @@ function isWorkflowApprovalReaderRoute(url: string): boolean {
 }
 
 /**
- * Counts a request that is about to be forwarded to the reader or looked up in the
- * registry, against its client address and its target (the path). Answers 429 and
- * returns true when either limit refuses it. The log names the route family and the
- * limit, never the URL, which carries webhook ids, nor the address.
+ * Counts a request against its client address and its target (the path as sent).
+ * Provider routes are counted before the concurrency limit, so a request that limit
+ * refuses is counted too; recipe webhooks are counted before the registry lookup, so
+ * its 404 and 400 answers are counted too. Answers 429 and returns true when either
+ * limit refuses it. The log names the route family and the limit, never the URL,
+ * which carries webhook ids, nor the address.
  */
 function refusedByRateLimit(
   rateLimiter: RateLimiter,
@@ -248,7 +250,12 @@ function refusedByRateLimit(
   return true
 }
 
-/** The path without query, fragment and one trailing slash: one target per webhook. */
+/**
+ * The path as sent, without query, fragment and one trailing slash. Recipe webhook
+ * segments cannot hold `%` escapes, so each recipe webhook is one target. A provider
+ * route id is not decoded here, so a sender that spells one id with different escapes
+ * counts as several targets; the address total still bounds it.
+ */
 function routePath(url: string): string {
   const noQuery = url.split('?')[0].split('#')[0]
   return noQuery.endsWith('/') ? noQuery.slice(0, -1) : noQuery

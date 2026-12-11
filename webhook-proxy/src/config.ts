@@ -29,7 +29,8 @@ export interface ProxyConfig {
   maxBodyBytesCeiling: number
   /**
    * Requests per minute accepted from one client address, per pod, all targets
-   * together. Counts only requests about to reach the reader or the registry.
+   * together. Counts every request to a provider route, and every recipe webhook
+   * request that passes the namespace pin and the segment revalidation.
    */
   rateLimitPerMinute: number
   /**

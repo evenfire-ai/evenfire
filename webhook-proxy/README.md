@@ -65,14 +65,18 @@ Defense-in-depth. The request limits, the namespace pin, the segment
 revalidation and the raw path matching all act before any registry lookup; the
 first bullet says where the limits sit among the other checks.
 
-- **Request limits per client address** — a request is counted when it is
-  about to be forwarded to the reader or looked up in the registry: provider
-  routes before the concurrency limit below, recipe webhooks after the
-  namespace pin and the segment revalidation. Requests the proxy answers itself
-  (404, 400, `/healthz`, `/readyz`) are not counted. The counts use a fixed
+- **Request limits per client address** — provider routes are counted before
+  the concurrency limit below, so a request that limit refuses is counted too.
+  Recipe webhooks are counted after the namespace pin and the segment
+  revalidation and before the registry lookup, so the 404 and 400 answers that
+  the lookup decides are counted too. The other requests the proxy answers
+  itself (unknown routes, the namespace pin and segment answers, `/healthz`,
+  `/readyz`) are not counted. The counts use a fixed
   one-minute window, kept in memory per pod (`src/rateLimit.ts`), at two
-  levels: `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE` for one target (one
-  provider route such as `/webhooks/slack/:id`, or one recipe webhook) and
+  levels: `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE` for one target (the
+  path as sent: one provider route such as `/webhooks/slack/:id`, or one recipe
+  webhook; a provider route id spelled with different `%` escapes counts as
+  different targets) and
   `WEBHOOK_PROXY_RATE_LIMIT_PER_MINUTE` for all targets of the address
   together. Only accepted requests are counted, so a target at its limit does
   not use up the total of the others. All targets of one address still share
