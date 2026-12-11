@@ -257,15 +257,17 @@ describe('workflow approval request reader enrollment callbacks', () => {
       kind: 'enrollment',
       text: 'verify 123456',
       handoff: () => handoffSlackEnrollmentToChannelReader,
+      logged: 'channel',
       ids: { providerChannelId: 'D123' },
     },
     {
       kind: 'message',
       text: 'hello',
       handoff: () => handoffSlackMessageToChannelReader,
+      logged: 'event',
       ids: { providerEventId: 'slack:T123:D123:1710000000.000001' },
     },
-  ])('names the target and the event when the $kind hand-off throws', async row => {
+  ])('logs the target and the $logged when the $kind hand-off throws', async row => {
     vi.mocked(row.handoff()).mockRejectedValueOnce(new TypeError('detail that is not logged'))
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     try {
