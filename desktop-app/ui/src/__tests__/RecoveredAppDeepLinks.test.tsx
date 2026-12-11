@@ -18,11 +18,13 @@ import {
   act,
   cleanup,
   fireEvent,
+  renderHook,
   render as renderWithoutQueryClient,
   screen,
   waitFor,
   within,
 } from '@testing-library/react'
+import fc from 'fast-check'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '@clerum/desktop-app-links'
 import { buildGfsResourceDeepLink, parseGfsResourceDeepLink } from '@clerum/desktop-app-links'
@@ -30,9 +32,20 @@ import { DESKTOP_ROUTES } from '@constants/navigation'
 import type { PushNotificationInput } from '@hooks/domain/types'
 import { type ActiveChatVisibility, useChatNotifications } from '@hooks/domain/useChatNotifications'
 import { useAppController } from '@hooks/useAppController'
-import { resetComposerDraftStore } from '@lib/composerDraftStore'
+import { useComposerDraft } from '@hooks/useComposerDraft'
+import {
+  getComposerDraft,
+  getComposerDraftRevision,
+  hasComposerAttachmentOwnerContent,
+  isComposerDraftOwnerRetired,
+  resetComposerDraftStore,
+  setComposerAttachmentOwnerOccupied,
+  setComposerDraft,
+} from '@lib/composerDraftStore'
 import type { EmbedOwnershipMachine } from '@lib/embedOwnershipMachine.types'
 import { httpErrorStatus, isAuthorizationError, isNetworkError } from '@lib/format'
+import { prefillNewConversationWithGfsResource } from '@lib/gfsConversationPrefill'
+import { resolveGfsPreview } from '@lib/gfsPreview'
 import {
   type GfsResourceNavigationRequest,
   assignGfsResourceNavigationOwner,
@@ -49,6 +62,7 @@ import {
   openFilesTab,
   openPreviewTab,
   openSettingsTab,
+  refreshPreviewTab,
   selectWorkspaceTab,
   setAppTabSavedRoutePath,
 } from '@lib/workspaceTabs'
@@ -66,6 +80,7 @@ import type { DesktopCommandId } from '../../../src/desktopCommands'
 import { delegationAffordances } from '../../../src/gfs/delegation.js'
 import { GfsResourceDeepLinkQueue } from '../../../src/gfsResourceDeepLinkQueue'
 import { SandboxUiDeepLinkQueue } from '../../../src/sandboxUiDeepLinkQueue'
+import type { HostMessageRequest } from '../../../src/types'
 import type { AccessCatalog, WorkflowNotificationStreamEvent } from '../../../src/types'
 import {
   HARNESS_ME,
@@ -73,6 +88,8 @@ import {
 } from '../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import {
   ipcGenericForbidden,
+  ipcHostAccessDenied,
+  ipcHttpError,
   wrapLikeElectronIpc,
 } from '../hooks/domain/__tests__/__fixtures__/ipcErrors'
 import { desktopQueryKeys } from '../hooks/domain/queryKeys'
@@ -231,6 +248,23 @@ function useReactiveController(controller: AppController): AppController {
   return controller
 }
 
+const reorderHarness = vi.hoisted(() => ({
+  onReorder: null as null | ((id: string, index: number) => void),
+}))
+
+vi.mock('@components/WorkspaceTabStrip', async () => {
+  const actual = await vi.importActual<typeof import('@components/WorkspaceTabStrip')>(
+    '@components/WorkspaceTabStrip'
+  )
+  return {
+    ...actual,
+    WorkspaceTabStrip: (props: Parameters<typeof actual.WorkspaceTabStrip>[0]) => {
+      reorderHarness.onReorder = props.onReorder
+      return <actual.WorkspaceTabStrip {...props} />
+    },
+  }
+})
+
 const confirmDialogHarness = vi.hoisted(() => ({
   rendered: vi.fn(),
   // Counts how many ConfirmDialogs are actually on screen right now,
@@ -262,9 +296,15 @@ const appHeaderHarness = vi.hoisted(() => ({
 
 const chatLocalSearchHarness = vi.hoisted(() => ({ rendered: vi.fn() }))
 const composerPanelHarness = vi.hoisted(() => ({
+  useActualChatPage: false,
   useRealComposerPanel: false,
   renderSendButton: false,
   controller: null as Record<string, unknown> | null,
+  composerDraftOwnerId: null as string | null,
+  workspaceChatTabId: null as string | null,
+}))
+const ownerlessComposerGapHarness = vi.hoisted(() => ({
+  onLayout: null as (() => void) | null,
 }))
 const filesPageHarness = vi.hoisted(() => ({
   pendingGfsUri: null as string | null,
@@ -332,9 +372,15 @@ vi.mock('@hooks/useAppController', () => ({
   useAppController: vi.fn(),
 }))
 
-vi.mock('@hooks/useAgentChatActionsValue', () => ({
-  useAgentChatActionsValue: () => ({}),
-}))
+vi.mock('@hooks/useAgentChatActionsValue', async () => {
+  const actual = await vi.importActual<typeof import('@hooks/useAgentChatActionsValue')>(
+    '@hooks/useAgentChatActionsValue'
+  )
+  return {
+    useAgentChatActionsValue: (...args: Parameters<typeof actual.useAgentChatActionsValue>) =>
+      composerPanelHarness.useActualChatPage ? actual.useAgentChatActionsValue(...args) : {},
+  }
+})
 
 const composerHookHarness = vi.hoisted(() => ({
   refreshConnectors: vi.fn().mockResolvedValue(undefined),
@@ -344,6 +390,7 @@ vi.mock('@hooks/domain/useMcpServersDataController', () => ({
   useMcpServersDataController: () => ({
     selectedAgentMcpServers: [],
     agentContextByName: {},
+    agentDisplayByName: {},
     refresh: composerHookHarness.refreshConnectors,
     refreshWithCatalog: vi.fn().mockResolvedValue(undefined),
     reset: vi.fn(),
@@ -393,6 +440,7 @@ vi.mock('@components/Common', async () => {
   const IconButton = React.forwardRef<HTMLButtonElement, Record<string, unknown>>((props, ref) => {
     if (
       !previewPageHarness.renderActualPage &&
+      !composerPanelHarness.useActualChatPage &&
       (!composerPanelHarness.renderSendButton || props['data-testid'] !== 'send-button')
     )
       return null
@@ -417,6 +465,7 @@ vi.mock('@components/Common', async () => {
   })
   return {
     ...(await import('@components/Common/PermissionStatusIndicator')),
+    Badge: (await import('@components/Common/Badge')).Badge,
     // The composer's model and approval-mode chips render the real Pill span.
     Pill: (await import('@components/Common/Pill')).Pill,
     StatusBanner: (props: { tone: string; text?: string; children?: ReactNode }) => (
@@ -519,11 +568,17 @@ vi.mock('@pages/ChatPage', async () => {
   const { useAgentChatActionsValue } = await vi.importActual<
     typeof import('@hooks/useAgentChatActionsValue')
   >('@hooks/useAgentChatActionsValue')
+  const actualChatPage = await vi.importActual<typeof import('@pages/ChatPage')>('@pages/ChatPage')
 
   function StubChatPage() {
-    const { composerFocusRequestId, workspaceChatTabId } = useChatComposerStateContext()
+    const { composerFocusRequestId, workspaceChatTabId, composerDraftOwnerId } =
+      useChatComposerStateContext()
     const { selectedAgent } = useNavigationContext()
-    const [draft, setDraft] = useComposerDraft(null, selectedAgent ?? undefined, workspaceChatTabId)
+    const [draft, setDraft] = useComposerDraft(
+      null,
+      selectedAgent ?? undefined,
+      composerDraftOwnerId ?? workspaceChatTabId
+    )
     const composerRef = useRef<HTMLTextAreaElement | null>(null)
     useEffect(() => {
       if (composerFocusRequestId > 0) composerRef.current?.focus()
@@ -542,7 +597,9 @@ vi.mock('@pages/ChatPage', async () => {
   }
 
   function ActualComposerPage() {
-    const { workspaceChatTabId } = useChatComposerStateContext()
+    const { workspaceChatTabId, composerDraftOwnerId } = useChatComposerStateContext()
+    composerPanelHarness.composerDraftOwnerId = composerDraftOwnerId ?? null
+    composerPanelHarness.workspaceChatTabId = workspaceChatTabId ?? null
     const controller = composerPanelHarness.controller
     const actions = useAgentChatActionsValue(controller as never)
     if (!controller) {
@@ -558,8 +615,14 @@ vi.mock('@pages/ChatPage', async () => {
   }
 
   return {
-    ChatPage: () =>
-      composerPanelHarness.useRealComposerPanel ? <ActualComposerPage /> : <StubChatPage />,
+    ChatPage: (props: Parameters<typeof actualChatPage.ChatPage>[0]) =>
+      composerPanelHarness.useActualChatPage ? (
+        <actualChatPage.ChatPage {...props} />
+      ) : composerPanelHarness.useRealComposerPanel ? (
+        <ActualComposerPage />
+      ) : (
+        <StubChatPage />
+      ),
   }
 })
 vi.mock('@pages/FilesPage', () => ({
@@ -884,8 +947,16 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     selectedAgentRoute: null,
     workspaceTabs: createWorkspaceTabsState('chat-tab-1'),
     setWorkspaceTabs,
+    getWorkspaceTabs: vi.fn(() => controller.workspaceTabs),
     activeWorkspaceTab: undefined,
     lastActiveChatTabId: null,
+    rememberDrawerChatTab: vi.fn((id: string) => {
+      if (!controller.workspaceTabs.tabs.some(tab => tab.id === id && tab.kind === 'chat')) {
+        return false
+      }
+      controller.lastActiveChatTabId = id
+      return true
+    }),
     nextWorkspaceTabId,
     appsPickerActive: false,
     showAppsPicker,
@@ -943,6 +1014,9 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
     navigationIntentSequence: testNavigationIntentSequence,
     beginUserNavigationIntent,
     isNavigationIntentCurrent,
+    isChatProjectionCurrent: vi.fn(
+      (agent, chatId) => agent === controller.selectedAgent && chatId === controller.activeChatId
+    ),
     captureWorkspaceNavigation,
     restoreWorkspaceNavigation,
     beginConfirmedGfsResourceNavigation,
@@ -986,6 +1060,14 @@ function makeController(overrides: Partial<AppController> = {}): AppController {
 }
 
 describe('App deep-link orchestration', () => {
+  let restoreScrollIntoView: (() => void) | null = null
+  afterEach(() => {
+    if (restoreScrollIntoView) {
+      cleanup()
+      restoreScrollIntoView()
+      restoreScrollIntoView = null
+    }
+  })
   let currentController: AppController
   let emitDeepLink: ((link: SandboxUiDeepLinkEnvelope) => void) | null
   let emitGfsDeepLink: ((link: GfsResourceDeepLinkEnvelope) => void) | null
@@ -1035,11 +1117,23 @@ describe('App deep-link orchestration', () => {
 
   beforeEach(() => {
     vi.clearAllMocks()
+    vi.stubGlobal(
+      'Audio',
+      class {
+        currentTime = 0
+        volume = 1
+        play = vi.fn(async () => undefined)
+      }
+    )
     testNavigationIntentSequence = 0
     testUserNavigationGeneration = 0
     composerPanelHarness.useRealComposerPanel = false
+    composerPanelHarness.useActualChatPage = false
     composerPanelHarness.renderSendButton = false
     composerPanelHarness.controller = null
+    composerPanelHarness.composerDraftOwnerId = null
+    composerPanelHarness.workspaceChatTabId = null
+    ownerlessComposerGapHarness.onLayout = null
     composerHookHarness.refreshConnectors.mockClear()
     composerHookHarness.refreshSharedFiles.mockClear()
     resetComposerDraftStore()
@@ -3075,6 +3169,13 @@ describe('App deep-link orchestration', () => {
     const realController: { current: AppController | null } = { current: null }
     vi.mocked(useAppController).mockImplementation(() => {
       realController.current = actual.useAppController()
+      useLayoutEffect(() => {
+        const observe = ownerlessComposerGapHarness.onLayout
+        if (observe) {
+          ownerlessComposerGapHarness.onLayout = null
+          observe()
+        }
+      })
       return realController.current
     })
     const queue = new SandboxUiDeepLinkQueue()
@@ -3498,6 +3599,82 @@ describe('App deep-link orchestration', () => {
     expect(window.clerum.workflows.read).toHaveBeenCalledWith('ns', 'completed-workflow')
   })
 
+  it('retires blank text on an email-only principal reset without the passive global clear', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const existingBridge = window.clerum
+    const { clerum, handle } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const composer = await screen.findByRole('textbox', { name: 'Agent message composer' })
+    const originalBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (originalBlank?.kind !== 'chat') {
+      throw new Error('The initial principal has no owned blank chat')
+    }
+    const originalOwnerId = originalBlank.draftOwnerId ?? originalBlank.id
+    fireEvent.change(composer, { target: { value: 'private text from the prior principal' } })
+    expect(getComposerDraft(null, 'agent-x', originalOwnerId)).toBe(
+      'private text from the prior principal'
+    )
+
+    handle.getSessionState.mockResolvedValueOnce({
+      authenticated: true,
+      me: { ...HARNESS_ME, email: 'updated-user-a@example.test' },
+    })
+    await act(async () => realController.current?.loadSession())
+    await waitFor(() =>
+      expect(realController.current?.authenticatedPrincipalIdentity).toBe(
+        `${HARNESS_ME.id}:updated-user-a@example.test`
+      )
+    )
+    await waitFor(() => {
+      const nextBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+      expect(nextBlank?.kind).toBe('chat')
+    })
+    const nextBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (nextBlank?.kind !== 'chat') {
+      throw new Error('The replacement principal has no owned blank chat')
+    }
+    const nextOwnerId = nextBlank.draftOwnerId ?? nextBlank.id
+    expect(realController.current?.me?.id).toBe(HARNESS_ME.id)
+    expect(getComposerDraft(null, 'agent-x', originalOwnerId)).toBe('')
+    expect(setComposerDraft(null, 'late prior-principal input', 'agent-x', originalOwnerId)).toBe(
+      false
+    )
+    expect(getComposerDraft(null, 'agent-x', nextOwnerId)).toBe('')
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    expect(setComposerDraft(null, 'fresh principal input', 'agent-x', nextOwnerId)).toBe(true)
+    expect(getComposerDraft(null, 'agent-x', nextOwnerId)).toBe('fresh principal input')
+    queryClient.clear()
+  })
+
   it('clears the prior principal selection across an authenticated → null → B transition', async () => {
     const existingBridge = window.clerum
     const { clerum, handle } = installAppControllerClerum({
@@ -3583,7 +3760,7 @@ describe('App deep-link orchestration', () => {
 
   it('routes same-agent New Chat drafts through the active workspace tab', async () => {
     const existingBridge = window.clerum
-    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
     Object.assign(clerum, {
       shortcuts: existingBridge.shortcuts,
       app: existingBridge.app,
@@ -3619,8 +3796,33 @@ describe('App deep-link orchestration', () => {
 
     const composer = screen.getByTestId('chat-page-surface') as HTMLTextAreaElement
     expect(composer.dataset.workspaceChatTabId).toBe(tabA.id)
-    fireEvent.change(composer, { target: { value: 'draft owned by A' } })
-    expect(composer.value).toBe('draft owned by A')
+    const exactDraft = '  draft owned by A\nwith an @mention  '
+    fireEvent.change(composer, { target: { value: exactDraft } })
+    expect(composer.value).toBe(exactDraft)
+
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-y', { selectLatest: false })
+    })
+    await waitFor(() =>
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)).toMatchObject({
+        id: tabA.id,
+        kind: 'chat',
+        chat: { agentRef: 'agent-y', chatId: null },
+      })
+    )
+    expect((screen.getByTestId('chat-page-surface') as HTMLTextAreaElement).value).toBe(exactDraft)
+
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    await waitFor(() =>
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)).toMatchObject({
+        id: tabA.id,
+        kind: 'chat',
+        chat: { agentRef: 'agent-x', chatId: null },
+      })
+    )
+    expect((screen.getByTestId('chat-page-surface') as HTMLTextAreaElement).value).toBe(exactDraft)
 
     act(() => realController.current?.openFilesSection(null))
     await act(async () => {
@@ -3642,14 +3844,424 @@ describe('App deep-link orchestration', () => {
     expect(composerB.value).toBe('draft owned by B')
 
     act(() => realController.current?.selectWorkspaceTabById(tabA.id))
-    expect((screen.getByTestId('chat-page-surface') as HTMLTextAreaElement).value).toBe(
-      'draft owned by A'
-    )
+    expect((screen.getByTestId('chat-page-surface') as HTMLTextAreaElement).value).toBe(exactDraft)
     act(() => realController.current?.selectWorkspaceTabById(tabB.id))
     expect
       .soft((screen.getByTestId('chat-page-surface') as HTMLTextAreaElement).value)
       .toBe('draft owned by B')
   })
+
+  it.each(
+    (
+      [
+        'selection',
+        'workspace',
+        'intent',
+        'projection',
+        'latest',
+        'notification',
+        'files',
+        'preview',
+        'preview-refresh',
+        'gfs-activation',
+        'reorder',
+      ] as const
+    ).flatMap(newer =>
+      (['before-effect', 'after-reconcile'] as const).map(timing => ({ newer, timing }))
+    )
+  )('preserves $newer across the $timing reconciliation ordering', async ({ newer, timing }) => {
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: Object.assign(existingBridge.gfs, {
+        advanceUserNavigationGeneration: vi.fn(() => 1),
+        getUserNavigationGeneration: vi.fn(() => 1),
+      }),
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    const reconciledAgents: Array<string | null | undefined> = []
+    const reconciledChats: Array<string | null | undefined> = []
+    const reconciledKinds: Array<string | undefined> = []
+    const reconciliationTransitions: Array<{ before: WorkspaceState; after: WorkspaceState }> = []
+    let observeWrites = false
+    const setWorkspaceTabs: AppController['setWorkspaceTabs'] = update => {
+      const observedUpdate =
+        observeWrites && typeof update === 'function'
+          ? (state: WorkspaceState) => {
+              const next = update(state)
+              reconciliationTransitions.push({ before: state, after: next })
+              return next
+            }
+          : update
+      realController.current!.setWorkspaceTabs(observedUpdate)
+      if (observeWrites) {
+        reconciledAgents.push(
+          activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.chat?.agentRef
+        )
+        reconciledChats.push(
+          activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.chat?.chatId
+        )
+        reconciledKinds.push(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.kind)
+      }
+    }
+    vi.mocked(useAppController).mockImplementation(() => {
+      const controller = actual.useAppController()
+      realController.current = controller
+      useLayoutEffect(() => {
+        const observe = ownerlessComposerGapHarness.onLayout
+        if (observe) {
+          ownerlessComposerGapHarness.onLayout = null
+          observe()
+        }
+      })
+      return { ...controller, setWorkspaceTabs }
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-x'))
+    const original = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (!original?.draftOwnerId) throw new Error('Missing original blank owner')
+    expect(setComposerDraft(null, 'keep this draft', 'agent-x', original.draftOwnerId)).toBe(true)
+    if (newer === 'reorder') {
+      act(() => realController.current!.openFilesSection(null))
+      act(() => expect(realController.current!.selectWorkspaceTabById(original.id)).toBe(true))
+      await waitFor(() =>
+        expect(realController.current!.workspaceTabs.tabs.length).toBeGreaterThan(1)
+      )
+    }
+    if (newer === 'projection') await clerum.chat.create('agent-x', 'saved-b')
+    const latestChatId = 'reconciliation-latest-chat'
+    if (newer === 'latest') await clerum.chat.create('agent-y', latestChatId)
+    const notificationChatId = 'reconciliation-notification-chat'
+    if (newer === 'notification') await clerum.chat.create('agent-y', notificationChatId)
+    const notification: AppNotification = {
+      id: 'reconciliation-notification',
+      kind: 'assistant_reply',
+      agentName: 'agent-y',
+      chatId: notificationChatId,
+      text: 'Open the selected agent conversation',
+      timestamp: Date.now(),
+      read: false,
+    }
+    let notificationPromise: Promise<void> | null = null
+    const refreshUri = 'gfs://main/abcdefabcdefabcdefabcdefabcdefab'
+    if (newer === 'preview-refresh') {
+      act(() =>
+        realController.current!.setWorkspaceTabs(state => {
+          const withPreview = openPreviewTab(state, {
+            id: 'reconciliation-refresh-preview',
+            title: 'old report.md',
+            gfsUri: refreshUri,
+            fileKind: 'markdown',
+            byteLength: 4,
+            resourceVersion: 1,
+          })
+          return { ...withPreview, activeTabId: original.id }
+        })
+      )
+      expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.id).toBe(original.id)
+    }
+    let reorderedIds: string[] = []
+    let priorIds: string[] = []
+    const chatCreateCountBeforeReconciliation = clerum.chat.create.mock.calls.length
+    const hostPostCountBeforeReconciliation = clerum.rpc.invokeHostMessage.mock.calls.length
+    const applyNewerProducer = () => {
+      if (newer === 'selection') {
+        realController.current!.handleSelectChatAgent('agent-y', { selectLatest: false })
+      } else if (newer === 'workspace') {
+        realController.current!.setWorkspaceTabs(state => ({
+          ...state,
+          tabs: state.tabs.map(tab =>
+            tab.id === original.id ? { ...tab, chat: { agentRef: 'agent-y', chatId: null } } : tab
+          ),
+        }))
+      } else if (newer === 'intent') {
+        realController.current!.beginUserNavigationIntent()
+      } else if (newer === 'projection') {
+        void realController.current!.handleSelectChat('saved-b')
+      } else if (newer === 'latest') {
+        realController.current!.handleSelectChatAgent('agent-y', { selectLatest: true })
+      } else if (newer === 'notification') {
+        notificationPromise = realController.current!.handleOpenNotification(notification)
+      } else if (newer === 'files') {
+        realController.current!.openFilesSection(null)
+      } else if (newer === 'preview') {
+        const preview = resolveGfsPreview({
+          gfsUri: 'gfs://main/0123456789abcdef0123456789abcdef',
+          name: 'report.md',
+          bytes: 4,
+        })
+        if (!preview) throw new Error('Expected a markdown preview')
+        realController.current!.openPreviewSection(preview)
+      } else if (newer === 'preview-refresh') {
+        realController.current!.setWorkspaceTabs(state =>
+          refreshPreviewTab(state, refreshUri, {
+            status: 'available',
+            title: 'fresh report.md',
+            fileKind: 'markdown',
+            byteLength: 5,
+            resourceVersion: 2,
+            isCurrentGeneration: () => true,
+          })
+        )
+        expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.id).toBe(original.id)
+      } else if (newer === 'reorder') {
+        const before = realController.current!.getWorkspaceTabs().tabs.map(tab => tab.id)
+        priorIds = before
+        const index = before.indexOf(original.id)
+        if (!reorderHarness.onReorder) throw new Error('Expected the App reorder callback')
+        reorderHarness.onReorder(original.id, index === 0 ? 1 : index - 1)
+        reorderedIds = realController.current!.getWorkspaceTabs().tabs.map(tab => tab.id)
+        expect(reorderedIds).not.toEqual(before)
+      } else if (newer === 'gfs-activation') {
+        const uri = 'gfs://main/0123456789abcdef0123456789abcdef'
+        const request = realController.current!.beginConfirmedGfsResourceNavigation(17, uri, 0)
+        if (!request) throw new Error('Expected the real GFS navigation producer')
+        expect(realController.current!.activateGfsResourceNavigation(request, 0)).toBe(true)
+        const preview = resolveGfsPreview({
+          gfsUri: uri,
+          name: 'report.md',
+          bytes: 4,
+        })
+        if (!preview) throw new Error('Expected a markdown preview')
+        expect(
+          realController.current!.completeGfsResourceNavigationPreview(request, preview, 0, {
+            gfsUri: null,
+            name: null,
+          })
+        ).toBe(true)
+      }
+      if (timing === 'before-effect') {
+        if (newer === 'files' || newer === 'preview') {
+          expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.kind).toBe(newer)
+        } else if (newer === 'projection') {
+          expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.chat?.chatId).toBe(
+            'saved-a'
+          )
+        } else if (newer === 'notification') {
+          expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.chat?.chatId).toBe(
+            notificationChatId
+          )
+        } else if (newer === 'latest') {
+          expect(
+            activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.chat?.agentRef
+          ).toBe('agent-y')
+        } else if (newer === 'gfs-activation') {
+          expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.kind).toBe(
+            'preview'
+          )
+        } else if (newer === 'preview-refresh') {
+          expect(activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.id).toBe(
+            original.id
+          )
+        } else if (newer !== 'reorder') {
+          expect(
+            activeWorkspaceTab(realController.current!.getWorkspaceTabs())?.chat?.agentRef
+          ).toBe('agent-y')
+        }
+      }
+      observeWrites = true
+    }
+    if (timing === 'before-effect') ownerlessComposerGapHarness.onLayout = applyNewerProducer
+    await act(async () => {
+      realController.current!.setWorkspaceTabs(state =>
+        newer === 'projection'
+          ? openChatTab(openFilesTab(state, { id: 'projection-files', path: null }), {
+              id: 'saved-a-tab',
+              agentRef: 'agent-x',
+              chatId: 'saved-a',
+            })
+          : {
+              ...state,
+              tabs: state.tabs.map(tab =>
+                newer === 'intent' && tab.id === original.id
+                  ? { ...tab, chat: { agentRef: 'agent-y', chatId: null } }
+                  : tab
+              ),
+            }
+      )
+    })
+    if (timing === 'after-reconcile') {
+      reconciledAgents.length = 0
+      reconciledChats.length = 0
+      reconciledKinds.length = 0
+      reconciliationTransitions.length = 0
+      observeWrites = false
+      await act(async () => applyNewerProducer())
+    }
+    if (timing === 'before-effect') {
+      expect(reconciledAgents.length).toBeGreaterThan(0)
+      expect(reconciliationTransitions.some(({ before, after }) => before === after)).toBe(true)
+    }
+    if (newer === 'files' || newer === 'preview') {
+      if (timing === 'before-effect') expect(reconciledKinds[0]).toBe(newer)
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe(newer)
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('keep this draft')
+    } else if (newer === 'gfs-activation') {
+      if (timing === 'before-effect') expect(reconciledKinds[0]).toBe('preview')
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)).toMatchObject({
+        kind: 'preview',
+        preview: { gfsUri: 'gfs://main/0123456789abcdef0123456789abcdef' },
+      })
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('keep this draft')
+    } else if (newer === 'preview-refresh') {
+      if (timing === 'before-effect') expect(reconciledKinds[0]).toBe('chat')
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.id).toBe(original.id)
+      expect(
+        realController.current!.workspaceTabs.tabs.find(
+          tab => tab.id === 'reconciliation-refresh-preview'
+        )?.title
+      ).toBe('fresh report.md')
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('keep this draft')
+    } else if (newer === 'reorder') {
+      expect(realController.current!.workspaceTabs.tabs.map(tab => tab.id)).toEqual(reorderedIds)
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.id).toBe(original.id)
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('keep this draft')
+      act(() => reorderHarness.onReorder!(original.id, priorIds.indexOf(original.id)))
+      await waitFor(() =>
+        expect(realController.current!.workspaceTabs.tabs.map(tab => tab.id)).toEqual(priorIds)
+      )
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.id).toBe(original.id)
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('keep this draft')
+    } else if (newer === 'projection') {
+      if (timing === 'before-effect') expect(reconciledChats[0]).toBe('saved-a')
+      await waitFor(() => expect(realController.current?.activeChatId).toBe('saved-b'))
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('keep this draft')
+    } else if (newer === 'notification') {
+      if (timing === 'before-effect') expect(reconciledChats[0]).toBe(notificationChatId)
+      await waitFor(() => expect(realController.current?.activeChatId).toBe(notificationChatId))
+      expect(isComposerDraftOwnerRetired(original.draftOwnerId)).toBe(true)
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('')
+      expect(
+        realController.current!.workspaceTabs.tabs.some(
+          tab => tab.draftOwnerId === original.draftOwnerId
+        )
+      ).toBe(false)
+      if (!notificationPromise) throw new Error('The real notification callback did not run')
+      await act(async () => notificationPromise)
+    } else if (newer === 'latest') {
+      if (timing === 'before-effect') expect(reconciledAgents[0]).toBe('agent-y')
+      await waitFor(() => expect(realController.current?.activeChatId).toBe(latestChatId))
+      await waitFor(() =>
+        expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.chat?.chatId).toBe(
+          latestChatId
+        )
+      )
+      if (timing === 'before-effect')
+        expect(reconciledAgents.every(agent => agent === 'agent-y')).toBe(true)
+    } else if (newer === 'selection') {
+      if (timing === 'before-effect') expect(reconciledAgents[0]).toBe('agent-y')
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-y'))
+      if (timing === 'before-effect')
+        expect(reconciledAgents.every(agent => agent === 'agent-y')).toBe(true)
+      expect(getComposerDraft(null, 'agent-y', original.draftOwnerId)).toBe('keep this draft')
+    } else {
+      if (timing === 'before-effect') expect(reconciledAgents[0]).toBe('agent-y')
+      await waitFor(() =>
+        expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.chat?.agentRef).toBe(
+          'agent-y'
+        )
+      )
+      expect(getComposerDraft(null, 'agent-y', original.draftOwnerId)).toBe('keep this draft')
+    }
+    expect(clerum.chat.create).toHaveBeenCalledTimes(chatCreateCountBeforeReconciliation)
+    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(hostPostCountBeforeReconciliation)
+    queryClient.clear()
+  })
+
+  it.each(['before-effect', 'after-reconcile'] as const)(
+    'refreshes the saved workspace title when it changes %s',
+    async timing => {
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        useLayoutEffect(() => {
+          const observe = ownerlessComposerGapHarness.onLayout
+          if (observe) {
+            ownerlessComposerGapHarness.onLayout = null
+            observe()
+          }
+        })
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      const savedChatId = 'reconciliation-title-gap-chat'
+      await clerum.chat.create('agent-x', savedChatId)
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', {
+          chatId: savedChatId,
+          selectLatest: false,
+        })
+      })
+      await waitFor(() => expect(realController.current?.activeChatId).toBe(savedChatId))
+      await waitFor(() =>
+        expect(
+          realController.current?.workspaceTabs.tabs.find(tab => tab.chat?.chatId === savedChatId)
+            ?.title
+        ).toBe('New Chat')
+      )
+
+      let renamePromise: Promise<void> | null = null
+      const renameTitle = () => {
+        renamePromise = realController.current!.handleRenameChatForAgent(
+          'agent-x',
+          savedChatId,
+          `Updated ${timing}`
+        )
+      }
+      if (timing === 'before-effect') ownerlessComposerGapHarness.onLayout = renameTitle
+      act(() =>
+        realController.current!.setWorkspaceTabs(state => ({
+          ...state,
+          tabs: state.tabs.slice(),
+        }))
+      )
+      if (timing === 'after-reconcile') await act(async () => renameTitle())
+      if (!renamePromise) throw new Error('The layout commit did not start the title update')
+      await act(async () => renamePromise)
+      await waitFor(() =>
+        expect(
+          realController.current?.workspaceTabs.tabs.find(tab => tab.chat?.chatId === savedChatId)
+            ?.title
+        ).toBe(`Updated ${timing}`)
+      )
+      queryClient.clear()
+    }
+  )
 
   it('keeps the selected agent sendable through catalog refresh failures and returns the text and the document to the composer after a send 403', async () => {
     composerPanelHarness.useRealComposerPanel = true
@@ -3822,10 +4434,1941 @@ describe('App deep-link orchestration', () => {
     expect(screen.queryByRole('button', { name: 'Recover input' })).toBeNull()
   })
 
-  it('keeps actual ComposerPanel drafts on their App-created workspace tabs', async () => {
+  it('preserves text and local attachments across accepted agent switches in the full-page composer', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const hostBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: hostBridge.shortcuts,
+      app: hostBridge.app,
+      gfs: hostBridge.gfs,
+      sandboxUi: hostBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const controller: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      controller.current = actual.useAppController()
+      composerPanelHarness.controller = controller.current as unknown as Record<string, unknown>
+      return controller.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(controller.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(controller.current?.initialExperienceLoading).toBe(false))
+    const select = async (agent: string) => {
+      await act(async () =>
+        controller.current!.handleSelectChatAgent(agent, { selectLatest: false })
+      )
+      await waitFor(() => expect(controller.current?.selectedAgent).toBe(agent))
+    }
+    await select('agent-x')
+    const owner = activeWorkspaceTab(controller.current!.workspaceTabs)?.draftOwnerId
+    expect(owner).toBeTruthy()
+    const composer = () =>
+      screen.getByRole<HTMLTextAreaElement>('textbox', { name: 'Agent message composer' })
+    const draft = 'same unsent composer'
+    fireEvent.change(composer(), { target: { value: draft } })
+    const picker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!picker) throw new Error('The real ComposerPanel picker is unavailable')
+    const imageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3])
+    fireEvent.change(picker, {
+      target: {
+        files: [
+          new File(['sample note'], 'spec-note.txt', { type: 'text/plain' }),
+          new File([imageBytes], 'spec-image.png', { type: 'image/png' }),
+        ],
+      },
+    })
+    await waitFor(() =>
+      expect(controller.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    await waitFor(() => expect(controller.current?.composerImageAttachments).toHaveLength(1))
+    const capturedFile = controller.current!.composerFileAttachments[0]
+    const capturedImage = controller.current!.composerImageAttachments[0]
+    expect(capturedFile?.filename).toBe('spec-note.txt')
+    expect(capturedImage?.dataBase64).toBe(btoa(String.fromCharCode(...imageBytes)))
+    const imagePreview = capturedImage?.previewDataUrl
+
+    for (const agent of ['agent-y', 'agent-x']) {
+      await select(agent)
+      expect(activeWorkspaceTab(controller.current!.workspaceTabs)?.draftOwnerId).toBe(owner)
+      expect(composer().value).toBe(draft)
+      expect(controller.current?.composerFileAttachments[0]).toEqual(capturedFile)
+      expect(controller.current?.composerImageAttachments[0]).toEqual(capturedImage)
+    }
+    expect(controller.current?.composerImageAttachments[0]?.previewDataUrl).toBe(imagePreview)
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+  })
+
+  it.each(['files', 'preview'] as const)(
+    'keeps actual ComposerPanel drafts on their App-created workspace tabs from %s',
+    async source => {
+      composerPanelHarness.useRealComposerPanel = true
+      const existingBridge = window.clerum
+      const { clerum, handle } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        composerPanelHarness.controller = realController.current as unknown as Record<
+          string,
+          unknown
+        >
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+
+      await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const tabA = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (!tabA || tabA.kind !== 'chat') throw new Error('App did not create New Chat A')
+      expect(tabA.chat).toEqual({ agentRef: 'agent-x', chatId: null })
+      const originalDraftOwnerId = tabA.draftOwnerId
+      const inputA = screen.getByRole('textbox', { name: 'Agent message composer' })
+      const preservedText = 'draft owned by New Chat A with an @mention'
+      fireEvent.change(inputA, { target: { value: preservedText } })
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(preservedText)
+
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-y', { selectLatest: false })
+      })
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-y'))
+      const tabAfterAgentB = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (tabAfterAgentB?.kind !== 'chat' || tabAfterAgentB.id !== tabA.id) {
+        throw new Error('agent retarget changed the addressed New Chat tab')
+      }
+      expect(tabAfterAgentB.draftOwnerId).toBe(originalDraftOwnerId)
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(preservedText)
+
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-x'))
+      const tabAfterAgentA = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (tabAfterAgentA?.kind !== 'chat' || tabAfterAgentA.id !== tabA.id) {
+        throw new Error('returning to the original agent changed the addressed New Chat tab')
+      }
+      expect(tabAfterAgentA.draftOwnerId).toBe(originalDraftOwnerId)
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(preservedText)
+
+      const staleResourceUri = 'gfs://main/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+      const resourceUri = 'gfs://main/0123456789abcdef0123456789abcdef'
+      const openSource = (uri: string) => {
+        if (source === 'files') {
+          realController.current?.openFilesSection(uri)
+        } else {
+          const preview = resolveGfsPreview({ gfsUri: uri, name: 'report.md', bytes: 4 })
+          if (!preview) throw new Error('Expected the markdown preview producer')
+          realController.current?.openPreviewSection(preview)
+        }
+      }
+      act(() => openSource(staleResourceUri))
+      await waitFor(() =>
+        expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe(source)
+      )
+      const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+      if (!contentPanel) throw new Error('The App content panel is unavailable')
+      Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 300 })
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await act(async () => {
+        await Promise.resolve()
+      })
+      await act(async () => {
+        // Advance Navigation and invoke New Chat before React commits the resource
+        // snapshot. The resource comes from the accepted live workspace write.
+        openSource(resourceUri)
+        sidebarHarness.props?.onNewChat?.()
+        await Promise.resolve()
+      })
+      await waitFor(() =>
+        expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('chat')
+      )
+      const tabB = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (!tabB || tabB.kind !== 'chat' || tabB.id === tabA.id) {
+        throw new Error('App New Chat did not create a distinct tab from the resource route')
+      }
+      expect(tabB.chat).toEqual({ agentRef: 'agent-x', chatId: null })
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(tabB.id)
+      )
+      const inputB = screen.getByRole('textbox', { name: 'Agent message composer' })
+      expect((inputB as HTMLTextAreaElement).value).toBe(resourceUri)
+      fireEvent.change(inputB, { target: { value: 'draft owned by New Chat B' } })
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe('draft owned by New Chat B')
+
+      act(() => realController.current?.openFilesSection(resourceUri))
+      await waitFor(() =>
+        expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('files')
+      )
+      await act(async () => {
+        sidebarHarness.props?.onNewChat?.()
+        await Promise.resolve()
+      })
+      await waitFor(() =>
+        expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('chat')
+      )
+      const tabC = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (!tabC || tabC.kind !== 'chat' || [tabA.id, tabB.id].includes(tabC.id)) {
+        throw new Error('App did not create a separate resource-prefilled Chat tab')
+      }
+      expect(tabC.chat).toEqual({ agentRef: 'agent-x', chatId: null })
+      await waitFor(() =>
+        expect(
+          (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+            .value
+        ).toBe(resourceUri)
+      )
+
+      const tabBReturnIndex = realController.current!.workspaceTabs.tabs.findIndex(
+        tab => tab.id === tabB.id
+      )
+      const selectorsBeforeSwitch = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
+      )
+      const tabBReturnButton = selectorsBeforeSwitch[tabBReturnIndex]
+      if (!tabBReturnButton) throw new Error('New Chat B tab selector was not rendered')
+      fireEvent.click(tabBReturnButton)
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(tabB.id)
+      )
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe('draft owned by New Chat B')
+
+      const tabAIndex = realController.current!.workspaceTabs.tabs.findIndex(
+        tab => tab.id === tabA.id
+      )
+      const selectors = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
+      )
+      const tabAButton = selectors[tabAIndex]
+      if (!tabAButton) throw new Error('New Chat A tab selector was not rendered')
+      fireEvent.click(tabAButton)
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(tabA.id)
+      )
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(preservedText)
+
+      const tabBIndex = realController.current!.workspaceTabs.tabs.findIndex(
+        tab => tab.id === tabB.id
+      )
+      const refreshedSelectors = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
+      )
+      const tabBButton = refreshedSelectors[tabBIndex]
+      if (!tabBButton) throw new Error('New Chat B tab selector was not rendered')
+      fireEvent.click(tabBButton)
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(tabB.id)
+      )
+      expect
+        .soft(
+          (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+            .value
+        )
+        .toBe('draft owned by New Chat B')
+
+      const closeButtons = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')
+      )
+      const tabACloseButton = closeButtons[tabAIndex]
+      if (!tabACloseButton) throw new Error('New Chat A close button was not rendered')
+      fireEvent.click(tabACloseButton)
+      await waitFor(() =>
+        expect(realController.current?.workspaceTabs.tabs.some(tab => tab.id === tabA.id)).toBe(
+          false
+        )
+      )
+      expect(realController.current?.workspaceTabs.activeTabId).toBe(tabB.id)
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe('draft owned by New Chat B')
+
+      const notes = new File(['tab-owned attachment'], 'tab-notes.txt', { type: 'text/plain' })
+      clerum.rpc.invokeHostMessage.mockRejectedValueOnce(new Error('network down'))
+      const filePicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+      if (!filePicker) throw new Error('The real ComposerPanel file picker is unavailable')
+      fireEvent.change(filePicker, { target: { files: [notes] } })
+      await waitFor(() =>
+        expect(screen.getByTestId('composer-file-chip').getAttribute('data-file-status')).toBe(
+          'ready'
+        )
+      )
+      const inputForFailedSend = screen.getByRole('textbox', { name: 'Agent message composer' })
+      fireEvent.keyDown(inputForFailedSend, { key: 'Enter', code: 'Enter' })
+      const recoverInput = await screen.findByRole('button', { name: 'Recover input' })
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        content: 'draft owned by New Chat B',
+        attachments: [expect.objectContaining({ filename: 'tab-notes.txt' })],
+      })
+
+      await waitFor(() => expect((recoverInput as HTMLButtonElement).disabled).toBe(false))
+      fireEvent.click(recoverInput)
+      await act(async () => Promise.resolve())
+      expect(screen.queryByRole('button', { name: 'Recover input' })).toBeNull()
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe('draft owned by New Chat B')
+      expect(screen.getByTestId('composer-file-chip').textContent).toContain('tab-notes.txt')
+      expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+
+      handle.getSessionState
+        .mockResolvedValueOnce({ authenticated: false, me: null })
+        .mockResolvedValueOnce({
+          authenticated: true,
+          me: {
+            ...HARNESS_ME,
+            id: 'user-b',
+            email: 'user-b@example.test',
+            teamId: 'team-b',
+            teamName: 'Team B',
+          },
+        })
+      await act(async () => realController.current?.loadSession())
+      await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
+      await waitFor(() => expect(realController.current?.workspaceTabs.tabs).toHaveLength(1))
+      await act(async () => realController.current?.loadSession())
+      await waitFor(() => expect(realController.current?.currentTeamId).toBe('team-b'))
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      expect(screen.queryByText('draft owned by New Chat B')).toBeNull()
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      await waitFor(() =>
+        expect(
+          (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+            .value
+        ).toBe('')
+      )
+      handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
+      handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
+      await act(async () => realController.current?.handleLogout())
+      await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
+      expect(realController.current?.workspaceTabs.tabs).toHaveLength(1)
+      expect(screen.queryByRole('textbox', { name: 'Agent message composer' })).toBeNull()
+      expect(screen.queryByText('draft owned by New Chat B')).toBeNull()
+      queryClient.clear()
+    }
+  )
+
+  it.each(['agent-y', 'agent-x'] as const)(
+    'handles an occupied %s blank when the real saved-drawer breadcrumb starts New Chat',
+    async occupiedAgent => {
+      const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+      Object.defineProperty(Element.prototype, 'scrollIntoView', {
+        configurable: true,
+        value: vi.fn(),
+      })
+      restoreScrollIntoView = () => {
+        if (previousScroll)
+          Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+        else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+      }
+      composerPanelHarness.useActualChatPage = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await clerum.chat.create('agent-x', 'saved-breadcrumb')
+      let tabs = createWorkspaceTabsState('foreign-blank', occupiedAgent)
+      tabs = openFilesTab(tabs, { id: 'files', path: null })
+      tabs = openChatTab(tabs, { id: 'saved-tab', agentRef: 'agent-x', chatId: 'saved-breadcrumb' })
+      tabs = selectWorkspaceTab(tabs, 'files')
+      await act(async () => realController.current?.setWorkspaceTabs(tabs))
+      const foreignOwner = tabs.tabs.find(tab => tab.id === 'foreign-blank')?.draftOwnerId
+      if (!foreignOwner) throw new Error('Missing foreign blank owner')
+      expect(setComposerDraft(null, 'existing draft', occupiedAgent, foreignOwner)).toBe(true)
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', {
+          chatId: 'saved-breadcrumb',
+          selectLatest: false,
+          keepNavItem: true,
+        })
+      })
+      await waitFor(() => expect(realController.current?.activeChatId).toBe('saved-breadcrumb'))
+      const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+      if (!contentPanel) throw new Error('The App content panel is unavailable')
+      Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+      const breadcrumb = await screen.findByRole('navigation', { name: 'Chat breadcrumb' })
+      fireEvent.click(within(breadcrumb).getByRole('button', { name: 'agent-x' }))
+      await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+      expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+      const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+      expect((composer as HTMLTextAreaElement).value).toBe(
+        occupiedAgent === 'agent-x' ? 'existing draft' : ''
+      )
+      expect(getComposerDraft(null, occupiedAgent, foreignOwner)).toBe('existing draft')
+      if (occupiedAgent === 'agent-x')
+        expect(realController.current?.lastActiveChatTabId).toBe('foreign-blank')
+      clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+      fireEvent.change(composer, { target: { value: 'breadcrumb new chat' } })
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(false))
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+      const reopenedComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+      expect((reopenedComposer as HTMLTextAreaElement).value).toBe('breadcrumb new chat')
+      expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+      fireEvent.keyDown(reopenedComposer, { key: 'Enter', code: 'Enter' })
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        content: 'breadcrumb new chat',
+      })
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].threadId).not.toBe('saved-breadcrumb')
+      if (occupiedAgent !== 'agent-x')
+        expect(getComposerDraft(null, occupiedAgent, foreignOwner)).toBe('existing draft')
+      queryClient.clear()
+    }
+  )
+
+  it('places and sends the default agent through the real unbound Chat page', async () => {
+    const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    })
+    restoreScrollIntoView = () => {
+      if (previousScroll) Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+    composerPanelHarness.useActualChatPage = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-x'))
+    const blank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    expect(blank).toMatchObject({ kind: 'chat', chat: { agentRef: 'agent-x', chatId: null } })
+    if (!blank?.draftOwnerId) throw new Error('Default chat has no exact owner')
+    const composer = await screen.findByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: 'default agent input' } })
+    expect(getComposerDraft(null, 'agent-x', blank.draftOwnerId)).toBe('default agent input')
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].content).toBe('default agent input')
+    queryClient.clear()
+  })
+
+  it.each([
+    { source: 'files', inputTiming: 'legal' },
+    { source: 'files', inputTiming: 'legal-detach' },
+    { source: 'files', inputTiming: 'superseded' },
+    { source: 'files', inputTiming: 'drawer-close' },
+    { source: 'preview', inputTiming: 'legal' },
+    { source: 'preview', inputTiming: 'superseded' },
+  ] as const)(
+    'guards a just-published first-send chat across $source interactions ($inputTiming input)',
+    async ({ source, inputTiming }) => {
+      composerPanelHarness.useRealComposerPanel = true
+      const existingBridge = window.clerum
+      const { clerum, handle } = installAppControllerClerum({ agentNames: ['agent-x'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        const controller = actual.useAppController()
+        realController.current = controller
+        composerPanelHarness.controller = controller as unknown as Record<string, unknown>
+        return controller
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const original = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (!original?.draftOwnerId) throw new Error('Missing original blank owner')
+      const resource = 'gfs://main/0123456789abcdef0123456789abcdef'
+      act(() => {
+        if (source === 'files') realController.current!.openFilesSection(resource)
+        else {
+          const preview = resolveGfsPreview({ gfsUri: resource, name: 'report.md', bytes: 4 })
+          if (!preview) throw new Error('Missing resource preview')
+          realController.current!.openPreviewSection(preview)
+        }
+      })
+      const sourceId = realController.current!.getWorkspaceTabs().activeTabId
+      const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+      if (!contentPanel) throw new Error('Missing content panel')
+      Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+      const composer = await screen.findByRole('textbox', { name: 'Agent message composer' })
+      expect(
+        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+      ).toBe(original.id)
+      const accepted = 'first send before resource New Chat'
+      fireEvent.change(composer, { target: { value: accepted } })
+      expect((composer as HTMLTextAreaElement).value).toBe(accepted)
+      expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe(accepted)
+      clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+      let savedId: string | null = null
+      let publishedAtLastActive: WorkspaceState | null = null
+      let renderedAtLastActive: WorkspaceState | null = null
+      let draftBeforeSupersession = ''
+      let draftAfterSupersession = ''
+      let originalConnected = false
+      let connectedAfterSupersession = false
+      let releaseLastActive!: () => void
+      const heldLastActive = new Promise<void>(resolve => {
+        releaseLastActive = resolve
+      })
+      const dispatchInput = (value: string) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+        if (!setter) throw new Error('Missing textarea value setter')
+        setter.call(composer, value)
+        composer.dispatchEvent(new Event('input', { bubbles: true }))
+      }
+      const setLastActive = clerum.chat.setLastActive.getMockImplementation()
+      if (!setLastActive) throw new Error('Missing last-active producer')
+      clerum.chat.setLastActive.mockImplementationOnce(async (agentRef, chatId) => {
+        savedId = chatId
+        publishedAtLastActive = realController.current!.getWorkspaceTabs()
+        renderedAtLastActive = realController.current!.workspaceTabs
+        originalConnected = composer.isConnected
+        if (inputTiming === 'legal' || inputTiming === 'legal-detach')
+          dispatchInput('legal handoff input')
+        draftBeforeSupersession = getComposerDraft(chatId, agentRef)
+        if (inputTiming === 'drawer-close') appHeaderHarness.props?.onToggleChatDrawer?.()
+        else if (inputTiming !== 'legal-detach') sidebarHarness.props?.onNewChat?.()
+        connectedAfterSupersession = composer.isConnected
+        if (inputTiming === 'superseded' || inputTiming === 'drawer-close')
+          dispatchInput('obsolete handoff input')
+        draftAfterSupersession = getComposerDraft(chatId, agentRef)
+        await setLastActive(agentRef, chatId)
+        if (inputTiming === 'legal-detach') await heldLastActive
+      })
+      fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+      try {
+        await waitFor(() => expect(savedId).toBeTruthy())
+        if (inputTiming === 'legal-detach') {
+          await waitFor(() => expect(composer.isConnected).toBe(false))
+          expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+          const lateAccepted = setComposerDraft(
+            null,
+            'late detached write',
+            'agent-x',
+            original.draftOwnerId
+          )
+          expect(getComposerDraft(savedId, 'agent-x')).toBe('legal handoff input')
+          expect(lateAccepted).toBe(false)
+          releaseLastActive()
+        }
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+        expect(publishedAtLastActive!.tabs.some(tab => tab.chat?.chatId === savedId)).toBe(true)
+        expect(publishedAtLastActive!.activeTabId).toBe(sourceId)
+        expect(renderedAtLastActive!.tabs.some(tab => tab.chat?.chatId === savedId)).toBe(false)
+        expect(originalConnected).toBe(true)
+        if (inputTiming === 'superseded' || inputTiming === 'drawer-close')
+          expect(connectedAfterSupersession).toBe(true)
+        expect(draftBeforeSupersession).toBe(
+          inputTiming === 'legal' || inputTiming === 'legal-detach'
+            ? 'legal handoff input'
+            : accepted
+        )
+        expect(draftAfterSupersession).toBe(draftBeforeSupersession)
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+          threadId: savedId,
+          content: accepted,
+        })
+        const current = realController.current!.getWorkspaceTabs()
+        expect(current.tabs.some(tab => tab.kind === 'chat' && tab.chat?.chatId === savedId)).toBe(
+          true
+        )
+        const blank = current.tabs.find(tab => tab.kind === 'chat' && tab.chat?.chatId === null)
+        if (!blank?.draftOwnerId) throw new Error('Missing new resource blank')
+        expect(getComposerDraft(null, 'agent-x', blank.draftOwnerId)).toBe(
+          inputTiming === 'drawer-close' || inputTiming === 'legal-detach' ? '' : resource
+        )
+        expect(blank.draftOwnerId, JSON.stringify(current.tabs)).not.toBe(original.draftOwnerId)
+        expect(current.activeTabId).toBe(sourceId)
+        if (inputTiming === 'legal-detach') {
+          await waitFor(() => expect(realController.current?.activeChatId).toBe(savedId))
+        } else if (inputTiming !== 'drawer-close') {
+          await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+        } else {
+          await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(false))
+        }
+        if (source === 'files' && inputTiming === 'superseded') {
+          const snapshot = realController.current!.captureWorkspaceNavigation()
+          let restoreIntent = 0
+          act(() => {
+            restoreIntent = realController.current!.beginUserNavigationIntent()
+          })
+          const blankIndex = realController.current!.workspaceTabs.tabs.findIndex(
+            tab => tab.id === blank.id
+          )
+          const close =
+            document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')[blankIndex]
+          if (!close) throw new Error('Missing resource blank close button')
+          fireEvent.click(close)
+          await waitFor(() =>
+            expect(
+              realController.current!.getWorkspaceTabs().tabs.some(tab => tab.id === blank.id)
+            ).toBe(false)
+          )
+          expect(getComposerDraft(null, 'agent-x', blank.draftOwnerId)).toBe('')
+          act(() =>
+            expect(
+              realController.current!.restoreWorkspaceNavigation(snapshot, restoreIntent)
+            ).not.toBeNull()
+          )
+          const restored = realController
+            .current!.getWorkspaceTabs()
+            .tabs.find(tab => tab.id === blank.id)
+          if (!restored?.draftOwnerId) throw new Error('Missing restored resource blank')
+          expect(restored.draftOwnerId).not.toBe(blank.draftOwnerId)
+          expect(getComposerDraft(null, 'agent-x', restored.draftOwnerId)).toBe('')
+          expect(
+            realController
+              .current!.getWorkspaceTabs()
+              .tabs.some(tab => tab.chat?.chatId === savedId)
+          ).toBe(true)
+          handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 2 })
+          handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
+          await act(async () => realController.current!.handleLogout())
+          await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
+          expect(getComposerDraft(null, 'agent-x', restored.draftOwnerId)).toBe('')
+          expect(getComposerDraft(savedId, 'agent-x')).toBe('')
+        }
+      } finally {
+        releaseLastActive()
+        queryClient.clear()
+      }
+    }
+  )
+
+  it('matches a generated text journal through the mounted App and composer', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const bridge = window.clerum
+    type Agent = 'agent-x' | 'agent-y'
+    type Model = {
+      agent: Agent
+      text: string
+      revision: number
+      clock: number
+      logicalOwner: 'blank-0' | 'saved-0'
+      focusedSurface: 'chat' | 'files'
+      phase: 'blank' | 'saved' | 'deleted' | 'reset'
+      posts: number
+      hasVerified: boolean
+      hasOpened: boolean
+      attempts: Array<{
+        owner: 'blank-0' | 'saved-0'
+        agent: Agent
+        capturedText: string
+        capturedRevision: number
+        normalizedPayload: string
+        destinationChatId: string | null
+        staged: boolean
+        postStarted: boolean
+      }>
+      sibling: {
+        label: 'blank-1'
+        owner: string
+        agent: Agent
+        text: string
+        revision: number
+      } | null
+    }
+    type Real = {
+      controller: { current: AppController | null }
+      clerum: ReturnType<typeof installAppControllerClerum>['clerum']
+      handle: ReturnType<typeof installAppControllerClerum>['handle']
+      scheduler: fc.Scheduler
+      owner: string
+      tabId: string
+      chatId: string | null
+    }
+    type Cmd = fc.AsyncCommand<Model, Real>
+    const seen = new Set<string>()
+    const scheduledKinds = new Set<string>()
+    const rejectionDeleteOrders = new Set<string>()
+    const settleScheduled = async (real: Real, done: () => boolean) => {
+      for (let round = 0; round < 40; round += 1) {
+        if (done() && real.scheduler.count() === 0) return
+        if (real.scheduler.count() === 0)
+          await waitFor(() => expect(done() || real.scheduler.count() > 0).toBe(true))
+        await act(async () => {
+          if (real.scheduler.count() > 0) await real.scheduler.waitOne()
+        })
+      }
+      throw new Error('The generated operation did not settle')
+    }
+    const editor = () => screen.getByRole('textbox', { name: 'Agent message composer' })
+    const compareBlank = (model: Model, real: Real) => {
+      expect(model.logicalOwner).toBe('blank-0')
+      expect(activeWorkspaceTab(real.controller.current!.getWorkspaceTabs())?.kind).toBe(
+        model.focusedSurface
+      )
+      expect((editor() as HTMLTextAreaElement).value).toBe(model.text)
+      expect(getComposerDraft(null, model.agent, real.owner)).toBe(model.text)
+      expect(getComposerDraftRevision(null, model.agent, real.owner)).toBe(model.revision)
+      expect(activeWorkspaceTab(real.controller.current!.getWorkspaceTabs())?.draftOwnerId).toBe(
+        real.owner
+      )
+      if (model.sibling) {
+        expect(getComposerDraft(null, model.sibling.agent, model.sibling.owner)).toBe(
+          model.sibling.text
+        )
+        expect(getComposerDraftRevision(null, model.sibling.agent, model.sibling.owner)).toBe(
+          model.sibling.revision
+        )
+      }
+    }
+    const edit = (value: string): Cmd => ({
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        seen.add('edit')
+        fireEvent.change(editor(), { target: { value } })
+        if (model.text !== value) model.revision = ++model.clock
+        model.text = value
+        compareBlank(model, real)
+      },
+      toString: () => `edit(${JSON.stringify(value)})`,
+    })
+    const select = (agent: Agent): Cmd => ({
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        seen.add('selection')
+        await act(async () =>
+          real.controller.current!.handleSelectChatAgent(agent, { selectLatest: false })
+        )
+        await waitFor(() => expect(real.controller.current?.selectedAgent).toBe(agent))
+        model.agent = agent
+        compareBlank(model, real)
+      },
+      toString: () => `select(${agent})`,
+    })
+    const files: Cmd = {
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        seen.add('files')
+        act(() => real.controller.current!.openFilesSection(null))
+        model.focusedSurface = 'files'
+        await waitFor(() =>
+          expect(activeWorkspaceTab(real.controller.current!.workspaceTabs)?.kind).toBe('files')
+        )
+        const index = real.controller.current!.workspaceTabs.tabs.findIndex(
+          tab => tab.id === real.tabId
+        )
+        const button = document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')[index]
+        if (!button) throw new Error('Missing original workspace tab')
+        fireEvent.click(button)
+        model.focusedSurface = 'chat'
+        await waitFor(() =>
+          expect(activeWorkspaceTab(real.controller.current!.workspaceTabs)?.id).toBe(real.tabId)
+        )
+        compareBlank(model, real)
+      },
+      toString: () => 'files-and-return',
+    }
+    const sibling: Cmd = {
+      check: model => model.phase === 'blank' && model.sibling === null,
+      async run(model, real) {
+        seen.add('sibling')
+        act(() => real.controller.current!.openFilesSection(null))
+        model.focusedSurface = 'files'
+        await act(async () =>
+          real.controller.current!.handleSelectChatAgent(model.agent, { selectLatest: false })
+        )
+        const second = activeWorkspaceTab(real.controller.current!.getWorkspaceTabs())
+        if (!second?.draftOwnerId || second.id === real.tabId)
+          throw new Error('Missing independently owned sibling')
+        await waitFor(() =>
+          expect(
+            screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+          ).toBe(second.id)
+        )
+        const text = 'independent sibling draft'
+        fireEvent.change(editor(), { target: { value: text } })
+        model.sibling = {
+          label: 'blank-1',
+          owner: second.draftOwnerId,
+          agent: model.agent,
+          text,
+          revision: ++model.clock,
+        }
+        const index = real.controller.current!.workspaceTabs.tabs.findIndex(
+          tab => tab.id === real.tabId
+        )
+        const button = document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')[index]
+        if (!button) throw new Error('Missing original workspace tab')
+        fireEvent.click(button)
+        model.focusedSurface = 'chat'
+        await waitFor(() =>
+          expect(activeWorkspaceTab(real.controller.current!.workspaceTabs)?.id).toBe(real.tabId)
+        )
+        compareBlank(model, real)
+      },
+      toString: () => 'independent-sibling',
+    }
+    const latest: Cmd = {
+      check: model => model.phase === 'blank' && model.posts === 0 && !model.hasOpened,
+      async run(model, real) {
+        seen.add('latest-with-edit')
+        const newerAgent: Agent = model.agent === 'agent-x' ? 'agent-y' : 'agent-x'
+        real.clerum.chat.getIndex.mockImplementationOnce((agent: string) =>
+          real.scheduler.schedule(real.clerum.readIndex(agent), 'latest-index')
+        )
+        act(() =>
+          real.controller.current!.handleSelectChatAgent(newerAgent, { selectLatest: true })
+        )
+        await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+        await waitFor(() => expect(real.controller.current?.selectedAgent).toBe(newerAgent))
+        model.agent = newerAgent
+        compareBlank(model, real)
+        const newerText = `${model.text} latest`
+        fireEvent.change(editor(), { target: { value: newerText } })
+        model.revision = ++model.clock
+        model.text = newerText
+        compareBlank(model, real)
+        await act(async () => real.scheduler.waitOne())
+        expect(real.controller.current?.activeChatId).toBeNull()
+        compareBlank(model, real)
+      },
+      toString: () => 'latest-with-edit',
+    }
+    const specificOpen: Cmd = {
+      check: model => model.phase === 'blank' && model.posts === 0 && !model.hasOpened,
+      async run(model, real) {
+        seen.add('specific-open')
+        model.hasOpened = true
+        const savedId = 'generated-specific-chat'
+        await real.clerum.chat.create(model.agent, savedId)
+        act(() => real.controller.current!.openFilesSection(null))
+        const load = real.clerum.rpc.loadSessionMessages.getMockImplementation()
+        if (!load) throw new Error('Missing transcript producer')
+        let openStarted = false
+        real.clerum.rpc.loadSessionMessages.mockImplementationOnce((...args) => {
+          openStarted = true
+          return real.scheduler.schedule(load(...args), 'specific-open')
+        })
+        act(() =>
+          real.controller.current!.handleSelectChatAgent(model.agent, {
+            chatId: savedId,
+            selectLatest: false,
+          })
+        )
+        for (let step = 0; step < 10 && !openStarted; step += 1) {
+          await waitFor(() => expect(openStarted || real.scheduler.count() > 0).toBe(true))
+          if (!openStarted) await act(async () => real.scheduler.waitOne())
+        }
+        expect(openStarted).toBe(true)
+        expect(real.scheduler.count()).toBeGreaterThan(0)
+        expect(getComposerDraft(null, model.agent, real.owner)).toBe(model.text)
+        expect(getComposerDraftRevision(null, model.agent, real.owner)).toBe(model.revision)
+        const index = real.controller.current!.workspaceTabs.tabs.findIndex(
+          tab => tab.id === real.tabId
+        )
+        const button = document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')[index]
+        if (!button) throw new Error('Missing original workspace tab')
+        fireEvent.click(button)
+        await waitFor(() =>
+          expect(activeWorkspaceTab(real.controller.current!.workspaceTabs)?.id).toBe(real.tabId)
+        )
+        await act(async () => real.scheduler.waitOne())
+        await waitFor(() => expect(real.controller.current?.activeChatId).toBeNull())
+        compareBlank(model, real)
+        expect(real.clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+      },
+      toString: () => 'supersede-specific-open',
+    }
+    const verifyHost: Cmd = {
+      check: model =>
+        model.phase === 'blank' &&
+        model.agent === 'agent-x' &&
+        model.posts === 0 &&
+        !model.hasVerified,
+      async run(model, real) {
+        seen.add('host-verification')
+        if (model.hasOpened) seen.add('specific-open-host-verification')
+        model.hasVerified = true
+        const denied = await ipcHostAccessDenied('rpc:listSessions')
+        const original = real.clerum.rpc.listSessions
+        real.clerum.rpc.listSessions = vi.fn(async (host: string) => {
+          if (host === 'agent-y') throw denied
+          return { items: [] }
+        })
+        try {
+          act(() =>
+            real.controller.current!.handleSelectChatAgent('agent-y', { selectLatest: false })
+          )
+          await waitFor(() =>
+            expect(real.controller.current?.isHostAccessBlocked('agent-y')).toBe(true)
+          )
+          act(() =>
+            real.controller.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+          )
+          await waitFor(() => expect(real.controller.current?.selectedAgent).toBe('agent-x'))
+          real.clerum.rpc.listSessions = vi.fn(async (host: string, _hosts, query) => {
+            if (host === 'agent-y' && (query as { limit?: number } | undefined)?.limit === 1)
+              await real.scheduler.schedule(Promise.resolve(), 'host-verification')
+            return { items: [] }
+          })
+          act(() =>
+            real.controller.current!.handleSelectChatAgent('agent-y', { selectLatest: false })
+          )
+          await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+          act(() =>
+            real.controller.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+          )
+          await act(async () => real.scheduler.waitOne())
+          await waitFor(() => expect(real.controller.current?.selectedAgent).toBe('agent-x'))
+          compareBlank(model, real)
+        } finally {
+          real.clerum.rpc.listSessions = original
+        }
+      },
+      toString: () => 'supersede-host-verification',
+    }
+    const send = (whileHeld: 'none' | 'edit' | 'select' | 'saved-edit'): Cmd => ({
+      check: model => model.phase === 'blank' && model.text.trim().length > 0,
+      async run(model, real) {
+        seen.add(whileHeld === 'none' ? 'send-unchanged' : `send-with-${whileHeld}`)
+        if (model.sibling) seen.add('send-with-sibling')
+        const accepted = model.text.trim()
+        const capturedText = model.text
+        const capturedRevision = model.revision
+        const agent = model.agent
+        const stagedCountBefore = real.clerum.chat.upsertMessages.mock.calls.length
+        const attempt = {
+          owner: model.logicalOwner,
+          agent,
+          capturedText,
+          capturedRevision,
+          normalizedPayload: accepted,
+          destinationChatId: null as string | null,
+          staged: false,
+          postStarted: false,
+        }
+        model.attempts.push(attempt)
+        const create = real.clerum.chat.create.getMockImplementation()
+        if (!create) throw new Error('Missing chat create producer')
+        real.clerum.chat.create.mockImplementationOnce((...args) =>
+          real.scheduler.schedule(create(...args), 'create')
+        )
+        fireEvent.keyDown(editor(), { key: 'Enter', code: 'Enter' })
+        await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+        if (whileHeld === 'edit') {
+          const newerText = `${model.text}!`
+          fireEvent.change(editor(), { target: { value: newerText } })
+          model.revision = ++model.clock
+          model.text = newerText
+          compareBlank(model, real)
+        } else if (whileHeld === 'select') {
+          const newerAgent: Agent = model.agent === 'agent-x' ? 'agent-y' : 'agent-x'
+          await act(async () =>
+            real.controller.current!.handleSelectChatAgent(newerAgent, { selectLatest: false })
+          )
+          await waitFor(() => expect(real.controller.current?.selectedAgent).toBe(newerAgent))
+          model.agent = newerAgent
+          compareBlank(model, real)
+        }
+        await act(async () => real.scheduler.waitOne())
+        if (whileHeld === 'saved-edit') {
+          await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+          await waitFor(() => expect(real.controller.current?.activeChatId).toBeTruthy())
+          const newerText = `${model.text} after saved publication`
+          fireEvent.change(editor(), { target: { value: newerText } })
+          model.revision = ++model.clock
+          model.text = newerText
+          expect(getComposerDraft(real.controller.current!.activeChatId, agent)).toBe(newerText)
+        }
+        await settleScheduled(
+          real,
+          () =>
+            real.clerum.rpc.invokeHostMessage.mock.calls.length === model.posts + 1 &&
+            real.controller.current?.agentSending === false
+        )
+        const [target, request] = real.clerum.rpc.invokeHostMessage.mock.calls.at(-1)!
+        expect(target).toBe(agent)
+        expect(request.content).toBe(accepted)
+        expect(request.threadId).toBeTruthy()
+        attempt.destinationChatId = String(request.threadId)
+        attempt.staged = real.clerum.chat.upsertMessages.mock.calls.length > stagedCountBefore
+        attempt.postStarted = true
+        expect(attempt).toMatchObject({
+          owner: 'blank-0',
+          agent,
+          capturedText,
+          capturedRevision,
+          normalizedPayload: request.content,
+          destinationChatId: request.threadId,
+          staged: true,
+          postStarted: true,
+        })
+        model.posts += 1
+        if (whileHeld === 'select') {
+          model.text = ''
+          model.revision = ++model.clock
+          compareBlank(model, real)
+        } else if (whileHeld === 'edit') {
+          compareBlank(model, real)
+        } else if (whileHeld === 'saved-edit') {
+          real.chatId = String(request.threadId)
+          model.phase = 'saved'
+          model.logicalOwner = 'saved-0'
+          await waitFor(() => expect((editor() as HTMLTextAreaElement).value).toBe(model.text))
+          expect(getComposerDraft(real.chatId, model.agent)).toBe(model.text)
+          expect(getComposerDraftRevision(real.chatId, model.agent)).toBe(model.revision)
+        } else {
+          real.chatId = String(request.threadId)
+          model.text = ''
+          model.revision = ++model.clock
+          model.phase = 'saved'
+          model.logicalOwner = 'saved-0'
+          await waitFor(() => expect(real.controller.current?.activeChatId).toBe(real.chatId))
+          await waitFor(() => expect((editor() as HTMLTextAreaElement).value).toBe(''))
+          expect(getComposerDraftRevision(real.chatId, model.agent)).toBe(model.revision)
+        }
+      },
+      toString: () => `send(whileHeld=${whileHeld})`,
+    })
+    const remove: Cmd = {
+      check: model => model.phase === 'saved',
+      async run(model, real) {
+        seen.add('delete')
+        if (model.sibling) seen.add('delete-with-sibling')
+        const chatId = real.chatId!
+        const fence = await real.controller.current!.captureChatDeleteFence(model.agent)
+        let finished = false
+        const deleting = real.controller.current!.handleDeleteChatForAgent(
+          model.agent,
+          chatId,
+          fence
+        )
+        void deleting.then(
+          () => {
+            finished = true
+          },
+          () => {
+            finished = true
+          }
+        )
+        await settleScheduled(real, () => finished)
+        await act(async () => await deleting)
+        expect(real.clerum.chat.delete).toHaveBeenCalled()
+        expect(getComposerDraft(chatId, model.agent)).toBe('')
+        if (model.sibling)
+          expect(
+            getComposerDraft(null, model.sibling.agent, model.sibling.owner),
+            JSON.stringify(real.controller.current!.getWorkspaceTabs())
+          ).toBe(model.sibling.text)
+        expect(real.clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(model.posts)
+        model.phase = 'deleted'
+      },
+      toString: () => 'delete',
+    }
+    const logout: Cmd = {
+      check: model => model.phase !== 'reset',
+      async run(model, real) {
+        seen.add('logout')
+        real.handle.logout.mockResolvedValueOnce({ ok: true, sessionGeneration: 2 })
+        real.handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
+        await act(async () => real.controller.current!.handleLogout())
+        await waitFor(() => expect(real.controller.current?.isAuthenticated).toBe(false))
+        expect(getComposerDraft(null, model.agent, real.owner)).toBe('')
+        if (real.chatId) expect(getComposerDraft(real.chatId, model.agent)).toBe('')
+        if (model.sibling)
+          expect(getComposerDraft(null, model.sibling.agent, model.sibling.owner)).toBe('')
+        model.phase = 'reset'
+      },
+      toString: () => 'logout',
+    }
+    const sendAndDelete: Cmd = {
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        await edit('generated delete input').run(model, real)
+        await send('none').run(model, real)
+        await remove.run(model, real)
+      },
+      toString: () => 'send-and-delete',
+    }
+    const siblingSendAndDelete: Cmd = {
+      check: model => model.phase === 'blank' && model.sibling === null,
+      async run(model, real) {
+        await sibling.run(model, real)
+        await sendAndDelete.run(model, real)
+      },
+      toString: () => 'sibling-send-and-delete',
+    }
+    const rejectAndDelete: Cmd = {
+      check: model => model.phase === 'blank' && model.posts === 0,
+      async run(model, real) {
+        seen.add('reject-and-delete')
+        if (!model.sibling) await sibling.run(model, real)
+        await edit('generated rejected send').run(model, real)
+        const capturedText = model.text
+        const capturedRevision = model.revision
+        const agent = model.agent
+        const stagedCountBefore = real.clerum.chat.upsertMessages.mock.calls.length
+        const create = real.clerum.chat.create.getMockImplementation()
+        if (!create) throw new Error('Missing chat create producer')
+        real.clerum.chat.create.mockImplementationOnce((...args) =>
+          real.scheduler.schedule(create(...args), 'create')
+        )
+        let rejectPost!: (reason: Error) => void
+        const post = new Promise<never>((_resolve, reject) => {
+          rejectPost = reject
+        })
+        real.clerum.rpc.invokeHostMessage.mockImplementationOnce(() => post)
+        fireEvent.keyDown(editor(), { key: 'Enter', code: 'Enter' })
+        await waitFor(() => expect(real.scheduler.count()).toBeGreaterThan(0))
+        await act(async () => real.scheduler.waitOne())
+        await settleScheduled(real, () => real.clerum.rpc.invokeHostMessage.mock.calls.length === 1)
+        expect(real.controller.current?.agentSending).toBe(true)
+        const [target, request] = real.clerum.rpc.invokeHostMessage.mock.calls[0]!
+        expect(target).toBe(agent)
+        expect(request.content).toBe(capturedText.trim())
+        real.chatId = String(request.threadId)
+        expect(real.chatId).toBeTruthy()
+        model.attempts.push({
+          owner: model.logicalOwner,
+          agent,
+          capturedText,
+          capturedRevision,
+          normalizedPayload: capturedText.trim(),
+          destinationChatId: real.chatId,
+          staged: real.clerum.chat.upsertMessages.mock.calls.length > stagedCountBefore,
+          postStarted: true,
+        })
+        const oldSavedEditor = renderHook(() => useComposerDraft(real.chatId, model.agent))
+        const staleWriter = oldSavedEditor.result.current[1]
+        model.posts = 1
+        model.phase = 'saved'
+        model.logicalOwner = 'saved-0'
+        model.text = ''
+        model.revision = ++model.clock
+        expect(getComposerDraft(real.chatId, model.agent)).toBe('')
+        expect(getComposerDraftRevision(real.chatId, model.agent)).toBe(model.revision)
+        void real.scheduler.schedule(Promise.resolve(), 'race-delete')
+        void real.scheduler.schedule(Promise.resolve(), 'race-reject')
+        await act(async () => real.scheduler.waitOne())
+        const first = real.scheduler
+          .report()
+          .find(
+            entry =>
+              entry.status === 'resolved' &&
+              (entry.label === 'race-delete' || entry.label === 'race-reject')
+          )?.label
+        if (!first) throw new Error('The deletion/rejection ordering was not scheduled')
+        rejectionDeleteOrders.add(first)
+        const reject = async () => {
+          const error = await ipcHttpError('rpc:invokeHostMessage', 401, 'Unauthorized', {
+            error: 'expired',
+          })
+          await act(async () => rejectPost(error))
+          await settleScheduled(real, () => real.controller.current?.agentSending === false)
+        }
+        try {
+          if (first === 'race-delete') {
+            await remove.run(model, real)
+            await reject()
+          } else {
+            await reject()
+            expect(getComposerDraft(real.chatId, model.agent)).toBe('generated rejected send')
+            await remove.run(model, real)
+          }
+          expect(getComposerDraft(real.chatId, model.agent)).toBe('')
+          let lateAccepted = true
+          act(() => {
+            lateAccepted = staleWriter('late deleted input').accepted
+          })
+          expect(getComposerDraft(real.chatId, model.agent)).toBe('')
+          expect(lateAccepted).toBe(false)
+          if (model.sibling)
+            expect(getComposerDraft(null, model.sibling.agent, model.sibling.owner)).toBe(
+              model.sibling.text
+            )
+          expect(real.clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
+        } finally {
+          rejectPost(new Error('fixture cleanup'))
+          oldSavedEditor.unmount()
+        }
+      },
+      toString: () => 'reject-and-delete',
+    }
+    const prepareAndSend = (whileHeld: 'edit' | 'select' | 'saved-edit'): Cmd => ({
+      check: model => model.phase === 'blank',
+      async run(model, real) {
+        await edit('generated held input').run(model, real)
+        await send(whileHeld).run(model, real)
+      },
+      toString: () => `prepare-and-send(${whileHeld})`,
+    })
+    const command = fc.oneof(
+      fc.constantFrom('first', '  exact @mention\nsecond line  ', '').map(edit),
+      fc.constantFrom<Agent>('agent-x', 'agent-y').map(select),
+      fc.constant(files),
+      fc.constant(sibling),
+      fc.constant(latest),
+      fc.constant(specificOpen),
+      fc.constant(specificOpen),
+      fc.constant(verifyHost),
+      fc.constant(send('none')),
+      fc.constant(send('edit')),
+      fc.constant(send('select')),
+      fc.constant(send('saved-edit')),
+      fc.constant(remove),
+      fc.constant(sendAndDelete),
+      fc.constant(siblingSendAndDelete),
+      fc.constant(rejectAndDelete),
+      fc.constant(rejectAndDelete),
+      fc.constant(prepareAndSend('edit')),
+      fc.constant(prepareAndSend('select')),
+      fc.constant(prepareAndSend('saved-edit')),
+      fc.constant(logout)
+    )
+    await fc.assert(
+      fc.asyncProperty(
+        fc.scheduler(),
+        fc.commands([command], { maxCommands: 8 }),
+        async (scheduler, commands) => {
+          const { clerum, handle } = installAppControllerClerum({
+            agentNames: ['agent-x', 'agent-y'],
+          })
+          Object.assign(clerum, {
+            shortcuts: bridge.shortcuts,
+            app: bridge.app,
+            gfs: bridge.gfs,
+            sandboxUi: bridge.sandboxUi,
+          })
+          clerum.chat.getIndex.mockImplementation((agent: string) => clerum.readIndex(agent))
+          const actual =
+            await vi.importActual<typeof import('@hooks/useAppController')>(
+              '@hooks/useAppController'
+            )
+          const controller: Real['controller'] = { current: null }
+          vi.mocked(useAppController).mockImplementation(() => {
+            controller.current = actual.useAppController()
+            composerPanelHarness.controller = controller.current as unknown as Record<
+              string,
+              unknown
+            >
+            return controller.current
+          })
+          const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+          const view = render(
+            <QueryClientProvider client={queryClient}>
+              <AgentTaskTrackerProvider>
+                <App />
+              </AgentTaskTrackerProvider>
+            </QueryClientProvider>
+          )
+          try {
+            await waitFor(() => expect(controller.current?.initialExperienceLoading).toBe(false))
+            await act(async () =>
+              controller.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+            )
+            const blank = activeWorkspaceTab(controller.current!.getWorkspaceTabs())
+            if (!blank?.draftOwnerId) throw new Error('Missing generated blank owner')
+            const lastActive = clerum.chat.setLastActive.getMockImplementation()!
+            const stage = clerum.chat.upsertMessages.getMockImplementation()!
+            const removeChat = clerum.chat.delete.getMockImplementation()!
+            const subscribe = clerum.rpc.subscribeHostActivity.getMockImplementation()!
+            clerum.chat.setLastActive.mockImplementation((...args) =>
+              scheduler.schedule(lastActive(...args), 'last-active')
+            )
+            clerum.chat.upsertMessages.mockImplementation((...args) =>
+              scheduler.schedule(stage(...args), 'message-write')
+            )
+            clerum.chat.delete.mockImplementation((...args) =>
+              scheduler.schedule(removeChat(...args), 'delete')
+            )
+            clerum.rpc.subscribeHostActivity.mockImplementation((...args) =>
+              scheduler.schedule(subscribe(...args), 'activity')
+            )
+            clerum.rpc.invokeHostMessage.mockImplementation(() =>
+              scheduler.schedule(Promise.resolve({ response: 'accepted' }), 'post')
+            )
+            const model: Model = {
+              agent: 'agent-x',
+              text: '',
+              revision: 0,
+              clock: 0,
+              logicalOwner: 'blank-0',
+              focusedSurface: 'chat',
+              phase: 'blank',
+              posts: 0,
+              hasVerified: false,
+              hasOpened: false,
+              attempts: [],
+              sibling: null,
+            }
+            const real: Real = {
+              controller,
+              clerum,
+              handle,
+              scheduler,
+              owner: blank.draftOwnerId,
+              tabId: blank.id,
+              chatId: null,
+            }
+            compareBlank(model, real)
+            await fc.asyncModelRun(() => ({ model, real }), commands)
+            expect(model.attempts).toHaveLength(model.posts)
+            if (model.phase === 'blank') compareBlank(model, real)
+            expect(scheduler.count()).toBe(0)
+            expect(scheduler.report().every(entry => entry.status === 'resolved')).toBe(true)
+            for (const entry of scheduler.report()) scheduledKinds.add(entry.label)
+          } finally {
+            view.unmount()
+            queryClient.clear()
+            cleanup()
+            resetComposerDraftStore()
+          }
+        }
+      ),
+      { numRuns: 80, seed: 13304 }
+    )
+    for (const event of [
+      'edit',
+      'selection',
+      'files',
+      'sibling',
+      'send-with-sibling',
+      'delete-with-sibling',
+      'reject-and-delete',
+      'latest-with-edit',
+      'specific-open',
+      'specific-open-host-verification',
+      'host-verification',
+      'send-unchanged',
+      'send-with-edit',
+      'send-with-select',
+      'send-with-saved-edit',
+      'delete',
+      'logout',
+    ])
+      expect(seen.has(event), `generated event ${event}`).toBe(true)
+    for (const kind of [
+      'create',
+      'latest-index',
+      'specific-open',
+      'host-verification',
+      'last-active',
+      'message-write',
+      'activity',
+      'post',
+      'delete',
+      'race-delete',
+      'race-reject',
+    ])
+      expect(scheduledKinds.has(kind), `scheduled boundary ${kind}`).toBe(true)
+    expect(rejectionDeleteOrders).toEqual(new Set(['race-delete', 'race-reject']))
+  }, 120_000)
+
+  it('prefills the eligible drawer blank without touching another agent’s occupied blank', async () => {
     composerPanelHarness.useRealComposerPanel = true
     const existingBridge = window.clerum
-    const { clerum, handle } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    const resource = 'gfs://main/0123456789abcdef0123456789abcdef'
+    let tabs = createWorkspaceTabsState('blank-x', 'agent-x')
+    tabs = openFilesTab(tabs, { id: 'files', path: resource })
+    tabs = openChatTab(tabs, { id: 'blank-y', agentRef: 'agent-y', chatId: null })
+    tabs = selectWorkspaceTab(tabs, 'files')
+    await act(async () => realController.current?.setWorkspaceTabs(tabs))
+    const ownerX = tabs.tabs.find(tab => tab.id === 'blank-x')?.draftOwnerId
+    const ownerY = tabs.tabs.find(tab => tab.id === 'blank-y')?.draftOwnerId
+    if (!ownerX || !ownerY) throw new Error('Missing blank owners')
+    expect(setComposerDraft(null, 'private X draft', 'agent-x', ownerX)).toBe(true)
+    setComposerAttachmentOwnerOccupied(ownerX, true)
+    expect(hasComposerAttachmentOwnerContent(ownerX)).toBe(true)
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-y', {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: 'blank-y',
+      })
+    })
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('The App content panel is unavailable')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await act(async () => sidebarHarness.props?.onNewChat?.())
+    await waitFor(() => expect(getComposerDraft(null, 'agent-y', ownerY)).toBe(resource))
+    expect(getComposerDraft(null, 'agent-x', ownerX)).toBe('private X draft')
+    expect(hasComposerAttachmentOwnerContent(ownerX)).toBe(true)
+    expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+    expect(
+      realController.current?.workspaceTabs.tabs.find(tab => tab.id === 'blank-x')
+    ).toMatchObject({
+      chat: { agentRef: 'agent-x', chatId: null },
+    })
+    expect(
+      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
+    ).toBe(resource)
+    queryClient.clear()
+  })
+
+  it('does not reuse a blank that only holds an attached file for another agent’s New Chat', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    composerPanelHarness.useActualChatPage = true
+    const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    })
+    restoreScrollIntoView = () => {
+      if (previousScroll) Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    const resource = 'gfs://main/0123456789abcdef0123456789abcdef'
+    let tabs = createWorkspaceTabsState('blank-x', 'agent-x')
+    tabs = openFilesTab(tabs, { id: 'files', path: resource })
+    tabs = openChatTab(tabs, { id: 'blank-y', agentRef: 'agent-y', chatId: null })
+    tabs = selectWorkspaceTab(tabs, 'files')
+    await act(async () => realController.current?.setWorkspaceTabs(tabs))
+    const ownerX = tabs.tabs.find(tab => tab.id === 'blank-x')?.draftOwnerId
+    const ownerY = tabs.tabs.find(tab => tab.id === 'blank-y')?.draftOwnerId
+    if (!ownerX || !ownerY) throw new Error('Missing blank owners')
+
+    // Make blank-x the drawer's composer, then attach a file through the real input.
+    const blankXSelector = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-tab-id="blank-x"] .chat-view-tab__select'
+    )
+    if (!blankXSelector) throw new Error('The blank-x workspace tab selector was not rendered')
+    fireEvent.click(blankXSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe('blank-x'))
+    const filesSelector = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-tab-id="files"] .chat-view-tab__select'
+    )
+    if (!filesSelector) throw new Error('The Files workspace tab selector was not rendered')
+    fireEvent.click(filesSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe('files'))
+    expect(realController.current?.lastActiveChatTabId).toBe('blank-x')
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('The App content panel is unavailable')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await waitFor(() =>
+      expect(document.querySelector('.agent-workspace-greeting-row')).not.toBeNull()
+    )
+    const drawerPicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!drawerPicker) throw new Error('The drawer ComposerPanel picker is unavailable')
+    fireEvent.change(drawerPicker, {
+      target: { files: [new File(['only a file'], 'only-a-file.txt', { type: 'text/plain' })] },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    // The attachment alone occupies blank-x: it has no text.
+    expect(getComposerDraft(null, 'agent-x', ownerX)).toBe('')
+    expect(hasComposerAttachmentOwnerContent(ownerX)).toBe(true)
+
+    // An unrelated selection addresses blank-y; New Chat must not take blank-x.
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-y', {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: 'blank-y',
+      })
+    })
+    await act(async () => sidebarHarness.props?.onNewChat?.())
+    await waitFor(() => expect(getComposerDraft(null, 'agent-y', ownerY)).toBe(resource))
+    expect(
+      realController.current?.workspaceTabs.tabs.find(tab => tab.id === 'blank-x')
+    ).toMatchObject({ draftOwnerId: ownerX, chat: { agentRef: 'agent-x', chatId: null } })
+    expect(getComposerDraft(null, 'agent-x', ownerX)).toBe('')
+    expect(hasComposerAttachmentOwnerContent(ownerX)).toBe(true)
+    expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+    expect(
+      realController.current?.workspaceTabs.tabs.filter(
+        tab => tab.kind === 'chat' && tab.chat?.chatId === null
+      )
+    ).toHaveLength(2)
+    queryClient.clear()
+  })
+
+  it('binds the drawer composer to the selected same-agent blank birth', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    composerPanelHarness.useActualChatPage = true
+    const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    })
+    restoreScrollIntoView = () => {
+      if (previousScroll) Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    let tabs = createWorkspaceTabsState('blank-a', 'agent-x')
+    tabs = openFilesTab(tabs, { id: 'files', path: null })
+    tabs = openChatTab(tabs, { id: 'blank-b', agentRef: 'agent-x', chatId: null })
+    tabs = selectWorkspaceTab(tabs, 'files')
+    await act(async () => realController.current?.setWorkspaceTabs(tabs))
+    const blankA = tabs.tabs.find(tab => tab.id === 'blank-a')
+    const blankB = tabs.tabs.find(tab => tab.id === 'blank-b')
+    if (!blankA || !blankB) {
+      throw new Error('The fixture did not create two blank-chat births')
+    }
+    const blankAOwnerId = blankA.draftOwnerId ?? blankA.id
+    const blankBOwnerId = blankB.draftOwnerId ?? blankB.id
+    const drawerDraft = '  text for blank B\nwith an @mention  '
+    act(() => {
+      expect(setComposerDraft(null, 'text for blank A', 'agent-x', blankAOwnerId)).toBe(true)
+      expect(setComposerDraft(null, drawerDraft, 'agent-x', blankBOwnerId)).toBe(true)
+    })
+    const drawerRevision = getComposerDraftRevision(null, 'agent-x', blankBOwnerId)
+    const blankBSelector = document.querySelector<HTMLButtonElement>(
+      `[data-workspace-tab-id="${blankB.id}"] .chat-view-tab__select`
+    )
+    if (!blankBSelector) throw new Error('The blank B workspace tab selector was not rendered')
+    fireEvent.click(blankBSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe(blankB.id))
+    const filesSelector = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-tab-id="files"] .chat-view-tab__select'
+    )
+    if (!filesSelector) throw new Error('The Files workspace tab selector was not rendered')
+    fireEvent.click(filesSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe('files'))
+    expect(realController.current?.lastActiveChatTabId).toBe(blankB.id)
+    await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('The App content panel is unavailable')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+
+    expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await waitFor(() =>
+      expect(document.querySelector('.agent-workspace-greeting-row')).not.toBeNull()
+    )
+    expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+    const drawerPicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!drawerPicker) throw new Error('The drawer ComposerPanel picker is unavailable')
+    const drawerImageBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3])
+    fireEvent.change(drawerPicker, {
+      target: {
+        files: [
+          new File(['drawer attachment'], 'drawer-note.txt', { type: 'text/plain' }),
+          new File([drawerImageBytes], 'drawer-image.png', { type: 'image/png' }),
+        ],
+      },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    await waitFor(() => expect(realController.current?.composerImageAttachments).toHaveLength(1))
+    const drawerFile = realController.current!.composerFileAttachments[0]
+    const drawerImage = realController.current!.composerImageAttachments[0]
+    const blankCount = realController.current!.workspaceTabs.tabs.filter(
+      tab => tab.kind === 'chat' && tab.chat?.chatId === null
+    ).length
+    expect(
+      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
+    ).toBe(drawerDraft)
+    expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+    for (const agent of ['agent-y', 'agent-x']) {
+      fireEvent.click(screen.getByRole('button', { name: 'Switch chat agent' }))
+      const agentOption = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.agent-title-selector-row-name')
+      ).find(option => option.textContent?.trim() === agent)
+      if (!agentOption) throw new Error(`The drawer agent selector did not offer ${agent}`)
+      fireEvent.click(agentOption)
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe(agent))
+      expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+      expect(realController.current?.lastActiveChatTabId).toBe(blankB.id)
+      expect(
+        realController.current?.workspaceTabs.tabs.filter(
+          tab => tab.kind === 'chat' && tab.chat?.chatId === null
+        )
+      ).toHaveLength(blankCount)
+      expect(
+        realController.current?.workspaceTabs.tabs.find(tab => tab.id === blankB.id)
+      ).toMatchObject({
+        draftOwnerId: blankBOwnerId,
+        chat: { agentRef: agent, chatId: null },
+      })
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(drawerDraft)
+      expect(getComposerDraftRevision(null, agent, blankBOwnerId)).toBe(drawerRevision)
+      expect(realController.current?.composerFileAttachments[0]).toEqual(drawerFile)
+      expect(realController.current?.composerImageAttachments[0]).toEqual(drawerImage)
+      expect(
+        realController.current?.workspaceTabs.tabs.find(tab => tab.id === blankA.id)
+      ).toMatchObject({
+        draftOwnerId: blankAOwnerId,
+        chat: { agentRef: 'agent-x', chatId: null },
+      })
+      expect(getComposerDraft(null, 'agent-x', blankAOwnerId)).toBe('text for blank A')
+    }
+    expect(setComposerDraft(null, 'late A edit', 'agent-x', blankAOwnerId)).toBe(true)
+    expect(setComposerDraft(null, drawerDraft, 'agent-x', blankBOwnerId)).toBe(true)
+    expect(
+      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
+    ).toBe(drawerDraft)
+    const acceptedText = 'text for blank B\nwith an @mention'
+    act(() => realController.current?.handleRemoveComposerImageAttachment(drawerImage?.id ?? ''))
+    await waitFor(() => expect(realController.current?.composerImageAttachments).toEqual([]))
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: acceptedText } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+    const createdChatId = String(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.threadId ?? '')
+    expect(createdChatId).not.toBe('')
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      threadId: createdChatId,
+      content: acceptedText,
+      attachments: [expect.objectContaining({ filename: 'drawer-note.txt' })],
+    })
+    expect(getComposerDraft(null, 'agent-x', blankAOwnerId)).toBe('late A edit')
+    await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', {
+        selectLatest: false,
+        keepNavItem: true,
+        workspaceTabId: blankA.id,
+      })
+    })
+    const blankAComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    expect((blankAComposer as HTMLTextAreaElement).value).toBe('late A edit')
+    fireEvent.keyDown(blankAComposer, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2))
+    const blankAChatId = String(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]?.threadId ?? '')
+    expect(blankAChatId).not.toBe('')
+    expect(blankAChatId).not.toBe(createdChatId)
+    expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]).toMatchObject({
+      threadId: blankAChatId,
+      content: 'late A edit',
+    })
+    queryClient.clear()
+  })
+
+  it('retargets only the drawer-addressed blank when an unrelated empty blank precedes it', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    composerPanelHarness.useActualChatPage = true
+    const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      value: vi.fn(),
+    })
+    restoreScrollIntoView = () => {
+      if (previousScroll) Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+      else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+    }
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    // Tab order puts the EMPTY blank first; the drawer addresses the later blank.
+    let tabs = createWorkspaceTabsState('blank-a', 'agent-x')
+    tabs = openFilesTab(tabs, { id: 'files', path: null })
+    tabs = openChatTab(tabs, { id: 'blank-b', agentRef: 'agent-x', chatId: null })
+    tabs = selectWorkspaceTab(tabs, 'files')
+    await act(async () => realController.current?.setWorkspaceTabs(tabs))
+    const blankA = tabs.tabs.find(tab => tab.id === 'blank-a')
+    const blankB = tabs.tabs.find(tab => tab.id === 'blank-b')
+    if (!blankA?.draftOwnerId || !blankB?.draftOwnerId) {
+      throw new Error('The fixture did not create two blank-chat births')
+    }
+    const blankAOwnerId = blankA.draftOwnerId
+    const blankBOwnerId = blankB.draftOwnerId
+    const drawerDraft = 'text for blank B'
+    act(() => {
+      expect(setComposerDraft(null, drawerDraft, 'agent-x', blankBOwnerId)).toBe(true)
+    })
+    const drawerRevision = getComposerDraftRevision(null, 'agent-x', blankBOwnerId)
+    const blankBSelector = document.querySelector<HTMLButtonElement>(
+      `[data-workspace-tab-id="${blankB.id}"] .chat-view-tab__select`
+    )
+    if (!blankBSelector) throw new Error('The blank B workspace tab selector was not rendered')
+    fireEvent.click(blankBSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe(blankB.id))
+    const filesSelector = document.querySelector<HTMLButtonElement>(
+      '[data-workspace-tab-id="files"] .chat-view-tab__select'
+    )
+    if (!filesSelector) throw new Error('The Files workspace tab selector was not rendered')
+    fireEvent.click(filesSelector)
+    await waitFor(() => expect(realController.current?.workspaceTabs.activeTabId).toBe('files'))
+    expect(realController.current?.lastActiveChatTabId).toBe(blankB.id)
+    await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('The App content panel is unavailable')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await waitFor(() =>
+      expect(document.querySelector('.agent-workspace-greeting-row')).not.toBeNull()
+    )
+    const drawerPicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!drawerPicker) throw new Error('The drawer ComposerPanel picker is unavailable')
+    fireEvent.change(drawerPicker, {
+      target: {
+        files: [new File(['drawer attachment'], 'drawer-note.txt', { type: 'text/plain' })],
+      },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+    )
+    const drawerFile = realController.current!.composerFileAttachments[0]
+    const blankCount = realController.current!.workspaceTabs.tabs.filter(
+      tab => tab.kind === 'chat' && tab.chat?.chatId === null
+    ).length
+    expect(blankCount).toBe(2)
+    expect(hasComposerAttachmentOwnerContent(blankAOwnerId)).toBe(false)
+
+    for (const agent of ['agent-y', 'agent-x']) {
+      fireEvent.click(screen.getByRole('button', { name: 'Switch chat agent' }))
+      const agentOption = Array.from(
+        document.querySelectorAll<HTMLButtonElement>('.agent-title-selector-row-name')
+      ).find(option => option.textContent?.trim() === agent)
+      if (!agentOption) throw new Error(`The drawer agent selector did not offer ${agent}`)
+      fireEvent.click(agentOption)
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe(agent))
+      await waitFor(() =>
+        expect(
+          realController.current?.workspaceTabs.tabs.find(tab => tab.id === blankB.id)
+        ).toMatchObject({ draftOwnerId: blankBOwnerId, chat: { agentRef: agent, chatId: null } })
+      )
+      // The unrelated empty blank keeps its agent, owner and position.
+      expect(
+        realController.current?.workspaceTabs.tabs.find(tab => tab.id === blankA.id)
+      ).toMatchObject({ draftOwnerId: blankAOwnerId, chat: { agentRef: 'agent-x', chatId: null } })
+      expect(realController.current?.workspaceTabs.tabs.map(tab => tab.id)).toEqual([
+        'blank-a',
+        'files',
+        'blank-b',
+      ])
+      expect(realController.current?.workspaceTabs.activeTabId).toBe('files')
+      expect(realController.current?.lastActiveChatTabId).toBe(blankB.id)
+      expect(
+        realController.current?.workspaceTabs.tabs.filter(
+          tab => tab.kind === 'chat' && tab.chat?.chatId === null
+        )
+      ).toHaveLength(blankCount)
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(drawerDraft)
+      expect(getComposerDraftRevision(null, agent, blankBOwnerId)).toBe(drawerRevision)
+      expect(realController.current?.composerFileAttachments[0]).toEqual(drawerFile)
+      expect(getComposerDraft(null, 'agent-x', blankAOwnerId)).toBe('')
+    }
+    queryClient.clear()
+  })
+
+  it('keeps the accepted draft recoverable when App message staging fails', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
     Object.assign(clerum, {
       shortcuts: existingBridge.shortcuts,
       app: existingBridge.app,
@@ -3854,210 +6397,2330 @@ describe('App deep-link orchestration', () => {
     await act(async () => {
       realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
     })
-    const tabA = activeWorkspaceTab(realController.current!.workspaceTabs)
-    if (!tabA || tabA.kind !== 'chat') throw new Error('App did not create New Chat A')
-    expect(tabA.chat).toEqual({ agentRef: 'agent-x', chatId: null })
-    const inputA = screen.getByRole('textbox', { name: 'Agent message composer' })
-    fireEvent.change(inputA, { target: { value: 'draft owned by New Chat A' } })
+    const owner = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (owner?.kind !== 'chat' || owner.chat?.chatId !== null || !owner.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+    const acceptedText = 'retain this text when staging is unavailable'
+    fireEvent.change(screen.getByRole('textbox', { name: 'Agent message composer' }), {
+      target: { value: acceptedText },
+    })
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    clerum.chat.upsertMessages.mockRejectedValueOnce(new Error('message staging unavailable'))
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(warn).toHaveBeenCalledOnce())
+    expect(clerum.chat.upsertMessages).toHaveBeenCalledOnce()
+    expect(clerum.chat.upsertMessages.mock.calls[0]?.[2]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ role: 'user', content: acceptedText })])
+    )
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
     expect(
       (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
-    ).toBe('draft owned by New Chat A')
+    ).toBe(acceptedText)
+    expect(getComposerDraft(null, 'agent-x', owner.draftOwnerId)).toBe(acceptedText)
+    expect(clerum.chat.create).toHaveBeenCalledOnce()
+    const createdChatId = clerum.chat.create.mock.calls[0]?.[1]
+    expect(createdChatId).toBeTruthy()
+    expect(getComposerDraft(createdChatId!, 'agent-x')).toBe(acceptedText)
+    warn.mockRestore()
+    queryClient.clear()
+  })
 
-    const resourceUri = 'gfs://main/0123456789abcdef0123456789abcdef'
-    act(() => realController.current?.openFilesSection(resourceUri))
+  it('sends subsequent messages through the ordinary lane after a blank is promoted', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const blank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (blank?.kind !== 'chat' || blank.chat?.chatId !== null || !blank.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+    clerum.rpc.invokeHostMessage
+      .mockResolvedValueOnce({ taskId: 'promoted-first-task' })
+      .mockResolvedValueOnce({ taskId: 'promoted-second-task' })
+      .mockResolvedValueOnce({ taskId: 'promoted-third-task' })
+    clerum.rpc.getTaskResult.mockResolvedValue({ status: 'completed', response: 'ok' })
+
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: 'first message' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1))
+    const chatId = clerum.chat.create.mock.calls[0]?.[1]
+    expect(chatId).toBeTruthy()
+    await waitFor(() => expect(realController.current?.activeChatId).toBe(chatId))
+    await waitFor(() => expect(clerum.hasProgressHandler('promoted-first-task')).toBe(true))
+    await act(async () => {
+      clerum.emitTaskProgress('promoted-first-task', {
+        type: 'terminal',
+        data: { taskId: 'promoted-first-task', status: 'completed' },
+      })
+    })
+    await waitFor(() => expect(clerum.rpc.getTaskResult).toHaveBeenCalled())
+    await waitFor(() =>
+      expect(realController.current?.chatMessages.some(message => message.content === 'ok')).toBe(
+        true
+      )
+    )
+    await waitFor(() => expect(clerum.hasProgressHandler('promoted-first-task')).toBe(false))
+    await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+
+    expect(realController.current?.composerAttachmentOwnerKey).toBe(
+      JSON.stringify(['ordinary-saved-composer'])
+    )
+    expect(composerPanelHarness.composerDraftOwnerId).toBeNull()
+
+    const secondComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(secondComposer, { target: { value: 'second message' } })
+    expect((secondComposer as HTMLTextAreaElement).value).toBe('second message')
+    expect(getComposerDraft(chatId, 'agent-x')).toBe('second message')
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(realController.current?.agentError).toBeNull()
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2))
+    expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]).toMatchObject({
+      threadId: chatId,
+      content: 'second message',
+    })
+    await waitFor(() => expect(clerum.hasProgressHandler('promoted-second-task')).toBe(true))
+    await act(async () => {
+      clerum.emitTaskProgress('promoted-second-task', {
+        type: 'terminal',
+        data: { taskId: 'promoted-second-task', status: 'completed' },
+      })
+    })
+    await waitFor(() => expect(clerum.hasProgressHandler('promoted-second-task')).toBe(false))
+    await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+
+    const savedChatPicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!savedChatPicker) throw new Error('The saved-chat composer file picker is unavailable')
+    fireEvent.change(savedChatPicker, {
+      target: {
+        files: [new File(['kept across blank'], 'saved-before-blank.txt', { type: 'text/plain' })],
+      },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments).toContainEqual(
+        expect.objectContaining({ filename: 'saved-before-blank.txt', status: 'ready' })
+      )
+    )
+
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-x'))
+    await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+    expect(realController.current?.composerFileAttachments).toEqual([])
+    const sameAgentBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (sameAgentBlank?.kind !== 'chat' || sameAgentBlank.chat?.chatId !== null) {
+      throw new Error('The same-agent blank was not activated')
+    }
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', {
+        chatId,
+        selectLatest: false,
+      })
+    })
+    await waitFor(() => expect(realController.current?.activeChatId).toBe(chatId))
+    await waitFor(() => expect(realController.current?.chatMessagesLoading).toBe(false))
+    await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 0))
+    })
+    expect(realController.current?.selectedAgent).toBe('agent-x')
+    expect(realController.current?.composerAttachmentOwnerKey).toBe(
+      JSON.stringify(['ordinary-saved-composer'])
+    )
+    expect(composerPanelHarness.composerDraftOwnerId).toBeNull()
+    expect(realController.current?.composerFileAttachments).toContainEqual(
+      expect.objectContaining({ filename: 'saved-before-blank.txt', status: 'ready' })
+    )
+    expect(realController.current?.composerAttachmentOwnerKey).toBe(
+      JSON.stringify(['ordinary-saved-composer'])
+    )
+    expect(composerPanelHarness.composerDraftOwnerId).toBeNull()
+    const thirdComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    expect((thirdComposer as HTMLTextAreaElement).disabled).toBe(false)
+    const savedChatFilePicker = document.querySelector<HTMLInputElement>('.composer-file-input')
+    if (!savedChatFilePicker) throw new Error('The saved-chat composer file picker is unavailable')
+    fireEvent.change(savedChatFilePicker, {
+      target: {
+        files: [new File(['ordinary saved chat file'], 'saved-note.txt', { type: 'text/plain' })],
+      },
+    })
+    await waitFor(() =>
+      expect(realController.current?.composerFileAttachments).toContainEqual(
+        expect.objectContaining({ filename: 'saved-note.txt', status: 'ready' })
+      )
+    )
+    fireEvent.change(thirdComposer, { target: { value: 'third message after returning' } })
+    expect(getComposerDraft(chatId, 'agent-x')).toBe('third message after returning')
+    const thirdSend = screen.getByRole('button', { name: 'Send message' })
+    expect(realController.current?.agentSending).toBe(false)
+    expect((thirdSend as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(thirdSend)
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(3))
+    expect(clerum.rpc.invokeHostMessage.mock.calls[2]?.[1]).toMatchObject({
+      threadId: chatId,
+      content: 'third message after returning',
+      attachments: [
+        expect.objectContaining({ filename: 'saved-before-blank.txt' }),
+        expect.objectContaining({ filename: 'saved-note.txt' }),
+      ],
+    })
+    queryClient.clear()
+  })
+
+  it.each(['create', 'last-active'] as const)(
+    'keeps the accepted draft recoverable when App %s setup fails',
+    async failurePoint => {
+      composerPanelHarness.useRealComposerPanel = true
+      composerPanelHarness.renderSendButton = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        composerPanelHarness.controller = realController.current as unknown as Record<
+          string,
+          unknown
+        >
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+
+      await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const owner = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (owner?.kind !== 'chat' || owner.chat?.chatId !== null || !owner.draftOwnerId) {
+        throw new Error('The App did not create an owned blank chat')
+      }
+      const acceptedText = `retain after ${failurePoint} failure`
+      fireEvent.change(screen.getByRole('textbox', { name: 'Agent message composer' }), {
+        target: { value: acceptedText },
+      })
+      if (failurePoint === 'create') {
+        clerum.chat.create.mockRejectedValueOnce(new Error('create unavailable'))
+      } else {
+        clerum.chat.setLastActive.mockRejectedValueOnce(new Error('last-active unavailable'))
+      }
+
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+
+      if (failurePoint === 'create') {
+        await waitFor(() => expect(clerum.chat.create).toHaveBeenCalledOnce())
+      } else {
+        await waitFor(() => expect(clerum.chat.setLastActive).toHaveBeenCalledOnce())
+      }
+      await act(async () => {
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+      expect(clerum.chat.upsertMessages).not.toHaveBeenCalled()
+      expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(acceptedText)
+      expect(getComposerDraft(null, 'agent-x', owner.draftOwnerId)).toBe(acceptedText)
+      if (failurePoint === 'last-active') {
+        const createdChatId = clerum.chat.create.mock.calls.at(-1)?.[1]
+        expect(createdChatId).toBeTruthy()
+        expect(realController.current?.activeChatId).toBe(createdChatId)
+        expect(getComposerDraft(createdChatId!, 'agent-x')).toBe(acceptedText)
+      } else {
+        expect(realController.current?.activeChatId).toBeNull()
+      }
+      queryClient.clear()
+    }
+  )
+
+  it('retains the originating draft when create fails after the destination changes', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+    let releaseCreate!: () => void
+    const heldCreate = new Promise<void>(resolve => {
+      releaseCreate = resolve
+    })
+    let signalCreate!: () => void
+    const createStarted = new Promise<void>(resolve => {
+      signalCreate = resolve
+    })
+    clerum.chat.create.mockImplementationOnce(async () => {
+      signalCreate()
+      await heldCreate
+      throw new Error('create unavailable after destination change')
+    })
+    const acceptedText = 'keep this with agent x after create fails'
+    fireEvent.change(screen.getByRole('textbox', { name: 'Agent message composer' }), {
+      target: { value: acceptedText },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await createStarted
+
+    try {
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-y', { selectLatest: false })
+      })
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-y'))
+      await act(async () => releaseCreate())
+      await act(async () => {
+        await new Promise(resolve => setTimeout(resolve, 0))
+      })
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-x'))
+
+      expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+      expect(clerum.chat.upsertMessages).not.toHaveBeenCalled()
+      expect(realController.current?.activeChatId).toBeNull()
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(acceptedText)
+      expect(getComposerDraft(null, 'agent-x', origin.draftOwnerId)).toBe(acceptedText)
+      expect(getComposerDraft(null, 'agent-y')).toBe('')
+    } finally {
+      await act(async () => releaseCreate())
+      queryClient.clear()
+    }
+  })
+
+  it.each(['last-active', 'message staging'] as const)(
+    'retains the moved draft when %s fails after the destination changes',
+    async failurePoint => {
+      composerPanelHarness.useRealComposerPanel = true
+      composerPanelHarness.renderSendButton = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        composerPanelHarness.controller = realController.current as unknown as Record<
+          string,
+          unknown
+        >
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+        throw new Error('The App did not create an owned blank chat')
+      }
+      let releaseFailure!: () => void
+      const heldFailure = new Promise<void>(resolve => {
+        releaseFailure = resolve
+      })
+      let signalFailure!: () => void
+      const failureStarted = new Promise<void>(resolve => {
+        signalFailure = resolve
+      })
+      const rejectHeld = async () => {
+        signalFailure()
+        await heldFailure
+        throw new Error(`${failurePoint} unavailable after destination change`)
+      }
+      if (failurePoint === 'last-active') {
+        clerum.chat.setLastActive.mockImplementationOnce(rejectHeld)
+      } else {
+        clerum.chat.upsertMessages.mockImplementationOnce(rejectHeld)
+      }
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const acceptedText = `  preserve after ${failurePoint}  `
+      fireEvent.change(screen.getByRole('textbox', { name: 'Agent message composer' }), {
+        target: { value: acceptedText },
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+      await failureStarted
+      const createdChatId = clerum.chat.create.mock.calls[0]?.[1]
+      if (!createdChatId) throw new Error('The first send did not create a saved chat')
+      try {
+        await act(async () => {
+          realController.current?.handleSelectChatAgent('agent-y', { selectLatest: false })
+        })
+        await waitFor(() => expect(realController.current?.selectedAgent).toBe('agent-y'))
+        await act(async () => releaseFailure())
+        if (failurePoint === 'message staging') await waitFor(() => expect(warn).toHaveBeenCalled())
+        else await waitFor(() => expect(realController.current?.toasts.length).toBeGreaterThan(0))
+        await act(async () => {
+          await new Promise(resolve => setTimeout(resolve, 0))
+        })
+        expect(clerum.chat.create).toHaveBeenCalledOnce()
+        expect(clerum.chat.upsertMessages).toHaveBeenCalledTimes(
+          failurePoint === 'message staging' ? 1 : 0
+        )
+        expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+        expect(getComposerDraft(createdChatId, 'agent-x')).toBe(acceptedText)
+        expect(realController.current?.selectedAgent).toBe('agent-y')
+        expect(realController.current?.activeChatId).toBeNull()
+        await act(async () => {
+          realController.current?.handleSelectChatAgent('agent-x', {
+            chatId: createdChatId,
+            selectLatest: false,
+          })
+        })
+        await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+        await waitFor(() =>
+          expect(
+            (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+              .value
+          ).toBe(acceptedText)
+        )
+      } finally {
+        await act(async () => releaseFailure())
+        warn.mockRestore()
+        queryClient.clear()
+      }
+    }
+  )
+
+  it('finishes the captured Send without promoting a removed blank owner', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+    const createChat = clerum.chat.create.getMockImplementation()
+    if (!createChat) throw new Error('Expected the App ChatStore create producer')
+    let releaseCreate!: () => void
+    const heldCreate = new Promise<void>(resolve => {
+      releaseCreate = resolve
+    })
+    let releaseRpc!: () => void
+    const heldRpc = new Promise<void>(resolve => {
+      releaseRpc = resolve
+    })
+    let signalCreated!: () => void
+    const createCompleted = new Promise<void>(resolve => {
+      signalCreated = resolve
+    })
+    let signalRpc!: () => void
+    const rpcStarted = new Promise<void>(resolve => {
+      signalRpc = resolve
+    })
+    let createdChat!: Awaited<ReturnType<typeof clerum.chat.create>>
+    clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+      const meta = await createChat(agentRef, chatId)
+      createdChat = meta
+      signalCreated()
+      await heldCreate
+      return meta
+    })
+    clerum.rpc.invokeHostMessage.mockImplementationOnce(async () => {
+      signalRpc()
+      await heldRpc
+      return { response: 'sent reply' }
+    })
+    const acceptedText = 'accepted before its blank owner closes'
+    fireEvent.change(screen.getByRole('textbox', { name: 'Agent message composer' }), {
+      target: { value: acceptedText },
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+    await createCompleted
+
+    try {
+      fireEvent.click(screen.getByRole('button', { name: 'Close New chat' }))
+      await waitFor(() =>
+        expect(realController.current?.workspaceTabs.tabs.some(tab => tab.id === origin.id)).toBe(
+          false
+        )
+      )
+      const replacement = activeWorkspaceTab(realController.current!.workspaceTabs)
+      expect(replacement?.kind).toBe('chat')
+      expect(replacement?.id).not.toBe(origin.id)
+      expect(
+        setComposerDraft(null, 'late write to the removed owner', 'agent-x', origin.draftOwnerId)
+      ).toBe(false)
+
+      await act(async () => releaseCreate())
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      await rpcStarted
+      await waitFor(() => expect(realController.current?.agentSending).toBe(true))
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: createdChat.id,
+        content: acceptedText,
+      })
+      expect(realController.current?.activeChatId).toBeNull()
+      expect(getComposerDraft(null, 'agent-x', origin.draftOwnerId)).toBe('')
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe('')
+      await act(async () => releaseRpc())
+      await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+    } finally {
+      await act(async () => {
+        releaseCreate()
+        releaseRpc()
+        await Promise.resolve()
+      })
+      queryClient.clear()
+    }
+  })
+
+  it('rejects late input and both submissions from a retired mounted blank', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const original = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (original?.kind !== 'chat' || !original.draftOwnerId) throw new Error('Missing blank owner')
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: 'original input' } })
+    expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('original input')
+    const successor = createWorkspaceTabsState(original.id, 'agent-x')
+    const successorOwner = successor.tabs[0]?.draftOwnerId
+    if (!successorOwner || successorOwner === original.draftOwnerId)
+      throw new Error('Missing fresh successor birth')
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+    act(() => {
+      realController.current!.setWorkspaceTabs(successor)
+      fireEvent.change(composer, { target: { value: 'late obsolete input' } })
+      fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+      fireEvent.click(screen.getByTestId('send-button'))
+    })
+    expect(clerum.chat.create).not.toHaveBeenCalled()
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    expect(getComposerDraft(null, 'agent-x', original.draftOwnerId)).toBe('')
+    expect(getComposerDraft(null, 'agent-x', successorOwner)).toBe('')
+    const current = screen.getByRole('textbox', { name: 'Agent message composer' })
+    expect((current as HTMLTextAreaElement).value).toBe('')
+    fireEvent.change(current, { target: { value: 'current input' } })
+    fireEvent.keyDown(current, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].content).toBe('current input')
+    queryClient.clear()
+  })
+
+  it('places a fresh editable blank in the visible drawer after its backing blank closes', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    const localWrites: Array<{
+      before: AppController['workspaceTabs']
+      after: AppController['workspaceTabs']
+    }> = []
+    let observeLocalWrites = false
+    const observedSetWorkspaceTabs: AppController['setWorkspaceTabs'] = update => {
+      const before = realController.current!.getWorkspaceTabs()
+      realController.current!.setWorkspaceTabs(update)
+      const after = realController.current!.getWorkspaceTabs()
+      if (observeLocalWrites) localWrites.push({ before, after })
+    }
+    const frozenReconciliationInputs: {
+      current: Pick<AppController, 'chatList' | 'latestChatSessions'> | null
+    } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      const controller = actual.useAppController()
+      useLayoutEffect(() => {
+        const observe = ownerlessComposerGapHarness.onLayout
+        if (observe) {
+          ownerlessComposerGapHarness.onLayout = null
+          observe()
+        }
+      })
+      composerPanelHarness.controller = controller as unknown as Record<string, unknown>
+      realController.current = frozenReconciliationInputs.current
+        ? { ...controller, ...frozenReconciliationInputs.current }
+        : controller
+      return { ...realController.current, setWorkspaceTabs: observedSetWorkspaceTabs }
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const originalBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (!originalBlank || originalBlank.kind !== 'chat') {
+      throw new Error('The controller did not create the original blank chat')
+    }
+
+    await launchLiveApp()
+    await waitForMounted()
+    act(() =>
+      realController.current?.openFilesSection('gfs://main/0123456789abcdef0123456789abcdef')
+    )
+    await waitFor(() =>
+      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('files')
+    )
+    await waitFor(() => expect(realController.current?.chatListLoading).toBe(false))
+    await waitFor(() => expect(realController.current?.latestChatSessionsLoading).toBe(false))
+    // Keep server-list inputs fixed so closing the backing row is the trigger under test.
+    frozenReconciliationInputs.current = {
+      chatList: realController.current!.chatList,
+      latestChatSessions: realController.current!.latestChatSessions,
+    }
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('The App content panel is unavailable')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+      ).toBe(originalBlank.id)
+    )
+    const originalIndex = realController.current!.workspaceTabs.tabs.findIndex(
+      tab => tab.id === originalBlank.id
+    )
+    const closeButton =
+      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')[originalIndex]
+    if (!closeButton) throw new Error('The original blank chat close button was not rendered')
+    const controllerAtClose = realController.current!
+    const reconciliationInputs = {
+      activeChatId: controllerAtClose.activeChatId,
+      chatList: controllerAtClose.chatList,
+      latestChatSessions: controllerAtClose.latestChatSessions,
+      navItem: controllerAtClose.navItem,
+      selectedAgent: controllerAtClose.selectedAgent,
+      setWorkspaceTabs: controllerAtClose.setWorkspaceTabs,
+    }
+    expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true)
+    setComposerDraft(null, 'legacy tabless sentinel', 'agent-x')
+    const ownerlessObservation: {
+      disabled: boolean
+      sendDisabled: boolean
+      editorValue: string
+      legacyValue: string
+      retiredValue: string
+    }[] = []
+    ownerlessComposerGapHarness.onLayout = () => {
+      const composer = screen.getByRole('textbox', {
+        name: 'Agent message composer',
+      }) as HTMLTextAreaElement
+      fireEvent.change(composer, { target: { value: 'stale ownerless input' } })
+      fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+      fireEvent.click(screen.getByTestId('send-button'))
+      ownerlessObservation.push({
+        disabled: composer.disabled,
+        sendDisabled: (screen.getByTestId('send-button') as HTMLButtonElement).disabled,
+        editorValue: composer.value,
+        legacyValue: getComposerDraft(null, 'agent-x'),
+        retiredValue: getComposerDraft(null, 'agent-x', originalBlank.draftOwnerId),
+      })
+    }
+    observeLocalWrites = true
+    fireEvent.click(closeButton)
+    expect(ownerlessObservation).toEqual([
+      {
+        disabled: true,
+        sendDisabled: true,
+        editorValue: '',
+        legacyValue: 'legacy tabless sentinel',
+        retiredValue: '',
+      },
+    ])
+    expect(clerum.chat.create).not.toHaveBeenCalled()
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    await waitFor(() =>
+      expect(
+        realController.current?.workspaceTabs.tabs.some(tab => tab.id === originalBlank.id)
+      ).toBe(false)
+    )
+    await waitFor(() => {
+      const drawerTabId = screen
+        .getByTestId('chat-page-surface')
+        .getAttribute('data-workspace-chat-tab-id')
+      expect(drawerTabId).toBeTruthy()
+      expect(drawerTabId).not.toBe(originalBlank.id)
+      expect(
+        realController.current?.workspaceTabs.tabs.some(
+          tab => tab.id === drawerTabId && tab.kind === 'chat' && tab.chat?.chatId === null
+        )
+      ).toBe(true)
+    })
+    expect(realController.current?.activeChatId).toBe(reconciliationInputs.activeChatId)
+    expect(realController.current?.chatList).toBe(reconciliationInputs.chatList)
+    expect(realController.current?.latestChatSessions).toBe(reconciliationInputs.latestChatSessions)
+    expect(realController.current?.navItem).toBe(reconciliationInputs.navItem)
+    expect(realController.current?.selectedAgent).toBe(reconciliationInputs.selectedAgent)
+    expect(realController.current?.setWorkspaceTabs).toBe(reconciliationInputs.setWorkspaceTabs)
+    expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true)
+    const changedWrites = localWrites.filter(write => write.before !== write.after)
+    expect(changedWrites).toHaveLength(2)
+    expect(changedWrites[0]!.after.tabs.some(tab => tab.id === originalBlank.id)).toBe(false)
+    expect(changedWrites[1]!.after.tabs.length).toBe(changedWrites[0]!.after.tabs.length + 1)
+    const writesAfterPlacement = localWrites.length
+    act(() => realController.current!.beginUserNavigationIntent())
+    expect(localWrites).toHaveLength(writesAfterPlacement)
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    expect((composer as HTMLTextAreaElement).value).toBe('')
+    fireEvent.change(composer, { target: { value: 'text in the replacement drawer blank' } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+      content: 'text in the replacement drawer blank',
+    })
+    queryClient.clear()
+  })
+
+  it('claims an unbound resource prefill on the same drawer birth', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () =>
+      realController.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+    )
+    act(() => realController.current!.openFilesSection(null))
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('Missing content panel')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    const resource = await resolveResource(
+      resolvedDirectory('0123456789abcdef0123456789abcdef', 'Shared folder')
+    )
+    const workspace = openFilesTab(createWorkspaceTabsState('unbound', null), {
+      id: 'files',
+      path: resource.gfsUri,
+    })
+    const owner = workspace.tabs.find(tab => tab.id === 'unbound')!.draftOwnerId!
+    const source = workspace.tabs.find(tab => tab.id === 'files')!
+    act(() => {
+      realController.current!.setWorkspaceTabs(workspace)
+      expect(realController.current!.rememberDrawerChatTab('unbound')).toBe(true)
+      expect(prefillNewConversationWithGfsResource(source, null, owner)).toBe(true)
+    })
+    const composer = (await screen.findByRole('textbox', {
+      name: 'Agent message composer',
+    })) as HTMLTextAreaElement
+    await waitFor(() => expect(composer.value).toBe(resource.gfsUri))
+    expect(composer.disabled).toBe(false)
+    expect(realController.current!.workspaceTabs.activeTabId).toBe('files')
+    const chats = realController.current!.workspaceTabs.tabs.filter(tab => tab.kind === 'chat')
+    expect(chats).toHaveLength(1)
+    expect(chats[0]).toMatchObject({
+      id: 'unbound',
+      draftOwnerId: owner,
+      chat: { agentRef: 'agent-x', chatId: null },
+    })
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].content).toBe(resource.gfsUri)
+    queryClient.clear()
+  })
+
+  it('keeps an addressed drawer blank during a temporary controller mismatch', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () =>
+      realController.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+    )
+    act(() => realController.current!.openFilesSection(null))
+    const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+    if (!contentPanel) throw new Error('Missing content panel')
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+    act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    const workspace = openFilesTab(createWorkspaceTabsState('addressed-y', 'agent-y'), {
+      id: 'files',
+      path: null,
+    })
+    const owner = workspace.tabs.find(tab => tab.id === 'addressed-y')!.draftOwnerId!
+    act(() => {
+      realController.current!.setWorkspaceTabs(workspace)
+      expect(realController.current!.rememberDrawerChatTab('addressed-y')).toBe(true)
+      expect(setComposerDraft(null, 'addressed y text', 'agent-y', owner)).toBe(true)
+    })
+    await act(async () => {
+      await Promise.resolve()
+    })
+    expect(realController.current!.selectedAgent).toBe('agent-x')
+    expect(realController.current!.activeChatId).toBeNull()
+    expect(realController.current!.workspaceTabs.activeTabId).toBe('files')
+    expect(
+      realController.current!.workspaceTabs.tabs.filter(tab => tab.kind === 'chat')
+    ).toHaveLength(1)
+    expect(composerPanelHarness.workspaceChatTabId).toBeNull()
+    expect(
+      realController.current!.workspaceTabs.tabs.find(tab => tab.id === 'addressed-y')
+    ).toMatchObject({
+      draftOwnerId: owner,
+      chat: { agentRef: 'agent-y', chatId: null },
+    })
+    expect(getComposerDraft(null, 'agent-y', owner)).toBe('addressed y text')
+    const composer = screen.getByRole('textbox', {
+      name: 'Agent message composer',
+    }) as HTMLTextAreaElement
+    expect(composer.disabled).toBe(true)
+    fireEvent.change(composer, { target: { value: 'incoherent input' } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    expect(clerum.chat.create).not.toHaveBeenCalled()
+    expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+    expect(getComposerDraft(null, 'agent-y', owner)).toBe('addressed y text')
+    queryClient.clear()
+  })
+
+  it.each(['agent-x', 'agent-y'] as const)(
+    'chooses the right continuation after closing a drawer blank beside an occupied %s sibling',
+    async siblingAgent => {
+      composerPanelHarness.useRealComposerPanel = true
+      composerPanelHarness.renderSendButton = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        composerPanelHarness.controller = realController.current as unknown as Record<
+          string,
+          unknown
+        >
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const original = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (original?.kind !== 'chat' || !original.draftOwnerId)
+        throw new Error('Missing original blank')
+      act(() => realController.current!.openFilesSection(null))
+      const filesId = realController.current!.getWorkspaceTabs().activeTabId!
+      act(() => {
+        realController.current!.setWorkspaceTabs(state =>
+          selectWorkspaceTab(
+            openChatTab(state, {
+              id: 'continuation-sibling',
+              agentRef: siblingAgent,
+              chatId: null,
+            }),
+            filesId
+          )
+        )
+        expect(realController.current!.rememberDrawerChatTab(original.id)).toBe(true)
+      })
+      const sibling = realController
+        .current!.getWorkspaceTabs()
+        .tabs.find(tab => tab.id === 'continuation-sibling')
+      if (!sibling?.draftOwnerId) throw new Error('Missing continuation sibling')
+      expect(setComposerDraft(null, 'sibling text', siblingAgent, sibling.draftOwnerId)).toBe(true)
+      const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+      if (!contentPanel) throw new Error('Missing content panel')
+      Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(original.id)
+      )
+      const originalIndex = realController.current!.workspaceTabs.tabs.findIndex(
+        tab => tab.id === original.id
+      )
+      const close =
+        document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')[originalIndex]
+      if (!close) throw new Error('Missing original close button')
+      fireEvent.click(close)
+      const composer = await screen.findByRole('textbox', { name: 'Agent message composer' })
+      await waitFor(() => {
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).not.toBe(original.id)
+        expect((composer as HTMLTextAreaElement).value).toBe(
+          siblingAgent === 'agent-x' ? 'sibling text' : ''
+        )
+      })
+      expect(realController.current!.workspaceTabs.activeTabId).toBe(filesId)
+      expect(getComposerDraft(null, siblingAgent, sibling.draftOwnerId)).toBe('sibling text')
+      if (siblingAgent === 'agent-x')
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(sibling.id)
+      clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+      fireEvent.change(composer, { target: { value: 'continuation send' } })
+      fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].content).toBe('continuation send')
+      if (siblingAgent !== 'agent-x')
+        expect(getComposerDraft(null, siblingAgent, sibling.draftOwnerId)).toBe('sibling text')
+      queryClient.clear()
+    }
+  )
+
+  it.each([
+    { surface: 'full-page', outcome: 'failure', intervention: 'none' },
+    { surface: 'full-page', outcome: 'success', intervention: 'none' },
+    { surface: 'drawer', outcome: 'failure', intervention: 'none' },
+    { surface: 'drawer', outcome: 'success', intervention: 'none' },
+    { surface: 'full-page', outcome: 'success', intervention: 'hide' },
+    { surface: 'drawer', outcome: 'success', intervention: 'hide' },
+    { surface: 'full-page', outcome: 'success', intervention: 'select' },
+    { surface: 'drawer', outcome: 'success', intervention: 'select' },
+    { surface: 'full-page', outcome: 'success', intervention: 'select-same' },
+    { surface: 'drawer', outcome: 'success', intervention: 'select-same' },
+  ] as const)(
+    'continues on $surface after confirmed last-chat replacement $outcome (intervention: $intervention)',
+    async ({ surface, outcome, intervention }) => {
+      const previousScroll = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView')
+      Object.defineProperty(Element.prototype, 'scrollIntoView', {
+        configurable: true,
+        value: vi.fn(),
+      })
+      restoreScrollIntoView = () => {
+        if (previousScroll)
+          Object.defineProperty(Element.prototype, 'scrollIntoView', previousScroll)
+        else delete (Element.prototype as { scrollIntoView?: unknown }).scrollIntoView
+      }
+      composerPanelHarness.useActualChatPage = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      await clerum.chat.create('agent-x', 'only-chat')
+      clerum.chat.getIndex.mockImplementation(agent => clerum.readIndex(agent))
+      clerum.chat.create.mockClear()
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await waitFor(() => expect(realController.current?.chatList).toHaveLength(1))
+      await act(async () =>
+        realController.current!.handleSelectChatAgent('agent-x', { selectLatest: false })
+      )
+      await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+      let filesId: string | null = null
+      if (surface === 'drawer') {
+        act(() => realController.current!.openFilesSection(null))
+        filesId = realController.current!.getWorkspaceTabs().activeTabId
+        const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
+        if (!contentPanel) throw new Error('Missing content panel')
+        Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
+        act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+        await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+      }
+      fireEvent.click(
+        await screen.findByRole('button', {
+          name: `Session actions for ${realController.current!.chatList[0]!.title}`,
+        })
+      )
+      fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+      await waitFor(() => expect(confirmDialogHarness.props?.title).toBe('Delete session?'))
+      await act(async () =>
+        realController.current!.handleSelectChatAgent('agent-x', {
+          chatId: 'only-chat',
+          selectLatest: false,
+          ...(surface === 'drawer' ? { keepNavItem: true } : {}),
+        })
+      )
+      await waitFor(() => expect(realController.current?.activeChatId).toBe('only-chat'))
+      expect(setComposerDraft('only-chat', 'deleted private text', 'agent-x')).toBe(true)
+      expect(setComposerDraft('unrelated-chat', 'unrelated text', 'agent-y')).toBe(true)
+      let release!: () => void
+      let signal!: () => void
+      const entered = new Promise<void>(resolve => {
+        signal = resolve
+      })
+      const gate = new Promise<void>(resolve => {
+        release = resolve
+      })
+      const create = clerum.chat.create.getMockImplementation()!
+      clerum.chat.create.mockImplementationOnce(async (agentRef, chatId) => {
+        signal()
+        await gate
+        if (outcome === 'failure') throw new Error('fixture replacement unavailable')
+        return create(agentRef, chatId)
+      })
+      let confirmation!: Promise<void>
+      try {
+        act(() => {
+          confirmation = confirmDialogHarness.props!.onConfirm() as unknown as Promise<void>
+        })
+        await entered
+        expect(clerum.chat.delete).toHaveBeenCalledOnce()
+        expect(clerum.chat.create).toHaveBeenCalledOnce()
+        let supersedingTab: string | null = null
+        let blankOwnersBefore: Array<string | undefined> = []
+        if (intervention === 'hide') {
+          if (surface === 'drawer') act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+          act(() =>
+            realController.current!.openFilesSection('gfs://main/0123456789abcdef0123456789abcdef')
+          )
+          supersedingTab = realController.current!.getWorkspaceTabs().activeTabId
+          blankOwnersBefore = realController
+            .current!.getWorkspaceTabs()
+            .tabs.filter(tab => tab.kind === 'chat' && tab.chat?.chatId === null)
+            .map(tab => tab.draftOwnerId)
+        } else if (intervention === 'select' || intervention === 'select-same') {
+          const nextAgent = intervention === 'select' ? 'agent-y' : 'agent-x'
+          await act(async () =>
+            realController.current!.handleSelectChatAgent(nextAgent, {
+              selectLatest: false,
+              ...(surface === 'drawer' ? { keepNavItem: true } : {}),
+            })
+          )
+          await waitFor(() => expect(realController.current?.selectedAgent).toBe(nextAgent))
+        }
+        await act(async () => {
+          release()
+          await confirmation
+        })
+        expect(getComposerDraft('unrelated-chat', 'agent-y')).toBe('unrelated text')
+        if (intervention !== 'none') {
+          if (intervention === 'hide') {
+            expect(realController.current?.workspaceTabs.activeTabId).toBe(supersedingTab)
+            expect(
+              realController
+                .current!.getWorkspaceTabs()
+                .tabs.filter(tab => tab.kind === 'chat' && tab.chat?.chatId === null)
+                .map(tab => tab.draftOwnerId)
+            ).toEqual(blankOwnersBefore)
+          } else {
+            expect(realController.current?.selectedAgent).toBe(
+              intervention === 'select' ? 'agent-y' : 'agent-x'
+            )
+            expect(realController.current?.activeChatId).toBeNull()
+          }
+          expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+          expect(getComposerDraft('only-chat', 'agent-x')).toBe('')
+          return
+        }
+        if (outcome === 'failure') {
+          await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+          await waitFor(() =>
+            expect(
+              realController.current?.toasts.some(toast =>
+                toast.text.includes('fixture replacement unavailable')
+              )
+            ).toBe(true)
+          )
+        } else {
+          await waitFor(() => expect(realController.current?.activeChatId).toBeTruthy())
+          expect(realController.current?.activeChatId).not.toBe('only-chat')
+        }
+        if (surface === 'drawer')
+          expect(realController.current?.workspaceTabs.activeTabId).toBe(filesId)
+        const composer = await screen.findByRole('textbox', { name: 'Agent message composer' })
+        await waitFor(() => expect((composer as HTMLTextAreaElement).disabled).toBe(false))
+        expect((composer as HTMLTextAreaElement).value).toBe('')
+        expect(getComposerDraft('only-chat', 'agent-x')).toBe('')
+        clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'accepted' })
+        fireEvent.change(composer, { target: { value: 'continuation after replacement' } })
+        fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1].content).toBe(
+          'continuation after replacement'
+        )
+      } finally {
+        release()
+        if (confirmation) await confirmation
+        queryClient.clear()
+      }
+    }
+  )
+
+  it('does not promote a created chat when the drawer closes during creation', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const originalBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (!originalBlank || originalBlank.kind !== 'chat') {
+      throw new Error('The controller did not create the original blank chat')
+    }
+
+    await launchLiveApp()
+    await waitForMounted()
+    act(() =>
+      realController.current?.openFilesSection('gfs://main/0123456789abcdef0123456789abcdef')
+    )
     await waitFor(() =>
       expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('files')
     )
     const contentPanel = document.querySelector('.content-panel') as HTMLElement | null
     if (!contentPanel) throw new Error('The App content panel is unavailable')
-    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 300 })
+    Object.defineProperty(contentPanel, 'clientWidth', { configurable: true, get: () => 1000 })
     act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
-    await act(async () => {
-      await Promise.resolve()
+    await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+    await waitFor(() =>
+      expect(
+        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+      ).toBe(originalBlank.id)
+    )
+
+    const createChat = clerum.chat.create.getMockImplementation()
+    if (!createChat) throw new Error('Expected the real ChatStore create producer')
+    let releaseCreate!: () => void
+    const heldCreate = new Promise<void>(resolve => {
+      releaseCreate = resolve
     })
-    await act(async () => {
-      sidebarHarness.props?.onNewChat?.()
-      await Promise.resolve()
+    let createdChat!: Awaited<ReturnType<typeof clerum.chat.create>>
+    let signalCreated!: () => void
+    const createCompleted = new Promise<void>(resolve => {
+      signalCreated = resolve
     })
-    await waitFor(() =>
-      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('chat')
-    )
-    const tabB = activeWorkspaceTab(realController.current!.workspaceTabs)
-    if (!tabB || tabB.kind !== 'chat' || tabB.id === tabA.id) {
-      throw new Error('App New Chat did not create a distinct tab from the resource route')
-    }
-    expect(tabB.chat).toEqual({ agentRef: 'agent-x', chatId: null })
-    await waitFor(() =>
-      expect(
-        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
-      ).toBe(tabB.id)
-    )
-    const inputB = screen.getByRole('textbox', { name: 'Agent message composer' })
-    expect((inputB as HTMLTextAreaElement).value).toBe(resourceUri)
-    fireEvent.change(inputB, { target: { value: 'draft owned by New Chat B' } })
-    expect(
-      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
-    ).toBe('draft owned by New Chat B')
-
-    act(() => realController.current?.openFilesSection(resourceUri))
-    await waitFor(() =>
-      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('files')
-    )
-    await act(async () => {
-      sidebarHarness.props?.onNewChat?.()
-      await Promise.resolve()
+    clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+      const meta = await createChat(agentRef, chatId)
+      createdChat = meta
+      signalCreated()
+      await heldCreate
+      return meta
     })
-    await waitFor(() =>
-      expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.kind).toBe('chat')
-    )
-    const tabC = activeWorkspaceTab(realController.current!.workspaceTabs)
-    if (!tabC || tabC.kind !== 'chat' || [tabA.id, tabB.id].includes(tabC.id)) {
-      throw new Error('App did not create a separate resource-prefilled Chat tab')
-    }
-    expect(tabC.chat).toEqual({ agentRef: 'agent-x', chatId: null })
-    await waitFor(() =>
-      expect(
-        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
-          .value
-      ).toBe(resourceUri)
-    )
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: 'accepted before closing the drawer' } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await createCompleted
 
-    const tabBReturnIndex = realController.current!.workspaceTabs.tabs.findIndex(
-      tab => tab.id === tabB.id
-    )
-    const selectorsBeforeSwitch = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
-    )
-    const tabBReturnButton = selectorsBeforeSwitch[tabBReturnIndex]
-    if (!tabBReturnButton) throw new Error('New Chat B tab selector was not rendered')
-    fireEvent.click(tabBReturnButton)
-    await waitFor(() =>
-      expect(
-        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
-      ).toBe(tabB.id)
-    )
-    expect(
-      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
-    ).toBe('draft owned by New Chat B')
-
-    const tabAIndex = realController.current!.workspaceTabs.tabs.findIndex(
-      tab => tab.id === tabA.id
-    )
-    const selectors = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
-    )
-    const tabAButton = selectors[tabAIndex]
-    if (!tabAButton) throw new Error('New Chat A tab selector was not rendered')
-    fireEvent.click(tabAButton)
-    await waitFor(() =>
-      expect(
-        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
-      ).toBe(tabA.id)
-    )
-    expect(
-      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
-    ).toBe('draft owned by New Chat A')
-
-    const tabBIndex = realController.current!.workspaceTabs.tabs.findIndex(
-      tab => tab.id === tabB.id
-    )
-    const refreshedSelectors = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__select')
-    )
-    const tabBButton = refreshedSelectors[tabBIndex]
-    if (!tabBButton) throw new Error('New Chat B tab selector was not rendered')
-    fireEvent.click(tabBButton)
-    await waitFor(() =>
-      expect(
-        screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
-      ).toBe(tabB.id)
-    )
-    expect
-      .soft(
-        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
-          .value
+    try {
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(false))
+      await waitFor(() =>
+        expect(screen.queryByRole('textbox', { name: 'Agent message composer' })).toBeNull()
       )
-      .toBe('draft owned by New Chat B')
 
-    const closeButtons = Array.from(
-      document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')
-    )
-    const tabACloseButton = closeButtons[tabAIndex]
-    if (!tabACloseButton) throw new Error('New Chat A close button was not rendered')
-    fireEvent.click(tabACloseButton)
-    await waitFor(() =>
-      expect(realController.current?.workspaceTabs.tabs.some(tab => tab.id === tabA.id)).toBe(false)
-    )
-    expect(realController.current?.workspaceTabs.activeTabId).toBe(tabB.id)
-    expect(
-      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
-    ).toBe('draft owned by New Chat B')
-
-    const notes = new File(['tab-owned attachment'], 'tab-notes.txt', { type: 'text/plain' })
-    clerum.rpc.invokeHostMessage.mockRejectedValueOnce(new Error('network down'))
-    const filePicker = document.querySelector<HTMLInputElement>('.composer-file-input')
-    if (!filePicker) throw new Error('The real ComposerPanel file picker is unavailable')
-    fireEvent.change(filePicker, { target: { files: [notes] } })
-    await waitFor(() =>
-      expect(screen.getByTestId('composer-file-chip').getAttribute('data-file-status')).toBe(
-        'ready'
-      )
-    )
-    const inputForFailedSend = screen.getByRole('textbox', { name: 'Agent message composer' })
-    fireEvent.keyDown(inputForFailedSend, { key: 'Enter', code: 'Enter' })
-    const recoverInput = await screen.findByRole('button', { name: 'Recover input' })
-    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
-    expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
-      content: 'draft owned by New Chat B',
-      attachments: [expect.objectContaining({ filename: 'tab-notes.txt' })],
-    })
-
-    await waitFor(() => expect((recoverInput as HTMLButtonElement).disabled).toBe(false))
-    fireEvent.click(recoverInput)
-    await act(async () => Promise.resolve())
-    expect(screen.queryByRole('button', { name: 'Recover input' })).toBeNull()
-    expect(
-      (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement).value
-    ).toBe('draft owned by New Chat B')
-    expect(screen.getByTestId('composer-file-chip').textContent).toContain('tab-notes.txt')
-    expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(1)
-
-    handle.getSessionState
-      .mockResolvedValueOnce({ authenticated: false, me: null })
-      .mockResolvedValueOnce({
-        authenticated: true,
-        me: {
-          ...HARNESS_ME,
-          id: 'user-b',
-          email: 'user-b@example.test',
-          teamId: 'team-b',
-          teamName: 'Team B',
-        },
+      await act(async () => releaseCreate())
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+      expect(realController.current?.activeChatId).toBeNull()
+      expect(createdChat?.id).toBeTruthy()
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: createdChat.id,
+        content: 'accepted before closing the drawer',
       })
-    await act(async () => realController.current?.loadSession())
-    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
-    await waitFor(() => expect(realController.current?.workspaceTabs.tabs).toHaveLength(1))
-    await act(async () => realController.current?.loadSession())
-    await waitFor(() => expect(realController.current?.currentTeamId).toBe('team-b'))
-    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
-    expect(screen.queryByText('draft owned by New Chat B')).toBeNull()
-    await act(async () => {
-      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
-    })
-    await waitFor(() =>
+
+      act(() => appHeaderHarness.props?.onToggleChatDrawer?.())
+      await waitFor(() => expect(appHeaderHarness.props?.chatDrawerOpen).toBe(true))
+      await waitFor(() =>
+        expect(
+          screen.getByTestId('chat-page-surface').getAttribute('data-workspace-chat-tab-id')
+        ).toBe(originalBlank.id)
+      )
       expect(
         (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
           .value
       ).toBe('')
+    } finally {
+      releaseCreate()
+      queryClient.clear()
+    }
+  })
+
+  it('keeps accepted routing but does not promote after the originating blank owner is removed', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    composerPanelHarness.renderSendButton = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
     )
-    handle.logout.mockResolvedValue({ ok: true, sessionGeneration: 2 })
-    handle.getSessionState.mockResolvedValueOnce({ authenticated: false, me: null })
-    await act(async () => realController.current?.handleLogout())
-    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(false))
-    expect(realController.current?.workspaceTabs.tabs).toHaveLength(1)
-    expect(screen.queryByRole('textbox', { name: 'Agent message composer' })).toBeNull()
-    expect(screen.queryByText('draft owned by New Chat B')).toBeNull()
-    queryClient.clear()
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+
+    const createChat = clerum.chat.create.getMockImplementation()
+    if (!createChat) throw new Error('Expected the real ChatStore create producer')
+    let releaseCreate!: () => void
+    const heldCreate = new Promise<void>(resolve => {
+      releaseCreate = resolve
+    })
+    let createdChat!: Awaited<ReturnType<typeof clerum.chat.create>>
+    let signalCreated!: () => void
+    const createCompleted = new Promise<void>(resolve => {
+      signalCreated = resolve
+    })
+    clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+      const meta = await createChat(agentRef, chatId)
+      createdChat = meta
+      signalCreated()
+      await heldCreate
+      return meta
+    })
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+    const acceptedText = 'accepted before blank owner removal'
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: acceptedText } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await createCompleted
+
+    try {
+      const originIndex = realController.current!.workspaceTabs.tabs.findIndex(
+        tab => tab.id === origin.id
+      )
+      const closeButton =
+        document.querySelectorAll<HTMLButtonElement>('.chat-view-tab__close')[originIndex]
+      if (!closeButton) throw new Error('The originating blank close button was not rendered')
+      fireEvent.click(closeButton)
+      await waitFor(() =>
+        expect(realController.current?.workspaceTabs.tabs.some(tab => tab.id === origin.id)).toBe(
+          false
+        )
+      )
+
+      await act(async () => releaseCreate())
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      expect(createdChat?.id).toBeTruthy()
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: createdChat.id,
+        content: acceptedText,
+      })
+      expect(realController.current?.activeChatId).toBeNull()
+      expect(getComposerDraft(null, 'agent-x', origin.draftOwnerId)).toBe('')
+    } finally {
+      releaseCreate()
+      queryClient.clear()
+    }
+  })
+
+  it('consumes a successfully sent blank draft after its saved chat handoff commits', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+
+    const acceptedText = 'sent once from the new chat composer'
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: acceptedText } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+
+    try {
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      const createdChatId = String(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.threadId ?? '')
+      expect(createdChatId).not.toBe('')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: createdChatId,
+        content: acceptedText,
+      })
+      await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+      await waitFor(() => expect(getComposerDraft(createdChatId, 'agent-x')).toBe(''))
+      expect(
+        (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe('')
+    } finally {
+      queryClient.clear()
+    }
+  })
+
+  it.each([
+    ['edit', 'edit', 'typed after the saved workspace handoff', false, false, false, false],
+    [
+      'edit after Host drops sent files',
+      'edit',
+      'typed after the saved workspace handoff',
+      false,
+      true,
+      false,
+      false,
+    ],
+    [
+      'edit after visiting a sibling saved chat',
+      'edit',
+      'typed after the saved workspace handoff',
+      false,
+      false,
+      true,
+      false,
+    ],
+    [
+      'edit after rejected send while visiting a sibling saved chat',
+      'edit',
+      null,
+      true,
+      false,
+      true,
+      false,
+    ],
+    [
+      'edit after rejected follow-up while visiting a sibling saved chat',
+      'edit',
+      null,
+      false,
+      false,
+      true,
+      true,
+    ],
+    ['clear', 'clear', '', false, false, false, false],
+    ['clear after a rejected send', 'clear', '', true, false, false, false],
+    ['unchanged draft after a rejected send', 'clear', null, true, false, false, false],
+  ])(
+    'routes follow-up input during handoff and preserves a later saved %s',
+    async (
+      _caseLabel: string,
+      _action: string,
+      savedFollowUpText: string | null,
+      rejectSend: boolean,
+      dropSubmittedFiles: boolean,
+      navigateAway: boolean,
+      rejectSecondSend: boolean
+    ) => {
+      composerPanelHarness.useRealComposerPanel = true
+      composerPanelHarness.renderSendButton = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      // Returning to a saved chat selects it provisionally; Send is refused until the
+      // selection settles, so wait for the confirmed transcript before sending.
+      const settleSavedChatSelection = async (chatId: string, selectionRead: number) => {
+        await waitFor(() => {
+          expect(
+            clerum.chat.loadMessages.mock.calls
+              .slice(selectionRead)
+              .some(([, requestedChatId]) => requestedChatId === chatId)
+          ).toBe(true)
+        })
+        const completedRead = clerum.chat.loadMessages.mock.results
+          .slice(selectionRead)
+          .find((result, index) => {
+            const call = clerum.chat.loadMessages.mock.calls[selectionRead + index]
+            return call?.[1] === chatId && result.type === 'return'
+          })
+        if (!completedRead || completedRead.type !== 'return') {
+          throw new Error(`Saved chat ${chatId} did not start its local transcript read`)
+        }
+        await act(async () => {
+          await completedRead.value
+        })
+        await waitFor(() => {
+          expect(realController.current?.activeChatId).toBe(chatId)
+          expect(realController.current?.selectedAgent).toBe('agent-x')
+          expect(realController.current?.chatMessagesLoading).toBe(false)
+        })
+      }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        composerPanelHarness.controller = realController.current as unknown as Record<
+          string,
+          unknown
+        >
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+
+      await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+        throw new Error('The App did not create an owned blank chat')
+      }
+
+      let releaseLastActive!: () => void
+      const heldLastActive = new Promise<void>(resolve => {
+        releaseLastActive = resolve
+      })
+      let signalLastActive!: () => void
+      const lastActiveStarted = new Promise<void>(resolve => {
+        signalLastActive = resolve
+      })
+      clerum.chat.setLastActive.mockImplementation(async () => {
+        signalLastActive()
+        await heldLastActive
+      })
+      const persistMessages = clerum.chat.upsertMessages.getMockImplementation()
+      if (!persistMessages) throw new Error('Expected the real message staging producer')
+      let releaseStage!: () => void
+      let releaseSecondSendWork: () => void = () => {}
+      const heldStage = new Promise<void>(resolve => {
+        releaseStage = resolve
+      })
+      let signalStage!: () => void
+      const stageStarted = new Promise<void>(resolve => {
+        signalStage = resolve
+      })
+      clerum.chat.upsertMessages.mockImplementationOnce(async (...args) => {
+        signalStage()
+        await heldStage
+        return persistMessages(...args)
+      })
+      if (rejectSend) {
+        clerum.rpc.invokeHostMessage.mockRejectedValueOnce(
+          await ipcGenericForbidden('rpc:invokeHostMessage')
+        )
+      } else {
+        clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+      }
+      if (_action === 'edit' && !rejectSend) {
+        clerum.rpc.invokeHostMessage.mockImplementation(
+          async (_agent, request: HostMessageRequest) => ({
+            response: 'sent reply',
+            acceptedAttachmentIds: dropSubmittedFiles
+              ? []
+              : (request.attachments?.map(attachment => attachment.id) ?? []),
+          })
+        )
+      }
+      let firstStagedFile: string | undefined
+      if (_action === 'edit') {
+        act(() =>
+          realController.current?.handleAddComposerFiles(
+            [new File(['first staged bytes'], 'first-staged.txt', { type: 'text/plain' })],
+            ''
+          )
+        )
+        await waitFor(() =>
+          expect(realController.current?.composerFileAttachments[0]?.status).toBe('ready')
+        )
+        firstStagedFile = realController.current?.composerFileAttachments[0]?.filename
+      }
+      const acceptedText = 'accepted before workspace handoff'
+      const followUpText = 'typed through the originating textarea during handoff'
+      const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+      fireEvent.change(composer, { target: { value: acceptedText } })
+      const acceptedRevision = getComposerDraftRevision(null, 'agent-x', origin.draftOwnerId)
+      fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+
+      try {
+        await lastActiveStarted
+        const createdChatId = String(clerum.chat.setLastActive.mock.calls.at(-1)?.[1] ?? '')
+        expect(createdChatId).not.toBe('')
+        expect(composerPanelHarness.composerDraftOwnerId).toBe(origin.draftOwnerId)
+        expect(composerPanelHarness.workspaceChatTabId).toBe(origin.id)
+        expect(
+          realController.current?.workspaceTabs.tabs.some(
+            tab => tab.kind === 'chat' && tab.draftOwnerId === origin.draftOwnerId
+          )
+        ).toBe(true)
+        expect(
+          realController.current?.workspaceTabs.tabs.some(
+            tab => tab.kind === 'chat' && tab.chat?.chatId === createdChatId
+          )
+        ).toBe(false)
+        expect(getComposerDraft(createdChatId, 'agent-x')).toBe(acceptedText)
+        expect(getComposerDraftRevision(createdChatId, 'agent-x')).toBe(acceptedRevision)
+
+        const handoffComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+        expect(composerPanelHarness.composerDraftOwnerId).toBe(origin.draftOwnerId)
+        expect(composerPanelHarness.workspaceChatTabId).toBe(origin.id)
+        expect(handoffComposer).toBe(composer)
+        if (savedFollowUpText !== null && !rejectSend) {
+          fireEvent.change(handoffComposer, { target: { value: followUpText } })
+          await waitFor(() => expect(getComposerDraft(createdChatId, 'agent-x')).toBe(followUpText))
+          expect(getComposerDraftRevision(createdChatId, 'agent-x')).toBeGreaterThan(
+            acceptedRevision
+          )
+          expect(getComposerDraft(null, 'agent-x', origin.draftOwnerId)).toBe(followUpText)
+        }
+
+        await act(async () => releaseLastActive())
+        await stageStarted
+        await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+        if (_action === 'edit') {
+          act(() =>
+            realController.current?.handleAddComposerFiles(
+              [new File(['later edit bytes'], 'later-edit.txt', { type: 'text/plain' })],
+              acceptedText
+            )
+          )
+          act(() =>
+            realController.current?.handleAddComposerImageAttachments([
+              {
+                id: 'later-handoff-image',
+                name: 'later-handoff.png',
+                mimeType: 'image/png',
+                dataBase64: 'AQID',
+                sizeBytes: 3,
+                previewDataUrl: 'data:image/png;base64,AQID',
+              },
+            ])
+          )
+          await waitFor(() =>
+            expect(realController.current?.composerFileAttachments).toContainEqual(
+              expect.objectContaining({ filename: 'later-edit.txt', status: 'ready' })
+            )
+          )
+          await waitFor(() =>
+            expect(realController.current?.composerImageAttachments).toContainEqual(
+              expect.objectContaining({ id: 'later-handoff-image' })
+            )
+          )
+          act(() =>
+            realController.current?.handleAddComposerReferenceAttachments([
+              {
+                id: 'plugin:finance:revenue',
+                type: 'plugin',
+                namespace: 'finance',
+                name: 'revenue',
+                label: 'Revenue',
+              },
+            ])
+          )
+          expect(realController.current?.composerFileAttachments).toContainEqual(
+            expect.objectContaining({ filename: firstStagedFile })
+          )
+        }
+        if (savedFollowUpText !== null) {
+          const savedComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+          const beforeSavedEdit = getComposerDraftRevision(createdChatId, 'agent-x')
+          fireEvent.change(savedComposer, { target: { value: savedFollowUpText } })
+          await waitFor(() =>
+            expect(getComposerDraft(createdChatId, 'agent-x')).toBe(savedFollowUpText)
+          )
+          expect(getComposerDraftRevision(createdChatId, 'agent-x')).toBeGreaterThan(
+            beforeSavedEdit
+          )
+        }
+        if (navigateAway) {
+          const siblingChatId = 'sibling-saved-chat'
+          await act(async () => {
+            realController.current?.handleSelectChatAgent('agent-x', {
+              chatId: siblingChatId,
+              selectLatest: false,
+            })
+          })
+          await waitFor(() => expect(realController.current?.activeChatId).toBe(siblingChatId))
+          expect(realController.current?.composerFileAttachments).toEqual([])
+          expect(realController.current?.composerImageAttachments).toEqual([])
+          expect(realController.current?.composerReferenceAttachments).toEqual([])
+        }
+        expect(clerum.rpc.invokeHostMessage).not.toHaveBeenCalled()
+        await act(async () => releaseStage())
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+          threadId: createdChatId,
+          content: acceptedText,
+        })
+        if (navigateAway) {
+          await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+          const selectionRead = clerum.chat.loadMessages.mock.calls.length
+          await act(async () => {
+            realController.current?.handleSelectChatAgent('agent-x', {
+              chatId: createdChatId,
+              selectLatest: false,
+            })
+          })
+          await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+          await settleSavedChatSelection(createdChatId, selectionRead)
+        }
+        if (_action === 'edit') {
+          expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]?.attachments).toEqual([
+            expect.objectContaining({ filename: firstStagedFile }),
+          ])
+          await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+          expect(realController.current?.composerAttachmentOwnerKey).toBe(
+            JSON.stringify(['workspace-composer', origin.draftOwnerId])
+          )
+          expect(composerPanelHarness.composerDraftOwnerId).toBe(origin.draftOwnerId)
+          expect(realController.current?.composerFileAttachments).toEqual([
+            expect.objectContaining({ filename: 'later-edit.txt' }),
+          ])
+          expect(realController.current?.composerImageAttachments).toEqual([
+            expect.objectContaining({ id: 'later-handoff-image' }),
+          ])
+          expect(realController.current?.composerReferenceAttachments).toEqual([
+            expect.objectContaining({ id: 'plugin:finance:revenue' }),
+          ])
+          if (navigateAway && !rejectSend) {
+            await act(async () => {
+              realController.current?.handleSelectChatAgent('agent-x', {
+                chatId: 'sibling-saved-chat',
+                selectLatest: false,
+              })
+            })
+            await waitFor(() =>
+              expect(realController.current?.activeChatId).toBe('sibling-saved-chat')
+            )
+            expect(realController.current?.composerFileAttachments).toEqual([])
+            expect(realController.current?.composerImageAttachments).toEqual([])
+            expect(realController.current?.composerReferenceAttachments).toEqual([])
+            const selectionRead = clerum.chat.loadMessages.mock.calls.length
+            await act(async () => {
+              realController.current?.handleSelectChatAgent('agent-x', {
+                chatId: createdChatId,
+                selectLatest: false,
+              })
+            })
+            await waitFor(() => expect(realController.current?.activeChatId).toBe(createdChatId))
+            await settleSavedChatSelection(createdChatId, selectionRead)
+            expect(realController.current?.composerFileAttachments).toContainEqual(
+              expect.objectContaining({ filename: 'later-edit.txt', status: 'ready' })
+            )
+          }
+          if (!rejectSend) {
+            act(() =>
+              realController.current?.handleRemoveComposerImageAttachment('later-handoff-image')
+            )
+            const savedComposer = screen.getByRole('textbox', { name: 'Agent message composer' })
+            fireEvent.change(savedComposer, { target: { value: 'send the newer file' } })
+            if (navigateAway) {
+              let releaseSecondStage!: () => void
+              const heldSecondStage = new Promise<void>(resolve => {
+                releaseSecondStage = resolve
+              })
+              let signalSecondStage!: () => void
+              const secondStageStarted = new Promise<void>(resolve => {
+                signalSecondStage = resolve
+              })
+              clerum.chat.upsertMessages.mockImplementationOnce(async (...args) => {
+                signalSecondStage()
+                await heldSecondStage
+                return persistMessages(...args)
+              })
+              let releaseSecondResponse!: () => void
+              const heldSecondResponse = new Promise<void>(resolve => {
+                releaseSecondResponse = resolve
+              })
+              releaseSecondSendWork = releaseSecondResponse
+              let signalSecondResponse!: () => void
+              const secondResponseStarted = new Promise<void>(resolve => {
+                signalSecondResponse = resolve
+              })
+              const secondSendFailure = rejectSecondSend
+                ? await ipcHttpError('rpc:invokeHostMessage', 401, 'Unauthorized', {
+                    error: 'expired',
+                  })
+                : null
+              clerum.rpc.invokeHostMessage.mockImplementationOnce(
+                async (_agent, request: HostMessageRequest) => {
+                  signalSecondResponse()
+                  await heldSecondResponse
+                  if (secondSendFailure) throw secondSendFailure
+                  return {
+                    response: 'sent reply',
+                    acceptedAttachmentIds:
+                      request.attachments?.map(attachment => attachment.id) ?? [],
+                  }
+                }
+              )
+              expect(realController.current?.agentSending).toBe(false)
+              expect(
+                (screen.getByRole('button', { name: 'Send message' }) as HTMLButtonElement).disabled
+              ).toBe(false)
+              releaseSecondSendWork = releaseSecondStage
+              fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+              await secondStageStarted
+              act(() =>
+                realController.current?.handleAddComposerFiles(
+                  [
+                    new File(['added during second send'], 'after-return.txt', {
+                      type: 'text/plain',
+                    }),
+                  ],
+                  'send the newer file'
+                )
+              )
+              await waitFor(() =>
+                expect(realController.current?.composerFileAttachments).toContainEqual(
+                  expect.objectContaining({ filename: 'after-return.txt', status: 'ready' })
+                )
+              )
+              await act(async () => releaseSecondStage())
+              await secondResponseStarted
+              expect(realController.current?.composerFileAttachments).toContainEqual(
+                expect.objectContaining({ filename: 'after-return.txt', status: 'ready' })
+              )
+              await act(async () => releaseSecondResponse())
+              await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+              await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2))
+              await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+              expect(clerum.chat.create).toHaveBeenCalledOnce()
+              expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]?.threadId).toBe(createdChatId)
+              expect(realController.current?.composerAttachmentOwnerKey).toBe(
+                JSON.stringify(['workspace-composer', origin.draftOwnerId])
+              )
+              expect(realController.current?.composerFileAttachments).toContainEqual(
+                expect.objectContaining({ filename: 'after-return.txt', status: 'ready' })
+              )
+              if (rejectSecondSend) {
+                const retryButton = await screen.findByRole('button', { name: 'Retry last send' })
+                fireEvent.click(retryButton)
+                await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(3))
+                await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+                expect(clerum.chat.create).toHaveBeenCalledOnce()
+                expect(clerum.rpc.invokeHostMessage.mock.calls[2]?.[1]?.threadId).toBe(
+                  createdChatId
+                )
+                expect(clerum.rpc.invokeHostMessage.mock.calls[2]?.[1]?.attachments).toEqual(
+                  expect.arrayContaining([
+                    expect.objectContaining({ kind: 'file', filename: 'later-edit.txt' }),
+                  ])
+                )
+                expect(realController.current?.composerAttachmentOwnerKey).toBe(
+                  JSON.stringify(['workspace-composer', origin.draftOwnerId])
+                )
+                expect(realController.current?.composerFileAttachments).toContainEqual(
+                  expect.objectContaining({ filename: 'after-return.txt', status: 'ready' })
+                )
+              } else {
+                fireEvent.change(screen.getByRole('textbox', { name: 'Agent message composer' }), {
+                  target: { value: 'send the after-return file' },
+                })
+                fireEvent.click(screen.getByRole('button', { name: 'Send message' }))
+                await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(3))
+                await waitFor(() => expect(realController.current?.agentSending).toBe(false))
+                expect(clerum.chat.create).toHaveBeenCalledOnce()
+                expect(clerum.rpc.invokeHostMessage.mock.calls[2]?.[1]?.threadId).toBe(
+                  createdChatId
+                )
+                expect(clerum.rpc.invokeHostMessage.mock.calls[2]?.[1]?.attachments).toEqual(
+                  expect.arrayContaining([
+                    expect.objectContaining({ kind: 'file', filename: 'after-return.txt' }),
+                  ])
+                )
+                expect(getComposerDraft(createdChatId, 'agent-x')).toBe('')
+              }
+            } else {
+              await act(async () =>
+                realController.current?.handleSendAgentMessage('send the newer file')
+              )
+              await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledTimes(2))
+            }
+            expect(clerum.rpc.invokeHostMessage.mock.calls[1]?.[1]?.attachments).toEqual(
+              expect.arrayContaining([
+                expect.objectContaining({ kind: 'file', filename: 'later-edit.txt' }),
+              ])
+            )
+          }
+        }
+        if (rejectSend) {
+          await waitFor(() => expect(clerum.chat.removeMessages).toHaveBeenCalledOnce())
+          if (savedFollowUpText !== null) {
+            await waitFor(() =>
+              expect(realController.current?.failedAgentSend?.content).toBe(acceptedText)
+            )
+          }
+        }
+        await waitFor(() =>
+          expect(
+            (screen.getByRole('textbox', { name: 'Agent message composer' }) as HTMLTextAreaElement)
+              .value
+          ).toBe(
+            _action === 'edit' && (!rejectSend || navigateAway)
+              ? ''
+              : (savedFollowUpText ?? acceptedText)
+          )
+        )
+      } finally {
+        releaseSecondSendWork()
+        await act(async () => releaseLastActive())
+        await act(async () => releaseStage())
+        queryClient.clear()
+      }
+    }
+  )
+
+  it.each([
+    ['A to B', ['agent-y']],
+    ['A to B to A', ['agent-y', 'agent-x']],
+  ] as const)(
+    'sends to the captured agent and consumes the unchanged draft after destination changes %s',
+    async (_label, destinations) => {
+      composerPanelHarness.useRealComposerPanel = true
+      const existingBridge = window.clerum
+      const { clerum } = installAppControllerClerum({ agentNames: ['agent-x', 'agent-y'] })
+      Object.assign(clerum, {
+        shortcuts: existingBridge.shortcuts,
+        app: existingBridge.app,
+        gfs: existingBridge.gfs,
+        sandboxUi: existingBridge.sandboxUi,
+      })
+      const actual =
+        await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+      const realController: { current: AppController | null } = { current: null }
+      vi.mocked(useAppController).mockImplementation(() => {
+        realController.current = actual.useAppController()
+        composerPanelHarness.controller = realController.current as unknown as Record<
+          string,
+          unknown
+        >
+        return realController.current
+      })
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      render(
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>
+            <App />
+          </AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      )
+
+      await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+      await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+      await act(async () => {
+        realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+      })
+      const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+      if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+        throw new Error('The App did not create an owned blank chat')
+      }
+
+      const createChat = clerum.chat.create.getMockImplementation()
+      if (!createChat) throw new Error('Expected the real ChatStore create producer')
+      let releaseCreate!: () => void
+      const heldCreate = new Promise<void>(resolve => {
+        releaseCreate = resolve
+      })
+      let createdChat!: Awaited<ReturnType<typeof clerum.chat.create>>
+      let signalCreated!: () => void
+      const createCompleted = new Promise<void>(resolve => {
+        signalCreated = resolve
+      })
+      clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+        const meta = await createChat(agentRef, chatId)
+        createdChat = meta
+        signalCreated()
+        await heldCreate
+        return meta
+      })
+      clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+      const acceptedText = 'accepted before destination changes'
+      const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+      fireEvent.change(composer, { target: { value: acceptedText } })
+      fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+      await createCompleted
+
+      try {
+        for (const destination of destinations) {
+          act(() =>
+            realController.current?.handleSelectChatAgent(destination, { selectLatest: false })
+          )
+          await waitFor(() => expect(realController.current?.selectedAgent).toBe(destination))
+          expect(activeWorkspaceTab(realController.current!.workspaceTabs)?.draftOwnerId).toBe(
+            origin.draftOwnerId
+          )
+        }
+
+        const finalDestination = destinations.at(-1)!
+        await act(async () => releaseCreate())
+        await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+        expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+          threadId: createdChat.id,
+          content: acceptedText,
+        })
+        expect(realController.current?.activeChatId).toBeNull()
+        expect(getComposerDraft(null, finalDestination, origin.draftOwnerId)).toBe('')
+      } finally {
+        releaseCreate()
+        queryClient.clear()
+      }
+    }
+  )
+
+  it('keeps the accepted send bound after the same blank is reselected during creation', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const origin = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (origin?.kind !== 'chat' || origin.chat?.chatId !== null || !origin.draftOwnerId) {
+      throw new Error('The App did not create an owned blank chat')
+    }
+
+    const createChat = clerum.chat.create.getMockImplementation()
+    if (!createChat) throw new Error('Expected the real ChatStore create producer')
+    let releaseCreate!: () => void
+    const heldCreate = new Promise<void>(resolve => {
+      releaseCreate = resolve
+    })
+    let createdChat!: Awaited<ReturnType<typeof clerum.chat.create>>
+    let signalCreated!: () => void
+    const createCompleted = new Promise<void>(resolve => {
+      signalCreated = resolve
+    })
+    clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+      const meta = await createChat(agentRef, chatId)
+      createdChat = meta
+      signalCreated()
+      await heldCreate
+      return meta
+    })
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+    const acceptedText = 'accepted before same-agent reselect'
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    fireEvent.change(composer, { target: { value: acceptedText } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await createCompleted
+
+    try {
+      act(() => realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false }))
+      await waitFor(() => expect(realController.current?.activeChatId).toBeNull())
+
+      await act(async () => releaseCreate())
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: createdChat.id,
+        content: acceptedText,
+      })
+      expect(realController.current?.activeChatId).toBeNull()
+      expect(getComposerDraft(null, 'agent-x', origin.draftOwnerId)).toBe('')
+    } finally {
+      releaseCreate()
+      queryClient.clear()
+    }
+  })
+
+  it('does not promote a held send after production navigation leaves and returns to Chat', async () => {
+    composerPanelHarness.useRealComposerPanel = true
+    const existingBridge = window.clerum
+    const { clerum } = installAppControllerClerum({ agentNames: ['agent-x'] })
+    Object.assign(clerum, {
+      shortcuts: existingBridge.shortcuts,
+      app: existingBridge.app,
+      gfs: existingBridge.gfs,
+      sandboxUi: existingBridge.sandboxUi,
+    })
+    const actual =
+      await vi.importActual<typeof import('@hooks/useAppController')>('@hooks/useAppController')
+    const realController: { current: AppController | null } = { current: null }
+    vi.mocked(useAppController).mockImplementation(() => {
+      realController.current = actual.useAppController()
+      composerPanelHarness.controller = realController.current as unknown as Record<string, unknown>
+      return realController.current
+    })
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+
+    await waitFor(() => expect(realController.current?.isAuthenticated).toBe(true))
+    await waitFor(() => expect(realController.current?.initialExperienceLoading).toBe(false))
+    await act(async () => {
+      realController.current?.handleSelectChatAgent('agent-x', { selectLatest: false })
+    })
+    const originBlank = activeWorkspaceTab(realController.current!.workspaceTabs)
+    if (originBlank?.kind !== 'chat' || originBlank.chat?.chatId !== null) {
+      throw new Error('The production App did not create the originating blank chat')
+    }
+    const originOwnerId = originBlank.draftOwnerId
+    if (!originOwnerId) throw new Error('The originating blank chat has no birth owner')
+
+    const createChat = clerum.chat.create.getMockImplementation()
+    if (!createChat) throw new Error('Expected the real ChatStore create producer')
+    let releaseCreate!: () => void
+    const heldCreate = new Promise<void>(resolve => {
+      releaseCreate = resolve
+    })
+    let createdChat!: Awaited<ReturnType<typeof clerum.chat.create>>
+    let signalCreated!: () => void
+    const createCompleted = new Promise<void>(resolve => {
+      signalCreated = resolve
+    })
+    clerum.chat.create.mockImplementation(async (agentRef, chatId) => {
+      const meta = await createChat(agentRef, chatId)
+      createdChat = meta
+      signalCreated()
+      await heldCreate
+      return meta
+    })
+    clerum.rpc.invokeHostMessage.mockResolvedValue({ response: 'sent reply' })
+    const composer = screen.getByRole('textbox', { name: 'Agent message composer' })
+    const acceptedText = 'accepted before route focus changes'
+    fireEvent.change(composer, { target: { value: acceptedText } })
+    fireEvent.keyDown(composer, { key: 'Enter', code: 'Enter' })
+    await createCompleted
+
+    try {
+      act(() => realController.current?.handleNavSelect(DESKTOP_ROUTES.agents))
+      await waitFor(() => expect(realController.current?.navItem).toBe(DESKTOP_ROUTES.agents))
+      act(() => realController.current?.handleNavSelect(DESKTOP_ROUTES.chat))
+      await waitFor(() => expect(realController.current?.navItem).toBe(DESKTOP_ROUTES.chat))
+
+      await act(async () => releaseCreate())
+      await waitFor(() => expect(clerum.rpc.invokeHostMessage).toHaveBeenCalledOnce())
+      expect(realController.current?.activeChatId).toBeNull()
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[0]).toBe('agent-x')
+      expect(clerum.rpc.invokeHostMessage.mock.calls[0]?.[1]).toMatchObject({
+        threadId: createdChat.id,
+        content: acceptedText,
+      })
+      expect(getComposerDraft(null, 'agent-x', originOwnerId)).toBe('')
+      expect(getComposerDraftRevision(createdChat.id, 'agent-x')).toBe(0)
+    } finally {
+      releaseCreate()
+      queryClient.clear()
+    }
   })
 
   it('closes the active embed before switching teams for a failed cross-team handoff', async () => {
