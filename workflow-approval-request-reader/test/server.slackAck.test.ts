@@ -556,6 +556,27 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     ])
   })
 
+  // The Slack hand-offs are awaited before the answer, so a throw after one is logged with
+  // the stage that names it, not as background work. The throw comes from the log call of a
+  // refused hand-off.
+  it.each([
+    ['message', () => humanMessage()],
+    ['enrollment', () => enrollmentEvent('135793')],
+  ])('a throw after the %s hand-off is logged with the stage slack_handoff', async (kind, event) => {
+    channelReader.setResponder(() => ({ status: 400, body: { error: 'definitive_refusal' } }))
+    consoleWarn.mockImplementation((line: unknown) => {
+      if (String(line).includes(`slack ${kind} handoff failed`)) throw new RangeError('log sink')
+    })
+    expect(await deliver(TARGET_OPEN, event())).toEqual({
+      status: 500,
+      body: { error: 'internal_error' },
+    })
+    expect(await handoffCount(1)).toHaveLength(1)
+    expect(errorEntries('unhandled error')).toEqual([
+      expect.objectContaining({ stage: 'slack_handoff', medium: 'slack', error: 'RangeError' }),
+    ])
+  })
+
   // S4 reader half (R12 reader half, R79; r8 R207; pr01-slack-accept-mark R2, R6). A retry
   // of an event whose first hand-off is still pending is handed off and answered from
   // channel-reader's answer; channel-reader's accept mark decides the duplicate.

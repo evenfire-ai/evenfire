@@ -64,6 +64,7 @@ type RequestStage =
   | 'parse'
   | 'normalize'
   | 'mcp_host'
+  | 'slack_handoff'
   | 'background_message'
 const rateLimitBuckets = new Map<string, { windowStartedAt: number; count: number }>()
 // In-memory dedupe of Teams provider events is a best-effort retry guard only. A rolling
@@ -1056,7 +1057,7 @@ export function createServer(cfg = config): http.Server {
           enrollment: ReaderEnrollmentCommand,
           retryNum: number | null
         ): Promise<void> => {
-          stage = 'background_message'
+          stage = 'slack_handoff'
           let result: ChannelReaderHandoffResult
           try {
             result = await timedSlackHandoff('enrollment', waitMs =>
@@ -1116,7 +1117,7 @@ export function createServer(cfg = config): http.Server {
           mentionedTargetBot: boolean,
           retryNum: number | null
         ): Promise<void> => {
-          stage = 'background_message'
+          stage = 'slack_handoff'
           let result: ChannelReaderHandoffResult
           try {
             result = await timedSlackHandoff('message', waitMs =>
