@@ -197,11 +197,18 @@ function createWorld() {
         }
         if (verb === 'patch') {
           if (!live) throw apiError(404)
-          const annotations = req.body?.spec?.template?.metadata?.annotations ?? {}
-          live.spec.template.metadata = {
-            ...live.spec.template.metadata,
-            annotations: { ...live.spec.template.metadata?.annotations, ...annotations },
-          }
+          // As the API server does: an undefined value is lost on the wire, null
+          // deletes the key, and an emptied map is not stored.
+          const body = JSON.parse(JSON.stringify(req.body))
+          const { annotations: stored, ...metadata } = live.spec.template.metadata ?? {}
+          const annotations = Object.fromEntries(
+            Object.entries({
+              ...stored,
+              ...body.spec?.template?.metadata?.annotations,
+            }).filter(([, value]) => value !== null)
+          )
+          live.spec.template.metadata =
+            Object.keys(annotations).length > 0 ? { ...metadata, annotations } : metadata
           live.metadata.resourceVersion = nextRv()
           return structuredClone(live)
         }
@@ -532,9 +539,59 @@ describe('channel-reader RBAC', () => {
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
 
     expect(w.calls).toContain(`patch Deployment/${READER}`)
-    expect(w.revision()).toBe('')
+    expect(w.revision()).toBeUndefined()
     expect(w.role()).toBeDefined()
     expect(w.secretRule()).toBeUndefined()
+  })
+
+  it('reconciles and revision patches agree on a Host that is granted no Secret', async () => {
+    const w = createWorld()
+    w.addChannel('c1', FOREIGN)
+    const template = () => w.objects.get(`Deployment/${READER}`)?.spec.template
+    await w.reconciler.reconcile(w.host)
+    const created = structuredClone(template())
+    expect(created).toBeDefined()
+    expect(w.revision()).toBeUndefined()
+    w.calls.length = 0
+
+    for (const turn of [1, 2]) {
+      await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+      expect(w.calls.filter(c => c === `patch Deployment/${READER}`)).toHaveLength(turn)
+      expect(template()).toEqual(created)
+
+      await w.reconciler.reconcile(w.host)
+      expect(template()).toEqual(created)
+    }
+
+    const bodies = w.appsApi.patchNamespacedDeployment.mock.calls
+      .map(([req]: any[]) => req)
+      .filter((req: Obj) => req.name === READER)
+      .map((req: Obj) => req.body.spec.template.metadata.annotations)
+    expect(bodies).toEqual([
+      { 'clerum.io/credentials-revision': null },
+      { 'clerum.io/credentials-revision': null },
+    ])
+    expect(w.calls).not.toContain(`replace Deployment/${READER}`)
+  })
+
+  it('a revision patch removes the revision when the last own ref goes foreign', async () => {
+    const w = createWorld()
+    w.addChannel('c1', own('c1'))
+    w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+    await w.reconciler.reconcile(w.host)
+    expect(w.revision()).toMatch(/^[0-9a-f]{64}$/)
+
+    w.addChannel('c1', FOREIGN)
+    w.calls.length = 0
+    await w.reconciler.patchChannelReaderRevisionAnnotation(H)
+    expect(w.calls).toContain(`patch Deployment/${READER}`)
+    expect(w.revision()).toBeUndefined()
+
+    w.calls.length = 0
+    await w.reconciler.reconcile(w.host)
+    expect(w.calls).toContain(`read Deployment/${READER}`)
+    expect(w.calls).not.toContain(`replace Deployment/${READER}`)
+    expect(w.revision()).toBeUndefined()
   })
 
   it('new Secret granted before the roll', async () => {

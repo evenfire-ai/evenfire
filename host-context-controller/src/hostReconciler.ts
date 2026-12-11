@@ -3348,9 +3348,9 @@ export class HostReconciler {
    *   - env       = CLERUM_HOST_REF=<host>
    *   - annotation clerum.io/credentials-revision=<sha256> when provided
    *
-   * `secretRevision` is sha256(canonicalJSON(secret.data)); empty string
-   * means "no Secret yet — boot with optional envFrom; SecretInformer will
-   * patch the annotation later, triggering a roll".
+   * `secretRevision` is the sha256 of the Host's credentials Secrets; empty
+   * string means no channel of the Host names its own Secret, and the
+   * annotation is left out.
    */
   private buildChannelReaderDeployment(
     host: HostCRD,
@@ -3877,9 +3877,10 @@ export class HostReconciler {
   /**
    * Patch the `clerum.io/credentials-revision` annotation on the per-Host
    * channel-reader Deployment so K8s rolls the pod. Revision = sha256 of
-   * the content of the credentials Secrets the reader is granted (empty when
-   * it is granted none). Idempotent on unchanged input — patches the same value
-   * are no-ops at the K8s layer.
+   * the content of the credentials Secrets the reader is granted. When it is
+   * granted none the annotation is removed, as a Host reconcile does.
+   * Idempotent on unchanged input — patches the same value are no-ops at the
+   * K8s layer.
    *
    * Strategic-merge-patch preserves any other annotations on the pod
    * template.
@@ -3953,7 +3954,8 @@ export class HostReconciler {
             spec: {
               template: {
                 metadata: {
-                  annotations: { 'clerum.io/credentials-revision': revision },
+                  // null deletes the key in a strategic merge patch.
+                  annotations: { 'clerum.io/credentials-revision': revision || null },
                 },
               },
             },
@@ -7333,8 +7335,8 @@ function preserveHostDeploymentAnnotations(
 /**
  * Preserve operational annotations without retaining the channel-reader
  * revision when HCC intentionally omits it from the desired pod template.
- * That annotation is controller-owned and must be cleared when no backing
- * CommunicationChannel Secret is resolvable.
+ * That annotation is controller-owned and must be cleared when no channel of
+ * the Host names its own Secret.
  */
 function preserveChannelReaderDeploymentAnnotations(
   desired: k8s.V1Deployment,
