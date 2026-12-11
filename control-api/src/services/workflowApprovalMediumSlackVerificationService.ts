@@ -322,8 +322,10 @@ export async function userCanAccessSlackCommunicationChannel(params: {
     )) as CommunicationChannelResource
   } catch (error) {
     // Only a missing channel means "not linked". Any other read failure (a
-    // 5xx, a timeout, a namespace outside the allowed set) propagates so the
-    // route answers 500 instead of reporting the target as unlinked.
+    // 5xx, a timeout, a namespace outside the allowed set) propagates to the
+    // route's error handler, which answers 500,
+    // or the Kubernetes 4xx status when the error carries one
+    // (`http/errorHandler.ts`), instead of reporting the target as unlinked.
     if (error instanceof K8sNotFoundError) return false
     throw error
   }
