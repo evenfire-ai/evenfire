@@ -5,6 +5,11 @@ import {
   createNativeCommitTestHarness,
 } from '../../testSupport/appService.nativeCommitTestHarness.js'
 import { testSessionMe } from '../../testSupport/authTestFixtures.js'
+import {
+  type EditorProducerSaveMode,
+  createEditorProducerComposition,
+} from '../../testSupport/editorProducerComposition.js'
+import { EditorCandidateController } from '../../ui/src/lib/editor/controller.js'
 import { EditorDocumentOwner } from '../../ui/src/lib/editor/documentOwner.js'
 import { EditorEntryReadOwner } from '../../ui/src/lib/editor/entry.js'
 import type { EditorRequestReceipt, EditorWorkspaceFence } from '../gfs/editorAuthority.js'
@@ -486,5 +491,487 @@ it('jointly models Main Save attribution and the admitted renderer entry across 
     { numRuns: 80, seed: 1291814 }
   )
   for (const [scenario, count] of Object.entries(jointCoverage))
+    expect(count, scenario).toBeGreaterThan(0)
+})
+
+type RecoveryContent = { version: number; text: string }
+type RecoveryPending = {
+  recovery: boolean
+  mode: EditorProducerSaveMode
+  ifMatch: number
+  text: string
+  revision: number
+  sequence: number
+  teamChanged: boolean
+}
+/** Independent reference for the approved Save, recovery and observation contract. */
+type RecoveryModel = {
+  server: RecoveryContent
+  base: RecoveryContent
+  floor: number
+  text: string
+  revision: number
+  restricted: boolean
+  sequence: number
+  concealed: boolean
+  rejectedBasis: number | null
+  uncertainIfMatch: number | null
+  unknownReceipt: { ifMatch: number; text: string; revision: number } | null
+  result: unknown
+  pending: RecoveryPending | null
+  team: 'team-a' | 'team-b'
+  edits: number
+  externalWrites: number
+}
+type RecoveryReal = {
+  composition: Awaited<ReturnType<typeof createEditorProducerComposition>>
+  owner: EditorDocumentOwner
+  entry: Extract<
+    Awaited<ReturnType<EditorCandidateController['edit']>>,
+    { kind: 'admitted' }
+  >['entry']
+  scheduler: fc.Scheduler
+  heldReplace: ReturnType<typeof deferred<void>> | null
+  watchSequence: number
+}
+type RecoveryCommand = fc.AsyncCommand<RecoveryModel, RecoveryReal>
+const fastPoll = { interval: 1, timeout: 2_000 }
+
+const recoveryCoverage = {
+  recoveryCleared: 0,
+  recoveryStaleTuple: 0,
+  recoveryNewerDenial: 0,
+  recoveryConflict: 0,
+  recoveryRefused: 0,
+  recoveryUnknown: 0,
+  ordinaryUnavailableWhileRestricted: 0,
+  timeout: 0,
+  lostResponse: 0,
+  reconciledUnknown: 0,
+  unknownWithoutReceipt: 0,
+  watchDuringSave: 0,
+  concealedSettlement: 0,
+  discardWhileRestricted: 0,
+}
+
+/** One coherent observation of the server under the approved draft rules. */
+function observeRecoveryModel(model: RecoveryModel): boolean {
+  const observed = { ...model.server }
+  if (observed.version < model.floor) return false
+  const previousBase = model.base
+  model.floor = Math.max(model.floor, observed.version)
+  if (observed.version > previousBase.version && observed.text === previousBase.text)
+    model.base = observed
+  const receipt = model.unknownReceipt
+  let reconciled = false
+  if (
+    receipt &&
+    model.pending === null &&
+    receipt.revision === model.revision &&
+    observed.version > receipt.ifMatch &&
+    observed.version >= model.base.version &&
+    observed.version === model.floor &&
+    observed.text === receipt.text
+  ) {
+    model.base = observed
+    model.unknownReceipt = null
+    reconciled = true
+  }
+  if (model.uncertainIfMatch !== null && model.floor > model.uncertainIfMatch)
+    model.uncertainIfMatch = null
+  return reconciled
+}
+
+function expectRecoveryAligned(model: RecoveryModel, real: RecoveryReal): void {
+  const reader = real.entry.value.reader
+  expect(reader.writeRestrictionState()).toEqual({
+    active: model.restricted,
+    sequence: model.sequence,
+  })
+  expect(reader.hasActiveSave()).toBe(model.pending !== null)
+  expect(reader.mayStillChange()).toBe(model.uncertainIfMatch !== null)
+  expect(reader.hasUnresolvedText()).toBe(model.pending !== null || model.text !== model.base.text)
+  if (model.concealed) {
+    expect(reader.view()).toEqual({ kind: 'concealed' })
+    expect(reader.saveResult()).toBeNull()
+  } else {
+    expect(reader.view()).toEqual({
+      kind: 'visible',
+      text: model.text,
+      revision: model.revision,
+      verifiedFloor: model.floor,
+    })
+    expect(reader.saveResult()).toEqual(model.pending ? 'saving' : model.result)
+  }
+  expect(real.composition.server.current()).toEqual(model.server)
+}
+
+async function readCurrentServer(real: RecoveryReal): Promise<void> {
+  const reader = real.entry.value.reader
+  await vi.waitFor(() => expect(reader.status()).not.toBe('loading'), fastPoll)
+  expect(reader.status()).toBe('ready')
+}
+
+const recoveryEdit: RecoveryCommand = {
+  check: model => !model.concealed && !model.restricted,
+  async run(model, real) {
+    const input = real.entry.value.reader.attachInput(
+      () => true,
+      () => 0
+    )
+    expect(input).not.toBeNull()
+    const text = `accepted edit ${model.edits + 1}`
+    expect(input!.accept(model.revision, text)).toBe(true)
+    input!.dispose()
+    model.edits += 1
+    model.text = text
+    model.revision += 1
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'accept a local edit',
+}
+
+const recoveryRestrict: RecoveryCommand = {
+  check: () => true,
+  async run(model, real) {
+    expect(real.owner.restrictWriteResource(real.entry.workspaceId, real.entry.key)).toBe(true)
+    await Promise.resolve()
+    model.restricted = true
+    model.sequence += 1
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'deliver an applicable write denial',
+}
+
+function recoverySave(
+  intent: 'ordinary' | 'recovery',
+  mode: EditorProducerSaveMode
+): RecoveryCommand {
+  return {
+    check: model => model.pending === null,
+    async run(model, real) {
+      const reader = real.entry.value.reader
+      const recovery = intent === 'recovery' && model.restricted
+      const admitted =
+        !model.concealed &&
+        !(intent === 'ordinary' && model.restricted) &&
+        (model.text !== model.base.text || recovery) &&
+        model.floor <= model.base.version &&
+        model.rejectedBasis !== model.base.version
+      if (intent === 'ordinary' && model.restricted && !model.concealed)
+        recoveryCoverage.ordinaryUnavailableWhileRestricted += 1
+      real.composition.server.setSaveMode(mode)
+      const held = mode === 'timeout' ? null : deferred<void>()
+      real.heldReplace = held
+      real.composition.server.setSaveGate(
+        held ? () => real.scheduler.schedule(held.promise, `GFS receives ${mode} replace`) : null
+      )
+      const puts = () => real.composition.requests.filter(request => request.method === 'PUT')
+      const before = puts().length
+      // The production App send: the trusted preload bridge with the captured workspace.
+      const workspace = real.owner.getWorkspace()!.workspace.identity
+      const started = reader.startSave({
+        intent,
+        budgetMs: mode === 'timeout' ? 150 : 10_000,
+        canSave: () => true,
+        eligibilityRevision: () => 0,
+        canAttribute: () => true,
+        attributionRevision: () => 0,
+        send: (snapshot, budget) =>
+          real.composition.bridge.editorSave({
+            workspace,
+            entryIncarnation: real.entry.id,
+            requestId: crypto.randomUUID(),
+            drive: real.entry.key.drive,
+            resourceId: real.entry.key.resourceId,
+            ...budget,
+            text: snapshot.text,
+            codec: snapshot.codec,
+            ifMatch: snapshot.ifMatch,
+          }),
+      })
+      expect(started).toBe(admitted ? 'started' : 'unavailable')
+      if (!admitted) {
+        real.heldReplace = null
+        expect(puts()).toHaveLength(before)
+        expectRecoveryAligned(model, real)
+        return
+      }
+      await vi.waitFor(() => expect(puts()).toHaveLength(before + 1), fastPoll)
+      // Unknown and lost responses never advance the conditional basis.
+      expect(puts().at(-1)!.ifMatch).toBe(model.base.version)
+      model.unknownReceipt = null
+      model.pending = {
+        recovery,
+        mode,
+        ifMatch: model.base.version,
+        text: model.text,
+        revision: model.revision,
+        sequence: model.sequence,
+        teamChanged: false,
+      }
+      expectRecoveryAligned(model, real)
+      // The real Save deadline is wall-clock time, so no command can interleave before it.
+      if (mode === 'timeout') await recoverySettle.run(model, real)
+    },
+    toString: () => `start ${intent} Save answered by ${mode}`,
+  }
+}
+
+const recoverySettle: RecoveryCommand = {
+  check: model => model.pending !== null,
+  async run(model, real) {
+    const pending = model.pending!
+    const reader = real.entry.value.reader
+    if (real.heldReplace) {
+      real.heldReplace.resolve()
+      await real.scheduler.waitAll()
+    }
+    await vi.waitFor(() => expect(reader.hasActiveSave()).toBe(false), fastPoll)
+    real.heldReplace = null
+    real.composition.server.setSaveGate(null)
+    let outcome: 'saved' | 'conflict' | 'refused' | 'unknown'
+    if (pending.mode === 'timeout') outcome = 'unknown'
+    else if (pending.mode === 'denied') outcome = 'refused'
+    else {
+      const applied = pending.ifMatch === model.server.version
+      if (applied) model.server = { version: pending.ifMatch + 1, text: pending.text }
+      outcome = pending.mode === 'lost' ? 'unknown' : applied ? 'saved' : 'conflict'
+    }
+    model.pending = null
+    if (model.concealed) recoveryCoverage.concealedSettlement += 1
+    if (pending.mode === 'timeout') recoveryCoverage.timeout += 1
+    if (pending.mode === 'lost') recoveryCoverage.lostResponse += 1
+    if (outcome === 'saved') {
+      const tupleCurrent = !pending.teamChanged
+      const version = pending.ifMatch + 1
+      model.base = { version, text: pending.text }
+      model.floor = Math.max(model.floor, version)
+      if (model.uncertainIfMatch !== null && version > model.uncertainIfMatch)
+        model.uncertainIfMatch = null
+      // The approved clear predicate: only a recovery Save whose Main tuple is
+      // current, against the same still-active restriction it was admitted under.
+      if (pending.recovery) {
+        if (tupleCurrent && model.restricted && model.sequence === pending.sequence) {
+          model.restricted = false
+          recoveryCoverage.recoveryCleared += 1
+        } else if (!tupleCurrent) recoveryCoverage.recoveryStaleTuple += 1
+        else recoveryCoverage.recoveryNewerDenial += 1
+      }
+      model.result = { kind: 'saved', version, authorityTupleCurrent: tupleCurrent }
+    } else {
+      if (outcome === 'conflict') model.rejectedBasis = pending.ifMatch
+      if (outcome === 'unknown') {
+        if (model.floor <= pending.ifMatch)
+          model.uncertainIfMatch = Math.max(model.uncertainIfMatch ?? -1, pending.ifMatch)
+        model.unknownReceipt =
+          model.revision === pending.revision
+            ? { ifMatch: pending.ifMatch, text: pending.text, revision: pending.revision }
+            : null
+      }
+      if (pending.recovery && outcome === 'conflict') recoveryCoverage.recoveryConflict += 1
+      if (pending.recovery && outcome === 'refused') recoveryCoverage.recoveryRefused += 1
+      if (pending.recovery && outcome === 'unknown') recoveryCoverage.recoveryUnknown += 1
+      model.result = { kind: outcome }
+    }
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'settle the held Main Save outcome',
+}
+
+const recoveryWatch: RecoveryCommand = {
+  check: model => !model.concealed,
+  async run(model, real) {
+    if (model.pending) recoveryCoverage.watchDuringSave += 1
+    const receipt = model.unknownReceipt
+    real.watchSequence += 1
+    expect(
+      real.owner.deliverWatch(
+        real.entry.workspaceId,
+        real.entry.id,
+        real.entry.key,
+        real.watchSequence
+      )
+    ).toBe(true)
+    await readCurrentServer(real)
+    if (observeRecoveryModel(model)) recoveryCoverage.reconciledUnknown += 1
+    else if (receipt) recoveryCoverage.unknownWithoutReceipt += 1
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'deliver an applicable watch change',
+}
+
+const recoveryConceal: RecoveryCommand = {
+  check: model => !model.concealed,
+  async run(model, real) {
+    expect(real.owner.purgeReadEntries(real.entry.workspaceId)).toBe(true)
+    model.concealed = true
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'fence the document on expiry',
+}
+
+const recoveryReveal: RecoveryCommand = {
+  check: model => model.concealed,
+  async run(model, real) {
+    expect(real.owner.requestConcealedProof(real.entry.workspaceId, real.entry.id)).toBe('started')
+    await readCurrentServer(real)
+    model.concealed = false
+    if (observeRecoveryModel(model)) recoveryCoverage.reconciledUnknown += 1
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'restore the concealed entry with fresh proof',
+}
+
+const recoveryDiscard: RecoveryCommand = {
+  check: model => !model.concealed && model.pending === null,
+  async run(model, real) {
+    const reader = real.entry.value.reader
+    const risk = reader.captureSaveRisk()
+    expect(risk.requiresWarning).toBe(model.uncertainIfMatch !== null)
+    expect(
+      reader.discardVisibleDraft(
+        risk.requiresWarning
+          ? { riskRevision: risk.revision, warningAcknowledged: true }
+          : undefined
+      )
+    ).toBe(true)
+    if (model.restricted) recoveryCoverage.discardWhileRestricted += 1
+    // Discard replaces text only; it never clears a write restriction.
+    model.text = model.base.text
+    model.revision += 1
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'discard the visible draft',
+}
+
+const recoveryTeamChange: RecoveryCommand = {
+  check: () => true,
+  async run(model, real) {
+    const team = model.team === 'team-a' ? 'team-b' : 'team-a'
+    const state = real.composition.state
+    await state.withNativeAuthEnvironmentCommit(async () => {
+      state.me = testSessionMe({ teamId: team })
+      state.sessionGeneration += 1
+    })
+    real.owner.publish(
+      (await real.composition.session()) as Parameters<EditorDocumentOwner['publish']>[0],
+      real.owner.capture()
+    )
+    model.team = team
+    if (model.pending) model.pending.teamChanged = true
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'commit another Main team and publish it',
+}
+
+const recoveryExternalWrite: RecoveryCommand = {
+  check: model => model.externalWrites < 2,
+  async run(model, real) {
+    model.externalWrites += 1
+    const text = `external write ${model.externalWrites}`
+    real.composition.server.externalWrite(text)
+    model.server = { version: model.server.version + 1, text }
+    expectRecoveryAligned(model, real)
+  },
+  toString: () => 'another client replaces the file',
+}
+
+it('models recovery Save authority, Save uncertainty and observation fences through Main', async () => {
+  const commands = fc.commands(
+    [
+      recoveryEdit,
+      recoveryRestrict,
+      recoveryRestrict,
+      recoverySave('recovery', 'apply'),
+      recoverySave('recovery', 'apply'),
+      recoverySave('recovery', 'denied'),
+      recoverySave('recovery', 'lost'),
+      recoverySave('recovery', 'timeout'),
+      recoverySave('ordinary', 'apply'),
+      recoverySave('ordinary', 'lost'),
+      recoverySettle,
+      recoverySettle,
+      recoverySettle,
+      recoverySettle,
+      recoveryWatch,
+      recoveryWatch,
+      recoveryWatch,
+      recoveryConceal,
+      recoveryReveal,
+      recoveryDiscard,
+      recoveryTeamChange,
+      recoveryTeamChange,
+      recoveryExternalWrite,
+    ].map(command => fc.constant(command)),
+    { maxCommands: 16, size: 'max' }
+  )
+  // One Main/IPC/preload composition serves every run; each run starts a new
+  // renderer document owner against restored storage and the original team.
+  const composition = await createEditorProducerComposition({
+    resourceId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa',
+    name: 'note.md',
+    text: 'base',
+  })
+  await fc.assert(
+    fc.asyncProperty(commands, fc.scheduler(), async (sequence, scheduler) => {
+      composition.server.reset()
+      if (composition.state.me.teamId !== 'team-a')
+        await composition.state.withNativeAuthEnvironmentCommit(async () => {
+          composition.state.me = testSessionMe({ teamId: 'team-a' })
+          composition.state.sessionGeneration += 1
+        })
+      const owner = new EditorDocumentOwner()
+      try {
+        owner.publish(
+          (await composition.session()) as Parameters<EditorDocumentOwner['publish']>[0],
+          owner.capture()
+        )
+        const edited = await new EditorCandidateController(owner, composition.bridge).edit({
+          uri: composition.uri,
+          isIntentCurrent: () => true,
+          canRead: () => true,
+          canExpose: () => true,
+        })
+        if (edited.kind !== 'admitted') throw new Error(`expected admission, got ${edited.kind}`)
+        expect(owner.commitAttachment(edited.claim, () => true)).toBe(true)
+        const real: RecoveryReal = {
+          composition,
+          owner,
+          entry: edited.entry,
+          scheduler,
+          heldReplace: null,
+          watchSequence: 0,
+        }
+        await readCurrentServer(real)
+        const model: RecoveryModel = {
+          server: { version: 1, text: 'base' },
+          base: { version: 1, text: 'base' },
+          floor: 1,
+          text: 'base',
+          revision: 0,
+          restricted: false,
+          sequence: 0,
+          concealed: false,
+          rejectedBasis: null,
+          uncertainIfMatch: null,
+          unknownReceipt: null,
+          result: null,
+          pending: null,
+          team: 'team-a',
+          edits: 0,
+          externalWrites: 0,
+        }
+        expectRecoveryAligned(model, real)
+        await fc.asyncModelRun(() => ({ model, real }), sequence)
+        if (model.pending) await recoverySettle.run(model, real)
+      } finally {
+        await scheduler.waitAll()
+        owner.destroy()
+      }
+    }),
+    { numRuns: 600, seed: 1813504 }
+  )
+  for (const [scenario, count] of Object.entries(recoveryCoverage))
     expect(count, scenario).toBeGreaterThan(0)
 })

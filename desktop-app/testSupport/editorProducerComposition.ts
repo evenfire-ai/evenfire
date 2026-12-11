@@ -1,0 +1,318 @@
+import { vi } from 'vitest'
+import { resolve } from 'node:path'
+import { Readable, Writable } from 'node:stream'
+import type {
+  EditorCandidateInput,
+  EditorReadInput,
+  EditorSaveInput,
+  EditorWorkspaceFence,
+} from '../src/gfs/editorAuthority.js'
+import type {
+  EditorReadResult,
+  EditorResolveResult,
+  EditorSaveResult,
+} from '../src/gfs/editorOutcome.js'
+import { createNativeCommitTestHarness } from './appService.nativeCommitTestHarness.js'
+import { testSessionMe } from './authTestFixtures.js'
+
+/**
+ * How the controlled GFS storage answers the next conditional replace:
+ * - `apply`: the real serving handler authorizes and applies the CAS;
+ * - `denied`: the real permission check refuses the write;
+ * - `lost`: the CAS is applied, then the response is lost in transport;
+ * - `timeout`: the request is held until Main's own deadline aborts it.
+ */
+export type EditorProducerSaveMode = 'apply' | 'denied' | 'lost' | 'timeout'
+
+type ProducerRow = {
+  resourceId: string
+  drive: string
+  parentResourceId: null
+  name: string
+  kind: 'file'
+  pathCache: string
+  version: number
+  bytes: number
+  blobKey: null
+  contentSha256: null
+  deletedAt: null
+  updatedAt: string
+}
+
+/** Writable stand-in for the Node response object the GFS serving handler writes. */
+class ResponseSink extends Writable {
+  statusCode = 0
+  headers: Record<string, string> = {}
+  headersSent = false
+  private chunks: Buffer[] = []
+  writeHead(status: number, headers?: Record<string, string>): this {
+    this.statusCode = status
+    this.headersSent = true
+    if (headers) Object.assign(this.headers, headers)
+    return this
+  }
+  setHeader(name: string, value: string): this {
+    this.headers[name] = value
+    return this
+  }
+  _write(chunk: Buffer | string, _encoding: BufferEncoding, done: (error?: Error | null) => void) {
+    this.chunks.push(Buffer.from(chunk))
+    done()
+  }
+  body(): Buffer {
+    return Buffer.concat(this.chunks)
+  }
+}
+
+type ServingMethods = {
+  serveResolve(res: unknown, claims: unknown, ctx: unknown, url: URL): Promise<void>
+  serveContent(res: unknown, claims: unknown, ctx: unknown, rid: string): Promise<void>
+  serveReplace(
+    req: unknown,
+    res: unknown,
+    claims: unknown,
+    ctx: unknown,
+    resourceId: string,
+    requestId: string
+  ): Promise<void>
+  authorizeOp(claims: unknown, ctx: unknown, rid: string, op: string): Promise<void>
+  authorizeChecks(claims: unknown, ctx: unknown, checks: unknown[]): Promise<void>
+}
+
+/**
+ * One Desktop editor composition from the GFS producer through Main, the
+ * registered IPC handlers and the real preload bridge. Renderer tests receive
+ * the exact structured-cloned outcomes the production bridge would deliver;
+ * only GFS storage (one in-memory row and its bytes) is controlled.
+ */
+export async function createEditorProducerComposition(options: {
+  resourceId: string
+  name: string
+  text: string
+  version?: number
+}) {
+  const { service, runtimeConfig, restA } = await createNativeCommitTestHarness()
+  const state = service as unknown as {
+    sessionToken: string
+    me: ReturnType<typeof testSessionMe>
+    sessionGeneration: number
+    sandboxUiSessionEpoch: number
+    getSessionState(): Promise<unknown>
+    withNativeAuthEnvironmentCommit<T>(work: () => Promise<T>): Promise<T>
+  }
+  state.sessionToken = 'fixture-token'
+  state.me = testSessionMe({ teamId: 'team-a' })
+
+  const handlers = new Map<string, (event: unknown, payload: unknown) => Promise<unknown>>()
+  let exposed: Record<string, unknown> | undefined
+  const sender = {
+    mainFrame: { frameToken: 'fixture-frame' },
+    isDestroyed: () => false,
+    isCrashed: () => false,
+  }
+  const ipcEvent = {
+    sender,
+    senderFrame: { url: 'file:///fixture/index.html', frameToken: 'fixture-frame' },
+  }
+  // Electron structured-clones both directions of an invoke.
+  const ipcInvoke = vi.fn(async (channel: string, payload: unknown) => {
+    const handler = handlers.get(channel)
+    if (!handler) throw new Error(`unexpected IPC channel ${channel}`)
+    return structuredClone(await handler(ipcEvent, structuredClone(payload)))
+  })
+  vi.doMock('electron', () => ({
+    BrowserWindow: { fromWebContents: vi.fn(), getAllWindows: vi.fn(() => []) },
+    Notification: vi.fn(),
+    app: { on: vi.fn(), getPath: vi.fn(), getVersion: vi.fn() },
+    clipboard: { writeText: vi.fn() },
+    dialog: { showSaveDialog: vi.fn() },
+    contextBridge: {
+      exposeInMainWorld: (_name: string, value: Record<string, unknown>) => {
+        exposed = value
+      },
+    },
+    ipcRenderer: { invoke: ipcInvoke, on: vi.fn(), off: vi.fn(), removeListener: vi.fn() },
+    webUtils: { getPathForFile: vi.fn() },
+    ipcMain: {
+      handle: (channel: string, handler: (event: unknown, payload: unknown) => Promise<unknown>) =>
+        handlers.set(channel, handler),
+      on: vi.fn(),
+    },
+    shell: { openExternal: vi.fn() },
+  }))
+  const { registerEditorIpcHandlers, registerGfsResolveHandler } = await import('../src/ipc.js')
+  const mainWindow = () => ({ webContents: sender, isDestroyed: () => false }) as never
+  registerEditorIpcHandlers(service as never, mainWindow)
+  registerGfsResolveHandler(service as never, mainWindow)
+  await import('../src/preload.js')
+  if (!exposed) throw new Error('the preload did not expose the desktop bridge')
+  const bridge = exposed.gfs as {
+    editorSave(input: EditorSaveInput): Promise<EditorSaveResult>
+    editorRead(input: EditorReadInput): Promise<EditorReadResult>
+    editorResolve(input: EditorCandidateInput): Promise<EditorResolveResult>
+    resolveWithEditorEvidence(uri: string, workspace: EditorWorkspaceFence): Promise<unknown>
+  }
+
+  // Computed paths keep the GFS producer sources out of the renderer typecheck.
+  const gfsModule = (path: string) => resolve(process.cwd(), '../gfs-controller/src', path)
+  const { GfsServingHandler } = await import(gfsModule('api/serve.ts'))
+  const { toView } = await import(gfsModule('api/read.ts'))
+  const { GfsError } = await import(gfsModule('api/errors.ts'))
+  const { toResponse } = await import(gfsModule('api/envelope.ts'))
+  const { assertIfMatch } = await import(gfsModule('api/write.ts'))
+  const serving = GfsServingHandler.prototype as ServingMethods
+
+  let text = options.text
+  let row: ProducerRow = {
+    resourceId: options.resourceId,
+    drive: 'main',
+    parentResourceId: null,
+    name: options.name,
+    kind: 'file',
+    pathCache: `/${options.name}`,
+    version: options.version ?? 1,
+    bytes: Buffer.byteLength(text),
+    blobKey: null,
+    contentSha256: null,
+    deletedAt: null,
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  }
+  let saveMode: EditorProducerSaveMode = 'apply'
+  let saveGate: (() => Promise<void>) | null = null
+  const requests: Array<{ method: string; route: string; ifMatch?: number }> = []
+  let writeDenied = false
+  const handler = {
+    deps: {
+      store: { getResource: async () => ({ ...row }) },
+      blobs: { read: async () => Readable.from([Buffer.from(text)]) },
+      authorize: async (_ctx: unknown, _rid: string, op: string) => ({
+        allowed: op !== 'write' || !writeDenied,
+      }),
+      writeService: {
+        replace: async (input: { ifMatch?: number; content: Buffer }) => {
+          try {
+            assertIfMatch(row.version, input.ifMatch)
+          } catch {
+            // Same storage refusal as GfsWriteService.assertVersion.
+            throw new GfsError(
+              'precondition_failed',
+              `If-Match ${input.ifMatch} does not match current version ${row.version}`
+            )
+          }
+          text = input.content.toString('utf8')
+          row = { ...row, version: row.version + 1, bytes: input.content.byteLength }
+          return { ...row }
+        },
+      },
+      audit: {},
+    },
+  } as Record<string, unknown>
+  handler.authorizeOp = serving.authorizeOp.bind(handler)
+  handler.authorizeChecks = serving.authorizeChecks.bind(handler)
+  const claims = {
+    drive: 'main',
+    sub: `user:${state.me.id}`,
+    scopes: ['gfs.read', 'gfs.write'],
+    pathBindings: [],
+  }
+  const ctx = { primarySubject: { type: 'user', id: state.me.id } }
+
+  /** The GFS serving handler's own error mapping for a thrown route error. */
+  const serve = async (work: (res: ResponseSink) => Promise<void>) => {
+    const sink = new ResponseSink()
+    try {
+      await work(sink)
+    } catch (error) {
+      const mapped = toResponse(error) as { status: number; body: unknown }
+      sink.writeHead(mapped.status, { 'Content-Type': 'application/json' })
+      sink.end(JSON.stringify(mapped.body))
+    }
+    return sink
+  }
+  const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const target = String(input)
+    const url = new URL(target)
+    const method = init?.method ?? 'GET'
+    let sink: ResponseSink
+    if (method === 'PUT') {
+      const body = JSON.parse(String(init?.body)) as { ifMatch?: number }
+      requests.push({ method, route: url.pathname, ifMatch: body.ifMatch })
+      const mode = saveMode
+      if (saveGate) await saveGate()
+      if (mode === 'timeout') {
+        const signal = init?.signal
+        await new Promise<never>((_resolve, reject) => {
+          const abort = () => reject(signal?.reason ?? new DOMException('aborted', 'AbortError'))
+          if (signal?.aborted) abort()
+          else signal?.addEventListener('abort', abort, { once: true })
+        })
+      }
+      writeDenied = mode === 'denied'
+      sink = await serve(res =>
+        serving.serveReplace.call(
+          handler,
+          Readable.from([Buffer.from(String(init?.body))]),
+          res,
+          claims,
+          ctx,
+          options.resourceId,
+          'fixture-request'
+        )
+      )
+      if (mode === 'lost') throw new TypeError('fetch failed')
+    } else if (url.pathname.endsWith('/gfs/resolve')) {
+      requests.push({ method, route: url.pathname })
+      sink = await serve(res => serving.serveResolve.call(handler, res, claims, ctx, url))
+    } else {
+      requests.push({ method, route: url.pathname })
+      sink = await serve(res =>
+        serving.serveContent.call(handler, res, claims, ctx, options.resourceId)
+      )
+    }
+    const response = new Response(sink.statusCode === 204 ? null : new Uint8Array(sink.body()), {
+      status: sink.statusCode,
+      headers: sink.headers,
+    })
+    Object.defineProperty(response, 'url', { value: target })
+    return response
+  })
+  vi.stubGlobal('fetch', fetcher)
+
+  return {
+    service,
+    state,
+    runtimeConfig,
+    restA,
+    bridge,
+    exposed,
+    handlers,
+    ipcInvoke,
+    fetcher,
+    requests,
+    uri: `gfs://main/${options.resourceId.replace(/-/g, '').toLowerCase()}`,
+    resourceView: () => toView({ ...row }) as Record<string, unknown>,
+    /** The renderer's session snapshot, as Main produces it for `auth:getSessionState`. */
+    session: async () => structuredClone(await state.getSessionState()),
+    server: {
+      current: () => ({ version: row.version, text }),
+      /** Restore the initial storage row so one composition can serve many generated runs. */
+      reset() {
+        text = options.text
+        row = { ...row, version: options.version ?? 1, bytes: Buffer.byteLength(text) }
+        saveMode = 'apply'
+        saveGate = null
+        requests.length = 0
+      },
+      externalWrite(next: string) {
+        text = next
+        row = { ...row, version: row.version + 1, bytes: Buffer.byteLength(next) }
+      },
+      setSaveMode(mode: EditorProducerSaveMode) {
+        saveMode = mode
+      },
+      setSaveGate(gate: (() => Promise<void>) | null) {
+        saveGate = gate
+      },
+    },
+  }
+}
