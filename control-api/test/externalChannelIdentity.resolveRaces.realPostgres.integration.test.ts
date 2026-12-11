@@ -546,6 +546,45 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     }
   }
 
+  /**
+   * Runs an email link through slack-a up to its delete of the key's unmatched
+   * rows, which is after it read that the key has no identity, runs `meanwhile`
+   * there and lets the link finish.
+   */
+  async function emailLinkDuring(meanwhile: () => Promise<void>): Promise<RouteResult> {
+    await pool.query(
+      `INSERT INTO external_channel_unmatched_senders
+         (communication_channel_ref, medium, provider_scope_id, provider_account_id,
+          attempt_count, first_seen_at, last_seen_at, looked_up_at)
+       VALUES ($1, 'slack', $2, $3, 1, now(), now(), now())`,
+      [`${NS}/slack-b`, WORKSPACE, SENDER]
+    )
+    const unmatchedHolder = await openTransaction()
+    let linkSettled: Promise<unknown> = Promise.resolve()
+    try {
+      const held = await unmatchedHolder.client.query(
+        `SELECT 1 FROM external_channel_unmatched_senders
+          WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
+            FOR UPDATE`,
+        [WORKSPACE, SENDER]
+      )
+      expect(held.rowCount).toBe(1)
+      const linking = resolve('slack-a')
+      linkSettled = Promise.allSettled([linking])
+      await waitFor(
+        async () => (await blockedBy(unmatchedHolder.pid)).length === 1,
+        "the email link waiting at the delete of the key's unmatched rows"
+      )
+      expect(slack.usersInfoCalls).toBe(1)
+      await meanwhile()
+      await unmatchedHolder.rollback()
+      return await linking
+    } finally {
+      await unmatchedHolder.rollback()
+      await linkSettled
+    }
+  }
+
   /** I2: no active Slack row without an active identity of its key held by the row's user. */
   async function identityRowViolations(): Promise<string[]> {
     const i2 = await pool.query(
@@ -965,6 +1004,77 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
 
     await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
     expect(slack.usersInfoCalls).toBe(0)
+  })
+
+  it("an email link that started before the key's first identity was unlinked writes nothing and answers 404", async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+    const unlinked = [
+      { user_id: ana, origin: 'code', disabled_reason: 'user_unlink', active: false },
+    ]
+
+    const linked = await emailLinkDuring(async () => {
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin)
+         VALUES ($1, 'slack', $2, $3, 'code')`,
+        [ana, WORKSPACE, SENDER]
+      )
+      const accountId = await seedRow(ana, `${NS}/slack-b`, CONV2)
+      await expect(
+        disableVerifiedMediumAccountWithTelegramAssociations({ gateway, userId: ana, accountId })
+      ).resolves.toBe(true)
+      expect(await identities()).toEqual(unlinked)
+    })
+
+    expect(linked).toEqual(NOT_FOUND)
+    expect(await identities()).toEqual(unlinked)
+    expect((await accounts()).map(row => [row.communication_channel_ref, row.active])).toEqual([
+      ['channels/slack-b', false],
+    ])
+    // The link's delete of the unmatched rows was rolled back with its insert.
+    expect(await unmatched()).toEqual([
+      { communication_channel_ref: 'channels/slack-b', attempt_count: 1 },
+    ])
+
+    await expect(resolve('slack-a')).resolves.toEqual(NOT_FOUND)
+    expect(slack.usersInfoCalls).toBe(1)
+  })
+
+  it('an email link that lost the insert to a code identity of the same user links through it although the key has an admin removal', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    slack.email = 'ana@example.test'
+
+    const linked = await emailLinkDuring(async () => {
+      await pool.query(
+        `INSERT INTO external_channel_identities
+           (user_id, medium, provider_scope_id, provider_account_id, origin, created_at,
+            disabled_at, disabled_reason)
+         VALUES ($1, 'slack', $2, $3, 'code', now() - interval '1 minute', now(),
+                 'admin_removal'),
+                ($1, 'slack', $2, $3, 'code', now(), NULL, NULL)`,
+        [ana, WORKSPACE, SENDER]
+      )
+      await seedRow(ana, `${NS}/slack-b`, CONV2)
+    })
+
+    expect(linked).toEqual(resolved(ana))
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'code', disabled_reason: 'admin_removal', active: false },
+      { user_id: ana, origin: 'code', disabled_reason: null, active: true },
+    ])
+    expect(
+      (await accounts()).map(row => [row.communication_channel_ref, row.projected, row.active])
+    ).toEqual([
+      ['channels/slack-a', true, true],
+      ['channels/slack-b', false, true],
+    ])
+    expect(await unmatched()).toEqual([])
+    expect(await identityRowViolations()).toEqual([])
   })
 
   it("a channel delete returns while another client holds the key's identity FOR UPDATE", async () => {

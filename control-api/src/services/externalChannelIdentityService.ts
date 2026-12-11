@@ -443,14 +443,28 @@ export async function readSlackChannelBotToken(
 type EmailLinkResult = { kind: 'linked' } | { kind: 'held'; userId: string } | { kind: 'refused' }
 
 /**
+ * Thrown inside the match transaction to roll it back when the key has an
+ * unlink that its blocked-key check did not see.
+ */
+class EmailLinkKeyUnlinked extends Error {
+  constructor() {
+    super('slack_email_link_key_unlinked')
+    this.name = 'EmailLinkKeyUnlinked'
+  }
+}
+
+/**
  * The match transaction, run after the access read passed: the matched user is
  * still active, the key has no active identity and is not blocked, then the
  * key's unmatched rows are deleted, the identity is written with
  * `origin = 'email'` and, in the same transaction, the projected account row of
  * the receiving channel. `held` names the user of an active identity the
  * transaction found or lost the insert to (no row is written for it here);
- * `refused` means no write: the user is no longer active, an unlink blocked
- * the key, or no active identity could be read after the insert.
+ * `refused` means no identity and no account row were created: the user is no
+ * longer active, an unlink blocked the key, or no active identity could be read
+ * after the insert. In that last case the delete of the unmatched rows still
+ * commits. An unlink committed after the blocked-key check rolls back
+ * everything, that delete included.
  */
 async function linkIdentityAndAccountByEmail(params: {
   key: SlackIdentityKey
@@ -459,47 +473,72 @@ async function linkIdentityAndAccountByEmail(params: {
   communicationChannelRef: string
 }): Promise<EmailLinkResult> {
   const { key, userId } = params
-  return withTransaction(async db => {
-    const user = await db.query(
-      `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
-      [userId]
-    )
-    if ((user.rowCount ?? 0) === 0) return { kind: 'refused' }
-    const rows = await selectIdentitiesOfKeyForUpdate(db, key)
-    const active = rows.find(row => row.disabledAt === null)
-    if (active) return { kind: 'held', userId: active.userId }
-    if (
-      rows.some(
-        row => row.disabledReason === 'user_unlink' || row.disabledReason === 'admin_removal'
+  try {
+    return await withTransaction(async db => {
+      const user = await db.query(
+        `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
+        [userId]
       )
-    ) {
-      return { kind: 'refused' }
-    }
-    await deleteUnmatchedSendersOfKey(db, key)
-    const holder = await insertIdentity(db, key, userId, 'email')
-    if (holder === null) return { kind: 'refused' }
-    if (holder !== userId) return { kind: 'held', userId: holder }
-    await insertProjectedSlackAccountRow(db, {
-      userId,
-      key,
-      providerChannelId: params.providerChannelId,
-      communicationChannelRef: params.communicationChannelRef,
+      if ((user.rowCount ?? 0) === 0) return { kind: 'refused' }
+      const rows = await selectIdentitiesOfKeyForUpdate(db, key)
+      const active = rows.find(row => row.disabledAt === null)
+      if (active) return { kind: 'held', userId: active.userId }
+      if (
+        rows.some(
+          row => row.disabledReason === 'user_unlink' || row.disabledReason === 'admin_removal'
+        )
+      ) {
+        return { kind: 'refused' }
+      }
+      await deleteUnmatchedSendersOfKey(db, key)
+      const { holder, inserted } = await insertIdentity(db, key, userId, 'email')
+      if (holder === null) return { kind: 'refused' }
+      if (holder !== userId) return { kind: 'held', userId: holder }
+      // The check above locks only the identities that existed then. One that
+      // was created and unlinked since leaves the key free for this insert.
+      if (inserted && (await keyHasUnlink(db, key))) throw new EmailLinkKeyUnlinked()
+      await insertProjectedSlackAccountRow(db, {
+        userId,
+        key,
+        providerChannelId: params.providerChannelId,
+        communicationChannelRef: params.communicationChannelRef,
+      })
+      const row = await db.query(
+        `SELECT 1
+           FROM workflow_approval_medium_accounts
+          WHERE medium = 'slack' AND provider_workspace_id = $1 AND provider_user_id = $2
+            AND user_id = $3 AND disabled_at IS NULL
+          LIMIT 1`,
+        [key.providerScopeId, key.providerAccountId, userId]
+      )
+      if ((row.rowCount ?? 0) === 0) {
+        // The insert was skipped over an identical active row, and a disable of
+        // that row committed before this read: roll back the identity too.
+        throw new Error('slack_email_link_account_row_missing')
+      }
+      return { kind: 'linked' }
     })
-    const row = await db.query(
-      `SELECT 1
-         FROM workflow_approval_medium_accounts
-        WHERE medium = 'slack' AND provider_workspace_id = $1 AND provider_user_id = $2
-          AND user_id = $3 AND disabled_at IS NULL
-        LIMIT 1`,
-      [key.providerScopeId, key.providerAccountId, userId]
+  } catch (err) {
+    if (!(err instanceof EmailLinkKeyUnlinked)) throw err
+    log.warn(
+      { communicationChannelRef: params.communicationChannelRef },
+      'slack email link rolled back: the sender was unlinked while it ran'
     )
-    if ((row.rowCount ?? 0) === 0) {
-      // The conflict index only skips the insert over an identical active row,
-      // so this state means the invariant broke: roll back the identity too.
-      throw new Error('slack_email_link_account_row_missing')
-    }
-    return { kind: 'linked' }
-  })
+    return { kind: 'refused' }
+  }
+}
+
+/** Whether a user or an administrator unlinked an identity of the key. */
+async function keyHasUnlink(db: DbClient, key: SlackIdentityKey): Promise<boolean> {
+  const result = await db.query(
+    `SELECT 1
+       FROM external_channel_identities
+      WHERE medium = 'slack' AND provider_scope_id = $1 AND provider_account_id = $2
+        AND disabled_reason IN ('user_unlink', 'admin_removal')
+      LIMIT 1`,
+    [key.providerScopeId, key.providerAccountId]
+  )
+  return (result.rowCount ?? 0) > 0
 }
 
 type IdentityRow = {
@@ -532,14 +571,15 @@ export async function selectIdentitiesOfKeyForUpdate(
  * active-key unique index, and the re-select returns whichever user holds it.
  * The re-select locks that row, inserted here or not, so a disable of the key
  * waits until the account row the caller writes next is committed.
+ * `inserted` is true when this call created the row.
  */
 export async function insertIdentity(
   db: DbClient,
   key: SlackIdentityKey,
   userId: string,
   origin: 'email' | 'code'
-): Promise<string | null> {
-  await db.query(
+): Promise<{ holder: string | null; inserted: boolean }> {
+  const insert = await db.query(
     `INSERT INTO external_channel_identities
        (user_id, medium, provider_scope_id, provider_account_id, origin)
      VALUES ($1, 'slack', $2, $3, $4)
@@ -554,7 +594,10 @@ export async function insertIdentity(
       FOR SHARE`,
     [key.providerScopeId, key.providerAccountId]
   )
-  return (result.rows[0] as { userId: string } | undefined)?.userId ?? null
+  return {
+    holder: (result.rows[0] as { userId: string } | undefined)?.userId ?? null,
+    inserted: insert.rowCount === 1,
+  }
 }
 
 /**

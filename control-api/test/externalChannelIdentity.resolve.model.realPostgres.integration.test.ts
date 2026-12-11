@@ -950,8 +950,8 @@ describeRealPostgres('External channel identity resolve, reference model (real P
 
   // Safety at rest: one active identity per key; no active row of a key bound
   // to another user than the key's active identity; no active row without an
-  // active identity of its key; no active identity of a missing or non-active
-  // user (I2).
+  // active identity of its key (I2); no active identity of a missing or
+  // non-active user; no active email identity of a key that has an unlink.
   async function identityInvariantViolations(): Promise<string[]> {
     const checks: Array<[string, string]> = [
       [
@@ -981,6 +981,15 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         `SELECT eci.id FROM external_channel_identities eci
            LEFT JOIN users u ON u.id = eci.user_id
           WHERE eci.disabled_at IS NULL AND (u.id IS NULL OR u.lifecycle_state <> 'active')`,
+      ],
+      [
+        'active email identity of a key that was unlinked',
+        `SELECT a.id FROM external_channel_identities a
+           JOIN external_channel_identities d
+             ON d.medium = a.medium AND d.provider_scope_id = a.provider_scope_id
+            AND d.provider_account_id = a.provider_account_id
+          WHERE a.medium = 'slack' AND a.disabled_at IS NULL AND a.origin = 'email'
+            AND d.disabled_reason IN ('user_unlink', 'admin_removal')`,
       ],
     ]
     const violations: string[] = []

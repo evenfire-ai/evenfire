@@ -278,7 +278,7 @@ async function writeCodeIdentity(
       [unlinked.id]
     )
   } else {
-    const holder = await insertIdentity(db, key, userId, 'code')
+    const { holder } = await insertIdentity(db, key, userId, 'code')
     if (holder !== userId) return { ok: false, error: 'medium_identity_already_bound' }
   }
   await deleteUnmatchedSendersOfKey(db, key)
