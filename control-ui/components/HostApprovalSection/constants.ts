@@ -395,14 +395,15 @@ export const FIRST_SAVE_DIALOG_TITLE = 'Give this agent its own approval setting
 export const FIRST_SAVE_DIALOG_DESCRIPTION =
   'This agent has no approval settings of its own. This save gives it its own, with the policy you choose here.'
 /**
- * The first-save dialog's two warnings. mcp-host words a channel's approval
- * card for the CLI when there is no approval config at all or the policy is
- * `cli_only`, and for the channel otherwise (stateMachine.ts
+ * The first-save dialog's two warnings. With no approval config at all, or
+ * the policy `cli_only`, mcp-host words a channel's tool and cron cards for
+ * the CLI and its workflow cards for "the configured approval channel"; with
+ * any other policy, both for the channel itself (stateMachine.ts
  * approvalNotificationBody).
  */
 export const FIRST_SAVE_NOTES: readonly string[] = [
   'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
-  'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, cards tell people to approve through the CLI.',
+  'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and workflow cards through the configured approval channel.',
 ]
 /**
  * The policy's question, as the Approvals tab's section asks it: mcp-host

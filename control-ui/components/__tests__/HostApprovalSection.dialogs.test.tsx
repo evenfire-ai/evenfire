@@ -284,7 +284,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     ).toBeInTheDocument()
     expect(
       within(dialog).getByText(
-        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, cards tell people to approve through the CLI.'
+        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and workflow cards through the configured approval channel.'
       )
     ).toBeInTheDocument()
     const options = Array.from(policySelect().options)
@@ -368,7 +368,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       [
         'This agent has no approval settings of its own. This save gives it its own, with the policy you choose here.',
         'The cluster rules stop applying for this agent and may have been stricter than the values shown.',
-        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, cards tell people to approve through the CLI.',
+        'Channel approval cards may change their wording: with "Nobody (Desktop only)", or with no approval settings anywhere, tool cards tell people to approve through the CLI, and workflow cards through the configured approval channel.',
       ].join(' ')
     )
   })
