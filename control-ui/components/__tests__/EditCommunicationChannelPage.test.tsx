@@ -2052,4 +2052,49 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
     selectProvider('Telegram')
     expect(screen.getByLabelText(/Telegram bot handle/)).toHaveValue('@draft_bot')
   })
+
+  it.each([
+    {
+      outcome: 'resolves',
+      settle: (poll: PendingChannelRead) =>
+        poll.resolve(withFirstStatusWrite(statusChannelResource(), SECRET_NOT_FOUND)),
+    },
+    {
+      outcome: 'fails',
+      settle: (poll: PendingChannelRead) => poll.reject(new Error('Service unavailable')),
+    },
+  ])('a poll that $outcome after a newer one keeps the newer status', async ({ settle }) => {
+    const first = withFirstStatusWrite(statusChannelResource(), SECRET_NOT_FOUND)
+    const found = withNextStatusWrite(first, SECRET_FOUND)
+    let slowPoll!: PendingChannelRead
+    const reads = [
+      async () => first,
+      () =>
+        new Promise<ChannelResource>((resolve, reject) => {
+          slowPoll = { resolve, reject }
+        }),
+      async () => found,
+    ]
+    mockStatusChannel(() => reads.shift()!())
+
+    render(
+      <ToastProvider>
+        <EditCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await flush()
+    expect(credentialsBadge('Missing Secret')).toBeInTheDocument()
+
+    await tick()
+    expect(apiGetCount(CHANNEL_PATH)).toBe(2)
+    await tick()
+    expect(apiGetCount(CHANNEL_PATH)).toBe(3)
+    expect(credentialsBadge('Credentials ready')).toBeInTheDocument()
+
+    settle(slowPoll)
+    await flush()
+
+    expect(apiGetCount(CHANNEL_PATH)).toBe(3)
+    expect(credentialsBadge('Credentials ready')).toHaveAttribute('title', SECRET_FOUND.message)
+  })
 })

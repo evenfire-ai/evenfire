@@ -831,4 +831,57 @@ describe('communication channels list status poll', () => {
     })
     expect(api.apiGet).toHaveBeenCalledTimes(3)
   })
+
+  it.each([
+    {
+      outcome: 'resolves',
+      settle: (poll: PendingListRead) =>
+        poll.resolve({
+          items: [channelResource('deleted-channel'), channelResource('kept-channel')],
+        }),
+    },
+    {
+      outcome: 'fails',
+      settle: (poll: PendingListRead) => poll.reject(new Error('Service unavailable')),
+    },
+  ])('a poll that $outcome after a later reload changes nothing', async ({ settle }) => {
+    let poll!: PendingListRead
+    vi.mocked(api.apiGet)
+      .mockResolvedValueOnce({
+        items: [channelResource('deleted-channel'), channelResource('kept-channel')],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            poll = { resolve, reject }
+          })
+      )
+      .mockResolvedValueOnce({ items: [channelResource('kept-channel')] })
+
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="telegram" />
+      </ToastProvider>
+    )
+    await flush()
+    expect(screen.getByText('deleted-channel')).toBeVisible()
+
+    // The poll is still in flight when the reload reads the list without the channel.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    })
+    expect(api.apiGet).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Reload communication channels' }))
+    await flush()
+    expect(api.apiGet).toHaveBeenCalledTimes(3)
+    expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()
+
+    settle(poll)
+    await flush()
+
+    expect(api.apiGet).toHaveBeenCalledTimes(3)
+    expect(screen.getByText('kept-channel')).toBeVisible()
+    expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()
+    expect(screen.queryByText('Service unavailable')).not.toBeInTheDocument()
+  })
 })
