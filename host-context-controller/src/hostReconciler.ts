@@ -418,8 +418,8 @@ type ChannelSecretConditionInput = {
    * has no such verdict: RBAC failed, or (in a reconcile) the revision or the
    * Deployment step threw. A revision patch passes the computed set even when
    * its Deployment patch throws. While undefined and RBAC did not fail,
-   * channels that name their own credentials Secret get no verdict and the
-   * unavailable-credentials gauge is left unchanged.
+   * channels that name their own credentials Secret get no verdict (logged)
+   * and the unavailable-credentials gauge is left unchanged.
    */
   notFoundSecretNames: ReadonlySet<string> | undefined
 }
@@ -4087,7 +4087,10 @@ export class HostReconciler {
         })
       }
     }
-    if (!verdictsComplete && snapshot.channels.some(channel => channel.secretName !== undefined)) {
+    if (
+      !verdictsComplete &&
+      snapshot.channels.some(channel => grantedCredentialsSecretName(channel) !== undefined)
+    ) {
       log.warn(
         'channel-reader credentials Secrets were not resolved in this turn; no SecretResolved verdict for channels with a Secret',
         { host: hostName }

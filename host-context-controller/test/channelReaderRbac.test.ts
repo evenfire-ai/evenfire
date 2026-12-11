@@ -1357,6 +1357,44 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.calls.filter(c => c.includes(' status '))).toEqual([])
   })
 
+  it('an incomplete Host turn writes the foreign verdict only', async () => {
+    const unresolvedWarnings = () =>
+      warnLog.mock.calls.filter(([message]) => String(message).includes(UNRESOLVED))
+
+    const w = createWorld()
+    w.addChannel('c1', 'cc-c1-credentials')
+    w.addChannel('c2', FOREIGN)
+    w.secrets.set('cc-c1-credentials', { token: 'fixture-secret-data' })
+    channelReaderCredentialsUnavailable.set({ host: H }, 7)
+    w.failNext('read Secret/cc-c1-credentials', apiError(503))
+
+    await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
+
+    expect(w.calls).toContain('read Secret/cc-c1-credentials')
+    expect(w.calls).toContain('patch status CommunicationChannel/c2')
+    expect(w.condition('c2')).toMatchObject({
+      status: 'False',
+      reason: 'ReaderAccessNotGranted',
+      message: foreignMessage('c2', FOREIGN),
+    })
+    expect(w.condition('c1')).toBeUndefined()
+    expect(await gauge()).toBe(7)
+    expect(unresolvedWarnings()).toHaveLength(1)
+
+    // No channel waits for a Secret read, so there is nothing to warn about.
+    const foreignOnly = createWorld()
+    foreignOnly.addChannel('c2', FOREIGN)
+    warnLog.mockClear()
+    foreignOnly.failNext(`create Deployment/${READER}`, apiError(500))
+
+    await expect(foreignOnly.reconciler.reconcile(foreignOnly.host)).rejects.toThrow()
+
+    expect(foreignOnly.calls).toContain(`create Deployment/${READER}`)
+    expect(foreignOnly.calls).toContain('patch status CommunicationChannel/c2')
+    expect(foreignOnly.condition('c2')?.reason).toBe('ReaderAccessNotGranted')
+    expect(unresolvedWarnings()).toEqual([])
+  })
+
   it('no verdict when a Secret read fails', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
