@@ -1396,8 +1396,11 @@ async function checkAtRest(scheduler: fc.Scheduler, sys: System, model: Model) {
     const store = [...model.ccs.entries()].map(([name, cc]) => [name, cc.hostRef, cc.secret]).sort()
     expect(cache).toEqual(store)
     for (const hostName of model.hosts) {
-      if (sys.lastRbacStep.has(hostName))
-        expect(readerStateProblems(sys, model, hostName)).toEqual([])
+      if (!sys.lastRbacStep.has(hostName)) continue
+      expect(readerStateProblems(sys, model, hostName)).toEqual([])
+      // The full reconciles of quiesce() would hide a condition or a gauge the
+      // event turns left wrong.
+      expect(await conditionProblems(sys, model, hostName)).toEqual([])
     }
   }
 
