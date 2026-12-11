@@ -1,12 +1,18 @@
 // @vitest-environment jsdom
 import { useState } from 'react'
+import { useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import {
+  clearAllComposerDrafts,
+  discardComposerDraft,
   getComposerDraft,
+  getComposerDraftRevision,
+  moveComposerDraftOwnerToSaved,
   resetComposerDraftStore,
   setComposerDraft,
   setResourceComposerPrefill,
+  syncComposerDraftOwners,
 } from '@lib/composerDraftStore'
 import { prefillNewConversationWithGfsResource } from '@lib/gfsConversationPrefill'
 import {
@@ -32,14 +38,23 @@ afterEach(() => {
 
 function DraftSurface({
   tabId,
+  ownerId,
   agentRef,
   chatId = null,
+  requiresWorkspaceOwner = false,
 }: {
   tabId: string | null
+  ownerId?: string
   agentRef: string
   chatId?: string | null
+  requiresWorkspaceOwner?: boolean
 }) {
-  const [draft, setDraft, ownerConflictTabId] = useComposerDraft(chatId, agentRef, tabId)
+  const [draft, setDraft, ownerConflictTabId] = useComposerDraft(
+    chatId,
+    agentRef,
+    ownerId ?? tabId,
+    requiresWorkspaceOwner
+  )
   draftSurfaceHarness.setDraft = setDraft
   return (
     <label>
@@ -47,7 +62,9 @@ function DraftSurface({
       <textarea
         aria-label={`${tabId ?? 'legacy'} composer`}
         data-chat-tab-id={tabId ?? ''}
-        disabled={Boolean(ownerConflictTabId)}
+        disabled={
+          Boolean(ownerConflictTabId) || (requiresWorkspaceOwner && !chatId && !(ownerId ?? tabId))
+        }
         onChange={event => setDraft(event.currentTarget.value)}
         value={draft}
       />
@@ -88,6 +105,14 @@ function ReusedBlankTabHarness() {
   )
   const activeTab = activeWorkspaceTab(workspace)
   if (activeTab?.kind !== 'chat') throw new Error('the blank workspace tab was not active')
+  useLayoutEffect(() => {
+    if (!activeTab.draftOwnerId) return
+    syncComposerDraftOwners(
+      [activeTab.draftOwnerId],
+      [],
+      new Map([[activeTab.draftOwnerId, activeTab.chat?.agentRef ?? null]])
+    )
+  }, [activeTab.chat?.agentRef, activeTab.draftOwnerId])
 
   return (
     <section>
@@ -104,7 +129,11 @@ function ReusedBlankTabHarness() {
         Agent A
       </button>
       <output data-testid="reused-tab-id">{activeTab.id}</output>
-      <DraftSurface tabId={activeTab.id} agentRef={activeTab.chat?.agentRef ?? ''} />
+      <DraftSurface
+        tabId={activeTab.id}
+        ownerId={activeTab.draftOwnerId}
+        agentRef={activeTab.chat?.agentRef ?? ''}
+      />
     </section>
   )
 }
@@ -142,7 +171,24 @@ function SeparateSameAgentTabsHarness() {
 }
 
 describe('tab-owned GFS composer prefill', () => {
-  it('keeps each agent draft when New Chat reuses the same blank workspace tab', () => {
+  it('rejects a saved editor callback from an earlier scope and keeps the current editor usable', () => {
+    render(<DraftSurface tabId="saved-tab" agentRef="agent-a" chatId="saved-a" />)
+    const oldWriter = draftSurfaceHarness.setDraft!
+    act(() => expect(oldWriter('before reset').accepted).toBe(true))
+    act(() => clearAllComposerDrafts())
+    const currentWriter = draftSurfaceHarness.setDraft!
+    expect(currentWriter).not.toBe(oldWriter)
+    let staleAccepted = true
+    act(() => {
+      staleAccepted = oldWriter('late prior-scope input').accepted
+    })
+    expect(getComposerDraft('saved-a', 'agent-a')).toBe('')
+    expect(staleAccepted).toBe(false)
+    act(() => expect(currentWriter('current scope input').accepted).toBe(true))
+    expect(getComposerDraft('saved-a', 'agent-a')).toBe('current scope input')
+  })
+
+  it('keeps one blank birth draft when New Chat retargets the same workspace tab', () => {
     render(<ReusedBlankTabHarness />)
     const originalTabId = screen.getByTestId('reused-tab-id').textContent
     const composer = () =>
@@ -151,13 +197,110 @@ describe('tab-owned GFS composer prefill', () => {
     fireEvent.change(composer(), { target: { value: 'draft for agent A' } })
     fireEvent.click(screen.getByRole('button', { name: 'Agent B' }))
     expect(screen.getByTestId('reused-tab-id').textContent).toBe(originalTabId)
-    expect(composer().value).toBe('')
+    expect(composer().value).toBe('draft for agent A')
     fireEvent.change(composer(), { target: { value: 'draft for agent B' } })
 
     fireEvent.click(screen.getByRole('button', { name: 'Agent A' }))
-    expect(composer().value).toBe('draft for agent A')
+    expect(composer().value).toBe('draft for agent B')
     fireEvent.click(screen.getByRole('button', { name: 'Agent B' }))
     expect(composer().value).toBe('draft for agent B')
+  })
+
+  it('does not display a rejected write from a retired blank owner', () => {
+    const ownerId = 'retired-owner'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    const { rerender } = render(
+      <DraftSurface tabId="chat-a" ownerId={ownerId} agentRef="agent-a" />
+    )
+    const retiredWriter = draftSurfaceHarness.setDraft
+    expect(retiredWriter).not.toBeNull()
+    fireEvent.change(screen.getByRole('textbox', { name: 'chat-a composer' }), {
+      target: { value: 'private text before retirement' },
+    })
+    expect(
+      (screen.getByRole('textbox', { name: 'chat-a composer' }) as HTMLTextAreaElement).value
+    ).toBe('private text before retirement')
+
+    act(() => syncComposerDraftOwners([], []))
+    rerender(<DraftSurface tabId="chat-a" ownerId="restored-owner" agentRef="agent-a" />)
+    let result: { accepted: boolean; reason?: string } | undefined
+    act(() => {
+      result = retiredWriter?.('rejected stale text')
+    })
+
+    expect(result).toEqual({ accepted: false, reason: 'stale-owner', ownerTabId: null })
+    expect(
+      (screen.getByRole('textbox', { name: 'chat-a composer' }) as HTMLTextAreaElement).value
+    ).toBe('')
+    expect(getComposerDraft(null, 'agent-a', 'restored-owner')).toBe('')
+  })
+
+  it('rejects a stale saved editor after its moved chat is discarded', () => {
+    const ownerId = 'moved-and-discarded-owner'
+    syncComposerDraftOwners([ownerId], [], new Map([[ownerId, 'agent-a']]))
+    const { rerender } = render(
+      <DraftSurface tabId="source-tab" ownerId={ownerId} agentRef="agent-a" />
+    )
+    fireEvent.change(screen.getByRole('textbox', { name: 'source-tab composer' }), {
+      target: { value: 'original input' },
+    })
+    const revision = getComposerDraftRevision(null, 'agent-a', ownerId)
+    act(() => {
+      expect(moveComposerDraftOwnerToSaved(ownerId, 'agent-a', 'saved-a', revision)).toBe(true)
+    })
+    rerender(
+      <DraftSurface tabId="source-tab" ownerId={ownerId} agentRef="agent-a" chatId="saved-a" />
+    )
+    const staleSavedWriter = draftSurfaceHarness.setDraft
+    expect(staleSavedWriter).not.toBeNull()
+    expect(
+      (screen.getByRole('textbox', { name: 'source-tab composer' }) as HTMLTextAreaElement).value
+    ).toBe('original input')
+    act(() => discardComposerDraft('agent-a', 'saved-a'))
+    rerender(<DraftSurface tabId="other-tab" agentRef="agent-a" chatId="saved-b" />)
+    let result: { accepted: boolean; reason?: string } | undefined
+    act(() => {
+      result = staleSavedWriter?.('late discarded input')
+    })
+    expect(getComposerDraft('saved-a', 'agent-a')).toBe('')
+    expect(result).toEqual({ accepted: false, reason: 'stale-owner', ownerTabId: null })
+    fireEvent.change(screen.getByRole('textbox', { name: 'other-tab composer' }), {
+      target: { value: 'valid unrelated edit' },
+    })
+    expect(getComposerDraft('saved-b', 'agent-a')).toBe('valid unrelated edit')
+  })
+
+  it('keeps an unplaced feature blank inert without reading or writing the tabless draft', () => {
+    setComposerDraft(null, 'legacy draft must stay private', 'agent-a')
+    const { rerender } = render(
+      <DraftSurface tabId={null} agentRef="agent-a" requiresWorkspaceOwner />
+    )
+    const composer = screen.getByRole('textbox', { name: 'legacy composer' }) as HTMLTextAreaElement
+    const staleWriter = draftSurfaceHarness.setDraft
+    expect(composer.value).toBe('')
+    expect(composer.disabled).toBe(true)
+    expect(staleWriter).not.toBeNull()
+
+    let result: { accepted: boolean; reason?: string } | undefined
+    act(() => {
+      result = staleWriter?.('rejected ownerless text')
+    })
+    expect(result).toEqual({ accepted: false, reason: 'stale-owner', ownerTabId: null })
+    expect(getComposerDraft(null, 'agent-a')).toBe('legacy draft must stay private')
+
+    rerender(
+      <DraftSurface
+        tabId="placed-owner"
+        ownerId="placed-owner"
+        agentRef="agent-a"
+        requiresWorkspaceOwner
+      />
+    )
+    const placedComposer = screen.getByRole('textbox', { name: 'placed-owner composer' })
+    expect((placedComposer as HTMLTextAreaElement).disabled).toBe(false)
+    act(() => draftSurfaceHarness.setDraft?.('valid placed text'))
+    expect(getComposerDraft(null, 'agent-a', 'placed-owner')).toBe('valid placed text')
+    expect(getComposerDraft(null, 'agent-a')).toBe('legacy draft must stay private')
   })
 
   it('keeps separate same-agent blank tabs on their own drafts', () => {
@@ -273,6 +416,36 @@ describe('tab-owned GFS composer prefill', () => {
         (screen.getByRole('textbox', { name: 'chat-a composer' }) as HTMLTextAreaElement).value
       ).toBe(resource.gfsUri)
     )
+  })
+
+  it('claims a pending resource prefill for the new birth when a tab id is reused', async () => {
+    const resource = await resolveResource(
+      resolvedDirectory('1234567890abcdef1234567890abcdef', 'Reused birth folder')
+    )
+    const sourceTab = openFilesTab(createWorkspaceTabsState('seed-chat'), {
+      id: 'files-source',
+      path: resource.gfsUri,
+    }).tabs.find(tab => tab.id === 'files-source') as WorkspaceTab
+    expect(prefillNewConversationWithGfsResource(sourceTab, null, 'birth-b')).toBe(true)
+    const pendingRevision = getComposerDraftRevision(null, 'agent-a', 'birth-b')
+
+    const { rerender } = render(
+      <DraftSurface tabId="reused-tab-id" ownerId="birth-a" agentRef="agent-a" />
+    )
+    expect(
+      (screen.getByRole('textbox', { name: 'reused-tab-id composer' }) as HTMLTextAreaElement).value
+    ).toBe('')
+
+    rerender(<DraftSurface tabId="reused-tab-id" ownerId="birth-b" agentRef="agent-a" />)
+    await waitFor(() =>
+      expect(
+        (screen.getByRole('textbox', { name: 'reused-tab-id composer' }) as HTMLTextAreaElement)
+          .value
+      ).toBe(resource.gfsUri)
+    )
+    expect(getComposerDraft(null, 'agent-a', 'birth-a')).toBe('')
+    expect(getComposerDraft(null, 'agent-a', 'birth-b')).toBe(resource.gfsUri)
+    expect(getComposerDraftRevision(null, 'agent-a', 'birth-b')).toBeGreaterThan(pendingRevision)
   })
 
   it('cancels a pending prefill when its owner tab navigates to a persisted chat', async () => {
