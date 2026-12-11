@@ -548,6 +548,7 @@ type RecoveryReal = {
 }
 type RecoveryCommand = fc.AsyncCommand<RecoveryModel, RecoveryReal>
 const fastPoll = { interval: 1, timeout: 2_000 }
+const saveBudgetMs = 10_000
 
 const recoveryCoverage = {
   recoveryCleared: 0,
@@ -673,58 +674,79 @@ function recoverySave(
       if (intent === 'ordinary' && model.restricted && !model.concealed)
         recoveryCoverage.ordinaryUnavailableWhileRestricted += 1
       real.composition.server.setSaveMode(mode)
-      const held = mode === 'timeout' ? null : deferred<void>()
+      const timeout = mode === 'timeout'
+      const held = timeout ? null : deferred<void>()
       real.heldReplace = held
       real.composition.server.setSaveGate(
         held ? () => real.scheduler.schedule(held.promise, `GFS receives ${mode} replace`) : null
       )
       const puts = () => real.composition.requests.filter(request => request.method === 'PUT')
       const before = puts().length
-      // The production App send: the trusted preload bridge with the captured workspace.
-      const workspace = real.owner.getWorkspace()!.workspace.identity
-      const started = reader.startSave({
-        intent,
-        budgetMs: mode === 'timeout' ? 150 : 10_000,
-        canSave: () => true,
-        eligibilityRevision: () => 0,
-        canAttribute: () => true,
-        attributionRevision: () => 0,
-        send: (snapshot, budget) =>
-          real.composition.bridge.editorSave({
-            workspace,
-            entryIncarnation: real.entry.id,
-            requestId: crypto.randomUUID(),
-            drive: real.entry.key.drive,
-            resourceId: real.entry.key.resourceId,
-            ...budget,
-            text: snapshot.text,
-            codec: snapshot.codec,
-            ifMatch: snapshot.ifMatch,
-          }),
-      })
-      expect(started).toBe(admitted ? 'started' : 'unavailable')
-      if (!admitted) {
-        real.heldReplace = null
-        expect(puts()).toHaveLength(before)
+      // A timeout runs both real deadlines (renderer and Main) on a controlled
+      // clock: host load cannot spend the budget before Main dispatches, and the
+      // test then expires it explicitly. Nothing else runs while it is installed.
+      if (timeout)
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] })
+      try {
+        // The production App send: the trusted preload bridge with the captured workspace.
+        const workspace = real.owner.getWorkspace()!.workspace.identity
+        const started = reader.startSave({
+          intent,
+          budgetMs: saveBudgetMs,
+          canSave: () => true,
+          eligibilityRevision: () => 0,
+          canAttribute: () => true,
+          attributionRevision: () => 0,
+          send: (snapshot, budget) =>
+            real.composition.bridge.editorSave({
+              workspace,
+              entryIncarnation: real.entry.id,
+              requestId: crypto.randomUUID(),
+              drive: real.entry.key.drive,
+              resourceId: real.entry.key.resourceId,
+              ...budget,
+              text: snapshot.text,
+              codec: snapshot.codec,
+              ifMatch: snapshot.ifMatch,
+            }),
+        })
+        expect(started).toBe(admitted ? 'started' : 'unavailable')
+        if (!admitted) {
+          real.heldReplace = null
+          expect(puts()).toHaveLength(before)
+          expectRecoveryAligned(model, real)
+          return
+        }
+        await vi.waitFor(
+          () =>
+            expect(
+              puts(),
+              'Main must dispatch the admitted conditional replace before its deadline'
+            ).toHaveLength(before + 1),
+          fastPoll
+        )
+        // Unknown and lost responses never advance the conditional basis.
+        expect(puts().at(-1)!.ifMatch).toBe(model.base.version)
+        model.unknownReceipt = null
+        model.pending = {
+          recovery,
+          mode,
+          ifMatch: model.base.version,
+          text: model.text,
+          revision: model.revision,
+          sequence: model.sequence,
+          teamChanged: false,
+        }
         expectRecoveryAligned(model, real)
-        return
+        if (timeout) {
+          // The dispatched replace is still held; expire the shared budget now.
+          expect(reader.hasActiveSave()).toBe(true)
+          vi.advanceTimersByTime(saveBudgetMs + 1)
+          await recoverySettle.run(model, real)
+        }
+      } finally {
+        if (timeout) vi.useRealTimers()
       }
-      await vi.waitFor(() => expect(puts()).toHaveLength(before + 1), fastPoll)
-      // Unknown and lost responses never advance the conditional basis.
-      expect(puts().at(-1)!.ifMatch).toBe(model.base.version)
-      model.unknownReceipt = null
-      model.pending = {
-        recovery,
-        mode,
-        ifMatch: model.base.version,
-        text: model.text,
-        revision: model.revision,
-        sequence: model.sequence,
-        teamChanged: false,
-      }
-      expectRecoveryAligned(model, real)
-      // The real Save deadline is wall-clock time, so no command can interleave before it.
-      if (mode === 'timeout') await recoverySettle.run(model, real)
     },
     toString: () => `start ${intent} Save answered by ${mode}`,
   }
@@ -972,6 +994,7 @@ it('models recovery Save authority, Save uncertainty and observation fences thro
         await fc.asyncModelRun(() => ({ model, real }), sequence)
         if (model.pending) await recoverySettle.run(model, real)
       } finally {
+        vi.useRealTimers()
         await scheduler.waitAll()
         owner.destroy()
       }
