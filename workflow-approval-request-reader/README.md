@@ -26,7 +26,8 @@ bucket before it authenticates. An authenticated Teams request consumes its
 target's bucket (`teams:<target id>`) once, whatever the reader then does with
 it; an authenticated Telegram request consumes the one bucket of the medium
 (`telegram`), because the Telegram webhook secret names no target. A Slack
-request goes through 1 MB body cap → provider auth → parse → normalize, and
+request goes through 1 MB body cap → provider auth → `X-Slack-Retry-Num` check
+(a malformed one is answered `400 invalid_slack_retry_num`) → parse → normalize, and
 consumes its channel's bucket (`slack:<channel ref>`, the communication channel
 control-api resolved, so every target id of one channel shares it) only when the
 reader acts on it (a hand-off or a decision), so the bot's own posts and
