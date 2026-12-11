@@ -32,8 +32,8 @@ nonce counts; results of other nonces and later changes of the request
 annotation are ignored.
 
 Exit: 0 every Host completed; 1 a Host failed or this run was superseded;
-2 usage, a failed annotate or Host reads that keep failing (the table is still
-printed); 3 timed out. Neither 2 after the requests nor 3 means "run it
+2 usage, jq or openssl missing, a failed annotate, or Host reads that keep
+failing or cannot be parsed (the table is still printed); 3 timed out. Neither 2 after the requests nor 3 means "run it
 again": a new run supersedes the one in progress. Ask again later.
 "Superseded" is reported only when this run's own superseded result is read.
 If a newer run's result replaces it before the next poll, this run waits
@@ -157,6 +157,12 @@ context_is_allowed() {
 }
 context_is_allowed || die "CONTEXT=$CONTEXT is not in ALLOWED_CONTEXTS"
 
+# Checked before any request: without jq no result can be read, and the run
+# would only wait out the timeout.
+for tool in jq openssl; do
+  command -v "$tool" >/dev/null 2>&1 || die "$tool is required and was not found in PATH"
+done
+
 kc() { "$KUBECTL_BIN" --context="$CONTEXT" "$@"; }
 
 WORK="$(mktemp -d)"
@@ -180,7 +186,8 @@ if [ -z "$NAMESPACE" ]; then
   jq -e '[.spec.template.spec.containers[]? | select(.name == "host-context-controller")] | length == 1' \
     "$WORK/hcc.json" >/dev/null \
     || die "$HCC_NAMESPACE/$HCC_DEPLOYMENT has no container named host-context-controller"
-  NAMESPACE="$(hcc_env CONTEXT_MAPPER_HOST_NAMESPACE)"
+  NAMESPACE="$(hcc_env CONTEXT_MAPPER_HOST_NAMESPACE)" \
+    || die "cannot read CONTEXT_MAPPER_HOST_NAMESPACE from $HCC_NAMESPACE/$HCC_DEPLOYMENT"
   case "$NAMESPACE" in
     '<unset>') NAMESPACE=mcp-host ;;
     '' | '<valueFrom>')
@@ -193,9 +200,11 @@ fi
 if [ "$ALL" = true ]; then
   kc get hosts.clerum.io -n "$NAMESPACE" -o json >"$WORK/hosts.json" \
     || die "cannot list hosts in $NAMESPACE"
+  jq -r '.items[]?.metadata.name' "$WORK/hosts.json" >"$WORK/hosts.txt" \
+    || die "cannot parse the hosts listed in $NAMESPACE"
   while IFS= read -r ref; do
     [ -n "$ref" ] && HOSTS+=("$ref")
-  done < <(jq -r '.items[]?.metadata.name' "$WORK/hosts.json")
+  done <"$WORK/hosts.txt"
   [ "${#HOSTS[@]}" -gt 0 ] || die "no Hosts in namespace $NAMESPACE"
 fi
 
@@ -234,6 +243,7 @@ done
 # in $WORK/results.tsv; --all reads the namespace with one list per round.
 # A Host that is gone (NotFound) simply has no result. Fails (1) when a read
 # failed for any other reason; the Hosts read before and after it still count.
+# Fails (2) when jq cannot parse what was read: that does not heal by polling.
 read_results() {
   : >"$WORK/results.tsv"
   : >"$WORK/read.err"
@@ -241,7 +251,7 @@ read_results() {
     kc get hosts.clerum.io -n "$NAMESPACE" -o json >"$WORK/round.json" 2>"$WORK/read.err" || return 1
     jq -r --arg k "$RESULT_ANNOTATION" \
       '.items[]? | [.metadata.name, (.metadata.annotations[$k] // "")] | @tsv' \
-      "$WORK/round.json" >"$WORK/results.tsv"
+      "$WORK/round.json" >"$WORK/results.tsv" 2>"$WORK/parse.err" || return 2
     return 0
   fi
   local i=0 ref failed=0
@@ -250,7 +260,7 @@ read_results() {
       if kc get "hosts.clerum.io/$ref" -n "$NAMESPACE" -o json >"$WORK/host.json" 2>"$WORK/host.err"; then
         jq -r --arg k "$RESULT_ANNOTATION" \
           '[.metadata.name, (.metadata.annotations[$k] // "")] | @tsv' \
-          "$WORK/host.json" >>"$WORK/results.tsv"
+          "$WORK/host.json" >>"$WORK/results.tsv" 2>"$WORK/parse.err" || return 2
       elif grep -q 'NotFound' "$WORK/host.err"; then
         log "Host $ref is gone; it stays without a result"
       else
@@ -286,7 +296,16 @@ read_failures=0
 START=$SECONDS
 DEADLINE=$((START + TIMEOUT_SECONDS))
 while :; do
-  if read_results; then
+  read_status=0
+  read_results || read_status=$?
+  if [ "$read_status" -eq 2 ]; then
+    print_table
+    log "cannot parse the Hosts read: $(head -n 1 "$WORK/parse.err")"
+    log "This says nothing about the rebuilds. $NO_RELAUNCH"
+    log "Ask again later for results starting with $NONCE:"
+    exit 2
+  fi
+  if [ "$read_status" -eq 0 ]; then
     read_failures=0
   else
     read_failures=$((read_failures + 1))
