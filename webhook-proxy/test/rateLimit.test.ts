@@ -250,7 +250,8 @@ describe('request limit per address', () => {
     expect(refused.status).toBe(429)
     expect(JSON.parse(refused.body)).toEqual({ error: 'rate_limited' })
     const retryAfter = Number(refused.headers['retry-after'])
-    expect(retryAfter).toBeGreaterThanOrEqual(1)
+    // Close to a whole window: the deployed limit is per minute.
+    expect(retryAfter).toBeGreaterThanOrEqual(55)
     expect(retryAfter).toBeLessThanOrEqual(60)
     expect(readerPaths).toEqual(['/webhooks/slack/one', '/webhooks/teams/two'])
   })
