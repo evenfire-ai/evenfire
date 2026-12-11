@@ -264,7 +264,10 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   it('an unauthorized sender gets no command notice', async () => {
     const warn = vi.spyOn(console, 'warn')
     const rpc = rpcClient()
-    rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: false }))
+    rpc.authorizeProviderMessage = vi.fn(async () => ({
+      authorized: false,
+      reason: 'unresolved' as const,
+    }))
     const { reader, sent } = slackReader(rpc)
 
     await reader.handleSlackHandoff(slackHandoff('unauthorized', '/approve', false))
