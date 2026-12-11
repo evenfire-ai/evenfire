@@ -22,6 +22,7 @@ const CHANNELS = '/admin/communication-channels'
 const OWN = 'cc-foo-credentials'
 const FOREIGN = 'workflow-approval-request-reader-credentials'
 const OWN_REF_TEXT = `must reference the credentials Secret "${OWN}"`
+const FOREIGN_REF_CODE = 'communication_channel_credentials_secret_ref_foreign'
 const CLEANUP_SKIPPED = 'Skipped CommunicationChannel credentials Secret cleanup'
 const ENVELOPE = { 'telegram-bot-token': 'fixture-telegram-token' }
 const IDENTITY = { uid: 'uid-secret', resourceVersion: '7' }
@@ -395,5 +396,155 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
     expect(res.status).toBe(200)
     expect(gatewayMock.deleteSecret).toHaveBeenCalledWith(OWN, 'channels', IDENTITY)
     expect(warn).not.toHaveBeenCalled()
+  })
+
+  // ── Credentials routes ───────────────────────────────────────────────────
+
+  describe('credentials PUT refuses a foreign stored ref', () => {
+    it.each([
+      ['another Secret', FOREIGN],
+      ['a padded own name', ` ${OWN} `],
+    ])('%s', async (_label, name) => {
+      gatewayMock.getResource.mockResolvedValue(
+        storedChannel({ ...BARE_SPEC, credentialsSecretRef: { name } })
+      )
+
+      const res = await request(makeApp()).put(`${CHANNELS}/foo/credentials`).send(ENVELOPE)
+
+      expect(res.status).toBe(409)
+      expect(res.body.code).toBe(FOREIGN_REF_CODE)
+      expect(res.body.error).toContain(OWN_REF_TEXT)
+      expectChannelRead()
+      expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+      expectNoSecretCall()
+    })
+
+    it('and merges into the own Secret', async () => {
+      gatewayMock.getResource.mockResolvedValue(
+        storedChannel({ ...BARE_SPEC, credentialsSecretRef: { name: OWN } })
+      )
+
+      const res = await request(makeApp()).put(`${CHANNELS}/foo/credentials`).send(ENVELOPE)
+
+      expect(res.status).toBe(200)
+      expect(res.body.rotated).toBe(true)
+      expect(gatewayMock.mergeSecret).toHaveBeenCalledWith(
+        expect.objectContaining({ name: OWN, namespace: 'channels', stringData: ENVELOPE })
+      )
+    })
+  })
+
+  describe('credential key DELETE refuses a foreign stored ref', () => {
+    it('another Secret', async () => {
+      gatewayMock.getResource.mockResolvedValue(
+        storedChannel({ ...BARE_SPEC, credentialsSecretRef: { name: FOREIGN } })
+      )
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo/credentials/telegram-bot-token`)
+
+      expect(res.status).toBe(409)
+      expect(res.body.code).toBe(FOREIGN_REF_CODE)
+      expect(res.body.error).toContain(OWN_REF_TEXT)
+      expectChannelRead()
+      expectNoSecretCall()
+    })
+
+    it('and removes the key from the own Secret', async () => {
+      gatewayMock.getResource.mockResolvedValue(
+        storedChannel({ ...BARE_SPEC, credentialsSecretRef: { name: OWN } })
+      )
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo/credentials/telegram-bot-token`)
+
+      expect(res.status).toBe(200)
+      expect(gatewayMock.removeSecretKey).toHaveBeenCalledWith({
+        name: OWN,
+        namespace: 'channels',
+        key: 'telegram-bot-token',
+      })
+    })
+  })
+
+  // ── Unchanged: no ref, and a missing channel ─────────────────────────────
+
+  describe.each([
+    ['no ref', {}],
+    ['an empty ref name', { credentialsSecretRef: { name: '' } }],
+  ])("no ref and an empty ref name keep today's behaviour (%s)", (_label, storedRef) => {
+    beforeEach(() => {
+      gatewayMock.getResource.mockResolvedValue(storedChannel({ ...BARE_SPEC, ...storedRef }))
+    })
+
+    it('credentials PUT creates the own Secret and writes the ref', async () => {
+      const res = await request(makeApp()).put(`${CHANNELS}/foo/credentials`).send(ENVELOPE)
+
+      expect(res.status).toBe(200)
+      expect(res.body.rotated).toBe(false)
+      expect(gatewayMock.createSecret).toHaveBeenCalledWith(
+        expect.objectContaining({ name: OWN, namespace: 'channels', stringData: ENVELOPE })
+      )
+      expect(gatewayMock.updateResource).toHaveBeenCalledWith(
+        'communicationchannels',
+        'foo',
+        { spec: { ...BARE_SPEC, credentialsSecretRef: { name: OWN } } },
+        'channels'
+      )
+    })
+
+    it('credential key DELETE answers 404', async () => {
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo/credentials/telegram-bot-token`)
+
+      expect(res.status).toBe(404)
+      expect(res.body).toEqual({ error: 'credentials_secret_not_found' })
+      expectChannelRead()
+      expectNoSecretCall()
+    })
+
+    it('channel DELETE skips the Secret without a warning', async () => {
+      const warn = vi.spyOn(adminResourcesLogger, 'warn').mockImplementation(() => undefined)
+
+      const res = await request(makeApp()).delete(`${CHANNELS}/foo`)
+
+      expect(res.status).toBe(200)
+      expect(gatewayMock.deleteResource).toHaveBeenCalledWith(
+        'communicationchannels',
+        'foo',
+        'channels'
+      )
+      expectNoSecretCall()
+      expect(warn).not.toHaveBeenCalled()
+    })
+  })
+
+  it.each([
+    [
+      'credentials PUT',
+      (app: express.Express) => request(app).put(`${CHANNELS}/foo/credentials`).send(ENVELOPE),
+    ],
+    [
+      'credential key DELETE',
+      (app: express.Express) =>
+        request(app).delete(`${CHANNELS}/foo/credentials/telegram-bot-token`),
+    ],
+    ['channel DELETE', (app: express.Express) => request(app).delete(`${CHANNELS}/foo`)],
+    [
+      'channel PUT with the own ref',
+      (app: express.Express) =>
+        request(app)
+          .put(`${CHANNELS}/foo`)
+          .send({ spec: { ...TELEGRAM_SPEC, credentialsSecretRef: { name: OWN } } }),
+    ],
+  ])('a missing channel answers 404 (%s)', async (_label, send) => {
+    gatewayMock.getResource.mockRejectedValue(
+      new K8sNotFoundError('communicationchannels/foo not found')
+    )
+
+    const res = await send(makeApp())
+
+    expect(res.status).toBe(404)
+    expectChannelRead()
+    expect(gatewayMock.updateResource).not.toHaveBeenCalled()
+    expect(gatewayMock.deleteResource).not.toHaveBeenCalled()
+    expectNoSecretCall()
   })
 })
