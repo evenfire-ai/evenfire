@@ -68,10 +68,11 @@ first bullet says where the limits sit among the other checks.
 - **Request limits per client address** — provider routes are counted before
   the concurrency limit below, so a request that limit refuses is counted too.
   Recipe webhooks are counted after the namespace pin and the segment
-  revalidation and before the registry lookup, so the 404 and 400 answers that
-  the lookup decides are counted too. The other requests the proxy answers
-  itself (unknown routes, the namespace pin and segment answers, `/healthz`,
-  `/readyz`) are not counted. The counts use a fixed
+  revalidation and before the registry lookup, so every answer after that point
+  is counted too: the lookup's 404 and 400, and the CORS, method and body-size
+  refusals. Only the requests answered before the limit is checked (unknown
+  routes, the namespace pin and segment answers, `/healthz`, `/readyz`) are not
+  counted. The counts use a fixed
   one-minute window, kept in memory per pod (`src/rateLimit.ts`), at two
   levels: `WEBHOOK_PROXY_TARGET_RATE_LIMIT_PER_MINUTE` for one target (the
   path as sent: one provider route such as `/webhooks/slack/:id`, or one recipe
