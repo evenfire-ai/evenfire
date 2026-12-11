@@ -459,12 +459,13 @@ class EmailLinkKeyUnlinked extends Error {
  * key's unmatched rows are deleted, the identity is written with
  * `origin = 'email'` and, in the same transaction, the projected account row of
  * the receiving channel. `held` names the user of an active identity the
- * transaction found or lost the insert to (no row is written for it here);
- * `refused` means no identity and no account row were created: the user is no
- * longer active, an unlink blocked the key, or no active identity could be read
- * after the insert. In that last case the delete of the unmatched rows still
- * commits. An unlink committed after the blocked-key check rolls back
- * everything, that delete included.
+ * transaction found, or the other user whose identity won the insert (no row is
+ * written for it here); `refused` means no identity and no account row were
+ * created: the user is no longer active, an unlink blocked the key, or no
+ * active identity could be read after the insert. In that last case the delete
+ * of the unmatched rows still commits. When this call created the identity and
+ * the key then shows an unlink that the blocked-key check did not see,
+ * everything rolls back, that delete included.
  */
 async function linkIdentityAndAccountByEmail(params: {
   key: SlackIdentityKey
