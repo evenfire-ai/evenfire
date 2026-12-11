@@ -9,14 +9,17 @@ import {
   checkEventBinding,
   parseIngestBatch,
 } from '@clerum/session-catalog-contract'
+import { config } from '../../config.js'
 import { mcpHostHttpMetrics } from '../../middleware/mcpHostHttpMetrics.js'
 import { requireMcpHostJwt } from '../../middleware/mcpHostJwtAuth.js'
+import { rateLimitMiddleware } from '../../middleware/rateLimitMiddleware.js'
 import { rootLogger } from '../../observability/logger.js'
 import { sessionCatalogIngestRejectedTotal } from '../../observability/metrics.js'
 import {
   type SessionCatalogIngestDeps,
   ingestSessionCatalogBatch,
 } from '../../services/sessionCatalog/ingestService.js'
+import { mcpHostRateLimitBucketKey } from '../../utils/auth/mcpHostJwtToken.js'
 
 export const SESSION_CATALOG_EVENTS_PATH = '/mcp-host/session-catalog/events'
 
@@ -75,6 +78,14 @@ export function createMcpHostSessionCatalogRoutes(deps: SessionCatalogIngestDeps
   // The app-wide parser skips this path (app.ts), so the cap counts the bytes
   // actually read, chunked bodies included, before anything is authenticated.
   const ingestBodyParser = express.json({ limit: MAX_INGEST_BODY_BYTES, inflate: false })
+  // The publisher retries a 429 with backoff, so a runaway Host slows down
+  // instead of losing events.
+  const ingestRateLimit = rateLimitMiddleware({
+    bucketType: 'session_catalog_ingest',
+    maxPerMinute: config.sessionCatalogIngestRlPerMin,
+    getBucketKey: req => mcpHostRateLimitBucketKey('session-catalog-ingest', req.mcpHostJwt),
+    onBackendUnavailable: 'process-memory',
+  })
 
   router.post(
     SESSION_CATALOG_EVENTS_PATH,
@@ -113,6 +124,7 @@ export function createMcpHostSessionCatalogRoutes(deps: SessionCatalogIngestDeps
       next()
     },
     requireMcpHostJwt,
+    ingestRateLimit,
     (req: Request, res: Response, next: NextFunction) => {
       void (async () => {
         try {

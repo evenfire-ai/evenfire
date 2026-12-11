@@ -854,6 +854,12 @@ export function prepareStatements(db: Database): PreparedStatements {
     // An ended row was never published (CATALOG_SESSION_FILTER_SQL), and its
     // tombstone, keyed by user and chat downstream, could only delete the live
     // session of the same chat: it writes nothing.
+    // Today no production path reaches an insert here: the sweeps only remove
+    // ended rows, and an rpc session refuses to end. It stays on purpose. If a
+    // later change lets a sweep remove a live, published rpc session (for
+    // example by stamping ended_at on it again), this emits its tombstone and
+    // the catalog drops it; without it the row would stay listed until the
+    // next rebuild.
     catalogDelete: db.prepare(`
       INSERT INTO session_catalog_outbox
         (session_id, version, kind, payload, enqueued_at, quarantined_at)

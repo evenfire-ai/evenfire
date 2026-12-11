@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -120,13 +120,38 @@ function hcc(env = []) {
   }
 }
 
-function run(args, fixture, extraEnv = {}) {
+// Every external command the script and the fake kubectl run, except jq. A
+// PATH made only of these is a host without jq, whatever the machine has.
+const TOOLS_BUT_JQ = ['bash', 'node', 'mktemp', 'rm', 'date', 'openssl', 'awk', 'grep', 'head', 'sleep', 'cat']
+
+function linkTools(dir, tools) {
+  for (const tool of tools) {
+    const found = spawnSync('bash', ['-c', 'command -v "$1"', '_', tool], { encoding: 'utf8' })
+    assert.equal(found.status, 0, `${tool} is needed to run this test`)
+    symlinkSync(found.stdout.trim(), path.join(dir, tool))
+  }
+}
+
+// options.bin: extra executables for the fake bin dir, by name.
+// options.onlyTools: PATH is the fake bin dir plus links to these tools only.
+function run(args, fixture, extraEnv = {}, options = {}) {
   const dir = mkdtempSync(path.join(tmpdir(), 'rebuild-session-catalog-'))
   try {
     const bin = path.join(dir, 'bin')
     mkdirSync(bin)
     writeFileSync(path.join(bin, 'kubectl'), FAKE_KUBECTL)
     chmodSync(path.join(bin, 'kubectl'), 0o755)
+    for (const [name, body] of Object.entries(options.bin || {})) {
+      writeFileSync(path.join(bin, name), body)
+      chmodSync(path.join(bin, name), 0o755)
+    }
+    let searchPath = `${bin}:${process.env.PATH}`
+    if (options.onlyTools) {
+      const tools = path.join(dir, 'tools')
+      mkdirSync(tools)
+      linkTools(tools, options.onlyTools)
+      searchPath = `${bin}:${tools}`
+    }
     const fixturePath = path.join(dir, 'fixture.json')
     writeFileSync(fixturePath, JSON.stringify({ context: CONTEXT, hosts: {}, ...fixture }))
     const logPath = path.join(dir, 'kubectl.log')
@@ -134,7 +159,7 @@ function run(args, fixture, extraEnv = {}) {
     const result = spawnSync(process.env.TEST_BASH || 'bash', [SCRIPT, ...args], {
       encoding: 'utf8',
       env: {
-        PATH: `${bin}:${process.env.PATH}`,
+        PATH: searchPath,
         HOME: dir,
         CONTEXT,
         ALLOWED_CONTEXTS: `other-context,${CONTEXT}`,
@@ -366,4 +391,32 @@ test('--all: a list that keeps failing prints the table and exits 2 without invi
   assert.equal(row(r.stdout, 'agent-a')[1], 'pending')
   assert.equal(row(r.stdout, 'agent-b')[1], 'pending')
   assert.match(r.stderr, /Do NOT run the script again/)
+})
+
+test('M4: without jq the run stops with exit 2 before writing any request', () => {
+  const r = run(
+    ['--namespace', 'mcp-host', '--host', 'agent-a', '--timeout', '3s'],
+    { results: { 'agent-a': [{ [RESULT]: result('{N}', 'completed', 1, null) }] } },
+    {},
+    { onlyTools: TOOLS_BUT_JQ }
+  )
+  assert.equal(r.status, 2, r.stderr)
+  assert.match(r.stderr, /jq is required/)
+  assert.equal(annotations(r.calls).length, 0)
+})
+
+test('M4: a jq that fails while reading results stops with exit 2, not a timeout', () => {
+  const r = run(
+    ['--namespace', 'mcp-host', '--host', 'agent-a', '--timeout', '3s'],
+    { results: { 'agent-a': [{ [RESULT]: result('{N}', 'completed', 1, null) }] } },
+    {},
+    { bin: { jq: '#!/bin/sh\necho "jq: fixture parse error" >&2\nexit 5\n' } }
+  )
+  assert.equal(r.status, 2, r.stderr)
+  assert.match(r.stderr, /cannot parse the Hosts read: jq: fixture parse error/)
+  assert.match(r.stderr, /Do NOT run the script again/)
+  assert.doesNotMatch(r.stderr, /timed out/)
+  assert.equal(row(r.stdout, 'agent-a')[1], 'pending')
+  // It stops at the first read instead of polling until the timeout.
+  assert.equal(r.calls.filter(args => args[1] === 'get').length, 1)
 })

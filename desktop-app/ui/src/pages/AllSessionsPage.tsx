@@ -21,6 +21,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
   const { handleSelectChatAgent } = useNavigationContext()
   const { agentLabels, sessionLabels } = useSessionPresentation()
   const filterId = useId()
+  const rowCellIdPrefix = useId()
 
   const rows = useMemo(
     () =>
@@ -100,7 +101,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                 <span className="da-grid__col-header da-grid__col-header--right">Updated</span>
               </div>
               <div className="da-grid__body">
-                {rows.map(session => {
+                {rows.map((session, index) => {
                   const presentation =
                     sessionLabels[sessionPresentationKey(session.agentRef, session.id)]
                   const sessionLabel = presentation?.label ?? session.title
@@ -110,6 +111,11 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                     presentation && presentation.label !== session.title
                       ? presentation.secondary
                       : null
+                  // The row's accessible name is its session label, which a screen
+                  // reader announces instead of the cells; the agent and date cells
+                  // are attached as its description so they are still read.
+                  const agentCellId = `${rowCellIdPrefix}-agent-${index}`
+                  const updatedCellId = `${rowCellIdPrefix}-updated-${index}`
                   return (
                     <div
                       key={sessionPresentationKey(session.agentRef, session.id)}
@@ -122,6 +128,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                         type="button"
                         className="da-grid__row da-grid__row--clickable"
                         aria-label={`Open ${sessionLabel}`}
+                        aria-describedby={`${agentCellId} ${updatedCellId}`}
                         onClick={() =>
                           handleSelectChatAgent(session.agentRef, {
                             chatId: session.id,
@@ -139,10 +146,13 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                             </span>
                           ) : null}
                         </span>
-                        <span className="da-grid__cell all-sessions-row__agent">
+                        <span id={agentCellId} className="da-grid__cell all-sessions-row__agent">
                           {agentLabels[session.agentRef] ?? session.agentRef}
                         </span>
-                        <span className="da-grid__cell da-grid__cell--right all-sessions-row__time">
+                        <span
+                          id={updatedCellId}
+                          className="da-grid__cell da-grid__cell--right all-sessions-row__time"
+                        >
                           {formatRelativeTime(session.updatedAt)}
                         </span>
                       </button>
