@@ -603,7 +603,8 @@ describe('channel-reader RBAC', () => {
     for (const kind of ['ServiceAccount', 'Role', 'RoleBinding', 'Deployment']) {
       expect(w.writes(kind)).toEqual([])
     }
-    expect(w.reconciler.getStatus(H)?.message).toBe(WAITING)
+    // The Host runtime itself is healthy: only its channel-reader waits.
+    expect(w.reconciler.getStatus(H)?.message).toBe('Running')
     expect(w.reconciler.getStatus(H)?.channelReader).toMatchObject({
       ready: false,
       message: WAITING,
@@ -1142,7 +1143,7 @@ describe('CommunicationChannel SecretResolved condition', () => {
     })
 
     await w.reconciler.reconcile(w.host)
-    expect(w.reconciler.getStatus(H)?.message).toBe(WAITING)
+    expect(w.reconciler.getStatus(H)?.channelReader?.message).toBe(WAITING)
     await w.reconciler.patchChannelReaderRevisionAnnotation(H)
     expect(
       warnLog.mock.calls.filter(([message]) =>

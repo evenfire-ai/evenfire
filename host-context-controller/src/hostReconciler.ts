@@ -6683,7 +6683,6 @@ export class HostReconciler {
       const prev = this.getStatus(host.name)
       this.setStatus(host.name, {
         ...prev,
-        message: waitingMessage,
         channelReader: { expected: false, ready: false, message: waitingMessage },
       })
       // Waiting for the inventory is not an error, but a Service failure in
