@@ -136,44 +136,47 @@ export const CHANNEL_LABELS: Readonly<Record<(typeof CHANNEL_ORDER)[number], str
 
 /**
  * The channel rows read the agent's approval settings for each channel type,
- * not the channels connected to it: a type with no entry still reads as on,
- * as mcp-host reads it.
+ * not the channels connected to it: a type with no entry still takes its
+ * default, as mcp-host reads it.
  */
 export const CHANNEL_SETTINGS_NOTE =
   'Settings for each channel type, whether or not this agent has that channel connected.'
-
-/** Under the policy: what a channel row's value means. */
-export const CHANNEL_APPROVAL_ROWS_NOTE = `${CHANNEL_SETTINGS_NOTE} Allowed: people in that channel can approve tool calls.`
-
-/** A channel's `enabled`: whether its users can approve. */
-export function approvalsAllowedText(enabled: boolean): string {
-  return enabled ? 'allowed' : 'blocked'
-}
 
 export function onOff(value: boolean): string {
   return value ? 'on' : 'off'
 }
 
-// ── Who can approve, or run above Manual, from a channel ─────────────────
+// ── Who can run above Manual from a channel ──────────────────────────────
 
 /**
- * The policy and the approvers decide who can approve from a channel and
- * whose channel sessions may run above Manual: a Telegram, Slack or Teams
- * session at Allow all, or an email session that stored a higher mode.
+ * The policy, and under `designated_approvers` each channel's `approvers`
+ * and `enabled`, decide whose channel sessions may run above Manual: a
+ * Telegram, Slack or Teams session at Allow all, or an email session that
+ * stored a higher mode (mcp-host approverPolicy.ts). mcp-host reads
+ * `approvers` and `enabled` under no other policy. None of them decides who
+ * answers an approval card: under every policy only the person whose message
+ * started the task can (stateMachine.ts validateApprovalDecisionBinding).
  */
-export const WHO_CAN_RAISE_TITLE = 'Who can approve, or run above Manual, from a channel'
+export const WHO_CAN_RAISE_TITLE = 'Who can run above Manual from a channel'
 export const POLICY_LABEL = 'Policy'
-/** On an inheriting agent, the row that stands for every channel's approvers. */
-export const APPROVERS_LABEL = 'Approvers'
+export const DESIGNATED_APPROVERS_LABEL = 'Listed approvers only'
 /**
- * On an inheriting agent, the row that stands for every channel's `enabled`,
- * which the channel rows show as on or off.
+ * The row that stands for every channel's `approvers`: on an inheriting
+ * agent, and under any policy but `designated_approvers`.
  */
-export const CHANNELS_ENABLED_LABEL = 'Channels that can approve'
+export const LISTED_PEOPLE_LABEL = 'Listed people'
+/** Under any policy but `designated_approvers`, which alone reads the listed people. */
+export const LISTED_PEOPLE_UNUSED_TEXT = `Used only when the policy is "${DESIGNATED_APPROVERS_LABEL}".`
+/** On an inheriting agent, the row that stands for every channel's `enabled`. */
+export const LISTED_PEOPLE_BLOCKS_LABEL = 'Blocks for listed people'
+/** Under `designated_approvers`: what the channel rows list, and for whom. */
+export const LISTED_PEOPLE_NOTE =
+  "Sessions of the people listed for a channel type may run above Manual there, unless that type is blocked for listed people. Everyone else's sessions there run at Manual."
+/** A channel's `enabled: false` under `designated_approvers`: its listed people run at Manual too. */
+export const BLOCKED_FOR_LISTED_TEXT = 'Blocked for listed people'
 export const NO_APPROVERS_TEXT = 'No approvers listed'
 /** An email approver is matched on the From address. */
 export const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
-export const DESIGNATED_APPROVERS_LABEL = 'Listed approvers only'
 
 function firstSavePolicyLabel(value: FirstSavePolicy): string {
   // Both policies have an option. Were one dropped, the raw value shows: a
@@ -183,12 +186,12 @@ function firstSavePolicyLabel(value: FirstSavePolicy): string {
 
 /**
  * The policy as an admin reads it, with the first-save dialog's labels. An
- * unknown value refuses every channel approval in mcp-host, as `cli_only` does
- * (lib/approvalEffective).
+ * unknown value runs every channel session at Manual in mcp-host, as
+ * `cli_only` does (lib/approvalEffective).
  */
 export function policyText(policy: EffectiveApproval['policy']): string {
   if (typeof policy === 'object') {
-    return `Unknown policy "${policy.unknown}": nobody can approve from a channel`
+    return `Unknown policy "${policy.unknown}": nobody (Desktop only)`
   }
   if (policy === 'designated_approvers') return DESIGNATED_APPROVERS_LABEL
   return firstSavePolicyLabel(policy === 'open' ? 'channel_users' : 'cli_only')

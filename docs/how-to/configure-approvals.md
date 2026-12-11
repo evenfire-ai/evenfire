@@ -475,12 +475,16 @@ Open the agent in Control UI and choose the **Approvals** tab, between
   (Telegram, Slack and Teams do not change modes: they run at Allow all unless
   the highest mode or that switch caps them; email may store a higher mode
   only with its switch on),
-  who can approve, or run above Manual, from a channel (the policy, whether
-  each channel's users can approve, shown as allowed or blocked, and its
-  approvers), and the per-tool overrides. The channel rows are the agent's
-  settings for each channel type, whether or not it has that channel
-  connected; a type the settings leave out reads as allowed, as mcp-host
-  reads it. Approver IDs and email addresses
+  who can run above Manual from a channel (the policy and, under **Listed
+  approvers only**, the people listed for each channel type, or **Blocked for
+  listed people** where that type stores `enabled: false`), and the per-tool
+  overrides. mcp-host reads a channel's `approvers` and `enabled` under that
+  policy only, so under any other one the page shows a single **Listed
+  people** row saying they are not used. Neither decides who answers an
+  approval card: only the person whose message started the task can, under
+  every policy. The channel rows are the
+  agent's settings for each channel type, whether or not it has that channel
+  connected. Under **Listed approvers only**, approver IDs and email addresses
   show on this page, which any admin who can open the agent can read. The
   mode, channel and approver sections are read-only. Change
   them on the Host as described in [Approval modes](#approval-modes); the

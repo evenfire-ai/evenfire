@@ -1129,32 +1129,56 @@ describe('HostApprovalsTab', () => {
       again.unmount()
     })
 
-    it('shows who can approve, or run above Manual: the policy and each channel with its approvers', async () => {
+    // #1666 pre-merge F2: mcp-host reads a channel's `approvers` and `enabled`
+    // only under designated_approvers (approverPolicy.ts approverPolicyRefusal),
+    // to decide whose sessions may run above Manual. Who answers an approval
+    // card is the session's own user under every policy.
+    it('shows who can run above Manual under "Listed approvers only": the people listed for each channel type', async () => {
       const fake = tabFake({
         defaultPolicy: 'designated_approvers',
         channels: {
           telegram: { approvers: ['123456789'] },
-          email: { enabled: false, approvers: ['ana@example.com'] },
+          slack: { enabled: false, approvers: ['U0123ABCD'] },
+          email: { approvers: ['ana@example.com'] },
         },
       })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
 
       expect(
-        screen.getByRole('heading', {
-          name: 'Who can approve, or run above Manual, from a channel',
-        })
+        screen.getByRole('heading', { name: 'Who can run above Manual from a channel' })
       ).toBeInTheDocument()
       expect(rowValue('Policy')).toBe('Listed approvers only')
       expect(rowNotes('Policy')).toEqual([
-        'Settings for each channel type, whether or not this agent has that channel connected. Allowed: people in that channel can approve tool calls.',
+        "Sessions of the people listed for a channel type may run above Manual there, unless that type is blocked for listed people. Everyone else's sessions there run at Manual.",
+        'Settings for each channel type, whether or not this agent has that channel connected.',
       ])
-      expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['allowed', ['123456789']])
-      expect([rowValue('Slack'), rowNotes('Slack')]).toEqual(['allowed', ['No approvers listed']])
-      expect([rowValue('Teams'), rowNotes('Teams')]).toEqual(['allowed', ['No approvers listed']])
+      expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['123456789', []])
+      // `enabled: false` blocks the listed people; they stay visible.
+      expect([rowValue('Slack'), rowNotes('Slack')]).toEqual([
+        'Blocked for listed people',
+        ['U0123ABCD'],
+      ])
+      expect([rowValue('Teams'), rowNotes('Teams')]).toEqual(['No approvers listed', []])
       expect([rowValue('Email'), rowNotes('Email')]).toEqual([
-        'blocked',
-        ['ana@example.com', EMAIL_APPROVER_NOTE],
+        'ana@example.com',
+        [EMAIL_APPROVER_NOTE],
+      ])
+      expect(readRow('Listed people'), 'no summary row under this policy').toBeNull()
+      tab.unmount()
+    })
+
+    it('a blocked email row lists its people without the email note: they do not count', async () => {
+      const fake = tabFake({
+        defaultPolicy: 'designated_approvers',
+        channels: { email: { enabled: false, approvers: ['ana@example.com'] } },
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+
+      expect([rowValue('Email'), rowNotes('Email')]).toEqual([
+        'Blocked for listed people',
+        ['ana@example.com'],
       ])
       tab.unmount()
     })
@@ -1163,25 +1187,39 @@ describe('HostApprovalsTab', () => {
       [undefined, 'Any channel user'],
       ['channel_users', 'Any channel user'],
       ['cli_only', 'Nobody (Desktop only)'],
-      ['someone_else', 'Unknown policy "someone_else": nobody can approve from a channel'],
-    ])('names the policy %s as "%s"', async (policy, label) => {
-      const fake = tabFake(policy === undefined ? {} : { defaultPolicy: policy })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
+      ['someone_else', 'Unknown policy "someone_else": nobody (Desktop only)'],
+    ])(
+      'names the policy %s as "%s", and shows no channel rows: listed people are not used',
+      async (policy, label) => {
+        // Stored people and a block: mcp-host reads neither under this policy.
+        const fake = tabFake({
+          ...(policy === undefined ? {} : { defaultPolicy: policy }),
+          channels: { telegram: { approvers: ['123456789'] }, slack: { enabled: false } },
+        })
+        const tab = renderApprovalsTab({ fake, host: 'foo' })
+        await approvalSettingsDriver()
 
-      expect(rowValue('Policy')).toBe(label)
-      tab.unmount()
-    })
+        expect(rowValue('Policy')).toBe(label)
+        expect(rowNotes('Policy')).toEqual([])
+        expect(rowValue('Listed people')).toBe(
+          'Used only when the policy is "Listed approvers only".'
+        )
+        for (const channel of ['Telegram', 'Slack', 'Teams', 'Email']) {
+          expect(readRow(channel), channel).toBeNull()
+        }
+        tab.unmount()
+      }
+    )
 
-    it('shows the cluster default for the policy, approvers and channels on or off of an agent without its own settings', async () => {
+    it('shows the cluster default for the policy, the listed people and their blocks of an agent without its own settings', async () => {
       const fake = tabFake(undefined)
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
 
       // Spec §6.6: policy, approvers and `enabled`, each named (review R45(9b)).
       expect(rowValue('Policy')).toBe(CLUSTER_DEFAULT)
-      expect(rowValue('Approvers')).toBe(CLUSTER_DEFAULT)
-      expect(rowValue('Channels that can approve')).toBe(CLUSTER_DEFAULT)
+      expect(rowValue('Listed people')).toBe(CLUSTER_DEFAULT)
+      expect(rowValue('Blocks for listed people')).toBe(CLUSTER_DEFAULT)
       expect(readRow('Telegram'), 'no channel rows of its own').toBeNull()
       tab.unmount()
     })

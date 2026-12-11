@@ -192,7 +192,7 @@ const NATIVE: Readonly<Record<Agent, readonly string[]>> = {
 }
 /** A custom row only an external writer sets. */
 const PROBE: Readonly<Record<Agent, string>> = { alpha: 'alpha_probe', beta: 'beta_probe' }
-/** Telegram approvers, shown in the read view. */
+/** Telegram approvers, which the read view shows under "Listed approvers only". */
 const APPROVERS: Readonly<Record<Agent, readonly string[]>> = {
   alpha: ['alpha-7001', 'alpha-7002'],
   beta: ['beta-8001', 'beta-8002'],
