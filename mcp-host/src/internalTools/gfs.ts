@@ -1191,6 +1191,10 @@ export function buildGfsWriteTools(
  * Upload a caller workspace file to GFS: create a file, or replace one under
  * If-Match. Both declare the file they read, so the Host's file_read rules
  * and a `file_read` approval override apply to it as they do to file_read.
+ * Each also inherits a `true` approval override on the inline tool whose
+ * effect it has, so forcing a card on clerum__gfs_write (or
+ * clerum__gfs_create_file) can't be bypassed by writing the file in the
+ * workspace first and publishing it from there.
  */
 function buildGfsUploadTools(
   client: GfscWriteClient,
@@ -1201,7 +1205,6 @@ function buildGfsUploadTools(
   const linkReplace = webLinksFor(GFS_WRITE_FROM_WORKSPACE_TOOL, webLinkBase)
   const fileReads = (params: Record<string, unknown>) =>
     typeof params.path === 'string' ? { paths: [params.path] } : undefined
-  const approvalAlso = () => ['file_read']
   // Reads the file, sends it with `send`, and reports what was sent.
   const upload = async (
     args: Record<string, unknown>,
@@ -1247,7 +1250,7 @@ function buildGfsUploadTools(
         },
       },
       fileReads,
-      approvalAlso,
+      approvalAlso: () => ['file_read', 'clerum__gfs_create_file'],
       execute: (args, _outputDir, context) =>
         upload(args, linkCreate, contentBase64 =>
           client.createFileFromBytes(
@@ -1279,7 +1282,7 @@ function buildGfsUploadTools(
         },
       },
       fileReads,
-      approvalAlso,
+      approvalAlso: () => ['file_read', 'clerum__gfs_write'],
       execute: async (args, _outputDir, context): Promise<InternalToolResult> => {
         if (!isValidIfMatch(args.ifMatch)) {
           return invalidArgs(

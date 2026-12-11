@@ -14,6 +14,8 @@ import type { IncomingMessage } from '../../../server'
 import { resolveCallerRootBinding } from '../../../workspace/callerRootBinding'
 import { ScopedWorkspaceProvider } from '../../../workspace/scopedWorkspace'
 import { deriveUserKeyFromSource } from '../../../workspace/userKey'
+import { decideApproval } from '../../approval/decideApproval'
+import { nativeApprovalCause } from '../../approval/nativeApprovalCause'
 import type { ApprovalConfig } from '../../extensions/approvalTypes'
 import { UnifiedApprovalGateController } from '../../extensions/mcpApprovalGateController'
 import { type GuardrailRule, buildToolLaneGuardrail } from '../../guardrails'
@@ -281,12 +283,23 @@ describe('the upload reads from the root file_write writes to', () => {
 
 describe("the upload follows file_read's approval override and guardrail rules", () => {
   const params = { drive: 'main', path: 'secrets/key.txt', parentResourceId: FOLDER_RID, name: 'k' }
+  const replaceParams = {
+    drive: 'main',
+    path: 'secrets/key.txt',
+    resourceId: FOLDER_RID,
+    ifMatch: 1,
+  }
 
-  function gateCause(registry: ToolRegistry, tools: Record<string, boolean> | undefined) {
+  function gateCause(
+    registry: ToolRegistry,
+    tools: Record<string, boolean> | undefined,
+    toolName: string = GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+    args: Record<string, unknown> = params
+  ) {
     const approvalConfig = tools ? ({ tools } as unknown as ApprovalConfig) : undefined
     const result = new UnifiedApprovalGateController(registry, approvalConfig, registry).beforeTool(
-      GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
-      params
+      toolName,
+      args
     )
     return result === 'proceed' ? 'none' : (result as unknown as { cause: string }).cause
   }
@@ -295,6 +308,48 @@ describe("the upload follows file_read's approval override and guardrail rules",
     const { registry } = registryFor({ sourceMessage: channelMessage('u1') })
     expect(gateCause(registry, undefined)).toBe('none')
     expect(gateCause(registry, { file_read: true })).toBe('admin_forced')
+    expect(
+      gateCause(registry, { file_read: true }, GFS_WRITE_FROM_WORKSPACE_TOOL, replaceParams)
+    ).toBe('admin_forced')
+  })
+
+  it('an override forcing a card on the inline tool forces one on its upload', () => {
+    const { registry } = registryFor({ sourceMessage: channelMessage('u1') })
+    const replace = (tools: Record<string, boolean>) =>
+      gateCause(registry, tools, GFS_WRITE_FROM_WORKSPACE_TOOL, replaceParams)
+    expect(gateCause(registry, { clerum__gfs_write: true }, 'clerum__gfs_write', {})).toBe(
+      'admin_forced'
+    )
+    expect(replace({ clerum__gfs_write: true })).toBe('admin_forced')
+    expect(gateCause(registry, { clerum__gfs_create_file: true })).toBe('admin_forced')
+    // Each upload inherits only the inline tool whose effect it has, and only `true`.
+    expect(replace({ clerum__gfs_create_file: true })).toBe('none')
+    expect(gateCause(registry, { clerum__gfs_write: true })).toBe('none')
+    expect(replace({ clerum__gfs_write: false })).toBe('none')
+  })
+
+  it("grants keep their names: the upload's own grant runs it, the inline tool's does not", () => {
+    const { registry } = registryFor({ sourceMessage: channelMessage('u1') })
+    const tool = registry.get(GFS_WRITE_FROM_WORKSPACE_TOOL)
+    const cause = nativeApprovalCause(tool, GFS_WRITE_FROM_WORKSPACE_TOOL, replaceParams, {
+      clerum__gfs_write: true,
+    })
+    const decide = (always: string[]) =>
+      decideApproval({
+        mode: 'manual',
+        channelType: 'slack',
+        toolName: GFS_WRITE_FROM_WORKSPACE_TOOL,
+        cause,
+        statelessCronSchedule: false,
+        grants: {
+          task: new Set<string>(),
+          always: new Set(always),
+          autoShell: { wholeTool: false, commands: new Set<string>() },
+        },
+        classifierAvailable: false,
+      })
+    expect(decide([GFS_WRITE_FROM_WORKSPACE_TOOL]).kind).toBe('run')
+    expect(decide(['clerum__gfs_write'])).toMatchObject({ kind: 'card', scope: 'as_produced' })
   })
 
   it('a file_read deny rule over the path denies the upload', async () => {
