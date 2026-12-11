@@ -78,7 +78,8 @@ async function handle(
   if (isWorkflowApprovalReaderRoute(req.url || '')) {
     // The reader needs the whole body before it can authenticate the sender, so one
     // address may only have a bounded number of requests there at once. The slot is
-    // held until the reader is done, also when the sender has already left.
+    // held until the forward ends. When the sender leaves after sending the body, that
+    // is when the reader answers.
     const slot = readerConcurrency.acquire(address)
     if (!slot.acquired) {
       if (slot.firstRefusal) log({ msg: 'concurrency_limited: path=reader' })
