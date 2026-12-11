@@ -44,12 +44,13 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  * `getHostStatus`, and each answer is computed from the host state when the
  * scheduler releases it, so a host that comes up between a request and its
  * answer is seen. After boot it also owns the reads the shell harness serves
- * (`getIndex`, the local `loadMessages`, `setLastActive` and `listSessions`,
- * through `scheduleShellReads`), so a wake answer can land before the
- * opening's local page, and a gesture while another agent's index or a local
- * page is still on its way. `getIndex` and `listSessions` are the harness's
- * fixed answers; `loadMessages` and `setLastActive` hit the bridge's real chat
- * store when issued, and only their delivery waits for the scheduler, so a
+ * (`getIndex`, the local `loadMessages`, `setLastActive` and
+ * `catalog.listSessions`, through `scheduleShellReads`), so a wake answer can
+ * land before the opening's local page, and a gesture while another agent's
+ * index or a local page is still on its way. `getIndex` is the harness's fixed
+ * answer and `catalog.listSessions` is served by the harness's catalog server
+ * from the harness's chat rows; `loadMessages` and `setLastActive` hit the
+ * bridge's real chat store when issued, and only their delivery waits for the scheduler, so a
  * rest also waits for every chat store call in flight (on a slow disk the
  * scheduler would otherwise hold an answer that is not there yet). The renderer's timers (retries while a host wakes, the re-emission,
  * the deadline and its probe) run on fake timers that only the commands move.
@@ -86,9 +87,10 @@ import type { AppRecorder } from './__fixtures__/appViewModelRecorder'
  *
  * Left to scenario tests: access holds and their release, auth or team
  * changes, sends and activity events as proofs of life, the one availability
- * wake per opening, main's HTTP cache, and the session catalog. Here
- * `listSessions` serves the harness's fixed sessions in the scheduler's order
- * and is neither a wake nor a proof of life.
+ * wake per opening, and main's HTTP cache. The session catalog enters only
+ * through two fixed paths below (a late page within the lag grace, a focus
+ * head past it); in the random runs `catalog.listSessions` answers in the
+ * scheduler's order and is neither a wake nor a proof of life.
  *
  * Runs: WAKE_MODEL_RUNS (default 60) × up to 16 commands, plus fixed paths.
  */
@@ -757,6 +759,9 @@ const releaseCatalog = command(
   }
 )
 
+/** Slack past the lag grace, so a local event a few seconds late still falls outside it. */
+const PAST_LAG_GRACE_MS = CATALOG_LAG_GRACE_MS + 10_000
+
 /**
  * The window regains focus once the opening has been quiet for longer than the
  * catalog's lag grace, so the head that `focus` asks for is issued past it and
@@ -767,7 +772,7 @@ const focusPastLagGrace = command(
   () => true,
   async (_m, real) => {
     await releaseAll(real)
-    await advance(real, CATALOG_LAG_GRACE_MS + 1_000)
+    await advance(real, PAST_LAG_GRACE_MS)
     await releaseAll(real)
     const heads = real.bridge.catalog.listSessions.mock.calls.length
     act(() => {
@@ -780,6 +785,15 @@ const focusPastLagGrace = command(
       'focus asked the catalog for no head'
     ).toBeGreaterThan(heads)
     await releaseAll(real)
+    // The page must have been applied, not dropped by the lag grace: its idle
+    // row clears the chat's `offline`, so no "Offline" indicator is left. With
+    // the wake banner up the indicator is hidden anyway; without it, a dropped
+    // page would leave the indicator (and its Retry) on screen and the final
+    // rest would pass without testing the page.
+    expect(
+      composerDock()?.querySelector('.agent-chat-sync-indicator--offline') ?? null,
+      formatTimeline(recorder, 'the focus head was dropped: the chat is still offline')
+    ).toBeNull()
   }
 )
 
