@@ -119,6 +119,7 @@ run_t0() {
   # origin/dev (see t2_run_outside_lease); T0 receives it as T0_ORIGIN_DEV.
   T2_MCP_UNIT_RECEIPT="$(mktemp "$T2_TMP_ROOT/evenfire-t0-units.XXXXXX")"
   t2_run_outside_lease T0_PROJECT_DIR="$T2_PROJECT_DIR" T0_ORIGIN_DEV="$T2_ORIGIN_DEV" T0_HEAD="$T2_HEAD" \
+    MINIKUBE_PROFILE="$T2_PROFILE" CONTROL_API_REAL_PG_CONTEXT="$T2_CONTEXT" \
     T0_RECORD_MCP_UNITS=true bash "$T2_PROJECT_DIR/scripts/minikube/t0.sh" 3>"$T2_MCP_UNIT_RECEIPT"
   if [ -n "$T2_T0_COMMAND" ]; then
     t2_run_outside_lease bash -c "$T2_T0_COMMAND"
