@@ -262,6 +262,9 @@ function isLengthFinishReason(reason: unknown): boolean {
   return reason === FinishReason.Length
 }
 
+const TRUNCATED_TOOL_CALLS_HEADER =
+  "[SYSTEM] output_truncated — the previous response was cut off at the model's output limit; none of its tool calls ran."
+
 /**
  * A step's messages carry no tool-call ids, so the per-call outcome of a
  * truncated response travels as one user message that names each call.
@@ -271,11 +274,15 @@ function truncatedToolCallsPrompt(
   texts: string[]
 ): string {
   const lines = calls.map((call, index) => `- ${call.name}: ${texts[index]}`)
-  return [
-    "[SYSTEM] output_truncated — the previous response was cut off at the model's output limit; none of its tool calls ran.",
-    ...lines,
-  ].join('\n')
+  return [TRUNCATED_TOOL_CALLS_HEADER, ...lines].join('\n')
 }
+
+// The next iteration goes without tools, so asking to re-issue the cut call
+// in parts would contradict it; the step's answer is its result.
+const TRUNCATED_BEFORE_FINAL_ANSWER_PROMPT = [
+  TRUNCATED_TOOL_CALLS_HEADER,
+  'No more tool calls are available in this step: answer with the results you already have.',
+].join('\n')
 
 function hasSuccessfulArtifact(toolsCalled: ToolCallRecord[]): boolean {
   return toolsCalled.some(record => {
@@ -1337,14 +1344,19 @@ export class WorkflowService {
               consecutive: consecutiveTruncations,
               thisTurn: truncationsThisStep,
             })
-            // On the last iteration there is no next response to recover in,
-            // and when the next iteration withholds tools to force a final text
-            // answer (the shouldForceFinalText rule one iteration ahead) the
-            // re-issued call could never be made.
+            // On the last iteration there is no next response to recover in.
+            // When the next iteration withholds tools to force a final text
+            // answer (the shouldForceFinalText rule one iteration ahead), the
+            // cut call can never be re-issued: a step that has called no tool
+            // yet has nothing to answer with and ends here, while a step that
+            // already did gets that final answer, which is its result.
             const lastIteration = i >= MAX_ITERATIONS - 1
             const nextWithholdsTools =
-              MAX_ITERATIONS - (i + 1) <= 1 && (!requiresToolCall || toolsCalled.length > 0)
-            const terminal = budgetSpent || lastIteration || nextWithholdsTools
+              !lastIteration &&
+              MAX_ITERATIONS - (i + 1) <= 1 &&
+              (!requiresToolCall || toolsCalled.length > 0)
+            const nothingToAnswerWith = nextWithholdsTools && toolsCalled.length === 0
+            const terminal = budgetSpent || lastIteration || nothingToAnswerWith
             const served = this.currentServedPair()
             logToolCallsTruncated({
               component: LOG_COMPONENT,
@@ -1364,7 +1376,7 @@ export class WorkflowService {
                 finalOutput = artifactSourceOfTruthOutput(toolsCalled)
                 break
               }
-              if (budgetSpent || nextWithholdsTools) {
+              if (budgetSpent || nothingToAnswerWith) {
                 providerOutputLengthExceeded = true
                 break
               }
@@ -1385,10 +1397,15 @@ export class WorkflowService {
               break
             }
             const offered = new Set(toolDefs.map(def => def.name))
-            const texts = truncatedToolCallMessages(response.tool_calls, {
-              isAvailable: name => offered.has(name),
-              outputTokens: truncationOutputTokens(response.usage, response.usage_reported),
-            })
+            const prompt = nextWithholdsTools
+              ? TRUNCATED_BEFORE_FINAL_ANSWER_PROMPT
+              : truncatedToolCallsPrompt(
+                  response.tool_calls,
+                  truncatedToolCallMessages(response.tool_calls, {
+                    isAvailable: name => offered.has(name),
+                    outputTokens: truncationOutputTokens(response.usage, response.usage_reported),
+                  })
+                )
             // An assistant/user pair, like every other path here: Bedrock
             // Converse rejects two consecutive user messages.
             messages.push({
@@ -1397,10 +1414,7 @@ export class WorkflowService {
                 .map(call => `Tool call: ${call.name} (truncated, not executed)`)
                 .join('\n'),
             })
-            messages.push({
-              role: 'user',
-              content: truncatedToolCallsPrompt(response.tool_calls, texts),
-            })
+            messages.push({ role: 'user', content: prompt })
             continue
           }
           consecutiveTruncations = 0

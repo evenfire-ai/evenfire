@@ -193,6 +193,10 @@ describe('a turn ended by repeated output-limit cuts', () => {
       retryable: false,
       provider: 'claude',
     })
+    // The generator call ran before the cuts, so the message must not deny it.
+    expect(error.message).toBe(
+      'Model output was cut at its output limit while emitting tool calls 2 time(s) this turn; the tool calls in the cut responses were not executed'
+    )
     expect(attachments).toEqual([
       expect.objectContaining({ sourceTool: 'clerum__generate_markdown', filename: 'part-1.md' }),
     ])

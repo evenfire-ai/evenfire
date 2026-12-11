@@ -727,6 +727,56 @@ describe('POST /execute — tool calls cut at the output limit', () => {
     expect(outcome.error).toContain('provider_output_length_exceeded')
   })
 
+  const FINAL_ANSWER_NOTE =
+    'No more tool calls are available in this step: answer with the results you already have.'
+
+  async function cutBeforeFinalAnswer(toolChoice?: 'required') {
+    const llm = mockLlmProvider([saneCall(), cutCall(), { content: 'final summary' }])
+    const client = mockMcpClient([{ name: 'write' }])
+    const svc = createConfiguredService(llm, new Map([['srv', client]]))
+    const outcome = await svc.executeStep({
+      stepId: 'research',
+      instruction: 'research and summarize',
+      mcpServers: [{ name: 'srv', url: 'http://srv' }],
+      maxIterations: 3,
+      ...(toolChoice ? { toolChoice } : {}),
+    })
+    return { llm, client, outcome }
+  }
+
+  it('gives a step that already called a tool its final answer after a cut on the iteration before', async () => {
+    const { llm, client, outcome } = await cutBeforeFinalAnswer()
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(3)
+    expect(client.callTool).toHaveBeenCalledTimes(1)
+    const finalCall = (llm.completeSingleTurnWithTools as ReturnType<typeof vi.fn>).mock.calls[2]
+    expect(finalCall[1]).toEqual([])
+    const note = sentMessages(llm, 2).at(-1)!
+    expect(note.role).toBe('user')
+    expect(note.content).toContain('[SYSTEM] output_truncated')
+    expect(note.content).toContain(FINAL_ANSWER_NOTE)
+    expect(outcome.status).toBe('completed')
+    expect(outcome.output).toBe('final summary')
+  })
+
+  it('does not ask a step about to give its final answer to re-issue the cut call', async () => {
+    const { llm } = await cutBeforeFinalAnswer()
+
+    const note = sentMessages(llm, 2).at(-1)!
+    expect(note.content).toContain(FINAL_ANSWER_NOTE)
+    expect(note.content).not.toContain('Issue exactly one tool call per response.')
+    expect(note.content).not.toContain('Retry with smaller arguments.')
+  })
+
+  it('gives a required step that already called a tool its final answer after a late cut', async () => {
+    const { llm, client, outcome } = await cutBeforeFinalAnswer('required')
+
+    expect(llm.completeSingleTurnWithTools).toHaveBeenCalledTimes(3)
+    expect(client.callTool).toHaveBeenCalledTimes(1)
+    expect(outcome.status).toBe('completed')
+    expect(outcome.output).toBe('final summary')
+  })
+
   it('lets a required step that has not called a tool recover a cut on the iteration before its last', async () => {
     const { llm, client, outcome } = await requiredStep(
       [cutCall(), saneCall(), { content: 'unreachable' }],
