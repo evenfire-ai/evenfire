@@ -3,6 +3,7 @@ import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import fc from 'fast-check'
 import type { AsyncCommand, Scheduler } from 'fast-check'
+import { CATALOG_HEAD_COOLDOWN_MS } from '@constants/sessionCatalog'
 import { serverSessionMessages } from '@hooks/domain/__tests__/__fixtures__/catalogFixtures'
 import {
   ipcHostWaking,
@@ -394,15 +395,16 @@ function noteGesture(real: Real) {
 }
 
 /**
- * Lets a fixed path hold catalog pages (`listSessions`) back, so one lands
- * after the opening it raced has settled, as a slow catalog would.
+ * Lets a fixed path hold session catalog pages (`catalog.listSessions`, the
+ * read behind the chat list) back, so one lands after the opening it raced has
+ * settled, as a slow catalog would.
  */
 function holdableCatalog(real: Real) {
-  const { rpc } = real.bridge
-  const served = rpc.listSessions.getMockImplementation() as (
+  const { catalog } = real.bridge
+  const served = catalog.listSessions.getMockImplementation() as (
     ...args: unknown[]
   ) => Promise<unknown>
-  rpc.listSessions.mockImplementation((...args: unknown[]) =>
+  catalog.listSessions.mockImplementation((...args: unknown[]) =>
     real.catalog.held
       ? new Promise<void>(resolve => real.catalog.waiting.push(resolve)).then(() => served(...args))
       : served(...args)
@@ -918,17 +920,20 @@ describe('host wake — reference model', () => {
   // fails while the wake answers `active`, so only the availability wake that
   // the failed read asks for can put the host in `waking` and lead to the
   // "could not wake" banner with Retry. The opening first writes `offline`,
-  // but the catalog page of the agent switch, held back here until the
-  // opening settled, carries an idle snapshot that clears it; without that
-  // wake the chat is left with neither text nor Retry.
+  // and the catalog page of the agent switch is held back here until the
+  // opening settled. Its idle row cannot clear that `offline`: the session
+  // state machine drops a catalog page issued within the lag grace of a local
+  // event, and the opening's `offline` is one. So this path no longer tells
+  // whether the availability wake ran; it still checks that a late page
+  // leaves Retry on screen.
   it('a late catalog page does not leave an asleep host without Retry', async () => {
     await fc.assert(
       fc.asyncProperty(fc.scheduler(), async scheduler => {
         await runCommands(scheduler, { [A]: true, [B]: false } as Record<Agent, boolean>, [
           setMode(A, 'cr-active'),
           openChat(2, 'rest'),
-          // Past the renderer's 5 s catalog cache, so the switch asks again.
-          advanceClock(15_000),
+          // Past the catalog head's cooldown, so the switch asks again.
+          advanceClock(CATALOG_HEAD_COOLDOWN_MS + 15_000),
           holdCatalog,
           openChat(0, 'rest'),
           releaseCatalog,
