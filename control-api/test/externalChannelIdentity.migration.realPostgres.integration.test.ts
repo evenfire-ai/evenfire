@@ -79,9 +79,9 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
   }
 
   // A database whose schema is exactly the one 0160 leaves: initDb runs every
-  // registered migration, with the bodies of 0163 and of 0164 (which alters
-  // the table 0163 creates) replaced by nothing, and both receipts are then
-  // removed so the next initDb applies the real 0163 and 0164.
+  // registered migration, with the bodies of 0163 and 0164 replaced by
+  // nothing, and both receipts are then removed so the next initDb applies the
+  // real 0163 and 0164.
   async function databaseAt0160(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
     const skipped = [migration0161(), migration0164()]
@@ -265,7 +265,7 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
     expect(await identities(pool)).toEqual([])
   }, 120_000)
 
-  it('0164 adds the nullable claimed medium and channel columns and the channel_deleted reason', async () => {
+  it('0164 adds the nullable claimed medium and channel columns and leaves the reason CHECK of 0163', async () => {
     const pool = await createDatabase('mig0164_fresh')
     await runInitDb(pool)
 
@@ -316,17 +316,17 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
       `INSERT INTO external_channel_identities(
          user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
          disabled_reason
-       ) VALUES ($1, 'slack', 'T0164', 'U0164', 'code', now(), 'channel_deleted')
+       ) VALUES ($1, 'slack', 'T0164', 'U0164', 'code', now(), 'retire')
        RETURNING disabled_reason`,
       [userId]
     )
-    expect(inserted.rows).toEqual([{ disabled_reason: 'channel_deleted' }])
+    expect(inserted.rows).toEqual([{ disabled_reason: 'retire' }])
     await expect(
       pool.query(
         `INSERT INTO external_channel_identities(
            user_id, medium, provider_scope_id, provider_account_id, origin, disabled_at,
            disabled_reason
-         ) VALUES ($1, 'slack', 'T0164', 'U0164B', 'code', now(), 'bogus')`,
+         ) VALUES ($1, 'slack', 'T0164', 'U0164B', 'code', now(), 'channel_deleted')`,
         [userId]
       )
     ).rejects.toMatchObject({

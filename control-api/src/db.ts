@@ -7041,9 +7041,8 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     lockRetries: 2,
   },
   {
-    // Its two ALTER TABLE statements need exclusive locks on notification_deliveries,
-    // which every channel claim poll reads and updates, and on
-    // external_channel_identities, which every Slack resolve reads.
+    // Its ALTER TABLE needs an exclusive lock on notification_deliveries, which
+    // every channel claim poll reads and updates.
     version: DELIVERY_CLAIMED_MEDIUM_MIGRATION,
     apply: applyDeliveryClaimedMedium,
     lockRetries: 2,

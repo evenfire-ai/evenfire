@@ -872,7 +872,7 @@ describe('D34 PR1 migration runner', () => {
     }
   })
 
-  it('registers lock retries only on the migrations that take a lock on users, team_members, user_notification_preferences, notification_deliveries or external_channel_identities', async () => {
+  it('registers lock retries only on the migrations that take a lock on users, team_members, user_notification_preferences or notification_deliveries', async () => {
     const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
     const withRetries = CONTROL_API_MIGRATIONS.filter(
       migration => (migration as { lockRetries?: number }).lockRetries !== undefined
@@ -891,10 +891,8 @@ describe('D34 PR1 migration runner', () => {
       ['0162_notification_preferred_medium_allows_teams', 2],
       // 0163 builds users_lower_email_idx, which needs a lock on users.
       ['0163_external_channel_identities', 2],
-      // 0164's ALTER TABLE statements need exclusive locks on
-      // notification_deliveries, which every channel claim poll reads and
-      // updates, and on external_channel_identities, which every Slack resolve
-      // reads.
+      // 0164's ALTER TABLE needs an exclusive lock on notification_deliveries,
+      // which every channel claim poll reads and updates.
       ['0164_delivery_claimed_medium', 2],
     ])
   })
