@@ -37,8 +37,8 @@ export function communicationChannelCredentialsSecretRefError(
     `CommunicationChannel "${ccName}" must reference the credentials Secret "${ownName}": ` +
     `"spec.credentialsSecretRef" ${detail}. The channel reader is granted access to no other ` +
     'Secret. Set "spec.credentialsSecretRef" to ' +
-    `{"name":"${ownName}"} with a PUT of the channel, or omit it on create and supply a ` +
-    '"credentials" envelope.'
+    `{"name":"${ownName}"} with a PUT of the channel, after creating that Secret with the ` +
+    'provider credentials of the channel, or omit it on create and supply a "credentials" envelope.'
   )
 }
 

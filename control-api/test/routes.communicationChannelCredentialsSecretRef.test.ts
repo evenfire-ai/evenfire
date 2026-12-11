@@ -183,6 +183,11 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
     expect(res.body.error).toContain(
       'The channel reader is granted access to no other Secret. Set "spec.credentialsSecretRef" to '
     )
+    // A PUT that points the channel at a Secret that does not exist is accepted
+    // and leaves the channel without credentials, so the Secret goes first.
+    expect(res.body.error).toContain(
+      'with a PUT of the channel, after creating that Secret with the provider credentials of the channel'
+    )
   })
 
   it('POST with a foreign ref and an envelope', async () => {
