@@ -19,6 +19,7 @@ import * as sessionDeniedTools from './018-session-denied-tools'
 import * as sessionsApprovalMode from './019-sessions-approval-mode'
 import * as conversationAttachments from './020-conversation-attachments'
 import * as clearCancelledEndStamps from './021-clear-cancelled-end-stamps'
+import * as sessionCatalogOutbox from './022-session-catalog-outbox'
 
 /**
  * Ordered list of migrations. New migrations append; never reorder or rename.
@@ -51,4 +52,5 @@ export const migrations: Array<{
   sessionsApprovalMode,
   conversationAttachments,
   clearCancelledEndStamps,
+  sessionCatalogOutbox,
 ]

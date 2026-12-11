@@ -9,6 +9,10 @@ import type { Database } from 'better-sqlite3'
 import { PreparedStatements, prepareStatements } from '../statements'
 import { withBusyRetry } from './busyRetry'
 import type {
+  CatalogMetaSnapshot,
+  CatalogOutboxBatch,
+  CatalogRebuildBegin,
+  CatalogSnapshotPage,
   ChannelAttachmentInventoryRow,
   EndObsoleteApprovalSessionResult,
   InsertChannelAttachmentResult,
@@ -53,6 +57,96 @@ function updateSessionSummaryAfterInsert(
         ? 1
         : 0,
   })
+}
+
+/**
+ * Session catalog emission. Called at the end of every transaction that changes
+ * list metadata, inside it. A session outside the catalog (not `rpc`, no owner
+ * or chat) writes no row and consumes no version.
+ */
+function enqueueCatalogUpsert(statements: PreparedStatements, sessionId: string): void {
+  if (statements.catalogUpsert.run({ id: sessionId }).changes === 1) {
+    statements.catalogBumpVersion.run()
+  }
+}
+
+function enqueueCatalogUpserts(statements: PreparedStatements, sessionIds: Iterable<string>): void {
+  for (const sessionId of new Set(sessionIds)) enqueueCatalogUpsert(statements, sessionId)
+}
+
+/** Columns of a deleted `sessions` row, as returned by the sweeps' `RETURNING`. */
+interface DeletedSessionRow {
+  id: string
+  channel_type: string | null
+  channel_id: string | null
+  user_id: string | null
+  thread_id: string | null
+  session_key: string
+  started_at: number
+  last_activity_at: number | null
+  state: string
+}
+
+function enqueueCatalogDelete(statements: PreparedStatements, row: DeletedSessionRow): void {
+  if (statements.catalogDelete.run(row).changes === 1) {
+    statements.catalogBumpVersion.run()
+  }
+}
+
+interface CatalogMetaRow {
+  db_id: string
+  epoch_seq: number
+  next_version: number
+  pending: number
+  quarantined: number
+}
+
+/** The host epoch admits at most 15 digits of seq (`HOST_EPOCH_PATTERN` of the catalog contract). */
+export const MAX_CATALOG_EPOCH_SEQ = 999_999_999_999_999
+const CATALOG_BATCH_MAX_LIMIT = 100
+const CATALOG_SNAPSHOT_MAX_LIMIT = 200
+
+function readCatalogMeta(statements: PreparedStatements): CatalogMetaRow {
+  const row = statements.catalogMetaRead.get() as CatalogMetaRow | undefined
+  // Migration 022-session-catalog-outbox always inserts the row; its absence is
+  // a corrupt state.db.
+  if (!row) throw new Error('catalog_meta row is missing')
+  return row
+}
+
+function hostEpochOf(meta: Pick<CatalogMetaRow, 'db_id' | 'epoch_seq'>): string {
+  return `${meta.db_id}.${meta.epoch_seq}`
+}
+
+function invalidArgument(message: string): Error {
+  const err: Error & { code?: string } = new Error(message)
+  err.code = 'INVALID_ARGUMENT'
+  return err
+}
+
+function requireLimit(op: string, value: unknown, max: number): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1 || (value as number) > max) {
+    throw invalidArgument(`${op}: limit must be an integer between 1 and ${max}`)
+  }
+  return value as number
+}
+
+function requireMinSeq(op: string, value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 1) {
+    throw invalidArgument(`${op}: minSeq must be a positive integer`)
+  }
+  return value as number
+}
+
+/**
+ * Writes the new seq, or throws without writing when it would not fit the
+ * epoch format: control-api would reject every batch as an invalid envelope.
+ */
+function setCatalogEpochSeq(statements: PreparedStatements, op: string, seq: number): void {
+  if (seq > MAX_CATALOG_EPOCH_SEQ) {
+    throw invalidArgument(`${op}: epoch seq ${seq} exceeds ${MAX_CATALOG_EPOCH_SEQ}`)
+  }
+  statements.catalogSetEpochSeq.run({ epoch_seq: seq })
 }
 
 /**
@@ -138,6 +232,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             approval_mode: row.approval_mode ?? 'manual',
             linked_user_id: row.linked_user_id ?? null,
           })
+          enqueueCatalogUpsert(s, row.id)
         })
         tx.immediate(op.payload)
         return { ok: true }
@@ -170,6 +265,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           if (op.deletePendingRequestId !== undefined) {
             s.deletePendingApproval.run(op.deletePendingRequestId)
           }
+          enqueueCatalogUpsert(s, op.sessionId)
         })
         tx.immediate()
         return { ok: true }
@@ -249,6 +345,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
                 clear_active_trace_context: 1,
               })
               s.clearSessionActiveTask.run({ id: sess.id })
+              enqueueCatalogUpsert(s, sess.id)
               out.push({
                 sessionId: sess.id,
                 sessionKey: sess.session_key,
@@ -307,7 +404,21 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             // the session idle but a transient SQLite failure left the delete
             // behind). Prune those rows in the same transaction as the session
             // reconciliation so PHASE 2 can only observe a coherent pair.
-            s.deleteUnrehydratablePendingApprovals.run()
+            // Hardening: today a prune never changes a catalog projection. It only
+            // removes rows of another task, which pendingConnect ignores, and a
+            // session left with no row at all is reaped below in this same
+            // transaction. The re-emission keeps the catalog right if the
+            // projection ever reads those rows; it costs one version per session.
+            const pruned = s.deleteUnrehydratablePendingApprovals.all() as Array<{
+              session_id: string
+              session_state: string | null
+            }>
+            enqueueCatalogUpserts(
+              s,
+              pruned
+                .filter(row => row.session_state === 'awaiting_approval')
+                .map(row => row.session_id)
+            )
             const sessions = (
               includeLive
                 ? s.selectAwaitingApprovalSessions.all({ limit: chunkSize })
@@ -373,6 +484,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
                 clear_active_trace_context: 1,
               })
               s.clearSessionActiveTask.run({ id: sess.id })
+              enqueueCatalogUpsert(s, sess.id)
               out.push({
                 sessionId: sess.id,
                 sessionKey: sess.session_key,
@@ -407,6 +519,8 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             cache_write_tokens_delta: op.counters.cacheWriteTokensDelta ?? 0,
             cache_reported: op.counters.cacheReported ? 1 : 0,
           })
+          // Token-only updates (persistSessionUsage) leave the catalog fields alone.
+          if ((op.counters.messageCountDelta ?? 0) !== 0) enqueueCatalogUpsert(s, op.sessionId)
         })
         tx.immediate()
         return { ok: true }
@@ -516,6 +630,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
       return withBusyRetry(() => {
         const tx = db.transaction(() => {
           s.updateSessionTitle.run({ id: op.sessionId, title: op.title })
+          enqueueCatalogUpsert(s, op.sessionId)
         })
         tx.immediate()
         return { ok: true }
@@ -557,6 +672,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             cache_write_tokens_delta: 0,
             cache_reported: 0,
           })
+          enqueueCatalogUpsert(s, op.payload.session_id)
         })
         tx.immediate()
         return { ok: true }
@@ -618,6 +734,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           if (op.title !== undefined) {
             s.setSessionTitleIfAbsent.run({ id: op.sessionId, title: op.title })
           }
+          enqueueCatalogUpsert(s, op.sessionId)
         })
         tx.immediate()
         return { ok: true }
@@ -650,6 +767,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
             })
           }
           s.recomputeSessionMessageSummary.run({ id: op.sessionId })
+          enqueueCatalogUpsert(s, op.sessionId)
         })
         tx.immediate()
         return { ok: true, count: op.messages.length }
@@ -689,6 +807,7 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
               'awaiting_approval',
               row.session_id
             )
+          enqueueCatalogUpsert(s, row.session_id)
         })
         tx.immediate(op.payload)
         return { ok: true }
@@ -697,7 +816,12 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
     case 'delete_pending_approval':
       return withBusyRetry(() => {
         const tx = db.transaction(() => {
+          // Read before the DELETE: afterwards nothing ties the request to its session.
+          const pending = s.selectPendingApprovalSessionId.get(op.requestId) as
+            | { session_id: string }
+            | undefined
           s.deletePendingApproval.run(op.requestId)
+          if (pending) enqueueCatalogUpsert(s, pending.session_id)
         })
         tx.immediate()
         return { ok: true }
@@ -880,11 +1004,22 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
     case 'sweep_expired':
       return withBusyRetry(() => {
         const tx = db.transaction(() => {
-          const expiredApprovals = s.sweepExpiredApprovals.run(op.nowEpoch)
-          const expiredSessions = s.sweepEndedSessions.run(op.nowEpoch - op.ttlSeconds)
+          const expiredApprovals = s.sweepExpiredApprovals.all(op.nowEpoch) as Array<{
+            session_id: string
+          }>
+          const expiredSessions = s.sweepEndedSessions.all(
+            op.nowEpoch - op.ttlSeconds
+          ) as DeletedSessionRow[]
+          for (const row of expiredSessions) enqueueCatalogDelete(s, row)
+          // An expired pending flips `pendingApproval` of a session that stays.
+          // For one swept above, the upsert finds no row and the delete stands.
+          enqueueCatalogUpserts(
+            s,
+            expiredApprovals.map(row => row.session_id)
+          )
           return {
-            approvals_removed: expiredApprovals.changes,
-            sessions_removed: expiredSessions.changes,
+            approvals_removed: expiredApprovals.length,
+            sessions_removed: expiredSessions.length,
           }
         })
         return tx.immediate()
@@ -1025,12 +1160,25 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
           if (!target) {
             return { ended: false, sessionId: null }
           }
+          // A desktop (rpc) session never ends. The active-key index skips
+          // 'ended' rows, so an ended rpc row could sit next to a live one for
+          // the same chat, and its sweep tombstone (a higher catalog version)
+          // would delete the live chat in control-api. Refusing here, at the
+          // only writer of 'ended', keeps that pair from ever existing.
+          // Its pending approvals stay too: the session is live and they are
+          // its state. No caller strands them on disk after dropping them from
+          // memory: the identity reconcile, the only caller, matches tasks by
+          // external medium (telegram/slack/teams), and a desktop task has none.
+          if (target.channel_type === 'rpc') {
+            return { ended: false, sessionId: null, refused: 'rpc_session' }
+          }
           s.deletePendingApprovalsBySession.run({ session_id: target.id })
           s.endSessionAtomic.run({
             id: target.id,
             ended_at: op.endedAt,
             end_reason: op.endReason,
           })
+          enqueueCatalogUpsert(s, target.id)
           return { ended: true, sessionId: target.id }
         })
         return tx.immediate()
@@ -1046,12 +1194,155 @@ export async function dispatch(op: WorkerOp, deps: DispatcherDeps): Promise<unkn
         const tx = db.transaction(() => {
           const params = { cutoff: op.cutoffEpoch, limit: op.limit }
           const deletedMessages = s.sweepClosedSessionMessages.run(params).changes
+          // The message pass leaves list metadata alone; only removed sessions emit.
           const deletedSessions =
-            deletedMessages === 0 ? s.sweepClosedSessionsEmpty.run(params).changes : 0
-          return { deleted_messages: deletedMessages, deleted_sessions: deletedSessions }
+            deletedMessages === 0
+              ? (s.sweepClosedSessionsEmpty.all(params) as DeletedSessionRow[])
+              : []
+          for (const row of deletedSessions) enqueueCatalogDelete(s, row)
+          return { deleted_messages: deletedMessages, deleted_sessions: deletedSessions.length }
         })
         return tx.immediate()
       })
+
+    case 'catalog_meta_read': {
+      const meta = readCatalogMeta(s)
+      return {
+        hostEpoch: hostEpochOf(meta),
+        watermark: meta.next_version - 1,
+        pending: meta.pending,
+        quarantined: meta.quarantined,
+      } satisfies CatalogMetaSnapshot
+    }
+
+    case 'catalog_outbox_batch': {
+      const limit = requireLimit(op.kind, op.limit, CATALOG_BATCH_MAX_LIMIT)
+      // One read transaction: every row returned has a version at most the
+      // watermark, which the publisher compares against control-api's answer.
+      const tx = db.transaction((): CatalogOutboxBatch => {
+        const meta = readCatalogMeta(s)
+        const rows = s.catalogOutboxBatch.all({ limit }) as Array<{
+          session_id: string
+          version: number
+          kind: 'upsert' | 'delete'
+          payload: string
+        }>
+        return {
+          hostEpoch: hostEpochOf(meta),
+          watermark: meta.next_version - 1,
+          rows: rows.map(row => ({
+            sessionId: row.session_id,
+            version: row.version,
+            kind: row.kind,
+            payload: row.payload,
+          })),
+        }
+      })
+      return tx.deferred()
+    }
+
+    case 'catalog_outbox_ack': {
+      if (!Array.isArray(op.pairs)) {
+        throw invalidArgument('catalog_outbox_ack: pairs must be an array')
+      }
+      if (op.pairs.length === 0) return { deleted: 0 }
+      for (const pair of op.pairs) {
+        if (typeof pair?.sessionId !== 'string' || !Number.isSafeInteger(pair.version)) {
+          throw invalidArgument(
+            'catalog_outbox_ack: each pair needs a sessionId and an integer version'
+          )
+        }
+      }
+      return withBusyRetry(() => {
+        const tx = db.transaction(() => {
+          let deleted = 0
+          for (const pair of op.pairs) {
+            deleted += s.catalogOutboxAck.run({
+              session_id: pair.sessionId,
+              version: pair.version,
+            }).changes
+          }
+          return { deleted }
+        })
+        return tx.immediate()
+      })
+    }
+
+    case 'catalog_outbox_quarantine':
+      if (typeof op.sessionId !== 'string' || !Number.isSafeInteger(op.version)) {
+        throw invalidArgument('catalog_outbox_quarantine: needs a sessionId and an integer version')
+      }
+      return withBusyRetry(() => {
+        const tx = db.transaction(() => {
+          const result = s.catalogOutboxQuarantine.run({
+            session_id: op.sessionId,
+            version: op.version,
+          })
+          return { quarantined: result.changes }
+        })
+        return tx.immediate()
+      })
+
+    case 'catalog_snapshot_page': {
+      const limit = requireLimit(op.kind, op.limit, CATALOG_SNAPSHOT_MAX_LIMIT)
+      const tx = db.transaction((): CatalogSnapshotPage => {
+        const meta = readCatalogMeta(s)
+        const rows = s.catalogSnapshotPage.all({
+          after_session_id: op.afterSessionId ?? null,
+          limit,
+        }) as Array<{ session_id: string; payload: string }>
+        return {
+          watermark: meta.next_version - 1,
+          rows: rows.map(row => ({ sessionId: row.session_id, payload: row.payload })),
+          lastSessionId: rows.at(-1)?.session_id ?? null,
+          rawCount: rows.length,
+        }
+      })
+      return tx.deferred()
+    }
+
+    case 'catalog_rebuild_begin': {
+      const minSeq = op.minSeq === undefined ? undefined : requireMinSeq(op.kind, op.minSeq)
+      return withBusyRetry(() => {
+        // The snapshot watermark is what was assigned before the rotation, and
+        // live events keep counting from it; `next_version` only moves when no
+        // version was ever assigned (below).
+        const tx = db.transaction((): CatalogRebuildBegin => {
+          const meta = readCatalogMeta(s)
+          const seq = Math.max(meta.epoch_seq + 1, minSeq ?? 0)
+          setCatalogEpochSeq(s, op.kind, seq)
+          // A state.db whose rpc sessions predate the outbox never assigned a
+          // version, and snapshot rows carry the page watermark as theirs: at 0
+          // every row would fail the contract (versions start at 1) and the
+          // rebuild would complete empty. Version 1 is consumed with no event,
+          // so it stands for "the state before any event" and every live event
+          // after this point is above it.
+          let watermark = meta.next_version - 1
+          if (watermark === 0) {
+            s.catalogBumpVersion.run()
+            watermark = 1
+          }
+          return {
+            hostEpoch: hostEpochOf({ db_id: meta.db_id, epoch_seq: seq }),
+            snapshotVersion: watermark,
+          }
+        })
+        return tx.immediate()
+      })
+    }
+
+    case 'catalog_epoch_raise': {
+      const minSeq = requireMinSeq(op.kind, op.minSeq)
+      return withBusyRetry(() => {
+        const tx = db.transaction(() => {
+          const meta = readCatalogMeta(s)
+          const seq = Math.max(meta.epoch_seq, minSeq)
+          if (seq !== meta.epoch_seq) setCatalogEpochSeq(s, op.kind, seq)
+          return { hostEpoch: hostEpochOf({ db_id: meta.db_id, epoch_seq: seq }) }
+        })
+        return tx.immediate()
+      })
+    }
 
     case 'integrity_check': {
       const row = s.integrityCheck.get() as { integrity_check?: string } | undefined

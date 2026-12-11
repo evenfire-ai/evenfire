@@ -83,6 +83,7 @@ describe('migration 008 — active trace context', () => {
         '019-sessions-approval-mode',
         '020-conversation-attachments',
         '021-clear-cancelled-end-stamps',
+        '022-session-catalog-outbox',
       ],
       pending: [],
     })

@@ -8,6 +8,8 @@
 !packages/workflow-recipe-capability-policy/**
 !packages/image-policy/
 !packages/image-policy/**
+!packages/session-catalog-contract/
+!packages/session-catalog-contract/**
 !host-context-controller/
 !host-context-controller/package.json
 !host-context-controller/package-lock.json

@@ -34,6 +34,7 @@
     "@clerum/grok-provider-attempt-contract": "file:../packages/grok-provider-attempt-contract",
     "@clerum/llm-provider-attempt-contract": "file:../packages/llm-provider-attempt-contract",
     "@clerum/llm-providers": "file:../packages/llm-providers",
+    "@clerum/session-catalog-contract": "file:../packages/session-catalog-contract",
     "@google/genai": "^2.10.0",
     "@kubernetes/client-node": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.0.0",

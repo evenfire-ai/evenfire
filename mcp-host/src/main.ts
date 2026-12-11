@@ -61,6 +61,7 @@ import {
 import { validateApprovalConfig } from './core/extensions'
 import type { ApprovalDecision } from './core/extensions/approvalTypes'
 import { BasicSafety } from './core/safety/safety'
+import { createSessionTitleRedactor } from './core/safety/sessionTitleRedaction'
 import { SessionSearchService } from './core/sessionSearch'
 import { SpilloverStorage } from './core/spillover'
 import { FsSpilloverResolver } from './core/spillover/fsResolver'
@@ -192,6 +193,9 @@ import { pendingApprovalsForStatus } from './server/statusProjection'
 import { projectContextBreakdown } from './server/wireProjections'
 import { SessionProcessor } from './session'
 import { serializeSessionKey } from './session/types.js'
+import { catalogSyncHold } from './sessionCatalog/drainGate'
+import { SessionCatalogPublisher } from './sessionCatalog/publisher'
+import { SessionCatalogRebuilder } from './sessionCatalog/rebuilder'
 import { approxDecodedBytes } from './shared/encoding'
 import {
   StatelessBootError,
@@ -310,6 +314,12 @@ const PERSIST_FAILURE_FLUSH_TIMEOUT_MS = 5_000
 let mcpInitializationGeneration = 0
 // Stage 3 (stateless-agents) — heartbeat emitter + DRAINING fence holder.
 let statelessHeartbeat: StatelessHeartbeat | null = null
+// Publishes this host's rpc sessions to the cross-agent catalog. Null in
+// memory mode and without runtime credentials (dev mode without HCC).
+let sessionCatalogPublisher: SessionCatalogPublisher | null = null
+// Runs the catalog rebuilds control-api hands out for this host. Same
+// prerequisites as the publisher.
+let sessionCatalogRebuilder: SessionCatalogRebuilder | null = null
 
 // Shared mcp-host → control-api auth credential. Built once at startup
 // from MCP_HOST_RUNTIME_* env (HCC- or WRC-injected) and passed to every
@@ -1911,6 +1921,7 @@ async function initializeConversationStore(): Promise<ConversationStoreHandle | 
     heartbeatMs: config.dbWorkerHeartbeatMs,
     pendingApprovalTtlMs: config.pendingApprovalTtlMs,
     barrierMode,
+    onWriteAcked: () => sessionCatalogPublisher?.nudge(),
     onPersistFailure: exitOnPersistFailure(() => isShuttingDown, {
       // Flush buffered usage and governed-run events before the exit 1.
       // Marking the Host as shutting down keeps a SIGTERM during the flush
@@ -3283,14 +3294,7 @@ async function startRPCServer(): Promise<void> {
   const toolErrorSafety = new BasicSafety(() => configStore?.listSecretEntries() ?? [])
   const redactToolError = (toolName: string, rawError: string): string =>
     sanitizeError(toolErrorSafety.sanitizeOutput(toolName, rawError).content)
-  // spec 15 — re-redact a session title before it hits the list wire (defense in
-  // depth §5). Uses the non-logging redaction primitive so a 100-item page does
-  // not emit 100 log lines, and skips `sanitizeError` (which would truncate a
-  // legit title). Same operator secret list as the tool-error path.
-  const redactTitle = (rawTitle: string): string =>
-    toolErrorSafety.sanitizeFreeformContent(rawTitle, {
-      secretWarning: 'Potential secret detected in session title',
-    }).content
+  const redactTitle = createSessionTitleRedactor(operatorSecretEntries)
 
   const { handleSessionsList, handleSessionMessages } = createSessionRouteHandlers({
     getConversationManager: () => agent!.getConversationManager(),
@@ -3605,6 +3609,82 @@ async function startRPCServer(): Promise<void> {
   await rpcServer.start()
 }
 
+function operatorSecretEntries(): Array<{ name: string; value: string }> {
+  return configStore?.listSecretEntries() ?? []
+}
+
+/** Bound on the catalog cycle the drain runs after its final checkpoint. */
+const SESSION_CATALOG_FLUSH_TIMEOUT_MS = 10_000
+/** Bound on waiting for a catalog cycle in flight at shutdown. */
+const SESSION_CATALOG_STOP_TIMEOUT_MS = 2_000
+
+/**
+ * Start publishing this host's rpc sessions to the cross-agent catalog. Needs
+ * the durable store (the outbox lives in state.db) and the runtime
+ * credentials; without them the host simply stays out of the catalog. Must run
+ * before the stateless heartbeat, whose drain gate reads it.
+ */
+function startSessionCatalogPublisher(): void {
+  const persistQueue = conversationStoreHandle?.persistQueue
+  if (!persistQueue) return
+  const gatewayBaseUrl = config.mcpHostGatewayUrl
+  if (!gatewayBaseUrl || !config.hostName) {
+    logger.info({}, '[Main] Session catalog publisher disabled: no gateway URL or host name')
+    return
+  }
+  let auth: McpHostRuntimeAuth | null
+  try {
+    if (!runtimeAuth) runtimeAuth = createMcpHostRuntimeAuth()
+    auth = runtimeAuth
+  } catch (err) {
+    logger.error({ err }, '[Main] Session catalog publisher disabled: invalid runtime credentials')
+    return
+  }
+  if (!auth) {
+    logger.info({}, '[Main] Session catalog publisher disabled: no runtime credentials')
+    return
+  }
+  const publisherAuth = auth
+  startRuntimeAuthProactiveRefresh(publisherAuth)
+  sessionCatalogPublisher = new SessionCatalogPublisher({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    drainHoldMs: config.sessionCatalogDrainHoldMs,
+    // Read on each answer: the rebuilder is created below.
+    getSnapshotPageWatermarks: () => sessionCatalogRebuilder,
+  })
+  sessionCatalogPublisher.start()
+  logger.info({ hostRef: config.hostName }, '[Main] Session catalog publisher started')
+
+  // After the publisher: its first poll may start a rebuild right away.
+  sessionCatalogRebuilder = new SessionCatalogRebuilder({
+    hostRef: config.hostName,
+    gatewayBaseUrl,
+    runOp: op => persistQueue.enqueueSync(op),
+    getAccessToken: () => {
+      const token = publisherAuth.accessToken?.trim()
+      if (!token) throw new Error('runtime access token is unavailable for the session catalog')
+      return token
+    },
+    refreshOnUnauthorized: () => refreshWithRecovery(publisherAuth),
+    redactTitle: createSessionTitleRedactor(operatorSecretEntries),
+    // Created right after this; a host that is not stateless has none and is
+    // always active.
+    getLifecycleState: () => statelessHeartbeat?.getState() ?? 'active',
+    holdMs: config.sessionCatalogRebuildHoldMs,
+    pollIntervalMs: config.sessionCatalogRebuildPollMs,
+  })
+  sessionCatalogRebuilder.start()
+}
+
 /**
  * Stage 3 (stateless-agents) — start the push heartbeat emitter and wire the
  * reversible DRAINING fence into the runtime intake route. No-op unless
@@ -3719,12 +3799,18 @@ function startStatelessHeartbeat(): void {
         // scheduler store per tick (in-RAM jobs-map scan); no scheduler wired
         // means no schedules exist on this host.
         activeCronSchedules: cronScheduler !== null && cronScheduler.hasEnabledJobs(),
+        catalogSync: catalogSyncHold(sessionCatalogPublisher, sessionCatalogRebuilder, Date.now()),
       }
     },
     flushFinalCheckpoint: async () => {
       await inFlightChannelAttachmentIngests.waitForAll()
       await persistQueue.drain()
     },
+    // The final checkpoint may have left catalog rows the last cycle has not
+    // counted; one more cycle, bounded, refreshes the gate before the re-check.
+    flushCatalog: () =>
+      sessionCatalogPublisher?.flushNow({ timeoutMs: SESSION_CATALOG_FLUSH_TIMEOUT_MS }) ??
+      Promise.resolve(),
   })
   rpcServer.setLifecycleGate(heartbeat)
   heartbeat.start()
@@ -3772,6 +3858,14 @@ async function shutdown(signal: string): Promise<void> {
   mcpAuthorityStalenessDeadline.clear()
   stopMcpStatusHeartbeat()
   statelessHeartbeat?.stop()
+  // The outbox is durable: whatever is unsent goes out after the next start.
+  // Stop scheduling now; the bounded wait for a cycle in flight runs alongside
+  // the rest of the shutdown and is awaited only before the store closes, so a
+  // hung control-api cannot eat into the grace period the store drain needs.
+  const catalogPublisherStopped = Promise.all([
+    sessionCatalogPublisher?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+    sessionCatalogRebuilder?.stop({ timeoutMs: SESSION_CATALOG_STOP_TIMEOUT_MS }),
+  ])
   if (guardrailResolveTimer) {
     clearInterval(guardrailResolveTimer)
     guardrailResolveTimer = null
@@ -3817,6 +3911,7 @@ async function shutdown(signal: string): Promise<void> {
   // T2.1 — drain pending DB writes, then terminate the SQLite worker. A
   // write that could not be persisted makes the process exit 1.
   let exitCode = 0
+  await catalogPublisherStopped
   if (conversationStoreHandle) {
     const handle = conversationStoreHandle
     exitCode = await storeShutdownExitCode(() => handle.shutdown())
@@ -3931,6 +4026,9 @@ async function startDevMode(): Promise<void> {
   // Start RPC server
   await startRPCServer()
 
+  // Before the heartbeat: its drain gate reads the publisher.
+  startSessionCatalogPublisher()
+
   // Stage 3 — stateless lifecycle heartbeat + reversible DRAINING fence.
   startStatelessHeartbeat()
 
@@ -4002,6 +4100,9 @@ async function startProductionMode(): Promise<void> {
 
   // Start RPC server — readiness answers from here on
   await startRPCServer()
+
+  // Before the heartbeat: its drain gate reads the publisher.
+  startSessionCatalogPublisher()
 
   // Stage 3 — stateless lifecycle heartbeat + reversible DRAINING fence.
   startStatelessHeartbeat()
