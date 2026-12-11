@@ -629,7 +629,11 @@ is the only one of them that can happen:
   `channel-reader` takes longer, the reader answers `503 channel_reader_retry`
   while `channel-reader` finishes the work. Slack sends the enrollment event
   again, so the user can get "Slack identity confirmed." and then "Slack
-  verification failed. Check that the code is active and try again." An
+  verification failed. Check that the code is active and try again." When that
+  `channel-reader` confirms the code but cannot post its message, it answers
+  `500`, and the reader answers Slack with the same `503`: the user can then get
+  only "Slack verification failed. Check that the code is active and try again."
+  although the account is linked. An
   `@bot verify <code>` in a channel gets both messages every time, however fast
   `channel-reader` answers: Slack sends that post as two events (`message` and
   `app_mention`), the new reader hands off both, and that `channel-reader` does
