@@ -565,7 +565,7 @@ only when the Host card can store a lasting grant
 
 | Button             | Value      | Effect on the conversation                                                                                                                                           |
 | ------------------ | ---------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Approve**        | `tool:a:…` | Runs that call only. For `cron_manage`, and in manual for `shell_exec` or `http_request`, covers that tool for the rest of the task                                  |
+| **Approve**        | `tool:a:…` | Runs that call only. For `cron_manage`, and in manual for `shell_exec`, `http_request` or `git_read`, covers that tool for the rest of the task (a `shell_exec` approval also covers `git_read`) |
 | **Always approve** | `tool:l:…` | Runs the call and allowlists that exact tool name for later turns while the conversation stays in memory. Omitted when the Host sets `alwaysApproveAllowed` to false |
 | **Deny**           | `tool:d:…` | Cancels the call and blocks that tool name until it is approved                                                                                                      |
 

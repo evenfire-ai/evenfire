@@ -76,27 +76,29 @@ function buildPre020Db(dbPath: string, rows: Pre020Rows): void {
   expect(pre020.map(m => m.name)).toEqual([...PRE020_MIGRATIONS])
   const db = new Database(dbPath)
   try {
-    db.exec('CREATE TABLE migrations_meta (name TEXT PRIMARY KEY, applied_at REAL NOT NULL)')
-    const insertMeta = db.prepare('INSERT INTO migrations_meta (name, applied_at) VALUES (?, ?)')
-    for (const migration of pre020) {
-      db.transaction(() => {
+    // The model starts from the complete pre-020 snapshot. Persist it with
+    // one commit before the production store opens it for each generated run.
+    db.transaction(() => {
+      db.exec('CREATE TABLE migrations_meta (name TEXT PRIMARY KEY, applied_at REAL NOT NULL)')
+      const insertMeta = db.prepare('INSERT INTO migrations_meta (name, applied_at) VALUES (?, ?)')
+      for (const migration of pre020) {
         migration.up(db)
         insertMeta.run(migration.name, PRE020_CAPTURED_AT)
-      })()
-    }
-    const shift = Date.now() / 1000 - PRE020_CAPTURED_AT
-    for (const table of ['sessions', 'messages', 'pending_approvals']) {
-      for (const captured of rows[table] ?? []) {
-        const row: Record<string, unknown> = { ...captured }
-        for (const col of TIME_COLUMNS[table] ?? []) {
-          if (typeof row[col] === 'number') row[col] = (row[col] as number) + shift
-        }
-        const cols = Object.keys(row)
-        db.prepare(
-          `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(c => `@${c}`).join(', ')})`
-        ).run(row)
       }
-    }
+      const shift = Date.now() / 1000 - PRE020_CAPTURED_AT
+      for (const table of ['sessions', 'messages', 'pending_approvals']) {
+        for (const captured of rows[table] ?? []) {
+          const row: Record<string, unknown> = { ...captured }
+          for (const col of TIME_COLUMNS[table] ?? []) {
+            if (typeof row[col] === 'number') row[col] = (row[col] as number) + shift
+          }
+          const cols = Object.keys(row)
+          db.prepare(
+            `INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(c => `@${c}`).join(', ')})`
+          ).run(row)
+        }
+      }
+    })()
   } finally {
     db.close()
   }
