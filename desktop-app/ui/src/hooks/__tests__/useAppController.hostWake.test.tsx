@@ -760,18 +760,41 @@ describe('C4 · wake-aware opening', () => {
     expect(freshWakes(clerum.rpc.wakeHost)).toBe(2)
   })
 
-  // Regression only: the store's own hold guard already drops the wake, so this
-  // does not discriminate the E14 guard (declared hardening, one-frame window).
-  it('E14 on a held host asks no wake', async () => {
+  it('E14 after the hold has rendered asks no wake: the hold drops the selection', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
     await openChat(app, 'c1')
     await holdHost(app, clerum)
+    await waitFor(() => expect(app.result.current.selectedAgent).toBeNull())
     clerum.rpc.wakeHost.mockClear()
-    clerum.rpc.loadSessionMessages.mockClear()
     await act(async () => {
       await app.result.current.handleRetryActiveChatWake()
     })
+    expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
+  })
+
+  // E14 does not check the hold itself. An `uncertain` hold leaves the chat
+  // visible until the next render, so a click in that frame asks the store for
+  // a wake; the store's hold answers `held` without reaching main.
+  it('E14 in the frame the host is held asks the store, which refuses the wake', async () => {
+    const { clerum, app } = await boot()
+    unmount = app.unmount
+    await openChat(app, 'c1')
+    const { handleRenameChatForAgent, handleRetryActiveChatWake, hostWakeStore } =
+      app.result.current
+    clerum.rpc.wakeHost.mockClear()
+    const requestWake = vi.spyOn(hostWakeStore, 'requestWake')
+    clerum.rpc.renameSession.mockRejectedValueOnce(await ipcGenericForbidden('rpc:renameSession'))
+    clerum.rpc.getHostStatus.mockImplementation(async () => {
+      throw await ipcHostAccessDenied('rpc:getHostStatus')
+    })
+    await act(async () => {
+      await handleRenameChatForAgent(AGENT, 'c1', 'new')
+      await handleRetryActiveChatWake()
+    })
+    expect(app.result.current.isHostAccessBlocked(AGENT)).toBe(true)
+    expect(requestWake.mock.calls).toEqual([[AGENT, { fresh: true, reason: 'intent' }]])
+    await expect(requestWake.mock.results[0]?.value).resolves.toEqual({ result: 'held' })
     expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
   })
 
