@@ -1131,8 +1131,8 @@ describe('HostApprovalsTab', () => {
 
     // #1666 pre-merge F2: mcp-host reads a channel's `approvers` and `enabled`
     // only under designated_approvers (approverPolicy.ts approverPolicyRefusal),
-    // to decide whose sessions may run above Manual. Who answers an approval
-    // card is the session's own user under every policy.
+    // to decide whose sessions may run above Manual. Neither decides who
+    // answers an approval card.
     it('shows who can run above Manual under "Listed approvers only": the people listed for each channel type', async () => {
       const fake = tabFake({
         defaultPolicy: 'designated_approvers',

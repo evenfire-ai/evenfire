@@ -153,9 +153,8 @@ export function onOff(value: boolean): string {
  * and `enabled`, decide whose channel sessions may run above Manual: a
  * Telegram, Slack or Teams session at Allow all, or an email session that
  * stored a higher mode (mcp-host approverPolicy.ts). mcp-host reads
- * `approvers` and `enabled` under no other policy. None of them decides who
- * answers an approval card: under every policy only the person whose message
- * started the task can (stateMachine.ts validateApprovalDecisionBinding).
+ * `approvers` and `enabled` under no other policy. Neither decides who answers
+ * an approval card.
  */
 export const WHO_CAN_RAISE_TITLE = 'Who can run above Manual from a channel'
 export const POLICY_LABEL = 'Policy'

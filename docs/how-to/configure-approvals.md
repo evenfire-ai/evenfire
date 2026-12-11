@@ -481,8 +481,7 @@ Open the agent in Control UI and choose the **Approvals** tab, between
   overrides. mcp-host reads a channel's `approvers` and `enabled` under that
   policy only, so under any other one the page shows a single **Listed
   people** row saying they are not used. Neither decides who answers an
-  approval card: only the person whose message started the task can, under
-  every policy. The channel rows are the
+  approval card. The channel rows are the
   agent's settings for each channel type, whether or not it has that channel
   connected. Under **Listed approvers only**, approver IDs and email addresses
   show on this page, which any admin who can open the agent can read. The
