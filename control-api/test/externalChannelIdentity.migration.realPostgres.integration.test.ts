@@ -13,7 +13,7 @@ import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // Migration 0163 on real PostgreSQL, through initDb's own runner, against a
-// fresh database and against databases at 0160 seeded with approval-medium rows.
+// fresh database and against databases at 0162 seeded with approval-medium rows.
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -44,7 +44,7 @@ type AccountRow = {
   projected?: boolean
 }
 
-const migration0161 = () => {
+const migration0163 = () => {
   const migration = CONTROL_API_MIGRATIONS.find(
     candidate => candidate.version === EXTERNAL_CHANNEL_IDENTITIES_MIGRATION
   )
@@ -78,13 +78,13 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
     await initDb({ connect: () => pool.connect() })
   }
 
-  // A database whose schema is exactly the one 0160 leaves: initDb runs every
+  // A database whose schema is exactly the one 0162 leaves: initDb runs every
   // registered migration, with the bodies of 0163 and 0164 replaced by
   // nothing, and both receipts are then removed so the next initDb applies the
   // real 0163 and 0164.
-  async function databaseAt0160(prefix: string): Promise<Pool> {
+  async function databaseAt0162(prefix: string): Promise<Pool> {
     const pool = await createDatabase(prefix)
-    const skipped = [migration0161(), migration0164()]
+    const skipped = [migration0163(), migration0164()]
     const realApplies = skipped.map(migration => migration.apply)
     for (const migration of skipped) migration.apply = async () => {}
     try {
@@ -221,9 +221,9 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
     return rows
   }
 
-  // At 0160 the table has no `projected` column yet.
-  async function accounts(pool: Pool, at0160 = false): Promise<Map<string, AccountRow>> {
-    const projected = at0160 ? '' : ', projected'
+  // At 0162 the table has no `projected` column yet.
+  async function accounts(pool: Pool, at0162 = false): Promise<Map<string, AccountRow>> {
+    const projected = at0162 ? '' : ', projected'
     const { rows } = await pool.query<AccountRow>(
       `SELECT id, user_id, medium, disabled_at${projected} FROM workflow_approval_medium_accounts`
     )
@@ -251,7 +251,7 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
   })
 
   it('G-mig: initDb applies 0163 on a fresh database', async () => {
-    const pool = await createDatabase('mig0161_fresh')
+    const pool = await createDatabase('mig0163_fresh')
     await runInitDb(pool)
 
     expect(await schemaState(pool)).toEqual({
@@ -336,7 +336,7 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
   }, 120_000)
 
   it('the unmatched sender table has no email column', async () => {
-    const pool = await createDatabase('mig0161_unmatched_columns')
+    const pool = await createDatabase('mig0163_unmatched_columns')
     await runInitDb(pool)
 
     const primaryKey = await pool.query<{ column_name: string }>(
@@ -371,9 +371,9 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
     ])
   }, 120_000)
 
-  it('backfills Slack identities from a seeded 0160 database', async () => {
-    const pool = await databaseAt0160('mig0161_seeded')
-    const team = 'T0161'
+  it('backfills Slack identities from a seeded 0162 database', async () => {
+    const pool = await databaseAt0162('mig0163_seeded')
+    const team = 'T0163'
     const userA = randomUUID()
     const userB = randomUUID()
     const retiredUser = randomUUID()
@@ -680,7 +680,7 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
   }, 180_000)
 
   it('the indexes 0163 creates', async () => {
-    const pool = await createDatabase('mig0161_indexes')
+    const pool = await createDatabase('mig0163_indexes')
     await runInitDb(pool)
     const user = randomUUID()
     const other = randomUUID()
@@ -805,7 +805,7 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
   }, 120_000)
 
   it('a Slack key held by two users aborts 0163 with the count only, and the rerun after an admin unlink completes', async () => {
-    const pool = await databaseAt0160('mig0161_conflict')
+    const pool = await databaseAt0162('mig0163_conflict')
     const userA = randomUUID()
     const userB = randomUUID()
     await insertUser(pool, userA)
@@ -1023,7 +1023,7 @@ verify_runtime_access_contract`
     )
 
     it('the runtime role cannot delete an identity', async () => {
-      const pool = await createDatabase('mig0161_runtime')
+      const pool = await createDatabase('mig0163_runtime')
       await runInitDb(pool)
       const client = await pool.connect()
       try {
@@ -1121,7 +1121,7 @@ verify_runtime_access_contract`
       const lines = readFileSync(profileFile, 'utf8').split('\n')
       expect(lines).toContain('external_channel_identities\tlink_lifecycle')
       expect(lines).toContain('external_channel_unmatched_senders\tlegacy_dml')
-      const pool = await createDatabase('mig0161_contract')
+      const pool = await createDatabase('mig0163_contract')
       await runInitDb(pool)
 
       const passed = await runDeploymentContract(pool, profileFile)
@@ -1130,7 +1130,7 @@ verify_runtime_access_contract`
       expect(passed.status).toBe(0)
       expect(passed.stderr).not.toContain('differ from the explicit access contract')
 
-      const directory = mkdtempSync(join(tmpdir(), 'mig0161-profile-'))
+      const directory = mkdtempSync(join(tmpdir(), 'mig0163-profile-'))
       try {
         for (const [relation, profile, disagreeing] of [
           ['external_channel_identities', 'link_lifecycle', 'legacy_dml'],
@@ -1155,7 +1155,7 @@ verify_runtime_access_contract`
     }, 120_000)
 
     it('a rerun of the schema step removes DELETE granted by an earlier version', async () => {
-      const pool = await createDatabase('mig0161_rerun_grant')
+      const pool = await createDatabase('mig0163_rerun_grant')
       await runInitDb(pool)
       // The grant an earlier version of the schema step gave the runtime role.
       await pool.query('GRANT DELETE ON TABLE external_channel_identities TO control_api_runtime')
