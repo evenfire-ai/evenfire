@@ -67,7 +67,7 @@ assert_packages external-rest-api control-api profile-ui
 assert_packages mcp-host control-api rpc-proxy
 assert_packages control-api profile-ui workflow-recipes
 assert_packages packages/action-context-contracts
-assert_packages control-ui
+assert_packages control-ui control-api
 assert_packages desktop-app
 
 node --input-type=module - "${ROOT_DIR}" <<'NODE'

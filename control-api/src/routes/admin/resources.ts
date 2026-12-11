@@ -20,6 +20,8 @@ import { uninstallMcpServer } from '../../oauth/mcpServerUninstall.js'
 import { deleteSharedGrantsForContextExcept } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
 import { contextAllowlist } from '../../services/access/mcpInvocable.js'
+import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
+import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
 import { stripHookRefFromHosts } from '../../services/hostGuardrailRefs.js'
 import {
   K8sConflictError,
@@ -46,6 +48,7 @@ import {
 import { enumerateHostModelReferences } from './hostModelReferences.js'
 import { validateHostSecretRef } from './hostSecrets.js'
 import {
+  type HostWriteWarning,
   createHostValidationDeps,
   hasActiveFixedModeChannel,
   hostApprovalLockIssue,
@@ -56,7 +59,6 @@ import {
   emitHostSpecIncoherenceTolerated,
 } from './hostWriteGateAudit.js'
 import { collectResourceSpecFieldIssues, validateResourceName } from './resourceFieldValidation.js'
-import type { StaleModelWarning } from './staleModelWarning.js'
 
 export const adminResourcesLogger = rootLogger.child({ module: 'admin-resources' })
 const log = adminResourcesLogger
@@ -77,6 +79,17 @@ function recordValue(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : null
+}
+
+const HOST_SPEC_REQUIRED_ISSUES = [{ field: 'spec', message: 'spec is required' }]
+
+/**
+ * A Host write must carry a `spec` object. Every Host guard below is gated on
+ * `body.spec`, so a spec-less body would otherwise skip all of them (field
+ * validation, model allowlist, secretRef, approval rules).
+ */
+function hostBodyLacksSpec(plural: string, body: { spec?: unknown } | undefined): boolean {
+  return plural === 'hosts' && recordValue(body?.spec) === null
 }
 
 function resourcePreconditionsFromResource(resource: unknown): ResourcePreconditions | undefined {
@@ -622,10 +635,11 @@ export function createAdminResourcesRouter(
         }
         credentials?: Record<string, string>
       }
-      // Fase 6 soft-quarantine warnings granted during Host validation, returned
-      // in the 201 body only after the CR persists (below). Empty for every
-      // non-host create.
-      const hostWarnings: StaleModelWarning[] = []
+      // Fase 6 soft-quarantine warnings granted during Host validation, and the
+      // approval lock's lowered-ceiling or unchecked-channels warning, returned in
+      // the 201 body only after the CR persists (below). Empty for every non-host
+      // create.
+      const hostWarnings: HostWriteWarning[] = []
 
       // FIX-A1: validate metadata.name (RFC1123) for ALL plurals BEFORE any spec
       // validation or side effect (e.g. CC credentials Secret creation). An
@@ -633,6 +647,11 @@ export function createAdminResourcesRouter(
       const nameIssue = validateResourceName(body.metadata?.name)
       if (nameIssue) {
         res.status(422).json(nameIssue)
+        return
+      }
+
+      if (hostBodyLacksSpec(plural, body)) {
+        res.status(422).json({ errors: HOST_SPEC_REQUIRED_ISSUES })
         return
       }
 
@@ -808,20 +827,30 @@ export function createAdminResourcesRouter(
             // (spec issue → secretRef issue) is byte-identical to before.
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
-            // Telegram, Slack and Teams sessions run at allow_all: refuse a spec
-            // that would cap them while one of those channels is active. Create
-            // compares with the unset spec. A failed channel list propagates.
+            // Telegram, Slack and Teams sessions run at allow_all: while one of
+            // those channels is active, refuse a spec that would cap them through
+            // the policy or a channel switch, and warn on a lower ceiling.
+            // Create compares with the unset spec. A failed channel list stops a
+            // spec with a refusal candidate; one that only lowers the ceiling is
+            // written with the `approval_channels_unchecked` warning.
             const approvalLockIssue = await hostApprovalLockIssue({
               incoming: hostSpec,
               stored: undefined,
               hostName: body.metadata.name,
               hasActiveFixedModeChannel: hostName =>
                 hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
+              warnings: hostWarnings,
             })
             if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
             // K8s write INSIDE the held lock: the COMMIT that releases the lock
             // happens only after the CR is durable.
-            return gateway.createResource(plural, body, ns)
+            return gateway.createResource(plural, body, ns, {
+              approvalChangeSummary: buildApprovalChangeSummary({
+                before: undefined,
+                after: hostSpec.approval,
+                host: body.metadata?.name,
+              }),
+            })
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
@@ -931,12 +960,19 @@ export function createAdminResourcesRouter(
         }
         spec: Record<string, unknown>
       }
+      if (hostBodyLacksSpec(plural, body)) {
+        res.status(422).json({ errors: HOST_SPEC_REQUIRED_ISSUES })
+        return
+      }
+
       // Pieza D tolerations granted during Host validation, emitted only after
       // the CR persists (below). Empty for every non-host / non-tolerated write.
       const hostTolerations: HostSpecIncoherenceToleratedEvent[] = []
-      // Fase 6 soft-quarantine warnings, returned in the 200 body only after the
-      // CR persists (below). Empty for every non-host / non-stale write.
-      const hostWarnings: StaleModelWarning[] = []
+      // Fase 6 soft-quarantine warnings and the approval lock's lowered-ceiling or
+      // unchecked-channels warning, returned in the 200 body only after the CR
+      // persists (below).
+      // Empty for every non-host write and every write with nothing to warn of.
+      const hostWarnings: HostWriteWarning[] = []
 
       // N1 — the CR read by the ratchet below is the single pre-write read for
       // hosts + contexts. For CONTEXTS it is handed to updateResource
@@ -1054,16 +1090,32 @@ export function createAdminResourcesRouter(
             const secretRefIssue = await validateHostSecretRef(gateway, hostSpec)
             if (secretRefIssue) throw new HostSpecInvalidError(secretRefIssue)
             // Same approval lock as create, against the stored spec: only a change
-            // for the worse is refused, so a Host already capped re-saves unchanged.
+            // for the worse is refused or warned of, so a Host already capped
+            // re-saves unchanged.
             const approvalLockIssue = await hostApprovalLockIssue({
               incoming: hostSpec,
               stored: storedHostSpec,
               hostName: req.params.name,
               hasActiveFixedModeChannel: hostName =>
                 hasActiveFixedModeChannel(gateway, config.communicationChannelsNamespace, hostName),
+              warnings: hostWarnings,
             })
             if (approvalLockIssue) throw new HostSpecInvalidError(approvalLockIssue)
-            return gateway.updateResource(plural, req.params.name, body, ns)
+            return gateway.updateResource(plural, req.params.name, body, ns, {
+              // The summary is computed from the read the write is
+              // based on. Only a versioned PUT can change spec.approval (the
+              // version rule), and for it the pre-lock read above and the locked
+              // read agree, or the write conflicts. A version-less PUT leaves
+              // approval as stored, so it records no summary: one built from the
+              // pre-lock read could show another writer's change as this one's.
+              approvalChangeSummary: body.metadata?.resourceVersion
+                ? buildApprovalChangeSummary({
+                    before: recordValue(ratchetCurrent?.spec)?.approval,
+                    after: hostSpec.approval,
+                    host: req.params.name,
+                  })
+                : undefined,
+            })
           })
         } catch (err) {
           if (err instanceof HostSpecInvalidError) {
@@ -1075,6 +1127,12 @@ export function createAdminResourcesRouter(
           // to reload — never retried server-side with the stale body.
           if (err instanceof K8sConflictError) {
             res.status(409).json({ error: 'conflict', reason: 'resource_changed' })
+            return
+          }
+          // Version rule: a version-less PUT whose spec.approval differs
+          // from the stored block, compared literally, is refused.
+          if (err instanceof ApprovalRequiresVersionError) {
+            res.status(409).json({ error: 'conflict', reason: 'approval_requires_version' })
             return
           }
           throw err
