@@ -290,6 +290,8 @@ describe('authorization-unavailable notice', () => {
   it('stops at the cap on live records', async () => {
     vi.useFakeTimers()
     const h = buildReader()
+    // The loops below follow the constant, so only this line pins its value.
+    expect(AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP).toBe(50)
 
     for (let i = 0; i < AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP; i += 1) {
       await h.deliver('C1', `U${i}`)
