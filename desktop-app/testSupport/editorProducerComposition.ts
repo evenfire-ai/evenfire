@@ -158,21 +158,38 @@ export async function createEditorProducerComposition(options: {
   // gfs-controller's sources under the renderer typecheck. The producer
   // discovery (scripts/ci/discover-test-producers.mjs) reads these
   // `import(new URL('<relative path>', import.meta.url))` specifiers to
-  // install gfs-controller's dependencies. Vite serves the `/@fs/…` pathname.
+  // install gfs-controller's dependencies. The pathname is percent-decoded so
+  // checkouts whose path has spaces or non-ASCII characters load; a literal
+  // `%XX` in the checkout path is not supported (accepted limitation).
   const { GfsServingHandler } = await import(
-    /* @vite-ignore */ new URL('../../gfs-controller/src/api/serve.ts', import.meta.url).pathname
+    /* @vite-ignore */ new URL(
+      '../../gfs-controller/src/api/serve.ts',
+      import.meta.url
+    ).pathname.replace(/(?:%[0-9a-f]{2})+/gi, decodeURIComponent)
   )
   const { toView } = await import(
-    /* @vite-ignore */ new URL('../../gfs-controller/src/api/read.ts', import.meta.url).pathname
+    /* @vite-ignore */ new URL(
+      '../../gfs-controller/src/api/read.ts',
+      import.meta.url
+    ).pathname.replace(/(?:%[0-9a-f]{2})+/gi, decodeURIComponent)
   )
   const { GfsError } = await import(
-    /* @vite-ignore */ new URL('../../gfs-controller/src/api/errors.ts', import.meta.url).pathname
+    /* @vite-ignore */ new URL(
+      '../../gfs-controller/src/api/errors.ts',
+      import.meta.url
+    ).pathname.replace(/(?:%[0-9a-f]{2})+/gi, decodeURIComponent)
   )
   const { toResponse } = await import(
-    /* @vite-ignore */ new URL('../../gfs-controller/src/api/envelope.ts', import.meta.url).pathname
+    /* @vite-ignore */ new URL(
+      '../../gfs-controller/src/api/envelope.ts',
+      import.meta.url
+    ).pathname.replace(/(?:%[0-9a-f]{2})+/gi, decodeURIComponent)
   )
   const { assertIfMatch } = await import(
-    /* @vite-ignore */ new URL('../../gfs-controller/src/api/write.ts', import.meta.url).pathname
+    /* @vite-ignore */ new URL(
+      '../../gfs-controller/src/api/write.ts',
+      import.meta.url
+    ).pathname.replace(/(?:%[0-9a-f]{2})+/gi, decodeURIComponent)
   )
   const serving = GfsServingHandler.prototype as ServingMethods
 
