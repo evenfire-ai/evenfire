@@ -46,6 +46,7 @@ import { buildSandboxUiDeepLink, parseSandboxUiDeepLink } from '../../../../src/
 import type { DeepLinkAcknowledgmentAuthority } from '../../../../src/types'
 import { installAppControllerClerum } from '../../hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { type SandboxUiMainFake, createSandboxUiMainFake } from './sandboxUiMainFake'
+import { deriveSessionUnion } from './vmSessionUnion'
 
 /**
  * Deterministic trace harness for the deep-link orchestration of `<App/>`.
@@ -402,6 +403,9 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     activeChatId: null,
     chatList: [],
     latestChatSessions: [],
+    sessionsTableFeed: null,
+    heldAgentRefs: [],
+    mountSessionsTableFeed: () => () => undefined,
     notifications: [],
     toasts: [],
     pendingApprovals: [],
@@ -446,6 +450,7 @@ function createStubController(stub: StubState, overrides: Partial<AppController>
     completeGfsResourceNavigationPreview,
     ...overrides,
   } as unknown as AppController
+  deriveSessionUnion(controller as never)
   return controller
 }
 

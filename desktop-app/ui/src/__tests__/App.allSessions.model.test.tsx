@@ -299,6 +299,27 @@ function counts(real: Real) {
   }
 }
 
+/**
+ * K1 now that All sessions reads its own catalog feed, since `fromCall`: no
+ * tail (nothing here scrolls the table), at most one head per feed, and, when
+ * `onlyFeed` is given, no head of any other feed. Entering the tab heads its
+ * visible feed and the selection heads the selected agent's, each within its
+ * cooldown.
+ */
+function catalogReadsBounded(real: Real, fromCall: number, onlyFeed?: string) {
+  const perFeed = new Map<string, number>()
+  const calls = real.bridge.catalog.listSessions.mock.calls as Array<
+    [{ agent?: string; cursor?: string }?]
+  >
+  for (const [query] of calls.slice(fromCall)) {
+    if (query?.cursor !== undefined) return false
+    const feed = query?.agent ? `agent:${query.agent}` : 'all'
+    if (onlyFeed !== undefined && feed !== onlyFeed) return false
+    perFeed.set(feed, (perFeed.get(feed) ?? 0) + 1)
+  }
+  return [...perFeed.values()].every(heads => heads <= 1)
+}
+
 /** Resolves every scheduled read (and those they start) and lets the app settle. */
 async function drain(real: Real) {
   for (let round = 0; round < 40; round += 1) {
@@ -499,7 +520,7 @@ function entryChecks(
     {
       advance: delta.advance,
       getIndexBounded: delta.getIndex <= (options.cost === 'fromChat' ? 1 : 0),
-      catalogReadsBounded: delta.catalogReads <= (options.cost === 'fromChat' ? 1 : 0),
+      catalogReadsBounded: catalogReadsBounded(real, start.counts.catalogReads),
     },
     { advance: 1, getIndexBounded: true, catalogReadsBounded: true }
   )
@@ -599,16 +620,17 @@ const setFilter = (filter: Agent | null, mode: Settle) =>
       m.tabs[m.active] = { kind: 'sessions', agentFilter: filter }
       await finish(real, mode)
       if (wasAtRest && real.atRest) {
-        // K1: a filter change is not a navigation and reads nothing.
+        // K1: a filter change is not a navigation and reads no index; it heads
+        // only the filter's own feed, within its cooldown.
         const after = counts(real)
         expectEq(
           'K1 filter',
           [
             after.advance - before.advance,
             after.getIndex - before.getIndex,
-            after.catalogReads - before.catalogReads,
+            catalogReadsBounded(real, before.catalogReads, filter ? `agent:${filter}` : 'all'),
           ],
-          [0, 0, 0]
+          [0, 0, true]
         )
       }
     }

@@ -197,6 +197,7 @@ export interface CatalogFeeds {
   markUnread: (agent: string, chatId: string, write: Promise<unknown>) => void
   /** The chat was opened; `write` as for `markUnread`. */
   clearUnread: (agent: string, chatId: string, write: Promise<unknown>) => void
+  /** A chat deleted here: out of every feed and into the scope's tombstone mask. */
   removeRow: (agent: string, chatId: string) => void
   /** A revoked host: its rows leave every feed until a head brings them back. */
   hideAgent: (agent: string) => void
@@ -276,6 +277,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     loadMenuData &&
     windowOpen() &&
     feed.headInFlight === null
+
+  const closedOnlyByWindow = (feed: CatalogFeedState) =>
+    !windowOpen() && isMounted(feed.key) && loadMenuData && feed.headInFlight === null
 
   const accumulate = (feed: CatalogFeedState, intent: CatalogDeferredHead) => {
     feed.deferred = {
@@ -476,6 +480,8 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       if (!ownsHead(feed, token)) return
       const facade = feed.deferred?.facade ?? token.facade
       if (token.forced || facade !== null) accumulate(feed, { forced: token.forced, facade })
+      // The 429 of a feed's first head: it goes out again when the window ends.
+      else if (!hasPublishedHead(feed)) accumulate(feed, { forced: false, facade: null })
       return
     }
     if (!ownsHead(feed, token)) return
@@ -509,6 +515,12 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       return
     }
     if (!gateOpen(feed)) return
+    if (!intent.forced && intent.facade === null && inCooldown(feed) && feed.headFailures > 0) {
+      // A plain trigger kept through a window does not skip a failed head's
+      // back-off: with the catalog down, an alt-tab is not a request.
+      feed.deferred = null
+      return
+    }
     if (!intent.forced && inCooldown(feed)) {
       if (hasPublishedHead(feed)) {
         feed.deferred = null
@@ -552,6 +564,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     }
     if (!gateOpen(feed)) {
       if (intent.forced || intent.facade !== null) accumulate(feed, intent)
+      // A feed that never published waits for the window to end instead of
+      // showing "loading" until a later trigger: nothing else would ask again.
+      else if (!hasPublishedHead(feed) && closedOnlyByWindow(feed)) accumulate(feed, intent)
       return
     }
     if (!intent.forced && inCooldown(feed)) {
@@ -1182,6 +1197,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
 
   const removeRow: CatalogFeeds['removeRow'] = (agent, chatId) => {
     if (disposed) return
+    mask.tombstones.add(`${agent}:${chatId}`)
     for (const feed of feedsOf(agent)) {
       feed.rows = feed.rows.filter(row => row.agent !== agent || row.chatId !== chatId)
     }

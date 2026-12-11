@@ -104,7 +104,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
     useMcpServersDataController({
       selectedAgent,
     })
-  const { sessionStateByChatId, activeChatId, chatList, latestChatSessions } = useChatListContext()
+  const { sessionStateByChatId, activeChatId, sessionUnion } = useChatListContext()
   const activeSessionState = activeChatId ? sessionStateByChatId[activeChatId] : undefined
   const { hostRuntimeStatus } = useMcpRuntimeContext()
   const { scrollChatToBottom } = useAgentChatActionsContext()
@@ -360,7 +360,7 @@ export function AgentWorkspace({ mode = 'agents', scrollContainerRef }: AgentWor
       ? {
           agentRef: selectedAgent,
           chatId: activeChatId,
-          title: openConversationTitle(chatList, latestChatSessions, selectedAgent, activeChatId),
+          title: openConversationTitle(sessionUnion, selectedAgent, activeChatId),
         }
       : null
 

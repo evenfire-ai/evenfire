@@ -16,6 +16,7 @@ const chatListValue = {
   chatList: [] as Array<{ id: string; title: string; updatedAt: number }>,
   chatListLoading: false,
   sessionStateByChatId: {},
+  sessionUnion: [],
 }
 const actionsValue = {
   chatEndRef: { current: null },

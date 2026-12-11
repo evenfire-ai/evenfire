@@ -18,8 +18,8 @@
  * Holds are read from the controller as an input, like the clock.
  *
  * Probes, which only record and delegate:
- * - `createCatalogFeeds`: the engine, to drive `loadMore` the way the All
- *   sessions table will (C10 is not wired yet), and each publication;
+ * - `createCatalogFeeds`: the engine, to drive `loadMore` on the sidebar's and
+ *   the selected agent's feeds directly, and each publication;
  * - `createSessionFsmStore`: every dispatch with the entry before and after,
  *   and the store, to read the FSM at rest.
  *
@@ -33,24 +33,82 @@
  * - K1 (no `rpc:listSessions` ever; no wake from list commands) and K3 (head
  *   spacing per feed, nothing inside Retry-After, one tail per `loadMore`).
  *
- * Seed: LIST_MODEL_SEED (fixed default), LIST_MODEL_PATH to replay one run,
- * LIST_MODEL_RUNS (default below) for the run count.
+ * Hide sync (F5): deletions (E5) through the real controller, a hide made on
+ * another device, and failing hides (429, 5xx, 400). `fc.scheduler()` also
+ * owns `chat:delete` (H7), the unacknowledged listing, the hide POST (H8) and
+ * the ack (H9). Deleted chats leave the model's lists from the moment storage
+ * answers. Invariants:
+ * - S2 per publication and at rest: a chat whose delete resolved is never
+ *   visible again in either list;
+ * - S5 per ack: the ack's identity is the one main is bound to;
+ * - L3 after `FinalHead`: every tombstone of the user is acknowledged, or the
+ *   hide sync holds a timer to send it again (a back-off or window still open
+ *   past the final head); every one the catalog did not reject is hidden there.
+ *   The sync's timers are real and only `Date` moves with the commands, so a
+ *   probe records them and `FinalHead` fires the ones the clock has passed, in
+ *   place of the wall time that would have fired them; `online` comes after L3
+ *   is judged, so it never stands in for a timer.
+ *
+ * All sessions table (F6): a table hook renders alongside the controller, as
+ * `AllSessionsPage` does, while the sessions tab is the active route: it mounts
+ * its filter's feed and pages it with the real auto-pagination hook, treating
+ * the table as `TABLE_ROWS` rows high (the sentinel is on screen while fewer
+ * rows are visible). It also reads the presentation hook over the session
+ * union. Invariants:
+ * - L5 after `FinalHead`: the table holds the filtered catalog up to a screen
+ *   or to its end, with no hole; at rest, a table with its sentinel on screen
+ *   cannot page (the auto-pagination ran);
+ * - K5 per tail request: at most one tail of the current chain in flight per
+ *   feed, no cursor asked again once answered, no tail after a failed one in
+ *   the same chain;
+ * - S8 at rest: labels unique over the union, every visible row (sidebar,
+ *   selected agent, table) labelled, a chat of `all` titled as `all` has it;
+ * - K6 at rest: the allocator ran at most once per distinct input.
+ *
+ * Races, a second property over the same model: commands that lay out a hole
+ * the commands above reach only by chance, leaving every read in flight for
+ * the scheduler to order — heads of two feeds across a catalog change (S4,
+ * S3), a hold and release with a head in flight (S1), a delete across a hold
+ * or a team switch (with sessions both teams' catalogs list, as the user's
+ * catalog does), and local writes on a chat opened from the
+ * catalog: a send, with or without its terminal, or the terminal of a task
+ * the server was running (L1 over hydrated entries), whose activity the
+ * catalog takes up when its outbox catches up. Per run, catalog pages
+ * and tombstone listings read their source either when they leave or when
+ * they answer: only the first lets a page or a listing carry a state older
+ * than a change that lands while it is in flight.
+ *
+ * Seed: LIST_MODEL_SEED / LIST_MODEL_RACES_SEED (fixed defaults),
+ * LIST_MODEL_PATH / LIST_MODEL_RACES_PATH to replay one run, LIST_MODEL_RUNS
+ * (default below) for the run count of each.
  */
+import { useEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
 import fc, { type Scheduler } from 'fast-check'
 import type { SessionCatalogDbRow } from '@clerum/session-catalog-contract'
+import { DESKTOP_ROUTES } from '@constants/navigation'
 import { CATALOG_LAG_GRACE_MS, CATALOG_PAGE_LIMIT } from '@constants/sessionCatalog'
-import { dbRow, suspendedHostRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { useCatalogAutoPaginate } from '@hooks/useCatalogAutoPaginate'
+import { useSessionPresentationOf } from '@hooks/useSessionPresentation'
+import { dbRow, serverOrder, suspendedHostRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import { RpcProxyClient } from '../../../../../src/rpcProxyClient'
 import type {
   ApprovalDecisionResult,
   CatalogSessionsQuery,
+  ChatAuthorityScope,
+  ChatDeleteFence,
+  ChatTombstoneAck,
   SessionMessagesResult,
 } from '../../../../../src/types'
+import type { useAppController } from '../../useAppController'
+import { currentCatalogSequence } from '../../useChatStore'
 import type { CatalogFeeds } from '../catalogFeeds'
 import type { CatalogPublication } from '../catalogFeeds.types'
 import type { SessionFsmEvent, SessionFsmState, SessionFsmStore } from '../sessionFsm'
+import { useAgentsDataController } from '../useAgentsDataController'
+import type { SessionsTableFeed } from '../useChatListController'
 import {
   type AppControllerClerumHandle,
   type RenderAppControllerResult,
@@ -61,6 +119,9 @@ import { serverSessionMessages } from './__fixtures__/catalogFixtures'
 import {
   type FakeCatalogServer,
   createFakeCatalogServer,
+  hideBadRequest,
+  hideRateLimited,
+  hideServerError,
   invalidCursor,
   rateLimited,
   serverError,
@@ -72,6 +133,7 @@ import { type MockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 const RUNS = Number(process.env.LIST_MODEL_RUNS ?? 100)
 const SEED = Number(process.env.LIST_MODEL_SEED ?? 38_420)
+const RACES_SEED = Number(process.env.LIST_MODEL_RACES_SEED ?? 38_421)
 const A = 'agent-a'
 const B = 'agent-b'
 const C = 'agent-c'
@@ -86,6 +148,12 @@ const PAST_COOLDOWN_MS = 31_000
 const PAST_EVERY_WINDOW_MS = 6 * MINUTE
 const HEAD_COOLDOWN_MS = 30_000
 const RETRY_AFTER_S = 10
+/** The identity another device hides with: the catalog keys hidden keys by user only. */
+const HIDE_OWNER: ChatAuthorityScope = {
+  environmentKey: 'other-device',
+  userId: 'user',
+  teamId: null,
+}
 /** The OAuth completion buffer keeps a completion this long. */
 const OAUTH_BUFFER_TTL_MS = 45_000
 
@@ -110,6 +178,23 @@ const probe = vi.hoisted(() => ({
   onLocalKnown: null as null | ((agent: string, chatId: string) => void),
   onReset: null as null | (() => void),
 }))
+
+/** Runs of the #1651 allocator, read by K6. */
+const allocator = vi.hoisted(() => ({ agents: 0, sessions: 0 }))
+vi.mock('@lib/agentDisplayLabels', async importOriginal => {
+  const mod = await importOriginal<typeof import('@lib/agentDisplayLabels')>()
+  return {
+    ...mod,
+    agentDisplayLabels: (...args: Parameters<typeof mod.agentDisplayLabels>) => {
+      allocator.agents += 1
+      return mod.agentDisplayLabels(...args)
+    },
+    sessionDisplayLabels: (...args: Parameters<typeof mod.sessionDisplayLabels>) => {
+      allocator.sessions += 1
+      return mod.sessionDisplayLabels(...args)
+    },
+  }
+})
 
 // Main's IPC module, only to derive the cursor sanitizer's rejection.
 type IpcHandler = (event: unknown, payload?: unknown) => Promise<unknown>
@@ -171,6 +256,66 @@ vi.mock('../catalogFeeds', async importOriginal => {
   }
 })
 
+/**
+ * Timers the hide sync armed (retry, rate-limit window, back-off, batch
+ * pause), each owned by the sync that armed it: delegated, and recorded so
+ * `FinalHead` can fire the ones the moved clock has passed.
+ */
+type HideTimer = {
+  owner: number
+  dueAt: number
+  state: 'armed' | 'fired' | 'cleared'
+  handle: unknown
+  callback: () => void
+}
+const hideTimers = vi.hoisted(() => ({
+  list: [] as HideTimer[],
+  /** The sync of the mounted controller (the last one created). */
+  owner: 0,
+  /**
+   * Index of the first timer armed once no fault can reach a hide any more
+   * (the final head, after its faults are cleared and in-flight work drains).
+   * Only a timer armed before it may excuse a tombstone (L3): a later one is
+   * the sync failing on its own.
+   */
+  faultFreeFrom: Number.POSITIVE_INFINITY,
+  clearTimer: null as null | ((handle: unknown) => void),
+}))
+vi.mock('../hiddenSessionsSync', async importOriginal => {
+  const mod = await importOriginal<typeof import('../hiddenSessionsSync')>()
+  return {
+    ...mod,
+    createHiddenSessionsSync: (deps: Parameters<typeof mod.createHiddenSessionsSync>[0]) => {
+      const owner = ++hideTimers.owner
+      hideTimers.clearTimer = deps.clearTimer
+      return mod.createHiddenSessionsSync({
+        ...deps,
+        setTimer: (callback, ms) => {
+          const timer: HideTimer = {
+            owner,
+            dueAt: deps.now() + ms,
+            state: 'armed',
+            handle: null,
+            callback,
+          }
+          timer.handle = deps.setTimer(() => {
+            if (timer.state !== 'armed') return
+            timer.state = 'fired'
+            callback()
+          }, ms)
+          hideTimers.list.push(timer)
+          return timer
+        },
+        clearTimer: handle => {
+          const timer = handle as HideTimer
+          if (timer.state === 'armed') timer.state = 'cleared'
+          deps.clearTimer(timer.handle)
+        },
+      })
+    },
+  }
+})
+
 vi.mock('../sessionFsm', async importOriginal => {
   const mod = await importOriginal<typeof import('../sessionFsm')>()
   return {
@@ -228,10 +373,10 @@ vi.mock('../sessionFsm', async importOriginal => {
 })
 
 const DEBUG = process.env.LIST_MODEL_DEBUG === '1'
-/** Opt-in tally of what the runs reached, to see the oracle is not vacuous. */
+/** What the runs of one property reached, to see the oracle is not vacuous. */
 const tally = new Map<string, number>()
 function count(what: string, n = 1) {
-  if (DEBUG) tally.set(what, (tally.get(what) ?? 0) + n)
+  tally.set(what, (tally.get(what) ?? 0) + n)
 }
 /**
  * The run's trace travels with its failure: a replayed path need not
@@ -242,6 +387,69 @@ function debug(line: string) {
   traceLines.push(line)
   if (traceLines.length > 600) traceLines.shift()
   if (DEBUG) process.stderr.write(`${line}\n`)
+}
+
+// ─── All sessions table ──────────────────────────────────────────────────────
+
+/** The table's height in rows: its sentinel is on screen while fewer are visible. */
+const TABLE_ROWS = 70
+
+const identities = new WeakMap<object, number>()
+let nextIdentity = 0
+function identity(value: object) {
+  let id = identities.get(value)
+  if (id === undefined) {
+    id = ++nextIdentity
+    identities.set(value, id)
+  }
+  return id
+}
+
+/** What the table and the presentation hook saw in the last render. */
+const tableProbe = {
+  open: false,
+  filter: null as string | null,
+  feed: null as SessionsTableFeed | null,
+  presentation: null as ReturnType<typeof useSessionPresentationOf> | null,
+  /** Distinct allocator inputs the renders saw (K6). */
+  agentInputs: new Set<string>(),
+  sessionInputs: new Set<string>(),
+}
+
+function resetTableProbe() {
+  tableProbe.open = false
+  tableProbe.filter = null
+  tableProbe.feed = null
+  tableProbe.presentation = null
+  tableProbe.agentInputs.clear()
+  tableProbe.sessionInputs.clear()
+  allocator.agents = 0
+  allocator.sessions = 0
+}
+
+/**
+ * The All sessions table without its markup: while the sessions tab is the
+ * active route it mounts its filter's feed and pages it with the real
+ * auto-pagination hook, its sentinel on screen while fewer than `TABLE_ROWS`
+ * rows show. It reads the presentation hook over the session union.
+ */
+function useModelTable(vm: ReturnType<typeof useAppController>) {
+  const tab = vm.activeWorkspaceTab?.kind === 'sessions' ? vm.activeWorkspaceTab : undefined
+  const open = vm.navItem === DESKTOP_ROUTES.sessions && tab !== undefined
+  const filter = tab?.sessions?.agentFilter ?? null
+  const mount = vm.mountSessionsTableFeed
+  useEffect(() => (open ? mount(filter) : undefined), [open, filter, mount])
+  const key = filter === null ? 'all' : `agent:${filter}`
+  const feed = open && vm.sessionsTableFeed?.key === key ? vm.sessionsTableFeed : null
+  useCatalogAutoPaginate(feed, feed !== null && !feed.loading && feed.rows.length < TABLE_ROWS)
+  const { agentDisplayByName, agentNames } = useAgentsDataController()
+  const presentation = useSessionPresentationOf(vm.latestChatSessions, vm.sessionUnion)
+  tableProbe.agentInputs.add(`${identity(agentDisplayByName)}|${identity(agentNames)}`)
+  tableProbe.sessionInputs.add(`${identity(vm.sessionUnion)}|${identity(presentation.agentLabels)}`)
+  tableProbe.open = open
+  tableProbe.filter = filter
+  tableProbe.feed = feed
+  tableProbe.presentation = presentation
 }
 
 // ─── Real side ────────────────────────────────────────────────────────────────
@@ -291,6 +499,7 @@ type Real = {
   headCalls: Array<{
     order: number
     feed: string
+    issuedTeam: Team
     rows: SessionCatalogDbRow[]
     items?: Array<{ agent: string; chatId: string; lastActivityAt?: string }>
   }>
@@ -303,6 +512,7 @@ type Real = {
   failNextHead: boolean
   rateLimitNext: boolean
   rejectNextTail: boolean
+  failNextTail: boolean
   staleNextTail: boolean
   longNextCursor: boolean
   // Ledger.
@@ -332,9 +542,58 @@ type Real = {
     longCursor: Error
     revoked: Error
     notPending: ApprovalDecisionResult
+    hideRateLimit: Error
+    hideServer: Error
+    hideBadRequest: Error
   }
   /** K7: transcript reads and wakes when the completion fired, checked at the first decide. */
   k7: { loads: number; wakes: number; checked: boolean }
+  /** Tails as they left the renderer, with their chain and outcome (K5). */
+  tails: Array<{
+    feed: string
+    chainId: number
+    cursor: string
+    state: 'pending' | 'ok' | 'failed' | 'rateLimited'
+  }>
+  /** Chats whose `chat:delete` resolved (H7): out of every list from then on (S2). */
+  deleted: Set<string>
+  /** The next hide POST fails this way. */
+  hideFault: null | 'rateLimit' | 'server' | 'badRequest'
+  /** End of the Retry-After of a hide answered with 429: no hide POST before it. */
+  hideRetryUntil: number
+  /** The catalog's hidden cap is full until the next hide POST meets it. */
+  hideCapFull: boolean
+  /** A capped hide was answered in this run: later hides are judged hidden (L3). */
+  hideCapMet: boolean
+  /** Keys the catalog answered `hidden_limit`: settled by their ack, never sent again (L3). */
+  hideLimitedKeys: Set<string>
+  /** `chat:getIndex` answers without the scheduler (a held gesture's own reads). */
+  indexUnscheduled: boolean
+  /**
+   * Local writes the session catalog has not caught up with yet: control-api's
+   * outbox raises the session's activity to the write's instant, some time
+   * after the write. Key → that instant.
+   */
+  outboxPending: Map<string, number>
+  /**
+   * Tasks whose end the outbox has not brought to the catalog yet: until it
+   * catches up, the session still reads as running that task. Key → task.
+   */
+  outboxEndsTask: Map<string, string>
+  /** The team main was bound to when each catalog request left, by `issueSeq`. */
+  issuedTeamBySeq: Map<number, Team>
+  /**
+   * While L1 is judged: the local stamp the view shows for a chat the engine
+   * and the index stamped differently.
+   */
+  stampChoice: Map<string, number>
+  /**
+   * Catalog pages and tombstone listings read their source when they leave and
+   * only their answer waits for the scheduler, as a server or main answering a
+   * request that the network or the IPC then holds. Otherwise they read it when
+   * the scheduler lets them answer.
+   */
+  readAtIssue: boolean
 }
 
 function view(real: Real) {
@@ -355,6 +614,15 @@ function teamPrefix(team: Team) {
   return `${team === 'team-1' ? 't1' : 't2'}r${runId}-`
 }
 
+/**
+ * Sessions both teams' catalogs list. The catalog is the user's: a team only
+ * decides which hosts it may show, so a session of a host both teams grant is
+ * in both (control-api `readService` LIST_SQL).
+ */
+function sharedPrefix() {
+  return `shr${runId}-`
+}
+
 function currentServerTeam(real: Real): Team {
   return view(real).getCurrentTeamId() === 'team-2' ? 'team-2' : 'team-1'
 }
@@ -369,6 +637,24 @@ function serverRow(real: Real, agent: string, chatId: string) {
 
 function now() {
   return Date.now()
+}
+
+/**
+ * A session changes on the server: the catalog is the user's, so every team
+ * whose catalog lists it (a shared session) answers with the new row.
+ */
+function replaceRow(
+  real: Real,
+  target: { hostRef: string; chatId: string },
+  next: SessionCatalogDbRow
+) {
+  for (const server of Object.values(real.servers)) {
+    const rows = server.rows()
+    if (!rows.some(r => r.hostRef === target.hostRef && r.chatId === target.chatId)) continue
+    server.setRows(
+      rows.map(r => (r.hostRef === target.hostRef && r.chatId === target.chatId ? next : r))
+    )
+  }
 }
 
 async function settle(rounds = 1) {
@@ -490,6 +776,15 @@ function onDispatch(real: Real, d: Dispatch) {
       `phase=${d.before?.phase}->${d.after?.phase} local=${entry.lastLocalAt} applied=${entry.lastAppliedSeq}`
   )
   if (event.type === 'CATALOG_SNAPSHOT') {
+    // A page still running a task this device saw end: the outbox lags (S4).
+    const lagging = real.outboxEndsTask.get(d.key.replace('::', ':'))
+    if (
+      lagging !== undefined &&
+      d.before?.phase !== 'processing' &&
+      event.activeTaskId === lagging
+    ) {
+      count('pages of an ended task the outbox lags')
+    }
     const withinGrace =
       entry.lastLocalAt !== null && event.issuedAt - entry.lastLocalAt < CATALOG_LAG_GRACE_MS
     const applicable = event.issueSeq > entry.lastAppliedSeq && !withinGrace
@@ -506,8 +801,15 @@ function onDispatch(real: Real, d: Dispatch) {
     }
     entry.lastAppliedSeq = event.issueSeq
     // S3: a page of another team's scope changes no entry of the current one.
+    // The team that asked for the page decides, since a shared session's key
+    // cannot; a key only the other team's catalog lists is another scope too,
+    // whoever asked (a page answered from the catalog of a team since left).
     const team = currentServerTeam(real)
-    if (d.after !== d.before && !d.key.includes(`::${teamPrefix(team)}`)) {
+    const issuedTeam = real.issuedTeamBySeq.get(event.issueSeq)
+    const otherScope =
+      (issuedTeam !== undefined && issuedTeam !== team) ||
+      (!d.key.includes(`::${teamPrefix(team)}`) && !d.key.includes(`::${sharedPrefix()}`))
+    if (d.after !== d.before && otherScope) {
       violation(real, 'S3', `${d.key}: a page of another scope changed it (now ${team})`)
     }
     if (!event.pendingApproval && (d.before?.pendingApproval || d.before?.catalogConnect)) {
@@ -564,6 +866,8 @@ function byActivity(a: Row, b: Row) {
  * activity into the index, which is no activity of this device (E20).
  */
 function localActivity(real: Real, key: string): number {
+  const chosen = real.stampChoice.get(key)
+  if (chosen !== undefined) return chosen
   // The engine's own stamp wins while it lives: the index stamps when the disk
   // write lands, which can be a command later than the message.
   const bump = real.bumps.get(key)
@@ -571,6 +875,51 @@ function localActivity(real: Real, key: string): number {
   const entry = real.local.get(key)
   const indexed = entry && (entry.origin === 'local' || locallyWritten(real).has(key))
   return indexed ? entry.at : -Infinity
+}
+
+/**
+ * Local activity stamped twice: the engine's stamp (E10) and a later one the
+ * index wrote when the disk write landed after the clock moved. An index read
+ * since (a facade, a restart) folds the later one in; until then the engine's
+ * holds. Either is this device's activity: L1 takes the one the view shows and
+ * judges the row's activity and place with it. The later stamp, or undefined.
+ */
+function laterIndexStamp(real: Real, key: string): number | undefined {
+  const bump = real.bumps.get(key)
+  const entry = real.local.get(key)
+  return bump !== undefined &&
+    entry !== undefined &&
+    entry.at > bump &&
+    (entry.origin === 'local' || locallyWritten(real).has(key))
+    ? entry.at
+    : undefined
+}
+
+/**
+ * For each chat stamped twice, the stamp the view shows: the index's when the
+ * row's activity is the index's, else the engine's (also when no feed shows
+ * the row: the later stamp would only keep it longer as a candidate).
+ */
+function chooseStamps(real: Real) {
+  const v = view(real)
+  const shown = new Map<string, string>()
+  for (const s of v.chatList) {
+    if (v.selectedAgent) shown.set(`${v.selectedAgent}:${s.id}`, s.updatedAt)
+  }
+  for (const s of v.latestChatSessions) shown.set(`${s.agentRef}:${s.id}`, s.updatedAt)
+  real.stampChoice.clear()
+  for (const [key, bump] of real.bumps) {
+    const later = laterIndexStamp(real, key)
+    if (later === undefined) continue
+    const [agent, chatId] = key.split(':') as [string, string]
+    const head = [...real.headRows.values()]
+      .flat()
+      .filter(r => r.hostRef === agent && r.chatId === chatId)
+      .map(r => Number(r.lastActivityAt))
+    const server = Math.max(-Infinity, ...head)
+    const showsLater = shown.get(key) === new Date(Math.max(server, later)).toISOString()
+    real.stampChoice.set(key, showsLater ? later : bump)
+  }
 }
 
 /** Chats with a transcript write of this device (a send, a reply): E10 in the index. */
@@ -639,7 +988,9 @@ function expectedFeed(real: Real, agent: string | null): Row[] {
       candidates.push({ agent: chatAgent, chatId, at: Number.isFinite(at) ? at : (entry?.at ?? 0) })
     }
   }
-  return [...page, ...candidates].filter(r => visibleToModel(real, r.agent)).sort(byActivity)
+  return [...page, ...candidates]
+    .filter(r => visibleToModel(real, r.agent) && !real.deleted.has(`${r.agent}:${r.chatId}`))
+    .sort(byActivity)
 }
 
 function checkL1(
@@ -647,19 +998,40 @@ function checkL1(
   feeds: { all: boolean; agent: boolean } = { all: true, agent: true },
   activeAtHead: string | null = null
 ) {
+  chooseStamps(real)
+  try {
+    judgeL1(real, feeds, activeAtHead)
+  } finally {
+    real.stampChoice.clear()
+  }
+}
+
+function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHead: string | null) {
   const v = view(real)
   const key = (r: { agent: string; chatId: string }) => `${r.agent}:${r.chatId}`
-  // Either way is accepted for two kinds of local row:
+  // Either way is accepted for these local rows:
   // - local activity on a chat no feed held: it is dropped, and the chat shows
   //   from the next index read or head on (accepted out of scope);
   // - an unsent chat whose create lost its race is not announced, and shows
   //   from the next read of its index on (preexisting);
   // - a chat whose local writes were all issued before a hydration created its
   //   entry: the entry keeps the server mark until a later write, so a re-read
-  //   index does not count those writes as local activity (accepted out of scope).
+  //   index does not count those writes as local activity (accepted out of scope);
+  // - a send past the grace that the outbox has not brought to the catalog
+  //   yet: it shows again from the head after the catch-up. A rejoined task's
+  //   end is not excused: its reply is a local write the index keeps, so the
+  //   row holds its activity and place while the catalog still lists the task.
   const beforeCreate = writtenOnlyBeforeCreate(real)
+  for (const k of real.outboxEndsTask.keys()) {
+    if (now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS) {
+      count('rejoined chats judged past the grace before the catch-up')
+    }
+  }
   const undetermined = new Set([
     ...real.unloadedActivity,
+    ...[...real.outboxPending.keys()].filter(
+      k => !real.outboxEndsTask.has(k) && now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
+    ),
     ...[...real.local.values()]
       .filter(
         l =>
@@ -673,9 +1045,20 @@ function checkL1(
       .filter(r => !undetermined.has(key(r)))
       .map(key)
       .join(', ')
+  // A feed the open table paged holds catalog rows past its head's page too:
+  // L1 judges the head's page and candidates, L5 judges what paging brought.
+  const pagedBeyondHead = (feedKey: string, expected: Row[]) => {
+    if (!tableProbe.open || tableProbe.feed?.key !== feedKey) return () => true
+    const head = new Set(expected.map(key))
+    const catalog = new Set(
+      real.servers[real.serverTeam].rows().map(r => `${r.hostRef}:${r.chatId}`)
+    )
+    return (r: { agent: string; chatId: string }) => head.has(key(r)) || !catalog.has(key(r))
+  }
   const all = v.latestChatSessions.map(s => ({ agent: s.agentRef, chatId: s.id }))
   if (feeds.all) {
     const expected = expectedFeed(real, null)
+    const judged = all.filter(pagedBeyondHead('all', expected))
     const head = real.headRows.get('all') ?? []
     const model = expected
       .slice(0, 8)
@@ -685,13 +1068,15 @@ function checkL1(
         return `${key(r)}@${r.at}(server ${row ? Number(row.lastActivityAt) : '-'}, local ${local})`
       })
       .join(' ')
-    expect(label(all), `L1 all\nmodel: ${model}\n${trail(real)}`).toBe(label(expected))
+    expect(label(judged), `L1 all\nmodel: ${model}\n${trail(real)}`).toBe(label(expected))
   }
   const selected = v.selectedAgent
   if (selected && feeds.agent) {
     const active = v.activeChatId ? `${selected}:${v.activeChatId}` : null
-    const actual = v.chatList.map(s => ({ agent: selected, chatId: s.id }))
     const expected = expectedFeed(real, selected)
+    const actual = v.chatList
+      .map(s => ({ agent: selected, chatId: s.id }))
+      .filter(pagedBeyondHead(`agent:${selected}`, expected))
     // The open chat keeps its row out of chain, also when the head that merged
     // it auto-selected another one (A4 Fuera, r8).
     const withoutActive = (rows: Array<{ agent: string; chatId: string }>) =>
@@ -749,6 +1134,10 @@ function checkAtRest(real: Real) {
     ...(v.selectedAgent ? v.chatList.map(s => ({ agent: v.selectedAgent!, chatId: s.id })) : []),
   ]
   for (const row of lists) {
+    // S2: a chat deleted in storage never shows again.
+    if (real.deleted.has(`${row.agent}:${row.chatId}`)) {
+      violation(real, 'S2', `${row.agent}:${row.chatId} is visible after its delete resolved`)
+    }
     // S1: access and scope of every visible row.
     if (!(real.agentNames as string[]).includes(row.agent)) {
       violation(real, 'S1', `${row.agent}:${row.chatId} is out of the agent list`)
@@ -758,7 +1147,8 @@ function checkAtRest(real: Real) {
     }
     if (
       !createdKeys.has(`${row.agent}:${row.chatId}`) &&
-      !row.chatId.startsWith(teamPrefix(team))
+      !row.chatId.startsWith(teamPrefix(team)) &&
+      !row.chatId.startsWith(sharedPrefix())
     ) {
       violation(real, 'S1', `${row.agent}:${row.chatId} is from another team (now ${team})`)
     }
@@ -804,6 +1194,140 @@ function checkAtRest(real: Real) {
   if (real.clerum.rpc.listSessions.mock.calls.length > 0) {
     violation(real, 'K1', 'rpc:listSessions was called')
   }
+  checkTableAtRest(real)
+}
+
+/**
+ * K5, as a tail leaves the renderer: at most one tail of a feed's current chain
+ * in flight, a cursor answered once is not asked again, and a chain whose tail
+ * failed asks no more until a head replaces it (or Retry, which the model does
+ * not press).
+ */
+function trackTail(real: Real, query: CatalogSessionsQuery) {
+  if (query.cursor === undefined) return null
+  const feed = feedOf(query)
+  const chainId = probe.feeds?.feedState(feed as never)?.tailInFlight?.chainId
+  if (chainId === undefined) return null
+  const sameChain = real.tails.filter(t => t.feed === feed && t.chainId === chainId)
+  if (sameChain.some(t => t.state === 'pending')) {
+    violation(real, 'K5', `${feed}: two tails of chain ${chainId} in flight`)
+  }
+  if (sameChain.some(t => t.state === 'ok' && t.cursor === query.cursor)) {
+    violation(real, 'K5', `${feed}: cursor of chain ${chainId} asked again after its answer`)
+  }
+  if (sameChain.some(t => t.state === 'failed')) {
+    violation(real, 'K5', `${feed}: a tail of chain ${chainId} after a failed one`)
+  }
+  const tail = { feed, chainId, cursor: query.cursor, state: 'pending' as const }
+  real.tails.push(tail as Real['tails'][number])
+  return real.tails[real.tails.length - 1]!
+}
+
+/** S8 and K6 on the presentation hook, and the table's auto-pagination, at rest. */
+function checkTableAtRest(real: Real) {
+  const v = view(real)
+  const presentation = tableProbe.presentation
+  const feed = tableProbe.feed
+  // E1 at rest: a table whose sentinel is on screen has nothing left it can page.
+  if (feed && !feed.loading && feed.rows.length < TABLE_ROWS && feed.canPaginate) {
+    violation(real, 'L5', `${feed.key}: the sentinel is on screen and the feed can still page`)
+  }
+  // The table's own rows, as the lists' (S1, S2): L5 only finds the rows it
+  // lacks, so a row that does not belong there is judged here.
+  const team = currentServerTeam(real)
+  for (const row of feed?.rows ?? []) {
+    const key = `${row.agentRef}:${row.id}`
+    if (tableProbe.filter !== null && row.agentRef !== tableProbe.filter) {
+      violation(real, 'L5', `${feed!.key}: ${key} is outside the table's filter`)
+    }
+    if (real.deleted.has(key)) {
+      violation(real, 'S2', `${key} is in the table after its delete resolved`)
+    }
+    if (!visibleToModel(real, row.agentRef)) {
+      violation(real, 'S1', `${key} is in the table without access to its host`)
+    }
+    if (
+      !real.local.has(key) &&
+      !row.id.startsWith(teamPrefix(team)) &&
+      !row.id.startsWith(sharedPrefix())
+    ) {
+      violation(real, 'S1', `${key} is in the table from another team (now ${team})`)
+    }
+  }
+  if (presentation) {
+    const labels = Object.values(presentation.sessionLabels).map(p => p.label)
+    if (new Set(labels).size !== labels.length) violation(real, 'S8', 'two sessions share a label')
+    const agentLabels = Object.values(presentation.agentLabels)
+    if (new Set(agentLabels).size !== agentLabels.length) {
+      violation(real, 'S8', 'two agents share a label')
+    }
+    const shown = [
+      ...v.latestChatSessions,
+      ...(v.selectedAgent ? v.chatList.map(chat => ({ ...chat, agentRef: v.selectedAgent! })) : []),
+      ...(feed?.rows ?? []),
+    ]
+    for (const row of shown) {
+      if (!presentation.sessionLabels[sessionPresentationKey(row.agentRef, row.id)]) {
+        violation(real, 'S8', `${row.agentRef}:${row.id} is shown without a label`)
+      }
+    }
+    for (const row of v.latestChatSessions) {
+      const title = presentation.sessionLabels[sessionPresentationKey(row.agentRef, row.id)]?.title
+      if (title !== undefined && title !== row.title) {
+        violation(real, 'S8', `${row.agentRef}:${row.id} is titled "${title}", not as in \`all\``)
+      }
+    }
+  }
+  // K6: the allocator runs only when its inputs change.
+  if (allocator.agents > tableProbe.agentInputs.size) {
+    violation(
+      real,
+      'K6',
+      `agent labels allocated ${allocator.agents}× for ${tableProbe.agentInputs.size} inputs`
+    )
+  }
+  if (allocator.sessions > tableProbe.sessionInputs.size) {
+    violation(
+      real,
+      'K6',
+      `session labels allocated ${allocator.sessions}× for ${tableProbe.sessionInputs.size} inputs`
+    )
+  }
+}
+
+/**
+ * L5 after a head nothing races: an open table holds the filtered catalog in
+ * the catalog's order up to a screen of rows, or all of it, with no hole. Chats
+ * this device knows locally may survive out of order, so they are not judged.
+ */
+function checkL5(real: Real) {
+  const feed = tableProbe.feed
+  if (!tableProbe.open || !feed || feed.loading || feed.failureRow !== null) return
+  if (now() < real.retryUntil) return
+  const filter = tableProbe.filter
+  const shown = new Set(feed.rows.map(row => `${row.agentRef}:${row.id}`))
+  const expected = real.servers[real.serverTeam]
+    .rows()
+    .filter(
+      row =>
+        (filter === null || row.hostRef === filter) &&
+        visibleToModel(real, row.hostRef) &&
+        !real.deleted.has(`${row.hostRef}:${row.chatId}`)
+    )
+    .sort(serverOrder)
+    .map(row => `${row.hostRef}:${row.chatId}`)
+  count('L5 checked')
+  count('L5 rows', feed.rows.length)
+  const missing = expected.filter(key => !shown.has(key))
+  if (feed.rows.length < TABLE_ROWS && missing.length > 0) {
+    violation(real, 'L5', `${feed.key}: ${missing.length} rows unreachable (first ${missing[0]})`)
+    return
+  }
+  const firstMissing = expected.findIndex(key => !shown.has(key))
+  if (firstMissing < 0) return
+  const known = (key: string) => real.local.has(key) || real.everActive.has(key)
+  const hole = expected.slice(firstMissing).find(key => shown.has(key) && !known(key))
+  if (hole) violation(real, 'L5', `${feed.key}: ${expected[firstMissing]} missing above ${hole}`)
 }
 
 function trail(real: Real) {
@@ -913,6 +1437,46 @@ async function gesture(real: Real, start: () => Promise<unknown>): Promise<boole
   return done
 }
 
+/**
+ * Starts a user gesture without releasing any scheduled work, so what the
+ * reads before it asked stays in flight for the next step to race. Every
+ * `chat:getIndex` issued while it runs answers at once, whoever asks for it,
+ * not only the gesture's own: the race is over catalog pages, tombstone
+ * listings and storage, not over index reads.
+ */
+async function heldGesture(real: Real, start: () => Promise<unknown>): Promise<boolean> {
+  let done = false
+  real.indexUnscheduled = true
+  try {
+    act(() => {
+      void start()
+        .catch(() => undefined)
+        .finally(() => {
+          done = true
+        })
+    })
+    for (let round = 0; round < 10 && !done; round += 1) {
+      await settle()
+      await storeIdle()
+    }
+  } finally {
+    real.indexUnscheduled = false
+  }
+  return done
+}
+
+/**
+ * Heads of the mounted feeds leave past their cooldown (E11) and stay in
+ * flight: they carry the catalog as it is now.
+ */
+async function headsInFlight(real: Real) {
+  real.clock.offset += PAST_COOLDOWN_MS
+  act(() => {
+    window.dispatchEvent(new Event('focus'))
+  })
+  await settle()
+}
+
 function visibleChats(real: Real, agent: string): string[] {
   const v = view(real)
   return v.latestChatSessions.filter(s => s.agentRef === agent).map(s => s.id)
@@ -973,9 +1537,9 @@ class SelectAgent extends Step {
 }
 
 /**
- * E2: the All sessions filter; no feed of its own yet (C10 lands in F6). From
- * the chat route it opens the sessions tab first, a navigation that re-runs the
- * selection (E15), so it counts as a selection here.
+ * E2: the All sessions filter; the table mounts the filter's feed and pages it.
+ * From the chat route it opens the sessions tab first, a navigation that re-runs
+ * the selection (E15), so it counts as a selection here.
  */
 class SetFilter extends Step {
   selects = true
@@ -1005,17 +1569,21 @@ class TeamSwitch extends Step {
     return 'teamSwitch'
   }
   async apply(real: Real) {
-    const target: Team = currentServerTeam(real) === 'team-1' ? 'team-2' : 'team-1'
-    // A new scope rebuilds the feeds from the index: live activity is not carried over.
-    real.bumps.clear()
-    real.bumpOrder.clear()
-    real.known.clear()
-    real.unloadedActivity.clear()
-    // A new scope drops every hold: that release (E9) forces its own heads.
-    if ([A, B, C].some(agent => view(real).isHostAccessBlocked(agent))) grantForcedHead(real)
-    const done = await gesture(real, () => view(real).handleEnsureTeamContext({ teamId: target }))
-    if (!done) throw new Error('the team switch did not finish')
+    await switchTeam(real)
   }
+}
+
+async function switchTeam(real: Real) {
+  const target: Team = currentServerTeam(real) === 'team-1' ? 'team-2' : 'team-1'
+  // A new scope rebuilds the feeds from the index: live activity is not carried over.
+  real.bumps.clear()
+  real.bumpOrder.clear()
+  real.known.clear()
+  real.unloadedActivity.clear()
+  // A new scope drops every hold: that release (E9) forces its own heads.
+  if ([A, B, C].some(agent => view(real).isHostAccessBlocked(agent))) grantForcedHead(real)
+  const done = await gesture(real, () => view(real).handleEnsureTeamContext({ teamId: target }))
+  if (!done) throw new Error('the team switch did not finish')
 }
 
 /** E8: a rename answered with a revoked host holds it. */
@@ -1031,16 +1599,27 @@ class Hold extends Step {
     return `hold(${this.agent})`
   }
   async apply(real: Real) {
-    real.clerum.rpc.renameSession.mockRejectedValueOnce(real.failures.revoked)
-    // A millisecond on each side, so a page's issue time says on which side of the hold it left.
-    real.clock.offset += 1
-    const wasHeld = view(real).isHostAccessBlocked(this.agent)
-    await gesture(real, () =>
-      view(real).handleRenameChatForAgent(this.agent, `${this.agent}-x`, 'held')
-    )
-    if (!wasHeld && view(real).isHostAccessBlocked(this.agent)) real.holdAt.set(this.agent, now())
-    real.clock.offset += 1
+    await holdHost(real, this.agent, gesture)
   }
+}
+
+/**
+ * E8 through a rename the host answers as revoked. `run` drives the gesture:
+ * `gesture` releases scheduled work until it settles, `heldGesture` leaves
+ * every scheduled read in flight.
+ */
+async function holdHost(
+  real: Real,
+  agent: Agent,
+  run: (real: Real, start: () => Promise<unknown>) => Promise<boolean>
+) {
+  real.clerum.rpc.renameSession.mockRejectedValueOnce(real.failures.revoked)
+  // A millisecond on each side, so a page's issue time says on which side of the hold it left.
+  real.clock.offset += 1
+  const wasHeld = view(real).isHostAccessBlocked(agent)
+  await run(real, () => view(real).handleRenameChatForAgent(agent, `${agent}-x`, 'held'))
+  if (!wasHeld && view(real).isHostAccessBlocked(agent)) real.holdAt.set(agent, now())
+  real.clock.offset += 1
 }
 
 /** E12: a rename the host accepts. */
@@ -1138,7 +1717,7 @@ class RemoteActivity extends Step {
     if (rows.length === 0) return
     real.clock.offset += 1_000
     const target = rows[this.pick % rows.length]!
-    server.setRows(rows.map(r => (r === target ? { ...r, lastActivityAt: now() } : r)))
+    replaceRow(real, target, { ...target, lastActivityAt: now() })
   }
 }
 
@@ -1197,7 +1776,7 @@ class RemoteApproval extends Step {
                   },
                 }),
           })
-    server.setRows(rows.map(r => (r === target ? next : r)))
+    replaceRow(real, target, next)
   }
 }
 
@@ -1237,10 +1816,10 @@ class ResolveOpenRemotely extends Step {
     const rows = server.rows()
     const target = rows.find(r => r.hostRef === v.selectedAgent && r.chatId === v.activeChatId)
     if (!target?.pendingApproval) return
-    server.setRows(
-      rows.map(r =>
-        r === target ? dbRow(r.hostRef, r.chatId, Number(r.lastActivityAt), { title: r.title }) : r
-      )
+    replaceRow(
+      real,
+      target,
+      dbRow(target.hostRef, target.chatId, Number(target.lastActivityAt), { title: target.title })
     )
   }
 }
@@ -1328,12 +1907,640 @@ class FailNextHead extends Step {
   }
 }
 
+/** The next tail meets a catalog outage: the chain keeps its cursor and pages no more. */
+class FailNextTail extends Step {
+  label() {
+    return 'failNextTail'
+  }
+  async apply(real: Real) {
+    real.failNextTail = true
+  }
+}
+
 class RateLimitNext extends Step {
   label() {
     return 'rateLimitNext'
   }
   async apply(real: Real) {
     real.rateLimitNext = true
+  }
+}
+
+/** E5: delete a chat the `all` list shows, through the confirmation's two steps. */
+class DeleteChat extends Step {
+  /** Deleting the open chat opens another one, or creates one. */
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `delete(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const rows = view(real).latestChatSessions
+    if (rows.length === 0) return
+    const row = rows[this.pick % rows.length]!
+    const start = async () => {
+      const deletion = await view(real).captureChatDeleteFence(row.agentRef)
+      return view(real).handleDeleteChatForAgent(row.agentRef, row.id, deletion)
+    }
+    if (this.after === 'rest') {
+      await gesture(real, start)
+      return
+    }
+    // Left in flight: the next commands land inside H7, H8 or H9.
+    act(() => {
+      void start().catch(() => undefined)
+    })
+  }
+}
+
+// ─── Compound races ───────────────────────────────────────────────────────────
+// Each one lays out the events of a hole in a fixed order and leaves every
+// scheduled read in flight: the scheduler still picks which answers first.
+
+/**
+ * Heads of two feeds overlap across a catalog change: the mounted feeds' heads
+ * leave with the catalog as it is, a session of another
+ * agent changes its approval, and selecting that agent sends its feed's head
+ * with the change. Either may answer first; the older page must not undo the
+ * newer one (S4 per dispatch, S3 per publication).
+ */
+class OverlappingHeads extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `overlappingHeads(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const selected = view(real).selectedAgent
+    const firstPage = real.servers[currentServerTeam(real)]
+      .rows()
+      .sort(serverOrder)
+      .slice(0, CATALOG_PAGE_LIMIT)
+      .filter(r => r.hostRef !== selected && visibleToModel(real, r.hostRef))
+    if (firstPage.length === 0) return
+    const target = firstPage[this.pick % firstPage.length]!
+    await headsInFlight(real)
+    real.nextId += 1
+    real.clock.offset += 1_000
+    const at = Number(target.lastActivityAt)
+    replaceRow(
+      real,
+      target,
+      target.pendingApproval
+        ? dbRow(target.hostRef, target.chatId, at, { title: target.title })
+        : suspendedHostRow(target.hostRef, target.chatId, at, {
+            activeTaskId: `task-${real.nextId}`,
+            pendingConnect: { mcpServerName: X, requestId: `req-${real.nextId}` },
+          })
+    )
+    act(() => {
+      view(real).handleSelectChatAgent(target.hostRef)
+    })
+    await settle()
+    count('overlapping heads')
+  }
+}
+
+/**
+ * A hold and its release inside a head's flight: a head leaves, its host is
+ * held and released before it answers. The page left under the host's previous epoch,
+ * so none of its rows of that host may publish (S1).
+ */
+class HoldAcrossHead extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `holdAcrossHead(${this.agent})`
+  }
+  async apply(real: Real) {
+    if (!visibleToModel(real, this.agent)) return
+    await headsInFlight(real)
+    await holdHost(real, this.agent, heldGesture)
+    if (!view(real).isHostAccessBlocked(this.agent)) return
+    act(() => {
+      view(real).handleSelectChatAgent(this.agent)
+    })
+    await settle()
+    count('hold across head')
+  }
+}
+
+/**
+ * Starts the delete of a chat `all` shows and leaves it at H7: the call has
+ * reached `chat:delete`, which the scheduler holds. Picks among the chats
+ * `prefer` accepts when there is one. Returns the chat.
+ */
+async function deleteInFlight(
+  real: Real,
+  pick: number,
+  prefer: (chatId: string) => boolean = () => true
+) {
+  const deletable = view(real).latestChatSessions.filter(
+    row => !view(real).isHostAccessBlocked(row.agentRef)
+  )
+  const preferred = deletable.filter(row => prefer(row.id))
+  const rows = preferred.length > 0 ? preferred : deletable
+  if (rows.length === 0) return null
+  const row = rows[pick % rows.length]!
+  const deletes = real.clerum.chat.delete.mock.calls.length
+  act(() => {
+    void (async () => {
+      const deletion = await view(real).captureChatDeleteFence(row.agentRef)
+      return view(real).handleDeleteChatForAgent(row.agentRef, row.id, deletion)
+    })().catch(() => undefined)
+  })
+  for (let round = 0; round < 10; round += 1) {
+    if (real.clerum.chat.delete.mock.calls.length > deletes) return row
+    await settle()
+  }
+  return null
+}
+
+/**
+ * A delete at H7, its host held and released (E8, E9) before storage
+ * answers; the release's forced head may publish the chat before or after.
+ */
+class DeleteAcrossHold extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `deleteAcrossHold(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const row = await deleteInFlight(real, this.pick)
+    if (!row) return
+    const agent = row.agentRef as Agent
+    await holdHost(real, agent, heldGesture)
+    if (!view(real).isHostAccessBlocked(agent)) return
+    act(() => {
+      view(real).handleSelectChatAgent(agent)
+    })
+    await settle()
+    count('delete across hold')
+  }
+}
+
+/**
+ * A delete at H7 and a team switch of the same user; the new team's
+ * tombstone listing and head race the save. A shared session is in the new
+ * team's catalog too, so its head can bring it back.
+ */
+class DeleteAcrossTeamSwitch extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `deleteAcrossTeamSwitch(#${this.pick})`
+  }
+  async apply(real: Real) {
+    // Only a session the new team's catalog lists too can come back through its head.
+    const row = await deleteInFlight(real, this.pick, chatId => chatId.startsWith(sharedPrefix()))
+    if (!row) return
+    if (row.id.startsWith(sharedPrefix())) count('delete of a shared session across a switch')
+    await switchTeam(real)
+    count('delete across team switch')
+  }
+}
+
+/**
+ * E3 then E10: opens a session of the catalog (it hydrates into the index with
+ * the server's activity) and sends on it, a write of the transcript
+ * (`upsertMessages`); with its terminal, the reply too (`appendMessages`). This
+ * is local activity over a hydrated entry.
+ */
+class SendOnCatalogChat extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    readonly terminal: boolean,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `sendOnCatalogChat(${this.agent}#${this.pick}${this.terminal ? ',terminal' : ''})`
+  }
+  async apply(real: Real) {
+    await sendOnCatalogChat(real, this.agent, this.pick, this.terminal)
+  }
+}
+
+/**
+ * E3 on a catalog session of `agent`: opening hydrates it into the index with
+ * the server's activity. Returns the chat, or null when it did not open.
+ */
+async function openCatalogChat(real: Real, agent: Agent, pick: number) {
+  const rows = real.servers[currentServerTeam(real)]
+    .rows()
+    .filter(r => r.hostRef === agent && !r.pendingApproval)
+  if (rows.length === 0 || !visibleToModel(real, agent)) return null
+  const chatId = rows[pick % rows.length]!.chatId
+  act(() => {
+    view(real).handleSelectChatAgent(agent, { chatId })
+  })
+  await drain(real)
+  const v = view(real)
+  return v.selectedAgent === agent && v.activeChatId === chatId ? chatId : null
+}
+
+/**
+ * Opens a catalog session, sends on it and, with `terminal`, lands the reply.
+ * False when nothing was sent (no such session, or the send was refused).
+ */
+async function sendOnCatalogChat(real: Real, agent: Agent, pick: number, terminal: boolean) {
+  const chatId = await openCatalogChat(real, agent, pick)
+  if (!chatId) return false
+  real.nextId += 1
+  const taskId = `send-r${runId}-${real.nextId}`
+  real.clerum.rpc.invokeHostMessage.mockResolvedValueOnce({ taskId })
+  real.clock.offset += 1_000
+  const invoked = real.clerum.rpc.invokeHostMessage.mock.calls.length
+  await gesture(real, () => view(real).handleSendAgentMessage(`message ${real.nextId}`))
+  if (real.clerum.rpc.invokeHostMessage.mock.calls.length === invoked) return false
+  count('send on a catalog chat')
+  if (!terminal || !real.clerum.hasProgressHandler(taskId)) {
+    await awaitOutbox(real, agent, chatId)
+    return true
+  }
+  real.clerum.rpc.getTaskResult.mockResolvedValueOnce({ response: `reply ${real.nextId}` })
+  real.clock.offset += 1_000
+  // An own terminal forces heads (K3).
+  grantForcedHead(real)
+  act(() => {
+    real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
+    real.clerum.emitTaskProgress(taskId, {
+      type: 'terminal',
+      data: { taskId, status: 'completed' },
+    })
+  })
+  await settle()
+  count('terminal of a send')
+  await awaitOutbox(real, agent, chatId)
+  return true
+}
+
+/**
+ * The session's last local write, as the index stamped it once on disk, waits
+ * for the outbox: a later `OutboxCatchUp` (or the final head) brings it to the
+ * catalog.
+ */
+async function awaitOutbox(real: Real, agent: string, chatId: string) {
+  await storeIdle()
+  const entry = (await real.clerum.readIndex(agent)).chats.find(c => c.id === chatId)
+  if (entry) real.outboxPending.set(`${agent}:${chatId}`, Date.parse(entry.updatedAt))
+}
+
+/**
+ * control-api's outbox catches up: each pending session's activity rises to
+ * its local write, in every team's catalog that lists it. A session the
+ * catalog no longer lists (hidden, deleted) has nothing to raise.
+ */
+function catchUpOutbox(real: Real, by: 'command' | 'finalHead') {
+  // Only the command's catch-ups reach the hole: the final head's always run.
+  // A send's write and a rejoined task's end are counted apart: either alone
+  // must not stand for the other.
+  if (by === 'command') {
+    for (const key of real.outboxPending.keys()) {
+      count(real.outboxEndsTask.has(key) ? 'outbox catch-ups (rejoin)' : 'outbox catch-ups (send)')
+    }
+  }
+  for (const [key, at] of real.outboxPending) {
+    const [agent, chatId] = key.split(':') as [string, string]
+    const row = serverRow(real, agent, chatId)
+    if (!row) continue
+    const serverAt = Number(row.lastActivityAt)
+    const ended = real.outboxEndsTask.get(key)
+    if (ended !== undefined && row.activeTaskId === ended) {
+      replaceRow(real, row, dbRow(agent, chatId, Math.max(serverAt, at), { title: row.title }))
+    } else if (serverAt < at) {
+      replaceRow(real, row, { ...row, lastActivityAt: at })
+    }
+  }
+  real.outboxPending.clear()
+  real.outboxEndsTask.clear()
+}
+
+class OutboxCatchUp extends Step {
+  label() {
+    return 'outboxCatchUp'
+  }
+  async apply(real: Real) {
+    catchUpOutbox(real, 'command')
+  }
+}
+
+/**
+ * A task running on the server for a catalog session reaches this device:
+ * opening the session rejoins its stream, and its terminal lands the reply
+ * (`appendMessages`) with no send of this device before it. Local activity
+ * over a hydrated entry, written only by the reply.
+ */
+class RejoinOnCatalogChat extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `rejoinOnCatalogChat(${this.agent}#${this.pick})`
+  }
+  async apply(real: Real) {
+    await rejoinOnCatalogChat(real, this.agent, this.pick)
+  }
+}
+
+/**
+ * A send (with or without its terminal) the outbox has not brought to the
+ * catalog, a head past the grace (the row waits for the catch-up), then the
+ * catch-up and a head that shows the write again from the catalog (L1).
+ */
+class SendPastGraceThenCatchUp extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    readonly terminal: boolean
+  ) {
+    super('rest')
+  }
+  label() {
+    return `sendPastGraceThenCatchUp(${this.agent}#${this.pick}${this.terminal ? ',terminal' : ''})`
+  }
+  async apply(real: Real) {
+    if (!(await sendOnCatalogChat(real, this.agent, this.pick, this.terminal))) return
+    await drain(real)
+    real.clock.offset += CATALOG_LAG_GRACE_MS + 1_000
+    // Each head is a sub-step of its own: it judges only what it issued.
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+    catchUpOutbox(real, 'command')
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+  }
+}
+
+/**
+ * A rejoined task's end, then a head past the grace before the outbox catches
+ * up: the catalog still lists the task, and only the reply the index keeps
+ * holds the row's activity (L1).
+ */
+class RejoinPastGrace extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number
+  ) {
+    super('rest')
+  }
+  label() {
+    return `rejoinPastGrace(${this.agent}#${this.pick})`
+  }
+  async apply(real: Real) {
+    if (!(await rejoinOnCatalogChat(real, this.agent, this.pick))) return
+    await drain(real)
+    real.clock.offset += CATALOG_LAG_GRACE_MS + 1_000
+    // The head is a sub-step of its own: it judges only what it issued.
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+  }
+}
+
+/**
+ * Marks a catalog session as running a task, opens it and lands the task's
+ * terminal. False when nothing was written (no such session, or no stream).
+ */
+async function rejoinOnCatalogChat(real: Real, agent: Agent, pick: number) {
+  const rows = real.servers[currentServerTeam(real)]
+    .rows()
+    .filter(r => r.hostRef === agent && !r.pendingApproval)
+  if (rows.length === 0 || !visibleToModel(real, agent)) return false
+  const target = rows[pick % rows.length]!
+  real.nextId += 1
+  const taskId = `live-r${runId}-${real.nextId}`
+  const at = Number(target.lastActivityAt)
+  replaceRow(
+    real,
+    target,
+    dbRow(target.hostRef, target.chatId, at, {
+      title: target.title,
+      state: 'processing',
+      activeTaskId: taskId,
+    })
+  )
+  act(() => {
+    view(real).handleSelectChatAgent(agent, { chatId: target.chatId })
+  })
+  await drain(real)
+  const v = view(real)
+  if (v.selectedAgent !== agent || v.activeChatId !== target.chatId) return false
+  if (!real.clerum.hasProgressHandler(taskId)) return false
+  real.clerum.rpc.getTaskResult.mockResolvedValueOnce({ response: `reply ${real.nextId}` })
+  real.clock.offset += 1_000
+  // An own terminal forces heads (K3).
+  grantForcedHead(real)
+  const appends = real.clerum.chat.appendMessages.mock.calls.length
+  act(() => {
+    real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
+    real.clerum.emitTaskProgress(taskId, {
+      type: 'terminal',
+      data: { taskId, status: 'completed' },
+    })
+  })
+  await settle()
+  await storeIdle()
+  if (real.clerum.chat.appendMessages.mock.calls.length === appends) return false
+  // The task's end reaches the catalog in one outbox update, as a send's
+  // activity does: idle, with the activity of the reply. Until the outbox
+  // catches up, pages still list the session as running the task.
+  const reply = (await real.clerum.readIndex(agent)).chats.find(c => c.id === target.chatId)
+  const key = `${agent}:${target.chatId}`
+  real.outboxPending.set(key, Math.max(at, reply ? Date.parse(reply.updatedAt) : at))
+  real.outboxEndsTask.set(key, taskId)
+  count('terminal of a rejoined task')
+  return true
+}
+
+/**
+ * A chat opened from the catalog (hydrated), the index read again (a
+ * restart, or a team switch where the session is not the new team's), and a
+ * head inside the grace. Opened only, its entry holds the server's activity
+ * and the head decides; with a send (with or without its terminal) or the
+ * terminal of a rejoined task, the write is local activity and the chat stays
+ * a candidate (the write clears the entry's server mark).
+ */
+class HydratedAcrossReread extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    readonly write: 'none' | 'send' | 'sendWithTerminal' | 'rejoin',
+    readonly reread: 'restart' | 'teamSwitch'
+  ) {
+    super('rest')
+  }
+  label() {
+    return `hydratedAcrossReread(${this.agent}#${this.pick},${this.write},${this.reread})`
+  }
+  async apply(real: Real) {
+    const ready =
+      this.write === 'none'
+        ? await openCatalogChat(real, this.agent, this.pick)
+        : this.write === 'rejoin'
+          ? await rejoinOnCatalogChat(real, this.agent, this.pick)
+          : await sendOnCatalogChat(real, this.agent, this.pick, this.write === 'sendWithTerminal')
+    if (!ready) return
+    await drain(real)
+    // The restart's or the new scope's heads are forced triggers of their own (K3).
+    grantForcedHead(real)
+    // Each sub-step counts as a command of its own: both judge only the heads
+    // their own command issued and published.
+    real.command += 1
+    if (this.reread === 'restart') await new Restart('rest').apply(real)
+    else await switchTeam(real)
+    real.command += 1
+    await new SettledHead('rest').apply(real)
+    count(`hydrated across reread (${this.write})`)
+  }
+}
+
+/** Another device of the user hides a session: it leaves the catalog of every team. */
+class HideElsewhere extends Step {
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `hideElsewhere(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const rows = real.servers[currentServerTeam(real)].rows()
+    if (rows.length === 0) return
+    const row = rows[this.pick % rows.length]!
+    for (const server of Object.values(real.servers)) {
+      await server.hideSessions(HIDE_OWNER, HIDE_OWNER, [
+        { agent: row.hostRef, chatId: row.chatId },
+      ])
+    }
+    debug(`  hidden elsewhere ${row.hostRef}:${row.chatId}`)
+    count('hidden elsewhere')
+  }
+}
+
+/** The next hide POST fails: 429 (Retry-After), 5xx, or a 400 of the whole batch. */
+class FailNextHide extends Step {
+  constructor(
+    readonly kind: 'rateLimit' | 'server' | 'badRequest',
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `failNextHide(${this.kind})`
+  }
+  async apply(real: Real) {
+    real.hideFault = this.kind
+  }
+}
+
+/**
+ * A delete whose hide POST fails: 429 (Retry-After), 5xx, a 400 of the whole
+ * batch, or a catalog whose hidden cap is full (`hidden_limit`, acknowledged as
+ * rejected). The fault meets the POST the delete triggers, unless a window
+ * already open holds it for a later one.
+ */
+class DeleteWithFailingHide extends DeleteChat {
+  constructor(
+    readonly kind: 'rateLimit' | 'server' | 'badRequest' | 'hiddenLimit',
+    pick: number,
+    after: Settle
+  ) {
+    super(pick, after)
+  }
+  label() {
+    return `deleteWithFailingHide(${this.kind}#${this.pick})`
+  }
+  async apply(real: Real) {
+    if (this.kind === 'hiddenLimit') {
+      for (const server of Object.values(real.servers)) {
+        server.setHiddenLimit(server.hiddenKeys().length)
+      }
+      real.hideCapFull = true
+    } else real.hideFault = this.kind
+    await super.apply(real)
+  }
+}
+
+/**
+ * A delete that meets a full hidden cap, then another delete: the cap was a
+ * fault of the first POST, so the second hide is judged hidden (L3).
+ */
+class DeleteAfterCappedHide extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly first: number,
+    readonly second: number
+  ) {
+    super('rest')
+  }
+  label() {
+    return `deleteAfterCappedHide(#${this.first},#${this.second})`
+  }
+  async apply(real: Real) {
+    await new DeleteWithFailingHide('hiddenLimit', this.first, 'rest').apply(real)
+    await drain(real)
+    await new DeleteChat(this.second, 'rest').apply(real)
   }
 }
 
@@ -1372,9 +2579,12 @@ class Restart extends Step {
     real.holdAt.clear()
     // The rate-limit window is renderer state: a new renderer does not know it.
     real.retryUntil = 0
+    real.hideRetryUntil = 0
     real.completions = []
     real.expectedDecides = []
-    real.app = renderAppController()
+    // K6 counts per mounted renderer: a new one allocates its labels once again.
+    resetTableProbe()
+    real.app = renderAppController(useModelTable)
     for (let round = 0; round < 40; round += 1) {
       await drain(real)
       const v = view(real)
@@ -1420,12 +2630,21 @@ function activeKey(real: Real): string | null {
   return v.selectedAgent && v.activeChatId ? `${v.selectedAgent}:${v.activeChatId}` : null
 }
 
+/** The hidden cap is a fault of one POST: the catalog has room again after it. */
+function liftHideCap(real: Real) {
+  real.hideCapFull = false
+  for (const server of Object.values(real.servers)) server.setHiddenLimit(Number.POSITIVE_INFINITY)
+}
+
 function clearFaults(real: Real) {
+  liftHideCap(real)
   real.failNextHead = false
   real.rateLimitNext = false
   real.rejectNextTail = false
+  real.failNextTail = false
   real.staleNextTail = false
   real.longNextCursor = false
+  real.hideFault = null
 }
 
 /** A head nothing races, then L1. */
@@ -1440,9 +2659,25 @@ class FinalHead extends Step {
 
 async function finalHead(real: Real) {
   clearFaults(real)
+  // The outbox catches up in the end: no local write stays unjudged.
+  catchUpOutbox(real, 'finalHead')
   await drain(real)
+  // Every injected fault met its POST by now: no later failure is expected.
+  hideTimers.faultFreeFrom = hideTimers.list.length
   real.clock.offset += PAST_EVERY_WINDOW_MS
   const activeAtHead = activeKey(real)
+  // L3 holds from the triggers the run had and the timers a failed hide
+  // armed: the ones the clock has passed fire as the wall time would have.
+  await checkL3(real)
+  assertClean(real)
+  await fireDueHideTimers(real)
+  await checkL3(real)
+  assertClean(real)
+  // Connectivity is back, after L3 is judged: no timer is left to `online`.
+  act(() => {
+    window.dispatchEvent(new Event('online'))
+  })
+  await drain(real)
   act(() => {
     window.dispatchEvent(new Event('focus'))
   })
@@ -1452,6 +2687,9 @@ async function finalHead(real: Real) {
   checkAtRest(real)
   assertClean(real)
   checkL1(real, { all: true, agent: true }, activeAtHead)
+  checkL5(real)
+  await checkL3(real)
+  assertClean(real)
   const v = view(real)
   count('finalHead')
   count('finalHead rows(all)', v.latestChatSessions.length)
@@ -1467,6 +2705,62 @@ async function finalHead(real: Real) {
   )
 }
 
+/** Fires the hide sync's timers the clock has passed, until none is due. */
+async function fireDueHideTimers(real: Real) {
+  for (let round = 0; round < 10; round += 1) {
+    const due = hideTimers.list.filter(
+      t => t.owner === hideTimers.owner && t.state === 'armed' && t.dueAt <= now()
+    )
+    if (due.length === 0) return
+    act(() => {
+      for (const timer of due) {
+        timer.state = 'fired'
+        hideTimers.clearTimer?.(timer.handle)
+        timer.callback()
+      }
+    })
+    count('hide timers fired', due.length)
+    await drain(real)
+  }
+  throw new Error('the hide sync kept arming timers already due')
+}
+
+/**
+ * L3: with the catalog reachable, every tombstone of the user is acknowledged,
+ * or the hide sync holds a timer, armed by an injected fault, that sends it
+ * again (a window or back-off the final head has not reached); every one the
+ * catalog did not reject is hidden. A timer armed after the faults stopped
+ * excuses nothing: a retry that failed again re-arms one every time.
+ */
+async function checkL3(real: Real) {
+  const armed = hideTimers.list.some(
+    (t, index) =>
+      index < hideTimers.faultFreeFrom && t.owner === hideTimers.owner && t.state === 'armed'
+  )
+  const bound = real.clerum.boundIdentity()
+  if (!bound) return
+  const hidden = new Set(Object.values(real.servers).flatMap(server => server.hiddenKeys()))
+  for (const agent of [A, B, C]) {
+    const index = await real.clerum.readIndex(agent)
+    for (const tombstone of index.deletedChatTombstones ?? []) {
+      if (
+        tombstone.authorityScope.environmentKey !== bound.environmentKey ||
+        tombstone.authorityScope.userId !== bound.userId
+      ) {
+        continue
+      }
+      const key = `${agent}:${tombstone.chatId}`
+      count('L3 tombstones')
+      if (typeof tombstone.serverHiddenAt !== 'string') {
+        if (armed) count('L3 tombstones waiting on a timer')
+        else violation(real, 'L3', `${key} is neither acknowledged nor waiting on a timer`)
+      } else if (tombstone.serverHideRejected === undefined && !hidden.has(key)) {
+        violation(real, 'L3', `${key} is acknowledged but the catalog does not hide it`)
+      }
+    }
+  }
+}
+
 const agentArb = fc.constantFrom<Agent>(A, B, C)
 const pickArb = fc.nat({ max: 200 })
 
@@ -1477,9 +2771,13 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
       .map(([agent, pick, after]) => new OpenSession(agent, pick, after))
   ),
   fc.tuple(agentArb, settleArb).map(([agent, after]) => new SelectAgent(agent, after)),
-  fc
-    .tuple(fc.constantFrom<Agent | null>(A, B, null), settleArb)
-    .map(([agent, after]) => new SetFilter(agent, after)),
+  // The table pages `all` (up to three pages here): open it often, unfiltered most.
+  ...[1, 2, 3].map(() =>
+    fc
+      .tuple(fc.constantFrom<Agent | null>(A, B, C, null, null), settleArb)
+      .map(([agent, after]) => new SetFilter(agent, after))
+  ),
+  settleArb.map(after => new FailNextTail(after)),
   settleArb.map(after => new TeamSwitch(after)),
   fc.tuple(agentArb, settleArb).map(([agent, after]) => new Hold(agent, after)),
   fc
@@ -1532,6 +2830,16 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   ),
   settleArb.map(after => new ResolveOpenRemotely(after)),
   settleArb.map(after => new FailNextHead(after)),
+  ...[1, 2, 3].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteChat(pick, after))
+  ),
+  fc.tuple(pickArb, settleArb).map(([pick, after]) => new HideElsewhere(pick, after)),
+  fc
+    .tuple(
+      fc.constantFrom<'rateLimit' | 'server' | 'badRequest'>('rateLimit', 'server', 'badRequest'),
+      settleArb
+    )
+    .map(([kind, after]) => new FailNextHide(kind, after)),
   settleArb.map(after => new RateLimitNext(after)),
   ...[1, 2].map(() =>
     fc
@@ -1542,6 +2850,74 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   fc.constant(new FinalHead('rest')),
   fc.constant(new SettledHead('rest')),
   fc.constant(new SettledHead('rest')),
+]
+
+/**
+ * The races the commands above reach only by chance: overlapping
+ * heads across a change, a hold and release with a head in flight, a delete
+ * across a hold or a team switch, and local activity on hydrated chats. Kept
+ * apart so the fixed seeds below replay the sequences they were kept for.
+ */
+const raceCommandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
+  ...commandArbs,
+  ...[1, 2].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new OverlappingHeads(pick, after))
+  ),
+  fc.tuple(agentArb, settleArb).map(([agent, after]) => new HoldAcrossHead(agent, after)),
+  fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteAcrossHold(pick, after)),
+  // Weighted: only a shared session can come back, and only when the listing
+  // read before the save, so the hole needs many tries.
+  ...[1, 2].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteAcrossTeamSwitch(pick, after))
+  ),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(agentArb, pickArb, fc.boolean(), settleArb)
+      .map(([agent, pick, terminal, after]) => new SendOnCatalogChat(agent, pick, terminal, after))
+  ),
+  fc
+    .tuple(agentArb, pickArb, settleArb)
+    .map(([agent, pick, after]) => new RejoinOnCatalogChat(agent, pick, after)),
+  fc.constant(new OutboxCatchUp('rest')),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(
+        fc.constantFrom<'rateLimit' | 'server' | 'badRequest' | 'hiddenLimit'>(
+          'rateLimit',
+          'server',
+          'badRequest',
+          'hiddenLimit'
+        ),
+        pickArb,
+        settleArb
+      )
+      .map(([kind, pick, after]) => new DeleteWithFailingHide(kind, pick, after))
+  ),
+  fc.tuple(pickArb, pickArb).map(([first, second]) => new DeleteAfterCappedHide(first, second)),
+  ...[1, 2].map(() =>
+    fc.tuple(agentArb, pickArb).map(([agent, pick]) => new RejoinPastGrace(agent, pick))
+  ),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(agentArb, pickArb, fc.boolean())
+      .map(([agent, pick, terminal]) => new SendPastGraceThenCatchUp(agent, pick, terminal))
+  ),
+  // Weighted: it needs an opened catalog chat, which many runs do not have.
+  ...[1, 2, 3].map(() =>
+    fc
+      .tuple(
+        agentArb,
+        pickArb,
+        fc.constantFrom<'none' | 'send' | 'sendWithTerminal' | 'rejoin'>(
+          'none',
+          'send',
+          'sendWithTerminal',
+          'rejoin'
+        ),
+        fc.constantFrom<'restart' | 'teamSwitch'>('restart', 'teamSwitch')
+      )
+      .map(([agent, pick, write, reread]) => new HydratedAcrossReread(agent, pick, write, reread))
+  ),
 ]
 
 // ─── Setup ────────────────────────────────────────────────────────────────────
@@ -1594,6 +2970,14 @@ function catalogRowsFor(team: Team, count: number, base: number): SessionCatalog
   })
 }
 
+/** Sessions of hosts both teams grant: listed by both catalogs. */
+function sharedRowsFor(count: number, base: number): SessionCatalogDbRow[] {
+  const agents: Agent[] = [A, B, C]
+  return Array.from({ length: count }, (_, i) =>
+    dbRow(agents[i % 3]!, `${sharedPrefix()}s${i}`, base - (2 * i + 1) * (MINUTE / 2) - 7)
+  )
+}
+
 function serialized() {
   let chain: Promise<unknown> = Promise.resolve()
   return <T,>(fn: () => Promise<T>): Promise<T> => {
@@ -1621,6 +3005,15 @@ async function transcriptFor(
       completed_at: new Date(at).toISOString(),
     },
   ]
+  if (row.state === 'processing' && row.activeTaskId && !row.pendingApproval) {
+    // The task is still running: its turn has no answer yet.
+    return serverSessionMessages(agent, chatId, {
+      totalTurns: 1,
+      turns: [{ number: 1, user_input: `question in ${chatId}`, started_at: turns[0]!.started_at }],
+      state: 'processing',
+      activeTaskId: row.activeTaskId,
+    })
+  }
   if (!row.pendingApproval || !row.activeTaskId) {
     return serverSessionMessages(agent, chatId, { state: 'idle', totalTurns: 1, turns })
   }
@@ -1643,10 +3036,12 @@ async function transcriptFor(
 
 async function setup(
   scheduler: Scheduler,
-  counts: { team1: number; team2: number },
+  counts: { team1: number; team2: number; shared?: number; readAtIssue?: boolean },
   failures: Real['failures']
 ): Promise<Real> {
   runId += 1
+  hideTimers.list = []
+  hideTimers.faultFreeFrom = Number.POSITIVE_INFINITY
   probe.feeds = null
   probe.fsm = null
   // Only `Date` is faked (the store stamps with `new Date()`); timers stay real.
@@ -1671,6 +3066,9 @@ async function setup(
   }
   servers['team-1'].setRows(catalogRowsFor('team-1', counts.team1, Date.now()))
   servers['team-2'].setRows(catalogRowsFor('team-2', counts.team2, Date.now()))
+  for (const server of Object.values(servers)) {
+    server.addRows(sharedRowsFor(counts.shared ?? 0, Date.now()))
+  }
   clerum.chat.getIndex.mockImplementation((agentRef: string) => clerum.readIndex(agentRef))
   trackStoreIo(clerum)
   const bridge = clerum as unknown as {
@@ -1702,6 +3100,7 @@ async function setup(
     failNextHead: false,
     rateLimitNext: false,
     rejectNextTail: false,
+    failNextTail: false,
     staleNextTail: false,
     longNextCursor: false,
     command: 0,
@@ -1712,12 +3111,25 @@ async function setup(
     lastHeadSeq: new Map(),
     approves: [],
     violations: [],
+    tails: [],
     fsmModel: new Map(),
     completions: [],
     expectedDecides: [],
     decided: [],
     failures,
     k7: { loads: 0, wakes: 0, checked: true },
+    deleted: new Set(),
+    hideFault: null,
+    hideRetryUntil: 0,
+    hideCapFull: false,
+    hideCapMet: false,
+    hideLimitedKeys: new Set(),
+    indexUnscheduled: false,
+    outboxPending: new Map(),
+    outboxEndsTask: new Map(),
+    issuedTeamBySeq: new Map(),
+    stampChoice: new Map(),
+    readAtIssue: counts.readAtIssue ?? false,
   } as unknown as Real
 
   const original = handle.refreshCatalog.getMockImplementation() as () => Promise<unknown>
@@ -1727,8 +3139,22 @@ async function setup(
   })
 
   probe.onPublish = publication => {
+    // S3: a page is published only into the scope of the team it was asked for.
+    // Shared sessions are in both teams' catalogs, so only the team tells.
+    const issuedTeam = real.issuedTeamBySeq.get(publication.issueSeq)
+    if (issuedTeam !== undefined && issuedTeam !== currentServerTeam(real)) {
+      violation(
+        real,
+        'S3',
+        `${publication.key}: page ${publication.issueSeq} of ${issuedTeam} published under ${currentServerTeam(real)}`
+      )
+    }
     // S1: a page that left before a hold brings no row of that host, even once released.
     for (const item of publication.items) {
+      // S2: no page published after a delete resolved carries the chat.
+      if (real.deleted.has(`${item.agent}:${item.chatId}`)) {
+        violation(real, 'S2', `${item.agent}:${item.chatId} published after its delete resolved`)
+      }
       // A publication is filtered with the authority of the moment it publishes.
       if (view(real).isHostAccessBlocked(item.agent)) {
         violation(real, 'S1', `${item.agent}:${item.chatId} published while its host is held`)
@@ -1795,7 +3221,7 @@ async function setup(
     debug(`  appendNewEntry ${agent}:${chatId} at=${now()}`)
   }
 
-  const answer = (query: CatalogSessionsQuery) => {
+  const answer = (query: CatalogSessionsQuery, issuedTeam: Team) => {
     const at = now()
     const feed = feedOf(query)
     const cursor = query.cursor
@@ -1835,9 +3261,13 @@ async function setup(
       real.rejectNextTail = false
       return reject(failures.cursor)
     }
+    if (cursor !== undefined && real.failNextTail) {
+      real.failNextTail = false
+      return reject(failures.server)
+    }
     const server = real.servers[real.serverTeam]
     const headCall: Real['headCalls'][number] | null =
-      cursor === undefined ? { order: ++real.order, feed, rows: server.rows() } : null
+      cursor === undefined ? { order: ++real.order, feed, issuedTeam, rows: server.rows() } : null
     if (headCall) real.headCalls.push(headCall)
     const stale = cursor !== undefined && real.staleNextTail
     if (stale) {
@@ -1859,10 +3289,18 @@ async function setup(
     return page.then(p => (p.nextCursor ? { ...p, nextCursor: 'c'.repeat(2049) } : p))
   }
   const scheduledList = scheduler.scheduleFunction(function listSessions(
-    query: CatalogSessionsQuery = {}
+    query: CatalogSessionsQuery,
+    issuedTeam: Team
   ) {
-    return answer(query)
+    return answer(query, issuedTeam)
   })
+  // The renderer takes the request's sequence right before the IPC call, so
+  // the current one is this request's `issueSeq`.
+  const issue = () => {
+    const issuedTeam = real.serverTeam
+    real.issuedTeamBySeq.set(currentCatalogSequence(), issuedTeam)
+    return issuedTeam
+  }
   const once = serialized()
   const scheduledLoad = scheduler.scheduleFunction(function loadSessionMessages(
     _hostRef: string,
@@ -1878,6 +3316,134 @@ async function setup(
   const storeTombstones = clerum.chat.listTombstones.getMockImplementation()!
   const scheduledTombstones = scheduler.scheduleFunction(function listTombstones() {
     return storeTombstones()
+  })
+  // Main's store serializes index writes, but `listTombstones` reads the index
+  // view without that lock, so on disk a listing can land before or after a
+  // delete it races. This queue forces the harmful order, the listing that
+  // left before the delete reached storage reads without its tombstone; the
+  // benign one (the listing sees it) is what `readAtIssue = false` runs.
+  const storeOrder = serialized()
+  const tombstonesAsSent = () => {
+    const read = storeOrder(() => storeTombstones() as Promise<unknown>)
+    const tracked = read.finally(() => storeIo.delete(tracked))
+    tracked.catch(() => undefined)
+    storeIo.add(tracked)
+    return scheduler.schedule(read, 'listTombstones (as sent)')
+  }
+
+  // H7: the delete reaches storage when the scheduler says so, so reads that
+  // race it (a release's head, a team switch's listing) can land before the
+  // tombstone is saved.
+  const storeDelete = clerum.chat.delete.getMockImplementation()!
+  const scheduledDelete = (agentRef: string, chatId: string, fence: ChatDeleteFence) =>
+    scheduler
+      .schedule(Promise.resolve(), `deleteChat ${agentRef}:${chatId}`)
+      .then(() =>
+        real.readAtIssue
+          ? storeOrder(() => storeDelete(agentRef, chatId, fence) as Promise<unknown>)
+          : (storeDelete(agentRef, chatId, fence) as Promise<unknown>)
+      )
+  // H8, H9 and the unacknowledged listing. The catalog hides per user, so a
+  // hide reaches the catalog of every team.
+  const storeUnacked = clerum.chat.listUnackedTombstones.getMockImplementation()!
+  const scheduledUnacked = scheduler.scheduleFunction(function listUnackedTombstones(
+    scope: ChatAuthorityScope
+  ) {
+    return storeUnacked(scope) as Promise<unknown>
+  })
+  const storeAck = clerum.chat.ackTombstones.getMockImplementation()!
+  const scheduledAck = scheduler.scheduleFunction(function ackTombstones(
+    scope: ChatAuthorityScope,
+    acks: ChatTombstoneAck[]
+  ) {
+    // S5: an ack is written only for the identity main is bound to.
+    const bound = clerum.boundIdentity()
+    if (!bound || bound.environmentKey !== scope.environmentKey || bound.userId !== scope.userId) {
+      violation(real, 'S5', `an ack for ${scope.userId} while main is bound to ${bound?.userId}`)
+    }
+    count('acks', acks.length)
+    count('acks rejected', acks.filter(ack => ack.rejectedCode !== undefined).length)
+    return storeAck(scope, acks) as Promise<unknown>
+  })
+  const scheduledHide = scheduler.scheduleFunction(function hideSessions(
+    scope: ChatAuthorityScope,
+    items: unknown[]
+  ) {
+    const fault = real.hideFault
+    real.hideFault = null
+    const server = real.servers[real.serverTeam]
+    // K3 for hides: nothing inside the user's Retry-After window.
+    if (now() < real.hideRetryUntil) violation(real, 'K3', 'a hide POST inside its Retry-After')
+    if (fault !== null) {
+      if (fault === 'rateLimit') {
+        real.hideRetryUntil = Math.max(real.hideRetryUntil, now() + RETRY_AFTER_S * 1000)
+      }
+      server.failNextHides(
+        fault === 'rateLimit'
+          ? failures.hideRateLimit
+          : fault === 'server'
+            ? failures.hideServer
+            : failures.hideBadRequest
+      )
+    }
+    // L3: a `hidden_limit` is settled by its ack; resending it would meet the
+    // same cap. Judged on the POST, whether or not the cap has lifted since.
+    const keyOf = (item: unknown) => {
+      const { agent, chatId } = item as { agent: string; chatId: string }
+      return `${agent}:${chatId}`
+    }
+    for (const item of items) {
+      if (real.hideLimitedKeys.has(keyOf(item))) {
+        violation(
+          real,
+          'L3',
+          `${keyOf(item)} was sent again after the catalog answered hidden_limit`
+        )
+      }
+    }
+    const capMetBefore = real.hideCapMet
+    const answer = server.hideSessions(clerum.boundIdentity(), scope, items)
+    const capUnmet = () => {
+      if (real.hideCapFull) count('hides that left the cap unmet')
+    }
+    void answer.then(result => {
+      if (result.status !== 'ok') {
+        capUnmet()
+        return
+      }
+      let limited = false
+      for (const entry of result.rejected) {
+        if (entry.code !== 'hidden_limit') continue
+        limited = true
+        real.hideLimitedKeys.add(keyOf(items[entry.index]))
+      }
+      // Only an answer that met the cap lifts it: a POST that failed, met
+      // another identity or sent nothing leaves it for the next one.
+      if (limited && real.hideCapFull) {
+        liftHideCap(real)
+        real.hideCapMet = true
+      } else capUnmet()
+    }, capUnmet)
+    if (capMetBefore && fault === null) {
+      void answer.then(
+        result => {
+          if (result.status === 'ok' && result.hidden > 0) count('hides judged after a capped one')
+        },
+        () => undefined
+      )
+    }
+    count(fault ? `hide posts (${fault})` : 'hide posts')
+    void answer.then(
+      () => {
+        for (const other of Object.values(real.servers)) {
+          if (other === server) continue
+          other.hideWhere(row => server.hiddenKeys().includes(`${row.hostRef}:${row.chatId}`))
+        }
+      },
+      () => undefined
+    )
+    debug(`  hide ${items.length}${fault ? ` (${fault})` : ''} at=${now()}`)
+    return answer
   })
 
   // The team the catalog answers for moves with the session's team.
@@ -1906,19 +3472,18 @@ async function setup(
     // The decide converges through a reconcile: an own terminal forces heads (K3).
     grantForcedHead(real)
     for (const server of Object.values(real.servers)) {
-      const rows = server.rows()
-      const row = rows.find(
-        r =>
-          r.hostRef === agent &&
-          r.activeTaskId === taskId &&
-          r.pendingApproval &&
-          pendingRequestOf(r) === requestId
-      )
+      const row = server
+        .rows()
+        .find(
+          r =>
+            r.hostRef === agent &&
+            r.activeTaskId === taskId &&
+            r.pendingApproval &&
+            pendingRequestOf(r) === requestId
+        )
       if (!row) continue
       // The resumed task runs to its end: the catalog row turns idle with new activity.
-      server.setRows(
-        rows.map(r => (r === row ? dbRow(r.hostRef, r.chatId, now(), { title: r.title }) : r))
-      )
+      replaceRow(real, row, dbRow(row.hostRef, row.chatId, now(), { title: row.title }))
       debug(`  approve ${agent} ${taskId} ${requestId} ok at=${now()}`)
       return undefined
     }
@@ -1931,9 +3496,10 @@ async function setup(
   debug(`setup ${JSON.stringify(counts)}`)
   // Boot unscheduled, then the scheduler owns every read.
   clerum.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) =>
-    answer(query)
+    answer(query, issue())
   )
-  real.app = renderAppController()
+  resetTableProbe()
+  real.app = renderAppController(useModelTable)
   await waitFor(() => expect(view(real).isAuthenticated).toBe(true), { timeout: 10_000 })
   await waitFor(() => expect(view(real).initialExperienceLoading).toBe(false), {
     timeout: 10_000,
@@ -1943,8 +3509,21 @@ async function setup(
   })
   await settle(6)
   clerum.catalog.listSessions.mockImplementation((query: CatalogSessionsQuery = {}) => {
-    const issuedTeam = real.serverTeam
-    const scheduled = scheduledList(query)
+    const issuedTeam = issue()
+    const tail = trackTail(real, query)
+    const scheduled = real.readAtIssue
+      ? scheduler.schedule(answer(query, issuedTeam), 'listSessions (as sent)')
+      : scheduledList(query, issuedTeam)
+    if (tail) {
+      scheduled.then(
+        () => {
+          tail.state = 'ok'
+        },
+        (error: unknown) => {
+          tail.state = error === failures.rateLimit ? 'rateLimited' : 'failed'
+        }
+      )
+    }
     scheduled.catch((error: unknown) => {
       // Only a 429 of the current scope generation sets the window.
       if (error === failures.rateLimit && currentServerTeam(real) === issuedTeam) {
@@ -1954,8 +3533,30 @@ async function setup(
     return scheduled
   })
   clerum.rpc.loadSessionMessages.mockImplementation(scheduledLoad)
-  clerum.chat.getIndex.mockImplementation(scheduledIndex)
-  clerum.chat.listTombstones.mockImplementation(scheduledTombstones)
+  clerum.chat.getIndex.mockImplementation((agentRef: string) =>
+    real.indexUnscheduled ? clerum.readIndex(agentRef) : scheduledIndex(agentRef)
+  )
+  clerum.chat.listTombstones.mockImplementation(() =>
+    real.readAtIssue ? tombstonesAsSent() : scheduledTombstones()
+  )
+  clerum.chat.delete.mockImplementation(
+    (agentRef: string, chatId: string, fence: ChatDeleteFence) => {
+      const answered = scheduledDelete(agentRef, chatId, fence)
+      // Registered before the controller awaits it: the model knows first.
+      answered.then(
+        () => {
+          real.deleted.add(`${agentRef}:${chatId}`)
+          count('deletes resolved')
+          debug(`  deleted ${agentRef}:${chatId}`)
+        },
+        () => undefined
+      )
+      return answered
+    }
+  )
+  clerum.chat.listUnackedTombstones.mockImplementation(scheduledUnacked)
+  clerum.chat.ackTombstones.mockImplementation(scheduledAck)
+  clerum.catalog.hideSessions.mockImplementation(scheduledHide)
   // K1: booting on the chat route wakes nothing.
   if (clerum.rpc.wakeHost.mock.calls.length > 0) violation(real, 'K1', 'boot sent a wake')
   real.atRest = true
@@ -1970,6 +3571,9 @@ async function producedFailures(): Promise<Real['failures']> {
     cursor: await invalidCursor(),
     longCursor: await longCursorRejection(),
     revoked: await ipcHostAccessRevoked('rpc:renameSession'),
+    hideRateLimit: await hideRateLimited(String(RETRY_AFTER_S)),
+    hideServer: await hideServerError(),
+    hideBadRequest: await hideBadRequest(),
     notPending: await hostApproveAnswer(
       new Response(JSON.stringify({ success: false, error: 'No pending approval for request' }), {
         status: 200,
@@ -1996,13 +3600,28 @@ function pendingRequestOf(row: SessionCatalogDbRow): string | undefined {
   return connect ? connect.requestId : `plain-${row.activeTaskId}`
 }
 
-async function runModel(options: { seed: number; numRuns: number; path?: string }) {
+async function runModel(options: {
+  seed: number
+  numRuns: number
+  path?: string
+  races?: boolean
+}) {
+  const { races = false, ...params } = options
+  tally.clear()
   const failures = await producedFailures()
+  const counts = races
+    ? fc.record({
+        team1: fc.integer({ min: 0, max: 110 }),
+        team2: fc.integer({ min: 0, max: 8 }),
+        shared: fc.integer({ min: 0, max: 6 }),
+        readAtIssue: fc.boolean(),
+      })
+    : fc.record({ team1: fc.integer({ min: 0, max: 110 }), team2: fc.integer({ min: 0, max: 8 }) })
   await fc.assert(
     fc.asyncProperty(
       fc.scheduler(),
-      fc.record({ team1: fc.integer({ min: 0, max: 110 }), team2: fc.integer({ min: 0, max: 8 }) }),
-      fc.commands(commandArbs, { maxCommands: 18, size: 'max' }),
+      counts,
+      fc.commands(races ? raceCommandArbs : commandArbs, { maxCommands: 18, size: 'max' }),
       async (scheduler, counts, commands) => {
         const real = await setup(scheduler, counts, failures)
         try {
@@ -2026,7 +3645,7 @@ async function runModel(options: { seed: number; numRuns: number; path?: string 
         }
       }
     ),
-    { ...options, endOnFailure: true }
+    { ...params, endOnFailure: true }
   )
 }
 
@@ -2041,6 +3660,42 @@ describe('session lists — reference model (F4d2)', () => {
   it('agree with the catalog model for scheduled sequences', async () => {
     await runModel({ seed: SEED, numRuns: RUNS, path: process.env.LIST_MODEL_PATH })
     debug(JSON.stringify(Object.fromEntries(tally)))
+  }, 600_000)
+
+  // Same model and invariants; the commands add the race holes and shared
+  // sessions. Kept apart so the sequences above keep exploring what they did.
+  it('agree with the catalog model across the race holes', async () => {
+    await runModel({
+      seed: RACES_SEED,
+      numRuns: RUNS,
+      path: process.env.LIST_MODEL_RACES_PATH,
+      races: true,
+    })
+    debug(JSON.stringify(Object.fromEntries(tally)))
+    // With the fixed seed and run count, every hole is reached: a generator
+    // change that stops reaching one fails here instead of passing vacuously.
+    if (!process.env.LIST_MODEL_RACES_PATH && !process.env.LIST_MODEL_RACES_SEED && RUNS >= 100) {
+      for (const hole of [
+        'overlapping heads',
+        'hold across head',
+        'delete across hold',
+        'delete of a shared session across a switch',
+        'terminal of a rejoined task',
+        'hydrated across reread (none)',
+        'hydrated across reread (rejoin)',
+        'outbox catch-ups (send)',
+        'pages of an ended task the outbox lags',
+        'rejoined chats judged past the grace before the catch-up',
+        'hide posts (rateLimit)',
+        'hide posts (server)',
+        'hide posts (badRequest)',
+        'acks rejected',
+        'hide timers fired',
+        'hides judged after a capped one',
+      ]) {
+        expect(tally.get(hole) ?? 0, `${hole} was never reached`).toBeGreaterThan(0)
+      }
+    }
   }, 600_000)
 
   // Sequences that once read wrong to the model, kept so it stays right about

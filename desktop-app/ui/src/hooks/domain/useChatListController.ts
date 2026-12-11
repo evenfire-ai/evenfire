@@ -7,6 +7,7 @@ import { byUpdatedDesc } from '@lib/catalogMerge'
 import { agentChatPlaceholder } from '@lib/chatTitle'
 import { type HostWakeStore, PROBE_TIMEOUT_MS } from '@lib/hostWakeStore'
 import type { PendingRename } from '@lib/resolveSessionTitle'
+import { sessionUnion } from '@lib/sessionUnion'
 import type {
   ChatAuthorityScope,
   ChatDeleteFence,
@@ -28,11 +29,13 @@ import {
 import type {
   CatalogFacadeIntent,
   CatalogFeedKey,
+  CatalogFeedView,
   CatalogLocalEntry,
   CatalogLocalIndex,
   CatalogLocalReadToken,
   CatalogPublication,
 } from './catalogFeeds.types'
+import { type HiddenSessionsSync, createHiddenSessionsSync } from './hiddenSessionsSync'
 import { type SessionFsmEvent, type SessionFsmStore, seedCatalogSnapshots } from './sessionFsm'
 import { useMountedCatalogFeeds } from './useMountedCatalogFeeds'
 
@@ -89,6 +92,24 @@ export interface SidebarChatEntry extends ChatMetadata {
 /** Cross-agent sidebar entry (dev's `latestChatSessions`): a chat plus its owning agent. */
 export interface LatestSidebarChatEntry extends SidebarChatEntry {
   agentRef: string
+}
+
+/**
+ * The feed the All sessions table shows, as the table reads it: its visible
+ * rows and what the table needs to page through it (C10's auto-pagination).
+ */
+export interface SessionsTableFeed {
+  key: CatalogFeedKey
+  rows: LatestSidebarChatEntry[]
+  loading: boolean
+  canPaginate: boolean
+  loadingMore: boolean
+  failureRow: CatalogFeedView['failureRow']
+  /** The chain still has pages, also while a rate-limit window keeps it from paging. */
+  hasMore: boolean
+  loadMore: () => void
+  retryTail: () => void
+  refresh: (options?: { forced?: boolean }) => void
 }
 
 /** The pending selection requested for an agent before its chats have loaded. */
@@ -555,6 +576,59 @@ export function useChatListController({
     return feeds.mountFeed(agentFeedKey(selectedAgent))
   }, [feeds, selectedAgent])
 
+  // The feed the All sessions table shows while it is open: `all`, or the
+  // filtered agent's own feed (a server-side filter, so a long tail of other
+  // agents' rows never has to be paged through to fill the table).
+  const [sessionsTableFeedKey, setSessionsTableFeedKey] = useState<CatalogFeedKey | null>(null)
+  const sessionsTableFeedKeyRef = useRef(sessionsTableFeedKey)
+  sessionsTableFeedKeyRef.current = sessionsTableFeedKey
+  useEffect(() => {
+    if (sessionsTableFeedKey === null) return
+    const unmount = feeds.mountFeed(sessionsTableFeedKey)
+    feeds.requestHead(sessionsTableFeedKey)
+    // A feed created by this mount carries the local rows it was seeded with,
+    // which no engine change has announced yet.
+    setFeedsVersion(version => version + 1)
+    return unmount
+  }, [feeds, sessionsTableFeedKey])
+  const mountSessionsTableFeed = useCallback((agentFilter: string | null) => {
+    const key: CatalogFeedKey = agentFilter === null ? 'all' : agentFeedKey(agentFilter)
+    setSessionsTableFeedKey(key)
+    return () => setSessionsTableFeedKey(current => (current === key ? null : current))
+  }, [])
+
+  // Pushes local deletions to the session catalog (hide). Created per mount and
+  // declared before the scope effect, so a scope entry always finds it.
+  const hideSyncRef = useRef<HiddenSessionsSync | null>(null)
+  const listUnackedTombstonesRef = useRef(chatStore.listUnackedTombstones)
+  listUnackedTombstonesRef.current = chatStore.listUnackedTombstones
+  const ackTombstonesRef = useRef(chatStore.ackTombstones)
+  ackTombstonesRef.current = chatStore.ackTombstones
+  const hideCatalogSessionsRef = useRef(chatStore.hideCatalogSessions)
+  hideCatalogSessionsRef.current = chatStore.hideCatalogSessions
+  useEffect(() => {
+    const sync = createHiddenSessionsSync({
+      listUnacked: scope => listUnackedTombstonesRef.current(scope),
+      hide: (scope, items) => hideCatalogSessionsRef.current(scope, items),
+      ack: (scope, acks) => ackTombstonesRef.current(scope, acks),
+      warn: (message, detail) => console.warn(message, detail),
+      now: () => Date.now(),
+      setTimer: (callback, ms) => setTimeout(callback, ms),
+      clearTimer: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+    })
+    hideSyncRef.current = sync
+    return () => {
+      sync.dispose()
+      if (hideSyncRef.current === sync) hideSyncRef.current = null
+    }
+  }, [])
+
+  useEffect(() => {
+    const handleOnline = () => hideSyncRef.current?.trigger()
+    window.addEventListener('online', handleOnline)
+    return () => window.removeEventListener('online', handleOnline)
+  }, [])
+
   const lastUserKeyRef = useRef<string | null>(null)
   const agentNamesKeyAtEntryRef = useRef(agentNamesKey)
   useEffect(() => {
@@ -568,6 +642,7 @@ export function useChatListController({
     if (!isAuthenticated) {
       lastUserKeyRef.current = null
       feeds.leaveScope()
+      hideSyncRef.current?.leaveScope()
     } else {
       // The rate-limit window is the user's: a team switch keeps it.
       const sameUser = lastUserKeyRef.current === authUserKeyRef.current
@@ -575,6 +650,11 @@ export function useChatListController({
       feeds.enterScope({
         generation: authorityScopeGenerationRef.current,
         scope: currentAuthorityScopeRef.current,
+        sameUser,
+      })
+      hideSyncRef.current?.enterScope({
+        generation: authorityScopeGenerationRef.current,
+        scope: authorityScopeRef.current,
         sameUser,
       })
     }
@@ -637,6 +717,8 @@ export function useChatListController({
       feeds.requestHead('all')
       const agentRef = selectedAgentRef.current
       if (agentRef) feeds.requestHead(agentFeedKey(agentRef))
+      const tableKey = sessionsTableFeedKeyRef.current
+      if (tableKey) feeds.requestHead(tableKey)
     }
     window.addEventListener('focus', handleFocus)
     return () => window.removeEventListener('focus', handleFocus)
@@ -1448,12 +1530,21 @@ export function useChatListController({
         )
         return retryable ? 'retryable-failure' : 'stale-authority'
       }
-      if (!stillOwned()) return 'stale-authority'
-      const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
-      deleted.add(chatId)
-      deletedChatIdsByAgentRef.current.set(agentRef, deleted)
+      // The chat is gone from storage. Its mask and its hide run before the
+      // ownership guard: a team switch, a hold or a new host epoch fails the
+      // guard, and a listing or a released head read before the tombstone was
+      // saved would bring the chat back. The tombstone is env + user, so only a
+      // change of user keeps them out of the scope now current.
+      if (sameChatDeletionIdentity(deletion.fence.authorityScope, authorityScopeRef.current)) {
+        const deleted = deletedChatIdsByAgentRef.current.get(agentRef) ?? new Set<string>()
+        deleted.add(chatId)
+        deletedChatIdsByAgentRef.current.set(agentRef, deleted)
+        feeds.removeRow(agentRef, chatId)
+      }
+      hideSyncRef.current?.trigger()
+      // Storage was mutated: any later exit reports the deletion as done.
+      if (!stillOwned()) return 'deleted'
       host.current?.clearComposerDraft(chatId)
-      feeds.removeRow(agentRef, chatId)
       if (result.cleanupPending) {
         host.current?.pushToast(
           'Chat removed. Local transcript cleanup will retry when this team is active.',
@@ -1539,6 +1630,40 @@ export function useChatListController({
       agentRef: row.agent,
     }))
     const selectedFeed = selectedFeedKey ? feeds.catalogFeed(selectedFeedKey) : null
+    const latestOf = (key: CatalogFeedKey, rows: CatalogFeedRow[]): LatestSidebarChatEntry[] => {
+      const entry = entryOf(key)
+      return rows.map(row => ({ ...entry(row), agentRef: row.agent }))
+    }
+    const tableKey = sessionsTableFeedKey
+    const tableFeed = tableKey === null ? null : feeds.catalogFeed(tableKey)
+    const tableRows =
+      tableKey === null || tableFeed === null ? [] : latestOf(tableKey, tableFeed.rows)
+    const tableAgent =
+      tableKey === null || tableKey === 'all' ? null : tableKey.slice('agent:'.length)
+    const sessionsTableFeed: SessionsTableFeed | null =
+      tableKey === null || tableFeed === null
+        ? null
+        : {
+            key: tableKey,
+            rows: tableRows,
+            // An agent that left the access list has nothing to load: its
+            // feed asks no head, and the table shows it empty, not loading.
+            loading:
+              tableFeed.loading &&
+              (tableAgent === null || agentNamesRef.current.includes(tableAgent)),
+            canPaginate: tableFeed.canPaginate,
+            loadingMore: tableFeed.loadingMore,
+            failureRow: tableFeed.failureRow,
+            hasMore: tableFeed.hasMore,
+            loadMore: tableFeed.loadMore,
+            retryTail: tableFeed.retryTail,
+            refresh: tableFeed.refresh,
+          }
+    const others: LatestSidebarChatEntry[][] = []
+    if (selectedFeed && selectedFeedKey) others.push(latestOf(selectedFeedKey, selectedFeed.rows))
+    if (tableKey !== null && tableKey !== 'all' && tableKey !== selectedFeedKey) {
+      others.push(tableRows)
+    }
     return {
       latestChatSessions,
       latestChatSessionsLoading: allFeed.loading,
@@ -1546,9 +1671,21 @@ export function useChatListController({
         selectedFeed && selectedFeedKey ? selectedFeed.rows.map(entryOf(selectedFeedKey)) : [],
       chatListLoading: selectedFeed?.loading ?? false,
       chatListHasMoreRemoteSessions: selectedFeed?.hasMore ?? false,
+      sessionUnion: sessionUnion(latestChatSessions, others),
+      sessionsTableFeed,
+      heldAgentRefs: agentNamesRef.current.filter(agentRef =>
+        isHostAccessBlockedRef.current(agentRef)
+      ),
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [feeds, feedsVersion, selectedFeedKey, agentNamesKey, hostAuthorityRevision])
+  }, [
+    feeds,
+    feedsVersion,
+    selectedFeedKey,
+    sessionsTableFeedKey,
+    agentNamesKey,
+    hostAuthorityRevision,
+  ])
   const chatListRef = useRef(projection.chatList)
   chatListRef.current = projection.chatList
 
@@ -1559,6 +1696,10 @@ export function useChatListController({
     chatListHasMoreRemoteSessions: projection.chatListHasMoreRemoteSessions,
     latestChatSessions: projection.latestChatSessions,
     latestChatSessionsLoading: projection.latestChatSessionsLoading,
+    sessionUnion: projection.sessionUnion,
+    sessionsTableFeed: projection.sessionsTableFeed,
+    heldAgentRefs: projection.heldAgentRefs,
+    mountSessionsTableFeed,
     hideAgent,
     // CRUD (public contract).
     handleCreateChat,

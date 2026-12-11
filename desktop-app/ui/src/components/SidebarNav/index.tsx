@@ -273,9 +273,11 @@ export function SidebarNav({
     if (!isCollapsed) setFilesExplorerOpen(true)
   }
 
-  const startSessionRename = (session: (typeof latestChatSessions)[number]) => {
+  // The editor starts from the title the row shows, so a rename never starts
+  // from a copy the user did not see.
+  const startSessionRename = (session: { agentRef: string; id: string }, title: string) => {
     renameSessionKeyRef.current = `${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`
-    rename.start(renameSessionKeyRef.current, session.title)
+    rename.start(renameSessionKeyRef.current, title)
   }
 
   const handleLogoClick = () => {
@@ -470,6 +472,7 @@ export function SidebarNav({
                               sessionLabels[sessionPresentationKey(session.agentRef, session.id)]!
                             const identityLabel = presentation.secondary
                             const sessionLabel = presentation.label
+                            const sessionTitle = presentation.title
                             const sessionKey = `${session.agentRef}${SESSION_KEY_SEPARATOR}${session.id}`
                             const isActive =
                               navItem === DESKTOP_ROUTES.chat &&
@@ -509,14 +512,14 @@ export function SidebarNav({
                                         selectLatest: false,
                                         chatId: session.id,
                                         isRemote: session.remote === true,
-                                        title: session.title,
+                                        title: sessionTitle,
                                       })
                                       closeCompactMenu()
                                     }}
                                   >
                                     <span className="nav-latest-session__copy">
                                       <span className="nav-latest-session__title">
-                                        {session.title}
+                                        {sessionTitle}
                                       </span>
                                       <span
                                         className="nav-latest-session__agent"
@@ -552,7 +555,7 @@ export function SidebarNav({
                                       label={`Rename ${sessionLabel}`}
                                       onClick={event => {
                                         event.stopPropagation()
-                                        startSessionRename(session)
+                                        startSessionRename(session, sessionTitle)
                                       }}
                                       variant="ghost"
                                     >
@@ -563,7 +566,10 @@ export function SidebarNav({
                                       label={`Delete ${sessionLabel}`}
                                       onClick={event => {
                                         event.stopPropagation()
-                                        requestDeleteSession(session, event.currentTarget)
+                                        requestDeleteSession(
+                                          { ...session, title: sessionTitle },
+                                          event.currentTarget
+                                        )
                                       }}
                                       variant="ghost"
                                     >

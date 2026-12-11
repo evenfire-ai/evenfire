@@ -714,10 +714,11 @@ test('Scenario 3 — end-to-end wake journey (observability probe, not a latency
   })
 })
 
-// Reads the server-side session catalog through the SAME wake-capable RPC the
-// workspace uses (`GET …/sessions`, now `host:session:read` + `host:wake:write`,
-// issue #791). Returns a structured result so a wake 403 or transport failure
-// FAILS the caller loudly instead of collapsing to an empty list.
+// Reads the host's own session list through its wake-capable RPC
+// (`GET …/sessions`, `host:session:read` + `host:wake:write`, issue #791), not
+// the session catalog the sidebar reads. Returns a structured result so a wake
+// 403 or transport failure FAILS the caller loudly instead of collapsing to an
+// empty list.
 async function readStatelessSessionIds(
   appPage: import('@playwright/test').Page
 ): Promise<{ error: string | null; chatIds: string[] }> {
@@ -852,8 +853,8 @@ async function nameActiveChat(
 }
 
 // B1 — a chat is visible in the sidebar session list as a HOST_REF session, not
-// only reported by the RPC. On a re-suspended host the catalog is served
-// through the wake-capable read, so the bound covers that wake.
+// only reported by the RPC. The sidebar reads the session catalog, which does
+// not touch the host, so the bound does not cover a wake.
 async function expectSessionVisible(
   appPage: import('@playwright/test').Page,
   title: string
@@ -1268,7 +1269,7 @@ test('Scenario 5 — repeat suspend/wake cycle keeps prior chats continuous (sec
   ).toBeNull()
   expect(
     new Set(catalog.chatIds).size,
-    'the wake-capable session catalog must still report both prior chats after a second suspend'
+    "the host's own session list must still report both prior chats after a second suspend"
   ).toBeGreaterThanOrEqual(2)
 
   // Reopen the first prior chat: its transcript (a prior assistant reply) must

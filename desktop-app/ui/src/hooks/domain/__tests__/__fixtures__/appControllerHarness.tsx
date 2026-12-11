@@ -468,14 +468,28 @@ export interface RenderAppControllerResult {
   queryClient: QueryClient
 }
 
-export function renderAppController(): RenderAppControllerResult {
+/**
+ * `alongside` runs in the same render as the controller, after it, with its
+ * view model: a surface's own hooks (a table that mounts a feed and pages it)
+ * without rendering the surface.
+ */
+export function renderAppController(
+  alongside?: (vm: ReturnType<typeof useAppController>) => void
+): RenderAppControllerResult {
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  const utils = renderHook(() => useAppController(), {
-    wrapper: ({ children }: { children: ReactNode }) => (
-      <QueryClientProvider client={queryClient}>
-        <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
-      </QueryClientProvider>
-    ),
-  })
+  const utils = renderHook(
+    () => {
+      const vm = useAppController()
+      alongside?.(vm)
+      return vm
+    },
+    {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={queryClient}>
+          <AgentTaskTrackerProvider>{children}</AgentTaskTrackerProvider>
+        </QueryClientProvider>
+      ),
+    }
+  )
   return { result: utils.result, unmount: utils.unmount, queryClient }
 }

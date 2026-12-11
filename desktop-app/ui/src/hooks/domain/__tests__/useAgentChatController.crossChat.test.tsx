@@ -94,6 +94,8 @@ function installClerumHarness() {
       catalog: catalogBridge.catalog,
       chat: {
         listTombstones: catalogBridge.listTombstones,
+        listUnackedTombstones: catalogBridge.listUnackedTombstones,
+        ackTombstones: catalogBridge.ackTombstones,
         list: vi.fn(async (agentRef: string) => chatsByAgent.get(agentRef) || []),
         create: vi.fn(async (_agentRef: string, chatId: string) => {
           const meta = createChatMeta(chatId)

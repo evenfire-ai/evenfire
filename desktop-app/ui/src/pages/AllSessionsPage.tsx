@@ -1,7 +1,9 @@
-import { type CSSProperties, useId, useMemo } from 'react'
+import { type CSSProperties, useEffect, useId, useMemo } from 'react'
 import { useChatListContext } from '@contexts/ChatListContext'
 import { useNavigationContext } from '@contexts/NavigationContext'
-import { EmptyState, Field, SelectInput } from '@components/Common'
+import { Button, EmptyState, Field, SelectInput } from '@components/Common'
+import { useCatalogAutoPaginate } from '@hooks/useCatalogAutoPaginate'
+import { useIntersectionVisible } from '@hooks/useIntersectionVisible'
 import { useSessionPresentation } from '@hooks/useSessionPresentation'
 import { sessionPresentationKey } from '@lib/agentDisplayLabels'
 import { formatRelativeTime } from '@lib/format'
@@ -12,37 +14,59 @@ const ALL_AGENTS_VALUE = ''
 
 /**
  * Every visible session across agents, newest first, optionally narrowed to one
- * agent. Rows open their chat through the same navigation entry as the sidebar.
- * Labels come from the shared session presentation so a chat reads the same
+ * agent. The table reads the session catalog page by page: `all`, or the
+ * filtered agent's own feed, and pages on while its end is on screen. Rows open
+ * their chat through the same navigation entry as the sidebar. Titles and
+ * labels come from the shared session presentation so a chat reads the same
  * here and in the sidebar; filtering, keys and navigation use the references.
  */
 export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSessionsPageProps) {
-  const { latestChatSessions, latestChatSessionsLoading } = useChatListContext()
+  const { sessionsTableFeed, mountSessionsTableFeed, heldAgentRefs } = useChatListContext()
   const { handleSelectChatAgent } = useNavigationContext()
   const { agentLabels, sessionLabels } = useSessionPresentation()
   const filterId = useId()
+  const [sentinelRef, sentinelVisible] = useIntersectionVisible()
   const rowCellIdPrefix = useId()
 
-  const rows = useMemo(
-    () =>
-      agentFilter === null
-        ? latestChatSessions
-        : latestChatSessions.filter(session => session.agentRef === agentFilter),
-    [agentFilter, latestChatSessions]
-  )
+  useEffect(() => mountSessionsTableFeed(agentFilter), [agentFilter, mountSessionsTableFeed])
 
-  // Offered over the complete list, so another agent stays reachable while a
-  // filter is applied. The current filter stays selectable even with no rows:
-  // otherwise the select would silently show a different agent than it filters.
+  // Until the feed of this filter is mounted, the table has nothing of its own
+  // to show: it reads as loading, never as another filter's rows.
+  const feedKey = agentFilter === null ? 'all' : `agent:${agentFilter}`
+  const feed = sessionsTableFeed?.key === feedKey ? sessionsTableFeed : null
+  useCatalogAutoPaginate(feed, sentinelVisible)
+
+  // Offered from the access catalog, not from the loaded rows: an agent whose
+  // sessions are past the loaded pages stays reachable. Held agents show no
+  // sessions anywhere, so they are not offered. The current filter stays
+  // selectable even when it left the list: otherwise the select would silently
+  // show a different agent than it filters.
   const agentOptions = useMemo(() => {
-    const refs = [...new Set(latestChatSessions.map(session => session.agentRef))]
+    const held = new Set(heldAgentRefs)
+    const refs = Object.keys(agentLabels).filter(ref => !held.has(ref))
     if (agentFilter !== null && !refs.includes(agentFilter)) refs.push(agentFilter)
     return refs
       .map(ref => ({ ref, label: agentLabels[ref] ?? ref }))
       .sort((left, right) => left.label.localeCompare(right.label))
-  }, [agentFilter, agentLabels, latestChatSessions])
+  }, [agentFilter, agentLabels, heldAgentRefs])
 
-  const loading = latestChatSessionsLoading && latestChatSessions.length === 0
+  const rows = feed?.rows ?? []
+  const loading = feed === null || feed.loading
+  const failureRow = feed?.failureRow ?? null
+  // Pages whose rows are all held back still leave the table empty while more
+  // may come: "No sessions" only once nothing is left to load or retry.
+  const mayHaveMore = failureRow !== null || feed?.loadingMore === true || feed?.hasMore === true
+  // With no row yet and the chain still open (a tail in flight, or a Retry-After
+  // window pausing it), the table is still loading; a failure row speaks for itself.
+  const pagingIntoEmpty = rows.length === 0 && failureRow === null && mayHaveMore
+
+  const retry = () => {
+    if (!feed) return
+    // A broken chain, or a first head that never published, has no cursor to
+    // retry: only a new head restarts it.
+    if (failureRow === 'broken' || failureRow === 'head') feed.refresh({ forced: true })
+    else feed.retryTail()
+  }
 
   return (
     <section className="page all-sessions-page">
@@ -75,9 +99,9 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
             </Field>
           </div>
 
-          {loading ? (
+          {loading || pagingIntoEmpty ? (
             <EmptyState title="Loading sessions…" body="Fetching your recent sessions." />
-          ) : rows.length === 0 ? (
+          ) : rows.length === 0 && !mayHaveMore ? (
             <EmptyState
               title="No sessions"
               body={
@@ -86,7 +110,7 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                   : 'This agent has no recent sessions.'
               }
             />
-          ) : (
+          ) : rows.length > 0 ? (
             <div
               className="da-grid"
               style={
@@ -104,11 +128,12 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                 {rows.map((session, index) => {
                   const presentation =
                     sessionLabels[sessionPresentationKey(session.agentRef, session.id)]
-                  const sessionLabel = presentation?.label ?? session.title
+                  const sessionTitle = presentation?.title ?? session.title
+                  const sessionLabel = presentation?.label ?? sessionTitle
                   // A second line only when the title collides: the agent column
                   // already names the agent of every other row.
                   const disambiguator =
-                    presentation && presentation.label !== session.title
+                    presentation && presentation.label !== presentation.title
                       ? presentation.secondary
                       : null
                   // The row's accessible name is its session label, which a screen
@@ -134,12 +159,12 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                             chatId: session.id,
                             selectLatest: false,
                             isRemote: session.remote === true,
-                            title: session.title,
+                            title: sessionTitle,
                           })
                         }
                       >
                         <span className="da-grid__cell all-sessions-row__title">
-                          <span className="all-sessions-row__primary">{session.title}</span>
+                          <span className="all-sessions-row__primary">{sessionTitle}</span>
                           {disambiguator ? (
                             <span className="all-sessions-row__secondary" title={disambiguator}>
                               {disambiguator}
@@ -161,7 +186,26 @@ export function AllSessionsPage({ agentFilter, onAgentFilterChange }: AllSession
                 })}
               </div>
             </div>
-          )}
+          ) : null}
+
+          {!loading && failureRow !== null ? (
+            <div className="all-sessions-more" role="status" data-testid="all-sessions-more-failed">
+              <span>
+                {failureRow === 'head' ? "Couldn't load sessions." : "Couldn't load more sessions."}
+              </span>
+              <Button color="neutral" onClick={retry} size="xs" variant="text">
+                Retry
+              </Button>
+            </div>
+          ) : null}
+          {!loading ? (
+            <div
+              ref={sentinelRef}
+              className="all-sessions-sentinel"
+              data-testid="all-sessions-sentinel"
+              aria-hidden="true"
+            />
+          ) : null}
         </section>
       </div>
     </section>

@@ -12747,6 +12747,21 @@ pre {
   color: var(--text-dim);
 }
 
+/* Shown in place of more rows when the next page could not be loaded. */
+.all-sessions-more {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  font-size: var(--font-size-sm);
+  color: var(--text-muted);
+}
+
+/* Paging trigger: one line below the table, observed for visibility. */
+.all-sessions-sentinel {
+  min-height: 1px;
+}
+
 @media (max-width: 1220px) {
   .user-email {
     display: none;

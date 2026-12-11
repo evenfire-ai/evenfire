@@ -1,11 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
-import {
-  isValidHiddenItem,
-  parseHideBatchResponse,
-  parseSessionCatalogPage,
-} from '@clerum/session-catalog-contract'
+import { parseSessionCatalogPage } from '@clerum/session-catalog-contract'
 import { AuthClient } from './authClient.js'
 import {
   type BrowserSignInAttempt,
@@ -79,7 +75,7 @@ import {
 } from './profileOriginDiscovery.js'
 import { RpcProxyClient } from './rpcProxyClient.js'
 import { RpcTokenManager } from './rpcTokenManager.js'
-import { CATALOG_HIDE_BATCH_MAX } from './sessionCatalogLimits.js'
+import { mapHideBatchResponse, prepareHideBatch } from './sessionCatalogHideBatch.js'
 import {
   ContextSharedFilesystemSummary,
   SharedFileListResult,
@@ -3569,9 +3565,7 @@ export class AppService {
     scope: ChatAuthorityScope,
     items: readonly unknown[]
   ): Promise<CatalogHideResult> {
-    if (items.length > CATALOG_HIDE_BATCH_MAX) {
-      throw new Error(`A hide batch holds at most ${CATALOG_HIDE_BATCH_MAX} items`)
-    }
+    const prepared = prepareHideBatch(items)
     let current: ChatAuthorityScope
     try {
       current = this.getChatDeletionFenceAuthority().authorityScope
@@ -3579,43 +3573,10 @@ export class AppService {
       return { status: 'scope_changed' }
     }
     if (!sameChatDeletionIdentity(scope, current)) return { status: 'scope_changed' }
+    if (prepared.sent.length === 0) return { status: 'ok', hidden: 0, rejected: prepared.rejected }
 
-    const rejected: Array<{ index: number; code: CatalogHideRejectionCode }> = []
-    const sent: CatalogHideItem[] = []
-    const sentIndexes: number[] = []
-    items.forEach((item, index) => {
-      if (isValidHiddenItem(item)) {
-        sent.push({ agent: item.agent, chatId: item.chatId })
-        sentIndexes.push(index)
-      } else {
-        rejected.push({ index, code: 'invalid_item' })
-      }
-    })
-    if (sent.length === 0) return { status: 'ok', hidden: 0, rejected }
-
-    const raw = await this.authClient.hideMySessions(this.requireSessionToken(), sent)
-    const parsed = parseHideBatchResponse(raw)
-    if (!parsed.ok) throw new Error(`Invalid session catalog hide response (${parsed.reason})`)
-    // The renderer acknowledges the batch from this answer, so one that does not
-    // account for every item sent (too many or too few) is refused rather than
-    // acknowledged in part: an unaccounted item would be acked as hidden for good.
-    if (parsed.hidden + parsed.rejected.length !== sent.length) {
-      throw new Error('Invalid session catalog hide response (count_mismatch)')
-    }
-    const rejectedPositions = new Set<number>()
-    for (const entry of parsed.rejected) {
-      const index = sentIndexes[entry.index]
-      if (index === undefined) {
-        throw new Error('Invalid session catalog hide response (rejected_out_of_range)')
-      }
-      if (rejectedPositions.has(entry.index)) {
-        throw new Error('Invalid session catalog hide response (rejected_duplicate)')
-      }
-      rejectedPositions.add(entry.index)
-      rejected.push({ index, code: entry.code })
-    }
-    rejected.sort((left, right) => left.index - right.index)
-    return { status: 'ok', hidden: parsed.hidden, rejected }
+    const raw = await this.authClient.hideMySessions(this.requireSessionToken(), prepared.sent)
+    return mapHideBatchResponse(raw, prepared)
   }
 
   /**
