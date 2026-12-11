@@ -5,7 +5,9 @@ import { effectiveApprovalMode } from '../approval/approvalMode'
 import type { ApprovalMode } from '../approval/approvalMode'
 import { type ModeDecision, decideApproval } from '../approval/decideApproval'
 import type { GateCause } from '../approval/gateCause'
+import { GIT_REDIRECT_TEXT, matchTypedGitRead } from '../approval/gitRedirect'
 import { approvalLogId, syncEffectiveMode } from '../approval/grantMemory'
+import { nativeApprovalCause } from '../approval/nativeApprovalCause'
 import { shellCardDescriptor } from '../approval/shellCard'
 import type { ShellVerdict } from '../approval/shellClassifier'
 import { isDenied } from '../conversation/denialPolicy'
@@ -20,12 +22,14 @@ import {
   resolveToolIdentityFromRegistry,
 } from '../guardrails'
 import type { RequestImageUsage } from '../interfaces'
+import { gitReadReturnsContent } from '../tools/gitRead/definition'
 import type { PendingApproval, ToolCall, ToolResult, ValidationResult } from '../types'
 import type { LoopConfig } from './loopConfig'
 import { nonObjectArgumentsRefusal } from './toolArguments'
 import { executeSingleTool } from './toolUseLoopSingleTool'
 
 const CANCELLED_TEXT = 'Not executed: the task was cancelled.'
+const GIT_READ = 'git_read'
 const STATELESS_SCHEDULE_DENIED_TEXT =
   'Blocked: "cron_manage" cannot create or enable a scheduled task on a stateless agent from this channel.'
 
@@ -38,7 +42,8 @@ type AdmissionGate =
   | { type: 'suspend'; approval: PendingApproval; cause?: GateCause; guardrail?: GuardrailAsk }
 
 export type ToolCallAdmission =
-  | { kind: 'result'; toolResult: ToolResult; stopBatch?: boolean }
+  /** `report`: emit tool start and complete progress for this result (the git redirect). */
+  | { kind: 'result'; toolResult: ToolResult; stopBatch?: boolean; report?: true }
   | { kind: 'suspend'; approval: PendingApproval; cause?: GateCause }
   | { kind: 'execute'; call: ToolCall; toolIdentity?: ToolIdentity; cause?: GateCause }
 
@@ -256,9 +261,9 @@ export async function admitToolCall(
 
 /**
  * Applies the Host's `file_read` rules (rules only; hooks are not called) to
- * the files a native tool call declares with `Tool.fileReads`. Today only
- * `json_transform {file}` declares reads; a tool that reads files without
- * declaring them is not covered. Only a strictly stricter result replaces the
+ * the files a native tool call declares with `Tool.fileReads`. Today
+ * `json_transform {file}` and `git_read` declare reads; a tool that reads
+ * files without declaring them is not covered. Only a strictly stricter result replaces the
  * call's own decision, marked `fromFileReads`; the deny and ask branches then
  * act on it as usual.
  */
@@ -381,6 +386,7 @@ function readDecision(
       },
     },
     ...(command !== undefined ? { command } : {}),
+    ...(call.name === GIT_READ ? { contentRead: gitReadReturnsContent(call.arguments) } : {}),
     classifierAvailable: inputs.classifierAvailable(call.arguments),
     ...(verdict ? { verdict } : {}),
   })
@@ -490,6 +496,8 @@ async function applyApprovalMode(
       recordDecision('tool', 'ask', guardrail.source, 'ask', guardrail.reasonCode, executionMode)
     }
   }
+  const redirected = typedGitRedirect(config, call, decision)
+  if (redirected) return redirected
   if (decision.kind === 'classify') {
     const verdict = await config.approvalMode!.classify(call, approval?.description ?? '')
     if (verdict === 'CANCELLED') return stopAdmission(call)
@@ -505,6 +513,87 @@ async function applyApprovalMode(
     decision = readDecision(config, call, cause, verdict)
   }
   return materialize(decision, call, config, cause, approval, toolIdentity, guardrail)
+}
+
+/**
+ * True when `git_read` would run with no card in auto for any arguments:
+ * registered for this task, no tool-lane guardrails (its verdict would depend
+ * on arguments the redirect does not have), not denied, and its CRD cause
+ * (`approvalAlso` included) gives a run cell.
+ */
+function gitReadCardFree(config: LoopConfig): boolean {
+  const tool = config.toolRegistry.get(GIT_READ)
+  if (!tool) return false
+  if (config.guardrails !== undefined) return false
+  if (isDenied(config.conversation, GIT_READ)) return false
+  const approvalTools = config.approvalMode?.approvalTools
+  if (!approvalTools) return false
+  const decision = decideApproval({
+    mode: 'auto',
+    channelType: config.approvalMode?.channelType(),
+    toolName: GIT_READ,
+    cause: nativeApprovalCause(tool, GIT_READ, {}, approvalTools()),
+    // git_read is not cron_manage.
+    statelessCronSchedule: false,
+    grants: {
+      task: config.conversation.task_approved_tools ?? new Set<string>(),
+      always: config.conversation.auto_approved_tools ?? new Set<string>(),
+      autoShell: { wholeTool: false, commands: new Set<string>() },
+    },
+    // The redirect points only names-only commands to git_read.
+    contentRead: false,
+    classifierAvailable: false,
+  })
+  return decision.kind === 'run'
+}
+
+/**
+ * In auto, a typed read-only git shell command that would be classified or
+ * carded as A3 is answered with a fixed text that points to `git_read`, once
+ * per command text per task. A shell the user denied (A5) is never
+ * redirected: the redirect must not steer around a denial. Grants,
+ * admin-forced, live and guardrail causes, and every manual or allow-all cell
+ * keep today's path.
+ */
+function typedGitRedirect(
+  config: LoopConfig,
+  call: ToolCall,
+  decision: ModeDecision
+): ToolCallAdmission | undefined {
+  if (call.name !== 'shell_exec') return undefined
+  const command = call.arguments.command
+  if (typeof command !== 'string') return undefined
+  const eligible =
+    decision.cell === 'A3' && (decision.kind === 'classify' || decision.kind === 'card')
+  if (!eligible) return undefined
+  // Only names-only commands git_read can run: it cards content reads in
+  // auto too, and a pointer for a flag it lacks only costs a turn.
+  const typed = matchTypedGitRead(command)
+  if (typed === null || typed.content || !typed.expressible) return undefined
+  // A directory git_read cannot take (outside the workspace, or rewritten by
+  // the shell) would only cost a turn.
+  if (typed.directory === null) return undefined
+  const conversation = config.conversation
+  // Whitespace variants are the same command: re-sending one is the escape.
+  const key = command.trim().split(/\s+/).join(' ')
+  if (conversation.task_git_redirected?.has(key) === true) return undefined
+  if (!gitReadCardFree(config)) return undefined
+  ;(conversation.task_git_redirected ??= new Set()).add(key)
+  conversation.git_redirect_pending = true
+  logger.info(
+    { event: 'git_redirect', session: approvalLogId(conversation.id) },
+    'Typed git command redirected to git_read'
+  )
+  return {
+    kind: 'result',
+    report: true,
+    toolResult: {
+      tool_call_id: call.id,
+      name: call.name,
+      content: GIT_REDIRECT_TEXT,
+      is_error: false,
+    },
+  }
 }
 
 /**
