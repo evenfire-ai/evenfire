@@ -549,9 +549,9 @@ and by the periodic `fullReconcile`, not by such an event.
 `get/list/create/update/delete` on `roles` and `rolebindings` there. HCC uses
 the last three to give each Host's channel-reader its own identity: a
 ServiceAccount, Role and RoleBinding named
-`channel-reader-<host>`, created on reconcile, rewritten when the granted Secret
-names change, and deleted on Host removal and by the orphan sweep. That Role
-grants `list/watch` on CommunicationChannels and `get` on only the own
+`channel-reader-<host>`, created on reconcile and deleted on Host removal and by
+the orphan sweep. HCC rewrites the Role when the granted Secret names change.
+That Role grants `list/watch` on CommunicationChannels and `get` on only the own
 credentials Secret, `cc-<channel-name>-credentials`, of each of the Host's
 CommunicationChannels whose `spec.credentialsSecretRef` names it
 (`resourceNames`). A CommunicationChannel that names another Secret gets no grant
@@ -1315,7 +1315,7 @@ This ensures that:
 | --------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only its CommunicationChannels' own credentials Secrets (`cc-<channel-name>-credentials`)                                                              |
 | **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                                                                                          | `get` Secrets                                                                                                                                                                                      |
-| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `list`, `watch` CommunicationChannels and `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `update`, `delete` ServiceAccounts, Roles, RoleBindings |
+| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `list`, `watch` CommunicationChannels and `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `delete` ServiceAccounts and `get`, `list`, `create`, `update`, `delete` Roles, RoleBindings |
 
 ### Secret Management
 
