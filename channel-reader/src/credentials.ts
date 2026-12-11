@@ -36,25 +36,33 @@ export function communicationChannelCredentialsSecretName(ccName: string): strin
 
 /**
  * The reader did not get the Secret a CommunicationChannel names: the Secret
- * is not the channel's own, or the API answered 403. The reader leaves that
- * channel out of its channel set instead of failing every channel of the Host.
+ * is not the channel's own (`not-own-secret`), or the API answered 403
+ * (`forbidden`). The reader leaves that channel out of its channel set instead
+ * of failing every channel of the Host. Only `forbidden` can change without a
+ * change of the channel.
  */
 export class SecretAccessDeniedError extends Error {
   readonly communicationChannelNamespace: string
   readonly communicationChannelName: string
   readonly secretName: string
+  readonly denial: 'not-own-secret' | 'forbidden'
 
   constructor(
     communicationChannel: { namespace: string; name: string },
     secretName: string,
-    reason: string,
+    denial: 'not-own-secret' | 'forbidden',
     options?: { cause?: unknown }
   ) {
+    const reason =
+      denial === 'forbidden'
+        ? 'the API answered 403'
+        : `the channel's own Secret is ${communicationChannelCredentialsSecretName(communicationChannel.name)}`
     super(
       `Reading Secret ${secretName} of CommunicationChannel ` +
         `${communicationChannel.namespace}/${communicationChannel.name} is denied: ${reason}`,
       options
     )
+    this.denial = denial
     this.name = 'SecretAccessDeniedError'
     this.communicationChannelNamespace = communicationChannel.namespace
     this.communicationChannelName = communicationChannel.name
@@ -87,11 +95,7 @@ export class CredentialsResolver {
     // this name when another channel of the Host owns it.
     const ownSecretName = communicationChannelCredentialsSecretName(cc.name)
     if (ref.name !== ownSecretName) {
-      throw new SecretAccessDeniedError(
-        cc,
-        ref.name,
-        `the channel's own Secret is ${ownSecretName}`
-      )
+      throw new SecretAccessDeniedError(cc, ref.name, 'not-own-secret')
     }
 
     let secret: V1Secret
@@ -108,7 +112,7 @@ export class CredentialsResolver {
         return {}
       }
       if (getErrorCode(err) === 403) {
-        throw new SecretAccessDeniedError(cc, ref.name, 'the API answered 403', { cause: err })
+        throw new SecretAccessDeniedError(cc, ref.name, 'forbidden', { cause: err })
       }
       throw err
     }

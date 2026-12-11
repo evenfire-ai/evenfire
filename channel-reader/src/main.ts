@@ -762,9 +762,15 @@ export interface ChannelReaderOptions {
 
 /**
  * A channel left out of the reader's set because it names a Secret that is not
- * its own, or because the API answered 403 to the read.
+ * its own, or because the API answered 403 to the read. Only a 403 is
+ * `retryable`: a foreign name changes only with the channel, whose event
+ * schedules a pass of its own.
  */
-type DeniedChannel = { channel: CommunicationChannelCRD; secretName: string }
+type DeniedChannel = { channel: CommunicationChannelCRD; secretName: string; retryable: boolean }
+
+function hasRetryableDenial(denied: DeniedChannel[]): boolean {
+  return denied.some(entry => entry.retryable)
+}
 
 /** Credentials prepared for a candidate channel set, before any adapter is touched. */
 interface PreparedCredentials {
@@ -782,6 +788,7 @@ interface PreparedCredentials {
  * denied, so no credentialed channel can be served.
  */
 export class NoReadableChannelCredentialsError extends Error {
+  readonly retryable: boolean
   constructor(denied: DeniedChannel[]) {
     super(
       'No CommunicationChannel credentials Secret can be read: ' +
@@ -793,6 +800,7 @@ export class NoReadableChannelCredentialsError extends Error {
           .join(', ')
     )
     this.name = 'NoReadableChannelCredentialsError'
+    this.retryable = hasRetryableDenial(denied)
   }
 }
 
@@ -841,7 +849,10 @@ export class ChannelReader {
   private needsRestart: boolean = false
   /** The polling loop does not run `restart` before this time (Date.now()). */
   private restartNotBefore: number = 0
-  /** Delay of the last retry scheduled for denied channels; 0 when the next one is the first. */
+  /**
+   * Delay of the last retry scheduled for a 403 denial. Only a channel event
+   * resets it to 0; a pass that schedules no retry keeps it.
+   */
   private deniedRetryDelayMs: number = 0
   /**
    * True when the last adapter swap of `restart` completed. `restart` sets it
@@ -1042,7 +1053,11 @@ export class ChannelReader {
           communicationChannel: communicationChannelSetKey(cc),
           secret: err.secretName,
         })
-        denied.push({ channel: cc, secretName: err.secretName })
+        denied.push({
+          channel: cc,
+          secretName: err.secretName,
+          retryable: err.denial === 'forbidden',
+        })
       }
     }
 
@@ -4020,8 +4035,11 @@ export class ChannelReader {
   }
 
   /**
-   * Schedule the next pass while a channel is denied. HCC may grant a Secret
-   * after the channel event reached the reader, and no further event follows.
+   * Schedule the next pass while the API answers 403 for a channel's own
+   * Secret. HCC may grant the Secret after the channel event reached the
+   * reader, and no further event follows. A channel that names another Secret
+   * is not retried: only a change of the channel lifts that refusal, and the
+   * change schedules a pass.
    * The delay doubles from one poll interval up to CHANNEL_RESYNC_INTERVAL_MS;
    * a channel event starts it over.
    */
@@ -4042,7 +4060,8 @@ export class ChannelReader {
    * when the effective set differs from the running one or the last swap did
    * not complete. When no credentialed channel can be read, the running set is
    * kept unless a running channel left the view or changed its spec. A pass
-   * that leaves a channel denied is retried by `scheduleDeniedRetry`; any other
+   * that leaves a channel denied with a 403 is retried by `scheduleDeniedRetry`;
+   * a channel that names another Secret waits for a channel event. Any other
    * failure keeps `needsRestart` set so the next cycle retries.
    */
   async restart(): Promise<void> {
@@ -4082,11 +4101,12 @@ export class ChannelReader {
         this.adapterSwapComplete = true
       }
 
-      if (prepared.denied.length > 0) this.scheduleDeniedRetry()
+      if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
       console.log('[Main] Restart complete')
     } catch (err) {
-      if (err instanceof NoReadableChannelCredentialsError) this.scheduleDeniedRetry()
-      else this.needsRestart = true
+      if (err instanceof NoReadableChannelCredentialsError) {
+        if (err.retryable) this.scheduleDeniedRetry()
+      } else this.needsRestart = true
       throw err
     }
   }
@@ -4154,7 +4174,7 @@ export class ChannelReader {
     this.running = true
     this.lastChannelResyncAt = Date.now()
 
-    // A channel whose credentials are denied is left out and retried later.
+    // A channel whose credentials are denied is left out; a 403 is retried later.
     // When no credentialed channel can be read, or a Secret read fails for
     // another reason, start fails and the process exits.
     const prepared = await this.prepareCredentials(view)
@@ -4163,7 +4183,7 @@ export class ChannelReader {
     }
     this.channels = prepared.effective
     await this.initializeAdapters(prepared.resolved)
-    if (prepared.denied.length > 0) this.scheduleDeniedRetry()
+    if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 
     // Polling loop

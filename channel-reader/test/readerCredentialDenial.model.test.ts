@@ -106,6 +106,8 @@ type Witness = {
   swaps: number
   denials: number
   foreignDenials: number
+  foreignOnlyPasses: number
+  foreignOnlyNoReadable: number
   restChecks: number
   startRejections: number
   eventsInPass: number
@@ -123,6 +125,8 @@ function newWitness(): Witness {
     swaps: 0,
     denials: 0,
     foreignDenials: 0,
+    foreignOnlyPasses: 0,
+    foreignOnlyNoReadable: 0,
     restChecks: 0,
     startRejections: 0,
     eventsInPass: 0,
@@ -138,6 +142,7 @@ const key = (channel: CommunicationChannelCRD) => `${channel.namespace}/${channe
 const secretOf = (channel: CommunicationChannelCRD) => channel.spec.credentialsSecretRef?.name
 const namesForeignSecret = (channel: CommunicationChannelCRD) =>
   Boolean(secretOf(channel)) && secretOf(channel) !== ownSecret(channel.name)
+const retryable = (channel: CommunicationChannelCRD) => !namesForeignSecret(channel)
 const byName = (a: CommunicationChannelCRD, b: CommunicationChannelCRD) =>
   a.name.localeCompare(b.name, 'en')
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value)) as T
@@ -255,7 +260,7 @@ class World {
   ended = false
   open: PassStart | undefined
   ref = { running: [] as CommunicationChannelCRD[], swapComplete: true }
-  last: { outcome: Outcome; denied: string[]; fires: number } | undefined
+  last: { outcome: Outcome; denied: string[]; fires: number; retryDenied: boolean } | undefined
   /** When the loop may run the next pass, `firesAtEnd` being the CC events the last pass ended with. */
   retry = { needed: false, delayMs: 0, notBefore: 0, firesAtEnd: 0 }
   /** CC events so far when the open pass scheduled its denied retry. */
@@ -369,7 +374,8 @@ class World {
     const eventSinceLastPass = firesAtBegin > this.retry.firesAtEnd
     let delayMs = eventInPass || eventSinceLastPass ? 0 : this.retry.delayMs
     let notBefore = 0
-    const denialOnly = threw ? expected.outcome === 'none-readable' : expected.denied.length > 0
+    const denialOnly =
+      (threw ? expected.outcome === 'none-readable' : true) && expected.denied.some(retryable)
     if (denialOnly) {
       delayMs = Math.min(
         delayMs === 0 ? config.pollIntervalSeconds * 1000 : 2 * delayMs,
@@ -378,7 +384,7 @@ class World {
       notBefore = Date.now() + delayMs
     }
     this.retry = {
-      needed: threw || denialOnly || eventInPass,
+      needed: (threw && expected.outcome !== 'none-readable') || denialOnly || eventInPass,
       delayMs,
       notBefore,
       firesAtEnd,
@@ -433,6 +439,15 @@ class World {
     this.witness.secretReads += reads.length
     if (expected.denied.length > 0) this.witness.denials += 1
     if (expected.denied.some(namesForeignSecret)) this.witness.foreignDenials += 1
+    if (
+      expected.denied.length > 0 &&
+      !expected.denied.some(retryable) &&
+      (result.ok || expected.outcome === 'none-readable')
+    ) {
+      this.witness.foreignOnlyPasses += 1
+      if (pass.kind === 'restart' && expected.outcome === 'none-readable')
+        this.witness.foreignOnlyNoReadable += 1
+    }
     if (state.fires > pass.fires) this.witness.eventsInPass += 1
     if (expected.outcome === 'connect-failed') this.witness.connectFailures += 1
 
@@ -501,9 +516,15 @@ class World {
 
     const threw = !result.ok
     if (threw) {
-      expect(internal.needsRestart).toBe(true)
+      expect(internal.needsRestart).toBe(
+        expected.outcome !== 'none-readable' ||
+          expected.denied.some(retryable) ||
+          state.fires > pass.fires
+      )
     } else {
-      expect(internal.needsRestart).toBe(expected.denied.length > 0 || state.fires > pass.fires)
+      expect(internal.needsRestart).toBe(
+        expected.denied.some(retryable) || state.fires > pass.fires
+      )
     }
 
     if (
@@ -559,6 +580,7 @@ class World {
       outcome: expected.outcome,
       denied: expected.denied.map(channel => channel.name),
       fires: pass.fires,
+      retryDenied: expected.denied.some(retryable),
     }
   }
 
@@ -581,10 +603,12 @@ class World {
       expect(JSON.stringify(internal.channels)).toBe(
         JSON.stringify(state.view.filter(channel => !denied.has(channel.name)))
       )
-      expect(internal.needsRestart).toBe(denied.size > 0)
+      expect(internal.needsRestart).toBe(this.last.retryDenied)
       this.witness.restChecks += 1
     } else {
-      expect(internal.needsRestart).toBe(true)
+      expect(internal.needsRestart).toBe(
+        this.last.outcome !== 'none-readable' || this.last.retryDenied
+      )
     }
     if (!this.drainModel) expect(this.scheduler.count()).toBe(0)
   }
@@ -884,6 +908,15 @@ describe('reader credential denial model', () => {
     expect(witness.swaps).toBeGreaterThan(0)
     expect(witness.denials).toBeGreaterThan(0)
     expect(witness.foreignDenials).toBeGreaterThan(0)
+    require('node:fs').appendFileSync(
+      process.env.WITNESS_OUT ?? '/dev/null',
+      JSON.stringify({
+        foreignOnlyPasses: witness.foreignOnlyPasses,
+        foreignOnlyNoReadable: witness.foreignOnlyNoReadable,
+        foreignDenials: witness.foreignDenials,
+      }) + '\n'
+    )
+    expect(witness.foreignOnlyPasses).toBeGreaterThan(0)
     expect(witness.restChecks).toBeGreaterThan(0)
     expect(witness.startRejections).toBeGreaterThan(0)
     expect(witness.eventsInPass).toBeGreaterThan(0)
