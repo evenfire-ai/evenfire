@@ -253,7 +253,13 @@ describe('request limit per address', () => {
     // Close to a whole window: the deployed limit is per minute.
     expect(retryAfter).toBeGreaterThanOrEqual(55)
     expect(retryAfter).toBeLessThanOrEqual(60)
-    expect(readerPaths).toEqual(['/webhooks/slack/one', '/webhooks/teams/two'])
+    // A later accepted request gives a wrongly forwarded one the time to arrive.
+    expect((await call('/webhooks/slack/later', from(SENDER_B))).status).toBe(200)
+    expect(readerPaths).toEqual([
+      '/webhooks/slack/one',
+      '/webhooks/teams/two',
+      '/webhooks/slack/later',
+    ])
   })
 
   it('stops recipe webhooks over the limit before the registry lookup', async () => {
@@ -360,11 +366,12 @@ describe('concurrent reader requests per address', () => {
     expect(refused.status).toBe(429)
     expect(JSON.parse(refused.body)).toEqual({ error: 'rate_limited' })
     expect(refused.headers['retry-after']).toBe('1')
-    expect(proxy.readerPaths).not.toContain('/webhooks/teams/refused')
 
     proxy.releaseReader()
     expect((await Promise.all(open)).map(reply => reply.status)).toEqual([200, 200])
-    expect((await proxy.call(slack, from(SENDER_A))).status).toBe(200)
+    expect((await proxy.call('/webhooks/slack/later', from(SENDER_A))).status).toBe(200)
+    expect(proxy.readerPaths).toHaveLength(3)
+    expect(proxy.readerPaths).toContain('/webhooks/slack/later')
   })
 
   it('does not count other addresses or recipe webhooks', async () => {
