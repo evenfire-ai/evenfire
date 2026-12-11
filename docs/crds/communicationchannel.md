@@ -26,7 +26,7 @@ Telegram personal approval accounts are verified separately from Profile UI.
 
 #### Credentials Secret name
 
-A channel may use only its own Secret, `cc-<ccname>-credentials`. Two channels
+A channel must name its own Secret, `cc-<ccname>-credentials`. Two channels
 cannot share one.
 
 - host-context-controller (HCC) grants the Host's channel-reader `get` on that
@@ -39,6 +39,9 @@ cannot share one.
   (`PUT` and key `DELETE`) answer 409 with code
   `communication_channel_credentials_secret_ref_foreign`. Deleting the channel
   leaves the other Secret in place.
+- A stored reference to another Secret does not switch the channel off. Until
+  you repair it, control-api still reads that Secret, for example to send
+  approval notifications and to check Slack signatures.
 
 To repair a channel that names another Secret, create its own Secret first and
 then point the channel at it. The steps are the same before and after the
@@ -50,11 +53,12 @@ channels use it.
    list the keys of providers that this channel does not use:
 
    ```bash
+   NAMESPACE='channels'   # the namespace of the CommunicationChannel
    CHANNEL='<ccname>'
    OTHER_SECRET='<name in spec.credentialsSecretRef>'
-   kubectl -n channels get secret "$OTHER_SECRET" -o json \
+   kubectl -n "$NAMESPACE" get secret "$OTHER_SECRET" -o json \
      | jq --arg name "cc-$CHANNEL-credentials" '{apiVersion, kind, type: "Opaque",
-         metadata: {name: $name, namespace: "channels"},
+         metadata: {name: $name, namespace: .metadata.namespace},
          data: (.data | with_entries(select(.key | IN(
            "telegram-bot-token", "slack-bot-token", "slack-signing-secret",
            "teams-app-password", "email-username", "email-password"))))}' \
@@ -71,7 +75,7 @@ channels use it.
 2. Point the channel at its own Secret:
 
    ```bash
-   kubectl -n channels patch communicationchannels.clerum.io "$CHANNEL" --type merge \
+   kubectl -n "$NAMESPACE" patch communicationchannels.clerum.io "$CHANNEL" --type merge \
      -p "{\"spec\":{\"credentialsSecretRef\":{\"name\":\"cc-$CHANNEL-credentials\"}}}"
    ```
 

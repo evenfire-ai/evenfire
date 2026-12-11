@@ -125,7 +125,7 @@ rules:
 
 host-context-controller rewrites `resourceNames` when a CommunicationChannel of the Host is added or removed, or starts or stops naming its own Secret, and leaves the Secret rule out while no CommunicationChannel of the Host names its own Secret. A CommunicationChannel that names another Secret gets no grant for it. No ClusterRole and no shared reader ServiceAccount are involved.
 
-When the API refuses a Secret read with 403 (because the CommunicationChannel names a Secret that is not its own, or before the Role lists a newly referenced one), the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, keeps serving the other channels and retries on every poll cycle until the read succeeds. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits. The reader reads no Secret while none of its channels has a Telegram, email, Slack or Teams entry, so it then starts whatever the channels name.
+When the API refuses a Secret read with 403 (because the CommunicationChannel names a Secret that is not its own, or before the Role lists a newly referenced one), the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, keeps serving the other channels and retries on every poll cycle until the read succeeds. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits. The reader reads no Secret while none of its channels has an entry for Telegram, email, Slack or Teams, or settings that start the Telegram, Slack or Teams adapter without one, so it then starts whatever the channels name.
 
 ### Example CommunicationChannel CRD
 
@@ -230,7 +230,7 @@ helm install clerum-crds charts/clerum-crds
 kubectl apply -k deploy/overlays/minikube   # or your own overlay
 ```
 
-3. **Create the credentials Secret** in the `channels` namespace, named `cc-<channel-name>-credentials`, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
+3. **Create the credentials Secret** in the `channels` namespace, named `cc-<channel-name>-credentials`, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `teams-app-password`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
 
 4. **Create a CommunicationChannel** with a `hostRef` matching an existing `Host` (see the example above). HCC reconciles the per-Host channel-reader Deployment; the reader picks up the CRD and restarts on change.
 

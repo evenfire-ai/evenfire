@@ -356,15 +356,16 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
       reconcile of the Host.
 
   - Each Host's channel-reader now runs as its own ServiceAccount,
-    `channel-reader-<host>`, in the channels namespace. HCC creates, updates
-    and deletes that ServiceAccount and a Role and RoleBinding of the same
-    name. The Role grants `list` and `watch` on CommunicationChannels and
+    `channel-reader-<host>`, in the channels namespace. HCC creates and
+    deletes that ServiceAccount, and creates, updates and deletes a Role and
+    RoleBinding of the same name. The Role grants `list` and `watch` on CommunicationChannels and
     `get` on only the own credentials Secret of each of the Host's
     CommunicationChannels, `cc-<channel-name>-credentials` (`resourceNames`).
     HCC also writes a `SecretResolved` condition to each
     CommunicationChannel's status, which Control UI shows as the channel's
-    credentials state. A CommunicationChannel that names another Secret loses
-    its credentials with this release: find and repair those first, see
+    credentials state. With this release the channel-reader can no longer read
+    the credentials of a CommunicationChannel that names another Secret: find
+    and repair those first, see
     [Per-Host channel-reader RBAC](releases-and-upgrades.md#per-host-channel-reader-rbac).
     Before HCC rolls out, in this order:
     1. Apply the CRDs, so the CommunicationChannel schema keeps `status`:

@@ -44,14 +44,14 @@ subjects:
 # SecretInformer over channel-reader-<host>-credentials Secrets to drive
 # rolling restarts on credential change. The orphan sweep also requires
 # delete on Secrets when a Host CRD has been removed while HCC was down.
-# HCC also creates, updates and deletes the per-Host reader identity: the
-# ServiceAccount, Role and RoleBinding named channel-reader-<host>, which
-# grant that Host's reader pod CommunicationChannel list/watch and `get` on
-# only its CommunicationChannels' own credentials Secrets,
-# cc-<channel-name>-credentials (Role resourceNames). A channel that names
-# another Secret gets no grant for it. They are created on reconcile,
-# rewritten when the granted names change, and deleted on Host removal and by
-# the orphan sweep.
+# HCC also creates and deletes the per-Host reader identity, and updates its
+# Role and RoleBinding: the ServiceAccount, Role and RoleBinding named
+# channel-reader-<host>, which grant that Host's reader pod
+# CommunicationChannel list/watch and `get` on only its CommunicationChannels'
+# own credentials Secrets, cc-<channel-name>-credentials (Role resourceNames).
+# A channel that names another Secret gets no grant for it. They are created on
+# reconcile, the Role is rewritten when the granted names change, and all three
+# are deleted with the Host's runtime and by the orphan sweep.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
