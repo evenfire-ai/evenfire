@@ -1150,7 +1150,7 @@ describe('HostApprovalsTab', () => {
       ).toBeInTheDocument()
       expect(rowValue('Policy')).toBe('Listed approvers only')
       expect(rowNotes('Policy')).toEqual([
-        "Sessions of the people listed for a channel type may run above Manual there, unless that type is blocked for listed people. Everyone else's sessions there run at Manual.",
+        "Sessions of the people listed for a channel type may run above Manual where that channel allows it, unless that type is blocked for listed people. Everyone else's sessions there run at Manual.",
         'Settings for each channel type, whether or not this agent has that channel connected.',
       ])
       expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['123456789', []])

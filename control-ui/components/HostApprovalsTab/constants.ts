@@ -170,7 +170,7 @@ export const LISTED_PEOPLE_UNUSED_TEXT = `Used only when the policy is "${DESIGN
 export const LISTED_PEOPLE_BLOCKS_LABEL = 'Blocks for listed people'
 /** Under `designated_approvers`: what the channel rows list, and for whom. */
 export const LISTED_PEOPLE_NOTE =
-  "Sessions of the people listed for a channel type may run above Manual there, unless that type is blocked for listed people. Everyone else's sessions there run at Manual."
+  "Sessions of the people listed for a channel type may run above Manual where that channel allows it, unless that type is blocked for listed people. Everyone else's sessions there run at Manual."
 /** A channel's `enabled: false` under `designated_approvers`: its listed people run at Manual too. */
 export const BLOCKED_FOR_LISTED_TEXT = 'Blocked for listed people'
 export const NO_APPROVERS_TEXT = 'No approvers listed'
