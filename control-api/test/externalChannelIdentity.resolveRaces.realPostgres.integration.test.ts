@@ -598,6 +598,15 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     }
   }
 
+  /** The matched user of each row that remembers a denied match. */
+  async function deniedSenders(): Promise<string[]> {
+    const { rows } = await pool.query<{ matched_user_id: string }>(
+      `SELECT matched_user_id FROM external_channel_unmatched_senders
+        WHERE outcome = 'match_denied' ORDER BY communication_channel_ref`
+    )
+    return rows.map(row => row.matched_user_id)
+  }
+
   /** I2: no active Slack row without an active identity of its key held by the row's user. */
   async function identityRowViolations(): Promise<string[]> {
     const i2 = await pool.query(
@@ -742,11 +751,6 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
-    await pool.query(
-      `UPDATE external_channel_unmatched_senders
-          SET looked_up_at = now() - interval '25 hours'
-        WHERE communication_channel_ref = 'channels/slack-a'`
-    )
     await expect(resolve('slack-a')).resolves.toEqual(resolved(ana))
     expect(slack.usersInfoCalls).toBe(3)
 
@@ -834,8 +838,8 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     ])
   })
 
-  it('an email match whose key is code-linked and admin-unlinked while users.info waits answers 403 when the matched user cannot access the receiving channel, with nothing written', async () => {
-    await insertUser('ana@example.test')
+  it('an email match whose key is code-linked and admin-unlinked while users.info waits answers 403 when the matched user cannot access the receiving channel, with only the denial remembered', async () => {
+    const ana = await insertUser('ana@example.test')
     const bob = await insertUser('bob@example.test')
     addChannel('slack-a', [])
     addChannel('slack-b', [bob])
@@ -877,9 +881,10 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(
       (await accounts()).map(row => [row.user_id, row.communication_channel_ref, row.active])
     ).toEqual([[bob, 'channels/slack-b', false]])
+    expect(await deniedSenders()).toEqual([ana])
   })
 
-  it('an email match whose user is made non-active while its access read waits answers 403 with no identity and no row', async () => {
+  it('an email match whose user is made non-active while its access read waits answers 403 with no identity and no account row', async () => {
     const ana = await insertUser('ana@example.test')
     const retirer = await insertUser('retirer@example.test')
     const operation = await pool.query<{ id: string }>(
@@ -932,6 +937,7 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(slack.usersInfoCalls).toBe(1)
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
+    expect(await deniedSenders()).toEqual([ana])
   })
 
   it("two concurrent deletes of the channels holding the key's only rows leave the identity active", async () => {

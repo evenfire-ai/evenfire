@@ -1072,7 +1072,7 @@ describeRealPostgres(
       record('slack lookup provider failure', answer)
     })
 
-    it('answers 403 when the matched user cannot access the receiving channel, with nothing written', async () => {
+    it('answers 403 when the matched user cannot access the receiving channel, and remembers the denial', async () => {
       await insertUser(MEMBER_U, MEMBER_U_EMAIL)
       channels.set(`${NS}/slack-a`, { users: [], hostRef: HOST })
       // An unmatched row of the key on another channel: a denied match leaves it.
@@ -1096,15 +1096,21 @@ describeRealPostgres(
       expect(await identities()).toEqual([])
       expect(await accounts()).toEqual([])
       expect(await unmatched()).toEqual([
+        { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
         { communication_channel_ref: 'channels/slack-z', attempt_count: 1 },
       ])
       record('matched user without access to the receiving channel', answer)
 
-      // No identity holds the key, so the next message looks the sender up again.
+      // The denied match is remembered: the next message gets the same answer
+      // with no lookup.
       await expect(
         resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
       ).resolves.toEqual(answer)
-      expect(slack.usersInfoCalls).toBe(2)
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(await unmatched()).toEqual([
+        { communication_channel_ref: 'channels/slack-a', attempt_count: 2 },
+        { communication_channel_ref: 'channels/slack-z', attempt_count: 1 },
+      ])
       expect(await identities()).toEqual([])
       expect(await accounts()).toEqual([])
 
@@ -1113,7 +1119,7 @@ describeRealPostgres(
       await expect(
         resolveThroughRoute([HOST], { providerIdentity: slackIdentity('slack-a') })
       ).resolves.toEqual({ status: 200, body: { userId: MEMBER_U } })
-      expect(slack.usersInfoCalls).toBe(3)
+      expect(slack.usersInfoCalls).toBe(2)
       expect(await identities()).toEqual([
         { user_id: MEMBER_U, origin: 'email', disabled_reason: null, active: true },
       ])

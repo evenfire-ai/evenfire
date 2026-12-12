@@ -8,12 +8,15 @@ import { fileURLToPath } from 'node:url'
 import { Pool } from 'pg'
 import { CONTROL_API_MIGRATIONS, initDb } from '../src/db.js'
 import { DELIVERY_CLAIMED_MEDIUM_MIGRATION } from '../src/migrations/deliveryClaimedMedium.js'
+import { EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION } from '../src/migrations/externalChannelRememberedSenders.js'
 import { EXTERNAL_CHANNEL_IDENTITIES_MIGRATION } from '../src/migrations/migrationRunner.js'
 import { endPoolAndWaitForClients } from './helpers/realPostgresTeardown.js'
 import './realPostgres.requirement.ts'
 
 // Migration 0163 on real PostgreSQL, through initDb's own runner, against a
 // fresh database and against databases at 0162 seeded with approval-medium rows.
+// Migration 0165, which extends 0163's unmatched sender table, runs the same way
+// against a database at 0164.
 
 const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
@@ -60,7 +63,15 @@ const migration0164 = () => {
   return migration
 }
 
-describeRealPostgres('migration 0163 external channel identities (real PostgreSQL)', () => {
+const migration0165 = () => {
+  const migration = CONTROL_API_MIGRATIONS.find(
+    candidate => candidate.version === EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION
+  )
+  if (!migration) throw new Error('0165 is not registered')
+  return migration
+}
+
+describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL)', () => {
   let adminPool: Pool
   const pools: Pool[] = []
   const databases: string[] = []
@@ -78,13 +89,14 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
     await initDb({ connect: () => pool.connect() })
   }
 
-  // A database whose schema is exactly the one 0162 leaves: initDb runs every
-  // registered migration, with the bodies of 0163 and 0164 replaced by
-  // nothing, and both receipts are then removed so the next initDb applies the
-  // real 0163 and 0164.
-  async function databaseAt0162(prefix: string): Promise<Pool> {
+  // A database as it stands before `skipped` ran: initDb runs every registered
+  // migration, with the bodies of `skipped` replaced by nothing, and their
+  // receipts are then removed so the next initDb applies the real ones.
+  async function databaseWithout(
+    prefix: string,
+    skipped: Array<(typeof CONTROL_API_MIGRATIONS)[number]>
+  ): Promise<Pool> {
     const pool = await createDatabase(prefix)
-    const skipped = [migration0163(), migration0164()]
     const realApplies = skipped.map(migration => migration.apply)
     for (const migration of skipped) migration.apply = async () => {}
     try {
@@ -95,8 +107,14 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
       })
     }
     await pool.query('DELETE FROM schema_migrations WHERE version = ANY($1::text[])', [
-      [EXTERNAL_CHANNEL_IDENTITIES_MIGRATION, DELIVERY_CLAIMED_MEDIUM_MIGRATION],
+      skipped.map(migration => migration.version),
     ])
+    return pool
+  }
+
+  // The schema 0162 leaves. 0165 alters a table 0163 creates, so it is skipped too.
+  async function databaseAt0162(prefix: string): Promise<Pool> {
+    const pool = await databaseWithout(prefix, [migration0163(), migration0164(), migration0165()])
     const state = await schemaState(pool)
     expect(state).toEqual({
       identities: false,
@@ -368,7 +386,136 @@ describeRealPostgres('migration 0163 external channel identities (real PostgreSQ
       'first_seen_at',
       'last_seen_at',
       'looked_up_at',
+      'outcome',
+      'matched_user_id',
     ])
+  }, 120_000)
+
+  it('0165 drops the email column of an earlier 0163, adds the lookup outcome and stamps existing users without rewriting them', async () => {
+    const pool = await databaseWithout('mig0165_upgrade', [migration0165()])
+    const users = [randomUUID(), randomUUID()]
+    for (const id of users) await insertUser(pool, id)
+    await pool.query(
+      `ALTER TABLE external_channel_unmatched_senders ADD COLUMN provider_email TEXT`
+    )
+    await pool.query(
+      `INSERT INTO external_channel_unmatched_senders(
+         communication_channel_ref, medium, provider_scope_id, provider_account_id,
+         attempt_count, first_seen_at, last_seen_at, looked_up_at, provider_email
+       ) VALUES ('ns/cc-a', 'slack', 'T0165', 'U0165', 3, now(), now(), now(), $1)`,
+      [`${users[0]}@example.test`]
+    )
+    const filenode = async () =>
+      (await pool.query<{ node: string }>(`SELECT pg_relation_filenode('users')::text AS node`))
+        .rows[0]!.node
+    const columnsOf = async (table: string) =>
+      (
+        await pool.query<{ column_name: string; is_nullable: string }>(
+          `SELECT column_name, is_nullable FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = $1`,
+          [table]
+        )
+      ).rows
+    const before = await filenode()
+    expect((await columnsOf('users')).map(row => row.column_name)).not.toContain('email_set_at')
+    expect(
+      (await columnsOf('external_channel_unmatched_senders')).map(row => row.column_name)
+    ).toContain('provider_email')
+
+    await runInitDb(pool)
+
+    const senderColumns = (await columnsOf('external_channel_unmatched_senders')).map(
+      row => row.column_name
+    )
+    expect(senderColumns).toEqual(expect.arrayContaining(['outcome', 'matched_user_id']))
+    expect(senderColumns).not.toContain('provider_email')
+    const kept = await pool.query(
+      `SELECT attempt_count, outcome, matched_user_id FROM external_channel_unmatched_senders`
+    )
+    expect(kept.rows).toEqual([{ attempt_count: 3, outcome: null, matched_user_id: null }])
+
+    expect(await columnsOf('users')).toContainEqual({
+      column_name: 'email_set_at',
+      is_nullable: 'NO',
+    })
+    const stamps = await pool.query(
+      `SELECT count(*)::int AS users, count(DISTINCT email_set_at)::int AS stamps,
+              min(email_set_at) > (
+                SELECT max(looked_up_at) FROM external_channel_unmatched_senders
+              ) AS after_every_lookup
+         FROM users WHERE id = ANY($1::uuid[])`,
+      [users]
+    )
+    expect(stamps.rows).toEqual([{ users: 2, stamps: 1, after_every_lookup: true }])
+    expect(await filenode()).toBe(before)
+    const index = await pool.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes WHERE indexname = 'users_email_set_at_idx'`
+    )
+    expect(index.rows).toEqual([
+      {
+        indexdef: 'CREATE INDEX users_email_set_at_idx ON public.users USING btree (email_set_at)',
+      },
+    ])
+    const receipt = await pool.query('SELECT 1 FROM schema_migrations WHERE version = $1', [
+      EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+    ])
+    expect(receipt.rowCount).toBe(1)
+  }, 120_000)
+
+  it('0165 accepts only an outcome with the matched user it requires, and its rerun changes nothing', async () => {
+    const pool = await createDatabase('mig0165_outcome')
+    await runInitDb(pool)
+    const user = randomUUID()
+    await insertUser(pool, user)
+    const insertOutcome = (account: string, outcome: string | null, matched: string | null) =>
+      pool.query(
+        `INSERT INTO external_channel_unmatched_senders(
+           communication_channel_ref, medium, provider_scope_id, provider_account_id,
+           attempt_count, first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id
+         ) VALUES ('ns/cc-a', 'slack', 'T0165', $1, 1, now(), now(), now(), $2, $3)`,
+        [account, outcome, matched]
+      )
+    const refused: Array<[string | null, string | null]> = [
+      ['match_denied', null],
+      ['no_user_match', user],
+      ['provider_only', user],
+      [null, user],
+      ['linked', null],
+    ]
+    for (const [outcome, matched] of refused) {
+      await expect(
+        insertOutcome('U-REFUSED', outcome, matched),
+        `${outcome} with ${matched === null ? 'no user' : 'a user'}`
+      ).rejects.toMatchObject({
+        code: '23514',
+        constraint: 'external_channel_unmatched_senders_outcome_state',
+      })
+    }
+    await insertOutcome('U-1', null, null)
+    await insertOutcome('U-2', 'no_user_match', null)
+    await insertOutcome('U-3', 'provider_only', null)
+    await insertOutcome('U-4', 'match_denied', user)
+
+    const state = async () => ({
+      senders: (
+        await pool.query(
+          `SELECT provider_account_id, outcome, matched_user_id, looked_up_at::text
+             FROM external_channel_unmatched_senders ORDER BY provider_account_id`
+        )
+      ).rows,
+      stamps: (await pool.query('SELECT id, email_set_at::text FROM users ORDER BY id')).rows,
+    })
+    const before = await state()
+    expect(before.senders).toHaveLength(4)
+    await pool.query('DELETE FROM schema_migrations WHERE version = $1', [
+      EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+    ])
+    await runInitDb(pool)
+    expect(await state()).toEqual(before)
+    const receipt = await pool.query('SELECT 1 FROM schema_migrations WHERE version = $1', [
+      EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+    ])
+    expect(receipt.rowCount).toBe(1)
   }, 120_000)
 
   it('backfills Slack identities from a seeded 0162 database', async () => {

@@ -11,6 +11,10 @@ import {
   applyDeliveryClaimedMedium,
 } from './migrations/deliveryClaimedMedium.js'
 import {
+  EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+  applyExternalChannelRememberedSenders,
+} from './migrations/externalChannelRememberedSenders.js'
+import {
   GOVERNED_TRACE_RETENTION_MIGRATION,
   applyGovernedTraceRetention,
 } from './migrations/governedTraceRetention.js'
@@ -3525,7 +3529,8 @@ async function applyControlAdminReplaceInviterAcceptGuard(db: DbClient): Promise
  *   identity; a link ends by disabling its row.
  * - `external_channel_unmatched_senders` records senders the email lookup did
  *   not match, or whose Slack team is not the bot's, per External channel ref
- *   and provider key. It stores no email address.
+ *   and provider key. It stores no email address. 0165 adds what the lookup
+ *   found.
  * - `workflow_approval_medium_accounts.projected` marks account rows the email
  *   link projects; code-confirmed rows keep the default `false`.
  * - The active-account unique index excludes Slack; Slack gets its own unique
@@ -7045,6 +7050,13 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     // every channel claim poll reads and updates.
     version: DELIVERY_CLAIMED_MEDIUM_MIGRATION,
     apply: applyDeliveryClaimedMedium,
+    lockRetries: 2,
+  },
+  {
+    // Its ALTER TABLE needs an exclusive lock on users, which every sign-in
+    // reads and updates.
+    version: EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
+    apply: applyExternalChannelRememberedSenders,
     lockRetries: 2,
   },
 ]

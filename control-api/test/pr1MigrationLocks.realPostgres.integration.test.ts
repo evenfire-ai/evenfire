@@ -69,7 +69,8 @@ const ALLOWED_BLOCKING_LOCKS = [
  * The only in-transaction index builds (ShareLock) a transaction after PR1 may
  * run on a table that predates it, each valid only in a commit of that version
  * alone. 0163 swaps the Slack approval-medium index atomically with its
- * identity backfill, and adds the case-insensitive email index.
+ * identity backfill, and adds the case-insensitive email index. 0165 adds the
+ * index on users.email_set_at.
  */
 const ALLOWED_POST_PR1_INDEX_LOCKS = [
   {
@@ -85,6 +86,13 @@ const ALLOWED_POST_PR1_INDEX_LOCKS = [
     mode: 'ShareLock',
     reason:
       'SHARE blocks writers only, for the build of users_lower_email_idx; assertDbReady keeps the new image from serving first',
+  },
+  {
+    versions: '0165_external_channel_remembered_senders',
+    relname: 'users',
+    mode: 'ShareLock',
+    reason:
+      'already under AccessExclusiveLock from ADD COLUMN email_set_at until COMMIT, so the build of users_email_set_at_idx adds no blocking',
   },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
@@ -622,7 +630,7 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     }
   })
 
-  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163 list', async () => {
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163 and 0165 list', async () => {
     // Liveness: the transactions after PR1 were recorded, including 0151's own
     // table and the in-transaction index on it, which the pattern below must see.
     const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')
