@@ -832,6 +832,49 @@ describe('per-tool save protocol (spec §6.4)', () => {
       expect(storedApproval(fake)).toEqual({ tools: BASE_TOOLS })
     })
 
+    it.each([
+      [
+        'fields but no error',
+        (body: Record<string, unknown>) => {
+          const { error: _dropped, ...rest } = body
+          return rest
+        },
+      ],
+      [
+        'approval_field_unsupported but no fields',
+        (body: Record<string, unknown>) => ({ ...body, fields: [] }),
+      ],
+    ])(
+      'a 422 with %s is not read as an older-CRD refusal: refused with its errors (B0 final review)',
+      async (_label, changeOneKey) => {
+        // The fake's own approval_field_unsupported 422, from a save on the
+        // v0.12.1 CRD, changed by one key. Unchanged, it is read as an
+        // older-CRD refusal: that is this test's positive partner.
+        const older = createFake(
+          { modeCeiling: 'auto', tools: { ...BASE_TOOLS } },
+          { crd: 'v0.12.1' }
+        )
+        expect(await saveTools(toolsSave())).toEqual({
+          kind: 'unsupported',
+          fields: ['spec.approval.modeCeiling'],
+        })
+        const answer = writes(older)[0].response
+        expect(answer?.status).toBe(422)
+        const body = changeOneKey(structuredClone(answer?.body) as Record<string, unknown>)
+
+        const fake = createFake({ tools: { ...BASE_TOOLS } })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const saving = saveTools(toolsSave())
+        await put.arrived
+        put.respondWith(422, body)
+        const outcome = await saving
+
+        expect(outcome).toEqual({ kind: 'refused', errors: body.errors })
+        expect(writes(fake), 'PUTs: no retry').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({ tools: BASE_TOOLS })
+      }
+    )
+
     it('a failed read before the PUT keeps the draft', async () => {
       const fake = createFake({ tools: { ...BASE_TOOLS } })
       const read = fake.hold({ method: 'GET', path: FOO })
