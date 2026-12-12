@@ -33,29 +33,25 @@
  *     (hostSpecValidation.ts `maybeWarnStale`; resources.ts answers
  *     `{ ...host, warnings }`);
  *   - for a Host named in `activeFixedModeChannels` (one with an active
- *     Telegram, Slack or Teams channel), the approval lock
- *     (hostSpecValidation.ts `hostApprovalLockIssue`) runs after the model
- *     check and before the version checks. It compares the request's
- *     `spec.approval` with the stored one: a more restricting `defaultPolicy`,
- *     or `allowModeChange: false` newly set for Telegram, Slack or Teams,
- *     answers 422 field by field; otherwise a lower `modeCeiling` adds the
- *     `approval_ceiling_lowered` warning after any stale-model warning;
+ *     Telegram, Slack or Teams channel), the capping check
+ *     (hostSpecValidation.ts `hostApprovalCappingWarnings`) compares the
+ *     request's `spec.approval` with the stored one. Each change for the worse
+ *     adds a warning after any stale-model warning, in the order ceiling,
+ *     policy, Telegram, Slack, Teams: `approval_ceiling_lowered` for a lower
+ *     `modeCeiling`, `approval_policy_restricted` for a more restricting
+ *     `defaultPolicy`, and `approval_channel_capped` for `allowModeChange:
+ *     false` newly set for Telegram, Slack or Teams. The write is stored;
  *   - for a Host named in `failedChannelLists` (control-api's
- *     CommunicationChannel list fails), the lock runs at the same point: a
- *     request with one of those refusal candidates answers the 500 deployed
- *     control-api answers (clerumErrorHandler's production branch:
- *     `{ error, correlationId }`); otherwise a lower `modeCeiling` adds the
- *     `approval_channels_unchecked` warning. This option wins over
- *     `activeFixedModeChannels`. It models only a list failure that carries
- *     no status: clerumErrorHandler passes an apiserver 4xx through (an RBAC
- *     403 or a 429, for example), which the fake does not model;
+ *     CommunicationChannel list fails), each such change adds
+ *     `approval_channels_unchecked` on its own field instead, and the write is
+ *     stored. This option wins over `activeFixedModeChannels`;
  *
  * Any other request answers its `defaults` entry, or control-api's unknown-route
  * `404 { error: 'Not Found' }` (control-api/src/app.ts).
  *
  * Not modelled: the model allowlist (every model is accepted), warnings for
  * fallbacks and `allowedModels` entries, other Host validation, the
- * CommunicationChannel read behind the approval lock (the two options stand
+ * CommunicationChannel read behind the capping check (the two options stand
  * for it), and pruning on read. The apiserver also prunes a stored block on read when the CRD lacks a
  * field; the fake serves a seed as given, so a seed written under a newer CRD
  * stands for a CRD that changed between the read and the write.
@@ -172,9 +168,12 @@ export type FakeControlApiOptions = {
   schedule?: (point: FakePoint, entry: FakeLogEntry) => Promise<void>
   /** Enabled models the allowlist marks stale; assigning one newly warns. */
   staleModels?: Array<{ provider: string; model: string }>
-  /** Hosts with an active Telegram, Slack or Teams channel: the approval lock applies to them. */
+  /** Hosts with an active Telegram, Slack or Teams channel: a capping approval change warns. */
   activeFixedModeChannels?: string[]
-  /** Hosts whose approval lock cannot list CommunicationChannels: the list fails. */
+  /**
+   * Hosts whose capping check cannot list CommunicationChannels: each capping
+   * approval change warns that the channels were not checked.
+   */
   failedChannelLists?: string[]
 }
 
@@ -193,14 +192,41 @@ export type ApprovalCeilingLoweredWarning = {
   message: string
 }
 
-/** control-api's warning for a lower ceiling when its channel list failed (hostSpecValidation.ts). */
-export type ApprovalChannelsUncheckedWarning = {
-  code: 'approval_channels_unchecked'
-  field: 'spec.approval.modeCeiling'
+/** control-api's warning for a more restricting policy while a fixed-mode channel is active (hostSpecValidation.ts). */
+export type ApprovalPolicyRestrictedWarning = {
+  code: 'approval_policy_restricted'
+  field: 'spec.approval.defaultPolicy'
   message: string
 }
 
-type ApprovalLockWarning = ApprovalCeilingLoweredWarning | ApprovalChannelsUncheckedWarning
+/**
+ * control-api's warning for `allowModeChange: false` newly set for Telegram,
+ * Slack or Teams while a fixed-mode channel is active (hostSpecValidation.ts).
+ */
+export type ApprovalChannelCappedWarning = {
+  code: 'approval_channel_capped'
+  field: `spec.approval.channels.${FixedModeChannel}.allowModeChange`
+  message: string
+}
+
+/**
+ * control-api's warning for a capping change when its channel list failed, on
+ * that change's field (hostSpecValidation.ts).
+ */
+export type ApprovalChannelsUncheckedWarning = {
+  code: 'approval_channels_unchecked'
+  field:
+    | 'spec.approval.modeCeiling'
+    | 'spec.approval.defaultPolicy'
+    | ApprovalChannelCappedWarning['field']
+  message: string
+}
+
+type ApprovalCappingWarning =
+  | ApprovalCeilingLoweredWarning
+  | ApprovalPolicyRestrictedWarning
+  | ApprovalChannelCappedWarning
+  | ApprovalChannelsUncheckedWarning
 
 type Answer = { status: number; body: unknown }
 
@@ -414,10 +440,16 @@ function staleModelWarnings(
   return [{ code: 'stale_model_assigned', provider, model, field: 'spec.model.name' }]
 }
 
-// hostSpecValidation.ts's approval lock, with its messages.
+// hostSpecValidation.ts's capping check, with its messages.
 const ACTIVE_FIXED_MODE_CHANNEL_SUFFIX =
   'while a Telegram, Slack or Teams channel is active for this Host'
 const FIXED_MODE_CHANNEL_KEYS = ['telegram', 'slack', 'teams'] as const
+type FixedModeChannel = (typeof FIXED_MODE_CHANNEL_KEYS)[number]
+const FIXED_MODE_CHANNEL_NAMES: Record<FixedModeChannel, string> = {
+  telegram: 'Telegram',
+  slack: 'Slack',
+  teams: 'Teams',
+}
 const CEILING_LOWERED_WARNING: ApprovalCeilingLoweredWarning = {
   code: 'approval_ceiling_lowered',
   field: 'spec.approval.modeCeiling',
@@ -428,6 +460,35 @@ const CHANNELS_UNCHECKED_WARNING: ApprovalChannelsUncheckedWarning = {
   field: 'spec.approval.modeCeiling',
   message:
     'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
+}
+const POLICY_RESTRICTED_WARNING: ApprovalPolicyRestrictedWarning = {
+  code: 'approval_policy_restricted',
+  field: 'spec.approval.defaultPolicy',
+  message: `spec.approval.defaultPolicy limits who runs above Manual ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again`,
+}
+const POLICY_UNCHECKED_WARNING: ApprovalChannelsUncheckedWarning = {
+  code: 'approval_channels_unchecked',
+  field: 'spec.approval.defaultPolicy',
+  message:
+    'spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again',
+}
+
+function channelCappedWarning(channel: FixedModeChannel): ApprovalChannelCappedWarning {
+  const field = `spec.approval.channels.${channel}.allowModeChange` as const
+  return {
+    code: 'approval_channel_capped',
+    field,
+    message: `${field} is false ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}: the ${FIXED_MODE_CHANNEL_NAMES[channel]} sessions of this Host will get approval cards again`,
+  }
+}
+
+function channelUncheckedWarning(channel: FixedModeChannel): ApprovalChannelsUncheckedWarning {
+  const field = `spec.approval.channels.${channel}.allowModeChange` as const
+  return {
+    code: 'approval_channels_unchecked',
+    field,
+    message: `${field} is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its ${FIXED_MODE_CHANNEL_NAMES[channel]} sessions will get approval cards again`,
+  }
 }
 
 function approvalBlockOf(spec: Record<string, unknown> | undefined) {
@@ -453,7 +514,7 @@ function approverPolicyRank(approval: Record<string, unknown> | undefined): numb
 /** `allowModeChange: false`, or a present `channels` or entry that is not an object. */
 function channelSwitchOff(
   approval: Record<string, unknown> | undefined,
-  channel: (typeof FIXED_MODE_CHANNEL_KEYS)[number]
+  channel: FixedModeChannel
 ): boolean {
   const channels = approval?.channels
   if (channels === undefined) return false
@@ -465,48 +526,31 @@ function channelSwitchOff(
 }
 
 /**
- * hostSpecValidation.ts `hostApprovalLockIssue` for a Host with an active
+ * hostSpecValidation.ts `hostApprovalCappingWarnings` for a Host with an active
  * Telegram, Slack or Teams channel (`listFails` false), or one whose channel
- * list fails (`listFails` true): the 422 of its refusals, or the 500 of a
- * failed list under a refusal candidate, or the warnings of an accepted write.
+ * list fails (`listFails` true): one warning per change for the worse, in the
+ * order ceiling, policy, Telegram, Slack, Teams. The write is stored either way.
  */
-function approvalLock(
+function approvalCappingWarnings(
   incomingSpec: Record<string, unknown>,
-  storedSpec: Record<string, unknown> | undefined,
+  storedSpec: Record<string, unknown>,
   listFails: boolean
-): { refusal: Answer } | { warnings: ApprovalLockWarning[] } {
+): ApprovalCappingWarning[] {
   const incoming = approvalBlockOf(incomingSpec)
   const stored = approvalBlockOf(storedSpec)
-  const errors: Array<{ field: string; message: string }> = []
+  const warnings: ApprovalCappingWarning[] = []
+  if (ceilingRank(incoming) < ceilingRank(stored)) {
+    warnings.push(listFails ? { ...CHANNELS_UNCHECKED_WARNING } : { ...CEILING_LOWERED_WARNING })
+  }
   if (approverPolicyRank(incoming) > approverPolicyRank(stored)) {
-    const field = 'spec.approval.defaultPolicy'
-    errors.push({
-      field,
-      message: `${field} cannot restrict approvers ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
-    })
+    warnings.push(listFails ? { ...POLICY_UNCHECKED_WARNING } : { ...POLICY_RESTRICTED_WARNING })
   }
   for (const channel of FIXED_MODE_CHANNEL_KEYS) {
     if (channelSwitchOff(incoming, channel) && !channelSwitchOff(stored, channel)) {
-      const field = `spec.approval.channels.${channel}.allowModeChange`
-      errors.push({
-        field,
-        message: `${field} cannot be false ${ACTIVE_FIXED_MODE_CHANNEL_SUFFIX}`,
-      })
+      warnings.push(listFails ? channelUncheckedWarning(channel) : channelCappedWarning(channel))
     }
   }
-  if (errors.length > 0) {
-    if (!listFails) return { refusal: { status: 422, body: { errors } } }
-    return {
-      refusal: {
-        status: 500,
-        body: { error: 'Internal Server Error', correlationId: randomUUID() },
-      },
-    }
-  }
-  if (ceilingRank(incoming) >= ceilingRank(stored)) return { warnings: [] }
-  return {
-    warnings: [listFails ? { ...CHANNELS_UNCHECKED_WARNING } : { ...CEILING_LOWERED_WARNING }],
-  }
+  return warnings
 }
 
 function toResponse(answer: Answer): Response {
@@ -570,23 +614,22 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
     const issue = hostSpecIssue(body.spec)
     if (issue) return issue
     const current = hosts.get(name)
-    // The lock compares with the stored spec, or the unset one for a missing Host.
-    const listFails = options.failedChannelLists?.includes(name) ?? false
-    const lock =
-      listFails || options.activeFixedModeChannels?.includes(name)
-        ? approvalLock(body.spec, current?.spec, listFails)
-        : { warnings: [] }
-    if ('refusal' in lock) return lock.refusal
     if (!current) return hostNotFound(name)
+    // The capping check compares with the stored spec.
+    const listFails = options.failedChannelLists?.includes(name) ?? false
+    const cappingWarnings =
+      listFails || options.activeFixedModeChannels?.includes(name)
+        ? approvalCappingWarnings(body.spec, current.spec, listFails)
+        : []
     const version = sentVersion(body)
     if (version !== undefined) {
       if (version !== current.metadata.resourceVersion) return conflict('resource_changed')
     } else if (options.versionRule && !sameJson(body.spec.approval, current.spec.approval)) {
       return conflict('approval_requires_version')
     }
-    const warnings: Array<StaleModelWarning | ApprovalLockWarning> = [
+    const warnings: Array<StaleModelWarning | ApprovalCappingWarning> = [
       ...staleModelWarnings(body.spec, current.spec, options.staleModels ?? []),
-      ...lock.warnings,
+      ...cappingWarnings,
     ]
     const stored = wireCopy(storeSpec(name, current, body.spec))
     // control-api answers with the replace's own response. A replace that left

@@ -26,6 +26,29 @@ const LLM_MODELS_WIRE = readControlApiWire<{ list: WireAnswer }>('llmModelsSetup
 // control-api's recorded Host PUT answers (control-api/test/routes.hostPut.fakeContract.test.ts).
 const HOST_PUT_409 = readControlApiWire<WireAnswer>('host-put-409.wire.json')
 const HOST_PUT_WARNINGS = readControlApiWire<WireAnswer>('host-put-warnings.wire.json')
+// control-api's recorded capping warnings: the contract script's all-together
+// step, with an active channel and while the channel list fails.
+const HOST_PUT_APPROVAL_WARNINGS = readControlApiWire<{ active: unknown[]; failedList: unknown[] }>(
+  'host-put-approval-warnings.wire.json'
+)
+
+// The contract script's state just before its all-together step, and the
+// approval that step sends, so the recorded warnings answer this PUT.
+const BEFORE_ALL_TOGETHER = {
+  modeCeiling: 'allow_all',
+  defaultPolicy: 'channel_users',
+  channels: { telegram: { allowModeChange: false } },
+}
+const ALL_TOGETHER_APPROVAL = {
+  modeCeiling: 'auto',
+  defaultPolicy: 'designated_approvers',
+  channels: {
+    telegram: { allowModeChange: false },
+    slack: { allowModeChange: false },
+    teams: { allowModeChange: false },
+    email: { allowModeChange: true },
+  },
+}
 
 type FakeOptions = Parameters<typeof createFakeControlApi>[0]
 
@@ -311,6 +334,56 @@ describe('fake control-api: Host PUT', () => {
       spec: before.spec,
     })
     expect(response.status).toBe(409)
+  })
+})
+
+describe('fake control-api: capping approval changes', () => {
+  function createCappingFake(options: Partial<FakeOptions> = {}): FakeControlApi {
+    return createFake({
+      hosts: { foo: seedHost(BEFORE_ALL_TOGETHER) },
+      versionRule: true,
+      ...options,
+    })
+  }
+
+  /** The all-together PUT, versioned from a read of the Host. */
+  async function putAllTogether(fake: FakeControlApi) {
+    const read = (await (await fake.fetch(HOST_URL)).json()) as HostObject
+    return putHost(fake, {
+      metadata: { resourceVersion: read.metadata.resourceVersion },
+      spec: { ...read.spec, approval: ALL_TOGETHER_APPROVAL },
+    })
+  }
+
+  it('a capping PUT on a Host with an active channel is stored with one warning per checked change, in order', async () => {
+    const fake = createCappingFake({ activeFixedModeChannels: ['foo'] })
+    const answer = await putAllTogether(fake)
+    expect(answer.status).toBe(200)
+    expect(((await answer.json()) as { warnings?: unknown }).warnings).toEqual(
+      HOST_PUT_APPROVAL_WARNINGS.active
+    )
+    expect(fake.stored('foo').spec.approval).toEqual(ALL_TOGETHER_APPROVAL)
+  })
+
+  it('a capping PUT on a Host whose channel list fails is stored with approval_channels_unchecked for each change', async () => {
+    const fake = createCappingFake({
+      activeFixedModeChannels: ['foo'],
+      failedChannelLists: ['foo'],
+    })
+    const answer = await putAllTogether(fake)
+    expect(answer.status).toBe(200)
+    expect(((await answer.json()) as { warnings?: unknown }).warnings).toEqual(
+      HOST_PUT_APPROVAL_WARNINGS.failedList
+    )
+    expect(fake.stored('foo').spec.approval).toEqual(ALL_TOGETHER_APPROVAL)
+  })
+
+  it('the same capping PUT on a Host in neither list answers no warnings and is stored', async () => {
+    const fake = createCappingFake()
+    const answer = await putAllTogether(fake)
+    expect(answer.status).toBe(200)
+    expect(await answer.json()).not.toHaveProperty('warnings')
+    expect(fake.stored('foo').spec.approval).toEqual(ALL_TOGETHER_APPROVAL)
   })
 })
 

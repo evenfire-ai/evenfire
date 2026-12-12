@@ -11,8 +11,9 @@
  * catch-all 404 and `clerumErrorHandler`. Behind the routes:
  *
  * - the real `ResourceService` over a stub `customApi`, the in-memory apiserver
- *   described below. The gateway the routers get is that service plus Secret
- *   reads with no Secrets: `listSecrets` answers none and `getSecret` 404s;
+ *   described below. The gateway the routers get (`gateway`) is that service,
+ *   `mutateResource` included, plus Secret reads with no Secrets: `listSecrets`
+ *   answers none and `getSecret` 404s;
  * - a stub administrative-operation service, set with
  *   `setAdministrativeOperationService`, which gives every Host write an intent
  *   with a deterministic operation id and records each call;
@@ -49,13 +50,18 @@
  *   expect. `failNextReplace` does the same for the next replace, after its
  *   body is recorded, for an apiserver refusal this model has no rule for
  *   (an RBAC 403, for example). `failLists` makes every list of one plural
- *   throw a given error until it is called again without one.
+ *   throw a given error until it is called again without one;
+ * - `listCalls` records every list, a failed one included.
  * There is no delete.
+ *
+ * `seedConfirmedTelegramChannel` stores an active Telegram channel for a Host
+ * through control-api's own producers.
  */
 import { type MockInstance, vi } from 'vitest'
 import express, { type Express, type NextFunction, type Request, type Response } from 'express'
 import { ApiException } from '@kubernetes/client-node'
 import { EventEmitter } from 'node:events'
+import request from 'supertest'
 import {
   type HostCrdApprovalVersion,
   defaultApprovalBlock,
@@ -79,6 +85,7 @@ import type {
   HostAdministrativeIntent,
   HostAdministrativeOutcome,
 } from '../../src/services/tracing/adminOperationService.js'
+import { addTelegramTargetAssociation } from '../../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
 import { CLERUM_GROUP, CLERUM_VERSION, type ClerumResourceType } from '../../src/types.js'
 
 /** An object as the apiserver stores it. */
@@ -159,11 +166,24 @@ export interface HarnessStore {
 export interface HostRouteHarness {
   app: Express
   store: HarnessStore
+  /** The gateway the routers get: see the module comment. */
+  gateway: Pick<
+    ResourceService,
+    'getResource' | 'listResource' | 'createResource' | 'updateResource' | 'mutateResource'
+  > & {
+    listSecrets(): Promise<unknown[]>
+    getSecret(name: string): Promise<never>
+  }
   /** Every replace body, in order, including refused ones. */
   replaceBodies: HarnessWrite[]
   /** Every merge-patch body, in order, including refused ones. */
   patchBodies: HarnessWrite[]
   adminOperations: AdministrativeOperationCall[]
+  /**
+   * One entry per apiserver list (`listNamespacedCustomObject`), in order,
+   * recorded before `failLists` is applied, so a list that throws is counted.
+   */
+  listCalls: Array<{ plural: string; namespace: string }>
   /** Makes the apiserver's next object read (`getNamespacedCustomObject`) throw `error`. */
   failNextRead(error: Error): void
   /**
@@ -270,6 +290,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   const objects = new Map<string, HarnessObject>()
   const replaceBodies: HarnessWrite[] = []
   const patchBodies: HarnessWrite[] = []
+  const listCalls: Array<{ plural: string; namespace: string }> = []
   let revision = 0
   let uids = 0
   let readFailure: Error | undefined
@@ -341,6 +362,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       return copy(requireCurrent(namespace, plural, name))
     },
     async listNamespacedCustomObject({ namespace, plural }: Omit<Target, 'name'>) {
+      listCalls.push({ plural, namespace })
       const listFailure = listFailures.get(plural)
       if (listFailure) throw listFailure
       const prefix = keyOf(namespace, plural, '')
@@ -475,6 +497,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
     store,
     replaceBodies,
     patchBodies,
+    listCalls,
     failNextRead,
     failNextReplace,
     failLists,
@@ -554,11 +577,12 @@ export function buildHostRouteHarness(options: HostRouteHarnessOptions = {}): Ho
     config.namespace,
     RESOURCE_NAMESPACES
   )
-  const gateway = {
+  const gateway: HostRouteHarness['gateway'] = {
     getResource: service.getResource.bind(service),
     listResource: service.listResource.bind(service),
     createResource: service.createResource.bind(service),
     updateResource: service.updateResource.bind(service),
+    mutateResource: service.mutateResource.bind(service),
     listSecrets: async () => [],
     getSecret: async (name: string) => {
       throw kubernetesStatus(404, 'NotFound', `secrets "${name}" not found`)
@@ -585,9 +609,11 @@ export function buildHostRouteHarness(options: HostRouteHarnessOptions = {}): Ho
   return {
     app,
     store: apiserver.store,
+    gateway,
     replaceBodies: apiserver.replaceBodies,
     patchBodies: apiserver.patchBodies,
     adminOperations,
+    listCalls: apiserver.listCalls,
     failNextRead: apiserver.failNextRead,
     failNextReplace: apiserver.failNextReplace,
     failLists: apiserver.failLists,
@@ -596,4 +622,47 @@ export function buildHostRouteHarness(options: HostRouteHarnessOptions = {}): Ho
       setAdministrativeOperationService(null)
     },
   }
+}
+
+/**
+ * An active Telegram channel for `hostName`, as control-api produces one: the
+ * admin route creates the CommunicationChannel with an empty `spec.telegram`,
+ * and the Telegram target-association producer appends the confirmed
+ * conversation entry.
+ */
+export async function seedConfirmedTelegramChannel(
+  harness: HostRouteHarness,
+  hostName: string
+): Promise<void> {
+  const channelName = `${hostName}-telegram`
+  const created = await request(harness.app)
+    .post('/api/v1/admin/communication-channels')
+    .send({ metadata: { name: channelName }, spec: { hostRef: hostName, telegram: [] } })
+  if (created.status !== 201) {
+    throw new Error(
+      `hostRouteHarness: CommunicationChannel ${channelName} create answered ${created.status}`
+    )
+  }
+  await addTelegramTargetAssociation(
+    harness.gateway as never,
+    {
+      id: `telegram:${channelName}`,
+      medium: 'telegram',
+      agentName: hostName,
+      channelName,
+      channelNamespace: config.communicationChannelsNamespace,
+      botLabel: 'Release bot',
+      botUsername: null,
+      botDeepLink: null,
+      replyOnlyWhenMentioned: false,
+      status: 'ready',
+    },
+    {
+      userId: 'user-1',
+      providerUserId: 'telegram-user-1',
+      providerChannelId: '-1001234567890',
+      providerChannelType: 'group',
+      providerChannelTitle: 'Release room',
+    }
+  )
 }

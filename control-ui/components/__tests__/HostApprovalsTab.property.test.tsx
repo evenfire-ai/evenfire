@@ -388,7 +388,7 @@ type World = {
   fake: FakeControlApi
   clock: VirtualClock
   crd: HostCrdApprovalVersion
-  /** Agents with an active Telegram, Slack or Teams channel: control-api's approval lock applies. */
+  /** Agents with an active Telegram, Slack or Teams channel: control-api's capping check warns. */
   liveBot: Agent[]
   page: HostPageHandle
   instance: Instance
