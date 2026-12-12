@@ -483,7 +483,7 @@ test('the preload is rendered only from one placeholder and an http origin with 
   }
 })
 
-test('S52: the manifests open both ends of the three hops, for the lane Host only', () => {
+test('S52: the manifests open both ends of the channel-reader to fake hop, for the lane Host only', () => {
   const yaml = createRequire(path.resolve(here, '../../control-api/package.json'))('yaml')
   const documents = yaml.parseAllDocuments(fs.readFileSync(path.join(laneDir, 'manifests.yaml'), 'utf8'))
   const policies = documents.map(document => document.toJS()).filter(object => object.kind === 'NetworkPolicy')

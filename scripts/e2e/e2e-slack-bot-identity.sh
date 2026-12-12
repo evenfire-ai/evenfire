@@ -21,7 +21,10 @@
 # clerum-channel-reader-config. The key is added before the lane's channels
 # exist and is the first thing the exit trap removes. A channel-reader pod reads
 # that ConfigMap only when it starts; the pod of another Host that started during
-# the run would keep the preload until its next restart.
+# the run would keep the preload until its next restart. A channel-reader pod
+# without the preload that sees a lane channel (the one the run replaces, or one
+# that starts while the trap deletes the channels) can call slack.com with the
+# tokens generated for the run; the verdict reads only the pod that replaced it.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
@@ -400,8 +403,10 @@ header 'Preconditions'
 current_root="$(control_api_slack_root)" || die "cannot read deployment/$CONTROL_API"
 [ -z "$current_root" ] ||
   die "$SLACK_ROOT_ENV is already set on $CONTROL_API; the lane owns it for the run"
-# Every leftover check runs before the lane refuses, so one refusal names each
-# change or object an earlier run left, with the command that undoes it.
+# These checks all run before the lane refuses, so one refusal names every
+# leftover they find, with the command that undoes it: NODE_OPTIONS, the
+# channels, the Secrets and the fake's ConfigMap and Deployment. They do not look
+# for the fake's Service and NetworkPolicies, which setup applies over.
 reader_node_options="$(kctl -n "$CHANNELS_NS" get configmap "$READER_CONFIG" -o "$READER_CONFIG_JSONPATH")" ||
   die "cannot read configmap $READER_CONFIG"
 leftovers=''
@@ -480,8 +485,8 @@ ok "$FAKE is Ready; $CONTROL_API and $CHANNEL_READER point at it"
 # The new channels change channel-reader's credentials revision, so HCC rolls
 # it. Wait until the Deployment carries a new revision and a Ready pod of that
 # revision logs that its hand-off server listens and that each fixture app
-# connected to the fake pod: without a connected adapter every delivery would be
-# answered 503 channel_reader_retry. A second roll or channel-reader's own watch
+# connected to the fake pod: a new hand-off for an app without a connected
+# adapter is answered 503 channel_reader_retry. A second roll or channel-reader's own watch
 # can still connect a missing app, so the wait does not fail before its deadline.
 # A log read that fails only fails its pass. The deadline is measured with
 # SECONDS and checked before each pass, so slow passes cannot extend it; a pass
@@ -521,7 +526,7 @@ while [ "$SECONDS" -lt "$settle_end" ]; do
   sleep 5
 done
 if [ -n "$listening_pod" ] && [ -z "$channel_reader_pod" ]; then
-  die "$CHANNEL_READER settled on $listening_pod but its Slack adapters did not connect to $FAKE: no '[Slack] Connected as' line for$missing; slack_connect_failed lines: $(grep -c slack_connect_failed "$settle_log" || true). Every delivery would be answered 503 channel_reader_retry. Log: $settle_log"
+  die "$CHANNEL_READER settled on $listening_pod but its Slack adapters did not connect to $FAKE: no '[Slack] Connected as' line for$missing; slack_connect_failed lines: $(grep -c slack_connect_failed "$settle_log" || true). New hand-offs for them would be answered 503 channel_reader_retry. Log: $settle_log"
 fi
 [ -n "$channel_reader_pod" ] || die "$CHANNEL_READER did not settle with the lane channels in ${HANDOFF_READY_SECONDS}s"
 restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" ||
