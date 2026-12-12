@@ -87,10 +87,16 @@ const SEED: HarnessObject = {
 }
 
 type Answer = { status: number; body: unknown }
+// What the STATUS step writes: the seed's own status. The fake's `bumpVersion`
+// moves the version and nothing else, so the real side writes the status the
+// Host already has; the harness moves the version on every status write.
+const STATUS_WRITTEN = SEED.status
 type Answers = Record<string, Answer>
 type Step = {
   label: string
-  method: 'GET' | 'PUT'
+  // STATUS is a write to the status subresource: the apiserver moves the
+  // version and leaves metadata.generation, and control-api answers nothing.
+  method: 'GET' | 'PUT' | 'STATUS'
   path: string
   body?: (answers: Answers) => unknown
 }
@@ -455,6 +461,8 @@ type Observation = Answer & {
   method: Step['method']
   stored: HostObject
   storedMoved: boolean
+  /** Whether the stored Host's metadata.generation moved: only a spec change moves it. */
+  generationMoved: boolean
   /** Whether the answer's Host carries the stored version; null when it has no Host. */
   answerIsStored: boolean | null
 }
@@ -474,7 +482,7 @@ async function runScript(side: Side, script: Step[] = SCRIPT): Promise<Observati
   const answers: Answers = {}
   const observations: Observation[] = []
   for (const step of script) {
-    const before = side.stored().metadata.resourceVersion
+    const { resourceVersion: before, generation: generationBefore } = side.stored().metadata
     const answer = await side.send(step, step.body?.(answers))
     answers[step.label] = answer
     const stored = side.stored()
@@ -485,6 +493,7 @@ async function runScript(side: Side, script: Step[] = SCRIPT): Promise<Observati
       method: step.method,
       stored,
       storedMoved: stored.metadata.resourceVersion !== before,
+      generationMoved: stored.metadata.generation !== generationBefore,
       answerIsStored: version === undefined ? null : version === stored.metadata.resourceVersion,
     })
   }
@@ -498,6 +507,10 @@ function realSide(harness: HostRouteHarness, effects: Map<string, StepEffects>):
       const patches = harness.patchBodies.length
       const operations = harness.adminOperations.length
       const lists = harness.listCalls.length
+      if (step.method === 'STATUS') {
+        harness.store.writeStatus('hosts', 'foo', STATUS_WRITTEN)
+        return { status: 204, body: null }
+      }
       const call =
         step.method === 'GET'
           ? request(harness.app).get(step.path)
@@ -524,6 +537,10 @@ function realSide(harness: HostRouteHarness, effects: Map<string, StepEffects>):
 function fakeSide(fake: FakeControlApi): Side {
   return {
     async send(step, body) {
+      if (step.method === 'STATUS') {
+        fake.bumpVersion('foo', 'status')
+        return { status: 204, body: null }
+      }
       const response = await fake.fetch(
         `/control-api${step.path}`,
         step.method === 'GET'
@@ -578,6 +595,7 @@ function comparable(observation: Observation) {
     body: normalizeBody(observation.body),
     stored: normalizeHost(observation.stored),
     storedMoved: observation.storedMoved,
+    generationMoved: observation.generationMoved,
     answerIsStored: observation.answerIsStored,
   }
 }
@@ -1110,3 +1128,99 @@ describe.each(['current', 'v0.12.1'] as const)(
     })
   }
 )
+
+// A status write moves the version and not metadata.generation; a spec change
+// moves generation by one; a write that leaves the spec as it is moves the
+// version only. B1's raise guard compares generation, so the fake must agree
+// with the apiserver on each.
+const GENERATION_READ = 'generation: read'
+const GENERATION_STATUS = 'generation: status write'
+const GENERATION_AFTER_STATUS = 'generation: read after the status write'
+const GENERATION_SPEC_CHANGE = 'generation: versioned PUT changing contextRef'
+const GENERATION_AFTER_CHANGE = 'generation: read after the spec change'
+const GENERATION_UNCHANGED = 'generation: versioned PUT with the spec unchanged'
+
+const GENERATION_SCRIPT: Step[] = [
+  { label: GENERATION_READ, method: 'GET', path: HOST_PATH },
+  { label: GENERATION_STATUS, method: 'STATUS', path: HOST_PATH },
+  { label: GENERATION_AFTER_STATUS, method: 'GET', path: HOST_PATH },
+  {
+    label: GENERATION_SPEC_CHANGE,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      metadata: { resourceVersion: versionOf(a, GENERATION_AFTER_STATUS) },
+      spec: { ...specOf(a, GENERATION_AFTER_STATUS), contextRef: 'ctx-generation' },
+    }),
+  },
+  { label: GENERATION_AFTER_CHANGE, method: 'GET', path: HOST_PATH },
+  {
+    label: GENERATION_UNCHANGED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      metadata: { resourceVersion: versionOf(a, GENERATION_AFTER_CHANGE) },
+      spec: specOf(a, GENERATION_AFTER_CHANGE),
+    }),
+  },
+]
+
+describe('fake control-api against the real Host routes on metadata.generation (current Host CRD)', () => {
+  const effects = new Map<string, StepEffects>()
+  let real: Observation[] = []
+  let faked: Observation[] = []
+  const observed = (label: string): Observation => {
+    const observation = real.find(candidate => candidate.label === label)
+    if (!observation) throw new Error(`no real observation for "${label}"`)
+    return observation
+  }
+
+  beforeAll(async () => {
+    const harness = buildHostRouteHarness({ crd: 'current', allowedModels: ALLOWED_MODELS })
+    try {
+      harness.store.seed('hosts', SEED)
+      const seedRead = await request(harness.app)
+        .get(HOST_PATH)
+        .set('x-correlation-id', CORRELATION_ID)
+      expect(seedRead.status).toBe(200)
+      const fake = createFakeControlApi({
+        hosts: { foo: seedRead.body as HostObject },
+        crd: 'current',
+        versionRule: true,
+      })
+      real = await runScript(realSide(harness, effects), GENERATION_SCRIPT)
+      faked = await runScript(fakeSide(fake), GENERATION_SCRIPT)
+    } finally {
+      harness.dispose()
+    }
+  })
+
+  it('answers, stores and moves generation as the real routes at every step of the generation script', () => {
+    expect(faked.map(observation => observation.label)).toEqual(
+      GENERATION_SCRIPT.map(step => step.label)
+    )
+    for (const [index, observation] of real.entries()) {
+      expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
+    }
+  })
+
+  it('real routes: only a spec change moves metadata.generation', () => {
+    expect(observed(GENERATION_STATUS)).toMatchObject({
+      status: 204,
+      storedMoved: true,
+      generationMoved: false,
+    })
+    expect(observed(GENERATION_SPEC_CHANGE)).toMatchObject({
+      status: 200,
+      storedMoved: true,
+      generationMoved: true,
+    })
+    expect(observed(GENERATION_UNCHANGED)).toMatchObject({
+      status: 200,
+      storedMoved: true,
+      generationMoved: false,
+    })
+    const generations = real.map(observation => observation.stored.metadata.generation)
+    expect(generations).toEqual([1, 1, 1, 2, 2, 2])
+  })
+})

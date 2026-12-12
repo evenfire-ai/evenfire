@@ -394,6 +394,62 @@ describe('fake control-api: Host PUT', () => {
   })
 })
 
+describe('fake control-api: metadata.generation', () => {
+  const generationOf = async (fake: FakeControlApi): Promise<number | undefined> => {
+    const response = await fake.fetch(HOST_URL)
+    expect(response.status).toBe(200)
+    return ((await response.json()) as HostObject).metadata.generation
+  }
+
+  it('a seed without metadata.generation is read with generation 1', async () => {
+    const unstamped = seedHost()
+    expect(unstamped.metadata.generation).toBeUndefined()
+    expect(await generationOf(createFake({ hosts: { foo: unstamped } }))).toBe(1)
+
+    // The partner: a seed that carries a generation keeps it.
+    const stamped = seedHost()
+    stamped.metadata.generation = 7
+    expect(await generationOf(createFake({ hosts: { foo: stamped } }))).toBe(7)
+  })
+
+  it('metadata.generation moves on a spec change and on nothing else', async () => {
+    const fake = createFake()
+    const read = fake.stored('foo')
+    expect(read.metadata.generation).toBe(1)
+
+    const changed = await putHost(fake, {
+      metadata: { resourceVersion: read.metadata.resourceVersion },
+      spec: { ...read.spec, contextRef: 'ctx-b' },
+    })
+    expect(changed.status).toBe(200)
+    expect(fake.stored('foo').metadata.generation).toBe(2)
+
+    const afterChange = fake.stored('foo')
+    const unchanged = await putHost(fake, {
+      metadata: { resourceVersion: afterChange.metadata.resourceVersion },
+      spec: afterChange.spec,
+    })
+    expect(unchanged.status).toBe(200)
+    // The accepted write moved the version, the generation stayed.
+    expect(fake.stored('foo').metadata.resourceVersion).not.toBe(
+      afterChange.metadata.resourceVersion
+    )
+    expect(fake.stored('foo').metadata.generation).toBe(2)
+
+    const beforeStatus = fake.stored('foo')
+    fake.bumpVersion('foo', 'status')
+    expect(fake.stored('foo').metadata.resourceVersion).not.toBe(
+      beforeStatus.metadata.resourceVersion
+    )
+    expect(fake.stored('foo').metadata.generation).toBe(2)
+
+    fake.writeExternal('foo', spec => {
+      spec.contextRef = 'ctx-c'
+    })
+    expect(fake.stored('foo').metadata.generation).toBe(3)
+  })
+})
+
 describe('fake control-api: capping approval changes', () => {
   function createCappingFake(options: Partial<FakeOptions> = {}): FakeControlApi {
     return createFake({

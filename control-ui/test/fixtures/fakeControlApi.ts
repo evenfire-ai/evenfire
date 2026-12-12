@@ -635,6 +635,9 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
   for (const [name, seed] of Object.entries(options.hosts)) {
     const host = wireCopy(seed)
     if (!host.metadata.resourceVersion) host.metadata.resourceVersion = nextVersion()
+    // The apiserver stamps generation 1 on a created object; a seed that lacks it
+    // is read with 1, so a generation compare never meets `undefined`.
+    host.metadata.generation ??= 1
     hosts.set(name, host)
   }
 
@@ -651,7 +654,7 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
     hosts.set(name, next)
   }
 
-  /** An accepted write as the apiserver stores it: approval pruned and defaulted, a new version. */
+  /** An accepted write as the apiserver stores it: approval pruned and defaulted, a new version, a new generation on a spec change. */
   function storeSpec(name: string, current: HostObject, spec: Record<string, unknown>): HostObject {
     const next = wireCopy(current)
     next.spec = wireCopy(spec)
@@ -661,6 +664,10 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
         schema
       )
     }
+    // Only a spec change moves generation, as on the apiserver; a status write
+    // (`moveVersion`) and a write that leaves the spec as it is move the version only.
+    if (!sameJson(next.spec, current.spec))
+      next.metadata.generation = (current.metadata.generation ?? 1) + 1
     next.metadata.resourceVersion = nextVersion()
     hosts.set(name, next)
     return next

@@ -178,6 +178,12 @@ export interface HarnessStore {
    * a new resourceVersion). Returns a copy of the stored object.
    */
   seed(plural: ClerumResourceType, object: HarnessObject): HarnessObject
+  /**
+   * A write to the stored object's status subresource: moves the resourceVersion
+   * and keeps `metadata.generation`, as the apiserver does. Returns a copy of
+   * the stored object; throws when none is stored.
+   */
+  writeStatus(plural: ClerumResourceType, name: string, status: unknown): HarnessObject
   /** A copy of the stored object, or undefined. */
   get(plural: ClerumResourceType, name: string, namespace?: string): HarnessObject | undefined
 }
@@ -574,6 +580,15 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       else if (Number.isSafeInteger(seeded)) revision = Math.max(revision, seeded)
       objects.set(keyOf(namespace, plural, stored.metadata.name), stored)
       return copy(stored)
+    },
+    writeStatus(plural, name, status) {
+      const key = keyOf(RESOURCE_NAMESPACES[plural] ?? config.namespace, plural, name)
+      const current = objects.get(key)
+      if (!current) throw new Error(`hostRouteHarness: no ${plural} named ${name} to write status`)
+      const next = copy({ ...current, status })
+      next.metadata.resourceVersion = nextVersion()
+      objects.set(key, next)
+      return copy(next)
     },
     get(plural, name, namespace = RESOURCE_NAMESPACES[plural] ?? config.namespace) {
       const stored = objects.get(keyOf(namespace, plural, name))
