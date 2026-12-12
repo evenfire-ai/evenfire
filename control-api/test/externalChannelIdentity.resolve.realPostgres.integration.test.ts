@@ -9,6 +9,7 @@ import type { K8sGateway } from '../src/k8s.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
+  matchActiveUserByEmail,
   resolveExternalChannelSender,
 } from '../src/services/externalChannelIdentityService.js'
 import {
@@ -63,6 +64,11 @@ const NS = 'channels'
 const SENDER = 'U0SENDER1'
 const CONV = 'D0CONV1'
 const BOT_TOKEN = 'xoxb-fixture-token'
+const ACCESS_DENIED = {
+  ok: false,
+  status: 403,
+  error: 'communication_channel_access_denied',
+}
 
 type SlackFake = {
   authStatus: number
@@ -308,6 +314,19 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     }>
   }
 
+  /** What the rows remember of the last lookup, with the messages counted. */
+  async function remembered() {
+    const { rows } = await pool.query(
+      `SELECT attempt_count, outcome, matched_user_id
+         FROM external_channel_unmatched_senders ORDER BY communication_channel_ref`
+    )
+    return rows as Array<{
+      attempt_count: number
+      outcome: string | null
+      matched_user_id: string | null
+    }>
+  }
+
   async function insertIdentity(userId: string, origin: 'email' | 'code') {
     await pool.query(
       `INSERT INTO external_channel_identities
@@ -386,6 +405,9 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
         attempt_count: 1,
       },
     ])
+    expect(await remembered()).toEqual([
+      { attempt_count: 1, outcome: 'no_user_match', matched_user_id: null },
+    ])
     expect(await identities()).toEqual([])
     expect(slack.usersInfoCalls).toBe(1)
   })
@@ -411,6 +433,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       provider_scope_id: WORKSPACE,
       provider_account_id: SENDER,
       attempt_count: 1,
+      outcome: 'no_user_match',
     })
     expect(JSON.stringify(row)).not.toContain('unmatched-address')
     expect(JSON.stringify(row).toLowerCase()).not.toContain('@fixture.example.test')
@@ -445,8 +468,8 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     addChannel('slack-a', [ana])
     slack.email = null
     await expect(resolve('slack-a')).resolves.toMatchObject({ ok: false, status: 404 })
-    expect(await unmatched()).toEqual([
-      { communication_channel_ref: 'channels/slack-a', attempt_count: 1 },
+    expect(await remembered()).toEqual([
+      { attempt_count: 1, outcome: 'provider_only', matched_user_id: null },
     ])
     expect(await identities()).toEqual([])
     expect(slack.usersInfoCalls).toBe(1)
@@ -821,21 +844,151 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
   })
 
-  it('an email match whose user cannot access the receiving channel answers 403 and writes neither identity nor row', async () => {
-    await insertUser('ana@example.test')
+  it('an email match whose user cannot access the receiving channel answers 403 to every message after one lookup', async () => {
+    const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [])
     slack.email = 'ana@example.test'
 
-    await expect(resolve('slack-a')).resolves.toEqual({
-      ok: false,
-      status: 403,
-      error: 'communication_channel_access_denied',
-    })
+    for (let message = 1; message <= 3; message += 1) {
+      await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+    }
 
     expect(slack.usersInfoCalls).toBe(1)
+    expect(slack.authCalls).toBe(1)
+    expect(gatewayReads.getSecret).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 3, outcome: 'match_denied', matched_user_id: ana },
+    ])
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
-    expect(gatewayReads.getResource).toBeGreaterThanOrEqual(1)
+  })
+
+  it('the next message after a denied user gets access looks the sender up again and links it', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+    expect(slack.usersInfoCalls).toBe(1)
+
+    channels.set('channels/slack-a', { users: [ana], hostRef: HOST })
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect(await remembered()).toEqual([])
+  })
+
+  it('a granted remembered user is not linked when the new lookup matches another user', async () => {
+    const ana = await insertUser('ana@example.test')
+    const bob = await insertUser('bob@example.test')
+    addChannel('slack-a', [])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+    expect(await remembered()).toEqual([
+      { attempt_count: 1, outcome: 'match_denied', matched_user_id: ana },
+    ])
+
+    slack.email = 'bob@example.test'
+    channels.set('channels/slack-a', { users: [ana, bob], hostRef: HOST })
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: bob })
+
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await identities()).toEqual([
+      { user_id: bob, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect((await accounts()).map(row => row.user_id)).toEqual([bob])
+  })
+
+  it('a granted remembered user whose lookup fails is looked up again on every message, with the row kept', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+    const lookedUpAt = async () =>
+      (await pool.query(`SELECT looked_up_at::text FROM external_channel_unmatched_senders`)).rows
+    const before = await lookedUpAt()
+    expect(before).toHaveLength(1)
+
+    channels.set('channels/slack-a', { users: [ana], hostRef: HOST })
+    slack.usersInfoStatus = 500
+    const failed = { ok: false, status: 502, error: 'email_lookup_failed' }
+    await expect(resolve('slack-a')).resolves.toEqual(failed)
+    await expect(resolve('slack-a')).resolves.toEqual(failed)
+
+    expect(slack.usersInfoCalls).toBe(3)
+    expect(await remembered()).toEqual([
+      { attempt_count: 3, outcome: 'match_denied', matched_user_id: ana },
+    ])
+    expect(await lookedUpAt()).toEqual(before)
+    expect(await identities()).toEqual([])
+  })
+
+  it('a recent row with no outcome gets one lookup and is remembered from then on', async () => {
+    addChannel('slack-a', [])
+    slack.email = 'nobody@example.test'
+    await pool.query(
+      `INSERT INTO external_channel_unmatched_senders
+         (communication_channel_ref, medium, provider_scope_id, provider_account_id,
+          attempt_count, first_seen_at, last_seen_at, looked_up_at)
+       VALUES ('channels/slack-a', 'slack', $1, $2, 4, now(), now(), now())`,
+      [WORKSPACE, SENDER]
+    )
+
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 5, outcome: 'no_user_match', matched_user_id: null },
+    ])
+
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 6, outcome: 'no_user_match', matched_user_id: null },
+    ])
+  })
+
+  it('the email match returns its read time from the same statement, also with no match, and the row stores it unchanged', async () => {
+    addChannel('slack-a', [])
+    const ana = await insertUser('ana@example.test')
+    const statements: string[] = []
+    const db = {
+      query: (text: string, values?: unknown[]) => {
+        statements.push(text)
+        return pool.query(text, values)
+      },
+    } as unknown as DbClient
+    const unknownEmail = await matchActiveUserByEmail(db, 'nobody@example.test')
+    expect(unknownEmail.userId).toBeNull()
+    const match = await matchActiveUserByEmail(db, 'ana@example.test')
+    expect(match.userId).toBe(ana)
+    expect(statements).toHaveLength(2)
+    const order = await pool.query(
+      `SELECT $1::timestamptz <= $2::timestamptz AND $2::timestamptz <= now() AS ordered`,
+      [unknownEmail.lookedUpAt, match.lookedUpAt]
+    )
+    expect(order.rows).toEqual([{ ordered: true }])
+
+    // The time the resolve's own match read returned is the one its row holds.
+    slack.email = 'nobody@example.test'
+    const query = vi.spyOn(pool, 'query')
+    let readTimes: string[]
+    try {
+      await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+      const results = (await Promise.all(
+        query.mock.results.map(result => result.value as unknown)
+      )) as Array<{ rows: Array<{ lookedUpAt?: string }> }>
+      readTimes = results.flatMap(result => result.rows.flatMap(row => row.lookedUpAt ?? []))
+    } finally {
+      query.mockRestore()
+    }
+    expect(readTimes).toHaveLength(1)
+    const stored = await pool.query(
+      `SELECT looked_up_at = $1::timestamptz AS same FROM external_channel_unmatched_senders`,
+      readTimes
+    )
+    expect(stored.rows).toEqual([{ same: true }])
   })
 
   it('a Postgres error on the account row insert of an email link rolls back the identity too', async () => {

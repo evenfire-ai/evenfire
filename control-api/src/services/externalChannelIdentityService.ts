@@ -12,15 +12,17 @@ import { userCanAccessSlackCommunicationChannel } from './workflowApprovalMedium
  * active identity maps a Slack key (workspace, provider user) to one Evenfire
  * user. This module holds the Slack sender resolve
  * (`resolveExternalChannelSender`, extracted from the mcp-host resolve route),
- * the email match, the unmatched-sender store, the key-wide disable the unlink
- * and retire paths share, and the account-row disable of a deleted channel.
+ * the email match, the store that remembers what the lookup of an unlinked
+ * sender found (`external_channel_unmatched_senders`), the key-wide disable the
+ * unlink and retire paths share, and the account-row disable of a deleted
+ * channel.
  *
  * Nothing here logs an email address, a token or a `users.info` body.
  */
 const log = rootLogger.child({ module: 'external-channel-identity' })
 
 const SLACK_EMAIL_SCOPE = 'users:read.email'
-const UNMATCHED_LOOKUP_INTERVAL = "interval '1 day'"
+const REMEMBERED_LOOKUP_INTERVAL = "interval '1 day'"
 
 export type ExternalChannelDisableReason = 'user_unlink' | 'admin_removal' | 'retire'
 
@@ -86,16 +88,19 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * the caller's `hostRefs`. In order: (1) an account row of the
  * conversation, (2) an active identity of the key whose user is active,
  * (2b) a key blocked by a user or admin unlink, then the receiving channel's
- * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) an unmatched row of the
- * receiving channel looked up in the last day answers 404 with no lookup,
- * (4) the Slack email lookup and match: a sender with no email, with an email
- * that matches no single active user, or of a Slack team other than the bot's
- * is recorded as unmatched; a message workspace other than the bot's team, a
- * missing scope or a failed lookup writes nothing, (5) for an email match, the
- * matched user's access check for the receiving channel (denied or thrown:
- * nothing written), then one transaction that writes the identity and the
- * projected account row together; after steps (1) and (2), the access check
- * and the projection of an account row for the receiving channel.
+ * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) a sender
+ * remembered for the receiving channel: one with no match answers 404 with no
+ * lookup; one whose matched user was denied gets that user's access checked
+ * again, and while it is denied answers 403 with no lookup, (4) the Slack email
+ * lookup and match: a sender with no email, with an email that matches no
+ * single active user, or of a Slack team other than the bot's is remembered and
+ * answers 404; a message workspace other than the bot's team, a missing scope
+ * or a failed lookup writes nothing, (5) for an email match, the matched user's
+ * access check for the receiving channel (denied: the sender is remembered and
+ * the answer is 403; thrown: nothing written), then one transaction that writes
+ * the identity and the projected account row together; after steps (1) and (2),
+ * the access check and the projection of an account row for the receiving
+ * channel.
  */
 export async function resolveExternalChannelSender(
   input: ResolveExternalChannelSenderInput,
@@ -141,7 +146,15 @@ export async function resolveExternalChannelSender(
   ) {
     return ACCESS_DENIED
   }
-  if (await countRecentUnmatchedSender(channel.ref, key)) return NOT_FOUND
+  const remembered = await readRememberedSender(channel.ref, key)
+  if (remembered) {
+    if (remembered.outcome !== 'match_denied') return NOT_FOUND
+    // The remembered user only decides whether a new lookup is worth a Slack
+    // call. Who gets linked is always the match of the lookup below.
+    if (!(await canAccessReceivingChannel(deps.gateway, remembered.matchedUserId, channel))) {
+      return ACCESS_DENIED
+    }
+  }
 
   const lookup = await lookupSlackSenderEmail(deps.gateway, channel, input.providerUserId, scopeId)
   switch (lookup.kind) {
@@ -153,25 +166,30 @@ export async function resolveExternalChannelSender(
       return NOT_FOUND
     case 'external_team':
     case 'no_email':
-      await upsertUnmatchedSender(channel.ref, key)
+      await rememberSender(channel.ref, key, {
+        outcome: 'provider_only',
+        matchedUserId: null,
+        lookedUpAt: null,
+      })
       return NOT_FOUND
     case 'email': {
-      const matchedUserId = await matchActiveUserByEmail(pool, lookup.email)
+      const { userId: matchedUserId, lookedUpAt } = await matchActiveUserByEmail(pool, lookup.email)
       if (!matchedUserId) {
-        await upsertUnmatchedSender(channel.ref, key)
+        await rememberSender(channel.ref, key, {
+          outcome: 'no_user_match',
+          matchedUserId: null,
+          lookedUpAt,
+        })
         return NOT_FOUND
       }
-      // The access read comes before any write: a matched user who cannot
-      // access the receiving channel, or a read that throws, leaves nothing.
-      if (
-        !(await userCanAccessSlackCommunicationChannel({
-          gateway: deps.gateway,
-          userId: matchedUserId,
-          hostRef: channel.hostRef,
-          channelName: channel.name,
-          channelNamespace: channel.namespace,
-        }))
-      ) {
+      // The access read comes before any write: a read that throws leaves
+      // nothing, and a denied user leaves no identity and no account row.
+      if (!(await canAccessReceivingChannel(deps.gateway, matchedUserId, channel))) {
+        await rememberSender(channel.ref, key, {
+          outcome: 'match_denied',
+          matchedUserId,
+          lookedUpAt,
+        })
         return ACCESS_DENIED
       }
       const link = await linkIdentityAndAccountByEmail({
@@ -202,6 +220,20 @@ export async function resolveExternalChannelSender(
   }
 }
 
+function canAccessReceivingChannel(
+  gateway: K8sGateway,
+  userId: string,
+  channel: ReceivingChannel
+): Promise<boolean> {
+  return userCanAccessSlackCommunicationChannel({
+    gateway,
+    userId,
+    hostRef: channel.hostRef,
+    channelName: channel.name,
+    channelNamespace: channel.namespace,
+  })
+}
+
 async function finishResolve(
   input: ResolveExternalChannelSenderInput,
   deps: ResolveExternalChannelSenderDeps,
@@ -209,16 +241,7 @@ async function finishResolve(
   stepOneRef: string | null
 ): Promise<ResolveExternalChannelSenderResult> {
   const { channel } = receivingChannel(input.providerTarget)
-  if (
-    !channel ||
-    !(await userCanAccessSlackCommunicationChannel({
-      gateway: deps.gateway,
-      userId,
-      hostRef: channel.hostRef,
-      channelName: channel.name,
-      channelNamespace: channel.namespace,
-    }))
-  ) {
+  if (!channel || !(await canAccessReceivingChannel(deps.gateway, userId, channel))) {
     return ACCESS_DENIED
   }
   if (stepOneRef === channel.ref) return { ok: true, userId }
@@ -261,37 +284,78 @@ async function isBlockedKey(db: DbClient, key: SlackIdentityKey): Promise<boolea
   return row.hasActive !== true && row.hasUnlink === true
 }
 
-/** Step 3: a row looked up in the last day counts the message and answers 404. */
-async function countRecentUnmatchedSender(ref: string, key: SlackIdentityKey): Promise<boolean> {
+/** What the last lookup of an unlinked sender found, per receiving channel. */
+type RememberedSender =
+  | { outcome: 'provider_only' | 'no_user_match'; matchedUserId: null }
+  | { outcome: 'match_denied'; matchedUserId: string }
+
+/**
+ * A lookup to remember. `lookedUpAt` is the time `matchActiveUserByEmail`
+ * returned with the match; it is null for `provider_only`, which compared no
+ * email with the users.
+ */
+type SenderLookup =
+  | { outcome: 'provider_only'; matchedUserId: null; lookedUpAt: null }
+  | { outcome: 'no_user_match'; matchedUserId: null; lookedUpAt: string }
+  | { outcome: 'match_denied'; matchedUserId: string; lookedUpAt: string }
+
+/**
+ * Step 3: the sender's row when its lookup is less than a day old, counting
+ * this message on it; else null. A row with no outcome was written before
+ * migration 0165 and is not remembered.
+ */
+async function readRememberedSender(
+  ref: string,
+  key: SlackIdentityKey
+): Promise<RememberedSender | null> {
   const result = await pool.query(
-    `UPDATE external_channel_unmatched_senders
-        SET attempt_count = attempt_count + 1, last_seen_at = now()
-      WHERE communication_channel_ref = $1
-        AND medium = 'slack'
-        AND provider_scope_id = $2
-        AND provider_account_id = $3
-        AND looked_up_at > now() - ${UNMATCHED_LOOKUP_INTERVAL}`,
+    `UPDATE external_channel_unmatched_senders sender
+        SET attempt_count = sender.attempt_count + 1, last_seen_at = now()
+      WHERE sender.communication_channel_ref = $1
+        AND sender.medium = 'slack'
+        AND sender.provider_scope_id = $2
+        AND sender.provider_account_id = $3
+        AND sender.outcome IS NOT NULL
+        AND sender.looked_up_at > now() - ${REMEMBERED_LOOKUP_INTERVAL}
+      RETURNING sender.outcome, sender.matched_user_id AS "matchedUserId"`,
     [ref, key.providerScopeId, key.providerAccountId]
   )
-  return (result.rowCount ?? 0) > 0
+  return (result.rows[0] as RememberedSender | undefined) ?? null
 }
 
-/** Records a looked-up sender with no match; the email itself is not stored. */
-async function upsertUnmatchedSender(ref: string, key: SlackIdentityKey): Promise<void> {
+/**
+ * Records what one lookup found for the sender; the email itself is not stored.
+ * The outcome, the matched user and the lookup time always come from the same
+ * lookup, also when the row already exists.
+ */
+async function rememberSender(
+  ref: string,
+  key: SlackIdentityKey,
+  lookup: SenderLookup
+): Promise<void> {
   await pool.query(
     `INSERT INTO external_channel_unmatched_senders
        (communication_channel_ref, medium, provider_scope_id, provider_account_id,
-        attempt_count, first_seen_at, last_seen_at, looked_up_at)
-     VALUES ($1, 'slack', $2, $3, 1, now(), now(), now())
+        attempt_count, first_seen_at, last_seen_at, looked_up_at, outcome, matched_user_id)
+     VALUES ($1, 'slack', $2, $3, 1, now(), now(), COALESCE($4::timestamptz, now()), $5, $6)
      ON CONFLICT (communication_channel_ref, medium, provider_scope_id, provider_account_id)
      DO UPDATE SET attempt_count = external_channel_unmatched_senders.attempt_count + 1,
                    last_seen_at = now(),
-                   looked_up_at = now()`,
-    [ref, key.providerScopeId, key.providerAccountId]
+                   looked_up_at = EXCLUDED.looked_up_at,
+                   outcome = EXCLUDED.outcome,
+                   matched_user_id = EXCLUDED.matched_user_id`,
+    [
+      ref,
+      key.providerScopeId,
+      key.providerAccountId,
+      lookup.lookedUpAt,
+      lookup.outcome,
+      lookup.matchedUserId,
+    ]
   )
 }
 
-/** Deletes the key's unmatched rows in every channel, inside an identity write. */
+/** Deletes the key's remembered rows in every channel, inside an identity write. */
 export async function deleteUnmatchedSendersOfKey(
   db: DbClient,
   key: SlackIdentityKey
@@ -303,13 +367,31 @@ export async function deleteUnmatchedSendersOfKey(
   )
 }
 
-/** Exactly one active user whose email equals `email`, ignoring case. */
-export async function matchActiveUserByEmail(db: DbClient, email: string): Promise<string | null> {
+/**
+ * The one active user whose email equals `email`, ignoring case, or null when
+ * no user or several match, and the database time of that read as text with its
+ * microseconds. Both come from one statement, so the time is never later than
+ * the view of `users` the match was read from.
+ */
+export async function matchActiveUserByEmail(
+  db: DbClient,
+  email: string
+): Promise<{ userId: string | null; lookedUpAt: string }> {
   const result = await db.query(
-    `SELECT id FROM users WHERE lower(email) = lower($1) AND lifecycle_state = 'active' LIMIT 2`,
+    `SELECT now()::text AS "lookedUpAt",
+            ARRAY(
+              SELECT id::text FROM users
+               WHERE lower(email) = lower($1) AND lifecycle_state = 'active'
+               LIMIT 2
+            ) AS "userIds"`,
     [email]
   )
-  return result.rows.length === 1 ? (result.rows[0] as { id: string }).id : null
+  const row = result.rows[0] as { lookedUpAt: string; userIds: string[] }
+  const [userId, secondUserId] = row.userIds
+  return {
+    userId: userId !== undefined && secondUserId === undefined ? userId : null,
+    lookedUpAt: row.lookedUpAt,
+  }
 }
 
 /** The cause the Slack sender lookup ends with; the caller decides the answer and the write. */
