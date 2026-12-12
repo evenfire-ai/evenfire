@@ -676,7 +676,11 @@ export async function listAllGlobalFileSystems(): Promise<GlobalFileSystemCRD[]>
 /**
  * List all CommunicationChannel CRDs in the channels namespace.
  *
- * HCC reads only spec.hostRef to count CCs per Host (#281).
+ * HCC reads only `spec.hostRef` and `spec.credentialsSecretRef.name`: the first
+ * groups CommunicationChannels per Host (#281), the second decides the
+ * channel's SecretResolved condition and, only when it names the channel's own
+ * credentials Secret, adds that Secret to the per-Host reader's Role and
+ * credentials revision.
  * The per-Host channel-reader pod's own watch handles full CC config
  * (telegram[], email[], slack[]).
  */
@@ -925,7 +929,9 @@ export class McpServerWatcher implements McpServerProvider {
   private initialHostFleetSfsInventory: Promise<boolean> | null = null
   // B2: tracks whether the CC snapshot is paired with a continuing watch.
   // Set to true only while a complete snapshot is paired with a live watch;
-  // used by HostReconciler to make fail-closed lifecycle decisions.
+  // HostReconciler reads it (isCommunicationChannelCacheSynced) for its reader
+  // snapshot, channel-ingress and stateless lifecycle checks; this class also
+  // reads it directly.
   private ccCacheSynced = false
   private ccWatchGeneration = 0
   private ccCacheRecoveryTimer: ReturnType<typeof setTimeout> | null = null
@@ -1106,12 +1112,17 @@ export class McpServerWatcher implements McpServerProvider {
     // fronts an enabled `auth.type: oauth` mcp-server. Reuses the same
     // Context-scoped allow-list projection as mcp-host discovery.
     this.hostReconciler.setHostFrontsOAuthServer(host => this.hostFrontsOAuthServer(host))
-    // #281: HostReconciler drives channel-reader Deployment replicas from
-    // the CC count below, populated by the CommunicationChannel watch
-    // (see startCommunicationChannelWatch).
+    // The CC count feeds HostReconciler's channel-ingress scope and stateless
+    // lifecycle checks. Reader replicas come from the per-pass reader snapshot
+    // (setFindCommunicationChannelsByHostRef below).
     this.hostReconciler.setCountCommunicationChannels(host => this.countCommunicationChannels(host))
-    // B2: Wire the CC cache-sync flag so HostReconciler can gate replica
-    // scale-down on whether the initial CC list has completed.
+    // B2: Wire the CC cache-sync flag. While it is false HostReconciler
+    // creates or updates no reader RBAC or Deployment, patches no revision and
+    // writes no SecretResolved condition (runtime teardown still deletes them;
+    // the egress NetworkPolicy is still reconciled, and the reader Service is
+    // reconciled on every pass that reaches the reader block, which a pass
+    // that did not apply the Host Deployment does not), and the channel-ingress
+    // and stateless lifecycle checks do not trust the CC count.
     this.hostReconciler.setIsCommunicationChannelCacheSynced(() =>
       this.isCommunicationChannelCacheSynced()
     )
@@ -1168,12 +1179,11 @@ export class McpServerWatcher implements McpServerProvider {
       dependencies.push(...channels.map(channel => desiredRevision(channel)))
       return dependencies
     })
-    // Per-CC credentials Secret migration: HostReconciler computes the
-    // channel-reader credentials-revision annotation by hashing the Secret(s)
-    // referenced by all CCs of a host. Wire both finders so
-    // patchChannelReaderRevisionAnnotation (CC events) and
-    // reconcileChannelReaderRevision (Secret rotation events) can look up
-    // affected hosts from our in-process CC cache.
+    // Wire both CC finders from our in-process CC cache. The hostRef finder
+    // feeds HostReconciler's per-pass reader snapshot (reconcile and
+    // patchChannelReaderRevisionAnnotation); the Secret-name finder lets
+    // reconcileChannelReaderRevision (Secret rotation events) find the
+    // affected hosts.
     this.hostReconciler.setFindCommunicationChannelsByHostRef(host =>
       this.findCommunicationChannelsByHostRef(host)
     )
@@ -1189,8 +1199,11 @@ export class McpServerWatcher implements McpServerProvider {
 
   /**
    * B2: Returns true while the CC cache is backed by a complete snapshot and
-   * its resourceVersion-continuing watch. HostReconciler gates scale-down and
-   * stateless eligibility on this flag.
+   * its resourceVersion-continuing watch. While it is false HostReconciler
+   * creates or updates no reader RBAC or Deployment, patches no revision and
+   * writes no SecretResolved condition (runtime teardown still deletes them),
+   * and the channel-ingress and stateless eligibility checks do not trust the
+   * CC count.
    */
   isCommunicationChannelCacheSynced(): boolean {
     return this.ccCacheSynced
@@ -2478,14 +2491,15 @@ export class McpServerWatcher implements McpServerProvider {
   /**
    * Count CommunicationChannels whose spec.hostRef matches the given host name.
    *
-   * Wired into HostReconciler via setCountCommunicationChannels so
-   * buildChannelReaderDeployment can drive per-Host channel-reader Deployment
-   * replicas based on whether the Host has any active channels (#281).
+   * Wired into HostReconciler via setCountCommunicationChannels for the
+   * channel-ingress scope and the stateless lifecycle checks. Reader replicas
+   * come from HostReconciler's reader snapshot, not from this count.
    *
    * Returns 0 for unknown hosts — safe fallback when:
    *   - CC ADDED event arrives before its Host CRD is in HCC's cache (race;
    *     fullReconcile will catch up on next cycle).
-   *   - Host has genuinely no CCs (the intended scale-to-0 case).
+   *   - Host has genuinely no CCs (the count contributes no channel ingress
+   *     and does not block stateless lifecycle).
    */
   countCommunicationChannels(hostName: string): number {
     let n = 0
@@ -4461,6 +4475,22 @@ export class McpServerWatcher implements McpServerProvider {
         )
         return
       }
+      // The cache entry holds only hostRef and the credentials Secret name,
+      // and both Host reconciles and revision patches read a CommunicationChannel
+      // only through that entry. A MODIFIED event that changes neither field
+      // (a status-only write, or a spec edit to fields this controller does not
+      // read) cannot change their output, so it runs neither.
+      if (
+        type === 'MODIFIED' &&
+        previous !== undefined &&
+        previous.spec.hostRef === cc.spec.hostRef &&
+        previous.spec.credentialsSecretRef?.name === cc.spec.credentialsSecretRef?.name
+      ) {
+        hccLogger.info(
+          `[K8s] CommunicationChannel ${cc.name} MODIFIED without a hostRef or credentials Secret change; no Host reconcile`
+        )
+        return
+      }
       let needsFleetRetry = false
       for (const hostRef of affectedHostRefs) {
         if (!(await this.reconcileHostsReferencingCC(hostRef))) {
@@ -4490,8 +4520,8 @@ export class McpServerWatcher implements McpServerProvider {
   /**
    * Start watching CommunicationChannel CRDs in the channels namespace.
    *
-   * Drives per-Host channel-reader Deployment replicas via
-   * HostReconciler.countCommunicationChannels (#281). Mirrors the
+   * Feeds the CC cache that HostReconciler's reader snapshot, channel-ingress
+   * scope and stateless lifecycle checks read. Mirrors the
    * SharedFileSystem watch — auto-restart on disconnect.
    */
   private async startCommunicationChannelWatch(resourceVersion?: string): Promise<number> {

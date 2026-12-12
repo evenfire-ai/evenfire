@@ -508,14 +508,15 @@ no `CommunicationChannel` CRDs reference its Host, and back to `replicas: 1`
 when the first CC is created. HCC drives this by watching CommunicationChannel
 CRDs in the `channels` namespace; on every event it re-reconciles the matching
 Host, which recomputes the Deployment template with `spec.replicas` set from
-the live CC count (`countCommunicationChannels(host.name)` in
-`McpServerWatcher`).
+the CommunicationChannel count of the pass's reader snapshot
+(`takeReaderSnapshot` in `HostReconciler`), taken only while the
+CommunicationChannel cache is authoritative.
 
 **Sequencing (R6-bis):** the CC watch's initial LIST runs before
-`fullReconcile(initialHosts)` (see `k8sClient.ts:start()`). Without this
-ordering, the first per-Host Deployment build would see an empty CC cache and
-scale every Host to 0 — including those with live CCs — until the watch event
-catches up. Same ordering principle as `sweepLegacyStaticChannelReader` (PR #282 / issue #273).
+`fullReconcile(initialHosts)` (see `k8sClient.ts:start()`). The ordering lets
+the first per-Host pass see the CommunicationChannels that already exist. While
+the cache is not authoritative, HCC takes no reader snapshot and leaves the
+reader RBAC and Deployment as they are. Same ordering principle as `sweepLegacyStaticChannelReader` (PR #282 / issue #273).
 
 **Cold-start latency:** when admin adds the first CC for a Host, the
 Deployment scales 0→1 and the pod takes ~10–30s to schedule + (cached) image
@@ -526,18 +527,39 @@ Host.
 Host cache is silently no-op'd (`reconcileHostsReferencingCC` returns
 without action). The Host watch will populate the cache later; the periodic
 `fullReconcile` recovers within `CONTEXT_MAPPER_HOST_RESYNC_SEC` (default 300s).
-`countCommunicationChannels` also returns 0 for unknown hosts.
+A Host with no CommunicationChannel in an authoritative cache gets a snapshot
+with count 0. While the cache is not authoritative there is no snapshot, and
+the reader RBAC and Deployment are left as they are.
 
 **MODIFIED with hostRef change:** the CC watch handler tracks the previous
 hostRef and reconciles BOTH the old and new Hosts on a `MODIFIED` event
-whose `spec.hostRef` differs from the cached value. The deduplication is via
-a `Set<string>` so an unchanged hostRef triggers exactly one reconcile.
+whose `spec.hostRef` differs from the cached value. A `MODIFIED` event that
+keeps both `spec.hostRef` and `spec.credentialsSecretRef.name` (both absent
+counts as unchanged) for a CC already in the cache triggers no Host reconcile
+and no revision patch once the Host inventory is authoritative: those
+two fields are all HCC caches for a CC, so status-only updates (including HCC's
+own `SecretResolved` patches) and spec edits HCC does not read cannot change
+its output. A failed earlier turn is retried by the fleet retry it requested
+and by the periodic `fullReconcile`, not by such an event.
 
 **RBAC:** HCC's `host-context-controller-channels-runtime` Role grants
-`get/list/watch` on `communicationchannels.clerum.io` in the `channels`
-namespace. It lives in `deploy/base/channels/rbac.yaml`, so the overlay apply
-creates it. Where the CD identity is not allowed to patch Roles, apply it once
-out of band with
+`get/list/watch` on `communicationchannels.clerum.io` and `get/patch` on
+`communicationchannels/status` in the `channels` namespace, and
+`get/list/create/delete` on `serviceaccounts` and
+`get/list/create/update/delete` on `roles` and `rolebindings` there. HCC uses
+the last three to give each Host's channel-reader its own identity: a
+ServiceAccount, Role and RoleBinding named
+`channel-reader-<host>`, created on reconcile and deleted on Host removal and by
+the orphan sweep. HCC rewrites the Role when the granted Secret names change.
+That Role grants `list/watch` on CommunicationChannels and `get` on only the own
+credentials Secret, `cc-<channel-name>-credentials`, of each of the Host's
+CommunicationChannels whose `spec.credentialsSecretRef` names it
+(`resourceNames`). A CommunicationChannel that names another Secret gets no grant
+for it, so its `SecretResolved` condition is `False` with reason
+`ReaderAccessNotGranted`, and the channel-reader refuses that channel without
+reading the Secret. The HCC Role lives in
+`deploy/base/channels/rbac.yaml`, so the overlay apply creates it. Where the CD
+identity is not allowed to patch Roles, apply it out of band with
 [`deploy/scripts/bootstrap-rbac.sh`](../../deploy/scripts/bootstrap-rbac.sh)
 and an admin kubeconfig.
 
@@ -1290,17 +1312,17 @@ This ensures that:
 
 ### RBAC Summary
 
-| Service                     | Namespace       | CRD Permissions                                                        | Resource Permissions                                                                              |
-| --------------------------- | --------------- | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                  | -                                                                                                 |
-| **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                           | `get` Secrets                                                                                     |
-| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets |
+| Service                     | Namespace       | CRD Permissions                                                                                                                       | Resource Permissions                                                                                                                                                                               |
+| --------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **channel-reader**          | `channels`      | `list`, `watch` CommunicationChannels                                                                                                 | per Host (`channel-reader-<host>`): `get` on only its CommunicationChannels' own credentials Secrets (`cc-<channel-name>-credentials`)                                                              |
+| **mcp-host**                | `mcp-host`      | `get`, `list`, `watch` Hosts                                                                                                          | `get` Secrets                                                                                                                                                                                      |
+| **host-context-controller** | `control-plane` | `get`, `list`, `watch` McpServers, Contexts (via RBAC in `mcp-server`); `get`, `list`, `watch` CommunicationChannels and `get`, `patch` `communicationchannels/status` (in `channels`) | `get`, `list`, `create`, `update`, `delete` Deployments, Services, NetworkPolicies; `get` Secrets; in `channels`: `get`, `list`, `create`, `delete` ServiceAccounts and `get`, `list`, `create`, `update`, `delete` Roles, RoleBindings |
 
 ### Secret Management
 
 - **LLM API keys**: Stored in mcp-host namespace, referenced by Host CRD's `secretRef`, read by mcp-host via K8s API
 - **MCP server credentials**: Stored in mcp-server namespace, referenced by McpServer CRD's `envSecret`, injected as env vars by host-context-controller, validated before deployment
-- **Channel credentials**: Stored in channels namespace, injected as env vars into channel-reader pod
+- **Channel credentials**: Stored in the channels namespace in each CommunicationChannel's own Secret, `cc-<channel-name>-credentials`, which `spec.credentialsSecretRef` names; read at runtime through the K8s API by its Host's channel-reader, whose Role grants `get` on only those Secrets
 
 ### Token Flows
 

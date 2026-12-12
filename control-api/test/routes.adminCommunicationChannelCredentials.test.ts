@@ -77,13 +77,13 @@ describe('admin communicationchannels — credentials cascade', () => {
   })
 
   it('B4: POST provider CC (telegram) WITH credentialsSecretRef already in spec → ok (no 400)', async () => {
-    // A user may pre-create the Secret and supply credentialsSecretRef directly.
+    // A user may create the channel's own credentials Secret first and reference it.
     // The Secret must actually hold the provider's key: since #312 a ref alone
     // no longer proves the provider can work (routes.providerTransition.test.ts).
     gatewayMock.getSecret.mockResolvedValue({ data: { 'telegram-bot-token': 'dGc=' } })
     gatewayMock.createResource.mockResolvedValue({
       metadata: { name: 'bot', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'my-existing-secret' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-bot-credentials' } },
     })
 
     const res = await request(makeApp())
@@ -93,7 +93,7 @@ describe('admin communicationchannels — credentials cascade', () => {
         spec: {
           hostRef: 'h1',
           telegram: [{ channelId: '1', chatType: 'private', userIds: ['123'] }],
-          credentialsSecretRef: { name: 'my-existing-secret' },
+          credentialsSecretRef: { name: 'cc-bot-credentials' },
         },
       })
 
@@ -448,7 +448,7 @@ describe('admin communicationchannels — credentials cascade', () => {
   it('DELETE: Secret 404 after CC delete is tolerated', async () => {
     gatewayMock.getResource.mockResolvedValue({
       metadata: { name: 'foo', namespace: 'channels' },
-      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'gone' } },
+      spec: { hostRef: 'h1', credentialsSecretRef: { name: 'cc-foo-credentials' } },
     })
     // The Secret is present at capture time and disappears before the cascade
     // delete lands — that race is exactly what this test covers. Without the
@@ -456,7 +456,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     // without ever exercising the 404 tolerance the test name claims.
     gatewayMock.getSecret.mockResolvedValue({
       metadata: {
-        name: 'gone',
+        name: 'cc-foo-credentials',
         namespace: 'channels',
         uid: 'uid-gone',
         resourceVersion: '3',
@@ -477,7 +477,7 @@ describe('admin communicationchannels — credentials cascade', () => {
     )
     // Liveness witness: the 200 only means "tolerated" if the delete was
     // actually attempted and rejected. A skipped delete also yields 200.
-    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('gone', 'channels', {
+    expect(gatewayMock.deleteSecret).toHaveBeenCalledWith('cc-foo-credentials', 'channels', {
       uid: 'uid-gone',
       resourceVersion: '3',
     })

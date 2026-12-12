@@ -14,7 +14,12 @@ import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './cha
 import { deliverSlackAnswer } from './channels/slackDelivery'
 import { channelRunErrorText } from './channels/slackText'
 import { config } from './config'
-import { CredentialsResolver, DevCredentialsResolver, ResolvedCredentials } from './credentials'
+import {
+  CredentialsResolver,
+  DevCredentialsResolver,
+  ResolvedCredentials,
+  SecretAccessDeniedError,
+} from './credentials'
 import {
   type SlackEnrollmentHandoff,
   type SlackHandoffRequest,
@@ -755,12 +760,107 @@ export interface ChannelReaderOptions {
   credentialsResolver?: { resolve(cc: CommunicationChannelCRD): Promise<ResolvedCredentials> }
 }
 
+/**
+ * A channel left out of the reader's set because it names a Secret that is not
+ * its own, or because the API answered 403 to the read. Only a 403 is
+ * `retryable`: a foreign name changes only with the channel, whose event
+ * schedules a pass of its own.
+ */
+type DeniedChannel = { channel: CommunicationChannelCRD; secretName: string; retryable: boolean }
+
+function hasRetryableDenial(denied: DeniedChannel[]): boolean {
+  return denied.some(entry => entry.retryable)
+}
+
+/** Credentials prepared for a candidate channel set, before any adapter is touched. */
+interface PreparedCredentials {
+  /** The candidate set without the denied channels: the only set the reader may run. */
+  effective: CommunicationChannelCRD[]
+  /** Resolved credentials by CommunicationChannel name. */
+  resolved: Map<string, ResolvedCredentials>
+  denied: DeniedChannel[]
+  /** Denied channels exist and every channel with a credentials Secret is one of them. */
+  nothingResolvable: boolean
+}
+
+/**
+ * Every channel of the candidate set that names a credentials Secret was
+ * denied, so no credentialed channel can be served.
+ */
+export class NoReadableChannelCredentialsError extends Error {
+  readonly retryable: boolean
+  constructor(denied: DeniedChannel[]) {
+    super(
+      'No CommunicationChannel credentials Secret can be read: ' +
+        denied
+          .map(
+            ({ channel, secretName }) =>
+              `${channel.namespace}/${channel.name} (Secret ${secretName})`
+          )
+          .join(', ')
+    )
+    this.name = 'NoReadableChannelCredentialsError'
+    this.retryable = hasRetryableDenial(denied)
+  }
+}
+
+/** The channels of a set that need an adapter of each medium. */
+function channelsByAdapterMedium(channels: CommunicationChannelCRD[]): {
+  telegram: CommunicationChannelCRD[]
+  email: CommunicationChannelCRD[]
+  slack: CommunicationChannelCRD[]
+  teams: CommunicationChannelCRD[]
+} {
+  return {
+    telegram: channels.filter(
+      c =>
+        (c.spec.telegram && c.spec.telegram.length > 0) ||
+        (c.spec.telegramSettings &&
+          typeof c.spec.telegramSettings === 'object' &&
+          !Array.isArray(c.spec.telegramSettings))
+    ),
+    email: channels.filter(c => c.spec.email && c.spec.email.length > 0),
+    slack: channels.filter(c => hasSlackChannelConfig(c.spec)),
+    teams: channels.filter(c => hasTeamsChannelConfig(c.spec)),
+  }
+}
+
+function communicationChannelSetKey(channel: CommunicationChannelCRD): string {
+  return `${channel.namespace}/${channel.name}`
+}
+
+/**
+ * A channel set compared as the watcher compares its cache: keys and whole
+ * channel objects, sorted by key. Credential content is not part of it.
+ */
+function channelSetFingerprint(channels: CommunicationChannelCRD[]): string {
+  return JSON.stringify(
+    channels
+      .map(channel => [communicationChannelSetKey(channel), channel] as const)
+      .sort(([a], [b]) => a.localeCompare(b))
+  )
+}
+
 export class ChannelReader {
   private watcher?: InstanceType<typeof CommunicationChannelWatcher>
   private adapters: Map<string, ChannelAdapter> = new Map()
   private channels: CommunicationChannelCRD[] = []
   private running: boolean = false
   private needsRestart: boolean = false
+  /** The polling loop does not run `restart` before this time (Date.now()). */
+  private restartNotBefore: number = 0
+  /**
+   * Delay of the last retry scheduled for a 403 denial. Only a channel event
+   * resets it to 0; a pass that schedules no retry keeps it.
+   */
+  private deniedRetryDelayMs: number = 0
+  /**
+   * True when the last adapter swap of `restart` completed. `restart` sets it
+   * false immediately before tearing the adapters down and true once
+   * `initializeAdapters` returns, so a swap that failed half way is retried even
+   * though the channel set already equals the candidate.
+   */
+  private adapterSwapComplete: boolean = true
   private rpcClient: ChannelReaderRpcClient
   private notificationDeliveryClient: NotificationDeliveryClient | null
   private sleepImpl: (ms: number) => Promise<void>
@@ -827,9 +927,11 @@ export class ChannelReader {
   private unresolvedNoticeCapLogged = false
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
+  /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
+  private loggedMissingAdapters: Set<string> = new Set()
   /** Adapter route key by provider + runtime channel id. */
   private adapterKeysByRuntimeChannel: Map<string, string> = new Map()
-  /** Default adapter route key by provider for legacy/generic delivery paths. */
+  /** Default adapter route key by provider, read only by runtime-source (cron) delivery. */
   private defaultAdapterKeyByChannelType: Map<ChannelType, string> = new Map()
   /** Last full Slack conversation scan by CommunicationChannel target key. */
   private lastSlackVerificationScanAtByTarget: Map<string, number> = new Map()
@@ -855,9 +957,8 @@ export class ChannelReader {
     this.workflowApprovalCoordinator = new WorkflowApprovalCoordinator({
       rpcClient: this.rpcClient,
       notificationDeliveryClient: this.notificationDeliveryClient,
-      getAdapters: () => this.adapters,
       getChannels: () => this.channels,
-      getAdapterForChannel: (medium, channelRef) =>
+      getBoundAdapterForChannel: (medium, channelRef) =>
         this.adapterForCommunicationChannelRef(medium, channelRef),
       sendReply: async (message, content) => {
         await this.sendReply(message, content)
@@ -877,6 +978,8 @@ export class ChannelReader {
       this.watcher.onChange(channels => {
         console.log(`[Main] CommunicationChannel CRDs changed, scheduling restart...`)
         this.needsRestart = true
+        this.restartNotBefore = 0
+        this.deniedRetryDelayMs = 0
       })
     }
 
@@ -922,13 +1025,71 @@ export class ChannelReader {
   }
 
   /**
-   * Initialize channel adapters for configured channels. If no channels are
-   * loaded yet (zero CRDs match the hostRef filter), logs a warning and
-   * returns. The CRD watcher will trigger a restart when channels appear.
+   * Resolve the credentials of a candidate channel set before any adapter is
+   * touched. A channel that names a Secret that is not its own, or whose Secret
+   * read answers 403, is logged and left out of `effective`; every other
+   * resolver error propagates. No Secret is read when the set has no Telegram,
+   * email, Slack or Teams channel.
    */
-  async initializeAdapters(): Promise<void> {
+  private async prepareCredentials(view: CommunicationChannelCRD[]): Promise<PreparedCredentials> {
+    const resolved = new Map<string, ResolvedCredentials>()
+    const denied: DeniedChannel[] = []
+    const byMedium = channelsByAdapterMedium(view)
+    const needsAdapters =
+      byMedium.telegram.length > 0 ||
+      byMedium.email.length > 0 ||
+      byMedium.slack.length > 0 ||
+      byMedium.teams.length > 0
+    if (!this.credentialsResolver || !needsAdapters) {
+      return { effective: view, resolved, denied, nothingResolvable: false }
+    }
+
+    for (const cc of view) {
+      try {
+        resolved.set(cc.name, await this.credentialsResolver.resolve(cc))
+      } catch (err) {
+        if (!(err instanceof SecretAccessDeniedError)) throw err
+        logCaughtError('error', 'channel_credentials_denied', err, {
+          communicationChannel: communicationChannelSetKey(cc),
+          secret: err.secretName,
+        })
+        denied.push({
+          channel: cc,
+          secretName: err.secretName,
+          retryable: err.denial === 'forbidden',
+        })
+      }
+    }
+
+    const deniedChannels = new Set(denied.map(entry => entry.channel))
+    const credentialed = view.filter(cc => Boolean(cc.spec.credentialsSecretRef?.name))
+    return {
+      effective: view.filter(cc => !deniedChannels.has(cc)),
+      resolved,
+      denied,
+      nothingResolvable: denied.length > 0 && credentialed.every(cc => deniedChannels.has(cc)),
+    }
+  }
+
+  /** Whether a channel of the running set is absent from the view or has another spec there. */
+  private runningChannelLeftOrChanged(view: CommunicationChannelCRD[]): boolean {
+    const viewByKey = new Map(view.map(cc => [communicationChannelSetKey(cc), cc]))
+    return this.channels.some(running => {
+      const current = viewByKey.get(communicationChannelSetKey(running))
+      return !current || JSON.stringify(current) !== JSON.stringify(running)
+    })
+  }
+
+  /**
+   * Initialize channel adapters for the current channel set from credentials
+   * that `prepareCredentials` resolved. If no channels are loaded yet (zero
+   * CRDs match the hostRef filter), logs a warning and returns. The CRD
+   * watcher will trigger a restart when channels appear.
+   */
+  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<void> {
     console.log('[Main] Initializing channel adapters...')
     this.adapterKeysByCommunicationChannel.clear()
+    this.loggedMissingAdapters.clear()
     this.adapterKeysByRuntimeChannel.clear()
     this.defaultAdapterKeyByChannelType.clear()
 
@@ -936,16 +1097,12 @@ export class ChannelReader {
       this.validateChannelConfig(channel)
     }
 
-    const ccsWithTelegram = this.channels.filter(
-      c =>
-        (c.spec.telegram && c.spec.telegram.length > 0) ||
-        (c.spec.telegramSettings &&
-          typeof c.spec.telegramSettings === 'object' &&
-          !Array.isArray(c.spec.telegramSettings))
-    )
-    const ccsWithEmail = this.channels.filter(c => c.spec.email && c.spec.email.length > 0)
-    const ccsWithSlack = this.channels.filter(c => hasSlackChannelConfig(c.spec))
-    const ccsWithTeams = this.channels.filter(c => hasTeamsChannelConfig(c.spec))
+    const {
+      telegram: ccsWithTelegram,
+      email: ccsWithEmail,
+      slack: ccsWithSlack,
+      teams: ccsWithTeams,
+    } = channelsByAdapterMedium(this.channels)
 
     console.log(`[Main] needsTelegram: ${ccsWithTelegram.length > 0}`)
     console.log(`[Main] needsEmail: ${ccsWithEmail.length > 0}`)
@@ -966,13 +1123,6 @@ export class ChannelReader {
 
     // Build per-channel-type credential winner. Conflict policy: pick the
     // CC whose name sorts first (localeCompare en) and log a warning.
-    const resolved = new Map<string, ResolvedCredentials>()
-    if (this.credentialsResolver) {
-      for (const cc of this.channels) {
-        resolved.set(cc.name, await this.credentialsResolver.resolve(cc))
-      }
-    }
-
     const pickToken = (
       ccs: CommunicationChannelCRD[],
       channelType: 'telegram' | 'slack' | 'email',
@@ -1254,27 +1404,37 @@ export class ChannelReader {
     }
   }
 
+  /**
+   * The initialized adapter bound to this CommunicationChannel, or undefined.
+   * Never another channel's adapter: the medium's default adapter belongs to
+   * another channel and would send with that channel's bot. The first miss of
+   * a pair is logged once per adapter set; callers skip, or refuse the handoff
+   * and log it (`refuseHandoffWithoutAdapter`).
+   */
   private adapterForCommunicationChannelRef(
     channelType: ChannelType,
     channel: CommunicationChannelRef
   ): ChannelAdapter | undefined {
-    const adapterKey = this.adapterKeysByCommunicationChannel.get(
-      this.communicationChannelAdapterMapKey(channelType, channel)
-    )
-    if (adapterKey) {
-      const adapter = this.adapters.get(adapterKey)
-      if (adapter) return adapter
-      console.warn(
-        `[Main] Adapter key ${adapterKey} for ${channelType} CommunicationChannel ` +
-          `${this.communicationChannelKey(channel)} is not initialized; using default adapter`
-      )
-    } else {
-      console.warn(
-        `[Main] No ${channelType} adapter key for CommunicationChannel ` +
-          `${this.communicationChannelKey(channel)}; using default adapter`
+    const mapKey = this.communicationChannelAdapterMapKey(channelType, channel)
+    const adapterKey = this.adapterKeysByCommunicationChannel.get(mapKey)
+    const adapter = adapterKey ? this.adapters.get(adapterKey) : undefined
+    if (adapter) return adapter
+    if (!this.loggedMissingAdapters.has(mapKey)) {
+      this.loggedMissingAdapters.add(mapKey)
+      logCaughtError(
+        'warn',
+        'channel_adapter_missing',
+        new Error(
+          "The channel's polls, replies and workflow notifications for this medium are skipped until it has an adapter"
+        ),
+        {
+          channelType,
+          communicationChannel: this.communicationChannelKey(channel),
+          adapterKeyBound: Boolean(adapterKey),
+        }
       )
     }
-    return this.adapterForChannelType(channelType)
+    return undefined
   }
 
   private adapterForChannel(
@@ -1284,12 +1444,18 @@ export class ChannelReader {
     return this.adapterForCommunicationChannelRef(channelType, channel)
   }
 
+  /** The medium's first initialized adapter; read only by runtime-source (cron) delivery. */
   private adapterForChannelType(channelType: ChannelType): ChannelAdapter | undefined {
     const defaultKey = this.defaultAdapterKeyByChannelType.get(channelType)
     if (defaultKey) return this.adapters.get(defaultKey)
     return this.adapters.get(channelType)
   }
 
+  /**
+   * A message that names its CommunicationChannel gets only that channel's
+   * adapter. A message without a channel ref (email, whose one adapter serves
+   * every email channel) gets the adapter stored under its medium key.
+   */
   private adapterForMessage(message: Message): ChannelAdapter | undefined {
     const target = message.providerIdentity?.providerTarget
     if (target?.communicationChannelNamespace && target.communicationChannelName) {
@@ -1298,7 +1464,7 @@ export class ChannelReader {
         name: target.communicationChannelName,
       })
     }
-    return this.adapterForChannelType(message.channelType)
+    return this.adapters.get(message.channelType)
   }
 
   private adapterForRuntimeSource(source: ChannelReaderRuntimeSource): ChannelAdapter | undefined {
@@ -1703,10 +1869,41 @@ export class ChannelReader {
     return outcome
   }
 
+  /**
+   * The 503 for a handoff whose channel has no adapter of its own. Each one is a
+   * provider event the user gets no answer to, so each one is logged, by
+   * provider event and channel only, never the message. The event id of a button
+   * press is Slack's trigger id, or its action timestamp. For a payload with
+   * neither, the approval reader builds it from the sender and the button value.
+   */
+  private refuseHandoffWithoutAdapter(
+    channelType: 'slack' | 'teams',
+    handoff: SlackHandoffRequest | TeamsHandoffRequest
+  ): SlackHandoffResponse {
+    const target = handoff.providerTarget
+    logCaughtError(
+      'warn',
+      'provider_handoff_refused_no_adapter',
+      new Error('CommunicationChannel has no adapter of its own'),
+      {
+        channelType,
+        handoffKind: handoff.kind,
+        providerEventId: handoff.providerEventId || null,
+        communicationChannel: `${target.communicationChannelNamespace}/${target.communicationChannelName}`,
+      }
+    )
+    return { ok: false, status: 503, error: `${channelType}_adapter_unavailable` }
+  }
+
   async handleSlackHandoff(request: SlackHandoffRequest): Promise<SlackHandoffResponse> {
     if (request.kind === 'slack.message' || request.kind === 'slack.attachment-message.v1') {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
+      // Refused before any work: without the channel's own adapter nothing can
+      // send the reply or the workflow result, so the agent must not run.
+      if (!this.adapterForMessage(message)) {
+        return this.refuseHandoffWithoutAdapter('slack', request)
+      }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
         return { ok: true }
@@ -1725,6 +1922,11 @@ export class ChannelReader {
     if (request.kind === 'teams.message' || request.kind === 'teams.attachment-message.v1') {
       const message = this.teamsMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_teams_message_handoff' }
+      // Refused before any work, as for Slack, and before the conversation is
+      // remembered, so a refused handoff leaves no conversation entry behind.
+      if (!this.adapterForMessage(message)) {
+        return this.refuseHandoffWithoutAdapter('teams', request)
+      }
       this.rememberTeamsConversation(
         request.providerTarget,
         request.providerConversationId,
@@ -1774,7 +1976,7 @@ export class ChannelReader {
       name: providerTarget.communicationChannelName,
     })
     if (!(adapter instanceof TeamsAdapter)) {
-      return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+      return this.refuseHandoffWithoutAdapter('teams', handoff)
     }
     adapter.rememberConversation(handoff.providerConversationId, handoff.serviceUrl)
     if (handoff.action === 'decline') {
@@ -1872,7 +2074,7 @@ export class ChannelReader {
       name: providerTarget.communicationChannelName,
     })
     if (!adapter) {
-      return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+      return this.refuseHandoffWithoutAdapter('slack', handoff)
     }
     const conversationMetadata =
       adapter instanceof SlackAdapter
@@ -1928,7 +2130,7 @@ export class ChannelReader {
       name: providerTarget.communicationChannelName,
     })
     if (!adapter) {
-      return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+      return this.refuseHandoffWithoutAdapter('teams', handoff)
     }
     this.rememberTeamsConversation(
       providerTarget,
@@ -2017,17 +2219,7 @@ export class ChannelReader {
       //    one CommunicationChannel carrying telegram + email + slack.
       telegramGroups: if (spec.telegram?.length) {
         const adapter = this.adapterForChannel('telegram', channelCRD)
-        if (!adapter) {
-          // Previously silent, which is what made this hard to diagnose.
-          console.warn(
-            '[Main] Skipping Telegram groups for ' +
-              channelCRD.namespace +
-              '/' +
-              channelCRD.name +
-              ': no telegram adapter; other providers on this channel still poll'
-          )
-          break telegramGroups
-        }
+        if (!adapter) break telegramGroups
         const providerTarget = providerTargetFromChannel(channelCRD)
         if (!providerTarget) {
           console.warn(
@@ -2335,6 +2527,25 @@ export class ChannelReader {
         }
 
         const adapter = this.adapterForMessage(msg)
+        if (!adapter) {
+          // The channel lost its adapter after the handoff check or the poll that
+          // fetched this message: nothing could send the reply, so the agent does
+          // not run.
+          const target = msg.providerIdentity?.providerTarget
+          logCaughtError(
+            'warn',
+            'provider_event_skipped_no_adapter',
+            new Error('CommunicationChannel has no adapter of its own'),
+            {
+              channelType: msg.channelType,
+              providerEventId: msg.providerIdentity?.providerEventId || msg.messageId || null,
+              communicationChannel: target
+                ? `${target.communicationChannelNamespace}/${target.communicationChannelName}`
+                : null,
+            }
+          )
+          continue
+        }
 
         // Download & stream inbound provider attachments ONLY AFTER authorization succeeds (R17).
         const descriptors = runtimeMsg.attachments ?? []
@@ -2658,12 +2869,28 @@ export class ChannelReader {
       }
       return
     }
+    const adapter = this.adapterForMessage(msg)
+    if (!adapter) {
+      const target = msg.providerIdentity?.providerTarget
+      logCaughtError(
+        'warn',
+        'unresolved_sender_notice_skipped_no_adapter',
+        new Error('CommunicationChannel has no adapter of its own'),
+        {
+          channelType: msg.channelType,
+          communicationChannel: target
+            ? `${target.communicationChannelNamespace}/${target.communicationChannelName}`
+            : null,
+        }
+      )
+      return
+    }
     // Record on ATTEMPT, not on success: a conversation Slack keeps rejecting
-    // must not produce one outbound call per inbound message.
+    // must not produce one outbound call per inbound message. A turn with no
+    // adapter is not an attempt, so it records nothing and the notice goes out
+    // once the CommunicationChannel has its adapter again.
     this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
 
-    const adapter = this.adapterForMessage(msg)
-    if (!adapter) return
     let content: string
     if (msg.channelType === 'telegram') {
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
@@ -3835,34 +4062,80 @@ export class ChannelReader {
   }
 
   /**
+   * Schedule the next pass while the API answers 403 for a channel's own
+   * Secret. HCC may grant the Secret after the channel event reached the
+   * reader, and no further event follows. A channel that names another Secret
+   * is not retried: only a change of the channel lifts that refusal, and the
+   * change schedules a pass.
+   * The delay doubles from one poll interval up to CHANNEL_RESYNC_INTERVAL_MS;
+   * a channel event starts it over.
+   */
+  private scheduleDeniedRetry(): void {
+    this.needsRestart = true
+    this.deniedRetryDelayMs = Math.min(
+      Math.max(2 * this.deniedRetryDelayMs, config.pollIntervalSeconds * 1000),
+      CHANNEL_RESYNC_INTERVAL_MS
+    )
+    this.restartNotBefore = Date.now() + this.deniedRetryDelayMs
+  }
+
+  /**
    * Restart the reader with new channel configurations (production mode only).
+   *
+   * Credentials are prepared before any adapter is touched. A channel whose
+   * credentials are denied is left out of the set. The adapters are swapped only
+   * when the effective set differs from the running one or the last swap did
+   * not complete. When no credentialed channel can be read, the running set is
+   * kept unless a running channel left the view or changed its spec. A pass
+   * that leaves a channel denied with a 403 is retried by `scheduleDeniedRetry`;
+   * a channel that names another Secret waits for a channel event. Any other
+   * failure keeps `needsRestart` set so the next cycle retries.
    */
   async restart(): Promise<void> {
     if (config.devMode) return
 
     console.log('[Main] Restarting with new channel configurations...')
 
-    // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
-    // bounded so a stuck job cannot block the restart (R1-M4).
-    await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
-
-    // Shutdown existing adapters
-    await this.shutdownAdapters()
-
-    // Reload channels
-    this.channels = this.watcher!.getChannels()
-
-    if (this.channels.length === 0) {
-      console.warn(`[Main] No CommunicationChannels found for hostRef "${config.hostRef}"`)
-    } else {
-      console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
-    }
-
-    // Reinitialize adapters
-    await this.initializeAdapters()
-
+    // Cleared before the view is read, so a CommunicationChannel event that
+    // lands during the awaits below schedules one more pass.
     this.needsRestart = false
-    console.log('[Main] Restart complete')
+    try {
+      const view = this.watcher!.getChannels()
+      const prepared = await this.prepareCredentials(view)
+      if (prepared.nothingResolvable && !this.runningChannelLeftOrChanged(view)) {
+        throw new NoReadableChannelCredentialsError(prepared.denied)
+      }
+
+      if (
+        !this.adapterSwapComplete ||
+        channelSetFingerprint(prepared.effective) !== channelSetFingerprint(this.channels)
+      ) {
+        // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
+        // bounded so a stuck job cannot block the restart (R1-M4).
+        await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
+
+        this.adapterSwapComplete = false
+        await this.shutdownAdapters()
+
+        this.channels = prepared.effective
+        if (this.channels.length === 0) {
+          console.warn(`[Main] No CommunicationChannels found for hostRef "${config.hostRef}"`)
+        } else {
+          console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
+        }
+
+        await this.initializeAdapters(prepared.resolved)
+        this.adapterSwapComplete = true
+      }
+
+      if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
+      console.log('[Main] Restart complete')
+    } catch (err) {
+      if (err instanceof NoReadableChannelCredentialsError) {
+        if (err.retryable) this.scheduleDeniedRetry()
+      } else this.needsRestart = true
+      throw err
+    }
   }
 
   private async startHandoffServer(): Promise<void> {
@@ -3901,22 +4174,23 @@ export class ChannelReader {
 
     await this.initialize()
 
+    let view: CommunicationChannelCRD[]
     if (config.devMode) {
       // Dev mode: load from env var (throws if not configured)
       console.log('[Main] Dev mode: reading channel config from CLERUM_CHANNEL env var')
-      this.channels = this.loadDevChannels()
+      view = this.loadDevChannels()
     } else {
       // Production mode: watch Kubernetes CRDs
       console.log(`[Main] Production mode: watching K8s namespace "${config.namespace || 'all'}"`)
-      this.channels = await this.watcher!.listChannels()
+      view = await this.watcher!.listChannels()
 
-      if (this.channels.length === 0) {
+      if (view.length === 0) {
         console.warn(
           `[Main] No CommunicationChannel CRDs found for hostRef "${config.hostRef}" in namespace "${config.namespace || 'all'}". ` +
             `Channel-reader will idle and pick up channels as they appear via the CRD watcher.`
         )
       } else {
-        console.log(`[Main] Found ${this.channels.length} CommunicationChannel(s)`)
+        console.log(`[Main] Found ${view.length} CommunicationChannel(s)`)
       }
 
       // Start watching for changes
@@ -3927,13 +4201,22 @@ export class ChannelReader {
     this.running = true
     this.lastChannelResyncAt = Date.now()
 
-    await this.initializeAdapters()
+    // A channel whose credentials are denied is left out; a 403 is retried later.
+    // When no credentialed channel can be read, or a Secret read fails for
+    // another reason, start fails and the process exits.
+    const prepared = await this.prepareCredentials(view)
+    if (prepared.nothingResolvable) {
+      throw new NoReadableChannelCredentialsError(prepared.denied)
+    }
+    this.channels = prepared.effective
+    await this.initializeAdapters(prepared.resolved)
+    if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 
     // Polling loop
     while (this.running) {
-      // Check if we need to restart due to CRD changes (production mode only)
-      if (!config.devMode && this.needsRestart) {
+      // Check if we need to restart due to CRD changes or a due retry (production mode only)
+      if (!config.devMode && this.needsRestart && Date.now() >= this.restartNotBefore) {
         try {
           await this.restart()
         } catch (err) {

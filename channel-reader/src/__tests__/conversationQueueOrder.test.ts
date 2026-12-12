@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
-import type { Message } from '../types'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -73,11 +78,26 @@ describe('per-conversation FIFO queue', () => {
       if (forwarded.length === 1) await firstReleased
       return completedResponse
     })
+    // The hand-offs name slack-a; a hand-off is accepted only for a channel
+    // with an adapter of its own, so slack-a is bound to a stub adapter.
+    const slackCc = adapterTestChannel('slack', 'slack-a', {
+      spec: { slackSettings: { workspaceId: 'T0FIXTURE' } },
+    })
+    const slackAdapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => undefined),
+      editMessage: vi.fn(async () => undefined),
+    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([[channelAdapterKey('slack', slackCc), slackAdapter]]),
+      channels: [slackCc],
     })
+    await reader.initializeAdapters(channelCredentials([slackCc]))
 
     // Every hand-off returns once queued; the first runs and blocks in mcp-host,
     // so the next two wait behind it on the same conversation key.

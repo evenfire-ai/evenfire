@@ -869,6 +869,14 @@ minikube-t2-hcc-networkpolicy-lifecycle: ## Run canonical T2 with the HCC Networ
 	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-hcc-networkpolicy-lifecycle.sh' \
 		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
 
+# Per-Host channel-reader RBAC isolation on a fresh profile: each reader
+# ServiceAccount reads only its own Host's Secrets, and the CommunicationChannel
+# SecretResolved condition follows a Secret delete and restore.
+.PHONY: minikube-t2-channel-reader-rbac
+minikube-t2-channel-reader-rbac: ## Run canonical T2 with the per-Host channel-reader RBAC isolation health gate
+	@T2_HEALTHCHECK_COMMAND='bash scripts/e2e/e2e-channel-reader-rbac-isolation.sh' \
+		T2_HEALTHCHECK_TIMEOUT_SECONDS=900 T2_HEALTHCHECK_KILL_GRACE_SECONDS=300 $(MAKE) minikube-t2
+
 .PHONY: minikube-t2-hcc-watch-recovery
 minikube-t2-hcc-watch-recovery: ## Certify PR A recovery omission, runtime repair and API-gate recovery in owned Minikube
 	@bash scripts/tests/test-hcc-watch-api-proxy.sh

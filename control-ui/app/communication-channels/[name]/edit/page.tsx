@@ -11,6 +11,7 @@ import { CommunicationChannelConversationsTable } from '@components/Communicatio
 import type { CommunicationChannelConversation } from '@components/CommunicationChannelConversations/types'
 import { CommunicationChannelIdentity } from '@components/CommunicationChannelIdentity'
 import { CommunicationChannelProviderSetup } from '@components/CommunicationChannelProviderSetup'
+import { CommunicationChannelCredentialsBadge } from '@components/CommunicationChannelsTable'
 import { useConfirmDialog } from '@components/ConfirmDialog'
 import { CreateFlowPanel } from '@components/CreateFlowPanel'
 import { CreatePageHeader } from '@components/CreatePageHeader'
@@ -39,6 +40,7 @@ import {
 } from '@lib/communicationChannelEdit'
 import { type CommunicationChannelProvider } from '@lib/communicationChannelProviders'
 import {
+  type CommunicationChannelCondition,
   type CommunicationChannelItem,
   slackWebhookUrlForChannelName,
   teamsWebhookUrlForChannelName,
@@ -130,6 +132,16 @@ export default function EditCommunicationChannelPage() {
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState('')
   const [saveRefreshPending, setSaveRefreshPending] = useState(false)
+  // The channel's status conditions, kept apart from `item`: the status poll
+  // must never rebuild the draft, the step or the provider tab, which `load()`
+  // resets. `statusError` is set while the newest status read has failed.
+  const [statusConditions, setStatusConditions] = useState<
+    CommunicationChannelCondition[] | undefined
+  >(undefined)
+  const [statusError, setStatusError] = useState('')
+  // Counts the polls that brought a status, so a page load that answers after
+  // one of them does not replace it with an older status.
+  const statusPollsApplied = useRef(0)
 
   function backToChannels() {
     router.push(CONTROL_ROUTES.externalChannels.root)
@@ -168,6 +180,7 @@ export default function EditCommunicationChannelPage() {
     async function load() {
       setLoading(true)
       setLoadError('')
+      const pollsAppliedAtStart = statusPollsApplied.current
       try {
         const [channelResponse, hostsResponse] = await Promise.all([
           apiGet(`/api/v1/admin/communication-channels/${encodeURIComponent(name)}`).catch(
@@ -191,6 +204,10 @@ export default function EditCommunicationChannelPage() {
           ? hostsResponse
           : hostsResponse.items || hostsResponse.hosts || []
         setItem(nextItem)
+        if (pollsAppliedAtStart === statusPollsApplied.current) {
+          setStatusConditions(nextItem.status?.conditions)
+          setStatusError('')
+        }
         const nextDraft = createCommunicationChannelDraft(nextItem)
         setDraft(nextDraft)
         setSavedDraft(nextDraft)
@@ -214,6 +231,47 @@ export default function EditCommunicationChannelPage() {
       cancelled = true
     }
   }, [name, loadCredentialKeys])
+
+  // Every 10 s, re-read the channel for its status conditions only. The poll
+  // passes a signal: `apiGet` shares an in-flight read only between reads
+  // without one, so the read after a save never gets a poll's older answer.
+  // A tick that finds the previous poll still pending does nothing.
+  useEffect(() => {
+    if (!name) return
+    const controller = new AbortController()
+    let pending = false
+    async function pollStatus() {
+      if (pending) return
+      pending = true
+      try {
+        const response = await apiGet(
+          `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
+          {},
+          { signal: controller.signal }
+        )
+        if (controller.signal.aborted) return
+        const polled = extractChannel(response, name)
+        if (!polled) {
+          setStatusError(`Communication channel ${name} was not found.`)
+          return
+        }
+        statusPollsApplied.current += 1
+        setStatusConditions(polled.status?.conditions)
+        setStatusError('')
+      } catch (error) {
+        // A silent error is an expired session: the app is already redirecting.
+        if (controller.signal.aborted || isSilentApiError(error)) return
+        setStatusError(error instanceof Error ? error.message : 'The status request failed.')
+      } finally {
+        pending = false
+      }
+    }
+    const timer = setInterval(() => void pollStatus(), 10_000)
+    return () => {
+      clearInterval(timer)
+      controller.abort()
+    }
+  }, [name])
 
   const visibleChannelTypes = useMemo<ChannelType[]>(() => [activeTab], [activeTab])
   const validCredentialChannelTypes = useMemo<ChannelType[]>(() => {
@@ -557,6 +615,19 @@ export default function EditCommunicationChannelPage() {
               {hasSlackSpecConfig(draft) && draft.slackReplyOnlyWhenMentioned !== true ? (
                 <SlackReplyToAllWarning />
               ) : null}
+              <p className="cu-muted">
+                Credentials:{' '}
+                {statusError ? (
+                  <span
+                    className="cu-connector-badge cu-connector-badge--status-unknown"
+                    title={statusError}
+                  >
+                    Status unavailable
+                  </span>
+                ) : (
+                  <CommunicationChannelCredentialsBadge conditions={statusConditions} />
+                )}
+              </p>
               <CreateStepFlow
                 ariaLabel="Channel details steps"
                 currentStep={step}

@@ -6,6 +6,11 @@ import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
   Message,
@@ -341,6 +346,16 @@ type McpTask = {
   done?: boolean
 }
 
+/**
+ * The CommunicationChannels the model's messages name in their provider
+ * target: one per Telegram bot, plus the Slack and Teams channels. Email
+ * messages carry no provider target.
+ */
+const TELEGRAM_A_CHANNEL = adapterTestChannel('telegram', BOTS.A.channelName)
+const TELEGRAM_B_CHANNEL = adapterTestChannel('telegram', BOTS.B.channelName)
+const SLACK_A_CHANNEL = adapterTestChannel('slack', 'slack-a')
+const TEAMS_A_CHANNEL = adapterTestChannel('teams', 'teams-a')
+
 class Real {
   readonly reader: ChannelReader
   readonly rpc: NonNullable<ChannelReaderOptions['rpcClient']>
@@ -454,7 +469,17 @@ class Real {
     this.reader = new ChannelReader({
       rpcClient: this.rpc,
       notificationDeliveryClient: null,
-      adapters: new Map<string, ChannelAdapter>(Object.entries(this.adapters)),
+      adapters: new Map<string, ChannelAdapter>([
+        // Both Telegram bots' channels share one token, so they share the
+        // adapter of the first of them by name.
+        [channelAdapterKey('telegram', TELEGRAM_A_CHANNEL), this.adapters.telegram],
+        [channelAdapterKey('slack', SLACK_A_CHANNEL), this.adapters.slack],
+        [channelAdapterKey('teams', TEAMS_A_CHANNEL), this.adapters.teams],
+        // Email messages carry no provider target: they get the adapter stored
+        // under the medium key.
+        ['email', this.adapters.email],
+      ]),
+      channels: [TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL, SLACK_A_CHANNEL, TEAMS_A_CHANNEL],
     })
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
@@ -500,6 +525,16 @@ class Real {
         })
         return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
       })
+    )
+  }
+
+  /** Binds the channels to the injected adapters, as the production adapter pass does. */
+  async bindChannels(): Promise<void> {
+    await this.reader.initializeAdapters(
+      new Map([
+        ...channelCredentials([TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL], { sharedToken: true }),
+        ...channelCredentials([SLACK_A_CHANNEL, TEAMS_A_CHANNEL]),
+      ])
     )
   }
 
@@ -698,6 +733,32 @@ function countRuleTarget(model: Model, slot: string): Exclude<TypedTarget, 'notW
   const inSlot = model.entries.filter(e => e.slot === slot)
   if (inSlot.length > 1) return 'ambiguous'
   return inSlot[0]
+}
+/**
+ * What a typed command in `scope` decides, as a Telegram reply to `replied`'s
+ * status message or, with no `replied`, by the count rule in its slot.
+ */
+function replyTarget(
+  model: Model,
+  scope: string,
+  replied: Copy | undefined,
+  slotThread: string
+): TypedTarget {
+  const live = replied
+    ? model.entries.find(
+        e =>
+          e.scope === scope &&
+          model.tasks.some(t => t.id === e.taskId && t.copies.includes(replied))
+      )
+    : undefined
+  // A reply to a message of this bot that is not a live prompt decides
+  // nothing while an entry of this bot scope waits (R1).
+  return (
+    live ??
+    (replied && model.entries.some(e => e.scope === scope)
+      ? 'notWaitingPrompt'
+      : countRuleTarget(model, slotOf(scope, slotThread)))
+  )
 }
 function taskOf(model: Model, taskId: string): Task {
   const task = model.tasks.find(t => t.id === taskId)
@@ -1265,20 +1326,7 @@ class TypeTaughtCommand implements Cmd {
       where.topic = replied.update?.message_thread_id ?? where.topic
       where.slotThread = String(where.topic)
     }
-    const live = replied
-      ? model.entries.find(
-          e =>
-            e.scope === scope &&
-            model.tasks.some(t => t.id === e.taskId && t.copies.includes(replied))
-        )
-      : undefined
-    // A reply to a message of this bot that is not a live prompt decides
-    // nothing while an entry of this bot scope waits (R1).
-    const expected: TypedTarget =
-      live ??
-      (replied && model.entries.some(e => e.scope === scope)
-        ? 'notWaitingPrompt'
-        : countRuleTarget(model, slotOf(scope, where.slotThread)))
+    const expected = replyTarget(model, scope, replied, where.slotThread)
     const payload = typedCommand(
       this.kind,
       bot,
@@ -1296,11 +1344,139 @@ class TypeTaughtCommand implements Cmd {
       expected,
       true
     )
-    if (live) bump(model, 'replyToPromptDecisions')
+    // With a replied message, an entry target is the live entry of its task.
+    if (replied && typeof expected === 'object') bump(model, 'replyToPromptDecisions')
   }
 
   toString(): string {
     return `TypeTaught(${this.kind}, ${this.bot}, ${this.decision}, ${JSON.stringify(this.where)})`
+  }
+}
+
+/**
+ * ReplyToIdlePrompt (copy): the taught command as a Telegram reply to the status
+ * message of a copy whose task has no entry in the copy's scope, while another
+ * entry of that scope waits (R1). TypeTaught draws kind, bot and copy blind and
+ * reaches this state only a few times per test; this command selects it.
+ */
+class ReplyToIdlePromptCommand implements Cmd {
+  constructor(
+    readonly index: Pick,
+    readonly chain: Pick,
+    readonly decision: Decision
+  ) {}
+
+  private candidates(model: Model): Array<{ task: Task; copy: Copy }> {
+    return model.tasks.flatMap(task =>
+      isTelegram(task.kind)
+        ? task.copies
+            .filter(
+              copy =>
+                copy.statusId !== undefined &&
+                !botBlocked(model, copy.bot) &&
+                !model.entries.some(e => e.scope === copy.scope && e.taskId === task.id) &&
+                model.entries.some(e => e.scope === copy.scope)
+            )
+            .map(copy => ({ task, copy }))
+        : []
+    )
+  }
+
+  check(model: Readonly<Model>): boolean {
+    return this.candidates(model as Model).length > 0
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    const { task, copy } = pick(this.candidates(model), this.index)
+    // A reply stays in the replied-to message's topic.
+    const topic = task.kind === 'tg-forum' ? copy.update?.message_thread_id : undefined
+    const expected = replyTarget(model, copy.scope, copy, topic === undefined ? '' : String(topic))
+    if (expected !== 'notWaitingPrompt') {
+      throw new Error(`ReplyToIdlePrompt: the model predicts ${JSON.stringify(expected)}`)
+    }
+    const payload = typedCommand(
+      task.kind,
+      copy.bot,
+      this.decision,
+      {
+        topic,
+        asReply: true,
+        chain: pick([4242, 4343], this.chain),
+        replyToMessageId: copy.statusId,
+      },
+      'taught'
+    )
+    await runDecision(
+      model,
+      real,
+      task.kind,
+      payload,
+      copy.scope.split('@')[0],
+      this.decision,
+      expected,
+      true
+    )
+  }
+
+  toString(): string {
+    return `ReplyToIdlePrompt(#${this.index}, chain #${this.chain}, ${this.decision})`
+  }
+}
+
+/**
+ * TypeInSharedSlot (slot): the taught command, not as a reply, in a slot that
+ * holds several entries (R4-M1). TypeTaught reaches this state only by a blind
+ * draw; this command selects it.
+ */
+class TypeInSharedSlotCommand implements Cmd {
+  constructor(
+    readonly index: Pick,
+    readonly decision: Decision
+  ) {}
+
+  private candidates(model: Model): Array<{ slot: string; task: Task; copy: Copy }> {
+    return [...new Set(model.entries.map(e => e.slot))].flatMap(slot => {
+      const inSlot = model.entries.filter(e => e.slot === slot)
+      if (inSlot.length < 2) return []
+      const task = taskOf(model, inSlot[0].taskId)
+      const copy = task.copies.find(c => c.scope === inSlot[0].scope)
+      if (!copy) throw new Error(`model task ${task.id} has no copy in ${inSlot[0].scope}`)
+      return botBlocked(model, copy.bot) ? [] : [{ slot, task, copy }]
+    })
+  }
+
+  check(model: Readonly<Model>): boolean {
+    return this.candidates(model as Model).length > 0
+  }
+
+  async run(model: Model, real: Real): Promise<void> {
+    const { slot, task, copy } = pick(this.candidates(model), this.index)
+    const [scope, thread] = JSON.parse(slot) as [string, string]
+    const expected = replyTarget(model, scope, undefined, thread)
+    if (expected !== 'ambiguous') {
+      throw new Error(`TypeInSharedSlot: the model predicts ${JSON.stringify(expected)}`)
+    }
+    const payload = typedCommand(
+      task.kind,
+      copy.bot,
+      this.decision,
+      { topic: task.kind === 'tg-forum' ? Number(thread) : undefined, thread, asReply: false },
+      'taught'
+    )
+    await runDecision(
+      model,
+      real,
+      task.kind,
+      payload,
+      scope.split('@')[0],
+      this.decision,
+      expected,
+      true
+    )
+  }
+
+  toString(): string {
+    return `TypeInSharedSlot(#${this.index}, ${this.decision})`
   }
 }
 
@@ -1989,8 +2165,9 @@ const reuseTriggerArb = fc
  * A typed command, not a reply, in a Telegram chat without topics. Only there does
  * one slot hold entries of several sessions (one session per reply chain): a Teams
  * personal chat is one session (X8), a forum topic and a Slack thread are each their
- * own slot, and an email prompt retires the other entries of its slot. Weighting it
- * keeps the ambiguity notice reached in every run.
+ * own slot, and an email prompt retires the other entries of its slot. Its blind
+ * typed commands feed several witnesses. The ambiguity notice does not rest on them:
+ * TypeInSharedSlotCommand selects a slot that holds several entries.
  */
 const sharedSlotTypeTaughtArb = fc
   .tuple(
@@ -2065,6 +2242,10 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
                 .map(args => new TypeTaughtCommand(...args)),
               sharedSlotTypeTaughtArb,
               fc
+                .tuple(pickArb, pickArb, decisionArb)
+                .map(args => new ReplyToIdlePromptCommand(...args)),
+              fc.tuple(pickArb, decisionArb).map(args => new TypeInSharedSlotCommand(...args)),
+              fc
                 .tuple(
                   fc.constantFrom<'tg-group' | 'tg-supergroup' | 'tg-forum' | 'slack'>(
                     'tg-group',
@@ -2123,6 +2304,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
               io: { sends: 0, edits: 0 },
             }
             const real = new Real(s)
+            await real.bindChannels()
             // Each command runs to rest, so the store is checked after every one.
             const checked = [...commands].map(command => ({
               check: (m: Readonly<Model>) => command.check(m),

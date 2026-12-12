@@ -36,7 +36,17 @@ import { type TerminalEventData, createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
 import { TaskResultHttpError } from '../rpcClient'
 import { TASK_NO_LONGER_AVAILABLE_TEXT } from '../sendErrorText'
-import type { ChannelAdapter, Message, ProviderAttachmentDescriptorV1 } from '../types'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type {
+  ChannelAdapter,
+  CommunicationChannelCRD,
+  Message,
+  ProviderAttachmentDescriptorV1,
+} from '../types'
 
 const streams = vi.hoisted(() => ({
   onSuspendedByTask: new Map<string, (data: SuspendedEventData) => Promise<void> | void>(),
@@ -89,6 +99,36 @@ const TELEGRAM_CHATS = [
   { chatId: 'tg-A', userId: '111' },
   { chatId: 'tg-B', userId: '222' },
 ] as const
+
+/** The Slack CommunicationChannel PROVIDER_TARGET names. */
+const SLACK_CC = adapterTestChannel('slack', PROVIDER_TARGET.communicationChannelName, {
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  hostRef: PROVIDER_TARGET.hostRef,
+})
+/** The Telegram CommunicationChannel whose private chats pollCycle polls. */
+const TELEGRAM_CC: CommunicationChannelCRD = {
+  name: 'telegram-cc',
+  namespace: 'channels',
+  spec: {
+    hostRef: 'test-host',
+    telegram: TELEGRAM_CHATS.map(chat => ({
+      channelId: chat.chatId,
+      chatType: 'private' as const,
+      userIds: [chat.userId],
+    })),
+  },
+}
+
+/**
+ * Binds every channel the reader serves to its injected adapter, as the
+ * production adapter pass does.
+ */
+async function bindChannels(
+  reader: ChannelReader,
+  channels: CommunicationChannelCRD[]
+): Promise<void> {
+  await reader.initializeAdapters(channelCredentials(channels))
+}
 /** Keeps every run under the 10 min approval and dedupe TTLs swept by pollCycle. */
 const MAX_MODEL_CLOCK_MS = 8 * 60 * 1000
 const ACTIVE_POLL_INTERVAL_MS = 2_000
@@ -406,23 +446,13 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     rpcClient: rpc,
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>([
-      ['slack', slackAdapter],
+      [channelAdapterKey('slack', SLACK_CC), slackAdapter],
+      // pollCycle reads TELEGRAM_CC's bound adapter; the polled messages carry
+      // no provider target, so handleMessages reads the medium key.
+      [channelAdapterKey('telegram', TELEGRAM_CC), telegramAdapter],
       ['telegram', telegramAdapter],
     ]),
-    channels: [
-      {
-        name: 'telegram-cc',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'test-host',
-          telegram: TELEGRAM_CHATS.map(chat => ({
-            channelId: chat.chatId,
-            chatType: 'private' as const,
-            userIds: [chat.userId],
-          })),
-        },
-      },
-    ],
+    channels: [TELEGRAM_CC, SLACK_CC],
   } as ChannelReaderOptions)
   streams.onCreated = taskId => {
     world.closuresPerTask.set(taskId, (world.closuresPerTask.get(taskId) ?? 0) + 1)
@@ -982,6 +1012,7 @@ describe('channel-reader inbound state model (X302, X305)', () => {
         async (s, params, cmds) => {
           streams.onSuspendedByTask.clear()
           const world = buildWorld(s, params)
+          await bindChannels(world.reader, [TELEGRAM_CC, SLACK_CC])
           currentWorld = world
           const model: Model = {
             params,
@@ -1275,8 +1306,10 @@ function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
   w.reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map<string, ChannelAdapter>([['slack', slackAdapter]]),
-    channels: [],
+    adapters: new Map<string, ChannelAdapter>([
+      [channelAdapterKey('slack', SLACK_CC), slackAdapter],
+    ]),
+    channels: [SLACK_CC],
   } as unknown as ChannelReaderOptions)
   return w
 }
@@ -1710,6 +1743,7 @@ describe('channel-reader final outcomes model (D22-T8: X715, X716, X717)', () =>
         async (s, answers, cmds) => {
           run += 1
           const world = buildD22World(s, answers)
+          await bindChannels(world.reader, [SLACK_CC])
           currentWorld = world
           try {
             await startD22Task(world, run)
@@ -1904,23 +1938,13 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     rpcClient: rpc,
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>([
-      ['slack', w.slackAdapter],
+      [channelAdapterKey('slack', SLACK_CC), w.slackAdapter],
+      // pollCycle reads TELEGRAM_CC's bound adapter; the polled messages carry
+      // no provider target, so handleMessages reads the medium key.
+      [channelAdapterKey('telegram', TELEGRAM_CC), w.telegramAdapter],
       ['telegram', w.telegramAdapter],
     ]),
-    channels: [
-      {
-        name: 'telegram-cc',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'test-host',
-          telegram: TELEGRAM_CHATS.map(chat => ({
-            channelId: chat.chatId,
-            chatType: 'private' as const,
-            userIds: [chat.userId],
-          })),
-        },
-      },
-    ],
+    channels: [TELEGRAM_CC, SLACK_CC],
   } as ChannelReaderOptions)
   return w
 }
@@ -2199,6 +2223,7 @@ describe('channel-reader queue saturation notice model (Q-T8: X723)', () => {
             config.perConversationQueueMaxDepth = bounds.depth
             config.conversationQueueMaxTotal = bounds.total
             const world = buildQsWorld(s)
+            await bindChannels(world.reader, [TELEGRAM_CC, SLACK_CC])
             currentWorld = world
             const model: QsModel = {
               depth: bounds.depth,

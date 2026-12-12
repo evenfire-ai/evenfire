@@ -280,8 +280,8 @@ describe('ChannelReader poll loop — periodic CommunicationChannel resync', () 
     // AFTER initialize() sets it to Date.now() — this happens synchronously
     // before the poll loop starts.
     const orig = (reader as any).initializeAdapters.bind(reader)
-    vi.spyOn(reader as any, 'initializeAdapters').mockImplementation(async () => {
-      await orig()
+    vi.spyOn(reader as any, 'initializeAdapters').mockImplementation(async (...args: unknown[]) => {
+      await orig(...args)
       // Backdate so the poll loop check fires on the very first iteration
       ;(reader as any).lastChannelResyncAt = Date.now() - CHANNEL_RESYNC_INTERVAL_MS - 1
     })

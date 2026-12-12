@@ -1,5 +1,25 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { ResolvedCredentials } from '../src/credentials'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
+
+/**
+ * Resolved credentials for `channels` through the reader's own credentials
+ * resolver, as the production adapter pass resolves them before it calls
+ * `initializeAdapters`.
+ */
+async function resolveThroughReader(
+  reader: unknown,
+  channels: CommunicationChannelCRD[]
+): Promise<Map<string, ResolvedCredentials>> {
+  const prepared = await (
+    reader as {
+      prepareCredentials: (
+        view: CommunicationChannelCRD[]
+      ) => Promise<{ resolved: Map<string, ResolvedCredentials> }>
+    }
+  ).prepareCredentials(channels)
+  return prepared.resolved
+}
 
 /**
  * Tests for the channel validation and config parsing utilities in main.ts.
@@ -300,7 +320,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'sec-z' },
+        credentialsSecretRef: { name: 'cc-cc-zebra-credentials' },
         telegram: [{ channelId: '0', userIds: ['0'] }],
       },
     }
@@ -309,7 +329,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'sec-a' },
+        credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
         telegram: [{ channelId: '1', userIds: ['1'] }],
       },
     }
@@ -331,7 +351,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, [ccZ, ccA]))
 
     expect(appleConnect).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -398,7 +418,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-a' },
+          credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
           telegram: [{ channelId: 'apple-chat', chatType: 'private' }],
         },
       },
@@ -407,7 +427,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-z' },
+          credentialsSecretRef: { name: 'cc-cc-zebra-credentials' },
           telegram: [{ channelId: 'zebra-chat', chatType: 'private' }],
         },
       },
@@ -432,7 +452,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, channels))
     await reader.pollCycle()
 
     expect(appleFetch).toHaveBeenCalledWith(
@@ -486,7 +506,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-a' },
+          credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
           telegram: [{ channelId: 'apple-chat', chatType: 'private' }],
         },
       },
@@ -495,7 +515,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
         namespace: 'channels',
         spec: {
           hostRef: 'h',
-          credentialsSecretRef: { name: 'sec-z' },
+          credentialsSecretRef: { name: 'cc-cc-zebra-credentials' },
           telegram: [{ channelId: 'zebra-chat', chatType: 'private' }],
         },
       },
@@ -532,7 +552,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, channels))
     await reader.pollCycle()
 
     expect(zebraSend).toHaveBeenCalledWith('zebra-chat', 'cron complete', undefined, undefined)
@@ -578,11 +598,22 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       rpcClient: { healthCheck: vi.fn().mockResolvedValue(true) } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, [ccNoCreds]))
+    expect(resolver.resolve).toHaveBeenCalledTimes(1)
+    expect(resolver.resolve).toHaveBeenCalledWith(ccNoCreds)
     expect(telegramConnect).not.toHaveBeenCalled()
+
+    // Liveness witness: the same reader connects this adapter once cc-x has a token.
+    await reader.initializeAdapters(
+      new Map([['cc-x', { telegramBotToken: 'fixture-telegram-token' }]])
+    )
+    expect(telegramConnect).toHaveBeenCalledTimes(1)
+    expect(telegramConnect).toHaveBeenCalledWith(
+      expect.objectContaining({ telegramBotToken: 'fixture-telegram-token' })
+    )
   })
 
-  it('does NOT warn when multiple CCs reference the same Secret (same token)', async () => {
+  it('does NOT warn when the Secrets of multiple CCs hold the same token', async () => {
     const telegramConnect = vi.fn().mockResolvedValue(undefined)
     const adapters = new Map<string, ChannelAdapter>([
       [
@@ -602,7 +633,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'shared-secret' },
+        credentialsSecretRef: { name: 'cc-cc-apple-credentials' },
         telegram: [{ channelId: '0', userIds: ['0'] }],
       },
     }
@@ -611,12 +642,12 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       namespace: 'channels',
       spec: {
         hostRef: 'h',
-        credentialsSecretRef: { name: 'shared-secret' },
+        credentialsSecretRef: { name: 'cc-cc-banana-credentials' },
         telegram: [{ channelId: '1', userIds: ['1'] }],
       },
     }
 
-    // Both CCs resolve to the SAME token (because shared Secret).
+    // Each CC's own Secret holds the same token.
     const resolver = {
       resolve: vi.fn().mockResolvedValue({ telegramBotToken: 'shared-token' }),
     }
@@ -630,7 +661,7 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
       rpcClient: { healthCheck: vi.fn().mockResolvedValue(true) } as never,
     })
 
-    await reader.initializeAdapters()
+    await reader.initializeAdapters(await resolveThroughReader(reader, [ccA, ccB]))
 
     expect(telegramConnect).toHaveBeenCalledWith(
       expect.objectContaining({

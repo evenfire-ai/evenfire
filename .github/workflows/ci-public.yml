@@ -1526,6 +1526,9 @@ jobs:
       - name: Test HCC rollout readiness guards (executable, cluster-free)
         run: bash scripts/tests/test-hcc-rollout-readiness-guards.sh
 
+      - name: Test channel-reader RBAC isolation gate waits (stubbed kubectl, cluster-free)
+        run: bash scripts/tests/test-channel-reader-rbac-isolation-waits.sh
+
       - name: Test HCC netpol orphan-census guards (executable, cluster-free)
         run: bash scripts/tests/test-hcc-netpol-orphan-census-guards.sh
 
@@ -2002,8 +2005,9 @@ jobs:
       # Per-Host pods (`channel-reader-<host>`) created by HCC now own the
       # channel-reader role. Re-introducing the static Deployment would collide
       # with per-Host pods on Telegram's `getUpdates` long-poll (Telegram 409s
-      # the loser). ServiceAccount/ConfigMap/ClusterRole/ClusterRoleBinding named
-      # `clerum-channel-reader` ARE allowed — they're shared by per-Host pods.
+      # the loser). The ConfigMap `clerum-channel-reader-config` is allowed —
+      # per-Host pods share it. Each per-Host pod runs as its own ServiceAccount
+      # `channel-reader-<host>`, which HCC creates with a Role and RoleBinding.
       - name: No static clerum-channel-reader Deployment (issue #273)
         run: |
           python3 - <<'PY'

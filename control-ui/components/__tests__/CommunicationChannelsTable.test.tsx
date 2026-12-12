@@ -1,12 +1,34 @@
 import React from 'react'
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { parse } from 'yaml'
-import type { CommunicationChannelItem } from '../../lib/communicationChannels'
+import * as api from '../../lib/api'
+import type {
+  CommunicationChannelCondition,
+  CommunicationChannelItem,
+} from '../../lib/communicationChannels'
+import { CommunicationChannelsContent } from '../CommunicationChannelsContent'
 import { CommunicationChannelsTable } from '../CommunicationChannelsTable'
 import { ToastProvider } from '../Toast'
+
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn() }),
+}))
+
+vi.mock('@components/AuthGate', () => ({
+  AuthGate: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('@components/DashboardLayout', () => ({
+  DashboardLayout: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('../../lib/api', async () => {
+  const actual = await vi.importActual<typeof import('../../lib/api')>('../../lib/api')
+  return { ...actual, apiGet: vi.fn() }
+})
 
 afterEach(() => {
   cleanup()
@@ -78,7 +100,7 @@ describe('CommunicationChannelsTable', () => {
 
     expect(screen.getByRole('cell', { name: 'multi-provider-channel' })).toBeInTheDocument()
     expect(screen.getByRole('cell', { name: 'agent-a' })).toBeInTheDocument()
-    expect(screen.getAllByRole('columnheader')).toHaveLength(3)
+    expect(screen.getAllByRole('columnheader')).toHaveLength(4)
     for (const removedHeading of ['Type', 'Telegram', 'Slack', 'Teams']) {
       expect(screen.queryByRole('columnheader', { name: removedHeading })).not.toBeInTheDocument()
     }
@@ -480,7 +502,7 @@ describe('Slack reply-to-all banner', () => {
       })
     ).toHaveAttribute('href', RUNBOOK_URL)
     expect(document.querySelectorAll('.cu-banner--warning')).toHaveLength(1)
-    expect(screen.getAllByRole('columnheader')).toHaveLength(3)
+    expect(screen.getAllByRole('columnheader')).toHaveLength(4)
 
     // A search narrows the table, not the banner.
     fireEvent.change(screen.getByRole('searchbox', { name: 'Search communication channels' }), {
@@ -521,5 +543,352 @@ describe('Slack reply-to-all banner', () => {
 
     expect(screen.getByRole('cell', { name: 'slack-c' })).toBeVisible()
     expect(screen.queryByText(REPLY_TO_ALL_WARNING)).not.toBeInTheDocument()
+  })
+})
+
+type JsonPatchOperation =
+  | { op: 'test'; path: string; value: unknown }
+  | { op: 'add'; path: string; value: unknown }
+
+/**
+ * Applies a JSON Patch the way the API server applies host-context-controller's
+ * status write: `test` compares, and `add` needs the parent of its path to exist.
+ */
+function applyJsonPatch<T extends object>(resource: T, patch: JsonPatchOperation[]): T {
+  const next = structuredClone(resource) as Record<string, unknown>
+  for (const operation of patch) {
+    const segments = operation.path.split('/').slice(1)
+    const key = segments.pop()!
+    let parent: Record<string, unknown> = next
+    for (const segment of segments) {
+      const child = parent[segment]
+      if (!child || typeof child !== 'object') {
+        throw new Error(`JSON Patch ${operation.op} ${operation.path}: the parent does not exist`)
+      }
+      parent = child as Record<string, unknown>
+    }
+    if (operation.op === 'test') {
+      if (parent[key] !== operation.value) {
+        throw new Error(`JSON Patch test ${operation.path} failed`)
+      }
+    } else {
+      parent[key] = operation.value
+    }
+  }
+  return next as T
+}
+
+type ChannelResource = CommunicationChannelItem & {
+  metadata: { name: string; namespace: string; resourceVersion: string }
+}
+
+/**
+ * A channel that names its own Secret, `cc-<name>-credentials`: the only name
+ * for which host-context-controller writes SecretFound or SecretNotFound.
+ */
+function channelResource(name: string): ChannelResource {
+  return {
+    metadata: { name, namespace: 'channels', resourceVersion: '41' },
+    spec: {
+      hostRef: 'agent-a',
+      credentialsSecretRef: { name: `cc-${name}-credentials` },
+      telegramSettings: { botHandle: '@ops_bot' },
+    },
+  }
+}
+
+/** A channel that names no Secret: host-context-controller writes NoSecretRef for it. */
+function channelWithoutSecretRef(name: string): ChannelResource {
+  const resource = channelResource(name)
+  delete resource.spec.credentialsSecretRef
+  return resource
+}
+
+/** A channel that names another Secret: the only one that gets ReaderAccessNotGranted. */
+function channelWithForeignSecretRef(name: string): ChannelResource {
+  const resource = channelResource(name)
+  resource.spec.credentialsSecretRef = { name: 'shared-bot-credentials' }
+  return resource
+}
+
+/** The first status write on a channel that has no status object yet. */
+function withFirstStatusWrite(
+  resource: ChannelResource,
+  conditions: CommunicationChannelCondition[]
+): ChannelResource {
+  return applyJsonPatch(resource, [
+    { op: 'test', path: '/metadata/resourceVersion', value: resource.metadata.resourceVersion },
+    { op: 'add', path: '/status', value: { conditions } },
+  ])
+}
+
+function secretResolved(
+  status: 'True' | 'False',
+  reason: string,
+  message: string
+): CommunicationChannelCondition {
+  return {
+    type: 'SecretResolved',
+    status,
+    reason,
+    message,
+    lastTransitionTime: '2026-12-07T10:00:00Z',
+  }
+}
+
+const CREDENTIAL_STATES = [
+  {
+    resource: channelResource('missing-secret'),
+    condition: secretResolved(
+      'False',
+      'SecretNotFound',
+      'Secret "channels/cc-missing-secret-credentials" was not found for Host "agent-a".'
+    ),
+    label: 'Missing Secret',
+    tone: 'error',
+  },
+  {
+    resource: channelWithForeignSecretRef('access-denied'),
+    condition: secretResolved(
+      'False',
+      'ReaderAccessNotGranted',
+      'Secret "channels/shared-bot-credentials" is not this channel\'s credentials Secret ("channels/cc-access-denied-credentials"). HCC grants the channel reader of Host "agent-a" access to a channel\'s own credentials Secret only, so this reference grants none.'
+    ),
+    label: 'Reader access failed',
+    tone: 'error',
+  },
+  {
+    resource: channelResource('secret-found'),
+    condition: secretResolved(
+      'True',
+      'SecretFound',
+      'Secret "channels/cc-secret-found-credentials" is available to the channel reader of Host "agent-a".'
+    ),
+    label: 'Credentials ready',
+    tone: 'ready',
+  },
+  {
+    resource: channelWithoutSecretRef('no-secret-ref'),
+    condition: secretResolved(
+      'True',
+      'NoSecretRef',
+      'No credentials Secret is referenced; the channel reader of Host "agent-a" needs none.'
+    ),
+    label: 'No credentials Secret',
+    tone: 'unknown',
+  },
+] as const
+
+function credentialsCell(channel: string): HTMLElement {
+  const row = screen.getByText(channel).closest('tr')!
+  const header = screen.getByRole('columnheader', { name: 'Credentials' }) as HTMLTableCellElement
+  return row.cells[header.cellIndex]
+}
+
+describe('credentials badge', () => {
+  it('shows each reader-credentials state with its label, tone and condition message', () => {
+    renderTable({
+      items: [
+        ...CREDENTIAL_STATES.map(state => withFirstStatusWrite(state.resource, [state.condition])),
+        channelResource('never-reconciled'),
+      ],
+    })
+
+    expect(screen.getByRole('columnheader', { name: 'Credentials' })).toBeInTheDocument()
+    for (const state of CREDENTIAL_STATES) {
+      const badge = within(credentialsCell(state.resource.metadata.name)).getByText(state.label)
+      expect(badge).toHaveAttribute('title', state.condition.message)
+      expect(badge).toHaveClass(`cu-connector-badge--status-${state.tone}`)
+    }
+    const unknown = within(credentialsCell('never-reconciled')).getByText('Unknown')
+    expect(unknown).toHaveClass('cu-connector-badge--status-unknown')
+    expect(unknown).not.toHaveAttribute('title')
+  })
+
+  it('reads the first SecretResolved condition and shows Unknown for a state it does not name', () => {
+    renderTable({
+      items: [
+        withFirstStatusWrite(channelResource('other-type-first'), [
+          {
+            type: 'Ready',
+            status: 'False',
+            reason: 'SecretNotFound',
+            message: 'another condition type',
+            lastTransitionTime: '2026-12-07T10:00:00Z',
+          },
+          CREDENTIAL_STATES[2].condition,
+        ]),
+        withFirstStatusWrite(channelResource('no-secret-resolved'), [
+          {
+            type: 'Ready',
+            status: 'True',
+            reason: 'Available',
+            message: 'another condition type',
+            lastTransitionTime: '2026-12-07T10:00:00Z',
+          },
+        ]),
+        withFirstStatusWrite(channelResource('unnamed-reason'), [
+          secretResolved('True', 'SomethingElse', 'A reason the badge does not name.'),
+        ]),
+        withFirstStatusWrite(channelResource('unknown-status'), [
+          {
+            ...secretResolved('False', 'SecretNotFound', 'Status Unknown.'),
+            status: 'Unknown',
+          },
+        ]),
+      ],
+    })
+
+    expect(within(credentialsCell('other-type-first')).getByText('Credentials ready')).toBeVisible()
+    expect(within(credentialsCell('no-secret-resolved')).getByText('Unknown')).not.toHaveAttribute(
+      'title'
+    )
+    expect(within(credentialsCell('unnamed-reason')).getByText('Unknown')).toHaveAttribute(
+      'title',
+      'A reason the badge does not name.'
+    )
+    expect(within(credentialsCell('unknown-status')).getByText('Unknown')).toHaveAttribute(
+      'title',
+      'Status Unknown.'
+    )
+  })
+})
+
+type PendingListRead = {
+  resolve: (value: { items: CommunicationChannelItem[] }) => void
+  reject: (error: Error) => void
+}
+
+describe('communication channels list status poll', () => {
+  const LIST_PATH = '/api/v1/admin/communication-channels'
+  const POLL_INTERVAL_MS = 10_000
+
+  /** Drains chained microtasks without real timers. */
+  async function flush(ticks = 6) {
+    for (let i = 0; i < ticks; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await act(async () => {
+        await Promise.resolve()
+      })
+    }
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('polls every 10 s and updates the badge without the loading state', async () => {
+    const found = withFirstStatusWrite(channelResource('telegram-alerts'), [
+      CREDENTIAL_STATES[2].condition,
+    ])
+    // A later write finds the status object and replaces the conditions.
+    const missing = applyJsonPatch(
+      { ...found, metadata: { ...found.metadata, resourceVersion: '42' } },
+      [
+        { op: 'test', path: '/metadata/resourceVersion', value: '42' },
+        { op: 'add', path: '/status/conditions', value: [CREDENTIAL_STATES[0].condition] },
+      ]
+    )
+    let resolvePoll: (value: { items: CommunicationChannelItem[] }) => void = () => {}
+    vi.mocked(api.apiGet)
+      .mockResolvedValueOnce({ items: [found] })
+      .mockImplementationOnce(
+        () =>
+          new Promise(resolve => {
+            resolvePoll = resolve
+          })
+      )
+      .mockResolvedValue({ items: [missing] })
+
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="telegram" />
+      </ToastProvider>
+    )
+    await flush()
+
+    expect(api.apiGet).toHaveBeenCalledTimes(1)
+    expect(within(credentialsCell('telegram-alerts')).getByText('Credentials ready')).toBeVisible()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    })
+
+    // One list read per tick. While it is in flight the reload button stays
+    // as it was and no loading row replaces the table.
+    expect(api.apiGet).toHaveBeenCalledTimes(2)
+    expect(api.apiGet).toHaveBeenLastCalledWith(LIST_PATH, {}, { signal: expect.any(AbortSignal) })
+    expect(screen.getByRole('button', { name: 'Reload communication channels' })).toBeEnabled()
+    expect(screen.queryByText('Loading communication channels…')).not.toBeInTheDocument()
+    expect(within(credentialsCell('telegram-alerts')).getByText('Credentials ready')).toBeVisible()
+
+    resolvePoll({ items: [missing] })
+    await flush()
+
+    const badge = within(credentialsCell('telegram-alerts')).getByText('Missing Secret')
+    expect(badge).toHaveAttribute('title', CREDENTIAL_STATES[0].condition.message)
+    expect(screen.getByRole('button', { name: 'Reload communication channels' })).toBeEnabled()
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    })
+    expect(api.apiGet).toHaveBeenCalledTimes(3)
+  })
+
+  it.each([
+    {
+      outcome: 'resolves',
+      settle: (poll: PendingListRead) =>
+        poll.resolve({
+          items: [channelResource('deleted-channel'), channelResource('kept-channel')],
+        }),
+    },
+    {
+      outcome: 'fails',
+      settle: (poll: PendingListRead) => poll.reject(new Error('Service unavailable')),
+    },
+  ])('a poll that $outcome after a later reload changes nothing', async ({ settle }) => {
+    let poll!: PendingListRead
+    vi.mocked(api.apiGet)
+      .mockResolvedValueOnce({
+        items: [channelResource('deleted-channel'), channelResource('kept-channel')],
+      })
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            poll = { resolve, reject }
+          })
+      )
+      .mockResolvedValueOnce({ items: [channelResource('kept-channel')] })
+
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="telegram" />
+      </ToastProvider>
+    )
+    await flush()
+    expect(screen.getByText('deleted-channel')).toBeVisible()
+
+    // The poll is still in flight when the reload reads the list without the channel.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS)
+    })
+    expect(api.apiGet).toHaveBeenCalledTimes(2)
+    fireEvent.click(screen.getByRole('button', { name: 'Reload communication channels' }))
+    await flush()
+    expect(api.apiGet).toHaveBeenCalledTimes(3)
+    expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()
+
+    settle(poll)
+    await flush()
+
+    expect(api.apiGet).toHaveBeenCalledTimes(3)
+    expect(screen.getByText('kept-channel')).toBeVisible()
+    expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()
+    expect(screen.queryByText('Service unavailable')).not.toBeInTheDocument()
   })
 })

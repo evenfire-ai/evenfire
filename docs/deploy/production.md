@@ -357,6 +357,65 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
       template label, or the unlabelled pods by name). HCC retries on the next
       reconcile of the Host.
 
+  - Each Host's channel-reader now runs as its own ServiceAccount,
+    `channel-reader-<host>`, in the channels namespace. HCC creates and
+    deletes that ServiceAccount, and creates, updates and deletes a Role and
+    RoleBinding of the same name. The Role grants `list` and `watch` on CommunicationChannels and
+    `get` on only the own credentials Secret of each of the Host's
+    CommunicationChannels, `cc-<channel-name>-credentials` (`resourceNames`).
+    HCC also writes a `SecretResolved` condition to each
+    CommunicationChannel's status, which Control UI shows as the channel's
+    credentials state. With this release the channel-reader can no longer read
+    the credentials of a CommunicationChannel that names another Secret: find
+    and repair those first, see
+    [Per-Host channel-reader RBAC](releases-and-upgrades.md#per-host-channel-reader-rbac).
+    Before HCC rolls out, in this order:
+    1. Apply the CRDs, so the CommunicationChannel schema keeps `status`:
+
+       ```bash
+       kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/
+       ```
+
+    2. Apply the HCC channels Role (`host-context-controller-channels-runtime`
+       in `deploy/base/channels/rbac.yaml`). It gains `get`, `list`, `create`
+       and `delete` on `serviceaccounts`, `roles` and `rolebindings`, `update`
+       on `roles` and `rolebindings`, and `get` and `patch` on
+       `communicationchannels/status`. Run
+       `deploy/scripts/bootstrap-rbac.sh` as above. Check with:
+
+       ```bash
+       for r in serviceaccounts roles.rbac.authorization.k8s.io rolebindings.rbac.authorization.k8s.io; do
+         kubectl --context "$KCTX" auth can-i create "$r" -n channels \
+           --as=system:serviceaccount:control-plane:host-context-controller
+       done
+       kubectl --context "$KCTX" auth can-i patch communicationchannels.clerum.io \
+         --subresource=status -n channels \
+         --as=system:serviceaccount:control-plane:host-context-controller
+       ```
+
+    3. Roll out the channel-reader image of this release together with or
+       before the new HCC image. HCC creates the reader Deployments, so the
+       image is the `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` value on the HCC
+       Deployment; when it is unset, HCC uses the default built into its own
+       image. An older channel-reader stops every channel
+       of its Host when it is refused one CommunicationChannel's Secret; this
+       release's channel-reader leaves that channel out, logs it, and serves
+       the others.
+
+    If HCC rolls out before step 2, every reader ServiceAccount, Role and
+    RoleBinding call in the channels namespace answers 403 until the Role is
+    applied. The HCC log has the error and HCC records
+    `channel_reader_reconcile_failed`; no new reader Deployment is created,
+    none is scaled or rolled, and a credential rotation is logged but not
+    rolled out. Host deletes and the orphan sweep fail on the same 403 after
+    their other deletes ran, and HCC retries them. A missing Host Secret is
+    reported as a reconcile exception instead of `SecretNotFound`. Reader pods
+    that are already running keep the shared ServiceAccount and keep serving.
+    If the `communicationchannels/status` rule is missing, HCC logs each
+    refused status write and the reader result is unchanged. If the CRD is
+    still the previous one, the API server drops the status, so the Control
+    UI credentials badge stays `Unknown`.
+
   - HCC refuses to start unless
     `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL=signed-assertion-v1`.
     `deploy/base/control-plane/host-context-controller.yaml` sets it. An
@@ -386,6 +445,14 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   the Hosts are new, every Host answers 401 until HCC has replaced them all.
   Roll back by hand in this order: HCC, wait until the label check below
   lists nothing, then RPC Proxy, then control-api.
+  - If you already deleted the retired shared channel-reader RBAC objects,
+    re-apply them before you roll HCC back. **Retired shared channel-reader
+    RBAC** below says how, and which file not to apply whole.
+  - After HCC rolls back, ignore the `SecretResolved` condition on
+    CommunicationChannels. An earlier HCC does not write it, so the last value
+    stays: a channel can still read `SecretFound`, and Control UI can still show
+    **Credentials ready**, after its Secret is gone. HCC of this release
+    corrects the conditions when it runs again.
   - Roll HCC back to its previous Deployment revision, which restores image,
     env and labels together:
     `kubectl --context "$KCTX" -n control-plane rollout undo deployment/host-context-controller --to-revision=<n>`.
@@ -477,6 +544,47 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   with `CONTEXT_MAPPER_HOST_RPC_PROXY_EDGE_PROTOCOL=dedicated-header-v1` writes
   Host pods that require the Secret, and that RPC Proxy build uses the key
   only for V2 Host traffic (it starts without it).
+- **Retired shared channel-reader RBAC.** This release no longer ships the
+  five objects the channel-reader pods shared: ServiceAccount
+  `clerum-channel-reader`, Role and RoleBinding
+  `clerum-channel-reader-secrets` (namespace `channels`), and ClusterRole and
+  ClusterRoleBinding `clerum-channel-reader`. An overlay apply does not delete
+  them. The previous HCC writes `serviceAccountName: clerum-channel-reader`
+  into every reader Deployment, so keep the five objects until the rollback
+  window closes, then delete them, and only when this check passes:
+
+  ```bash
+  kubectl --context "$KCTX" -n channels get pods -l app=channel-reader \
+    -o custom-columns='POD:.metadata.name,HOST:.metadata.labels.clerum\.io/host,SA:.spec.serviceAccountName'
+  ```
+
+  It passes when every listed pod's `SA` is `channel-reader-<HOST>` for its
+  own `HOST`, and no pod runs as `clerum-channel-reader`. The check reads the
+  pods, not the Deployment templates: a template changes before its pods do,
+  and a pod of an old ReplicaSet that is still terminating stays in the list
+  until it is gone, so a stalled rollout fails the check. An empty list passes
+  only when no Host has channels. Then delete the five objects by name:
+
+  ```bash
+  kubectl --context "$KCTX" -n channels delete serviceaccount clerum-channel-reader
+  kubectl --context "$KCTX" -n channels delete rolebinding clerum-channel-reader-secrets
+  kubectl --context "$KCTX" -n channels delete role clerum-channel-reader-secrets
+  kubectl --context "$KCTX" delete clusterrolebinding clerum-channel-reader
+  kubectl --context "$KCTX" delete clusterrole clerum-channel-reader
+  ```
+
+  A rollback after the deletion first re-applies the five objects from the
+  previous release's `deploy/base` (`deploy/base/channels/channel-reader.yaml`,
+  `deploy/base/channels/rbac.yaml`, `deploy/base/cluster-wide/clusterroles.yaml`
+  and `deploy/base/cluster-wide/clusterrolebindings.yaml`, for example with
+  `deploy/scripts/bootstrap-rbac.sh` and `kubectl apply -f` run from a checkout
+  of that release), and only then rolls the previous HCC image. From
+  `channel-reader.yaml` apply only the ServiceAccount document: the file also
+  holds the ConfigMap `clerum-channel-reader-config`, and its base values would
+  replace the ones your overlay sets. Without the
+  ServiceAccount the API server refuses the pods the previous HCC creates, and
+  without the Roles a reader pod on that ServiceAccount cannot list
+  CommunicationChannels or read their Secrets.
 - **Key sync after every overlay apply.** From this release every Desktop →
   Host route depends on `CLERUM_AUTH_JWT_PUBLIC_KEY` in `mcp-host-config`;
   before it, only `POST /v1/runtime/compact` and session search did. An

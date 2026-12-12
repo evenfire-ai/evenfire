@@ -31,6 +31,7 @@ import {
   asCustomApi,
   asNetworkingApi,
   asRbacApi,
+  communicationChannelsForHost,
   createMockAppsApi,
   createMockCoreApi,
   createMockCustomApi,
@@ -192,6 +193,13 @@ function createReconciler(deps?: {
     customApi: asCustomApi(customApi),
     now: () => new Date('2026-07-03T00:00:00.000Z'),
     ...deps,
+    // The watcher answers the count and the per-Host list from one map.
+    ...(deps?.countCommunicationChannels
+      ? {
+          findCommunicationChannelsByHostRef: (hostName: string) =>
+            communicationChannelsForHost(hostName, deps.countCommunicationChannels!(hostName)),
+        }
+      : {}),
     // Lifecycle tests model a fully initialized watcher unless a case is
     // explicitly exercising the fail-closed cache-startup behavior.
     isCommunicationChannelCacheSynced: deps?.isCommunicationChannelCacheSynced ?? (() => true),

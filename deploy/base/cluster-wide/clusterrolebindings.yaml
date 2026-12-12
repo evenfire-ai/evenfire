@@ -1,22 +1,6 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: clerum-channel-reader
-  labels:
-    app.kubernetes.io/name: channel-reader
-    app.kubernetes.io/part-of: clerum
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: clerum-channel-reader
-subjects:
-- kind: ServiceAccount
-  name: clerum-channel-reader
-  namespace: channels
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
   name: control-api
 roleRef:
   apiGroup: rbac.authorization.k8s.io

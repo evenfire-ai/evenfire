@@ -109,23 +109,23 @@ Slack groups must supply either `userIds` + `workspaceId` or the legacy `userNam
 
 ### Kubernetes API Access
 
-The channel-reader needs cluster-wide `list` and `watch` on `communicationchannels.clerum.io` (via a ClusterRole — the CRD itself is namespaced, and `CLERUM_NAMESPACE=""` means watch all namespaces), plus `get` on Secrets in the `channels` namespace — at adapter init it reads `spec.credentialsSecretRef` through the Kubernetes API to resolve the bot tokens:
+Each per-Host reader runs under its own ServiceAccount `channel-reader-<host>` in the `channels` namespace. host-context-controller creates it together with a Role and a RoleBinding of the same name, and sets `CLERUM_NAMESPACE` to the pod's namespace. The Role grants `list` and `watch` on `communicationchannels.clerum.io` in the `channels` namespace, and `get` on the own credentials Secret, `cc-<channel-name>-credentials`, of each CommunicationChannel of the Host whose `spec.credentialsSecretRef` names it — the reader reads them through the Kubernetes API to resolve the bot tokens:
 
 ```yaml
-# ClusterRole
+# Role channel-reader-<host> in the `channels` namespace
 rules:
   - apiGroups: ['clerum.io']
     resources: ['communicationchannels']
     verbs: ['list', 'watch']
----
-# Role in the `channels` namespace
-rules:
   - apiGroups: ['']
     resources: ['secrets']
     verbs: ['get']
+    resourceNames: ['cc-<channel-name>-credentials'] # one per channel that names its own Secret
 ```
 
-Both are shipped in `deploy/base/cluster-wide/clusterroles.yaml` and `deploy/base/channels/rbac.yaml`.
+host-context-controller rewrites `resourceNames` when a CommunicationChannel of the Host is added or removed, or starts or stops naming its own Secret, and leaves the Secret rule out while no CommunicationChannel of the Host names its own Secret. A CommunicationChannel that names another Secret gets no grant for it. No ClusterRole and no shared reader ServiceAccount are involved.
+
+When a CommunicationChannel names a Secret that is not its own, the reader refuses it without reading the Secret, even if the Role grants that name because another CommunicationChannel of the Host owns it. When the API refuses the read of the own Secret with 403 (for example before the Role lists a newly referenced one), the read is refused too. In both cases the reader leaves that CommunicationChannel out of its channel set, logs `channel_credentials_denied` with the channel and the Secret name, and keeps serving the other channels. It retries a 403 refusal: first after one poll interval, then after a delay that doubles up to 60 seconds. A CommunicationChannel that names another Secret is not retried: it stays out, logged on each pass, until the CommunicationChannel changes. A CommunicationChannel change is applied on the next poll cycle and starts the delay over. A missing Secret (404) is not a refusal: the channel stays in the set without credentials. If every CommunicationChannel that names a Secret is refused at start, or a Secret read fails for any other reason, start fails and the process exits. The reader reads no Secret while none of its channels has an entry for Telegram, email, Slack or Teams, or settings that start the Telegram, Slack or Teams adapter without one, so it then starts whatever the channels name.
 
 ### Example CommunicationChannel CRD
 
@@ -139,7 +139,7 @@ spec:
   # In production mode, credentials are read ONLY from this Secret (in the
   # `channels` namespace). The CLERUM_*_TOKEN env vars are dev-mode only.
   credentialsSecretRef:
-    name: my-channels-credentials
+    name: cc-my-channels-credentials # must be cc-<metadata.name>-credentials
   telegram:
     - channelId: telegram1
       chatType: private
@@ -181,7 +181,7 @@ npm start
 
 ### Production Mode
 
-The CRD watcher tries `loadFromCluster()` first and falls back to `loadFromDefault()` (`src/k8sClient.ts`), so production mode can also run off-cluster against whatever `~/.kube` context is current — the ServiceAccount token is used only when the process runs as a pod. Credentials are resolved exclusively from the Secret named by `CommunicationChannel.spec.credentialsSecretRef.name` in the `channels` namespace; the `CLERUM_TELEGRAM_BOT_TOKEN` / `CLERUM_SLACK_BOT_TOKEN` / `CLERUM_EMAIL_USERNAME` / `CLERUM_EMAIL_PASSWORD` env vars are read by the dev-mode resolver only and are ignored in production. Running it locally therefore requires a kubeconfig whose user can read the CommunicationChannels and the credentials Secret.
+The CRD watcher tries `loadFromCluster()` first and falls back to `loadFromDefault()` (`src/k8sClient.ts`), so production mode can also run off-cluster against whatever `~/.kube` context is current — the ServiceAccount token is used only when the process runs as a pod. Credentials are resolved exclusively from the Secret named by `CommunicationChannel.spec.credentialsSecretRef.name` in the `channels` namespace, which must be the channel's own (`cc-<channel-name>-credentials`); the `CLERUM_TELEGRAM_BOT_TOKEN` / `CLERUM_SLACK_BOT_TOKEN` / `CLERUM_EMAIL_USERNAME` / `CLERUM_EMAIL_PASSWORD` env vars are read by the dev-mode resolver only and are ignored in production. Running it locally therefore requires a kubeconfig whose user can read the CommunicationChannels and the credentials Secret.
 
 ```bash
 # Uses the in-cluster ServiceAccount when run as a pod, otherwise the current kubeconfig context.
@@ -216,7 +216,7 @@ Production mode inside a container needs Kubernetes credentials: as a pod it pic
 
 ## Deploy to Kubernetes
 
-There is no standalone channel-reader Deployment to apply. The legacy static Deployment was retired in favor of **per-Host `channel-reader-<host>` Deployments created by host-context-controller** (HCC) from the `Host` CR. The only static pieces are the `clerum-channel-reader` ServiceAccount and the `clerum-channel-reader-config` ConfigMap, which the per-Host pods reference — both live in `deploy/base/channels/` in the `channels` namespace and ship with the platform deploy.
+There is no standalone channel-reader Deployment to apply. The legacy static Deployment was retired in favor of **per-Host `channel-reader-<host>` Deployments created by host-context-controller** (HCC) from the `Host` CR. HCC also creates each reader's ServiceAccount, Role and RoleBinding (see Kubernetes API Access above). The only static piece is the `clerum-channel-reader-config` ConfigMap, which the per-Host pods reference — it lives in `deploy/base/channels/` in the `channels` namespace and ships with the platform deploy.
 
 1. **Install CRDs** (if not already), from the repo root:
 
@@ -224,13 +224,13 @@ There is no standalone channel-reader Deployment to apply. The legacy static Dep
 helm install clerum-crds charts/clerum-crds
 ```
 
-2. **Deploy the platform** (namespaces, RBAC, ServiceAccount, ConfigMap, HCC), from the repo root:
+2. **Deploy the platform** (namespaces, RBAC, ConfigMap, HCC), from the repo root:
 
 ```bash
 kubectl apply -k deploy/overlays/minikube   # or your own overlay
 ```
 
-3. **Create the credentials Secret** in the `channels` namespace, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
+3. **Create the credentials Secret** in the `channels` namespace, named `cc-<channel-name>-credentials`, holding the keys channel-reader reads (`telegram-bot-token`, `slack-bot-token`, `teams-app-password`, `email-username`, `email-password`), then reference it from the CommunicationChannel via `spec.credentialsSecretRef.name`.
 
 4. **Create a CommunicationChannel** with a `hostRef` matching an existing `Host` (see the example above). HCC reconciles the per-Host channel-reader Deployment; the reader picks up the CRD and restarts on change.
 
@@ -276,4 +276,4 @@ channel-reader/
 └── tsconfig.json
 ```
 
-Kubernetes manifests are not vendored here — the static ServiceAccount/ConfigMap and RBAC live in `deploy/base/channels/`, and the per-Host Deployment is generated by host-context-controller.
+Kubernetes manifests are not vendored here — the static ConfigMap lives in `deploy/base/channels/`, and the per-Host Deployment, ServiceAccount, Role and RoleBinding are generated by host-context-controller.

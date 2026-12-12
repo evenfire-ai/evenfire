@@ -447,6 +447,7 @@ Read the notes for every release you skip over, not only the target release.
 | [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                                                                                                        |
 | [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                                                                                                      |
 | [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| [Per-Host channel-reader RBAC](#per-host-channel-reader-rbac)                      | Every cluster. Apply the CRDs and the HCC channels Role, and roll the channel-reader image, before you roll the new host-context-controller image. Managed tenants update MCC's HCC channels Role.                                                                                                                                                                                                                                                                                                                                                 |
 | [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                                                                                             |
 | [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -659,6 +660,88 @@ readiness budget is published at HCC's next re-read of the Deployment (every
 60 s) instead of within seconds. Control UI can still report a false failure
 for a credential rotation that converges between 120 s and 180 s when that
 correction arrives after 180 s.
+
+### Per-Host channel-reader RBAC
+
+host-context-controller (HCC) now gives each Host's channel-reader its own
+ServiceAccount, Role and RoleBinding, all named `channel-reader-<host>`, in the
+channels namespace. The Role grants `list` and `watch` on CommunicationChannels
+and `get` on only the own credentials Secret of each of the Host's
+CommunicationChannels, `cc-<channel-name>-credentials`. HCC also writes a
+`SecretResolved` condition to each CommunicationChannel's status, which Control
+UI shows as the channel's credentials state.
+
+A CommunicationChannel whose `spec.credentialsSecretRef` names another Secret,
+for example one that several channels share, gets no grant for it. Its condition
+is `False` with reason `ReaderAccessNotGranted`. The channel-reader of this
+release also refuses such a channel itself, without reading the Secret, so the
+refusal starts when the reader image rolls, even before the new HCC image. Once
+any channel of the Host has a provider entry or provider settings, the Host's
+reader reads the credentials of all of them: it leaves the refused channel out,
+and it does not start when every channel that names a Secret is refused. control-api answers 400 when you save the channel with
+that reference and 409 when you change its credentials.
+Channels created in Control UI already use their own Secret. List the others
+before you upgrade, in every namespace of the cluster: managed tenants keep their
+channels in `channels-<slug>`. No output and no error means there is nothing to
+repair in the cluster that `KCTX` names:
+
+```bash
+KCTX='<kubectl context of the cluster you upgrade>'
+kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -o json \
+  | jq -r '.items[]
+      | select(.spec.credentialsSecretRef != null
+          and .spec.credentialsSecretRef.name != "cc-\(.metadata.name)-credentials")
+      | "\(.metadata.namespace)/\(.metadata.name) -> \(.spec.credentialsSecretRef.name)"'
+```
+
+Until you repair a refused channel, a cron result for one of its conversations
+goes out through the adapter of another channel of the Host that lists the same
+conversation. When none does, it goes out through the Host's first adapter of
+the same medium, when the Host has one. Another channel's bot can then post it, or fail to post it and hold back
+the results after it.
+
+To repair one, see
+[Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).
+
+Before you roll the new HCC image:
+
+1. Apply the CRDs
+   (`kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/`). The
+   CommunicationChannel CRD now declares `status.conditions`.
+2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
+   gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
+   `rolebindings`, `update` on `roles` and `rolebindings`, and `get` and `patch` on
+   `communicationchannels/status`. If your CD identity may not patch Roles,
+   re-run `deploy/scripts/bootstrap-rbac.sh`, or the RBAC sync step of your
+   deployment pipeline.
+3. Roll out the channel-reader image of this release together with or before
+   the new HCC image: it is the `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` value on
+   the HCC Deployment. When it is unset, HCC uses the default built into its
+   own image.
+
+Managed (MCC) tenants run HCC with a channels namespace `channels-<slug>`, whose
+HCC channels Role comes from MCC, not from `deploy/base`. Update that Role with
+the same rules, including the `communicationchannels/status` grant, and install
+the updated CommunicationChannel CRD in that cluster before the new HCC image
+reaches the tenant.
+
+If the image rolls first, every reader ServiceAccount, Role and RoleBinding call
+answers 403 until the Role is applied: reader reconciles fail (error in the HCC
+log, controller error `channel_reader_reconcile_failed`),
+no reader Deployment is created, scaled or rolled, credential rotations are
+logged and not rolled out, Host deletes and orphan sweeps fail on the reader
+RBAC 403 after their other deletes ran, and a missing Host Secret is reported as
+a reconcile exception. Running reader pods keep the shared ServiceAccount and
+keep serving. Without the `communicationchannels/status` grant HCC logs each
+refused status write; with the previous CRD the API server drops the status and
+the credentials badge stays `Unknown`.
+
+The five shared objects (ServiceAccount `clerum-channel-reader`, Role and
+RoleBinding `clerum-channel-reader-secrets`, ClusterRole and ClusterRoleBinding
+`clerum-channel-reader`) are no longer in `deploy/base`, and an overlay apply
+does not delete them. Delete them only after the rollback window closes and the
+pod check in [Running evenfire on your own cluster](production.md) passes; a
+rollback after the deletion re-applies them first.
 
 ### HCC McpServer verdict changes
 

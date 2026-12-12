@@ -19,8 +19,22 @@ export type CommunicationChannelGroup = {
   title?: string
 }
 
+/** One entry of `status.conditions`, as host-context-controller writes it. */
+export type CommunicationChannelCondition = {
+  type: string
+  status: 'True' | 'False' | 'Unknown'
+  reason?: string
+  message?: string
+  lastTransitionTime?: string
+}
+
+export type CommunicationChannelStatus = {
+  conditions?: CommunicationChannelCondition[]
+}
+
 export type CommunicationChannelItem = {
   metadata?: { annotations?: Record<string, string>; name?: string; namespace?: string }
+  status?: CommunicationChannelStatus
   spec?: {
     access?: {
       users?: string[]
@@ -49,6 +63,46 @@ export type CommunicationChannelItem = {
       replyOnlyWhenMentioned?: boolean
     }
   }
+}
+
+/** Badge tones; each one names a `cu-connector-badge--status-*` class. */
+export type CommunicationChannelCredentialsTone = 'ready' | 'error' | 'unknown'
+
+export type CommunicationChannelCredentialsBadge = {
+  label: string
+  tone: CommunicationChannelCredentialsTone
+  title?: string
+}
+
+/**
+ * What the reader's credentials look like for one channel, read from the first
+ * `SecretResolved` condition host-context-controller stored on it. The title is
+ * the condition's own message. `False` shows `Missing Secret` for reason
+ * `SecretNotFound` and `Reader access failed` for any other reason (the
+ * controller writes only `ReaderAccessNotGranted` there). `True` shows
+ * `Credentials ready` for `SecretFound` and `No credentials Secret` for
+ * `NoSecretRef`. No condition, status `Unknown` (`ReaderNotReconciled`: the
+ * controller could not set up the reader for the channel's current Host or
+ * reference), or `True` with another reason shows `Unknown`.
+ */
+export function communicationChannelCredentialsBadge(
+  conditions: CommunicationChannelCondition[] | undefined
+): CommunicationChannelCredentialsBadge {
+  const condition = conditions?.find(entry => entry.type === 'SecretResolved')
+  if (!condition) return { label: 'Unknown', tone: 'unknown' }
+  const title = condition.message
+  if (condition.status === 'False') {
+    return condition.reason === 'SecretNotFound'
+      ? { label: 'Missing Secret', tone: 'error', title }
+      : { label: 'Reader access failed', tone: 'error', title }
+  }
+  if (condition.status === 'True' && condition.reason === 'SecretFound') {
+    return { label: 'Credentials ready', tone: 'ready', title }
+  }
+  if (condition.status === 'True' && condition.reason === 'NoSecretRef') {
+    return { label: 'No credentials Secret', tone: 'unknown', title }
+  }
+  return { label: 'Unknown', tone: 'unknown', title }
 }
 
 export function formatCommunicationChannelConfirmedAt(value: string | null | undefined): string {
