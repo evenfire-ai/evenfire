@@ -997,9 +997,9 @@ describe('routes/resources', () => {
     })
   })
 
-  // ── Host approval lock (Telegram, Slack and Teams sessions run at allow_all) ──
+  // ── Host approval capping check (a capping write is stored with a warning) ──
 
-  describe('Host approval lock while a Telegram, Slack or Teams channel is active', () => {
+  describe('Host approval capping check while a Telegram, Slack or Teams channel is active', () => {
     const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
     const ceilingWarning = {
       code: 'approval_ceiling_lowered',
