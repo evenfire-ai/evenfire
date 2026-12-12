@@ -6,7 +6,7 @@ import { Pool, type PoolClient } from 'pg'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
-import { retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
   resolveExternalChannelSender,
@@ -24,7 +24,7 @@ import './realPostgres.requirement.ts'
 
 // Model-based test of the Slack sender resolve, the code-link confirm and the
 // key-wide disablers on real PostgreSQL. A reference model predicts every
-// resolve answer and the identity, account and unmatched rows at rest, while a
+// resolve answer and the identity, account and remembered rows at rest, while a
 // fast-check scheduler decides where concurrent commands land in the gaps of an
 // in-flight resolve. Separate properties drive two pool clients through the
 // lock orders that a sequential run cannot observe: the code confirm against
@@ -102,6 +102,7 @@ const adminUrl = process.env.CONTROL_API_REAL_PG_ADMIN_URL
 const describeRealPostgres = adminUrl ? describe : describe.skip
 
 const NUM_RUNS = 200
+const SCENARIO_RUNS = 300
 const WORKSPACE = 'T0MODELWS'
 const HOST = 'host-model'
 const NS = 'channels'
@@ -110,7 +111,7 @@ const QUIESCE_TIMEOUT_MS = 20_000
 
 type Key = 's1' | 's2'
 type Bot = 'A' | 'B'
-type Gate = 'start' | 'G' | 'L' | 'P'
+type Gate = 'start' | 'G' | 'L' | 'W' | 'P'
 type DisableReason = 'user_unlink' | 'admin_removal' | 'retire'
 type Outcome = { ok: true; userId: string } | { ok: false; status: number; error: string }
 
@@ -141,6 +142,8 @@ function conversation(key: Key, bot: Bot): string {
 function slotEmail(slot: number): string {
   return `member${slot}@fixture.example.test`
 }
+
+const STRANGER_EMAIL = 'stranger@fixture.example.test'
 
 function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
@@ -187,7 +190,13 @@ const flushTicks = () => new Promise<void>(resolve => setImmediate(resolve))
 // ---------------------------------------------------------------------------
 // Reference model of the resolve command set.
 
-type ModelUser = { id: string; slot: number; active: boolean }
+type ModelUser = {
+  id: string
+  slot: number
+  active: boolean
+  email: string
+  emailSetAt: number
+}
 type ModelIdentity = {
   key: Key
   userId: string
@@ -196,12 +205,18 @@ type ModelIdentity = {
   reason: DisableReason | null
 }
 type ModelAccount = { key: Key; bot: Bot; userId: string; active: boolean; projected: boolean }
+// A row of external_channel_unmatched_senders: what one lookup found.
 type ModelUnmatched = {
   key: Key
   bot: Bot
   attempts: number
-  fresh: boolean
+  outcome: 'provider_only' | 'no_user_match' | 'match_denied'
+  matchedUserId: string | null
+  lookedUpAt: number
 }
+
+// The lookup time of a row that is more than a day old.
+const EXPIRED = -1
 
 type Model = {
   users: Map<number, ModelUser>
@@ -213,8 +228,13 @@ type Model = {
   scope: boolean
   providerFails: boolean
   providerEmail: Record<Key, string | null>
+  guests: Set<Key>
   authCalls: number
   usersInfoCalls: number
+  // A logical clock: each user event and each lookup takes the next tick.
+  clock: number
+  // The remembered-row branches the run took, for the coverage check.
+  branches: string[]
 }
 
 function userById(m: Model, userId: string): ModelUser | undefined {
@@ -250,6 +270,26 @@ function disableKey(m: Model, key: Key, reason: DisableReason): void {
   for (const row of m.accounts) if (row.key === key && row.active) row.active = false
 }
 
+function findUnmatched(m: Model, key: Key, bot: Bot): ModelUnmatched | undefined {
+  return m.unmatched.find(row => row.key === key && row.bot === bot)
+}
+
+function usersSetAfter(m: Model, lookedUpAt: number): ModelUser[] {
+  return [...m.users.values()].filter(user => user.emailSetAt > lookedUpAt)
+}
+
+// Writes what one lookup found: all three lookup fields change together.
+function rememberLookup(
+  m: Model,
+  key: Key,
+  bot: Bot,
+  lookup: Pick<ModelUnmatched, 'outcome' | 'matchedUserId' | 'lookedUpAt'>
+): void {
+  const row = findUnmatched(m, key, bot)
+  if (row) Object.assign(row, lookup, { attempts: row.attempts + 1 })
+  else m.unmatched.push({ key, bot, attempts: 1, ...lookup })
+}
+
 function deleteUnmatchedOfKey(m: Model, key: Key): void {
   m.unmatched = m.unmatched.filter(row => row.key !== key)
 }
@@ -267,38 +307,60 @@ function* messageModel(m: Model, key: Key, bot: Bot): Generator<Gate, Outcome, v
   const ownedAtRead = m.channels.has(bot)
   yield 'G'
   if (!ownedAtRead) return ACCESS_DENIED
-  const recent = m.unmatched.find(row => row.key === key && row.bot === bot && row.fresh)
-  if (recent) {
-    recent.attempts += 1
-    return NOT_FOUND
+  // A remembered sender answers without a Slack call, unless a user email was
+  // set after a lookup that compared emails, or the denied user has access now.
+  const row = findUnmatched(m, key, bot)
+  if (row && row.lookedUpAt !== EXPIRED) {
+    if (row.outcome !== 'provider_only' && usersSetAfter(m, row.lookedUpAt).length > 0) {
+      m.branches.push(`stale ${row.outcome}`)
+    } else {
+      row.attempts += 1
+      if (row.outcome !== 'match_denied') {
+        m.branches.push(`remembered ${row.outcome}`)
+        return NOT_FOUND
+      }
+      const userId = row.matchedUserId!
+      if (!channelGrants(m, bot, userId) || !userById(m, userId)?.active) {
+        m.branches.push('remembered match_denied')
+        return ACCESS_DENIED
+      }
+      m.branches.push('remembered match_denied with access now')
+    }
   }
   if (!m.channels.has(bot)) return LOOKUP_FAILED
   m.authCalls += 1
   if (!m.scope) return PERMISSION_MISSING
   m.usersInfoCalls += 1
   const failed = m.providerFails
-  const email = m.providerEmail[key]
+  const email = m.guests.has(key) ? null : m.providerEmail[key]
+  if (m.guests.has(key)) m.branches.push('guest looked up')
   yield 'L'
   if (failed) return LOOKUP_FAILED
-  const matches = email
-    ? [...m.users.values()].filter(
-        user => user.active && slotEmail(user.slot) === email.toLowerCase()
-      )
-    : []
-  if (matches.length !== 1) {
-    const row = m.unmatched.find(candidate => candidate.key === key && candidate.bot === bot)
-    if (row) {
-      row.attempts += 1
-      row.fresh = true
-    } else {
-      m.unmatched.push({ key, bot, attempts: 1, fresh: true })
-    }
+  if (!email) {
+    yield 'W'
+    rememberLookup(m, key, bot, {
+      outcome: 'provider_only',
+      matchedUserId: null,
+      lookedUpAt: ++m.clock,
+    })
+    return NOT_FOUND
+  }
+  const lookedUpAt = ++m.clock
+  const matched = [...m.users.values()].find(
+    user => user.active && user.email === email.toLowerCase()
+  )
+  if (!matched) {
+    yield 'W'
+    rememberLookup(m, key, bot, { outcome: 'no_user_match', matchedUserId: null, lookedUpAt })
     return NOT_FOUND
   }
   // The matched user's access read comes before the link transaction: a
-  // denied match writes nothing.
-  const matched = matches[0]!
-  if (!channelGrants(m, bot, matched.id) || !matched.active) return ACCESS_DENIED
+  // denied match leaves only the remembered row.
+  if (!channelGrants(m, bot, matched.id)) {
+    yield 'W'
+    rememberLookup(m, key, bot, { outcome: 'match_denied', matchedUserId: matched.id, lookedUpAt })
+    return ACCESS_DENIED
+  }
   const active = activeIdentity(m, key)
   if (active) return yield* finishModel(m, key, bot, active.userId, false, false)
   if (
@@ -346,6 +408,10 @@ type Companion =
   | { kind: 'deleteChannel'; bot: Bot }
   | { kind: 'recreateChannel'; bot: Bot }
   | { kind: 'createUser'; slot: number }
+  | { kind: 'changeEmail'; slot: number; email: string }
+  | { kind: 'saveSameEmail'; slot: number }
+  | { kind: 'setAccess'; bot: Bot; slot: number; granted: boolean }
+  | { kind: 'setGuest'; key: Key; on: boolean }
   | { kind: 'setScope'; granted: boolean }
   | { kind: 'providerFails'; on: boolean }
   | { kind: 'advanceDay' }
@@ -354,15 +420,44 @@ type CompanionPlan =
   | { applies: false }
   | { applies: true; expected: { ok: true } | { ok: false; error: string } | null }
 
+// `users.email` is unique, so a user cannot take an email that a row holds.
+function emailIsTaken(m: Model, email: string): boolean {
+  return [...m.users.values()].some(user => user.email === email)
+}
+
 // Applies a companion to the model at the moment it starts; `applies: false`
 // means its precondition does not hold and the real call is skipped.
 function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionPlan {
   switch (cmd.kind) {
     case 'createUser': {
-      if (m.users.has(cmd.slot)) return { applies: false }
-      m.users.set(cmd.slot, { id: newUserId, slot: cmd.slot, active: true })
+      const email = slotEmail(cmd.slot)
+      if (m.users.has(cmd.slot) || emailIsTaken(m, email)) return { applies: false }
+      m.users.set(cmd.slot, {
+        id: newUserId,
+        slot: cmd.slot,
+        active: true,
+        email,
+        emailSetAt: ++m.clock,
+      })
       return { applies: true, expected: null }
     }
+    case 'changeEmail': {
+      const user = m.users.get(cmd.slot)
+      if (!user || emailIsTaken(m, cmd.email)) return { applies: false }
+      user.email = cmd.email
+      user.emailSetAt = ++m.clock
+      return { applies: true, expected: null }
+    }
+    case 'saveSameEmail':
+      return m.users.has(cmd.slot) ? { applies: true, expected: null } : { applies: false }
+    case 'setAccess':
+      if (cmd.granted) m.grants[cmd.bot].add(cmd.slot)
+      else m.grants[cmd.bot].delete(cmd.slot)
+      return { applies: true, expected: null }
+    case 'setGuest':
+      if (cmd.on) m.guests.add(cmd.key)
+      else m.guests.delete(cmd.key)
+      return { applies: true, expected: null }
     case 'retire': {
       const user = m.users.get(cmd.slot)
       if (!user?.active) return { applies: false }
@@ -446,7 +541,7 @@ function companionModel(m: Model, cmd: Companion, newUserId: string): CompanionP
       m.providerFails = cmd.on
       return { applies: true, expected: null }
     case 'advanceDay':
-      for (const row of m.unmatched) row.fresh = false
+      for (const row of m.unmatched) row.lookedUpAt = EXPIRED
       return { applies: true, expected: null }
   }
 }
@@ -612,6 +707,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     scope: true,
     providerFails: false,
     providerEmail: { s1: null, s2: null } as Record<Key, string | null>,
+    guests: new Set<Key>(),
     authCalls: 0,
     usersInfoCalls: 0,
   }
@@ -688,7 +784,12 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       const email = key ? env.providerEmail[key] : null
       const body = JSON.stringify({
         ok: true,
-        user: { id: user, team_id: WORKSPACE, profile: email === null ? {} : { email } },
+        user: {
+          id: user,
+          team_id: WORKSPACE,
+          is_restricted: !!key && env.guests.has(key),
+          profile: email === null ? {} : { email },
+        },
       })
       const actor = actorStore.getStore()
       if (actor?.kind === 'message' && interleaver) await interleaver.park(actor, 'L')
@@ -814,6 +915,26 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         await insertUser(newUserId, slotEmail(cmd.slot))
         env.userIds.set(cmd.slot, newUserId)
         return null
+      case 'changeEmail':
+        await updateAdminUserContext(env.userIds.get(cmd.slot)!, cmd.email, undefined, [])
+        return null
+      case 'saveSameEmail': {
+        const userId = env.userIds.get(cmd.slot)!
+        const { rows } = await pool.query<{ email: string }>(
+          `SELECT email FROM users WHERE id = $1`,
+          [userId]
+        )
+        await updateAdminUserContext(userId, rows[0]!.email, 'saved again', [])
+        return null
+      }
+      case 'setAccess':
+        if (cmd.granted) env.grants[cmd.bot].add(cmd.slot)
+        else env.grants[cmd.bot].delete(cmd.slot)
+        return null
+      case 'setGuest':
+        if (cmd.on) env.guests.add(cmd.key)
+        else env.guests.delete(cmd.key)
+        return null
       case 'retire':
         await retire(env.userIds.get(cmd.slot)!)
         return null
@@ -900,8 +1021,14 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       communication_channel_ref: string
       provider_account_id: string
       attempt_count: number
+      outcome: string | null
+      matched_user_id: string | null
+      users_set_after: string[]
     }>(
-      `SELECT communication_channel_ref, provider_account_id, attempt_count
+      `SELECT communication_channel_ref, provider_account_id, attempt_count, outcome,
+              matched_user_id,
+              ARRAY(SELECT id::text FROM users WHERE email_set_at > looked_up_at)
+                AS users_set_after
          FROM external_channel_unmatched_senders
         ORDER BY communication_channel_ref, provider_account_id`
     )
@@ -924,10 +1051,15 @@ describeRealPostgres('External channel identity resolve, reference model (real P
         key: KEY_OF_PROVIDER_USER[row.provider_account_id],
         bot: BOT_OF_NAME[row.communication_channel_ref.slice(NS.length + 1)],
         attempts: row.attempt_count,
+        outcome: row.outcome,
+        matchedUserId: row.matched_user_id,
+        usersSetAfter: row.users_set_after.sort(),
       })),
     }
   }
 
+  // `usersSetAfter` places a row's lookup time among the user events, so a row
+  // that holds the time of another lookup than its outcome differs from the model.
   function modelState(m: Model) {
     const sortUnmatched = (rows: Array<{ key: Key; bot: Bot }>) =>
       [...rows].sort((a, b) =>
@@ -943,6 +1075,11 @@ describeRealPostgres('External channel identity resolve, reference model (real P
           key: row.key,
           bot: row.bot,
           attempts: row.attempts,
+          outcome: row.outcome,
+          matchedUserId: row.matchedUserId,
+          usersSetAfter: usersSetAfter(m, row.lookedUpAt)
+            .map(user => user.id)
+            .sort(),
         }))
       ),
     }
@@ -1028,6 +1165,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     env.scope = true
     env.providerFails = false
     env.providerEmail = { ...scenario.providerEmail }
+    env.guests = new Set()
     env.authCalls = 0
     env.usersInfoCalls = 0
     const model: Model = {
@@ -1040,18 +1178,35 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       scope: true,
       providerFails: false,
       providerEmail: { ...scenario.providerEmail },
+      guests: new Set(),
       authCalls: 0,
       usersInfoCalls: 0,
+      clock: 0,
+      branches: [],
     }
     for (const slot of scenario.initialSlots) {
       const id = randomUUID()
       await insertUser(id, slotEmail(slot))
       env.userIds.set(slot, id)
-      model.users.set(slot, { id, slot, active: true })
+      model.users.set(slot, {
+        id,
+        slot,
+        active: true,
+        email: slotEmail(slot),
+        emailSetAt: ++model.clock,
+      })
     }
 
     testState.beforeQuery = text => {
       const actor = actorStore.getStore()
+      // Between a lookup and the write that remembers it.
+      if (
+        actor?.kind === 'message' &&
+        interleaver &&
+        /INSERT INTO external_channel_unmatched_senders/.test(text)
+      ) {
+        return interleaver.park(actor, 'W')
+      }
       if (
         actor?.kind === 'message' &&
         interleaver &&
@@ -1153,6 +1308,7 @@ describeRealPostgres('External channel identity resolve, reference model (real P
           usersInfo: model.usersInfoCalls,
         })
       }
+      for (const branch of model.branches) countCoverage(branch)
       expect(await identityInvariantViolations()).toEqual([])
     } finally {
       interleaver = null
@@ -1163,7 +1319,22 @@ describeRealPostgres('External channel identity resolve, reference model (real P
   const keyArb = fc.constantFrom<Key>('s1', 's2')
   const botArb = fc.constantFrom<Bot>('A', 'B')
   const slotArb = fc.constantFrom(0, 1, 2)
-  const companionArb: fc.Arbitrary<Companion> = fc.oneof(
+  const changeEmailArb: fc.Arbitrary<Companion> = fc.record({
+    kind: fc.constant('changeEmail' as const),
+    slot: slotArb,
+    email: fc.constantFrom(slotEmail(0), slotEmail(1), slotEmail(2), STRANGER_EMAIL),
+  })
+  // Half of the access changes grant slot 0 the channel most messages use.
+  const setAccessArb: fc.Arbitrary<Companion> = fc.oneof(
+    fc.constant({ kind: 'setAccess' as const, bot: 'A' as const, slot: 0, granted: true }),
+    fc.record({
+      kind: fc.constant('setAccess' as const),
+      bot: botArb,
+      slot: slotArb,
+      granted: fc.boolean(),
+    })
+  )
+  const randomCompanionArb: fc.Arbitrary<Companion> = fc.oneof(
     fc.record({
       kind: fc.constant('codeConfirm' as const),
       slot: slotArb,
@@ -1174,15 +1345,34 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     fc.record({ kind: fc.constant('adminUnlink' as const), key: keyArb }),
     fc.record({ kind: fc.constant('userUnlink' as const), key: keyArb }),
     fc.record({ kind: fc.constant('deleteChannel' as const), bot: botArb }),
-    fc.record({ kind: fc.constant('recreateChannel' as const), bot: botArb }),
+    // Applies only after a delete of the same channel.
+    {
+      weight: 4,
+      arbitrary: fc.record({ kind: fc.constant('recreateChannel' as const), bot: botArb }),
+    },
     fc.record({ kind: fc.constant('createUser' as const), slot: slotArb }),
+    changeEmailArb,
+    fc.record({ kind: fc.constant('saveSameEmail' as const), slot: slotArb }),
+    setAccessArb,
+    fc.record({ kind: fc.constant('setGuest' as const), key: keyArb, on: fc.boolean() }),
     fc.record({ kind: fc.constant('setScope' as const), granted: fc.boolean() }),
     fc.record({ kind: fc.constant('providerFails' as const), on: fc.boolean() }),
     fc.record({ kind: fc.constant('advanceDay' as const) })
   )
+  // Email and access changes matter only between two messages of one sender in
+  // one channel, so both are drawn more often than the other commands.
+  const companionArb: fc.Arbitrary<Companion> = fc.oneof(
+    { weight: 4, arbitrary: randomCompanionArb },
+    { weight: 1, arbitrary: changeEmailArb },
+    { weight: 1, arbitrary: setAccessArb }
+  )
+  const messageArb: fc.Arbitrary<Round['messages'][number]> = fc.oneof(
+    { weight: 1, arbitrary: fc.constant({ key: 's1' as const, bot: 'A' as const }) },
+    { weight: 1, arbitrary: fc.record({ key: keyArb, bot: botArb }) }
+  )
   const roundArb: fc.Arbitrary<Round> = fc
     .record({
-      messages: fc.array(fc.record({ key: keyArb, bot: botArb }), { maxLength: 2 }),
+      messages: fc.array(messageArb, { maxLength: 2 }),
       companions: fc.array(companionArb, { maxLength: 2 }),
     })
     .filter(round => round.messages.length + round.companions.length > 0)
@@ -1190,21 +1380,35 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     'MEMBER0@fixture.example.test',
     'member1@fixture.example.test',
     'member2@fixture.example.test',
-    'stranger@fixture.example.test',
+    STRANGER_EMAIL,
     null
   )
-  const scenarioArb: fc.Arbitrary<Scenario> = fc.record({
-    initialSlots: fc.subarray([0, 1, 2]),
-    grants: fc.record({ A: fc.subarray([0, 1, 2]), B: fc.subarray([0, 1, 2]) }),
-    providerEmail: fc.record({ s1: providerEmailArb, s2: providerEmailArb }),
-    rounds: fc
-      .array(roundArb, { minLength: 1, maxLength: 8 })
-      .filter(
-        rounds =>
-          rounds.reduce((sum, round) => sum + round.messages.length + round.companions.length, 0) <=
-          12
-      ),
-  })
+  const roundsArb = fc
+    .array(roundArb, { minLength: 1, maxLength: 8 })
+    .filter(
+      rounds =>
+        rounds.reduce((sum, round) => sum + round.messages.length + round.companions.length, 0) <=
+        12
+    )
+  const grantsArb = fc.record({ A: fc.subarray([0, 1, 2]), B: fc.subarray([0, 1, 2]) })
+  // Half of the scenarios start with a sender whose email matches a user.
+  const scenarioArb: fc.Arbitrary<Scenario> = fc.oneof(
+    fc.record({
+      initialSlots: fc.subarray([0, 1, 2]),
+      grants: grantsArb,
+      providerEmail: fc.record({ s1: providerEmailArb, s2: providerEmailArb }),
+      rounds: roundsArb,
+    }),
+    fc.record({
+      initialSlots: fc.constant([0, 1]),
+      grants: grantsArb,
+      providerEmail: fc.record({
+        s1: fc.constant('MEMBER0@fixture.example.test'),
+        s2: providerEmailArb,
+      }),
+      rounds: roundsArb,
+    })
+  )
 
   function seedFor(name: string): number {
     // A fixed default keeps the lane deterministic; MODEL_SEED explores others.
@@ -1213,19 +1417,20 @@ describeRealPostgres('External channel identity resolve, reference model (real P
     return seed
   }
 
-  it('resolves, code links, unlinks, retires and channel deletes match the reference model in every scheduled order', async () => {
+  it('resolves, code links, unlinks, retires, channel deletes, user events and access changes match the reference model in every scheduled order', async () => {
     const seed = seedFor('resolve command set')
     coverage.clear()
     await fc.assert(
       fc.asyncProperty(scenarioArb, fc.scheduler(), async (scenario, scheduler) => {
         await runScenario(scenario, () => schedulerReleaser(scheduler))
       }),
-      { numRuns: NUM_RUNS, seed }
+      { numRuns: SCENARIO_RUNS, seed }
     )
     console.log(`[model coverage] ${JSON.stringify(Object.fromEntries([...coverage].sort()))}`)
     const exercised = [
       'park G',
       'park L',
+      'park W',
       'park P',
       'resolve 200',
       'resolve 404 medium_account_not_found',
@@ -1239,7 +1444,18 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       'companion deleteChannel',
       'companion recreateChannel',
       'companion createUser',
+      'companion changeEmail',
+      'companion saveSameEmail',
+      'companion setAccess',
+      'companion setGuest',
       'companion advanceDay',
+      'guest looked up',
+      'remembered provider_only',
+      'remembered no_user_match',
+      'remembered match_denied',
+      'remembered match_denied with access now',
+      'stale no_user_match',
+      'stale match_denied',
     ]
     expect(exercised.filter(name => !(coverage.get(name)! > 0))).toEqual([])
   }, 900_000)
@@ -1272,6 +1488,70 @@ describeRealPostgres('External channel identity resolve, reference model (real P
       `SELECT origin, disabled_reason FROM external_channel_identities ORDER BY created_at`
     )
     expect(rows).toEqual([{ origin: 'code', disabled_reason: 'admin_removal' }])
+  }, 60_000)
+
+  it('two lookups of one sender that are remembered in the opposite order leave the row of one lookup', async () => {
+    await runScenario(
+      {
+        initialSlots: [0],
+        grants: { A: [], B: [] },
+        providerEmail: { s1: slotEmail(0), s2: null },
+        rounds: [
+          {
+            messages: [
+              { key: 's1', bot: 'A' },
+              { key: 's1', bot: 'A' },
+            ],
+            companions: [{ kind: 'changeEmail', slot: 0, email: STRANGER_EMAIL }],
+          },
+          { messages: [{ key: 's1', bot: 'A' }], companions: [] },
+        ],
+      },
+      roundIndex =>
+        scriptedReleaser(
+          roundIndex === 0
+            ? ['m0:start', 'm0:G', 'm0:L', 'c0:start', 'm1:start', 'm1:G', 'm1:L', 'm1:W', 'm0:W']
+            : []
+        )
+    )
+    // The first round looked up twice and ended with the earlier, denied lookup;
+    // the email change came after it, so the next message looked up again.
+    expect(env.usersInfoCalls).toBe(3)
+    const { rows } = await pool.query(
+      `SELECT outcome, matched_user_id, attempt_count FROM external_channel_unmatched_senders`
+    )
+    expect(rows).toEqual([{ outcome: 'no_user_match', matched_user_id: null, attempt_count: 3 }])
+  }, 60_000)
+
+  it('a lookup that is remembered after a code link and an unlink of its key keeps the key unlinked', async () => {
+    await runScenario(
+      {
+        initialSlots: [0, 1],
+        grants: { A: [1], B: [1] },
+        providerEmail: { s1: slotEmail(0), s2: null },
+        rounds: [
+          {
+            messages: [{ key: 's1', bot: 'A' }],
+            companions: [
+              { kind: 'codeConfirm', slot: 1, bot: 'B', key: 's1' },
+              { kind: 'userUnlink', key: 's1' },
+            ],
+          },
+          { messages: [{ key: 's1', bot: 'A' }], companions: [] },
+        ],
+      },
+      roundIndex =>
+        scriptedReleaser(
+          roundIndex === 0 ? ['m0:start', 'm0:G', 'm0:L', 'c0:start', 'c1:start', 'm0:W'] : []
+        )
+    )
+    // The late write re-created the row the code link had deleted, and the
+    // next message stopped at the unlinked key before reading it.
+    const { rows } = await pool.query(
+      `SELECT outcome, attempt_count FROM external_channel_unmatched_senders`
+    )
+    expect(rows).toEqual([{ outcome: 'match_denied', attempt_count: 1 }])
+    expect(env.usersInfoCalls).toBe(1)
   }, 60_000)
 
   it('a code link started for a retired user is refused and writes no identity', async () => {
