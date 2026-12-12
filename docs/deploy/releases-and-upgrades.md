@@ -954,8 +954,10 @@ Before you upgrade:
    `auth.test`. Reinstall every Slack app with the scope.
 2. Find Slack accounts linked to two Evenfire users and remove the extra links:
    [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
-   Migration `0163_external_channel_identities` stops on such an account, and control-api does not start
-   until you roll it back, remove the links, and deploy again.
+   Migration `0163_external_channel_identities` stops on such an account. The
+   migration Job then fails, the deploy stops before the new control-api image
+   rolls out, and the old control-api keeps serving. Remove the links and deploy
+   again.
 3. Apply every Role, RoleBinding and NetworkPolicy of this release before the
    images move. host-context-controller moves each per-Host channel-reader and
    mcp-host Deployment. When it lacks a permission, the Host reconcile fails
@@ -993,12 +995,14 @@ Roll the images in this order:
    channel claims it again.
 
    Migration `0166_workflow_approval_link_code_unique` lets one unfinished
-   Profile verification of a medium hold a six-digit code at a time. It ends the
-   unfinished verifications that share a code with another one; those users start
-   verification again in Profile. While the old image serves the migrated schema,
-   starting a verification can fail with a server error when the drawn code is
-   still held by an unfinished one, including an expired one; no account is
-   linked to the wrong user, and the user starts again.
+   Slack or Teams verification in Profile hold a six-digit code of its medium at
+   a time. Telegram verifications work in another way and are not covered. The
+   migration ends the unfinished verifications that share a code with another
+   one; those users start verification again in Profile. While the old image
+   serves the migrated schema, starting a verification can fail with a server
+   error when the drawn code is still held by an unfinished one, including an
+   expired one; no account is linked to the wrong user, and the user starts
+   again.
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
    Deployment has rolled.
@@ -1013,10 +1017,13 @@ image disables only the account of the conversation, and the link in
 `external_channel_identities` stays active, so the person's next message restores
 the account. Remove those links again after the upgrade.
 
-When a CommunicationChannel's `spec.hostRef` changes, control-api can accept
-delivery claims, acknowledgements and failures from the previous Host for up to
-30 seconds, because it keeps each channel's Host in memory for that time.
-Linking and resolving senders reads the Host live.
+When a Slack CommunicationChannel's `spec.hostRef` changes, control-api can
+accept delivery claims, and acknowledgements and failures of plugin
+notifications, from the previous Host for up to 30 seconds, because it keeps
+each channel's Host in memory for that time. Acknowledgements and failures of
+conversational approvals have no such limit: control-api checks the Host that
+asked for the approval, not the channel's current Host. Linking and resolving
+senders reads the Host live.
 
 Deploy channel-reader before mcp-host for this release. With a new mcp-host and
 an old channel-reader, two communication channels of one Host that serve the

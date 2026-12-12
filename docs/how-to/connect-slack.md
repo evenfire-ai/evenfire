@@ -462,9 +462,9 @@ For each Slack app:
 
 The release that adds email linking runs migration
 `0163_external_channel_identities`, which gives each Slack account one Evenfire
-user. It stops when one Slack account is linked to two users, and control-api
-does not start. Find such accounts first, in the control-api database
-(`profiles` on `control-postgres`):
+user. It stops when one Slack account is linked to two users, and the new
+control-api image does not roll out. Find such accounts first, in the
+control-api database (`profiles` on `control-postgres`):
 
 ```sql
 SELECT provider_workspace_id, provider_user_id,
@@ -482,9 +482,9 @@ For each row, decide which user keeps the Slack account, and remove it from the
 others: **Users and teams → the user → Approval DMs → Revoke** on that Slack
 entry. Run the query again until it returns no rows.
 
-If the migration stops anyway (control-api logs the number of such accounts and
-exits): roll control-api back to the previous image, remove the extra links as
-above, and deploy again.
+If the migration stops anyway (the migration Job fails and its log gives the
+number of such accounts), the old control-api keeps serving: remove the extra
+links as above, and deploy again.
 
 The release notes give the order for the rest of the upgrade:
 [Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
