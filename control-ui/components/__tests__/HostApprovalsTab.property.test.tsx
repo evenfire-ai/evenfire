@@ -2026,10 +2026,10 @@ function checkS4(w: World): void {
     const before = ceilingKeyOf(event.before)
     const after = ceilingKeyOf(event.after)
     if (event.owner?.kind === 'switch') {
-      // Under v0.12.1 the CRD lacks the modeCeiling the switch sends: its PUT
-      // is refused (422), and the stored Host keeps no ceiling.
-      const unstorable = w.crd === 'v0.12.1' && blockOf(event.after)?.modeCeiling === undefined
-      if (!manualEverywhere(event.after) && !unstorable) {
+      // Every switch PUT applied stores Manual. Under v0.12.1 none is
+      // applied: control-api refuses the modeCeiling the CRD lacks (422,
+      // §6.9), and a refused PUT makes no event here.
+      if (!manualEverywhere(event.after)) {
         flag(w, 'S4', `switch PUT #${event.entry?.seq} stored ${after}`)
       }
       continue

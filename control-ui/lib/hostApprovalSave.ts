@@ -331,11 +331,14 @@ function holdsSave(block: Record<string, unknown> | undefined, input: ToolsSaveI
 
 /**
  * Step 9: each leaf whose effective value the stored block does not hold, with
- * the value it holds. A CRD-defaulted value, and a pruned value whose default
- * is the value sent, read the same on both sides: they count as stored. An
- * absent ceiling has no single effective value (mcp-host reads it per
- * channel), so the ceiling compares as its stored mode or null when absent:
- * a pruned `manual` is not stored, and its live value is null.
+ * the value it holds. Since B0 control-api refuses a field the cluster's Host
+ * CRD lacks (step 11's `unsupported`), so a field is pruned only by an older
+ * control-api, or by an apiserver that ignores strict field validation; this
+ * check stays for those. A CRD-defaulted value, and a pruned value whose
+ * default is the value sent, read the same on both sides: they count as
+ * stored. An absent ceiling has no single effective value (mcp-host reads it
+ * per channel), so the ceiling compares as its stored mode or null when
+ * absent: a pruned `manual` is not stored, and its live value is null.
  */
 function unstoredLeaves(
   sent: Record<string, unknown>,
@@ -843,8 +846,10 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
       return { kind: 'retry', message: NO_HOST_MESSAGE, retryAfterMs: 0 }
     }
     // Step 5: the step-9 prune check on the switch's one leaf, on effective
-    // values. An older CRD prunes modeCeiling, and an absent ceiling is not
-    // Manual for Telegram, Slack and Teams sessions: not stored.
+    // values. Since B0 control-api refuses a modeCeiling an older CRD lacks
+    // (step 6's older-CRD 422); an older control-api, or an apiserver that
+    // ignores strict field validation, prunes it instead. An absent ceiling
+    // is not Manual for Telegram, Slack and Teams sessions: not stored.
     if (ceilingIsManual(approvalBlockOf(stored))) {
       const ceilingWarning = ceilingWarningOf(put.value)
       return { kind: 'saved', stored, ...(ceilingWarning ? { ceilingWarning } : {}) }
