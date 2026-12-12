@@ -407,8 +407,9 @@ function fieldErrors(error: unknown): Array<{ field: string; message: string }> 
  * CRD cannot store (per-tool step 11, switch step 6): a body with `error:
  * 'approval_field_unsupported'` and a non-empty list of paths. undefined for
  * any other body, which keeps the field-list handling. Nothing is dropped
- * then: control-api's `errors` name the same paths, and PR A's control-api,
- * during a rollout, answers its lock's 422 with `errors` only.
+ * then: control-api's `errors` name the same paths, and a control-api from
+ * before B0 (dev builds only), during a rollout, answers its lock's 422 with
+ * `errors` only.
  */
 function unsupportedFields(error: unknown): string[] | undefined {
   const body = isPlainObject(error) ? error.body : undefined

@@ -812,8 +812,9 @@ describe('per-tool save protocol (spec §6.4)', () => {
     })
 
     it('Review Focus 5: a 422 without approval_field_unsupported still shows the field list', async () => {
-      // Rollout skew: PR A's control-api answers its lock's 422 with `errors`
-      // only. control-api's recorded 422 stands for it.
+      // Rollout skew: a control-api from before B0 (dev builds only) answers
+      // its lock's 422 with `errors` only. control-api's recorded 422 stands
+      // for it.
       const fake = createFake({ tools: { ...BASE_TOOLS } })
       const put = fake.hold({ method: 'PUT', path: FOO })
       const saving = saveTools(toolsSave())
