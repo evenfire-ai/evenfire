@@ -114,9 +114,9 @@ test('the apps config refuses a missing field and a shared token', () => {
 })
 
 // The fake provider over HTTP, as control-api calls it. `serve` listens on
-// a free port; requests carry the bot token as a bearer header, as
-// control-api's slackAuthTest does (POST, JSON content type). Slack reads
-// users.info's `user` from the query string or a form body.
+// a free port; requests carry the bot token as a bearer header. auth.test is
+// POST and users.info is GET with `?user=`, as control-api's `callSlack` sends
+// them; the form-body case is the POST form Slack also accepts.
 const EMAIL_SCOPE = 'users:read.email'
 const HUMAN = fixture.workspace.humanUserId
 const HUMAN_EMAIL = fixture.workspace.users[HUMAN].email
@@ -137,15 +137,14 @@ async function withFakeProvider(fixtureForRun, run) {
 }
 
 async function slackCall(root, method, token, { query = '', form = null } = {}) {
-  const headers = { authorization: `Bearer ${token}` }
-  let body
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
+  const init = { method: method === 'auth.test' ? 'POST' : 'GET', headers }
   if (form) {
+    init.method = 'POST'
+    init.body = new URLSearchParams(form).toString()
     headers['content-type'] = 'application/x-www-form-urlencoded'
-    body = new URLSearchParams(form).toString()
-  } else {
-    headers['content-type'] = 'application/json'
   }
-  const response = await fetch(`${root}/${method}${query}`, { method: 'POST', headers, body })
+  const response = await fetch(`${root}/${method}${query}`, init)
   return { status: response.status, scopes: response.headers.get('x-oauth-scopes'), body: await response.json() }
 }
 
