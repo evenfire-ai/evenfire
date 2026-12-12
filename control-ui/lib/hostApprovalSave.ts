@@ -1,38 +1,54 @@
 /**
- * The two approval writes of the Approvals tab, and the clock their requests
- * time out on: the per-tool save and "Set to Manual now". Comments number each
- * protocol's steps (the per-tool save's 2–14, the switch's 1–7); a number
- * labels the code that takes that step, or names the caller's part.
+ * The three approval writes of the Approvals tab, and the clock their requests
+ * time out on: the per-tool save, the Modes and channels card's save, and "Set
+ * to Manual now". Comments number each protocol's steps (the per-tool save's
+ * 2–14, the card save's 2–14, the switch's 1–7); a number labels the code that
+ * takes that step, or names the caller's part.
  *
  * The store orders the writes, not the browser. Every PUT carries the version
  * of its own fresh read, so control-api answers 409 when anything wrote the
  * Host since, and the write starts again from a new read. Each write sends
  * only its own leaves: the per-tool save the `tools.<name>` leaves the admin
- * changed (and `defaultPolicy` on a first save), the switch
- * `modeCeiling: manual`. Every other value is the fresh read's. Every
+ * changed (and `defaultPolicy` on a first save), the card save each setting
+ * it owns that the admin changed (the highest mode, `defaultPolicy`, and each
+ * channel's switch, listed people and `enabled`; and `defaultPolicy` on a
+ * first save), the switch `modeCeiling: manual`. Every other value is the fresh read's. Every
  * comparison is on effective values (./approvalEffective).
  *
  * Requests go through the real `lib/api` client. Each carries its own signal,
  * so no read joins another read in flight, and that signal is aborted on the
  * clock `getApprovalClock()` returns (a virtual one in tests): after 10 s in
- * the per-tool save, after 8 s in the switch. The switch's backoff and its
- * 20 s budget run on the same clock.
+ * the per-tool and card saves, after 8 s in the switch. The switch's backoff
+ * and its 20 s budget run on the same clock.
  *
- * `saveTools` keeps no state between calls: its caller owns single-flight, the
- * draft, the dialogs and every message on screen. The switch is single-flight
- * per Host for the whole page, so it keeps the running switches here (step
- * 1); its caller owns the report (step 7).
+ * `saveTools` and `saveSettings` keep no state between calls: their callers
+ * own single-flight, the draft, the dialogs and every message on screen. The
+ * switch is single-flight per Host for the whole page, so it keeps the
+ * running switches here (step 1); its caller owns the report (step 7).
  */
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import { type HostResource, REQUEST_TIMED_OUT_MESSAGE, apiSend, getHost } from './api'
 import {
+  type CardSettings,
   type EffectiveApproval,
+  type EffectiveChannel,
+  type HighestMode,
+  type MessagingChannel,
   SESSION_CHANNEL_TYPES,
   approvalBlockOf,
+  cardSettingDifferences,
+  cardSettingsOf,
   effectiveApproval,
   toolsEqual,
 } from './approvalEffective'
-import { type LooseningItem, looseningItems, looseningItemsConfirmed } from './approvalLoosening'
+import {
+  type CardLooseningLine,
+  type LooseningItem,
+  cardLinesConfirmed,
+  cardLooseningLines,
+  looseningItems,
+  looseningItemsConfirmed,
+} from './approvalLoosening'
 import { type ManifestSignal, manifestSignal } from './hostManifestSignal'
 import { isPlainObject, messageOf } from './unknownValue'
 
@@ -264,8 +280,9 @@ async function timed<T>(
     return { state: 'answered', value: await send(controller.signal) }
   } catch (error) {
     // Handed back, not dropped: every caller turns it into an outcome that
-    // carries its message (per-tool steps 12 and 14, switch step 6), into the
-    // per-tool step-13 re-read, or into the switch's next attempt (step 4).
+    // carries its message (per-tool and card steps 12 and 14, switch step 6),
+    // into the per-tool or card step-13 re-read, or into the switch's next
+    // attempt (step 4).
     return { state: 'failed', error, timedOut: controller.signal.aborted }
   } finally {
     clock.clearTimeout(timer)
@@ -374,7 +391,7 @@ function unstoredLeaves(
  * such a channel is active or while it cannot check whether one is
  * (resources.ts, hostSpecValidation.ts `hostApprovalCappingWarnings`). One
  * answer can carry several, one per change. Each caller reads the approval
- * warnings from the answer itself: the per-tool save's step 10
+ * warnings from the answer itself: the per-tool and card saves' step 10
  * (`approvalWarningCodesOf`) and the switch's step 5 (`ceilingWarningOf`). A
  * body with no `spec` is no Host.
  */
@@ -386,8 +403,8 @@ function answeredHost(value: unknown): HostResource | undefined {
 }
 
 /**
- * control-api's 422 lists `errors: [{ field, message }]` (per-tool step 11,
- * switch step 6). undefined when the body carries no such list.
+ * control-api's 422 lists `errors: [{ field, message }]` (per-tool and card
+ * step 11, switch step 6). undefined when the body carries no such list.
  */
 function fieldErrors(error: unknown): Array<{ field: string; message: string }> | undefined {
   const body = isPlainObject(error) ? error.body : undefined
@@ -404,7 +421,7 @@ function fieldErrors(error: unknown): Array<{ field: string; message: string }> 
 
 /**
  * The `fields` of control-api's 422 for an approval change the cluster's Host
- * CRD cannot store (per-tool step 11, switch step 6): a body with `error:
+ * CRD cannot store (per-tool and card step 11, switch step 6): a body with `error:
  * 'approval_field_unsupported'` and a non-empty list of paths. undefined for
  * any other body, which keeps the field-list handling. Nothing is dropped
  * then: control-api's `errors` name the same paths, and a control-api from
@@ -554,6 +571,348 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
     }
     // Step 13: no answer, or a 5xx (the proxy's 502 and 504 included).
     return decideFromReread(clock, input)
+  }
+  return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
+}
+
+/**
+ * The card's base (spec §6.9): the values, generation and block existence of
+ * the response or load that last seeded the `settings` write group before
+ * Edit. The save runs on the base captured at Save.
+ *
+ * block: the base's values (undefined when there were none to read).
+ * blockExists: whether spec.approval existed. It differs from `block !== undefined` only after
+ * a switch outcome that wrote Manual into a block another writer created (§6.3 B1, U4b).
+ */
+export type SettingsBase = {
+  block: Record<string, unknown> | undefined
+  blockExists: boolean
+  generation: number | undefined
+}
+
+/** "Who can run above Manual from a channel", as `defaultPolicy` stores each choice. */
+export type CardPolicyChoice = 'channel_users' | 'designated_approvers' | 'cli_only'
+
+export type SettingsDraft = {
+  highestMode: HighestMode
+  policy: CardPolicyChoice
+  /** approvers as typed, blank lines dropped */
+  channels: Record<MessagingChannel, EffectiveChannel>
+}
+
+/**
+ * "Set to Manual now" in this browser tab when Save was pressed: whether a
+ * run was going, and how many runs had started for the Host by then.
+ */
+export type SwitchMark = { runningAtSave: boolean; startedAtSave: number }
+
+export type SettingsSaveInput = {
+  /** The agent (Host) name. */
+  host: string
+  base: SettingsBase
+  draft: SettingsDraft
+  /** The lines of the dialog the admin confirmed for this save; [] when none showed. */
+  confirmedLines: CardLooseningLine[]
+  switchMark: SwitchMark
+}
+
+/**
+ * - `saved`: the Host holds the draft. `stored` is the PUT's answer
+ *   (`via: 'response'`), or a read of this save that already held it
+ *   (`via: 'reread'`): the step-4 read, or the step-13 re-read. `warnings`
+ *   are the approval codes of the answer's `warnings`
+ *   (`approvalWarningCodesOf`), in answer order; always `[]` after a read,
+ *   which carries none, so a save whose answer was lost shows none.
+ * - `conflict`: a setting the card owns changed since the base (step 4).
+ * - `created_elsewhere`: the block appeared or disappeared since the base
+ *   (step 3, `APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
+ * - `reconfirm`: the write would loosen beyond the confirmed dialog; `lines`
+ *   is the new list to show. Nothing was written.
+ * - `generation_moved`, `switch_ran`: the raise guard and the switch check
+ *   of steps 6 and 7 stopped a save that raises. Nothing was written.
+ * - `not_stored`: the PUT was applied, but the stored block does not hold the
+ *   draft in `fields` (`notStoredMessage`). `live` maps each to its effective
+ *   value now stored (null for an absent ceiling).
+ * - `unsupported`: control-api's 422 `approval_field_unsupported`: the
+ *   cluster's Host CRD does not declare `fields`, so nothing was written
+ *   (`fieldsUnsupportedMessage`).
+ * - `refused`: any other 422 of control-api, field by field.
+ * - `error`: nothing was written, as `ToolsSaveOutcome`'s `error`.
+ * - `maybe`: the PUT got no answer or a 5xx, and the re-read did not show the
+ *   draft stored (or failed). The write may still land later: a known limit.
+ * - `gave_up`: every attempt's PUT met a 409. Nothing was written.
+ */
+export type SettingsSaveOutcome =
+  | {
+      kind: 'saved'
+      stored: HostResource
+      via: 'response' | 'reread'
+      warnings: ApprovalWarningCode[]
+    }
+  | { kind: 'conflict' }
+  | { kind: 'created_elsewhere' }
+  | { kind: 'reconfirm'; lines: CardLooseningLine[] }
+  | { kind: 'generation_moved'; generation: number }
+  | { kind: 'switch_ran' }
+  | { kind: 'not_stored'; fields: string[]; live: Record<string, unknown> }
+  | Extract<ToolsSaveOutcome, { kind: 'unsupported' }>
+  | { kind: 'refused'; errors: Array<{ field: string; message: string }> }
+  | { kind: 'error'; message: string }
+  | { kind: 'maybe'; message: 'The save may not have applied. Reload to check.' }
+  | { kind: 'gave_up'; message: 'The agent kept changing while saving. Try again.' }
+
+/**
+ * The draft's settings on effective values: what `cardSettingsOf` reads from
+ * a block that stores every one of them. Listed people compare as a set.
+ */
+export function draftSettings(draft: SettingsDraft): CardSettings {
+  return cardSettingsOf({
+    ...(draft.highestMode === 'fixed_channels_only' ? {} : { modeCeiling: draft.highestMode }),
+    defaultPolicy: draft.policy,
+    channels: draft.channels,
+  })
+}
+
+/**
+ * Writes into `block` each setting whose draft value differs from `was`, and
+ * leaves every other key as it is.
+ *
+ * - "Allow all in Telegram, Slack and Teams only" removes `modeCeiling`.
+ * - The policy is written as chosen (`channel_users` for "Everyone").
+ * - A channel block is created only for a channel the draft sets a field in.
+ *   A `channels` or channel entry that is no object reads as off; a write into
+ *   it starts from an empty object, so the channels it leaves out then read
+ *   their defaults, and step 6 lists any rise that makes.
+ * - Listed people compare as a set and are written as typed: a list the admin
+ *   emptied is written as `approvers: []` (§6.2).
+ * - `enabled` is removed only by "Unblock" (the draft's true over the base's
+ *   false): an absent `enabled` reads as true.
+ */
+function writeChangedSettings(
+  block: Record<string, unknown>,
+  was: CardSettings,
+  draft: SettingsDraft
+): void {
+  const want = draftSettings(draft)
+  if (want.highestMode !== was.highestMode) {
+    if (want.highestMode === 'fixed_channels_only') delete block.modeCeiling
+    else block.modeCeiling = want.highestMode
+  }
+  if (JSON.stringify(want.policy) !== JSON.stringify(was.policy)) {
+    block.defaultPolicy = draft.policy
+  }
+  for (const type of Object.keys(want.channels) as MessagingChannel[]) {
+    const from = was.channels[type]
+    const to = want.channels[type]
+    const set: Record<string, unknown> = {}
+    if (to.allowModeChange !== from.allowModeChange) set.allowModeChange = to.allowModeChange
+    if (JSON.stringify(to.approvers) !== JSON.stringify(from.approvers)) {
+      set.approvers = [...draft.channels[type].approvers]
+    }
+    const unblock = to.enabled && !from.enabled
+    if (!to.enabled && from.enabled) set.enabled = false
+    if (Object.keys(set).length === 0 && !unblock) continue
+    const channels = isPlainObject(block.channels) ? { ...block.channels } : {}
+    const entry = isPlainObject(channels[type]) ? { ...channels[type], ...set } : set
+    if (unblock) delete entry.enabled
+    channels[type] = entry
+    block.channels = channels
+  }
+}
+
+/**
+ * Step 5: the block the card save sends.
+ *
+ * - On a first save (`!base.blockExists`), step 3 left no fresh block. The
+ *   block holds the chosen `defaultPolicy` and each setting whose draft value
+ *   differs from the code default (`cardSettingsOf(undefined)`), and nothing
+ *   else: a draft that keeps the default switches writes no channel block.
+ * - Otherwise it is the fresh block with each setting whose draft value
+ *   differs from the base's replaced (`writeChangedSettings`). `tools`,
+ *   `shellClassifierModel` and every setting the admin left alone keep their
+ *   fresh values, a non-mode `modeCeiling` included.
+ */
+export function buildSettingsBlock(
+  fresh: Record<string, unknown> | undefined,
+  base: SettingsBase,
+  draft: SettingsDraft
+): Record<string, unknown> {
+  if (!base.blockExists) {
+    const block: Record<string, unknown> = { defaultPolicy: draft.policy }
+    writeChangedSettings(block, cardSettingsOf(undefined), draft)
+    return block
+  }
+  const block: Record<string, unknown> = { ...fresh }
+  writeChangedSettings(block, cardSettingsOf(base.block), draft)
+  return block
+}
+
+/**
+ * Whether a read already holds the draft (steps 4 and 13): its block exists
+ * and holds every setting the card owns at the draft's effective value. On a
+ * first save that includes the chosen policy, and the existence matters: an
+ * agent with no block reads the same effective values as the code defaults.
+ */
+function holdsSettings(block: Record<string, unknown> | undefined, draft: SettingsDraft): boolean {
+  return (
+    block !== undefined &&
+    cardSettingDifferences(cardSettingsOf(block), draftSettings(draft)).length === 0
+  )
+}
+
+/**
+ * Each setting's effective value by its `cardSettingDifferences` path, for
+ * `not_stored`'s `live`. An absent ceiling has no single effective value
+ * (mcp-host reads it per channel), so it is null, as in `unstoredLeaves`.
+ */
+function cardSettingValues(settings: CardSettings): Record<string, unknown> {
+  const values: Record<string, unknown> = {
+    modeCeiling: settings.highestMode === 'fixed_channels_only' ? null : settings.highestMode,
+    defaultPolicy: settings.policy,
+  }
+  for (const [type, channel] of Object.entries(settings.channels)) {
+    for (const [field, value] of Object.entries(channel)) {
+      values[`channels.${type}.${field}`] = value
+    }
+  }
+  return values
+}
+
+/**
+ * Step 13: after a PUT with no answer, or a 5xx, a fresh read decides. It is a
+ * success only if it holds the draft, first-save condition included. The
+ * inheritance check does not apply to it: a block holding exactly the draft
+ * is the save's own outcome, whoever's write stored it.
+ */
+async function decideSettingsFromReread(
+  clock: ApprovalClock,
+  input: SettingsSaveInput
+): Promise<SettingsSaveOutcome> {
+  const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
+    getHost(input.host, { signal })
+  )
+  // A failed re-read leaves the outcome unknown. Its own error is not shown:
+  // the message tells the admin to reload, which shows what is stored.
+  if (read.state === 'answered' && holdsSettings(approvalBlockOf(read.value), input.draft)) {
+    return { kind: 'saved', stored: read.value, via: 'reread', warnings: [] }
+  }
+  return { kind: 'maybe', message: MAYBE_MESSAGE }
+}
+
+/**
+ * Steps 7–13 for one attempt's PUT: `retry` after a 409 (step 8), else the
+ * save's outcome. The PUT carries the fresh spec with `nextBlock` as its
+ * block, under the fresh read's version.
+ */
+async function putSettings(
+  clock: ApprovalClock,
+  input: SettingsSaveInput,
+  fresh: HostResource,
+  version: string,
+  nextBlock: Record<string, unknown>
+): Promise<SettingsSaveOutcome | 'retry'> {
+  // As in saveTools: getHost answers a Host, which carries a spec object.
+  const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
+  const put = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
+    apiSend(
+      'PUT',
+      `/api/v1/admin/hosts/${encodeURIComponent(input.host)}`,
+      { metadata: { resourceVersion: version }, spec: { ...spec, approval: nextBlock } },
+      {},
+      {},
+      { signal }
+    )
+  )
+
+  if (put.state === 'answered') {
+    const stored = answeredHost(put.value)
+    // An answer this save cannot read tells it no more than no answer.
+    if (stored === undefined) return decideSettingsFromReread(clock, input)
+    // Step 9: against the draft, not the request, so a fault in step 5 is
+    // not reported as saved. A CRD default counts as stored.
+    const live = cardSettingsOf(approvalBlockOf(stored))
+    const fields = cardSettingDifferences(draftSettings(input.draft), live)
+    if (fields.length > 0) {
+      const values = cardSettingValues(live)
+      return {
+        kind: 'not_stored',
+        fields,
+        live: Object.fromEntries(fields.map(field => [field, values[field]])),
+      }
+    }
+    // Step 10, with the answer's approval warnings: `stored` is without them.
+    return {
+      kind: 'saved',
+      stored,
+      via: 'response',
+      warnings: approvalWarningCodesOf(put.value),
+    }
+  }
+
+  const status = put.timedOut ? undefined : statusOf(put.error)
+  // Step 8: the Host changed since this attempt's read.
+  if (status === 409) return 'retry'
+  // Step 11.
+  if (status === 422) return refusal(put.error)
+  // Step 12: another 4xx. apiSend has already sent a 401 down the session path.
+  if (status !== undefined && status < 500) {
+    return { kind: 'error', message: messageOf(put.error) }
+  }
+  // Step 13: no answer, or a 5xx (the proxy's 502 and 504 included).
+  return decideSettingsFromReread(clock, input)
+}
+
+/**
+ * Saves the Modes and channels card's settings of one agent (spec §6.9 steps
+ * 2–14). Its caller owns step 1 (single-flight, the captured input), the
+ * dialogs and every message on screen.
+ */
+export async function saveSettings(input: SettingsSaveInput): Promise<SettingsSaveOutcome> {
+  const { base, draft } = input
+  const { clock } = getApprovalClock()
+
+  for (let attempt = 1; attempt <= PER_TOOL_MAX_ATTEMPTS; attempt += 1) {
+    // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
+    const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
+      getHost(input.host, { signal })
+    )
+    // Step 14: nothing was written, so the caller keeps the draft and shows this.
+    if (read.state === 'failed') {
+      return {
+        kind: 'error',
+        message: read.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(read.error),
+      }
+    }
+    const fresh = read.value
+    const freshBlock = approvalBlockOf(fresh)
+
+    // Step 3: the block appeared, or disappeared, since the base.
+    if ((freshBlock !== undefined) !== base.blockExists) return { kind: 'created_elsewhere' }
+
+    // Step 4, on every attempt, so a retry never re-applies a draft over a
+    // setting another writer changed in between: an earlier attempt or save
+    // already stored the draft; otherwise every owned setting must still be
+    // the base's.
+    if (holdsSettings(freshBlock, draft)) {
+      return { kind: 'saved', stored: fresh, via: 'reread', warnings: [] }
+    }
+    if (cardSettingDifferences(cardSettingsOf(freshBlock), cardSettingsOf(base.block)).length > 0) {
+      return { kind: 'conflict' }
+    }
+
+    // Step 5.
+    const nextBlock = buildSettingsBlock(freshBlock, base, draft)
+
+    // Step 6: the lines from the fresh block to the next one; on a first save
+    // (no fresh block) Telegram, Slack and Teams over the cluster default.
+    const lines = cardLooseningLines({ before: freshBlock, after: nextBlock })
+    if (!cardLinesConfirmed(input.confirmedLines, lines)) return { kind: 'reconfirm', lines }
+
+    // Step 7: never a PUT without the version of this read.
+    const version = versionOf(fresh)
+    if (version === undefined) return { kind: 'error', message: HOST_RELOAD_TO_SAVE_MESSAGE }
+    const outcome = await putSettings(clock, input, fresh, version, nextBlock)
+    if (outcome !== 'retry') return outcome
   }
   return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
 }
