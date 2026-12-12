@@ -14,6 +14,7 @@ import { ApiException } from '@kubernetes/client-node'
 import { readFileSync } from 'node:fs'
 import request from 'supertest'
 import { rootLogger } from '../src/observability/logger.js'
+import { strictRejectionPaths } from '../src/services/hostFieldValidation.js'
 import {
   type HarnessAllowedModel,
   type HarnessObject,
@@ -56,7 +57,7 @@ const CAPTURE = JSON.parse(
     new URL('./fixtures/wire/host-strict-field-validation.v0.12.1.wire.json', import.meta.url),
     'utf8'
   )
-) as { rejections: CapturedRejection[]; ordering: { first: 'strict' | 'version' } }
+) as { rejections: CapturedRejection[]; ordering: { first: string } }
 
 type HostRead = { spec: Record<string, unknown>; resourceVersion: string }
 
@@ -149,6 +150,9 @@ describe('Host writes with strict field validation', () => {
     expect(h.createBodies).toHaveLength(1)
     expect(h.createBodies[0].fieldValidation).toBe('Strict')
     expect(h.store.get('hosts', 'bar')).toBeUndefined()
+    const outcomes = h.adminOperations.filter(call => call.method === 'persistHostOutcome')
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({ outcome: 'failed' })
   })
 
   it('an approval change that carries an undeclared key outside spec.approval answers the ordinary 422 naming that key', async () => {
@@ -235,6 +239,40 @@ describe('Host writes with strict field validation', () => {
     expect(h.replaceBodies[0]).not.toHaveProperty('fieldValidation')
   })
 
+  it('passes a 400 on a Host create sent without Strict through unchanged', async () => {
+    const h = seeded('current')
+    h.failNextCreate(kubernetesStatus(400, 'BadRequest', 'modelled bad request'))
+    const { approval: _none, ...withoutApproval } = SEED_SPEC
+
+    const res = await request(h.app)
+      .post(HOSTS_PATH)
+      .send({ metadata: { name: 'bar' }, spec: { ...withoutApproval, host: 'bar' } })
+
+    expect(res.status).toBe(400)
+    expect(res.body).not.toHaveProperty('error', 'approval_field_unsupported')
+    expect(res.body).not.toHaveProperty('fields')
+    expect(h.createBodies).toHaveLength(1)
+    expect(h.createBodies[0]).not.toHaveProperty('fieldValidation')
+    // The create ran and failed: its outcome is recorded as failed.
+    const outcomes = h.adminOperations.filter(call => call.method === 'persistHostOutcome')
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({ outcome: 'failed' })
+  })
+
+  it('only Host writes carry the option: the channel writes of a seeded Telegram channel carry none', async () => {
+    const h = seeded('current')
+
+    await seedConfirmedTelegramChannel(h, 'foo')
+
+    // The positive partner: the channel create is recorded, so its missing
+    // option is the route's choice and not a write that never ran.
+    const channelCreates = h.createBodies.filter(write => write.plural === 'communicationchannels')
+    expect(channelCreates).toHaveLength(1)
+    for (const write of [...h.createBodies, ...h.replaceBodies]) {
+      expect(Object.hasOwn(write, 'fieldValidation'), `${write.plural}/${write.name}`).toBe(false)
+    }
+  })
+
   it('answers one spec entry when a Strict 400 names no field, and logs that the reply was unread', async () => {
     const h = seeded('current')
     const read = await readHost(h)
@@ -268,7 +306,11 @@ describe('Host writes with strict field validation', () => {
     expect(h.replaceBodies.map(write => write.fieldValidation)).toEqual(['Strict'])
     expect(warn).toHaveBeenCalledTimes(1)
     expect(warn).toHaveBeenCalledWith(
-      expect.objectContaining({ event: 'host_strict_rejection_unread', host: 'foo' }),
+      expect.objectContaining({
+        event: 'host_strict_rejection_unread',
+        host: 'foo',
+        reason: 'BadRequest',
+      }),
       expect.any(String)
     )
     expect(JSON.stringify(warn.mock.calls)).not.toContain('a refusal worded unlike the capture')
@@ -290,17 +332,14 @@ describe('Host writes with strict field validation', () => {
       withApproval(staleRead, { modeCeiling: 'auto' })
     )
 
-    // Task 1 recorded which check the apiserver runs first.
-    if (CAPTURE.ordering.first === 'strict') {
-      expect(res.status).toBe(422)
-      expect(res.body).toMatchObject({
-        error: 'approval_field_unsupported',
-        fields: ['spec.approval.modeCeiling'],
-      })
-    } else {
-      expect(res.status).toBe(409)
-      expect(res.body).toEqual({ error: 'conflict', reason: 'resource_changed' })
-    }
+    // Task 1 recorded that the apiserver checks strict field validation first;
+    // a recapture that flips the order must fail here, not switch this test.
+    expect(CAPTURE.ordering.first).toBe('strict')
+    expect(res.status).toBe(422)
+    expect(res.body).toMatchObject({
+      error: 'approval_field_unsupported',
+      fields: ['spec.approval.modeCeiling'],
+    })
     expect(h.store.get('hosts', 'foo')).toEqual(afterOther)
     expect(h.replaceBodies.map(write => write.fieldValidation)).toEqual([undefined, 'Strict'])
   })
@@ -346,6 +385,31 @@ describe('Host writes with strict field validation', () => {
     expect(storedSpec(h)?.contextRef).toBe('ctx-a')
     expect(storedSpec(h)).not.toHaveProperty('approval')
     expect(h.replaceBodies.map(write => write.fieldValidation)).toEqual(['Strict'])
+  })
+
+  it('the in-memory apiserver names mixed paths byte-wise, the approval paths in the captured order', () => {
+    // Task 1 captured two approval paths and one top-level key, never both in
+    // one reply, so the mixed reply is built from the captured message format
+    // (`unknown field "<path>"` entries separated by `, `). The paths are given
+    // out of order: a top-level key that sorts before `approval`, one that sorts
+    // after, and two approval paths in the reverse of the captured order.
+    const rejection = strictFieldValidationRejection([
+      'spec.zone',
+      'spec.approval.modeCeiling',
+      'spec.alwaysOn',
+      'spec.approval.channels.teams',
+    ])
+
+    const named = strictRejectionPaths(rejection)
+    expect(named).toEqual([
+      'spec.alwaysOn',
+      'spec.approval.channels.teams',
+      'spec.approval.modeCeiling',
+      'spec.zone',
+    ])
+    const captured = CAPTURE.rejections.find(entry => entry.case === 'replaceTwoApprovalPaths')
+    expect(captured?.named).toEqual(['spec.approval.channels.teams', 'spec.approval.modeCeiling'])
+    expect(named?.filter(path => path.startsWith('spec.approval.'))).toEqual(captured?.named)
   })
 
   it('the in-memory apiserver rejects as the captured apiserver does', () => {

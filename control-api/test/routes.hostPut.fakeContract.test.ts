@@ -673,7 +673,7 @@ const STRICT_CAPTURE = JSON.parse(
   readFileSync(new URL('host-strict-field-validation.v0.12.1.wire.json', WIRE_DIR), 'utf8')
 ) as {
   rejections: Array<{ case: string; named: string[] }>
-  ordering: { first: 'strict' | 'version' }
+  ordering: { first: string }
 }
 const capturedNamed = (name: string): string[] => {
   const entry = STRICT_CAPTURE.rejections.find(rejection => rejection.case === name)
@@ -1111,11 +1111,10 @@ describe.each(['current', 'v0.12.1'] as const)(
           fields: capturedNamed('replaceTwoApprovalPaths'),
         })
         expect(twoFields.storedMoved).toBe(false)
-        expect(stale).toMatchObject(
-          STRICT_CAPTURE.ordering.first === 'strict'
-            ? { status: 422, body: MODE_CEILING_UNSUPPORTED }
-            : { status: 409, body: { error: 'conflict', reason: 'resource_changed' } }
-        )
+        // Strict is checked before the stale version; a recapture that flips the
+        // captured order must fail here, not switch this test.
+        expect(STRICT_CAPTURE.ordering.first).toBe('strict')
+        expect(stale).toMatchObject({ status: 422, body: MODE_CEILING_UNSUPPORTED })
       }
       expect(stale.storedMoved).toBe(false)
       expect(sentWith(STRICT_TWO_FIELDS)).toEqual(['Strict'])

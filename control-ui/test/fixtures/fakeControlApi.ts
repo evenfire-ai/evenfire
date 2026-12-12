@@ -26,10 +26,10 @@
  *     `undeclaredApprovalPaths`), it answers
  *     `422 { error: 'approval_field_unsupported', fields, errors }`
  *     (hostFieldValidation.ts `hostSchemaFieldsRejectedBody`) and stores
- *     nothing. The version rule's refusal comes first; between this 422 and a
- *     stale version's 409, the order is the apiserver's, as captured in
+ *     nothing. The version rule's refusal comes first; this 422 then comes
+ *     before a stale version's 409, the apiserver's order as captured in
  *     control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json
- *     (`ordering.first`). With `ignoresStrictFieldValidation`, the field is
+ *     (`ordering.first`, which loading the fake requires to be `strict`). With `ignoresStrictFieldValidation`, the field is
  *     pruned instead, as an apiserver that ignores the option would;
  *   - every accepted write moves the version, even with an unchanged spec,
  *     because control-api writes a fresh administrative-intent annotation;
@@ -419,20 +419,25 @@ function approvalFieldUnsupported(paths: string[]): Answer {
   }
 }
 
-// Whether the apiserver checks strict field validation before a write's
-// version precondition, as control-api's capture of it records.
-const STRICT_CHECK_FIRST =
-  (
-    JSON.parse(
-      readFileSync(
-        resolve(
-          dirname(fileURLToPath(import.meta.url)),
-          '../../../control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json'
-        ),
-        'utf8'
-      )
-    ) as { ordering: { first: 'strict' | 'version' } }
-  ).ordering.first === 'strict'
+// The fake checks strict field validation before a write's version
+// precondition, as control-api's capture of the apiserver records. A recapture
+// that flips the order must stop the load, not switch the fake silently.
+const CAPTURED_FIRST_CHECK = (
+  JSON.parse(
+    readFileSync(
+      resolve(
+        dirname(fileURLToPath(import.meta.url)),
+        '../../../control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json'
+      ),
+      'utf8'
+    )
+  ) as { ordering: { first: string } }
+).ordering.first
+if (CAPTURED_FIRST_CHECK !== 'strict') {
+  throw new Error(
+    `fakeControlApi: the capture's ordering.first is "${CAPTURED_FIRST_CHECK}", but the fake checks strict field validation first; rewrite the fake, then this guard`
+  )
+}
 
 /** clerumErrorHandler's 4xx body for getResource's K8sNotFoundError. */
 function hostNotFound(name: string): Answer {
@@ -696,11 +701,10 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
       approvalChanged && !options.ignoresStrictFieldValidation && isRecord(body.spec.approval)
         ? undeclaredApprovalPaths(body.spec.approval, schema)
         : []
-    if (STRICT_CHECK_FIRST && undeclared.length > 0) return approvalFieldUnsupported(undeclared)
+    if (undeclared.length > 0) return approvalFieldUnsupported(undeclared)
     if (version !== undefined && version !== current.metadata.resourceVersion) {
       return conflict('resource_changed')
     }
-    if (undeclared.length > 0) return approvalFieldUnsupported(undeclared)
     const warnings: Array<StaleModelWarning | ApprovalCappingWarning> = [
       ...staleModelWarnings(body.spec, current.spec, options.staleModels ?? []),
       ...cappingWarnings,

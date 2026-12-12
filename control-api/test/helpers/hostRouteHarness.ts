@@ -50,15 +50,16 @@
  *   `strictFieldValidationRejection`), and nothing is stored. The undeclared
  *   fields are the fixture's `undeclaredApprovalPaths` and the top-level `spec`
  *   keys the current charts/clerum-crds/crds/host.yaml does not declare (both
- *   CRDs declare the same ones). The strict check comes before or after the
+ *   CRDs declare the same ones). The strict check comes before the
  *   stored-state checks (not found, already exists, the version and uid
- *   preconditions) as the capture's `ordering.first` says. Without the option
+ *   preconditions), as the capture's `ordering.first` says; loading this
+ *   module throws if a recapture says otherwise. Without the option
  *   such a field is pruned, as above;
  * - errors are `@kubernetes/client-node` `ApiException`s carrying a metav1
  *   Status body, as the real client throws them. `failNextRead` makes the next
  *   object read throw a given error instead, for a failure the routes do not
- *   expect. `failNextReplace` does the same for the next replace, after its
- *   body is recorded, for an apiserver refusal this model has no rule for
+ *   expect. `failNextReplace` and `failNextCreate` do the same for the next
+ *   replace or create, after its body is recorded, for an apiserver refusal this model has no rule for
  *   (an RBAC 403, for example). `failLists` makes every list of one plural
  *   throw a given error until it is called again without one;
  * - `listCalls` records every list, a failed one included; `createBodies` and
@@ -219,6 +220,11 @@ export interface HostRouteHarness {
    */
   failNextReplace(error: Error): void
   /**
+   * Makes the apiserver's next create (`createNamespacedCustomObject`) throw
+   * `error` after recording its body in `createBodies`; nothing is stored.
+   */
+  failNextCreate(error: Error): void
+  /**
    * Makes every apiserver list (`listNamespacedCustomObject`) of `plural` throw
    * `error`, until called again for `plural` without one.
    */
@@ -318,7 +324,15 @@ const STRICT_CAPTURE = JSON.parse(
     new URL('../fixtures/wire/host-strict-field-validation.v0.12.1.wire.json', import.meta.url),
     'utf8'
   )
-) as { ordering: { first: 'strict' | 'version' } }
+) as { ordering: { first: string } }
+// The model below checks strict field validation before the stored-state
+// checks, as the capture shows. A recapture that flips the order must stop
+// here, not switch the model silently.
+if (STRICT_CAPTURE.ordering.first !== 'strict') {
+  throw new Error(
+    `hostRouteHarness: the capture's ordering.first is "${STRICT_CAPTURE.ordering.first}", but this model checks strict field validation first; rewrite the model, then this guard`
+  )
+}
 
 type CrdDocument = {
   spec: {
@@ -340,7 +354,9 @@ const DECLARED_HOST_SPEC_KEYS: ReadonlySet<string> = new Set(
  * that holds fields its CRD does not declare, as `@kubernetes/client-node`
  * throws it: built like Task 1's capture, with code 400 and the Status as a
  * JSON string body (the client declares no 400 for these calls, so it keeps the
- * raw text). The message names each path once, sorted byte-wise.
+ * raw text). The message names the paths it is given, sorted byte-wise. Nothing
+ * deduplicates them: the capture has no case that repeats a path, and callers
+ * pass distinct ones.
  */
 export function strictFieldValidationRejection(paths: readonly string[]): ApiException<unknown> {
   const fields = [...paths]
@@ -371,6 +387,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   let uids = 0
   let readFailure: Error | undefined
   let replaceFailure: Error | undefined
+  let createFailure: Error | undefined
   const listFailures = new Map<string, Error>()
   const nextVersion = () => String((revision += 1))
   const keyOf = (namespace: string, plural: string, name: string) =>
@@ -383,8 +400,6 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       'Conflict',
       `Operation cannot be fulfilled on ${plural}.${CLERUM_GROUP} "${name}": ${why}`
     )
-
-  const strictFirst = STRICT_CAPTURE.ordering.first === 'strict'
 
   /**
    * Strict field validation of a Host write: throws the captured refusal when
@@ -487,7 +502,12 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       const { namespace, plural, body, fieldValidation } = params
       const name = body.metadata.name
       createBodies.push(sentWrite({ ...params, name }))
-      if (strictFirst) rejectUndeclared(plural, body, fieldValidation)
+      if (createFailure) {
+        const failure = createFailure
+        createFailure = undefined
+        throw failure
+      }
+      rejectUndeclared(plural, body, fieldValidation)
       if (objects.has(keyOf(namespace, plural, name))) {
         throw kubernetesStatus(
           409,
@@ -495,7 +515,6 @@ function createApiserver(crd: HostCrdApprovalVersion) {
           `${plural}.${CLERUM_GROUP} "${name}" already exists`
         )
       }
-      if (!strictFirst) rejectUndeclared(plural, body, fieldValidation)
       const { status: _ignored, ...admitted } = admit(plural, copy(body))
       const created = copy({
         ...admitted,
@@ -519,7 +538,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
         replaceFailure = undefined
         throw failure
       }
-      if (strictFirst) rejectUndeclared(plural, body, fieldValidation)
+      rejectUndeclared(plural, body, fieldValidation)
       const current = requireCurrent(namespace, plural, name)
       const precondition = body.metadata?.resourceVersion
       if (!precondition) {
@@ -543,7 +562,6 @@ function createApiserver(crd: HostCrdApprovalVersion) {
           `Precondition failed: UID in precondition: ${body.metadata.uid}, UID in object meta: ${current.metadata.uid}`
         )
       }
-      if (!strictFirst) rejectUndeclared(plural, body, fieldValidation)
       return update(namespace, plural, current, admit(plural, copy(body)))
     },
     async patchNamespacedCustomObject({
@@ -602,6 +620,9 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   const failNextReplace = (error: Error) => {
     replaceFailure = error
   }
+  const failNextCreate = (error: Error) => {
+    createFailure = error
+  }
   const failLists = (plural: ClerumResourceType, error?: Error) => {
     if (error) listFailures.set(plural, error)
     else listFailures.delete(plural)
@@ -616,6 +637,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
     listCalls,
     failNextRead,
     failNextReplace,
+    failNextCreate,
     failLists,
   }
 }
@@ -733,6 +755,7 @@ export function buildHostRouteHarness(options: HostRouteHarnessOptions = {}): Ho
     listCalls: apiserver.listCalls,
     failNextRead: apiserver.failNextRead,
     failNextReplace: apiserver.failNextReplace,
+    failNextCreate: apiserver.failNextCreate,
     failLists: apiserver.failLists,
     dispose() {
       for (const spy of spies) spy.mockRestore()
