@@ -48,6 +48,15 @@ export const WORKFLOW_TRIGGER_CONDITIONS =
 export const GFS_DOWNLOAD_REGISTERED_WHEN =
   "By default it never asks, and it is registered only where the Host's GFS download store is available and the agent holds gfs.read."
 
+/**
+ * Derived from `gfsDownloadStore` and `gfsScopes` only: a store plus
+ * `gfs.write`. The uploads read the caller root, not the store, so an
+ * unavailable store keeps them and only a missing caller root turns them off;
+ * both are pinned in the producer test, not recorded as contexts.
+ */
+export const GFS_UPLOAD_REGISTERED_WHEN =
+  'By default it never asks, and it is registered only where the Host has a GFS download store and the agent holds gfs.write.'
+
 export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'browser_click', asks: 'never' },
   { name: 'browser_get_content', asks: 'never' },
@@ -70,6 +79,11 @@ export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'clerum__gfs_accessible', asks: 'never' },
   { name: 'clerum__gfs_copy', asks: 'never' },
   { name: 'clerum__gfs_create_file', asks: 'never' },
+  {
+    name: 'clerum__gfs_create_file_from_workspace',
+    asks: 'never',
+    registeredWhen: GFS_UPLOAD_REGISTERED_WHEN,
+  },
   { name: 'clerum__gfs_create_folder', asks: 'never' },
   { name: 'clerum__gfs_download', asks: 'never', registeredWhen: GFS_DOWNLOAD_REGISTERED_WHEN },
   { name: 'clerum__gfs_list', asks: 'never' },
@@ -79,6 +93,11 @@ export const APPROVAL_TOOL_CATALOG: ReadonlyArray<ApprovalToolCatalogEntry> = [
   { name: 'clerum__gfs_save_attachment', asks: 'never' },
   { name: 'clerum__gfs_stat', asks: 'never' },
   { name: 'clerum__gfs_write', asks: 'never' },
+  {
+    name: 'clerum__gfs_write_from_workspace',
+    asks: 'never',
+    registeredWhen: GFS_UPLOAD_REGISTERED_WHEN,
+  },
   { name: 'clerum__session_search', asks: 'never' },
   { name: 'clerum__spillover_read', asks: 'never' },
   { name: 'clerum__tool_call', asks: 'never' },

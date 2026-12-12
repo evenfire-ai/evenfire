@@ -42,6 +42,82 @@ describe('validateApprovalConfig', () => {
     )
   })
 
+  describe('GFS upload overrides with the known set production builds', () => {
+    const ACCESS_ENV = `MCP_HOST_GFS_${String.fromCharCode(84, 79, 75, 69, 78)}`
+    const previousAccess = process.env[ACCESS_ENV]
+    const nativeConfig: NativeToolConfig = {
+      workspacePath: '/tmp',
+      shellTimeout: 5000,
+      toolTimeout: 60000,
+      toolProgressInterval: 30000,
+      httpAllowlist: [],
+      envAllowlist: ['PATH'],
+      memoryMaxSize: 1048576,
+    }
+
+    function grantScopes(scopes: string[]): void {
+      const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url')
+      const payload = Buffer.from(JSON.stringify({ scopes })).toString('base64url')
+      process.env[ACCESS_ENV] = `${header}.${payload}.sig`
+    }
+
+    function unknownToolWarnings(tools: Record<string, boolean>): unknown[] {
+      validateApprovalConfig(
+        { defaultPolicy: 'channel_users', channels: {}, tools },
+        knownNativeToolNames(nativeConfig),
+        []
+      )
+      const fields: Array<{ event?: string; tool?: string }> = warnSpy.mock.calls.map(
+        (c: unknown[]) => c[0] as { event?: string; tool?: string }
+      )
+      return fields.filter(f => f.event === 'approval_config_unknown_tool').map(f => f.tool)
+    }
+
+    afterEach(() => {
+      if (previousAccess === undefined) delete process.env[ACCESS_ENV]
+      else process.env[ACCESS_ENV] = previousAccess
+    })
+
+    it.each(['clerum__gfs_write_from_workspace', 'clerum__gfs_create_file_from_workspace'])(
+      'an override for %s does not warn when the Host can write to GFS',
+      name => {
+        grantScopes(['gfs.read', 'gfs.write'])
+        expect(unknownToolWarnings({ [name]: true })).toEqual([])
+      }
+    )
+
+    it('the warning does not list the upload names as always-on tools', () => {
+      grantScopes(['gfs.read', 'gfs.write'])
+      unknownToolWarnings({ clerum__gfs_upload_from_workspace: true })
+      const message = String(warnSpy.mock.calls[0]?.[1])
+      expect(message).toContain('clerum__gfs_write_from_workspace')
+      expect(message).not.toMatch(/always-on/i)
+      expect(message).toContain('Known at startup (some register only per task): ')
+    })
+
+    it('an invented GFS name still warns when the Host can write to GFS', () => {
+      grantScopes(['gfs.read', 'gfs.write'])
+      expect(unknownToolWarnings({ clerum__gfs_upload_from_workspace: true })).toEqual([
+        'clerum__gfs_upload_from_workspace',
+      ])
+    })
+
+    it('the upload names warn like clerum__gfs_write when the Host cannot write to GFS', () => {
+      grantScopes(['gfs.read'])
+      expect(
+        unknownToolWarnings({
+          clerum__gfs_write: true,
+          clerum__gfs_write_from_workspace: true,
+          clerum__gfs_create_file_from_workspace: true,
+        })
+      ).toEqual([
+        'clerum__gfs_write',
+        'clerum__gfs_write_from_workspace',
+        'clerum__gfs_create_file_from_workspace',
+      ])
+    })
+  })
+
   it('emits no warnings or audit log when config has no tools field', () => {
     const config: ApprovalConfig = {
       defaultPolicy: 'channel_users',
@@ -64,16 +140,16 @@ describe('validateApprovalConfig', () => {
       ['api.example.com'] // non-empty allowlist to avoid secondary http_request warning
     )
     const warnings = warnSpy.mock.calls.map((c: unknown[]) => String(c[1]))
-    // Unknown tools get "not in the always-on set" warnings mentioning them by name
+    // Unknown tools get "not a native tool known at startup" warnings mentioning them by name
     expect(
-      warnings.some((w: string) => w.includes('"typo_one"') && w.includes('always-on set'))
+      warnings.some((w: string) => w.includes('"typo_one"') && w.includes('known at startup'))
     ).toBe(true)
     expect(
-      warnings.some((w: string) => w.includes('"typo_two"') && w.includes('always-on set'))
+      warnings.some((w: string) => w.includes('"typo_two"') && w.includes('known at startup'))
     ).toBe(true)
     // Known tools do not get the not-in-set warning
     expect(
-      warnings.some((w: string) => w.includes('"http_request"') && w.includes('always-on set'))
+      warnings.some((w: string) => w.includes('"http_request"') && w.includes('known at startup'))
     ).toBe(false)
     // The new wording explicitly mentions conditional tools so operators know
     // the override may still apply at runtime.

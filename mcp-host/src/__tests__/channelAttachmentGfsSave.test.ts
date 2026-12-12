@@ -483,6 +483,7 @@ describe('S44 & E9 — Explicit EvenDrive save (clerum__gfs_save_attachment) for
       stat: vi.fn(),
       resolve: vi.fn(),
       write: vi.fn(),
+      replaceFromBytes: vi.fn(),
       createFolder: vi.fn(),
       createFile: vi.fn(),
       createFileFromBytes,

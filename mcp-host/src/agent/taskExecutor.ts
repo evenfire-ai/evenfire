@@ -220,6 +220,7 @@ import type { AgentConfig, ExecutorFailoverSupport } from './types'
 // clerum__gfs_copy needs gfs.write too, which always registers create_file.
 const FOLDER_WRITE_TOOLS = [
   'clerum__gfs_create_file',
+  'clerum__gfs_create_file_from_workspace',
   'clerum__gfs_create_folder',
   GFS_SAVE_ATTACHMENT_TOOL,
 ] as const

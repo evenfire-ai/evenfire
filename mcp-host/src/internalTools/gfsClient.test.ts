@@ -1117,6 +1117,14 @@ describe('gfsc client retry: cancellation, deadline, scope and jitter', () => {
           client.write({ drive: 'main', resourceId: 'rid', content: 'x', ifMatch: 1 }, call),
       ],
       [
+        'replaceFromBytes',
+        (client, call) =>
+          client.replaceFromBytes(
+            { drive: 'main', resourceId: 'rid', contentBase64: 'eA==', ifMatch: 1 },
+            call
+          ),
+      ],
+      [
         'createFile',
         (client, call) =>
           client.createFile(

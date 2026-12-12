@@ -121,6 +121,7 @@ beforeAll(async () => {
   host = await fs.mkdtemp(join(tmpdir(), 'gfs-web-links-'))
   callerWorkspacePath = join(host, 'users', 'caller-a')
   await fs.mkdir(callerWorkspacePath, { recursive: true, mode: 0o700 })
+  await fs.writeFile(join(callerWorkspacePath, 'upload.md'), '# uploaded from the workspace\n')
   downloadStore = new GfsDownloadStore(host)
   await downloadStore.initialize()
 })
@@ -222,10 +223,11 @@ async function gfsc(input: string, init?: RequestInit): Promise<Response> {
     return json(200, producer.ok(await producer.listChildren(store, DRIVE, children[1]!, {})))
   const content = /^\/v1\/resources\/([^/]+)\/content$/.exec(url.pathname)
   if (content && method === 'PUT') {
-    const body = JSON.parse(String(init!.body)) as { content: string }
-    const current = await stored(content[1]!)
-    const updated = { ...current, version: current.version + 1, bytes: body.content.length }
-    return json(200, producer.ok(producer.toView(updated)))
+    const answer = producer.replaceContent(
+      await stored(content[1]!),
+      JSON.parse(String(init!.body))
+    )
+    return json(answer.status, answer.body)
   }
   if (content) {
     const view = (await producer.statResource(store, DRIVE, content[1]!)) as {
@@ -280,7 +282,14 @@ function tools(
       : {}
   const all = [
     ...buildGfsReadTools(client, { referencedFiles: new Map(), webLinkBase, ...workspace }),
-    ...buildGfsWriteTools(client, { webLinkBase }),
+    ...buildGfsWriteTools(client, {
+      webLinkBase,
+      upload: {
+        workspaceRoot: callerWorkspacePath,
+        outputRoot: callerWorkspacePath,
+        secretEntriesProvider: () => [],
+      },
+    }),
     ...buildGfsAttachmentSaveTools(client, [attachment], undefined, { webLinkBase }),
     ...buildGfsCopyTools(client, { webLinkBase }),
   ]
@@ -382,6 +391,22 @@ const LINKED: Array<[string, Call, Record<string, unknown>]> = [
       args: { drive: DRIVE, parentResourceId: FOLDER_RID, name: 'a.md', content: '# a' },
     },
     { ok: true },
+  ],
+  [
+    'create_file_from_workspace',
+    {
+      name: 'clerum__gfs_create_file_from_workspace',
+      args: { drive: DRIVE, path: 'upload.md', parentResourceId: FOLDER_RID, name: 'up.md' },
+    },
+    { path: 'upload.md', redaction: 'scanned' },
+  ],
+  [
+    'write_from_workspace',
+    {
+      name: 'clerum__gfs_write_from_workspace',
+      args: { ...target(FILE_RID), path: 'upload.md', ifMatch: 4 },
+    },
+    { path: 'upload.md', redaction: 'scanned' },
   ],
   [
     'create_folder',

@@ -68,6 +68,17 @@ call. `remote` prints each URL with its user name and password replaced by
   [Configure guardrails](configure-guardrails.md#file_read-rules-cover-git_read-reads)).
   Hooks see the call as `git_read`.
 
+The two GFS workspace upload tools read a workspace file and write it to a
+GFS drive, so their approval follows both the GFS tool that takes the same
+content inline and `file_read`:
+
+- `tools.clerum__gfs_create_file: true` or `tools.file_read: true` also make
+  `clerum__gfs_create_file_from_workspace` ask.
+- `tools.clerum__gfs_write: true` or `tools.file_read: true` also make
+  `clerum__gfs_write_from_workspace` ask.
+- A `false` on an upload tool runs it with no card only when neither of the
+  tools it follows is `true`.
+
 Pending approvals are kept in mcp-host's conversation store. The default store
 (`CLERUM_SESSION_STORE=memory`) is in memory, so a pod restart loses them.
 Stateless Hosts use the SQLite store on their workspace volume, and the
@@ -691,11 +702,15 @@ field the request leaves out but the CRD fills in by default shows as
 `new: null` in the summary, while the `host_approval_changed` line follows what
 was stored and does not list it. It is capped at 4096 characters. If the change
 is larger, other tools are dropped first, then long string values become
-`(value too long)`, then the field values
-become counts (the changed `modeCeiling` and `defaultPolicy` keep their old and
-new values, and every native tool entry stays). If even that cannot fit,
+`(value too long)`, then the summary is reduced to counts marked
+`truncated: true`. The reduced summary keeps the old and new values of every
+field that decides whether a person is asked, who, and through which channel:
+the changed `modeCeiling`, `defaultPolicy`, and each channel's `enabled` and
+`allowModeChange`. `shellClassifierModel` shows only as a count, approvers
+only as totals, and every native tool entry stays. If even that cannot fit,
 control-api logs a `host_approval_summary_oversize` warning and cuts native
-entries, counting them in `nativeToolsTruncated`. A PUT without a version
+tool entries from the end, counting them in `nativeToolsTruncated`; it never
+cuts those decision fields. A PUT without a version
 cannot change `spec.approval`, so it stores no summary.
 
 Retention is not set by this feature. Log lines last as long as your log

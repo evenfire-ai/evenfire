@@ -118,7 +118,7 @@ export interface TurnContextReferencedFolder {
 
 /** Which folder tools the turn's built registry holds; absent means none. */
 export interface TurnContextFolderTools {
-  /** clerum__gfs_create_file, clerum__gfs_create_folder or clerum__gfs_save_attachment. */
+  /** A tool that takes the folder as `parentResourceId`: create_file (inline or from the workspace), create_folder or save_attachment. */
   write: boolean
   /** clerum__gfs_list. */
   list: boolean
