@@ -175,16 +175,17 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /** One "you are not linked" notice per Slack user per conversation per day. */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
-// One notice for every refused Slack or Teams sender: no matching email, not
-// linked, or removed. It names no email address, the sender's or anyone else's.
+// Slack: one notice for every refused sender (no matching email, not linked, or
+// removed); it names no email address. Teams links only through Connect
+// Microsoft Teams, so its notice says that.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
   'If you use Evenfire with a different email, link this account from your Evenfire ' +
   'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
-  "I can't accept messages from this Teams account. Contact your organization's admin. " +
-  'If you use Evenfire with a different email, link this account from your Evenfire ' +
-  'profile: Social channels > Teams.'
+  "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
+  'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+  'If you think you should already have access, contact your admin.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
@@ -3859,12 +3860,15 @@ export class ChannelReader {
    * that channel's adapter; any other result through the adapter of its runtime
    * channel or the medium's default.
    * A result is acknowledged once its adapter's send returns without throwing.
-   * The result id is passed as `runId`, so a disconnected adapter or an email
-   * with no recipient throws; the result stays in mcp-host for the next cycle,
-   * and later results of the same poll are still attempted. A result Telegram
-   * or Slack has nothing to send for (empty text and no attachment the adapter
-   * can deliver, including file attachments mcp-host stripped on the first
-   * read) is acknowledged without a message.
+   * The result id is passed as `runId`, so a disconnected Telegram or Slack
+   * adapter, or an unresolved Slack channel, throws; the result stays in
+   * mcp-host for the next cycle, and later results of the same poll are still
+   * attempted. A result Telegram or Slack has nothing to send for (empty text
+   * and no attachment the adapter can deliver, including file attachments
+   * mcp-host stripped on the first read) is acknowledged without a message.
+   * The email adapter does not read `runId`, so an email-origin result it cannot
+   * send (no known recipient, which is every cron result, or no SMTP
+   * transporter) is acknowledged without a message, as on `dev`.
    */
   private async pollCronResults(): Promise<void> {
     try {
@@ -3885,8 +3889,8 @@ export class ChannelReader {
           `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
         )
         try {
-          // The cron result id as runId makes the Telegram, Slack and email adapters
-          // throw on a send that did not happen, so an undelivered result is not
+          // The cron result id as runId makes the Telegram and Slack adapters throw
+          // on a send that did not happen, so their undelivered results are not
           // acknowledged (mcp-host deletes a result on the ack).
           await adapter.sendMessage(
             result.origin.channelId,

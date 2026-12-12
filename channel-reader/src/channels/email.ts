@@ -5,13 +5,7 @@ import { ImapFlow } from 'imapflow'
 import * as nodemailer from 'nodemailer'
 import { config } from '../config'
 import { logCaughtError } from '../safeLog'
-import {
-  Attachment,
-  ChannelAdapter,
-  FetchMessagesOptions,
-  Message,
-  SendMessageOptions,
-} from '../types'
+import { Attachment, ChannelAdapter, FetchMessagesOptions, Message } from '../types'
 import { isAllowedSender } from './base'
 
 export class EmailAdapter implements ChannelAdapter {
@@ -196,12 +190,10 @@ export class EmailAdapter implements ChannelAdapter {
     channelId: string,
     content: string,
     replyToMessageId?: string,
-    attachments?: Attachment[],
-    options?: SendMessageOptions
+    attachments?: Attachment[]
   ): Promise<string | undefined> {
     if (!this.transporter) {
       console.warn('[Email] SMTP transporter not configured, cannot send message')
-      if (options?.runId) throw new Error('email_not_connected')
       return undefined
     }
 
@@ -210,7 +202,6 @@ export class EmailAdapter implements ChannelAdapter {
 
     if (!recipientEmail) {
       console.warn('[Email] Cannot determine recipient email, cannot send reply')
-      if (options?.runId) throw new Error('email_recipient_unknown')
       return undefined
     }
 

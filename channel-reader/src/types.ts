@@ -399,16 +399,17 @@ export interface SendMessageOptions {
   /**
    * The id of the work that must not treat a send that did not happen as
    * delivered: a run's task id, a workflow notification delivery id, or a cron
-   * result id. With it the Slack, Telegram and email adapters throw where they
-   * would otherwise return quietly: a disconnected client or SMTP transporter,
-   * an unresolved Slack channel, an email with no known recipient, or a Slack
-   * post that returns no message timestamp. Telegram and Slack still return
-   * without sending and without throwing when there is nothing to send (empty
-   * text and no attachment; Telegram also when it filters out every
-   * attachment). A failed document upload is still logged and not thrown; a
-   * failed Telegram image send throws, as on `dev`; Teams does not read it (its
-   * sends throw on every failure). It is also stamped on Slack API error logs
-   * as `taskId`, so for a delivery or a cron result that field carries that id.
+   * result id. With it the Slack and Telegram adapters throw where they would
+   * otherwise return quietly: a disconnected client, an unresolved Slack
+   * channel, or a Slack post that returns no message timestamp. Telegram and
+   * Slack still return without sending and without throwing when there is
+   * nothing to send (empty text and no attachment; Telegram also when it
+   * filters out every attachment). A failed document upload is still logged and
+   * not thrown; a failed Telegram image send throws, as on `dev`; Teams does not
+   * read it (its sends throw on every failure). The email adapter does not read
+   * it: an email send with no transporter or no known recipient returns without
+   * sending, as on `dev`. It is also stamped on Slack API error logs as
+   * `taskId`, so for a delivery or a cron result that field carries that id.
    */
   runId?: string
   teamsActions?: Array<{
