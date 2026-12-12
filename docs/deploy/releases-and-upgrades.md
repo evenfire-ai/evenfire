@@ -980,10 +980,10 @@ through control-api:
   `shellClassifierModel`, `allowModeChange` or `channels.teams`. Before, the
   API server pruned such a field and the write succeeded. Apply the current
   Host CRD before you send these fields.
-- Such a write that also carries a key the Host schema does not declare
-  outside `spec.approval` is now refused with the ordinary 422 naming that
-  key, on the current CRD too; before, the API server pruned the key. A
-  strict-validation refusal that names no readable field gets that answer
-  too, with one entry naming `spec`; any other 400 is passed through as
-  before. A Host write that does not change `spec.approval` is sent as
-  before.
+- When every field such a write carries that the Host schema does not
+  declare is outside `spec.approval`, the answer is the ordinary 422 with
+  only `errors`, one entry per field, on any Host CRD; before, the API
+  server pruned such a field. A strict-validation refusal that names no
+  readable field gets that answer too, with one entry naming `spec`; any
+  other 400 is passed through as before. A Host write that does not change
+  `spec.approval` is sent as before.
