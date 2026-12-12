@@ -41,7 +41,7 @@ export async function applyWorkflowApprovalLinkCodeUnique(
        AND consumed_at IS NULL
   `)
   await db.query(`
-    CREATE UNIQUE INDEX idx_wamc_unconsumed_link_code
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_wamc_unconsumed_link_code
       ON workflow_approval_medium_challenges (medium, code_hash)
       WHERE provider_user_id = '__reader_link__' AND consumed_at IS NULL
   `)
