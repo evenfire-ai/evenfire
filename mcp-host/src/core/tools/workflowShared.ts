@@ -1,4 +1,5 @@
 import * as fs from 'node:fs'
+import { logger } from '../../logger'
 import { getJwtRuntimeBinding } from '../../workflow/mcpHostRuntimeJwt'
 import { createMcpHostRuntimeAuthFromValues } from '../../workflow/runtimeAuthFactory'
 import type { McpHostRuntimeAuth } from '../../workflow/userApprovalRequester'
@@ -121,9 +122,13 @@ function workflowControlTokenFromEnvOrFile(getEnv: EnvGetter): string | undefine
     const fileToken = fs.readFileSync(tokenFile, 'utf8').trim()
     return fileToken || undefined
   } catch (error) {
-    console.warn(
-      '[WorkflowTools] Could not read MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE; continuing without a persisted workflow-control token.',
-      error instanceof Error ? error.message : String(error)
+    const code = (error as NodeJS.ErrnoException | undefined)?.code
+    logger.warn(
+      {
+        component: 'WorkflowTools',
+        errorCode: typeof code === 'string' && /^[A-Z0-9_]+$/.test(code) ? code : 'UNKNOWN',
+      },
+      'Could not read MCP_HOST_WORKFLOW_CONTROL_TOKEN_FILE; continuing without a persisted workflow-control token'
     )
     // Approval requests can still fail closed through normal runtime auth checks.
     // This token is only preserved when rotated auth state is persisted after refresh.

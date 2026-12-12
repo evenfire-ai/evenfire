@@ -514,6 +514,9 @@ export async function handleMessageRoute(
     // boot rehydration of a persisted approval bind a turn's identity.
     delete message.admittedLinkedUserId
     delete (message as IncomingMessage & { linkedUserId?: unknown }).linkedUserId
+    // Server-owned: set only by `MessageQueue.createTaskFromCron` on a cron turn;
+    // a client value never reaches `cron_manage` or a session key.
+    delete message.providerTarget
 
     // Identity invariant for the desktop / rpc channel: the sender MUST be the
     // trusted rpc-proxy edge user, regardless of what the body claims.

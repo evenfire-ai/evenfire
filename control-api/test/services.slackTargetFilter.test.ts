@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { rootLogger } from '../src/observability/logger.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { secretKeyNames } from '../src/services/secretKeyNames.js'
 import { listSlackApprovalTargets } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
@@ -189,22 +190,39 @@ describe('listSlackApprovalTargets Secret filtering', () => {
     expect(targets.items.map(target => target.channelName)).toEqual(['agent-a-slack'])
   })
 
-  it('warns with the Secret ref and the cause when a target is dropped for an unreadable Secret', async () => {
+  it('logs the namespace, Secret name, status and error name when a target is dropped for an unreadable Secret', async () => {
     // Failing open is right here, but silence is not: RBAC drift is a real
     // condition on these clusters, and without this line a target disappears
     // from the picker with nothing anywhere to say why.
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
-    const gateway = new MockGateway('channels')
-    await seedSlackChannel(gateway, { name: 'agent-a-unreadable' })
+    const warn = vi.spyOn(rootLogger, 'warn').mockImplementation(() => undefined)
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const gateway = new MockGateway('channels')
+      await seedSlackChannel(gateway, { name: 'agent-a-unreadable' })
 
-    const targets = await listSlackApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
+      const targets = await listSlackApprovalTargets({
+        gateway: gateway as never,
+        userId: 'user-1',
+      })
 
-    expect(targets.items).toEqual([])
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn.mock.calls[0][0]).toBe(
-      '[WorkflowApprovalMedium] Slack target hidden: cannot read Secret ' +
-        '"channels/agent-a-unreadable-credentials": secrets "agent-a-unreadable-credentials" unreadable'
-    )
-    warn.mockRestore()
+      expect(targets.items).toEqual([])
+      expect(readSecretRefs()).toEqual(['channels/agent-a-unreadable-credentials'])
+      expect(warn).toHaveBeenCalledTimes(1)
+      // Exact equality keeps the raw Kubernetes error message out of the line.
+      expect(warn).toHaveBeenCalledWith(
+        {
+          event: 'slack_approval_target_secret_unreadable',
+          namespace: 'channels',
+          secretName: 'agent-a-unreadable-credentials',
+          status: 403,
+          errorName: 'Error',
+        },
+        'Slack approval target hidden: its credentials Secret could not be read'
+      )
+      expect(consoleWarn).not.toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+      consoleWarn.mockRestore()
+    }
   })
 })

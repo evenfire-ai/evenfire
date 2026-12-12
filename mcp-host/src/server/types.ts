@@ -120,7 +120,7 @@ export interface IncomingMessage {
    * identity gates stay off. Read by `resolveCronTaskSessionKey` (the cron
    * task's key) and by `cron_manage` create (the new job's origin). A channel
    * message's key reads `providerIdentity.providerTarget` and ignores this
-   * field.
+   * field. The message route deletes a client-sent value.
    */
   providerTarget?: ProviderIdentity['providerTarget']
   traceContext?: TraceContextV1 | null
