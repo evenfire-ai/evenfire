@@ -13,6 +13,7 @@ import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter } from '../types'
 import conversationQueueSaturatedAnswer from './fixtures/slack-handoff-response-conversation-queue-saturated.json'
 import enrollmentAdapterUnavailableAnswer from './fixtures/slack-handoff-response-enrollment-adapter-unavailable.json'
+import handlerThrewAnswer from './fixtures/slack-handoff-response-handler-threw.json'
 import messageAdapterUnavailableAnswer from './fixtures/slack-handoff-response-message-adapter-unavailable.json'
 
 vi.hoisted(() => {
@@ -225,6 +226,42 @@ describe('shared Slack hand-off response fixtures', () => {
     expect(deliverable.canDeliver).toHaveBeenCalledTimes(1)
     expect(answer).toEqual({ status: 200, body: { ok: true } })
     expect(answer).not.toEqual(messageAdapterUnavailableAnswer)
+    expect(paths).toEqual([AUTHORIZE_PATH])
+  })
+
+  it('the hand-off server emits the shared handler-threw fixture, and the repeat is accepted', async () => {
+    silenceConsole()
+    const paths: string[] = []
+    const fetchMock = vi.fn(async (input: string | URL | Request) => {
+      paths.push(new URL(String(input)).pathname)
+      return jsonResponse(403, { error: 'forbidden' })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    // The handler throws before it accepts the event: its check that the adapter
+    // can deliver fails once.
+    const adapter = slackAdapter(true)
+    vi.mocked(adapter.canDeliver!).mockImplementationOnce(() => {
+      throw new Error('fixture adapter failure')
+    })
+    const reader = new ChannelReader({
+      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const answers: HandoffAnswer[] = []
+    const requests = await withHandoffServer(reader, async post => {
+      answers.push(await post(messageHandoff('ev-fixture-threw')))
+      // Nothing of the first delivery reached mcp-host.
+      expect(paths).toEqual([])
+      answers.push(await post(messageHandoff('ev-fixture-threw')))
+    })
+    await reader.flushConversationQueues()
+
+    expect(requests).toBe(2)
+    expect(adapter.canDeliver).toHaveBeenCalledTimes(2)
+    expect(answers).toEqual([handlerThrewAnswer, { status: 200, body: { ok: true } }])
+    // The throw left no accept mark: the repeat of the same event ran, once.
     expect(paths).toEqual([AUTHORIZE_PATH])
   })
 

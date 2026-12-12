@@ -113,6 +113,13 @@ const QUEUE_SATURATED = channelReaderAnswer(
     import.meta.url
   )
 )
+// channel-reader's hand-off handler threw before it accepted the event.
+const HANDLER_THREW = channelReaderAnswer(
+  new URL(
+    '../../channel-reader/src/__tests__/fixtures/slack-handoff-response-handler-threw.json',
+    import.meta.url
+  )
+)
 const OK: FakeResponse = { status: 200, body: { ok: true } }
 const RETRY_ANSWER: WebhookAnswer = { status: 503, body: { error: 'channel_reader_retry' } }
 const ACCEPTED: WebhookAnswer = { status: 200, body: { ok: true } }
@@ -524,8 +531,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
   // (channel-reader/src/handoffServer.ts). A later delivery can succeed, so Slack is asked
   // for one, up to its last retry.
   it('a 500 from channel-reader answers 503, and the retry is handed off', async () => {
-    const THREW: FakeResponse = { status: 500, body: { error: 'internal_error' } }
-    channelReader.setResponder((_handoff, index) => (index === 0 ? THREW : OK))
+    channelReader.setResponder((_handoff, index) => (index === 0 ? HANDLER_THREW : OK))
     const event = humanMessage()
     expect(await deliver(TARGET_OPEN, event)).toEqual(RETRY_ANSWER)
     expect(await deliver(TARGET_OPEN, event, '1')).toEqual(ACCEPTED)
@@ -539,7 +545,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     // An enrollment is retried the same way.
     channelReader.handoffs.length = 0
     channelReader.endings.length = 0
-    channelReader.setResponder((_handoff, index) => (index === 0 ? THREW : OK))
+    channelReader.setResponder((_handoff, index) => (index === 0 ? HANDLER_THREW : OK))
     const enrollment = enrollmentEvent('135792')
     expect(await deliver(TARGET_OPEN, enrollment)).toEqual(RETRY_ANSWER)
     expect(await deliver(TARGET_OPEN, enrollment, '1')).toEqual(ACCEPTED)
@@ -549,7 +555,7 @@ describe('Slack acknowledgement after the channel-reader handoff', () => {
     ])
 
     // At Slack's last retry the event is dropped with an error record.
-    channelReader.setResponder(() => THREW)
+    channelReader.setResponder(() => HANDLER_THREW)
     expect(await deliver(TARGET_OPEN, humanMessage(), '3')).toEqual(ACCEPTED)
     expect(errorEntries('slack_handoff_dropped')).toEqual([
       expect.objectContaining({ status: 500, error: 'internal_error' }),
