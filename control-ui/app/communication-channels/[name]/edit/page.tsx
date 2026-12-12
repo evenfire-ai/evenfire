@@ -139,8 +139,9 @@ export default function EditCommunicationChannelPage() {
     CommunicationChannelCondition[] | undefined
   >(undefined)
   const [statusError, setStatusError] = useState('')
-  // Drops the status of a page load that a later poll has overtaken.
-  const statusRequestId = useRef(0)
+  // Counts the polls that brought a status, so a page load that answers after
+  // one of them does not replace it with an older status.
+  const statusPollsApplied = useRef(0)
 
   function backToChannels() {
     router.push(CONTROL_ROUTES.externalChannels.root)
@@ -179,7 +180,7 @@ export default function EditCommunicationChannelPage() {
     async function load() {
       setLoading(true)
       setLoadError('')
-      const statusId = ++statusRequestId.current
+      const pollsAppliedAtStart = statusPollsApplied.current
       try {
         const [channelResponse, hostsResponse] = await Promise.all([
           apiGet(`/api/v1/admin/communication-channels/${encodeURIComponent(name)}`).catch(
@@ -203,7 +204,7 @@ export default function EditCommunicationChannelPage() {
           ? hostsResponse
           : hostsResponse.items || hostsResponse.hosts || []
         setItem(nextItem)
-        if (statusId === statusRequestId.current) {
+        if (pollsAppliedAtStart === statusPollsApplied.current) {
           setStatusConditions(nextItem.status?.conditions)
           setStatusError('')
         }
@@ -242,7 +243,6 @@ export default function EditCommunicationChannelPage() {
     async function pollStatus() {
       if (pending) return
       pending = true
-      statusRequestId.current += 1
       try {
         const response = await apiGet(
           `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
@@ -255,6 +255,7 @@ export default function EditCommunicationChannelPage() {
           setStatusError(`Communication channel ${name} was not found.`)
           return
         }
+        statusPollsApplied.current += 1
         setStatusConditions(polled.status?.conditions)
         setStatusError('')
       } catch (error) {

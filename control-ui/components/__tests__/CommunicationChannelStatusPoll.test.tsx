@@ -153,6 +153,38 @@ describe('communication channels list: status poll and other reads', () => {
     expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()
   })
 
+  it('a tick during the reload after a delete does not discard its answer', async () => {
+    await renderList()
+    fireEvent.click(screen.getAllByRole('button', { name: /actions/i })[0])
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Delete' }))
+    await flush()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    await flush()
+    expect(reads).toHaveLength(2)
+
+    await tick()
+    await answer(1, { items: [channel('kept-channel')] })
+    expect(screen.getByText('kept-channel')).toBeVisible()
+    expect(screen.queryByText('deleted-channel')).not.toBeInTheDocument()
+
+    // The poll goes on after the reload.
+    await tick()
+    expect(reads).toHaveLength(3)
+  })
+
+  it('a tick during the first load does not discard its answer', async () => {
+    render(
+      <ToastProvider>
+        <CommunicationChannelsContent provider="telegram" />
+      </ToastProvider>
+    )
+    await flush()
+    expect(reads).toHaveLength(1)
+    await tick()
+    await answer(0, { items: [channel('kept-channel')] })
+    expect(screen.getByText('kept-channel')).toBeVisible()
+  })
+
   it('a tick sends no read while the previous poll is pending, and the next one does', async () => {
     await renderList()
     await tick()
@@ -215,6 +247,28 @@ describe('edit communication channel: status poll and other reads', () => {
     // The poll read the channel before the save.
     await answer(1, { item: channel('telegram-alerts') })
     expect(screen.getByLabelText(/Telegram bot handle/)).toHaveValue('@stored_bot')
+  })
+
+  it('a tick during the page load does not discard its credentials status', async () => {
+    render(
+      <ToastProvider>
+        <EditCommunicationChannelPage />
+      </ToastProvider>
+    )
+    await flush()
+    expect(reads).toHaveLength(1)
+    await tick()
+    await answer(0, {
+      item: {
+        ...channel('telegram-alerts'),
+        status: {
+          conditions: [{ type: 'SecretResolved', status: 'True', reason: 'SecretFound' }],
+        },
+      },
+    })
+    // The poll that the tick sent is still pending.
+    expect(reads).toHaveLength(2)
+    expect(screen.getByText('Credentials ready')).toBeVisible()
   })
 
   it('a tick sends no read while the previous poll is pending, and the next one does', async () => {

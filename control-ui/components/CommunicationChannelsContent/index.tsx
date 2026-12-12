@@ -21,6 +21,7 @@ export function CommunicationChannelsContent({
   // Only the newest list read may write state: a poll that lands after a later
   // reload (for example the one a delete triggers) would bring back old rows.
   const listRequestId = useRef(0)
+  const listReadsPending = useRef(0)
 
   // Reads the list without touching `loading`, so the periodic status poll
   // neither shows the skeleton nor spins and disables the reload button. The
@@ -28,6 +29,7 @@ export function CommunicationChannelsContent({
   // without one, so a reload after a delete never gets a poll's older answer.
   const refreshChannels = useCallback(async (signal?: AbortSignal) => {
     const id = ++listRequestId.current
+    listReadsPending.current += 1
     try {
       const channelsResponse = (await apiGet(
         '/api/v1/admin/communication-channels',
@@ -44,6 +46,8 @@ export function CommunicationChannelsContent({
       setError(
         nextError instanceof Error ? nextError.message : 'Failed to load communication channels'
       )
+    } finally {
+      listReadsPending.current -= 1
     }
   }, [])
 
@@ -62,20 +66,13 @@ export function CommunicationChannelsContent({
   }, [])
 
   // The credentials badge follows the status host-context-controller writes.
-  // A tick that finds the previous poll still pending does nothing.
+  // A tick that finds any list read still pending does nothing: a newer read
+  // would discard the answer of that one.
   useEffect(() => {
     const controller = new AbortController()
-    let pending = false
-    async function pollChannels() {
-      if (pending) return
-      pending = true
-      try {
-        await refreshChannels(controller.signal)
-      } finally {
-        pending = false
-      }
-    }
-    const id = setInterval(() => void pollChannels(), 10_000)
+    const id = setInterval(() => {
+      if (listReadsPending.current === 0) void refreshChannels(controller.signal)
+    }, 10_000)
     return () => {
       clearInterval(id)
       controller.abort()
