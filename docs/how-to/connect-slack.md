@@ -639,7 +639,12 @@ is the only one of them that can happen:
   `app_mention`), the new reader hands off both, and that `channel-reader` does
   not recognise the second one as a repeat. In the same way, a mention whose
   first event ended in a retryable error can be handled again from the other
-  event. Slack does not send a button click again: it shows the user an error
+  event. With `channel-reader` from v0.12.1 or earlier, a mention can run twice
+  even when nothing fails: where the app answers only when mentioned, a message
+  that starts with the mention is handed off from both events, and that
+  `channel-reader` can accept the second one while it is still checking the
+  sender of the first. The agent then runs twice and can reply twice.
+  Slack does not send a button click again: it shows the user an error
   although the result is delivered, and a second click can deliver it twice.
 - **New reader, control-api from before v0.13.0.** The reader asks control-api
   for the bot's user id for every message or mention from a person, and that
