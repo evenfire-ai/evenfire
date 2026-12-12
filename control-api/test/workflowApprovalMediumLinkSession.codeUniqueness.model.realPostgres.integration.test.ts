@@ -164,6 +164,7 @@ function permutations<T>(items: T[]): T[][] {
 // One operation of a round, as the driver sees it.
 
 type Running = {
+  kind: Op['kind']
   label: string
   codes: Code[]
   state: 'running' | 'parked' | 'done'
@@ -370,10 +371,13 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
     async run(model: Model, real: Real): Promise<void> {
       const before = await readRows()
       const running = this.ops.map<Running>((op, index) => ({
+        kind: op.kind,
         label: `${op.kind}${index}`,
         codes: op.kind === 'create' ? [...op.codes] : [],
         state: 'running',
       }))
+      // The operation of each statement, in the order the scheduler sent them.
+      const sent: Running[] = []
       testState.beforeQuery = text => {
         const op = opStore.getStore()
         if (!op) return undefined
@@ -381,6 +385,7 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
         op.state = 'parked'
         return real.scheduler.schedule(Promise.resolve(label), label).then(() => {
           op.state = 'running'
+          sent.push(op)
         })
       }
       testState.drawCode = () => {
@@ -410,6 +415,12 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
 
       const after = await readRows()
       countRoundCoverage(this.ops, answers)
+      for (const op of sent) countCoverage(`scheduled ${op.kind} statement`)
+      const interleaved = running.some(op => {
+        const between = sent.slice(sent.indexOf(op), sent.lastIndexOf(op))
+        return between.some(other => other !== op)
+      })
+      if (interleaved) countCoverage('a round with interleaved statements')
       await checkSafety(this.ops, answers, before, after)
       const serial = this.matchingSerialOrder(model, answers, after)
       expect(
@@ -536,6 +547,9 @@ describeRealPostgres('Link session codes, reference model (real PostgreSQL)', ()
       'answer ok',
       'answer code',
       'answer not_found',
+      'scheduled create statement',
+      'scheduled confirm statement',
+      'a round with interleaved statements',
     ]
     expect(exercised.filter(name => !((coverage.get(name) ?? 0) > 0))).toEqual([])
   }, 600_000)
