@@ -883,7 +883,11 @@ describe('HostApprovalsTab', () => {
       await driver.editTool('system_info', 'required')
       await driver.save()
       await waitFor(() => expect(tab.toasts('success')).toEqual([SAVED_IN_TAB]))
-      const notice = () => within(perToolSection() as HTMLElement).queryByRole('status')
+      // The notice's polite live region: the section's only polite status region.
+      const notice = () =>
+        within(perToolSection() as HTMLElement)
+          .getAllByRole('status')
+          .find(node => node.getAttribute('aria-live') === 'polite')
       /** The tab's loads of foo delivered after the save's PUT. */
       const loadsAfterPut = () => {
         const put = fake.log.findIndex(entry => entry.kind === 'write' && entry.path === FOO)

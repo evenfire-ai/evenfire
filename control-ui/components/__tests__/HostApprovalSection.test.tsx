@@ -881,14 +881,24 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
     vi.unstubAllGlobals()
   })
 
-  /** The section's approval warning notice, or null. */
-  function notice(): HTMLElement | null {
-    return within(section()).queryByRole('status')
+  /**
+   * The notice's polite live region (Important 1), found by its role inside
+   * the section: "Unsaved changes" and the loading state are status regions
+   * too, but not polite ones.
+   */
+  function noticeRegion(): HTMLElement {
+    const regions = within(section())
+      .getAllByRole('status')
+      .filter(node => node.getAttribute('aria-live') === 'polite')
+    if (regions.length !== 1) {
+      throw new Error(`expected one polite live region in the section, found ${regions.length}`)
+    }
+    return regions[0]
   }
 
-  /** The notice's text; throws when the section shows no notice. */
+  /** The notice's text: its live region's, empty while it shows none. */
   function noticeText(): string | null {
-    return within(section()).getByRole('status').textContent
+    return noticeRegion().textContent
   }
 
   /**
@@ -929,11 +939,29 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
 
     expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
     expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
-    expect(within(section()).getByRole('status')).toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
+    expect(noticeRegion()).toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
     expect(sectionMessage()).toBeNull()
     expect((fake.stored('foo') as HostResource).spec.approval).toMatchObject({
       defaultPolicy: 'cli_only',
     })
+  })
+
+  it('announces the warning from a live region mounted empty before the save (Important 1)', async () => {
+    const fake = createSectionFake(undefined, { activeFixedModeChannels: ['foo'] })
+    const { onSettled } = renderSection(fake)
+    // Mounted with the section, and empty: a polite region inserted with its
+    // text already in it is not reliably announced.
+    const live = noticeRegion()
+    expect(live).toHaveAttribute('aria-live', 'polite')
+    expect(live).toBeEmptyDOMElement()
+    expect(live.parentElement, 'no warning style while empty').not.toHaveClass('cu-banner')
+
+    await firstSaveChoosingNobody()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+    expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    expect(noticeRegion(), 'the same region gains the sentence').toBe(live)
+    expect(live.textContent).toBe(APPROVAL_LOWERED_SENTENCE)
+    expect(live.parentElement).toHaveClass('cu-banner', 'cu-banner--warning')
   })
 
   it('a failed channel list shows the unchecked sentence', async () => {
@@ -966,7 +994,7 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
     expect(sectionButton('Edit')).toBeEnabled()
     expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
     expect(document.body).not.toHaveTextContent(APPROVAL_UNCHECKED_SENTENCE)
-    expect(notice()).toBeNull()
+    expect(noticeRegion(), 'the notice region, empty').toBeEmptyDOMElement()
   })
 
   it('the warning notice stays through a refresh and goes at the next Edit', async () => {
@@ -984,6 +1012,7 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
     clickEdit()
     expect(sectionButton('Cancel'), 'the edit view').toBeEnabled()
     expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
+    expect(noticeRegion(), 'the notice region, emptied').toBeEmptyDOMElement()
   })
 
   it('the warning notice belongs to the agent it was raised for', async () => {
@@ -999,6 +1028,7 @@ describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
     rerenderSection(propsFromStore(fake, 'b'))
     expect(shownRows(), "b's read view").toEqual({ file_write: 'Required' })
     expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
+    expect(noticeRegion(), 'the notice region, emptied').toBeEmptyDOMElement()
   })
 })
 

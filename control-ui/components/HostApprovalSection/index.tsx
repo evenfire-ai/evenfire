@@ -122,7 +122,11 @@ function OverrideMark({ name, override, ceiling }: OverrideMarkProps) {
  * `onSettled`, and owns loads, the success toast and the Host-changed notice.
  * A save whose answer carries approval warnings (spec §6.9 step 10) also shows
  * their sentences here, with its success: a notice that takes no focus and
- * stays until the next Edit or another agent, through the tab's loads.
+ * stays until the next Edit or another agent, through the tab's loads. Its
+ * polite live region is mounted with the section and stays empty until then,
+ * so the sentences are announced as they appear: a polite region inserted
+ * with its text already in it is not reliably announced. Its box takes the
+ * warning style only while it shows them.
  */
 export function HostApprovalSection({
   host,
@@ -325,11 +329,11 @@ export function HostApprovalSection({
           onRetry={handleSave}
         />
       ) : null}
-      {approvalNotice ? (
-        <div className="cu-banner cu-banner--warning" role="status">
-          {approvalNotice.join(' ')}
+      <div className={approvalNotice ? 'cu-banner cu-banner--warning' : undefined}>
+        <div aria-live="polite" role="status">
+          {approvalNotice ? approvalNotice.join(' ') : null}
         </div>
-      ) : null}
+      </div>
 
       <div>
         {state.stored.host === null ? (
