@@ -932,10 +932,11 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 ### Slack email linking rollout order
 
 This release links a Slack sender to the Evenfire user with the same email,
-adds migrations `0163_external_channel_identities`,
-`0164_delivery_claimed_medium` and `0165_external_channel_remembered_senders`,
-and gives each communication channel in a conversation its own agent session.
-Follow this order.
+except guests, bots and deactivated accounts, adds migrations
+`0163_external_channel_identities`, `0164_delivery_claimed_medium`,
+`0165_external_channel_remembered_senders` and
+`0166_workflow_approval_link_code_unique`, and gives each communication channel
+in a conversation its own agent session. Follow this order.
 
 Before you upgrade:
 
@@ -978,15 +979,26 @@ Before you upgrade:
 
 Roll the images in this order:
 
-1. control-api. It applies migrations `0163_external_channel_identities`,
-   `0164_delivery_claimed_medium` and
-   `0165_external_channel_remembered_senders` before it serves. It runs one replica
-   with the `Recreate` strategy, so no old control-api pod serves the migrated
-   schema. A plugin notification that a channel claimed in the 30 seconds
-   before the new control-api serves, or across a rollback, can be sent twice:
-   the new control-api accepts the acknowledgement only for the medium and the
-   channel it recorded when it claimed the delivery, so the channel claims it
-   again.
+1. control-api. A migration Job applies migrations
+   `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
+   `0165_external_channel_remembered_senders` and
+   `0166_workflow_approval_link_code_unique` before the new image rolls out.
+   control-api runs one replica with the `Recreate` strategy, so the old and the
+   new pod never serve at the same time. The old image can still serve the
+   migrated schema: from the end of the migration Job until the rollout replaces
+   its pod, and after a rollback. A plugin notification that a channel claimed in
+   the 30 seconds before the new control-api serves, or across a rollback, can be
+   sent twice: the new control-api accepts the acknowledgement only for the
+   medium and the channel it recorded when it claimed the delivery, so the
+   channel claims it again.
+
+   Migration `0166_workflow_approval_link_code_unique` lets one unfinished
+   Profile verification of a medium hold a six-digit code at a time. It ends the
+   unfinished verifications that share a code with another one; those users start
+   verification again in Profile. While the old image serves the migrated schema,
+   starting a verification can fail with a server error when the drawn code is
+   still held by an unfinished one, including an expired one; no account is
+   linked to the wrong user, and the user starts again.
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
    Deployment has rolled.

@@ -107,6 +107,9 @@ describe('the Slack client against the fake Slack provider', () => {
       ok: true,
       email: HUMAN_EMAIL,
       teamId: TEAM_ID,
+      isGuest: false,
+      isBot: false,
+      isDeactivated: false,
     })
 
     expect(recordedCalls()).toEqual([
@@ -124,6 +127,9 @@ describe('the Slack client against the fake Slack provider', () => {
       ok: true,
       email: null,
       teamId: TEAM_ID,
+      isGuest: false,
+      isBot: false,
+      isDeactivated: false,
     })
   })
 

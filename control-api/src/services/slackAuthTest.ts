@@ -139,7 +139,8 @@ export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResu
 /**
  * One `users.info` call for a Slack user: the user's `profile.email` (present
  * only when the token holds `users:read.email`), `user.team_id`, and whether
- * the account is a guest, a bot or deactivated. Errors as `callSlack`. Callers never log the body or the email.
+ * the account is a guest, a bot or deactivated. Errors as `callSlack`. Callers
+ * never log the body or the email.
  */
 export async function slackUsersInfoEmail(
   botToken: string,
