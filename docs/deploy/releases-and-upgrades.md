@@ -969,8 +969,7 @@ through control-api:
   lowers `modeCeiling`, moves `defaultPolicy` to a more restricting value, or
   sets `allowModeChange: false` for Telegram, Slack or Teams is stored. Its
   answer (200, or 201 for a create) carries one `warnings` entry per change.
-  A client that relied on the 422 for a more restricting `defaultPolicy` or
-  for `allowModeChange: false` now gets 200 with a warning. The codes and
+  Before, control-api stored such a write with no warning. The codes and
   messages are in
   [Kill switch](../how-to/configure-approvals.md#kill-switch).
 - A create that sets `spec.approval`, or an update that changes it, is sent
