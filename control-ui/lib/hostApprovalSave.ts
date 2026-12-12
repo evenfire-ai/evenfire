@@ -100,6 +100,62 @@ export function notStoredMessage(fields: readonly string[]): string {
   return `This cluster's Host schema is older than this Control UI and did not store: ${fields.join(', ')}. Ask your platform team to apply the current CRDs.`
 }
 
+/**
+ * control-api's approval warning codes (hostSpecValidation.ts
+ * `hostApprovalCappingWarnings`). Each names one change that caps Telegram,
+ * Slack or Teams sessions: a lower ceiling, a more restricting policy, or a
+ * channel switch turned off while such a channel is active; or any of those
+ * when control-api could not check whether one is
+ * (`approval_channels_unchecked`, on that change's own field).
+ */
+export type ApprovalWarningCode =
+  | 'approval_ceiling_lowered'
+  | 'approval_policy_restricted'
+  | 'approval_channel_capped'
+  | 'approval_channels_unchecked'
+
+/**
+ * Step 10's sentence for `approval_ceiling_lowered`, `approval_policy_restricted`
+ * and `approval_channel_capped` (spec §6.9).
+ */
+export const APPROVAL_LOWERED_SENTENCE =
+  'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
+/** Step 10's sentence for `approval_channels_unchecked` (spec §6.9). */
+export const APPROVAL_UNCHECKED_SENTENCE =
+  'Could not check whether this agent has a Telegram, Slack or Teams channel. If it has one, chats this change lowers will show approval cards again.'
+
+/** The page's sentence for each code, in place of control-api's message, which names spec paths. */
+const APPROVAL_WARNING_SENTENCES: Readonly<Record<ApprovalWarningCode, string>> = {
+  approval_ceiling_lowered: APPROVAL_LOWERED_SENTENCE,
+  approval_policy_restricted: APPROVAL_LOWERED_SENTENCE,
+  approval_channel_capped: APPROVAL_LOWERED_SENTENCE,
+  approval_channels_unchecked: APPROVAL_UNCHECKED_SENTENCE,
+}
+
+function isApprovalWarningCode(value: unknown): value is ApprovalWarningCode {
+  return typeof value === 'string' && Object.hasOwn(APPROVAL_WARNING_SENTENCES, value)
+}
+
+/**
+ * The approval codes of a PUT answer's `warnings`, in answer order; other
+ * codes (stale_model_assigned) are skipped.
+ */
+export function approvalWarningCodesOf(answer: unknown): ApprovalWarningCode[] {
+  const warnings = isPlainObject(answer) ? answer.warnings : undefined
+  // No list, no warning: control-api adds `warnings` to a Host answer only
+  // when it has one (resources.ts `{ ...host, warnings }`). A value that is
+  // no list carries no code to show, and the Host beside it is read on its own.
+  if (!Array.isArray(warnings)) return []
+  return warnings.flatMap(entry =>
+    isPlainObject(entry) && isApprovalWarningCode(entry.code) ? [entry.code] : []
+  )
+}
+
+/** The step-10 sentence of each code, each sentence once, in order of first appearance. */
+export function approvalWarningSentences(codes: readonly ApprovalWarningCode[]): string[] {
+  return [...new Set(codes.map(code => APPROVAL_WARNING_SENTENCES[code]))]
+}
+
 export type ToolsSaveInput = {
   /** The agent (Host) name. */
   host: string
@@ -129,6 +185,12 @@ export type ToolsSaveInput = {
  * - `saved`: the Host holds the draft. `stored` is the PUT's answer
  *   (`via: 'response'`), or a read of this save that already held it
  *   (`via: 'reread'`): the step-4 read, or the step-13 re-read.
+ *   `approvalWarnings` are the approval codes of that answer's `warnings`
+ *   (`approvalWarningCodesOf`), set only with `via: 'response'` and only
+ *   when there is one: the write capped Telegram, Slack or Teams sessions
+ *   (a first save choosing `cli_only`), and the caller shows step 10's
+ *   sentence for each (`approvalWarningSentences`). A read carries no
+ *   warnings, so a save whose answer was lost shows none.
  * - `conflict`: `tools` changed since the base (`TOOLS_CHANGED_MESSAGE`).
  * - `created_elsewhere`: the block appeared or disappeared since the base
  *   (`APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
@@ -148,7 +210,12 @@ export type ToolsSaveInput = {
  * - `gave_up`: every attempt's PUT met a 409. Nothing was written.
  */
 export type ToolsSaveOutcome =
-  | { kind: 'saved'; stored: HostResource; via: 'response' | 'reread' }
+  | {
+      kind: 'saved'
+      stored: HostResource
+      via: 'response' | 'reread'
+      approvalWarnings?: ApprovalWarningCode[]
+    }
   | { kind: 'conflict' }
   | { kind: 'created_elsewhere' }
   | { kind: 'reconfirm'; items: LooseningItem[] }
@@ -275,11 +342,16 @@ function unstoredLeaves(
 }
 
 /**
- * The Host a PUT answers. control-api answers `{ ...host, warnings }` when a
- * write newly assigns a stale model, or lowers the ceiling while a Telegram,
- * Slack or Teams channel is active or while it cannot check whether one is
- * (resources.ts); `ceilingWarningOf` reads the latter two before this drops
- * the list. A body with no `spec` is no Host.
+ * The Host a PUT answers, without its `warnings`. control-api answers
+ * `{ ...host, warnings }` when a write newly assigns a stale model, or makes
+ * an approval change that caps Telegram, Slack or Teams sessions (a lower
+ * ceiling, a more restricting policy, a channel switch turned off) while
+ * such a channel is active or while it cannot check whether one is
+ * (resources.ts, hostSpecValidation.ts `hostApprovalCappingWarnings`). One
+ * answer can carry several, one per change. Each caller reads the approval
+ * warnings from the answer itself: the per-tool save's step 10
+ * (`approvalWarningCodesOf`) and the switch's step 5 (`ceilingWarningOf`). A
+ * body with no `spec` is no Host.
  */
 function answeredHost(value: unknown): HostResource | undefined {
   if (!isPlainObject(value) || !isPlainObject(value.spec)) return undefined
@@ -415,8 +487,14 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
           live: Object.fromEntries(unstored),
         }
       }
-      // Step 10.
-      return { kind: 'saved', stored, via: 'response' }
+      // Step 10, with the answer's approval warnings: `stored` is without them.
+      const approvalWarnings = approvalWarningCodesOf(put.value)
+      return {
+        kind: 'saved',
+        stored,
+        via: 'response',
+        ...(approvalWarnings.length > 0 ? { approvalWarnings } : {}),
+      }
     }
 
     const status = put.timedOut ? undefined : statusOf(put.error)

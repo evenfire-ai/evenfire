@@ -32,7 +32,8 @@
  *   switch result without a run".
  * - Also after every step, each approval toast both ways: it comes from a
  *   save or a switch that settled in that step, with that outcome's text and
- *   tone, and each outcome that owes a toast shows one. A success toast with
+ *   tone, and each outcome that owes a toast shows one (a saved
+ *   continuation's approval warnings included, L6). A success toast with
  *   no `saved` save behind it breaks S3; with no `saved` or `already` switch,
  *   S4. So does a success toast in other words, unless it is one of the
  *   page's own save toasts.
@@ -107,6 +108,7 @@ import { apiSend } from '../../lib/api'
 // this suite checks that every item a write loosens was in a confirmed dialog.
 import { looseningItems } from '../../lib/approvalLoosening'
 import {
+  type ApprovalWarningCode,
   type OffSwitchOutcome,
   type ToolsSaveInput,
   type ToolsSaveOutcome,
@@ -231,6 +233,19 @@ const PROXY_504 = wire('../../test/fixtures/wire/proxy-504.wire.json')
 // ── Copy the checks read (spec §6.3 step 7, §6.4, §6.5; written out) ────────
 
 const TOOLS_SAVED_TOAST = 'Per-tool overrides saved.'
+/**
+ * Spec §6.9 step 10, written out: the sentence a save's continuation adds for
+ * each approval warning (L6).
+ */
+const APPROVAL_LOWERED_TEXT =
+  'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
+const APPROVAL_WARNING_TEXT: Readonly<Record<ApprovalWarningCode, string>> = {
+  approval_ceiling_lowered: APPROVAL_LOWERED_TEXT,
+  approval_policy_restricted: APPROVAL_LOWERED_TEXT,
+  approval_channel_capped: APPROVAL_LOWERED_TEXT,
+  approval_channels_unchecked:
+    'Could not check whether this agent has a Telegram, Slack or Teams channel. If it has one, chats this change lowers will show approval cards again.',
+}
 /**
  * The success toasts of the page's own saves that the model presses: Overview
  * and Model (app/hosts/[name]/page.tsx) and the guardrail removal
@@ -1412,7 +1427,8 @@ type ToastDue = {
   tone: string
   /**
    * What a missing or mistoned toast breaks: L4 for a switch, S5 for a save's
-   * continuation, S3 for a save's success in its tab.
+   * continuation, L6 for a saved continuation with approval warnings, S3 for
+   * a save's success in its tab.
    */
   property: string
   /** Called when the toast is found: a switch continuation is then shown (L4). */
@@ -1446,8 +1462,18 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       }
       const prefix = `Per-tool overrides for agent ${record.agent}`
       if (outcome.kind === 'saved') {
-        const text = `Per-tool overrides saved for agent ${record.agent}.`
-        due.push({ owner, matches: shown => shown === text, tone: 'success', property: 'S5' })
+        const saved = `Per-tool overrides saved for agent ${record.agent}.`
+        // L6: no section shows the answer's approval warnings, so the toast
+        // carries each one's sentence, once, as a warning.
+        const sentences = [
+          ...new Set((outcome.approvalWarnings ?? []).map(code => APPROVAL_WARNING_TEXT[code])),
+        ]
+        if (sentences.length > 0) {
+          const text = [saved, ...sentences].join(' ')
+          due.push({ owner, matches: shown => shown === text, tone: 'warning', property: 'L6' })
+        } else {
+          due.push({ owner, matches: shown => shown === saved, tone: 'success', property: 'S5' })
+        }
       } else if (outcome.kind === 'maybe') {
         const text = `${prefix}: The save may not have applied. Reload to check.`
         due.push({ owner, matches: shown => shown === text, tone: 'warning', property: 'S5' })

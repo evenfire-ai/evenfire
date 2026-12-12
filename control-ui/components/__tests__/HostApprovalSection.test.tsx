@@ -26,6 +26,8 @@ import { type HostResource, formatApiError } from '../../lib/api'
 import { CRON_MANAGE_CONDITIONS } from '../../lib/approvalToolCatalog'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  APPROVAL_LOWERED_SENTENCE,
+  APPROVAL_UNCHECKED_SENTENCE,
   TOOLS_CHANGED_MESSAGE,
   notStoredMessage,
 } from '../../lib/hostApprovalSave'
@@ -61,6 +63,9 @@ import { HostApprovalSection } from '../HostApprovalSection'
 import {
   CLUSTER_DEFAULT_TEXT,
   CUSTOM_TOOL_HINT,
+  FIRST_SAVE_DIALOG_TITLE,
+  FIRST_SAVE_POLICY_LABEL,
+  LOOSENING_DIALOG_TITLE,
   NATIVE_TOOLS,
   NO_OVERRIDES_TEXT,
   TOOL_PARITY_EXCLUSIONS,
@@ -865,6 +870,135 @@ describe('HostApprovalSection — saving', () => {
     expect(sectionMessage()?.textContent).toBe(GAVE_UP)
     expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 409, 409])
     expect(rowSelect('system_info').value, 'the draft').toBe('required')
+  })
+})
+
+describe('HostApprovalSection — approval warnings (spec B0 D1p)', () => {
+  beforeEach(() => resetSectionTestState())
+  afterEach(() => {
+    cleanup()
+    resetSectionTestState()
+    vi.unstubAllGlobals()
+  })
+
+  /** The section's approval warning notice, or null. */
+  function notice(): HTMLElement | null {
+    return within(section()).queryByRole('status')
+  }
+
+  /** The notice's text; throws when the section shows no notice. */
+  function noticeText(): string | null {
+    return within(section()).getByRole('status').textContent
+  }
+
+  /**
+   * U28's first save: Edit, system_info to Required, Save, and "Nobody
+   * (Desktop only)" in the first-save dialog, which loosens nothing.
+   */
+  async function firstSaveChoosingNobody(): Promise<void> {
+    clickEdit()
+    setRow('system_info', 'required')
+    await clickSave()
+    const firstSave = screen.getByRole('dialog', { name: FIRST_SAVE_DIALOG_TITLE })
+    fireEvent.change(within(firstSave).getByLabelText(FIRST_SAVE_POLICY_LABEL), {
+      target: { value: 'cli_only' },
+    })
+    await act(async () => {
+      fireEvent.click(within(firstSave).getByRole('button', { name: 'Save' }))
+    })
+  }
+
+  it('U28 a first save choosing Nobody (Desktop only) on an agent with an active channel shows the warning with its success', async () => {
+    const fake = createSectionFake(undefined, { activeFixedModeChannels: ['foo'] })
+    const { onSettled } = renderSection(fake)
+    clickEdit()
+    setRow('system_info', 'required')
+    await clickSave()
+    const firstSave = screen.getByRole('dialog', { name: FIRST_SAVE_DIALOG_TITLE })
+    fireEvent.change(within(firstSave).getByLabelText(FIRST_SAVE_POLICY_LABEL), {
+      target: { value: 'cli_only' },
+    })
+    await act(async () => {
+      fireEvent.click(within(firstSave).getByRole('button', { name: 'Save' }))
+    })
+    // "Nobody (Desktop only)" and a Required row loosen nothing (spec §6.6):
+    // no loosening dialog, and the save goes straight to its write.
+    expect(screen.queryByRole('alertdialog', { name: LOOSENING_DIALOG_TITLE })).toBeNull()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+    expect(writes(fake), 'the one PUT, sent with no loosening dialog').toHaveLength(1)
+
+    expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
+    expect(within(section()).getByRole('status')).toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
+    expect(sectionMessage()).toBeNull()
+    expect((fake.stored('foo') as HostResource).spec.approval).toMatchObject({
+      defaultPolicy: 'cli_only',
+    })
+  })
+
+  it('a failed channel list shows the unchecked sentence', async () => {
+    const fake = createSectionFake(undefined, { failedChannelLists: ['foo'] })
+    const { onSettled } = renderSection(fake)
+    await firstSaveChoosingNobody()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+
+    expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    expect(noticeText()).toBe(APPROVAL_UNCHECKED_SENTENCE)
+    expect(sectionMessage()).toBeNull()
+    expect((fake.stored('foo') as HostResource).spec.approval).toMatchObject({
+      defaultPolicy: 'cli_only',
+    })
+  })
+
+  it('a save that caps nothing shows no warning notice', async () => {
+    const fake = createSectionFake(
+      { tools: { json_transform: true } },
+      { activeFixedModeChannels: ['foo'] }
+    )
+    const { onSettled } = renderSection(fake)
+    clickEdit()
+    setRow('system_info', 'required')
+    await clickSave()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+
+    expect(onSettled.mock.calls[0][0]).toMatchObject({ kind: 'saved' })
+    expect(within(section()).queryByRole('button', { name: 'Save' }), 'the read view').toBeNull()
+    expect(sectionButton('Edit')).toBeEnabled()
+    expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
+    expect(document.body).not.toHaveTextContent(APPROVAL_UNCHECKED_SENTENCE)
+    expect(notice()).toBeNull()
+  })
+
+  it('the warning notice stays through a refresh and goes at the next Edit', async () => {
+    const fake = createSectionFake(undefined, { activeFixedModeChannels: ['foo'] })
+    const { onSettled, rerenderSection } = renderSection(fake)
+    await firstSaveChoosingNobody()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+    expect(noticeText(), 'after the save').toBe(APPROVAL_LOWERED_SENTENCE)
+
+    // The tab's refresh after the save: the stored block, now the agent's own.
+    rerenderSection(propsFromStore(fake))
+    expect(shownOverrides(), 'the refreshed read view').toEqual({ system_info: 'Required' })
+    expect(noticeText(), 'after the refresh').toBe(APPROVAL_LOWERED_SENTENCE)
+
+    clickEdit()
+    expect(sectionButton('Cancel'), 'the edit view').toBeEnabled()
+    expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
+  })
+
+  it('the warning notice belongs to the agent it was raised for', async () => {
+    const fake = createSectionFake(undefined, {
+      activeFixedModeChannels: ['foo'],
+      others: { b: seedHost('b', { approval: { tools: { file_write: true } } }) },
+    })
+    const { onSettled, rerenderSection } = renderSection(fake)
+    await firstSaveChoosingNobody()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+    expect(noticeText(), "on foo's page").toBe(APPROVAL_LOWERED_SENTENCE)
+
+    rerenderSection(propsFromStore(fake, 'b'))
+    expect(shownRows(), "b's read view").toEqual({ file_write: 'Required' })
+    expect(document.body).not.toHaveTextContent(APPROVAL_LOWERED_SENTENCE)
   })
 })
 

@@ -54,7 +54,9 @@ export function seedHost(name: string, spec: Record<string, unknown> = {}): Host
 /**
  * The fake control-api as control-api runs since spec §6.8 (version rule on),
  * holding agent `foo` with `approval` as its block (none when undefined), and
- * any `others`, in place of `fetch`.
+ * any `others`, in place of `fetch`. `activeFixedModeChannels` and
+ * `failedChannelLists` go to the fake as they are: its capping warnings
+ * (spec B0).
  */
 export function createSectionFake(
   approval: Record<string, unknown> | undefined,
@@ -63,6 +65,8 @@ export function createSectionFake(
     spec?: Record<string, unknown>
     others?: Record<string, HostObject>
     ignoresStrictFieldValidation?: boolean
+    activeFixedModeChannels?: string[]
+    failedChannelLists?: string[]
   } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
@@ -71,6 +75,8 @@ export function createSectionFake(
     crd: options.crd ?? 'current',
     versionRule: true,
     ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
+    activeFixedModeChannels: options.activeFixedModeChannels,
+    failedChannelLists: options.failedChannelLists,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake

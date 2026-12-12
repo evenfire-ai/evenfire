@@ -39,11 +39,15 @@ import {
 import { type LooseningItem, looseningItems } from '../approvalLoosening'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  APPROVAL_LOWERED_SENTENCE,
+  APPROVAL_UNCHECKED_SENTENCE,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveInput,
   type ToolsSaveOutcome,
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
+  approvalWarningCodesOf,
+  approvalWarningSentences,
   getApprovalClock,
   notStoredMessage,
   realApprovalClock,
@@ -67,6 +71,16 @@ const CONTROL_API_WIRE = '../../../control-api/test/fixtures/wire'
 const HOST_PUT_403 = readWire(`${CONTROL_API_WIRE}/host-put-403.wire.json`)
 const HOST_PUT_422 = readWire(`${CONTROL_API_WIRE}/host-put-422.wire.json`)
 const HOST_PUT_WARNINGS = readWire(`${CONTROL_API_WIRE}/host-put-warnings.wire.json`)
+// The `warnings` of control-api's capping check (hostSpecValidation.ts
+// `hostApprovalCappingWarnings`): `active` with a working channel list,
+// `failedList` while that list fails.
+type ApprovalWarningEntry = { code: string; field: string; message: string }
+const HOST_PUT_APPROVAL_WARNINGS = JSON.parse(
+  readFileSync(
+    resolve(__dirname, `${CONTROL_API_WIRE}/host-put-approval-warnings.wire.json`),
+    'utf8'
+  )
+) as { active: ApprovalWarningEntry[]; failedList: ApprovalWarningEntry[] }
 // clerumErrorHandler's production 500, which it answers for any unexpected
 // error; recorded on a /detail read.
 const CONTROL_API_500 = readWire(`${CONTROL_API_WIRE}/host-detail-500.wire.json`)
@@ -101,6 +115,8 @@ function createFake(
     crd?: 'current' | 'v0.12.1'
     spec?: Record<string, unknown>
     ignoresStrictFieldValidation?: boolean
+    activeFixedModeChannels?: string[]
+    failedChannelLists?: string[]
   } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
@@ -109,6 +125,8 @@ function createFake(
     crd: options.crd ?? 'current',
     versionRule: true,
     ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
+    activeFixedModeChannels: options.activeFixedModeChannels,
+    failedChannelLists: options.failedChannelLists,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake
@@ -506,6 +524,44 @@ describe('per-tool save protocol (spec §6.4)', () => {
     })
   })
 
+  describe('approval warnings (spec B0 D1p)', () => {
+    it('a first save choosing cli_only on a Host with an active channel is saved with approval_policy_restricted', async () => {
+      const fake = createFake(undefined, { activeFixedModeChannels: ['foo'] })
+      const outcome = await saveTools(firstSave())
+
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        approvalWarnings: ['approval_policy_restricted'],
+      })
+      expect(storedApproval(fake)).toMatchObject({ defaultPolicy: 'cli_only' })
+    })
+
+    it('with a failed channel list it is saved with approval_channels_unchecked', async () => {
+      const fake = createFake(undefined, { failedChannelLists: ['foo'] })
+      const outcome = await saveTools(firstSave())
+
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        approvalWarnings: ['approval_channels_unchecked'],
+      })
+      expect(storedApproval(fake)).toMatchObject({ defaultPolicy: 'cli_only' })
+    })
+
+    it('a save that caps nothing carries no approval warnings', async () => {
+      const fake = createFake({ tools: { ...BASE_TOOLS } }, { activeFixedModeChannels: ['foo'] })
+      const outcome = await saveTools(toolsSave())
+
+      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome, 'no approvalWarnings key').not.toHaveProperty('approvalWarnings')
+      expect(writes(fake)[0].response?.body, "control-api's answer").not.toHaveProperty('warnings')
+      expect(storedApproval(fake)).toEqual({ tools: DRAFT_TOOLS })
+    })
+  })
+
   describe('re-read after a PUT with no answer', () => {
     it('T15 a PUT that was applied but got no answer is saved from the re-read', async () => {
       const fake = createFake({ tools: { ...BASE_TOOLS } })
@@ -847,6 +903,60 @@ describe('per-tool save protocol (spec §6.4)', () => {
     )
     expect(notStoredMessage(['modeCeiling', 'channels.teams.enabled'])).toBe(
       "This cluster's Host schema is older than this Control UI and did not store: modeCeiling, channels.teams.enabled. Ask your platform team to apply the current CRDs."
+    )
+  })
+})
+
+describe('approval warning codes and sentences (spec §6.9 step 10)', () => {
+  const host = HOST_PUT_WARNINGS.body as Record<string, unknown>
+  const { warnings: staleWarnings } = host as { warnings: unknown[] }
+
+  it('Review Focus 4: reads approval codes only, beside a stale-model warning', () => {
+    const [stale] = staleWarnings
+    const policy = HOST_PUT_APPROVAL_WARNINGS.active.find(
+      entry => entry.code === 'approval_policy_restricted'
+    )
+
+    expect(stale, 'the recorded stale-model warning').toMatchObject({
+      code: 'stale_model_assigned',
+    })
+    expect(policy, 'the recorded policy warning').toBeDefined()
+    expect(approvalWarningCodesOf({ ...host, warnings: [stale, policy] })).toEqual([
+      'approval_policy_restricted',
+    ])
+  })
+
+  it('reads every approval code of an answer, in answer order', () => {
+    const { active, failedList } = HOST_PUT_APPROVAL_WARNINGS
+
+    expect(approvalWarningCodesOf({ ...host, warnings: active })).toEqual([
+      'approval_ceiling_lowered',
+      'approval_policy_restricted',
+      'approval_channel_capped',
+      'approval_channel_capped',
+    ])
+    expect(approvalWarningCodesOf({ ...host, warnings: failedList })).toEqual(
+      failedList.map(() => 'approval_channels_unchecked')
+    )
+    expect(approvalWarningCodesOf({ ...host, warnings: undefined }), 'no list').toEqual([])
+  })
+
+  it('maps each code to its sentence once', () => {
+    expect(
+      approvalWarningSentences(['approval_ceiling_lowered', 'approval_channel_capped'])
+    ).toEqual([APPROVAL_LOWERED_SENTENCE])
+    expect(approvalWarningSentences(['approval_channels_unchecked'])).toEqual([
+      APPROVAL_UNCHECKED_SENTENCE,
+    ])
+    expect(approvalWarningSentences([])).toEqual([])
+  })
+
+  it('the sentences are spec §6.9 step 10 verbatim', () => {
+    expect(APPROVAL_LOWERED_SENTENCE).toBe(
+      'Telegram, Slack and Teams chats that this change lowers will show approval cards again.'
+    )
+    expect(APPROVAL_UNCHECKED_SENTENCE).toBe(
+      'Could not check whether this agent has a Telegram, Slack or Teams channel. If it has one, chats this change lowers will show approval cards again.'
     )
   })
 })

@@ -9,6 +9,7 @@ import {
   type OffSwitchOutcome,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
+  approvalWarningSentences,
   notStoredMessage,
 } from '@lib/hostApprovalSave'
 import type { ContinuationToast, FailedOffSwitch } from './types'
@@ -333,15 +334,19 @@ function stopReason(
 
 /**
  * The root toast for a save whose tab unmounted or now shows another agent:
- * every outcome, named after the agent.
+ * every outcome, named after the agent. A save whose answer carried approval
+ * warnings adds step 10's sentence for each (spec §6.9, §7 L6), as a warning
+ * that stays as long as a continuation's problem; no section shows them then.
  */
 export function continuationToast(host: string, outcome: ToolsSaveOutcome): ContinuationToast {
   switch (outcome.kind) {
-    case 'saved':
-      return {
-        message: `Per-tool overrides saved for agent ${host}.`,
-        options: { tone: 'success' },
-      }
+    case 'saved': {
+      const saved = `Per-tool overrides saved for agent ${host}.`
+      // An outcome without `approvalWarnings` is a save whose answer carried none.
+      const sentences = approvalWarningSentences(outcome.approvalWarnings ?? [])
+      if (sentences.length > 0) return problem([saved, ...sentences].join(' '), 'warning')
+      return { message: saved, options: { tone: 'success' } }
+    }
     case 'maybe':
       return problem(`Per-tool overrides for agent ${host}: ${outcome.message}`, 'warning')
     case 'reconfirm':
