@@ -402,10 +402,10 @@ When the matched user cannot use the channel, no link is written and the app
 answers with the notice about **Social channels > Slack**. Once that user gets
 access, the sender's next message writes the link.
 
-When a lookup does not link the sender, because nobody matches, the matched user
-cannot use the channel, or the account is one that is never linked by email,
-Evenfire remembers that result on the channel for up to one day instead of
-asking Slack on every message. These changes in Evenfire take effect on the
+When a lookup does not link the sender, because no single active user matches,
+the matched user cannot use the channel, or the account is one that is never
+linked by email, Evenfire remembers that result on the channel for up to one day
+instead of asking Slack on every message. These changes in Evenfire take effect on the
 sender's next message: the matched user gets access to the channel, a user is
 created with the sender's email, or a user's email is changed to it. A change
 made only in Slack, such as a corrected email or a guest who becomes a full
@@ -424,8 +424,8 @@ person whose Slack email differs from their Evenfire email.
 Email linking trusts the email that Slack reports for the account. Whoever
 controls that email in your Slack workspace, its Owners and Admins, SCIM
 provisioning, or the SAML identity provider that manages its accounts, can
-link a Slack account to the Evenfire user with the same email. Guest accounts
-are the exception: they are never linked by email.
+link a Slack account to the Evenfire user with the same email. Guests, bots
+and deactivated accounts are never linked by email.
 
 A link persists until it is removed. Evenfire does not check the email again,
 so a link stays when the Slack email changes later. The person removes their
