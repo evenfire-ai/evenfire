@@ -286,7 +286,7 @@ const SCRIPT: Step[] = [
 // the Host, then PUTs one change versioned from that read, so no step meets a
 // stale version. The seed has an open policy and no ceiling, which the check
 // ranks allow_all.
-const LOCK_SEED: HarnessObject = {
+const CAPPING_SEED: HarnessObject = {
   ...SEED,
   spec: {
     ...(SEED.spec as Record<string, unknown>),
@@ -963,7 +963,7 @@ describe('fake control-api against the real Host routes on capping approval chan
     for (const run of ['active', 'failedList'] as const) {
       const harness = buildHostRouteHarness({ crd: 'current', allowedModels: ALLOWED_MODELS })
       try {
-        harness.store.seed('hosts', LOCK_SEED)
+        harness.store.seed('hosts', CAPPING_SEED)
         await seedConfirmedTelegramChannel(harness, 'foo')
         const seedRead = await request(harness.app)
           .get(HOST_PATH)
