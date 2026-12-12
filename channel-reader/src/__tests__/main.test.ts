@@ -1569,26 +1569,10 @@ describe('ChannelReader cron result delivery', () => {
 
   it.each([
     {
-      state: 'an email adapter with no known recipient',
-      medium: 'email' as const,
-      origin: emailOrigin,
-      build: () => emailAdapterWithTransporter(),
-      warnLine: '[Email] Cannot determine recipient email, cannot send reply',
-      errorName: 'email_recipient_unknown',
-    },
-    {
-      state: 'an email adapter with no SMTP transporter',
-      medium: 'email' as const,
-      origin: emailOrigin,
-      build: () => ({ adapter: new EmailAdapter(), sendMail: undefined }),
-      warnLine: '[Email] SMTP transporter not configured, cannot send message',
-      errorName: 'email_not_connected',
-    },
-    {
       state: 'a Telegram adapter with no bot',
       medium: 'telegram' as const,
       origin: { channelType: 'telegram' as const, channelId: '424242', sender: '123456' },
-      build: () => ({ adapter: new TelegramAdapter(null), sendMail: undefined }),
+      build: () => new TelegramAdapter(null),
       warnLine: '[Telegram] Bot not connected, cannot send message',
       errorName: 'telegram_not_connected',
     },
@@ -1596,7 +1580,7 @@ describe('ChannelReader cron result delivery', () => {
       state: 'a Slack adapter that is not connected',
       medium: 'slack' as const,
       origin: { channelType: 'slack' as const, channelId: 'C0CRONTEST', sender: 'U0CRONTEST' },
-      build: () => ({ adapter: new SlackAdapter(null), sendMail: undefined }),
+      build: () => new SlackAdapter(null),
       warnLine: '[Slack] Not connected, cannot send message',
       errorName: 'slack_not_connected',
     },
@@ -1608,11 +1592,10 @@ describe('ChannelReader cron result delivery', () => {
       const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const rpc = rpcClient()
       rpc.getCronResults = vi.fn(async () => [cronResult({ origin })])
-      const { adapter, sendMail } = build()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        adapters: new Map([[medium, adapter as never]]),
+        adapters: new Map([[medium, build() as never]]),
       })
 
       await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
@@ -1630,6 +1613,44 @@ describe('ChannelReader cron result delivery', () => {
           message: errorName,
         }),
       ])
+    }
+  )
+
+  it.each([
+    {
+      state: 'no known recipient',
+      build: () => emailAdapterWithTransporter(),
+      warnLine: '[Email] Cannot determine recipient email, cannot send reply',
+    },
+    {
+      state: 'no SMTP transporter',
+      build: () => ({ adapter: new EmailAdapter(), sendMail: undefined }),
+      warnLine: '[Email] SMTP transporter not configured, cannot send message',
+    },
+  ])(
+    'acknowledges an email-origin result the email adapter cannot send, as on dev: $state',
+    async ({ build, warnLine }) => {
+      vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+      const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+      const rpc = rpcClient()
+      rpc.getCronResults = vi.fn(async () => [cronResult({ origin: emailOrigin })])
+      const { adapter, sendMail } = build()
+      const reader = new ChannelReader({
+        rpcClient: rpc,
+        notificationDeliveryClient: null,
+        adapters: new Map([['email', adapter as never]]),
+      })
+
+      await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
+
+      expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+      expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', emailOrigin)
+      // Witness that the send was attempted on the email adapter.
+      expect(warn.mock.calls.filter(([line]) => line === warnLine)).toHaveLength(1)
+      expect(
+        jsonErrorLines(error).filter(line => line.msg === 'cron_result_deliver_failed')
+      ).toEqual([])
       if (sendMail) expect(sendMail).not.toHaveBeenCalled()
     }
   )
@@ -1641,19 +1662,19 @@ describe('ChannelReader cron result delivery', () => {
     const rpc = rpcClient()
     const origin2 = { channelType: 'telegram' as const, channelId: '424242', sender: '123456' }
     rpc.getCronResults = vi.fn(async () => [
-      cronResult({ origin: emailOrigin }),
+      cronResult({ origin: originWithTarget('cc-a') }),
       cronResult({ id: 'cron-result-2', origin: origin2, response: 'cron output 2' }),
     ])
-    const { adapter: email } = emailAdapterWithTransporter()
     const telegram = telegramAdapter()
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
       adapters: new Map([
-        ['email', email as never],
+        ['telegram:cc-a', new TelegramAdapter(null) as never],
         ['telegram', telegram as never],
       ]),
     })
+    bindCommunicationChannelAdapter(reader, 'telegram', 'channels/cc-a', 'telegram:cc-a')
 
     await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
@@ -1671,11 +1692,17 @@ describe('ChannelReader cron result delivery', () => {
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-2', origin2)
     expect(
       warn.mock.calls.filter(
-        ([line]) => line === '[Email] Cannot determine recipient email, cannot send reply'
+        ([line]) => line === '[Telegram] Bot not connected, cannot send message'
       )
     ).toHaveLength(1)
     expect(jsonErrorLines(error).filter(line => line.msg === 'cron_result_deliver_failed')).toEqual(
-      [expect.objectContaining({ cronResultId: 'cron-result-1', channelType: 'email' })]
+      [
+        expect.objectContaining({
+          cronResultId: 'cron-result-1',
+          channelType: 'telegram',
+          message: 'telegram_not_connected',
+        }),
+      ]
     )
   })
 

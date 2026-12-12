@@ -3860,12 +3860,15 @@ export class ChannelReader {
    * that channel's adapter; any other result through the adapter of its runtime
    * channel or the medium's default.
    * A result is acknowledged once its adapter's send returns without throwing.
-   * The result id is passed as `runId`, so a disconnected adapter or an email
-   * with no recipient throws; the result stays in mcp-host for the next cycle,
-   * and later results of the same poll are still attempted. A result Telegram
-   * or Slack has nothing to send for (empty text and no attachment the adapter
-   * can deliver, including file attachments mcp-host stripped on the first
-   * read) is acknowledged without a message.
+   * The result id is passed as `runId`, so a disconnected Telegram or Slack
+   * adapter, or an unresolved Slack channel, throws; the result stays in
+   * mcp-host for the next cycle, and later results of the same poll are still
+   * attempted. A result Telegram or Slack has nothing to send for (empty text
+   * and no attachment the adapter can deliver, including file attachments
+   * mcp-host stripped on the first read) is acknowledged without a message.
+   * The email adapter does not read `runId`, so an email-origin result it cannot
+   * send (no known recipient, which is every cron result, or no SMTP
+   * transporter) is acknowledged without a message, as on `dev`.
    */
   private async pollCronResults(): Promise<void> {
     try {
@@ -3886,8 +3889,8 @@ export class ChannelReader {
           `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
         )
         try {
-          // The cron result id as runId makes the Telegram, Slack and email adapters
-          // throw on a send that did not happen, so an undelivered result is not
+          // The cron result id as runId makes the Telegram and Slack adapters throw
+          // on a send that did not happen, so their undelivered results are not
           // acknowledged (mcp-host deletes a result on the ack).
           await adapter.sendMessage(
             result.origin.channelId,
