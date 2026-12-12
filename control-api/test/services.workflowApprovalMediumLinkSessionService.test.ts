@@ -204,7 +204,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     }
     const query = vi.fn(async (sql: string) => {
       if (sql.includes('FROM workflow_approval_medium_challenges') && !sql.includes('FOR UPDATE')) {
-        return { rows: [{ userId: 'user-1' }], rowCount: 1 }
+        return { rows: [{ id: 'session-1', userId: 'user-1' }], rowCount: 1 }
       }
       if (sql.includes('FROM users WHERE id = $1')) return { rows: [{}], rowCount: 1 }
       if (sql.includes('FROM workflow_approval_medium_challenges')) {
@@ -287,6 +287,13 @@ describe('workflowApprovalMediumLinkSessionService', () => {
         },
       })
     ).resolves.toEqual({ ok: true, account: slackAccount })
+
+    // One unlocked read chooses the session; the lock takes that row by id.
+    const sessionReads = callsMatching(db, 'FROM workflow_approval_medium_challenges')
+    expect(sessionReads).toHaveLength(2)
+    expect(sessionReads[0]?.[0]).not.toContain('FOR UPDATE')
+    expect(sessionReads[1]?.[0]).toContain('FOR UPDATE')
+    expect(sessionReads[1]?.[1]).toEqual(['session-1'])
 
     expect(callsMatching(db, 'INSERT INTO external_channel_identities')[0]?.[1]).toEqual([
       'user-1',

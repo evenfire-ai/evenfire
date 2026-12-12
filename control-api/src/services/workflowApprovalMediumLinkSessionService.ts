@@ -164,20 +164,24 @@ async function confirmMediumLinkSessionInTransaction(
   | { ok: false; error: string }
 > {
   // Lock order shared with the retire and the email match: the session's
-  // user `FOR SHARE` before the session `FOR UPDATE`.
+  // user `FOR SHARE` before the session `FOR UPDATE`. Old sessions keep their
+  // code, so the peek chooses the unconsumed session that holds the code, else
+  // the newest one, and the session lock takes that row by `id`.
   const peek = await db.query(
-    `SELECT user_id AS "userId"
+    `SELECT id, user_id AS "userId"
        FROM workflow_approval_medium_challenges
       WHERE medium = $1
         AND provider_user_id = $2
-        AND code_hash = $3`,
+        AND code_hash = $3
+      ORDER BY (consumed_at IS NULL) DESC, created_at DESC, id DESC
+      LIMIT 1`,
     [identity.medium, LINK_SESSION_PROVIDER_USER_ID, nonceHash(nonce)]
   )
-  const peekUserId = (peek.rows[0] as { userId: string } | undefined)?.userId
-  if (!peekUserId) return { ok: false, error: 'link_session_not_found' }
+  const peeked = peek.rows[0] as { id: string; userId: string } | undefined
+  if (!peeked) return { ok: false, error: 'link_session_not_found' }
   const activeUser = await db.query(
     `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
-    [peekUserId]
+    [peeked.userId]
   )
   if ((activeUser.rowCount ?? 0) === 0) return { ok: false, error: 'link_session_not_found' }
   const session = await db.query(
@@ -189,11 +193,9 @@ async function confirmMediumLinkSessionInTransaction(
             expires_at <= NOW() AS "isExpired",
             consumed_at AS "consumedAt"
        FROM workflow_approval_medium_challenges
-      WHERE medium = $1
-        AND provider_user_id = $2
-        AND code_hash = $3
+      WHERE id = $1
       FOR UPDATE`,
-    [identity.medium, LINK_SESSION_PROVIDER_USER_ID, nonceHash(nonce)]
+    [peeked.id]
   )
   const row = session.rows[0] as
     | {
@@ -206,7 +208,7 @@ async function confirmMediumLinkSessionInTransaction(
         consumedAt: string | null
       }
     | undefined
-  if (!row || row.userId !== peekUserId) return { ok: false, error: 'link_session_not_found' }
+  if (!row) return { ok: false, error: 'link_session_not_found' }
   if (row.consumedAt) return { ok: false, error: 'link_session_consumed' }
   if (row.isExpired) return { ok: false, error: 'link_session_expired' }
   if (
