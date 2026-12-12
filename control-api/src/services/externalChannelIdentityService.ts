@@ -319,10 +319,10 @@ type SenderLookup =
 /**
  * Step 3: the sender's row when its lookup is less than a day old, counting
  * this message on it; else null. A row with no outcome was written before
- * migration 0165 and is not remembered. A row whose lookup compared the email
- * with the users is not remembered once a user was added, or changed email,
- * after that lookup: the sender may match now. A `provider_only` row compared
- * no email, so no user change concerns it.
+ * migration 0165_external_channel_remembered_senders and is not remembered. A
+ * row whose lookup compared the email with the users is not remembered once a
+ * user was added, or changed email, after that lookup: the sender may match
+ * now. A `provider_only` row compared no email, so no user change concerns it.
  */
 async function readRememberedSender(
   ref: string,
