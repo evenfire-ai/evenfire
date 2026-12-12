@@ -605,9 +605,9 @@ describe('unresolved notice link', () => {
     const { deliver, sendMessage } = buildReader({ medium: 'teams', profileUiUrl: undefined })
     await deliver()
     expect(sendMessage.mock.calls[0][1]).toBe(
-      "I can't accept messages from this Teams account. Contact your organization's admin. " +
-        'If you use Evenfire with a different email, link this account from your Evenfire ' +
-        'profile: Social channels > Teams.'
+      "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
+        'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+        'If you think you should already have access, contact your admin.'
     )
     expect(sendMessage.mock.calls[0][1]).not.toContain('undefined')
     expect(sendMessage.mock.calls[0][1]).not.toContain('/channels')
@@ -628,13 +628,17 @@ describe('unresolved notice link', () => {
   })
 })
 
-// One notice for every refused Slack or Teams sender, worded
-// the same on both media apart from the provider name, and naming no email.
+// Every refused sender of a medium gets the same notice. The Slack copy names no
+// email address; the Teams copy points to Connect Microsoft Teams.
 describe('unresolved sender notice copy', () => {
   const slackCopy =
     "I can't accept messages from this Slack account. Contact your organization's admin. " +
     'If you use Evenfire with a different email, link this account from your Evenfire ' +
     'profile: Social channels > Slack.'
+  const teamsCopy =
+    "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
+    'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+    'If you think you should already have access, contact your admin.'
 
   it('sends the Slack copy once, with no email address in it', async () => {
     const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({
@@ -649,7 +653,7 @@ describe('unresolved sender notice copy', () => {
     expect(text).not.toContain('@')
   })
 
-  it('sends the Teams copy once: the Slack copy with Teams in both places, no email', async () => {
+  it('sends the Teams copy once: the Connect Microsoft Teams text, no email', async () => {
     const { deliver, sendMessage, authorizeProviderMessage } = buildReader({
       medium: 'teams',
       profileUiUrl: undefined,
@@ -658,7 +662,8 @@ describe('unresolved sender notice copy', () => {
     expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendMessage).toHaveBeenCalledTimes(1)
     const text = String(sendMessage.mock.calls[0][1])
-    expect(text).toBe(slackCopy.split('Slack').join('Teams'))
+    expect(text).toBe(teamsCopy)
+    expect(text).not.toMatch(/email/i)
     expect(text).not.toContain('Slack')
     expect(text).not.toContain('@')
   })
