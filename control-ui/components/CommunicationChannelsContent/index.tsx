@@ -23,18 +23,24 @@ export function CommunicationChannelsContent({
   const listRequestId = useRef(0)
 
   // Reads the list without touching `loading`, so the periodic status poll
-  // neither shows the skeleton nor spins and disables the reload button.
-  const refreshChannels = useCallback(async () => {
+  // neither shows the skeleton nor spins and disables the reload button. The
+  // poll passes a signal: `apiGet` shares an in-flight read only between reads
+  // without one, so a reload after a delete never gets a poll's older answer.
+  const refreshChannels = useCallback(async (signal?: AbortSignal) => {
     const id = ++listRequestId.current
     try {
-      const channelsResponse = (await apiGet('/api/v1/admin/communication-channels')) as {
+      const channelsResponse = (await apiGet(
+        '/api/v1/admin/communication-channels',
+        {},
+        { signal }
+      )) as {
         items?: CommunicationChannelItem[]
       }
       if (id !== listRequestId.current) return
       setChannels(channelsResponse.items || [])
       setError('')
     } catch (nextError) {
-      if (id !== listRequestId.current || isSilentApiError(nextError)) return
+      if (signal?.aborted || id !== listRequestId.current || isSilentApiError(nextError)) return
       setError(
         nextError instanceof Error ? nextError.message : 'Failed to load communication channels'
       )
@@ -56,9 +62,24 @@ export function CommunicationChannelsContent({
   }, [])
 
   // The credentials badge follows the status host-context-controller writes.
+  // A tick that finds the previous poll still pending does nothing.
   useEffect(() => {
-    const id = setInterval(() => void refreshChannels(), 10_000)
-    return () => clearInterval(id)
+    const controller = new AbortController()
+    let pending = false
+    async function pollChannels() {
+      if (pending) return
+      pending = true
+      try {
+        await refreshChannels(controller.signal)
+      } finally {
+        pending = false
+      }
+    }
+    const id = setInterval(() => void pollChannels(), 10_000)
+    return () => {
+      clearInterval(id)
+      controller.abort()
+    }
   }, [refreshChannels])
 
   function copyChannel(name: string, provider: CommunicationChannelProvider) {

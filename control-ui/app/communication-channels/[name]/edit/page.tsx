@@ -139,7 +139,7 @@ export default function EditCommunicationChannelPage() {
     CommunicationChannelCondition[] | undefined
   >(undefined)
   const [statusError, setStatusError] = useState('')
-  // Drops a status read that a newer one (page load or poll) has overtaken.
+  // Drops the status of a page load that a later poll has overtaken.
   const statusRequestId = useRef(0)
 
   function backToChannels() {
@@ -231,17 +231,25 @@ export default function EditCommunicationChannelPage() {
     }
   }, [name, loadCredentialKeys])
 
-  // Every 10 s, re-read the channel for its status conditions only.
+  // Every 10 s, re-read the channel for its status conditions only. The poll
+  // passes a signal: `apiGet` shares an in-flight read only between reads
+  // without one, so the read after a save never gets a poll's older answer.
+  // A tick that finds the previous poll still pending does nothing.
   useEffect(() => {
     if (!name) return
-    let cancelled = false
+    const controller = new AbortController()
+    let pending = false
     async function pollStatus() {
-      const id = ++statusRequestId.current
+      if (pending) return
+      pending = true
+      statusRequestId.current += 1
       try {
         const response = await apiGet(
-          `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`
+          `/api/v1/admin/communication-channels/${encodeURIComponent(name)}`,
+          {},
+          { signal: controller.signal }
         )
-        if (cancelled || id !== statusRequestId.current) return
+        if (controller.signal.aborted) return
         const polled = extractChannel(response, name)
         if (!polled) {
           setStatusError(`Communication channel ${name} was not found.`)
@@ -251,14 +259,16 @@ export default function EditCommunicationChannelPage() {
         setStatusError('')
       } catch (error) {
         // A silent error is an expired session: the app is already redirecting.
-        if (cancelled || id !== statusRequestId.current || isSilentApiError(error)) return
+        if (controller.signal.aborted || isSilentApiError(error)) return
         setStatusError(error instanceof Error ? error.message : 'The status request failed.')
+      } finally {
+        pending = false
       }
     }
     const timer = setInterval(() => void pollStatus(), 10_000)
     return () => {
-      cancelled = true
       clearInterval(timer)
+      controller.abort()
     }
   }, [name])
 

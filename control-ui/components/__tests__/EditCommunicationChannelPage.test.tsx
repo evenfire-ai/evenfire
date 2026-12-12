@@ -2058,12 +2058,14 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
       outcome: 'resolves',
       settle: (poll: PendingChannelRead) =>
         poll.resolve(withFirstStatusWrite(statusChannelResource(), SECRET_NOT_FOUND)),
+      shown: 'Missing Secret',
     },
     {
       outcome: 'fails',
       settle: (poll: PendingChannelRead) => poll.reject(new Error('Service unavailable')),
+      shown: 'Status unavailable',
     },
-  ])('a poll that $outcome after a newer one keeps the newer status', async ({ settle }) => {
+  ])('a slow poll that $outcome is followed by the next one', async ({ settle, shown }) => {
     const first = withFirstStatusWrite(statusChannelResource(), SECRET_NOT_FOUND)
     const found = withNextStatusWrite(first, SECRET_FOUND)
     let slowPoll!: PendingChannelRead
@@ -2087,13 +2089,15 @@ describe('EditCommunicationChannelPage credentials status poll', () => {
 
     await tick()
     expect(apiGetCount(CHANNEL_PATH)).toBe(2)
+    // This tick finds the slow poll still pending and reads nothing.
     await tick()
-    expect(apiGetCount(CHANNEL_PATH)).toBe(3)
-    expect(credentialsBadge('Credentials ready')).toBeInTheDocument()
+    expect(apiGetCount(CHANNEL_PATH)).toBe(2)
 
     settle(slowPoll)
     await flush()
+    expect(credentialsBadge(shown)).toBeInTheDocument()
 
+    await tick()
     expect(apiGetCount(CHANNEL_PATH)).toBe(3)
     expect(credentialsBadge('Credentials ready')).toHaveAttribute('title', SECRET_FOUND.message)
   })

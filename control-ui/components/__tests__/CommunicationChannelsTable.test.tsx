@@ -814,7 +814,7 @@ describe('communication channels list status poll', () => {
     // One list read per tick. While it is in flight the reload button stays
     // as it was and no loading row replaces the table.
     expect(api.apiGet).toHaveBeenCalledTimes(2)
-    expect(api.apiGet).toHaveBeenLastCalledWith(LIST_PATH)
+    expect(api.apiGet).toHaveBeenLastCalledWith(LIST_PATH, {}, { signal: expect.any(AbortSignal) })
     expect(screen.getByRole('button', { name: 'Reload communication channels' })).toBeEnabled()
     expect(screen.queryByText('Loading communication channels…')).not.toBeInTheDocument()
     expect(within(credentialsCell('telegram-alerts')).getByText('Credentials ready')).toBeVisible()
