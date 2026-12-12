@@ -225,7 +225,7 @@ When a `Host` CRD is created, modified, or deleted in the host namespace, the ho
   - `NetworkPolicy/mcp-host-<host-name>-egress-codex-proxy` / `-egress-grok-proxy` for Hosts configured for a Codex or Grok subscription ([guide](../docs/how-to/connect-llm-subscription.md))
   - `NetworkPolicy/mcp-host-<host-name>-egress-llm-hooks` for Hosts that reference guardrail hooks (see [LlmHook Operator](#llmhook-operator))
 
-  It also reconciles, in the channels namespace (`CONTEXT_MAPPER_CHANNELS_NAMESPACE`, default `channels`), a per-Host `Service/channel-reader-<host-name>`, `Deployment/channel-reader-<host-name>` and `NetworkPolicy/channel-reader-<host-name>-egress`.
+  It also reconciles, in the channels namespace (`CONTEXT_MAPPER_CHANNELS_NAMESPACE`, default `channels`), a per-Host `ServiceAccount/`, `Role/`, `RoleBinding/`, `Service/` and `Deployment/channel-reader-<host-name>`, and `NetworkPolicy/channel-reader-<host-name>-egress`.
 
 - **MODIFIED** — Reconciles the same resources to match current runtime defaults and host identity.
 - **DELETED** — Deletes the resources listed above, in both namespaces.
