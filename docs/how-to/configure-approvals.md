@@ -389,9 +389,9 @@ the checked changes does not list the CommunicationChannels.
 A warning comes only in the answer to the write that made the change. If
 **Set to Manual now** or a per-tool save gets no answer to its write and then
 finds the change on a later read, it shows no warning, though those sessions
-get cards again all the same. A warning judges the request, not what was
-stored: on a Host CRD that prunes `modeCeiling` (v0.12.1), the answer carries
-it although no ceiling was stored.
+get cards again all the same. On a Host CRD that does not declare the field
+(`modeCeiling` on v0.12.1), control-api refuses the write with 422 and the
+answer carries no warning (see the older-CRD answer below).
 The check compares the incoming Host CR with the stored one, not the
 effective policy: an absent stored ceiling ranks `allow_all`, so adding
 `manual` or `auto` warns, and so does copying a `cli_only` or
@@ -422,6 +422,23 @@ for:
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
 serve still counts as active, so the check warns for it too.
+
+control-api sends a Host create that sets `spec.approval`, and a Host update
+that changes it, to the API server with strict field validation. If the
+request carries a field the cluster's Host CRD does not declare, the API
+server stores nothing, and control-api answers 422 with `error`
+`approval_field_unsupported`, `fields` and `errors`. `fields` lists each such
+path under `spec.approval`, named at its topmost undeclared key (for example
+`spec.approval.channels.teams`). `errors` has one entry per undeclared path,
+inside or outside `spec.approval`, with that path as `field` and the message
+`<path> is not in this cluster's Host schema`. The v0.12.1 Host CRD, for
+example, does not declare `modeCeiling`, `shellClassifierModel`,
+`allowModeChange` or `channels.teams`: apply the current Host CRD. When every
+undeclared field is outside `spec.approval`, the answer is the ordinary 422
+with only `errors`, on any Host CRD; the API server used to prune such a
+field. A refusal that names no path gets that answer too, with one entry
+naming `spec`. Any other Host write is sent as before, and the API server
+still prunes a field its CRD does not declare.
 
 Check the spelling of `allowModeChange` and the channel names. The CRD drops
 an unknown key under `spec.approval.channels` instead of storing it. `kubectl
@@ -605,10 +622,17 @@ the block already has one. On a Host without `spec.approval` use the merge
 patch above.
 
 **Known limit: a Host CRD rolled back.** After a rollback to a Host CRD without
-`modeCeiling`, the API server drops the ceiling the switch writes, and the
-page says "This cluster's Host schema is older than this Control UI and did
-not store: modeCeiling." with the command. Upgrade the CRD again, then set
-the ceiling.
+`modeCeiling`, control-api refuses the switch's write (see
+[Kill switch](#kill-switch)) and nothing is stored. The page says "Manual was
+not saved." followed by the older-CRD message, "This cluster's Host schema is
+older than this Control UI and cannot store: spec.approval.modeCeiling.
+Nothing was saved. Ask your platform team to apply the current CRDs.", and
+shows no command: on that CRD the command stores nothing either. A per-tool
+save that control-api refuses the same way shows the older-CRD message, with
+the fields it names, and keeps your draft. An API server that ignores strict
+field validation drops the ceiling instead; the page then says "This cluster's
+Host schema is older than this Control UI and did not store: modeCeiling."
+with the command. Upgrade the CRD again, then set the ceiling.
 
 ### Other things to know
 
@@ -619,7 +643,13 @@ the ceiling.
   Teams sessions at Allow all, and **Set to Manual now** shows the command
   above instead of writing. Its first per-tool save asks you to pick who can
   run above Manual from a channel ("Any channel user" or "Nobody (Desktop
-  only)") and writes that `defaultPolicy` with the tools. The dialog warns that the cluster
+  only)") and writes that `defaultPolicy` with the tools. With an active
+  Telegram, Slack or Teams channel, choosing "Nobody (Desktop only)" saves,
+  and the section shows "Telegram, Slack and Teams chats that this change
+  lowers will show approval cards again." If control-api could not check for
+  such a channel, it shows "Could not check whether this agent has a
+  Telegram, Slack or Teams channel. If it has one, chats this change lowers
+  will show approval cards again." instead. The dialog warns that the cluster
   rules stop applying for this agent and may have been stricter than the
   values the page shows. The reason is that mcp-host uses `spec.approval` or
   `CLERUM_APPROVAL_CONFIG` as one whole object, never a merge.
@@ -664,9 +694,11 @@ the ceiling.
     `channels.<type>.allowModeChange`), or send `metadata.resourceVersion`. A
     manifest that leaves those values out is refused without a version even
     when it changes nothing.
-  - On a Host CRD that prunes `modeCeiling` (v0.12.1), a version-less PUT
-    that includes `modeCeiling` is always refused, because the stored block
-    never holds it. Send the version.
+  - On a Host CRD that does not declare `modeCeiling` (v0.12.1), a
+    version-less PUT that includes `modeCeiling` is always refused with 409,
+    because the stored block never holds it. With the version it is refused
+    with `422 approval_field_unsupported`, because that CRD cannot store the
+    field (see [Kill switch](#kill-switch)). Apply the current Host CRD.
 
 ### The audit line and its retention
 
@@ -698,8 +730,10 @@ change as JSON in the `summary` of the administrative intent event for the
 request, readable
 through the administrative event detail in control-api's tracing API. It is
 built from the request and, for an update, the read just before the write, not
-from what the cluster stored: under an older Host CRD it can record a field
-that the apiserver then prunes. It records the literal requested change: a
+from what the cluster stored: under an older Host CRD it can record a change
+that control-api then refuses with `422 approval_field_unsupported`; the
+operation then records a `failed` outcome, and no `host_approval_changed` line
+is written. It records the literal requested change: a
 field the request leaves out but the CRD fills in by default shows as
 `new: null` in the summary, while the `host_approval_changed` line follows what
 was stored and does not list it. It is capped at 4096 characters. If the change
