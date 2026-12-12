@@ -694,6 +694,11 @@ kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -
       | "\(.metadata.namespace)/\(.metadata.name) -> \(.spec.credentialsSecretRef.name)"'
 ```
 
+Until you repair a refused channel, a cron result for one of its conversations
+goes out through the Host's first adapter of the same medium, when the Host has
+one. Another channel's bot can then post it, or fail to post it and hold back
+the results after it.
+
 To repair one, see
 [Credentials Secret name](../crds/communicationchannel.md#credentials-secret-name).
 
