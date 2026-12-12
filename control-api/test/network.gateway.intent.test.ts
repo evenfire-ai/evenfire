@@ -426,6 +426,13 @@ describe('network/gateway intent (manifest-level)', () => {
     expect(funnelConf).toContain('client_max_body_size 25165824;')
   })
 
+  it('keeps the external-rest-api body limit before authentication at 1 MiB', () => {
+    // The deployment reads this value, so it overrides the default in
+    // external-rest-api/src/config.ts.
+    const configmaps = read(`${BASE}/profiles/configmaps.yaml`)
+    expect(configmaps).toMatch(/^  EXTERNAL_REST_API_JSON_BODY_LIMIT: 1mb$/m)
+  })
+
   it('keeps the GFS v2 part cap chain below the gateway request cap', () => {
     // Upload v2 is indexed binary streaming: product policy is writer-advertised
     // session metadata, while protocol and per-request safety remain compiled.

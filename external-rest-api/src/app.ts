@@ -40,6 +40,21 @@ import { createExternalWorkflowsRouter } from './routes/workflows.js'
 // error before the canonical 4xx path is reached.
 const GFS_UPLOAD_PART_PATH = /^\/api\/v1\/me\/gfs\/uploads\/[^/]+\/parts\/[0-9]+$/i
 
+// The two routes whose JSON carries a base64 file. They skip the general parser
+// and parse their own body after requireAuth (routes/gfs.ts). Keep these patterns
+// exact: a route that skips the general parser and has no parser of its own
+// forwards an empty body. Any other spelling of these paths, such as a trailing
+// slash, keeps the general limit.
+const GFS_CREATE_CHILD_PATH = /^\/api\/v1\/me\/gfs\/resources\/[^/]+\/children$/i
+const GFS_WRITE_CONTENT_PATH = /^\/api\/v1\/me\/gfs\/resources\/[^/]+\/content$/i
+
+function parsesBodyInRoute(req: Request): boolean {
+  if (req.method === 'PUT') {
+    return GFS_UPLOAD_PART_PATH.test(req.path) || GFS_WRITE_CONTENT_PATH.test(req.path)
+  }
+  return req.method === 'POST' && GFS_CREATE_CHILD_PATH.test(req.path)
+}
+
 // Retry guidance the global handler relays from a ControlApiError. The client
 // has already filtered the upstream headers; the allowlist is repeated at this
 // last hop (as routes/gfs.ts does) so a hand-built ControlApiError cannot
@@ -95,9 +110,12 @@ export function createApp() {
       credentials: true,
     })
   )
-  const jsonBodyParser = express.json({ limit: config.jsonBodyLimit })
+  // This parser runs before authentication, so its limit is small and it refuses
+  // compressed JSON. The clients in this repository send no compressed JSON; a body
+  // over the limit gets a 413.
+  const jsonBodyParser = express.json({ limit: config.jsonBodyLimit, inflate: false })
   app.use((req, res, next) => {
-    if (req.method === 'PUT' && GFS_UPLOAD_PART_PATH.test(req.path)) {
+    if (parsesBodyInRoute(req)) {
       next()
       return
     }
