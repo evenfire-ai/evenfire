@@ -197,7 +197,7 @@ export function HostApprovalSection({
     }
     // The tab hears every save that ends, even when the section is gone or
     // shows another agent.
-    run.report(outcome)
+    run.report(outcome, { firstSave: run.input.baseInherited })
     if (!shown) return
     switch (outcome.kind) {
       case 'saved': {

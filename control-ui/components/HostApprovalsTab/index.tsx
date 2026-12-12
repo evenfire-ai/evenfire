@@ -9,6 +9,7 @@ import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import {
   type ApprovalLoadToken,
   type ApprovalTabState,
+  type WriteGroup,
   createApprovalTabState,
   notifyHostChanged,
   subscribeHostChanged,
@@ -48,7 +49,7 @@ function viewOf(host: string): ApprovalsTabView {
     host,
     state: createApprovalTabState(host),
     snapshot: null,
-    ceilingBlock: undefined,
+    settingsSource: null,
     loadPending: true,
     loadError: null,
     switchResult: null,
@@ -57,12 +58,12 @@ function viewOf(host: string): ApprovalsTabView {
 
 /**
  * What the display state shows now, from one `view()` call: the composed Host
- * and the ceiling group's block, so the two never come from different
+ * and the settings group's source, so the two never come from different
  * compositions.
  */
-function shownOf(state: ApprovalTabState): Pick<ApprovalsTabView, 'snapshot' | 'ceilingBlock'> {
+function shownOf(state: ApprovalTabState): Pick<ApprovalsTabView, 'snapshot' | 'settingsSource'> {
   const shown = state.view()
-  return { snapshot: shown?.host ?? null, ceilingBlock: shown?.ceilingBlock }
+  return { snapshot: shown?.host ?? null, settingsSource: shown?.settingsSource ?? null }
 }
 
 /** The namespace of the Host the tab shows, for the switch's fallback; undefined before a load. */
@@ -123,7 +124,8 @@ function ReadViewsSkeleton() {
  * `onSettled`, with the callback of the render where Save was pressed. While
  * the tab is mounted, shows that agent and still shows the section that ran
  * the save, a saved answer seeds the tools group of the display state it shows
- * now, and the tab shows the success toast; the section shows the answer's
+ * now, and the settings group too for a first save, which writes the policy;
+ * the tab shows the success toast; the section shows the answer's
  * approval warnings, and every other outcome. Otherwise the save writes
  * nothing to the tab and reports through the root toast, naming the agent,
  * with those warnings' sentences. That includes
@@ -136,7 +138,7 @@ function ReadViewsSkeleton() {
  * first load's skeleton and a failed first load included, always in one
  * place. Only the press that starts a run for the agent reports it. While the
  * tab is mounted and shows that agent, its outcome
- * shows in the tab, and the switch's own read or write seeds the ceiling
+ * shows in the tab, and the switch's own read or write seeds the settings
  * group of the display state it shows now; a failure also goes to the root
  * toast. Otherwise the outcome goes to the root toast, naming the agent.
  * Every run that ends fires the Host-changed notice.
@@ -277,7 +279,12 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   }, [view.state, load])
 
   const settleSave = useCallback(
-    (savedHost: string, savedSection: number, outcome: ToolsSaveOutcome): void => {
+    (
+      savedHost: string,
+      savedSection: number,
+      outcome: ToolsSaveOutcome,
+      firstSave: boolean
+    ): void => {
       try {
         const current = viewRef.current
         // A save whose tab is gone, or now shows another agent, writes
@@ -296,9 +303,11 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         if (outcome.kind === 'saved') {
           // The stored Host seeds the tools group of the display state the
           // tab shows now, which a kept instance may have made since the save
-          // started. A stored Host of another name seeds nothing: the load the
-          // notice starts shows what is stored.
-          if (current.state.applyWrite('tools', outcome.stored)) {
+          // started, and for a first save, which writes the policy, the
+          // settings group too (spec §6.9). A stored Host of another name
+          // seeds nothing: the load the notice starts shows what is stored.
+          const groups: WriteGroup[] = firstSave ? ['tools', 'settings'] : ['tools']
+          if (current.state.applyWrite(groups, outcome.stored)) {
             const shownNow = shownOf(current.state)
             setView(shown => (shown.state === current.state ? { ...shown, ...shownNow } : shown))
           }
@@ -338,13 +347,13 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           emitRootToast(toast.message, toast.options)
           return
         }
-        // The switch's own read or write seeds the ceiling group of the
+        // The switch's own read or write seeds the settings group of the
         // display state the tab shows now, which a kept instance
         // may have made since the run started; a load that started before it
         // does not undo it. Before any load has applied, the state records it
         // and the snapshot stays null.
         const seeded =
-          outcome.kind !== 'failed' && current.state.applyWrite('ceiling', outcome.stored)
+          outcome.kind !== 'failed' && current.state.applyWrite(['settings'], outcome.stored)
         const shownNow = shownOf(current.state)
         setView(shown =>
           shown.state === current.state
@@ -410,8 +419,8 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // The section calls the `onSettled` of the render where Save was pressed,
   // so `host` and `generation` here are the save's agent and section.
   const { generation } = section
-  function handleSettled(outcome: ToolsSaveOutcome): void {
-    settleSave(host, generation, outcome)
+  function handleSettled(outcome: ToolsSaveOutcome, info: { firstSave: boolean }): void {
+    settleSave(host, generation, outcome, info.firstSave)
   }
 
   const block = approvalBlockOf(view.snapshot)
@@ -441,11 +450,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
       {view.snapshot !== null ? (
         <>
-          <ApprovalModesView
-            ceilingBlock={view.ceilingBlock}
-            headingRef={headingRef}
-            host={view.snapshot}
-          />
+          <ApprovalModesView headingRef={headingRef} host={view.snapshot} />
           <WhoCanRaiseView host={view.snapshot} />
         </>
       ) : view.loadPending ? (
@@ -454,7 +459,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       {showSection ? (
         <div id={PER_TOOL_SECTION_ID}>
           <HostApprovalSection
-            ceiling={effectiveApproval(view.ceilingBlock).modeCeiling}
+            ceiling={effectiveApproval(block).modeCeiling}
             host={host}
             inherited={block === undefined}
             loadPending={view.loadPending}

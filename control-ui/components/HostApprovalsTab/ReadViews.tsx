@@ -78,17 +78,6 @@ function modeDescription(
   return manualDescription(skipOverrides(tools).join(', ') || NO_SKIP_TEXT)
 }
 
-/** The ceiling fields of an effective block, to read with another block's tools. */
-function ceilingOnly(
-  approval: EffectiveApproval
-): Pick<EffectiveApproval, 'modeCeiling' | 'modeCeilingSet' | 'ceilings'> {
-  return {
-    modeCeiling: approval.modeCeiling,
-    modeCeilingSet: approval.modeCeilingSet,
-    ceilings: approval.ceilings,
-  }
-}
-
 /**
  * The Highest mode row's value and notes. With a stored `modeCeiling`, one
  * mode for every session. Without one, mcp-host reads the ceiling per
@@ -171,17 +160,14 @@ function channelSwitchesText(channels: EffectiveApproval['channels']): string {
  * Allow all. Its heading, the tab's first, takes the focus from code only,
  * after a Retry that loads, so keyboard users are not dropped to the page body.
  */
-export function ApprovalModesView({ host, headingRef, ceilingBlock }: ApprovalModesViewProps) {
+export function ApprovalModesView({ host, headingRef }: ApprovalModesViewProps) {
   const titleId = useId()
   const block = approvalBlockOf(host)
   const approval = effectiveApproval(block)
-  // The ceiling comes from the ceiling group's own source (lib/hostApprovalDisplay
-  // `view`); the tools and the cluster-default wording from the composed Host.
-  const ceiling = effectiveApproval(ceilingBlock)
-  const mode = highestMode({ ...approval, ...ceilingOnly(ceiling) }, block === undefined)
+  const mode = highestMode(approval, block === undefined)
   // The judge works in Auto, which a session can reach only under a stored
   // Auto or Allow all ceiling.
-  const judged = ceiling.modeCeilingSet && ceiling.modeCeiling !== 'manual'
+  const judged = approval.modeCeilingSet && approval.modeCeiling !== 'manual'
   return (
     <section aria-labelledby={titleId} className="cu-host-approvals-tab__group">
       <h3 className="cu-host-approvals-tab__title" id={titleId} ref={headingRef} tabIndex={-1}>

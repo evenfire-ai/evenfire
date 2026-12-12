@@ -1,7 +1,7 @@
 import type { ReactNode, Ref } from 'react'
 import type { ToastOptions } from '@components/Toast/types'
 import type { HostResource } from '@lib/api'
-import type { ApprovalTabState } from '@lib/hostApprovalDisplay'
+import type { ApprovalDisplayView, ApprovalTabState } from '@lib/hostApprovalDisplay'
 import type { OffSwitchOutcome } from '@lib/hostApprovalSave'
 
 export interface HostApprovalsTabProps {
@@ -33,11 +33,11 @@ export interface ApprovalsTabView {
    */
   snapshot: HostResource | null
   /**
-   * `state.view().ceilingBlock`, from the same call as `snapshot`: the
-   * ceiling group's block as its source had it. The Highest mode, the judge
-   * row and the per-tool section's ceiling read it.
+   * `state.view().settingsSource`, from the same call as `snapshot`: the
+   * block existence and generation of the load or write that last seeded the
+   * settings group. Null until a load applies.
    */
-  ceilingBlock: Record<string, unknown> | undefined
+  settingsSource: ApprovalDisplayView['settingsSource'] | null
   /**
    * Whether the newest load has not settled, applied or failed. It is the Save
    * release the per-tool section waits for, so Save re-enables once the
@@ -99,8 +99,6 @@ export interface ReadViewProps {
 export interface ApprovalModesViewProps extends ReadViewProps {
   /** The view's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>
-  /** The ceiling group's block (`ApprovalsTabView.ceilingBlock`), which the ceiling rows read. */
-  ceilingBlock: Record<string, unknown> | undefined
 }
 
 export interface ReadRowProps {

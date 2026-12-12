@@ -25,8 +25,10 @@
  *
  * **When each property is checked.**
  * - After every step and press: S5 (the tab shows only its agent's data; a
- *   continuation writes nothing into it), L1 and S6 (a written group shows
- *   its write's values or a later load's, never an older load's), and, as a
+ *   continuation writes nothing into it), L1 and S6 (a written group, and
+ *   the block's existence, show the write's values or a later load's, never
+ *   an older load's; the settings group may also show a source of a higher
+ *   generation, spec §6.9), and, as a
  *   save or a switch settles, L2 (message and draft after an error), L4 (the
  *   outcome is shown in its tab), L5 (the tab loads again) and S4's "no
  *   switch result without a run".
@@ -304,7 +306,14 @@ type View = {
   base: BaseCapture | null
   /** The press whose dialog is open, for the Confirm that follows it. */
   dialog: Press | null
-  groupWrites: { ceiling?: GroupWrite; tools?: GroupWrite }
+  /**
+   * The last write that seeded each write group (spec §6.9 "Display state"):
+   * `settings` (`modeCeiling`, `defaultPolicy`, `channels`; the switch and a
+   * per-tool first save) and `tools` (the per-tool save).
+   */
+  groupWrites: { settings?: GroupWrite; tools?: GroupWrite }
+  /** The last settled write of any group, which says whether the block exists. */
+  lastWrite?: GroupWrite
   /** The log when the view opened, and whether it has shown a Host or a failed first load. */
   openedLogLen: number
   shown: boolean
@@ -1317,8 +1326,12 @@ function settleSave(w: World, save: SaveRecord, inViewSaves: readonly SaveRecord
     }
   } else if (outcome.kind === 'saved') {
     if (view) {
-      if (view.groupWrites.ceiling) count(w.stats, 'events', 'E18')
-      view.groupWrites.tools = groupWrite(w, outcome.stored as HostObject, save.settleLogLen)
+      if (view.groupWrites.settings) count(w.stats, 'events', 'E18')
+      const write = groupWrite(w, outcome.stored as HostObject, save.settleLogLen)
+      view.groupWrites.tools = write
+      view.lastWrite = write
+      // A first save writes the policy too, so it seeds the settings group.
+      if (save.press.firstSavePolicy !== undefined) seedSettings(view, write)
     }
   } else {
     // L2: after an error, a message, and the draft while its edit session is open.
@@ -1364,7 +1377,9 @@ function settleSwitch(w: World, record: SwitchRecord): void {
       const view = currentView(w)
       if (view) {
         if (view.groupWrites.tools) count(w.stats, 'events', 'E18')
-        view.groupWrites.ceiling = groupWrite(w, outcome.stored as HostObject, record.settleLogLen)
+        const write = groupWrite(w, outcome.stored as HostObject, record.settleLogLen)
+        view.lastWrite = write
+        seedSettings(view, write)
       }
     }
   }
@@ -1628,6 +1643,32 @@ function groupWrite(w: World, stored: HostObject, settleLogLen: number | undefin
   return { stored: clone(stored), settleLogLen, settleStep: w.step }
 }
 
+/** A Host's `metadata.generation`; undefined when it has none. */
+function generationOfHost(host: unknown): number | undefined {
+  const metadata = isRecord(host) ? host.metadata : undefined
+  return isRecord(metadata) && typeof metadata.generation === 'number'
+    ? metadata.generation
+    : undefined
+}
+
+/** Whether `a` is of a known lower generation than `b`. */
+function olderGeneration(a: unknown, b: unknown): boolean {
+  const [ga, gb] = [generationOfHost(a), generationOfHost(b)]
+  return ga !== undefined && gb !== undefined && ga < gb
+}
+
+/**
+ * Records a settings write (spec §6.9): an answer older than the group's
+ * last recorded write never replaces it. The tab also refuses an answer
+ * older than the load it shows; the oracle does not track which load that
+ * is, so `checkGroups` allows any load of a higher generation than the write.
+ */
+function seedSettings(view: View, write: GroupWrite): void {
+  const current = view.groupWrites.settings
+  if (current && olderGeneration(write.stored, current.stored)) return
+  view.groupWrites.settings = write
+}
+
 /** L5: a settled approval write loads the agent's mounted Approvals tab again. */
 function checkL5(w: World, agent: Agent, settleLogLen: number, what: string): void {
   if (!onApprovals(w) || w.instance.agent !== agent) return
@@ -1683,48 +1724,55 @@ function checkS5(w: World): void {
   if (currentView(w) && (pendingLoad || inFlight(w, other))) count(w.stats, 'checks', 'S5')
 }
 
-type GroupValues = { block: boolean; tools: Tools | null; policy: string } | { ceiling: string }
+/**
+ * What the oracle compares (spec §6.9 "Display state"): the settings group's
+ * ceiling and policy, the tools group's tools, and whether the block exists,
+ * which follows the last settled write of any group.
+ */
+type GroupName = 'settings' | 'tools' | 'block'
+type GroupValues =
+  | { ceiling: string; policy: string }
+  | { tools: Tools | null }
+  | { block: boolean }
 
-function toolsGroupOf(host: unknown): { block: boolean; tools: Tools; policy: string } {
+/** The Policy row's value for a Host: the cluster default when it has no block. */
+function policyKeyOf(host: unknown): string {
   const block = blockOf(host)
-  if (block === undefined) return { block: false, tools: {}, policy: CLUSTER_DEFAULT_TEXT }
+  if (block === undefined) return CLUSTER_DEFAULT_TEXT
   const policy = policyOf(block)
-  return {
-    block: true,
-    tools: overridesOf(block),
-    policy: policy.startsWith('unknown:')
-      ? policy
-      : POLICY_TEXT[policy as keyof typeof POLICY_TEXT],
-  }
+  return policy.startsWith('unknown:') ? 'unknown' : POLICY_TEXT[policy as keyof typeof POLICY_TEXT]
 }
 
 /** What the tab shows of a group now, or null when it shows nothing of it. */
-function shownGroup(group: 'tools' | 'ceiling'): GroupValues | null {
+function shownGroup(group: GroupName): GroupValues | null {
   const root = tabRoot()
   if (!root) return null
   const mode = rowValue(root, 'Highest mode')
   if (mode === null) return null
-  if (group === 'ceiling') return { ceiling: shownCeilingKey(mode) }
-  const section = perToolSection()
-  const policyValue = rowValue(root, 'Policy') ?? ''
-  const policy = policyValue.startsWith('Unknown policy') ? 'unknown' : policyValue
-  const readView = section !== null && !editing(section) && button(section, 'Edit') !== null
-  return {
-    block: !inheritingShown(root),
-    tools: readView ? shownRows(section) : null,
-    policy,
+  if (group === 'block') return { block: !inheritingShown(root) }
+  if (group === 'settings') {
+    const policyValue = rowValue(root, 'Policy') ?? ''
+    return {
+      ceiling: shownCeilingKey(mode),
+      policy: policyValue.startsWith('Unknown policy') ? 'unknown' : policyValue,
+    }
   }
+  const section = perToolSection()
+  const readView = section !== null && !editing(section) && button(section, 'Edit') !== null
+  return { tools: readView ? shownRows(section) : null }
 }
 
-function sameGroup(shown: GroupValues, source: unknown, group: 'tools' | 'ceiling'): boolean {
-  if (group === 'ceiling') return 'ceiling' in shown && shown.ceiling === ceilingKeyOf(source)
-  if (!('block' in shown)) return false
-  const expected = toolsGroupOf(source)
-  const policy = expected.policy.startsWith('unknown:') ? 'unknown' : expected.policy
+function sameGroup(shown: GroupValues, source: unknown, group: GroupName): boolean {
+  const expected = groupOf(source, group)
+  if ('tools' in shown && 'tools' in expected) {
+    return shown.tools === null || sameTools(shown.tools, expected.tools ?? {})
+  }
+  if ('block' in shown && 'block' in expected) return shown.block === expected.block
   return (
-    shown.block === expected.block &&
-    shown.policy === policy &&
-    (shown.tools === null || sameTools(shown.tools, expected.tools))
+    'ceiling' in shown &&
+    'ceiling' in expected &&
+    shown.ceiling === expected.ceiling &&
+    shown.policy === expected.policy
   )
 }
 
@@ -1742,23 +1790,34 @@ function loads(w: World, agent: Agent, logLen: number, after: boolean): HostObje
 }
 
 /**
- * L1 and S6, for each group the tab has a successful write of (spec §6.5):
+ * L1 and S6, for each group the tab has a successful write of, and for the
+ * block's existence after any write (spec §6.5, §6.9):
  * - L1: from the step the write settled, the group shows what the write
  *   stored, or what a load sent after it answered, even when that load
  *   failed (`atRest` also counts the refresh-failed case at rest);
  * - S6: it never shows the values of a load sent before the write settled
  *   (the write's own re-read is the write's value, not a load).
+ * The settings group is never seeded from a lower generation than its
+ * source, so it may also show a load of a higher generation than the write,
+ * whenever that load was sent: such a load is never stale.
  */
 function checkGroups(w: World, atRest: boolean): void {
   const view = currentView(w)
   if (!view || !onApprovals(w)) return
-  for (const group of ['ceiling', 'tools'] as const) {
-    const write = view.groupWrites[group]
+  for (const group of ['settings', 'tools', 'block'] as const) {
+    const write = group === 'block' ? view.lastWrite : view.groupWrites[group]
     if (!write) continue
+    const what = group === 'block' ? 'block existence' : `the ${group} group`
     const shown = shownGroup(group)
     if (shown === null) continue
     const later = loads(w, view.agent, write.settleLogLen, true)
-    const allowed = [write.stored, ...later]
+    const newer =
+      group === 'settings'
+        ? loads(w, view.agent, write.settleLogLen, false).filter(host =>
+            olderGeneration(write.stored, host)
+          )
+        : []
+    const allowed = [write.stored, ...later, ...newer]
     const older = loads(w, view.agent, write.settleLogLen, false).filter(
       host => !allowed.some(source => sameGroup(groupOf(host, group), source, group))
     )
@@ -1768,21 +1827,23 @@ function checkGroups(w: World, atRest: boolean): void {
     flag(
       w,
       'L1',
-      `the ${group} group shows ${JSON.stringify(shown)}: not what its write stored at step ${write.settleStep}, nor a later load`
+      `${what} shows ${JSON.stringify(shown)}: not what its write stored at step ${write.settleStep}, nor a later load`
     )
     if (older.some(host => sameGroup(shown, host, group))) {
       flag(
         w,
         'S6',
-        `the ${group} group shows the values of a load sent before its write settled at step ${write.settleStep}`
+        `${what} shows the values of a load sent before its write settled at step ${write.settleStep}`
       )
     }
   }
 }
 
 /** A Host's values for a group, as the tab shows them. */
-function groupOf(host: unknown, group: 'tools' | 'ceiling'): GroupValues {
-  return group === 'ceiling' ? { ceiling: ceilingKeyOf(host) } : toolsGroupOf(host)
+function groupOf(host: unknown, group: GroupName): GroupValues {
+  if (group === 'settings') return { ceiling: ceilingKeyOf(host), policy: policyKeyOf(host) }
+  if (group === 'block') return { block: blockOf(host) !== undefined }
+  return { tools: effectiveTools(host) }
 }
 
 // ── The checks at rest ──────────────────────────────────────────────────────
@@ -3513,8 +3574,10 @@ const PINS = {
   switchOverStaleNoBlock: (w: World) => {
     const record = w.switches[0]
     const settled = record?.settleLogLen
-    // The load the switch's notice sends fails, so the tab keeps the composed
-    // Host of its last load, which had no block.
+    // The load the switch's notice sends fails, so the tab keeps its last
+    // load, which had no block, composed with the switch's answer. The block
+    // exists, as the last settled write says (spec §6.9), so the tab is not
+    // inheriting.
     const reloadFailed =
       settled !== undefined &&
       w.fake.log.some(
@@ -3523,13 +3586,16 @@ const PINS = {
           entry.seq > settled &&
           entry.response?.status === 500
       )
+    const lastLoad = settled === undefined ? undefined : loads(w, 'alpha', settled, false).at(-1)
     const root = tabRoot()
     return record?.outcome?.kind === 'saved' &&
       reloadFailed &&
+      lastLoad !== undefined &&
+      blockOf(lastLoad) === undefined &&
       root !== null &&
-      inheritingShown(root)
+      !inheritingShown(root)
       ? null
-      : 'the switch did not save Manual while the tab showed no block, with its reload failing'
+      : 'the switch did not save Manual over a load with no block, with its reload failing, and the tab not inheriting'
   },
   noBlockSwitch: (w: World) => {
     const record = w.switches[0]
@@ -3880,11 +3946,12 @@ const EXAMPLES: Example[] = [
       new External('alpha', { kind: 'ceiling', value: 'allow_all' }),
     ],
   ],
-  // L1 and S6 on the ceiling group: the tab loaded alpha with no block, a
+  // L1 and S6 on the settings group: the tab loaded alpha with no block, a
   // writer outside the tab then created one, and the switch saves Manual on
-  // it. The load its notice sends fails, so the tab keeps its last load's
-  // composed Host, with no block; the Highest mode must still show what the
-  // switch stored (the shrunk counterexample of seeds 4242 and 1643544292).
+  // it. The load its notice sends fails, so the tab keeps its last load
+  // composed with the switch's answer: the block exists, as the last settled
+  // write says (spec §6.9), and the Highest mode shows what the switch stored
+  // (the shrunk counterexample of seeds 4242 and 1643544292).
   [
     scriptedScheduler(),
     {

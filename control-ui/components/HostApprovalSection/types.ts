@@ -45,9 +45,11 @@ export interface HostApprovalSectionProps {
    * nothing written, if they go back. A Retry after an error is a new save. It
    * is the callback the section was rendered with when Save was pressed, so
    * its closure names the save's agent, and it is called even when the
-   * section has since unmounted or shows another agent.
+   * section has since unmounted or shows another agent. `info.firstSave` is
+   * whether the save ran on a base with no approval block: it created the
+   * block, with the policy the first-save dialog chose.
    */
-  onSettled: (outcome: ToolsSaveOutcome) => void
+  onSettled: (outcome: ToolsSaveOutcome, info: { firstSave: boolean }) => void
   /**
    * The Save release: true while the tab's
    * newest load of this agent has not settled, applied or failed. Save stays
@@ -106,7 +108,7 @@ export interface SaveRun {
   /** The edit session the save started in. */
   editSession: number
   /** The `onSettled` of the render where Save was pressed. */
-  report: (outcome: ToolsSaveOutcome) => void
+  report: HostApprovalSectionProps['onSettled']
 }
 
 /** The dialog the section shows: the first save's policy, then the loosening items. */
