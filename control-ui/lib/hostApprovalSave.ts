@@ -535,9 +535,16 @@ const KUBERNETES_NAME =
 /** The last error of an attempt whose read, or whose PUT's 2xx answer, held no Host. */
 const NO_HOST_MESSAGE = 'Control API answered without a Host.'
 /**
- * control-api's codes for its warnings on a lower ceiling: one while a
- * fixed-mode channel is active, and one when it could not check whether one
- * is (its CommunicationChannel list failed). A PUT's answer carries at most one.
+ * control-api's warnings on a lower ceiling name this field. Since B0 an
+ * answer carries one approval warning per capping change, each on its own
+ * field, and `approval_channels_unchecked` also names a policy or a channel
+ * switch change, so the code alone does not tell the ceiling's warning apart.
+ */
+const CEILING_WARNING_FIELD = 'spec.approval.modeCeiling'
+/**
+ * control-api's codes for a warning on that field: one while a fixed-mode
+ * channel is active, and one when it could not check whether one is (its
+ * CommunicationChannel list failed).
  */
 const CEILING_WARNING_CODES: ReadonlySet<unknown> = new Set([
   'approval_ceiling_lowered',
@@ -564,11 +571,11 @@ export const NO_APPROVAL_BLOCK_MESSAGE =
  *   write, showed a manifest managing `spec.approval`: the apiserver moves a
  *   field's ownership to the manager whose Update changed it, so the answer
  *   can show no Apply ownership after the switch's own write.
- *   `ceilingWarning` is the message of control-api's `approval_ceiling_lowered`
- *   or `approval_channels_unchecked` warning, when the PUT's answer carried
- *   one: the write lowered the ceiling while a Telegram, Slack or Teams
- *   channel of the agent is active, or control-api could not check whether
- *   one is.
+ *   `ceilingWarning` is the message of control-api's warning on
+ *   `spec.approval.modeCeiling`, `approval_ceiling_lowered` or
+ *   `approval_channels_unchecked`, when the PUT's answer carried one: the
+ *   write lowered the ceiling while a Telegram, Slack or Teams channel of the
+ *   agent is active, or control-api could not check whether one is.
  * - `already`: the run's read found the ceiling Manual, and no attempt of
  *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
@@ -831,15 +838,20 @@ function ceilingIsManual(block: Record<string, unknown> | undefined): boolean {
 }
 
 /**
- * The message of control-api's `approval_ceiling_lowered` or
- * `approval_channels_unchecked` warning in a PUT's answer, or undefined when
- * it carries neither. Other warnings (a stale model) are not the switch's.
+ * The message of control-api's warning on the ceiling in a PUT's answer:
+ * `approval_ceiling_lowered`, or `approval_channels_unchecked` on
+ * `spec.approval.modeCeiling`. undefined when it carries neither. The
+ * answer's other warnings (a policy or channel switch warning, a stale
+ * model) are not the switch's, which changes only the ceiling.
  */
 function ceilingWarningOf(answer: unknown): string | undefined {
   const warnings = isPlainObject(answer) ? answer.warnings : undefined
   if (!Array.isArray(warnings)) return undefined
   const warning = warnings.find(
-    entry => isPlainObject(entry) && CEILING_WARNING_CODES.has(entry.code)
+    entry =>
+      isPlainObject(entry) &&
+      entry.field === CEILING_WARNING_FIELD &&
+      CEILING_WARNING_CODES.has(entry.code)
   )
   return isPlainObject(warning) && typeof warning.message === 'string' ? warning.message : undefined
 }

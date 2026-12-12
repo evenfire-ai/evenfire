@@ -87,6 +87,16 @@ const HOST_PUT_422 = readWire(`${CONTROL_API_WIRE}/host-put-422.wire.json`)
 // clerumErrorHandler's production 500, which it answers for any unexpected
 // error; recorded on a /detail read.
 const CONTROL_API_500 = readWire(`${CONTROL_API_WIRE}/host-detail-500.wire.json`)
+// The `warnings` of control-api's capping check (hostSpecValidation.ts
+// `hostApprovalCappingWarnings`), one per capping change: `failedList` while
+// its CommunicationChannel list fails.
+type ApprovalWarningEntry = { code: string; field: string; message: string }
+const HOST_PUT_APPROVAL_WARNINGS = JSON.parse(
+  readFileSync(
+    resolve(__dirname, `${CONTROL_API_WIRE}/host-put-approval-warnings.wire.json`),
+    'utf8'
+  )
+) as { failedList: ApprovalWarningEntry[] }
 
 /** The message the real client gives a PUT answered with `answer` (apiSend's formatApiError). */
 function putMessage(answer: WireAnswer, headers: Record<string, string> = {}): string {
@@ -850,6 +860,37 @@ describe('Set to Manual now (spec §6.3)', () => {
         kind: 'saved',
         stored: fake.stored('foo'),
         ceilingWarning: answered.warnings[0].message,
+      })
+    })
+
+    it("reads the ceiling's warning by its field, after a policy warning of the same code (B0 review)", async () => {
+      const fake = createFake({ tools: { http_request: false } })
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      put.applyNow()
+      await vi.waitFor(() => expect(writes(fake)[0].applied).toBe(true))
+      // Since B0 an answer carries one approval warning per capping change,
+      // and approval_channels_unchecked names that change's field. The policy's
+      // entry comes first here, out of control-api's order, so only the field
+      // tells the ceiling's apart.
+      const { failedList } = HOST_PUT_APPROVAL_WARNINGS
+      const policy = failedList.find(entry => entry.field === 'spec.approval.defaultPolicy')
+      const ceiling = failedList.find(entry => entry.field === 'spec.approval.modeCeiling')
+      put.respondWith(200, {
+        ...(writes(fake)[0].response?.body as object),
+        warnings: [policy, ceiling],
+      })
+      const outcome = await drive(switching)
+
+      expect([policy?.code, ceiling?.code], 'the recorded codes').toEqual([
+        'approval_channels_unchecked',
+        'approval_channels_unchecked',
+      ])
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        ceilingWarning: ceiling?.message,
       })
     })
 
