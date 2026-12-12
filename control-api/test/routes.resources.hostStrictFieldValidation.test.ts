@@ -59,6 +59,28 @@ const CAPTURE = JSON.parse(
   )
 ) as { rejections: CapturedRejection[]; ordering: { first: string } }
 
+/**
+ * A 400 built from the captured refusal (`replaceOneApprovalPath`): its code
+ * and its v1 Status as a JSON string body, with `message` replaced, thrown as
+ * `@kubernetes/client-node` throws it. The header stands for the apiserver
+ * headers an ApiException carries, which no log may hold.
+ */
+function capturedShapeBadRequest(message: string): ApiException<unknown> {
+  const captured = CAPTURE.rejections.find(entry => entry.case === 'replaceOneApprovalPath')
+  if (!captured) throw new Error('the capture has no replaceOneApprovalPath case')
+  const status = JSON.parse(captured.body) as Record<string, unknown>
+  return new ApiException(
+    captured.code,
+    'Unknown API Status Code!',
+    `${JSON.stringify({ ...status, message })}\n`,
+    { 'audit-id': 'fixture-audit-id' }
+  )
+}
+
+// A 400 an apiserver can answer a write for a reason other than its schema.
+const NOT_A_SCHEMA_REFUSAL =
+  'Host in version "v1alpha1" cannot be handled as a Host: a modelled refusal unrelated to the schema'
+
 type HostRead = { spec: Record<string, unknown>; resourceVersion: string }
 
 describe('Host writes with strict field validation', () => {
@@ -273,28 +295,14 @@ describe('Host writes with strict field validation', () => {
     }
   })
 
-  it('answers one spec entry when a Strict 400 names no field, and logs that the reply was unread', async () => {
+  it('answers one spec entry when a strict decoding error names no readable field, and logs its message', async () => {
     const h = seeded('current')
     const read = await readHost(h)
-    // A 400 built like the capture, with a message that names no field.
+    // A strict decoding error worded unlike the capture: it names no field as
+    // `unknown field "<path>"`.
     const unreadMessage =
-      'Host in version "v1alpha1" cannot be handled as a Host: a refusal worded unlike the capture'
-    h.failNextReplace(
-      new ApiException(
-        400,
-        'Unknown API Status Code!',
-        `${JSON.stringify({
-          kind: 'Status',
-          apiVersion: 'v1',
-          metadata: {},
-          status: 'Failure',
-          message: unreadMessage,
-          reason: 'BadRequest',
-          code: 400,
-        })}\n`,
-        {}
-      )
-    )
+      'Host in version "v1alpha1" cannot be handled as a Host: strict decoding error: a refusal worded unlike the capture'
+    h.failNextReplace(capturedShapeBadRequest(unreadMessage))
     warn = vi.spyOn(rootLogger, 'warn')
 
     const res = await put(h, read.resourceVersion, withApproval(read, { modeCeiling: 'auto' }))
@@ -310,10 +318,55 @@ describe('Host writes with strict field validation', () => {
         event: 'host_strict_rejection_unread',
         host: 'foo',
         reason: 'BadRequest',
+        err: unreadMessage,
       }),
       expect.any(String)
     )
-    expect(JSON.stringify(warn.mock.calls)).not.toContain('a refusal worded unlike the capture')
+    // Sanitised: the Status message, none of the apiserver's headers.
+    expect(JSON.stringify(warn.mock.calls)).not.toContain('fixture-audit-id')
+  })
+
+  it('passes a 400 on a write sent with Strict through unchanged when it is no strict decoding error', async () => {
+    const h = seeded('current')
+    const read = await readHost(h)
+    const before = storedSpec(h)
+    h.failNextReplace(capturedShapeBadRequest(NOT_A_SCHEMA_REFUSAL))
+    warn = vi.spyOn(rootLogger, 'warn')
+
+    const res = await put(h, read.resourceVersion, withApproval(read, { modeCeiling: 'auto' }))
+
+    // clerumErrorHandler forwards the apiserver's 400 with its Status message,
+    // as for any 400 it does not read as a strict rejection.
+    expect(res.status).toBe(400)
+    expect(res.body).toMatchObject({ error: NOT_A_SCHEMA_REFUSAL })
+    expect(res.body).not.toHaveProperty('errors')
+    expect(res.body).not.toHaveProperty('fields')
+    expect(h.replaceBodies.map(write => write.fieldValidation)).toEqual(['Strict'])
+    expect(storedSpec(h)).toEqual(before)
+    const outcomes = h.adminOperations.filter(call => call.method === 'persistHostOutcome')
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({ outcome: 'failed' })
+    const events = warn.mock.calls.map(([fields]) => (fields as { event?: unknown }).event)
+    expect(events).not.toContain('host_strict_rejection_unread')
+  })
+
+  it('passes a 400 on a Host create sent with Strict through unchanged when it is no strict decoding error', async () => {
+    const h = seeded('current')
+    h.failNextCreate(capturedShapeBadRequest(NOT_A_SCHEMA_REFUSAL))
+
+    const res = await request(h.app)
+      .post(HOSTS_PATH)
+      .send({ metadata: { name: 'bar' }, spec: { ...SEED_SPEC, host: 'bar' } })
+
+    expect(res.status).toBe(400)
+    expect(res.body).toMatchObject({ error: NOT_A_SCHEMA_REFUSAL })
+    expect(res.body).not.toHaveProperty('errors')
+    expect(res.body).not.toHaveProperty('fields')
+    expect(h.createBodies.map(write => write.fieldValidation)).toEqual(['Strict'])
+    expect(h.store.get('hosts', 'bar')).toBeUndefined()
+    const outcomes = h.adminOperations.filter(call => call.method === 'persistHostOutcome')
+    expect(outcomes).toHaveLength(1)
+    expect(outcomes[0]).toMatchObject({ outcome: 'failed' })
   })
 
   it('v0.12.1: a stale-version PUT that adds modeCeiling answers as the apiserver orders it', async () => {

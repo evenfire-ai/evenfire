@@ -982,5 +982,8 @@ through control-api:
   Host CRD before you send these fields.
 - Such a write that also carries a key the Host schema does not declare
   outside `spec.approval` is now refused with the ordinary 422 naming that
-  key, on the current CRD too; before, the API server pruned the key. A Host
-  write that does not change `spec.approval` is sent as before.
+  key, on the current CRD too; before, the API server pruned the key. A
+  strict-validation refusal that names no readable field gets that answer
+  too, with one entry naming `spec`; any other 400 is passed through as
+  before. A Host write that does not change `spec.approval` is sent as
+  before.

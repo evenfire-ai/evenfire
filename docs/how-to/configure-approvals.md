@@ -436,8 +436,9 @@ example, does not declare `modeCeiling`, `shellClassifierModel`,
 `allowModeChange` or `channels.teams`: apply the current Host CRD. When every
 undeclared field is outside `spec.approval`, the answer is the ordinary 422
 with only `errors`, on any Host CRD; the API server used to prune such a
-field. A refusal that names no path gets that answer too, with one entry
-naming `spec`. Any other Host write is sent as before, and the API server
+field. A strict-validation refusal that names no readable field gets that
+answer too, with one entry naming `spec`; any other 400 is passed through
+as before. Any other Host write is sent as before, and the API server
 still prunes a field its CRD does not declare.
 
 Check the spelling of `allowModeChange` and the channel names. The CRD drops

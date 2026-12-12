@@ -46,10 +46,36 @@ describe('strictRejectionPaths', () => {
     }
   })
 
-  it('reads no path from a 400 that names none, and nothing from another status', () => {
+  it('reads no path from a strict decoding error that names no readable field', () => {
+    expect(
+      strictRejectionPaths(
+        thrownAsTheClientDoes(
+          400,
+          statusBody(
+            400,
+            'BadRequest',
+            'Host in version "v1alpha1" cannot be handled as a Host: strict decoding error: a refusal worded unlike the capture'
+          )
+        )
+      )
+    ).toEqual([])
+  })
+
+  it('reads nothing from a 400 that is no strict decoding error, from a body that is no Status, or from another status', () => {
+    const named = 'unknown field "spec.approval.modeCeiling"'
+    // The positive partner: the same field, in a strict decoding error, is read.
+    expect(
+      strictRejectionPaths(
+        thrownAsTheClientDoes(400, statusBody(400, 'BadRequest', `strict decoding error: ${named}`))
+      )
+    ).toEqual(['spec.approval.modeCeiling'])
+    expect(
+      strictRejectionPaths(thrownAsTheClientDoes(400, statusBody(400, 'BadRequest', named)))
+    ).toBeUndefined()
     expect(
       strictRejectionPaths(thrownAsTheClientDoes(400, statusBody(400, 'BadRequest', 'bad request')))
-    ).toEqual([])
+    ).toBeUndefined()
+    expect(strictRejectionPaths(thrownAsTheClientDoes(400, 'not a v1 Status'))).toBeUndefined()
     expect(
       strictRejectionPaths(
         thrownAsTheClientDoes(

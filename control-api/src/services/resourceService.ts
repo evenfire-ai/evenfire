@@ -1,4 +1,5 @@
 import * as k8s from '@kubernetes/client-node'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import { rootLogger } from '../observability/logger.js'
 import { governedTraceAdministrativeIntentReconcileFailedTotal } from '../observability/metrics.js'
 import {
@@ -210,21 +211,29 @@ async function persistHostFailure(intent: HostAdministrativeIntent | null): Prom
 
 /**
  * The typed error for a Host write sent with strict field validation that the
- * apiserver refused with a 400, or undefined when `err` is no such refusal.
- * Only a write sent with `Strict` is read this way: a 400 on any other write is
- * not a strict rejection and is thrown unchanged by the caller.
+ * apiserver refused for its schema: a 400 whose Status message says `strict
+ * decoding error`. undefined when `err` is no such refusal: any other error, a
+ * 400 without that phrase included, is thrown unchanged by the caller, so the
+ * client gets the apiserver's answer as for any other write. Only a write sent
+ * with `Strict` is read this way.
  */
 function strictRejection(name: string, err: unknown): HostSchemaFieldsRejectedError | undefined {
   const paths = strictRejectionPaths(err)
   if (paths === undefined) return undefined
   if (paths.length === 0) {
-    // The refusal names no field: its format has drifted from the captured
-    // one. The client still gets a 422 naming `spec`; this log keeps the drift
-    // visible. Only the Status reason is logged, never the message or the
-    // body, which can carry the request's values.
+    // A strict decoding error that names no readable field: its format has
+    // drifted from the captured one. The client still gets a 422 naming
+    // `spec`; this log keeps the drift visible with the Status reason and the
+    // sanitised message (safeErrorLogMessage: the Status message, never the
+    // apiserver's headers).
     rootLogger.warn(
-      { event: 'host_strict_rejection_unread', host: name, reason: strictRejectionReason(err) },
-      'Host write refused under strict field validation; the refusal names no field'
+      {
+        event: 'host_strict_rejection_unread',
+        host: name,
+        reason: strictRejectionReason(err),
+        err: safeErrorLogMessage(err),
+      },
+      'Host write refused under strict field validation; the refusal names no readable field'
     )
   }
   return new HostSchemaFieldsRejectedError(paths, err)
