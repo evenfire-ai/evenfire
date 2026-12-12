@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { execFileSync, spawn } from 'node:child_process'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -269,6 +270,244 @@ test('the lane objects give the fake provider and each channel the same per-run 
   )
 })
 
+// The lane creates the Secrets before the fake pod and the channels last, with
+// two runs of lane-objects.cjs. The credentials are generated per run, so the
+// channels phase must not need them.
+test('lane-objects.cjs prints the Secrets and the channels as two phases', () => {
+  const run = (...phase) =>
+    spawnSync(
+      process.execPath,
+      [path.join(laneDir, 'lane-objects.cjs'), path.join(laneDir, 'envelopes.json'), 'channels', 'chatllm', 'http://reader.example.test:8098', ...phase],
+      { encoding: 'utf8' }
+    )
+  const secretsRun = run('secrets')
+  assert.equal(secretsRun.status, 0, secretsRun.stderr)
+  const secrets = JSON.parse(secretsRun.stdout)
+  assert.equal(secrets.kind, 'List')
+  assert.deepEqual(secrets.items.map(item => item.kind), ['Secret', 'Secret', 'Secret'])
+  const channelsRun = run('channels')
+  assert.equal(channelsRun.status, 0, channelsRun.stderr)
+  const channels = JSON.parse(channelsRun.stdout)
+  assert.equal(channels.kind, 'List')
+  assert.deepEqual(channels.items.map(item => item.kind), ['CommunicationChannel', 'CommunicationChannel'])
+  assert.equal(channelsRun.stdout.includes('xoxb-'), false, 'the channels phase prints no token')
+  const secretNames = secrets.items.map(item => item.metadata.name)
+  for (const channel of channels.items) {
+    assert.ok(secretNames.includes(channel.spec.credentialsSecretRef.name), channel.metadata.name)
+  }
+  for (const phase of [[], ['both']]) {
+    const refused = run(...phase)
+    assert.equal(refused.status, 1, `phase '${phase}' is refused`)
+    assert.equal(refused.stdout, '')
+    assert.match(refused.stderr, /<secrets\|channels>/)
+  }
+})
+
+const preload = require(path.join(laneDir, 'reader-preload.cjs'))
+const redirectSource = fs.readFileSync(path.join(laneDir, 'slack-api-redirect.mjs'), 'utf8')
+
+// startFake: the fake provider as the pod runs it (`node server.cjs serve`), on
+// a free port of this host. Its stdout is the log `kubectl logs` would print.
+async function startFake(t, apps) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'fake-slack-'))
+  const appsPath = path.join(dir, 'apps.json')
+  fs.writeFileSync(appsPath, JSON.stringify(apps), { mode: 0o600 })
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer()
+    probe.on('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const { port: free } = probe.address()
+      probe.close(() => resolve(free))
+    })
+  })
+  const child = spawn(process.execPath, [path.join(laneDir, 'server.cjs'), 'serve'], {
+    env: { PATH: process.env.PATH, FIXTURE_PATH: path.join(laneDir, 'envelopes.json'), APPS_PATH: appsPath, PORT: String(port) },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  let log = ''
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => (log += chunk))
+  const exited = new Promise(resolve => child.on('exit', resolve))
+  t.after(async () => {
+    child.kill('SIGKILL')
+    await exited
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+  const origin = `http://127.0.0.1:${port}`
+  for (let waited = 0; ; waited += 50) {
+    const answered = await fetch(`${origin}/healthz`).then(
+      response => response.status,
+      () => null
+    )
+    if (answered !== null) break
+    assert.ok(waited < 10_000 && child.exitCode === null, `the fake provider did not start\n${log}`)
+    await sleep(50)
+  }
+  return { origin, log: () => log }
+}
+
+// runWithPreload: a Node process that loads the rendered module through
+// NODE_OPTIONS, as channel-reader's pod does, and resolves packages from
+// channel-reader. It prints one JSON document.
+async function runWithPreload(origin, script, { token = '', before = '' } = {}) {
+  const imports = before ? `--import=data:text/javascript;base64,${Buffer.from(before).toString('base64')} ` : ''
+  const child = spawn(process.execPath, ['-e', script], {
+    cwd: path.resolve(here, '../../channel-reader'),
+    env: {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      NODE_OPTIONS: `${imports}${preload.buildNodeOptions(redirectSource, origin)}`,
+      FAKE_APP_TOKEN: token,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    timeout: 30_000,
+  })
+  let out = ''
+  let err = ''
+  child.stdout.on('data', chunk => (out += chunk))
+  child.stderr.on('data', chunk => (err += chunk))
+  const code = await new Promise((resolve, reject) => {
+    child.on('error', reject)
+    child.on('close', resolve)
+  })
+  assert.equal(code, 0, `the child failed\n${out}\n${err}`)
+  return JSON.parse(out)
+}
+
+test("channel-reader's Slack SDK reaches the fake provider through the preload", async t => {
+  const apps = fakeAppsConfig()
+  const fake = await startFake(t, apps)
+  const result = await runWithPreload(
+    fake.origin,
+    `(async () => {
+      const { WebClient } = require('@slack/web-api')
+      const client = new WebClient(process.env.FAKE_APP_TOKEN, { retryConfig: { retries: 0 } })
+      const auth = await client.auth.test()
+      const posted = await client.chat.postMessage({ channel: 'C00000009', text: 'working' })
+      const updated = await client.chat.update({ channel: posted.channel, ts: posted.ts, text: 'done' })
+      console.log(JSON.stringify({ auth, posted, updated }))
+    })().catch(error => { console.error(error); process.exit(1) })`,
+    { token: apps.apps.A.token }
+  )
+  assert.equal(result.auth.user, fixture.apps.A.userName)
+  assert.equal(result.auth.user_id, fixture.apps.A.botUserId)
+  assert.equal(result.posted.ok, true)
+  assert.equal(result.posted.channel, 'C00000009')
+  assert.match(result.posted.ts, /^\d{10}\.\d{6}$/)
+  assert.equal(result.updated.ok, true)
+  assert.equal(result.updated.ts, result.posted.ts)
+  for (const event of ['auth.test', 'chat.postMessage', 'chat.update']) {
+    assert.ok(fake.log().includes(`${JSON.stringify({ event, app: 'A', ok: true })}\n`), `${event}\n${fake.log()}`)
+  }
+})
+
+test('the preload redirects requests for exactly slack.com and no other', async t => {
+  const apps = fakeAppsConfig()
+  const fake = await startFake(t, apps)
+  const result = await runWithPreload(
+    fake.origin,
+    `const https = require('node:https')
+    const body = new URLSearchParams({ token: process.env.FAKE_APP_TOKEN }).toString()
+    const headers = { 'content-type': 'application/x-www-form-urlencoded', 'content-length': Buffer.byteLength(body) }
+    const other = [
+      [{ hostname: 'files.slack.com', path: '/api/auth.test' }],
+      [{ host: 'api.slack.com', path: '/api/auth.test' }],
+      [{ hostname: 'slack.com.example', path: '/api/auth.test' }],
+      [new URL('https://slack.com/api/auth.test'), { method: 'POST' }],
+    ]
+    const returned = other.map(args => https.request(...args))
+    const same = globalThis.recorded.every((args, i) => args.length === other[i].length && args.every((arg, j) => arg === other[i][j]))
+    https.request({ hostname: 'slack.com', port: 443, method: 'POST', path: '/api/auth.test', headers }, res => {
+      let text = ''
+      res.on('data', chunk => (text += chunk))
+      res.on('end', () => console.log(JSON.stringify({ returned, same, recorded: globalThis.recorded.length, answer: JSON.parse(text) })))
+    }).end(body)`,
+    {
+      token: apps.apps.B.token,
+      // Loaded before the redirect, so it stands where the real https.request is.
+      before: `import https from 'node:https'
+        globalThis.recorded = []
+        https.request = (...args) => globalThis.recorded.push(args)`,
+    }
+  )
+  assert.deepEqual(result.returned, [1, 2, 3, 4], 'the caller gets what the real https.request returned')
+  assert.equal(result.recorded, 4)
+  assert.equal(result.same, true, 'the arguments are passed on untouched')
+  // Witness: the redirect was active in the same process.
+  assert.equal(result.answer.user_id, fixture.apps.B.botUserId)
+  assert.equal(fake.log().split('\n').filter(line => line.includes('"auth.test"')).length, 1, fake.log())
+})
+
+test('the fake provider answers the chat calls as Slack does and logs no token', async t => {
+  const apps = fakeAppsConfig()
+  const fake = await startFake(t, apps)
+  const call = async (pathname, body, type = 'application/json; charset=utf-8') => {
+    const response = await fetch(`${fake.origin}${pathname}`, { method: 'POST', headers: { 'content-type': type }, body })
+    return { status: response.status, body: await response.json() }
+  }
+  const stranger = 'xoxb-fake-stranger-0000'
+  const invalid = { status: 200, body: { ok: false, error: 'invalid_auth' } }
+  assert.deepEqual(await call('/api/chat.postMessage', JSON.stringify({ token: stranger, channel: 'C1' })), invalid)
+  assert.deepEqual(await call('/api/chat.postMessage', '{'), invalid)
+  assert.deepEqual(await call('/api/users.list', JSON.stringify({ token: apps.apps.A.token })), {
+    status: 200,
+    body: { ok: false, error: 'unknown_method' },
+  })
+  assert.equal((await call('/other', '{}')).status, 404)
+  // The next request after the malformed body is still answered, from a form too.
+  const form = new URLSearchParams({ token: apps.apps.B.token, channel: 'C00000002' }).toString()
+  const posted = await call('/api/chat.postMessage', form, 'application/x-www-form-urlencoded')
+  assert.equal(posted.status, 200)
+  assert.equal(posted.body.ok, true)
+  assert.equal(posted.body.channel, 'C00000002')
+  const again = await call('/api/chat.postMessage', form, 'application/x-www-form-urlencoded')
+  assert.notEqual(again.body.ts, posted.body.ts, 'each message gets its own ts')
+  const lines = fake.log().split('\n')
+  const has = entry => lines.includes(JSON.stringify(entry))
+  assert.ok(has({ event: 'chat.postMessage', app: null, ok: false }), fake.log())
+  assert.ok(has({ event: 'chat.postMessage', error: 'SyntaxError' }), fake.log())
+  assert.ok(has({ event: 'chat.postMessage', app: 'B', ok: true }), fake.log())
+  assert.equal(lines.filter(line => line.includes('unknown_method')).length, 2, fake.log())
+  for (const token of [stranger, apps.apps.A.token, apps.apps.B.token]) {
+    assert.equal(fake.log().includes(token), false, 'no log line holds a token')
+  }
+})
+
+test('the preload is rendered only from one placeholder and an http origin with a port', () => {
+  const origin = 'http://fake-slack-provider.channels.svc.cluster.local:8080'
+  const value = preload.buildNodeOptions(redirectSource, origin)
+  assert.match(value, /^--import=data:text\/javascript;base64,[A-Za-z0-9+/]+=*$/)
+  assert.throws(() => preload.buildNodeOptions('no placeholder', origin), /exactly once, found 0/)
+  assert.throws(() => preload.buildNodeOptions(redirectSource + redirectSource, origin), /exactly once, found 2/)
+  for (const bad of [origin.replace('http:', 'https:'), origin.replace(':8080', ''), `${origin}/api`]) {
+    assert.throws(() => preload.buildNodeOptions(redirectSource, bad), /must be http:\/\/<host>:<port>/, bad)
+  }
+})
+
+test('S52: the manifests open both ends of the three hops, for the lane Host only', () => {
+  const yaml = createRequire(path.resolve(here, '../../control-api/package.json'))('yaml')
+  const documents = yaml.parseAllDocuments(fs.readFileSync(path.join(laneDir, 'manifests.yaml'), 'utf8'))
+  const policies = documents.map(document => document.toJS()).filter(object => object.kind === 'NetworkPolicy')
+  assert.equal(policies.length, 6)
+  const policy = name => policies.find(object => object.metadata.name === name)
+  const reader = { matchLabels: { app: 'channel-reader', 'clerum.io/host': 'chatllm' } }
+  const fake = { matchLabels: { app: 'fake-slack-provider' } }
+  const ports = [{ port: 8080, protocol: 'TCP' }]
+  const egress = policy('allow-channel-reader-to-fake-slack-provider-egress')
+  assert.equal(egress.metadata.namespace, 'channels')
+  assert.deepEqual(egress.spec, {
+    podSelector: reader,
+    policyTypes: ['Egress'],
+    egress: [{ to: [{ podSelector: fake }], ports }],
+  })
+  const ingress = policy('allow-fake-slack-provider-ingress-from-channel-reader')
+  assert.equal(ingress.metadata.namespace, 'channels')
+  assert.deepEqual(ingress.spec, {
+    podSelector: fake,
+    policyTypes: ['Ingress'],
+    ingress: [{ from: [{ podSelector: reader }], ports }],
+  })
+})
+
 const evaluator = require(path.join(laneDir, 'evaluate.cjs'))
 
 // Replays with a reader stand-in that answers each delivery as the fixture
@@ -448,7 +687,14 @@ const ROOT_ENV = 'WORKFLOW_APPROVAL_SLACK_API_ROOT'
 const FAIL_LINE = 'FAIL: cleanup did not restore the profile; inspect it before the next run'
 const RESTORING = 'cleanup: restoring the profile'
 const AGAIN = 'ended while a signal arrived; running it again'
-const EMPTY_STATE = { env: '', objects: {}, revision: 'rev-before', counters: {} }
+const EMPTY_STATE = {
+  env: '',
+  objects: {},
+  revision: 'rev-before',
+  nodeOptions: '',
+  slackConnected: [],
+  counters: {},
+}
 const EXIT_BY_SIGNAL = { SIGHUP: 129, SIGINT: 130, SIGQUIT: 131, SIGTERM: 143 }
 const LANE_RUN_LIMIT_MS = 90_000
 
@@ -478,14 +724,20 @@ const LINES = {
   crRollout: '-n channels rollout status deployment/channel-reader-chatllm --timeout=90s',
   crRevisionRead:
     '-n channels get deployment channel-reader-chatllm -o jsonpath={.spec.template.metadata.annotations.clerum\\.io/credentials-revision}',
+  readerRemove:
+    '-n channels patch configmap clerum-channel-reader-config --type=merge -p {"data":{"NODE_OPTIONS":null}}',
+  readerRead: '-n channels get configmap clerum-channel-reader-config -o jsonpath={.data.NODE_OPTIONS}',
   fakeRollout: '-n channels rollout status deployment/fake-slack-provider --timeout=120s',
 }
 
-// The 12 calls of cleanup in stub mode A: name, verb class, command line
-// (without the context) and its occurrence in the run. The root read and the
-// credentials revision read also run once in the preconditions; every other
-// line runs only in cleanup.
+// The 14 calls of cleanup in stub mode A: name, verb class, command line
+// (without the context) and its occurrence in the run. The NODE_OPTIONS read and
+// the credentials revision read also run once in the preconditions, and the root
+// read twice before cleanup (precondition, and after control-api's rollout);
+// every other line runs only in cleanup.
 const CLEANUP_CALLS = [
+  ['remove NODE_OPTIONS', 'patch', LINES.readerRemove, 1],
+  ['NODE_OPTIONS read', 'get', LINES.readerRead, 2],
   ['delete channel lane-slack-a', 'delete', '-n channels delete communicationchannel lane-slack-a --ignore-not-found --timeout=20s', 1],
   ['delete secret cc-lane-slack-a-credentials', 'delete', '-n channels delete secret cc-lane-slack-a-credentials --ignore-not-found', 1],
   ['delete channel lane-slack-b', 'delete', '-n channels delete communicationchannel lane-slack-b --ignore-not-found --timeout=20s', 1],
@@ -493,7 +745,7 @@ const CLEANUP_CALLS = [
   ['delete secret fake-slack-provider-apps', 'delete', '-n channels delete secret fake-slack-provider-apps --ignore-not-found', 1],
   ['unset', 'set-env', LINES.unset, 1],
   ['control-api rollout', 'rollout-status', LINES.capiRollout, 1],
-  ['root read', 'get', LINES.rootRead, 2],
+  ['root read', 'get', LINES.rootRead, 3],
   ['delete -f', 'delete', `delete -f ${path.join(laneRealDir, 'manifests.yaml')} --ignore-not-found --timeout=20s`, 1],
   ['delete configmap', 'delete', '-n channels delete configmap fake-slack-provider --ignore-not-found', 1],
   ['channel-reader revision read', 'get', LINES.crRevisionRead, 2],
@@ -614,10 +866,12 @@ function explain(result) {
   return `exit ${result.code} signal ${result.signal}\n--- stub log:\n${result.calls.join('\n')}\n--- cleanup.log:\n${result.cleanupLog}\n--- output:\n${result.output}`
 }
 
-// RESTORED for a mode A run, whose three run flags are all true.
+// RESTORED for a mode A run, whose four run flags are all true at its end (a
+// signal during setup may come before NODE_OPTIONS is set).
 function assertRestored(result) {
   const why = explain(result)
   assert.equal(result.state.env, '', `the env value is removed\n${why}`)
+  assert.equal(result.state.nodeOptions, '', `NODE_OPTIONS is removed\n${why}`)
   assert.deepEqual(result.state.objects, {}, `no lane object is left\n${why}`)
   assert.ok(result.calls.includes(`done ${LINES.capiRollout}`), `the control-api rollout completed\n${why}`)
   assert.ok(result.calls.includes(`done ${LINES.crRollout}`), `the channel-reader rollout completed\n${why}`)
@@ -636,8 +890,8 @@ function assertEndedByCode(result, code) {
 const probeRows = readProbeTable()
 const shells = laneShells()
 
-test('the probe table has the 32 rows the stub and these cases read', () => {
-  assert.equal(probeRows.size, 32)
+test('the probe table has the 40 rows the stub and these cases read', () => {
+  assert.equal(probeRows.size, 40)
   for (const call of CLEANUP_CALLS) {
     for (const signal of ['HUP', 'INT', 'QUIT', 'TERM']) {
       assert.ok(probeRows.has(`${call.verbClass} ${signal} B`), `${call.verbClass} ${signal} B`)
@@ -657,7 +911,7 @@ function s22Cases() {
 
 test('S22: one graceful signal inside a cleanup call does not stop the restore', { concurrency: 6 }, async t => {
   const cases = s22Cases()
-  assert.equal(cases.length, 21)
+  assert.equal(cases.length, 23)
   await Promise.all(
     shells.flatMap(shell =>
       cases.map(({ call, signal }) => {
