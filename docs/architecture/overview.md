@@ -83,7 +83,7 @@ validation flow are documented in [Desktop GFS operator parity](gfs-desktop-oper
 
 | Service                     | Directory                  | Namespace       | Port | Role                                                                                                 |
 | --------------------------- | -------------------------- | --------------- | ---- | ---------------------------------------------------------------------------------------------------- |
-| **channel-reader**          | `/channel-reader`          | `channels`      | -    | Watches CommunicationChannel CRDs, polls Telegram/Email/Slack, forwards to mcp-host                  |
+| **channel-reader**          | `/channel-reader`          | `channels`      | -    | Watches CommunicationChannel CRDs, polls Telegram and Email; receives Slack and Teams messages as hand-offs from workflow-approval-request-reader; forwards to mcp-host                  |
 | **mcp-host**                | `/mcp-host`                | `mcp-host`      | 8080 | Central LLM service with agent state machine, message queue, and MCP tool calling                    |
 | **host-context-controller** | `/host-context-controller` | `control-plane` | 8081 | K8s operator managing MCP server Deployments/Services/NetworkPolicies; REST API for server discovery |
 | **MCP Servers**             | `/mcp-servers`             | `mcp-server`    | 3000 | First-party MCP servers (airtable, alphavantage, doc-generator, mongodb, playwright, web-search)     |
@@ -122,7 +122,7 @@ matrix, including the Profile UI.
 - **Deny-by-default networking**: NetworkPolicies block all ingress to MCP servers; explicit allow rules are generated per Context
 - **Dual-mode operation**: Every service supports `CLERUM_DEV_MODE=true` for local development without a cluster
 - **Adapter pattern**: Channel communication is abstracted behind a common interface, making new channels easy to add
-- **Polling-based**: channel-reader polls channels on a configurable interval (default 2s); mcp-host polls host-context-controller for server changes (default 30s)
+- **Polling and push**: channel-reader checks Email, and collects the messages Telegram long polling has received, on a configurable interval (default 2s); Slack and Teams messages are pushed to it by workflow-approval-request-reader; mcp-host polls host-context-controller for server changes (default 30s)
 
 ---
 
@@ -353,7 +353,9 @@ flowchart TD
 
 ### Purpose
 
-Bridges external communication platforms (Telegram, Email, Slack) with the mcp-host service. It watches CommunicationChannel CRDs, polls each configured channel for new messages, filters by authorized senders, and forwards messages to mcp-host via HTTP.
+Bridges external communication platforms (Telegram, Email, Slack, Teams) with the mcp-host service. It watches CommunicationChannel CRDs, polls Telegram and Email for new messages, filters by authorized senders, and forwards messages to mcp-host via HTTP.
+
+Slack and Teams messages are pushed: webhook-proxy passes the provider callback to workflow-approval-request-reader, which hands the message to the channel-reader hand-off server (`POST /internal/slack/handoff` and `POST /internal/teams/handoff`, port `CLERUM_CHANNEL_READER_HANDOFF_PORT`, default 8099). See [connect Slack](../how-to/connect-slack.md) and [connect Microsoft Teams](../how-to/connect-teams.md).
 
 ### Source Structure
 
@@ -406,7 +408,7 @@ interface ChannelAdapter {
 | ------------ | --------------------- | --------------------------------------------- | -------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
 | **Telegram** | grammY                | Bot polling via `bot.start()`                 | Buffer incoming messages in `pendingMessages[]`, drain on fetch                        | `bot.api.sendMessage()` with optional `reply_to_message_id` |
 | **Email**    | ImapFlow + Nodemailer | IMAP connection (port 993) + SMTP transporter | Lock mailbox, search `unseen`, fetch envelope+source, parse text body                  | `transporter.sendMail()` with threading references          |
-| **Slack**    | @slack/web-api        | `auth.test()` to verify token                 | `conversations.history()` since last timestamp, filter bot messages, resolve usernames | `chat.postMessage()` with optional `thread_ts`              |
+| **Slack**    | @slack/web-api        | `auth.test()` to verify token                 | None: `fetchMessages` returns `[]`; messages arrive through `handleSlackHandoff`       | `chat.postMessage()` with optional `thread_ts`              |
 
 ### Sender Authorization
 
@@ -446,12 +448,14 @@ while (running) {
 
 ```
 for each CommunicationChannel CRD:
-  for each channel group (telegram/email/slack):
+  for each channel group (telegram/email):
     messages = adapter.fetchMessages(channelId, allowedSenders)
     for each message:
       response = rpcClient.sendMessage(message)   // HTTP POST to mcp-host
       if response.success:
         adapter.sendMessage(channelId, response.response, message.messageId)
+
+slack/teams: pushed via hand-off server, not polled
 ```
 
 ### CRD Watch Behavior (Production)

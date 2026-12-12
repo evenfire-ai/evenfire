@@ -13,7 +13,7 @@ import {
   createSlackBotUserIdCache,
   slackAuthTest,
 } from '../../services/slackAuthTest.js'
-import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
+import { type SlackTargetIdParts, tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
 /**
@@ -144,21 +144,23 @@ function safeEqual(a: string, b: string): boolean {
   return aBuf.length === bBuf.length && timingSafeEqual(aBuf, bBuf)
 }
 
+/** A Slack request timestamp within 300 seconds of now, on either side. */
+function isFreshSlackTimestamp(timestamp: string): boolean {
+  const requestTime = Number(timestamp)
+  return (
+    timestamp !== '' &&
+    Number.isFinite(requestTime) &&
+    Math.abs(Date.now() / 1000 - requestTime) <= 300
+  )
+}
+
 function verifySlackSignature(params: {
   signingSecret: string
   timestamp: string
   signature: string
   rawBody: Buffer
 }): boolean {
-  const requestTime = Number(params.timestamp)
-  if (
-    !params.timestamp ||
-    !Number.isFinite(requestTime) ||
-    !params.signature ||
-    Math.abs(Date.now() / 1000 - requestTime) > 300
-  ) {
-    return false
-  }
+  if (!params.signature || !isFreshSlackTimestamp(params.timestamp)) return false
   const expected = `v0=${createHmac('sha256', params.signingSecret)
     .update(`v0:${params.timestamp}:${params.rawBody.toString('utf8')}`)
     .digest('hex')}`
@@ -279,10 +281,12 @@ function slackWorkspaceIdFromPayload(payload: unknown): string | null {
   )
 }
 
-async function resolveSlackTarget(gateway: K8sGateway, targetId: string) {
-  const target = tryDecodeSlackTargetId(targetId)
-  if (!target) return { ok: false as const, status: 400, error: 'invalid_target_id' }
-
+/**
+ * Reads a Slack target's CommunicationChannel and its credentials Secret. The
+ * caller decodes the target id first and answers 400 `invalid_target_id`
+ * itself, before any read.
+ */
+async function resolveSlackTarget(gateway: K8sGateway, target: SlackTargetIdParts) {
   const channel = (await gateway.getResource(
     'communicationchannels',
     target.name,
@@ -665,12 +669,16 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     requireInternalService('workflow-approval-reader'),
     async (req, res, next) => {
       try {
-        const resolved = await resolveSlackTarget(gateway, String(req.params.targetId || ''))
-        if (!resolved.ok) {
-          res.status(resolved.status).json({ error: resolved.error })
+        const target = tryDecodeSlackTargetId(String(req.params.targetId || ''))
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
           return
         }
 
+        // The request's own fields and its freshness are checked before the
+        // target's two K8s reads, so an incomplete or stale request costs no
+        // read. The signature itself needs the target's signing secret and is
+        // checked after the reads.
         const timestamp = String(req.body?.timestamp || '').trim()
         const signature = String(req.body?.signature || '').trim()
         const rawBodyBase64 = String(req.body?.rawBodyBase64 || '').trim()
@@ -685,6 +693,17 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
               : null
         if (!timestamp || !signature || !rawBodyBase64 || !botIdentity) {
           res.status(400).json({ error: 'invalid_signature_payload' })
+          return
+        }
+        // verifySlackSignature applies the same check again after the reads.
+        if (!isFreshSlackTimestamp(timestamp)) {
+          res.status(401).json({ error: 'invalid_provider_signature' })
+          return
+        }
+
+        const resolved = await resolveSlackTarget(gateway, target)
+        if (!resolved.ok) {
+          res.status(resolved.status).json({ error: resolved.error })
           return
         }
 
@@ -764,7 +783,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     requireInternalService('workflow-approval-reader'),
     async (req, res, next) => {
       try {
-        const resolved = await resolveSlackTarget(gateway, String(req.params.targetId || ''))
+        const target = tryDecodeSlackTargetId(String(req.params.targetId || ''))
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
+          return
+        }
+        const resolved = await resolveSlackTarget(gateway, target)
         if (!resolved.ok) {
           res.status(resolved.status).json({ error: resolved.error })
           return
@@ -815,7 +839,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
     requireInternalService('workflow-approval-reader'),
     async (req, res, next) => {
       try {
-        const resolved = await resolveSlackTarget(gateway, String(req.params.targetId || ''))
+        const target = tryDecodeSlackTargetId(String(req.params.targetId || ''))
+        if (!target) {
+          res.status(400).json({ error: 'invalid_target_id' })
+          return
+        }
+        const resolved = await resolveSlackTarget(gateway, target)
         if (!resolved.ok) {
           res.status(resolved.status).json({ error: resolved.error })
           return

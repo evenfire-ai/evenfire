@@ -107,8 +107,11 @@ export type FakeControlApi = {
   /** The verify-signature requests, in arrival order. */
   slackVerifyRequests: RecordedSlackVerify[]
   teamsResolveCalls: string[]
-  /** Replaces the verify-signature answer for one target, whatever the request asks. */
-  setSlackVerifyResponse(targetId: string, response: FakeResponse): void
+  /**
+   * Replaces the verify-signature answer for one target, whatever the request asks;
+   * `null` restores control-api's answer.
+   */
+  setSlackVerifyResponse(targetId: string, response: FakeResponse | null): void
   /**
    * Replaces the answer for one target to requests with `botIdentity: 'required'` only,
    * as control-api answers when it cannot read the bot's identity (409 without a bot
@@ -153,19 +156,25 @@ export async function startFakeControlApi(params: {
         signature: body.signature,
       })
       if (gate) await gate(targetId)
-      // control-api's order: the target, then the request fields (an empty timestamp or
-      // signature, an unknown botIdentity; absent means not_required), then the
-      // signature, then the identity, for `required` only.
-      const target = slackTargets.get(targetId)
-      if (!target) return send(res, { status: 404, body: { error: 'slack_target_not_found' } })
+      // control-api's order: the request fields (an empty timestamp or signature, an
+      // unknown botIdentity; absent means not_required), then the timestamp's freshness
+      // (not finite, or more than 300 s from now), both before any read; then the target,
+      // then the signature, then the identity, for `required` only.
       const botIdentity = body.botIdentity === undefined ? 'not_required' : body.botIdentity
+      const timestamp = String(body.timestamp || '').trim()
       if (
-        !String(body.timestamp || '').trim() ||
+        !timestamp ||
         !String(body.signature || '').trim() ||
         (botIdentity !== 'required' && botIdentity !== 'not_required')
       ) {
         return send(res, { status: 400, body: { error: 'invalid_signature_payload' } })
       }
+      const requestTime = Number(timestamp)
+      if (!Number.isFinite(requestTime) || Math.abs(Date.now() / 1000 - requestTime) > 300) {
+        return send(res, { status: 401, body: { error: 'invalid_provider_signature' } })
+      }
+      const target = slackTargets.get(targetId)
+      if (!target) return send(res, { status: 404, body: { error: 'slack_target_not_found' } })
       const override = slackOverrides.get(targetId)
       if (override) return send(res, override)
       const identityOverride = slackIdentityOverrides.get(targetId)
@@ -205,7 +214,8 @@ export async function startFakeControlApi(params: {
     slackVerifyRequests,
     teamsResolveCalls,
     setSlackVerifyResponse(targetId, response) {
-      slackOverrides.set(targetId, response)
+      if (response === null) slackOverrides.delete(targetId)
+      else slackOverrides.set(targetId, response)
     },
     setSlackIdentityResponse(targetId, response) {
       slackIdentityOverrides.set(targetId, response)
@@ -220,32 +230,84 @@ export async function startFakeControlApi(params: {
   }
 }
 
+/** What the fake channel-reader does with one hand-off: answer it, or drop the connection. */
+export type FakeChannelReaderAnswer = FakeResponse | 'destroy'
+
+/**
+ * Decides the answer to one hand-off, by its index in `handoffs`. A promise holds the
+ * answer until it settles.
+ */
+export type FakeChannelReaderResponder = (
+  handoff: RecordedHandoff,
+  index: number
+) => FakeChannelReaderAnswer | Promise<FakeChannelReaderAnswer>
+
+/**
+ * How the fake ended one hand-off, and when (`Date.now()`): the status it answered,
+ * `destroyed` when it dropped the connection, or `aborted` when the reader closed the
+ * request before the answer.
+ */
+export type FakeChannelReaderEnding = {
+  index: number
+  ending: number | 'destroyed' | 'aborted'
+  at: number
+}
+
 export type FakeChannelReader = {
   /** The reader's `channelReaderUrlTemplate`: the `{host}` placeholder becomes the first path segment. */
   urlTemplate: string
   handoffs: RecordedHandoff[]
+  /** One entry per ended hand-off, in the order they ended. */
+  endings: FakeChannelReaderEnding[]
+  /** Replaces the answer to later hand-offs; `null` answers `200 {ok: true}` at once. */
+  setResponder(responder: FakeChannelReaderResponder | null): void
   close(): Promise<void>
 }
 
 export async function startFakeChannelReader(): Promise<FakeChannelReader> {
   const handoffs: RecordedHandoff[] = []
+  const endings: FakeChannelReaderEnding[] = []
+  let responder: FakeChannelReaderResponder | null = null
   const server = http.createServer(async (req, res) => {
     const segments = new URL(req.url || '/', 'http://channel-reader.local').pathname
       .split('/')
       .filter(Boolean)
     const body = await readJson(req)
-    handoffs.push({
+    const index = handoffs.length
+    const handoff: RecordedHandoff = {
       host: segments[0] ?? '',
       path: `/${segments.slice(1).join('/')}`,
       authorization: String(req.headers.authorization || ''),
       body,
+    }
+    handoffs.push(handoff)
+    let ended = false
+    res.on('close', () => {
+      if (ended) return
+      ended = true
+      endings.push({ index, ending: 'aborted', at: Date.now() })
     })
-    send(res, { status: 200, body: { ok: true } })
+    const answer: FakeChannelReaderAnswer = responder
+      ? await responder(handoff, index)
+      : { status: 200, body: { ok: true } }
+    if (ended) return
+    ended = true
+    if (answer === 'destroy') {
+      endings.push({ index, ending: 'destroyed', at: Date.now() })
+      req.socket.destroy()
+      return
+    }
+    endings.push({ index, ending: answer.status, at: Date.now() })
+    send(res, answer)
   })
   const baseUrl = await listen(server)
   return {
     urlTemplate: `${baseUrl}/{host}`,
     handoffs,
+    endings,
+    setResponder(next) {
+      responder = next
+    },
     close: () => close(server),
   }
 }

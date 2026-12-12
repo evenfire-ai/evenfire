@@ -6,8 +6,12 @@
 //   node evaluate.cjs count <results.json> <channel-reader.log>
 //     prints the number of `Provider Event:` lines for this run's ids.
 //   node evaluate.cjs verdict <results.json> <channel-reader.log>
-//     prints one line per check and exits 0 (every scenario green),
-//     1 (a scenario is red) or 2 (the harness itself failed).
+//     checks, per scenario, the reader's answer to each delivery, the
+//     `Provider Event:` count (expectProviderEvents), the count of
+//     `Duplicate provider message ignored: accepted:` lines
+//     (expectAcceptDuplicates) and that no other duplicate line (provider:)
+//     names a run id; prints one line per check and exits 0 (every scenario
+//     green), 1 (a scenario is red) or 2 (the harness itself failed).
 
 const fs = require('node:fs')
 
@@ -29,9 +33,18 @@ function parseLog(logText, ids) {
     }
     const duplicate = DUPLICATE_RE.exec(line)
     if (duplicate) {
-      // The key is provider:<id> or provider:<namespace>/<name>:<id>.
-      const id = [...ids].find(candidate => duplicate[1].endsWith(`:${candidate}`))
-      if (id) duplicates.set(id, (duplicates.get(id) || 0) + 1)
+      // The key is provider:<id> or provider:<namespace>/<name>:<id> (a message
+      // channel-reader already handled), or accepted:<namespace>/<name>:<id>
+      // (a hand-off of a message channel-reader already accepted). Counted per
+      // key prefix (provider, accepted), then per run id.
+      const key = duplicate[1]
+      const id = [...ids].find(candidate => key.endsWith(`:${candidate}`))
+      if (id) {
+        const prefix = key.slice(0, key.indexOf(':'))
+        if (!duplicates.has(prefix)) duplicates.set(prefix, new Map())
+        const byId = duplicates.get(prefix)
+        byId.set(id, (byId.get(id) || 0) + 1)
+      }
     }
   }
   return { providerEvents, duplicates }
@@ -76,24 +89,39 @@ function evaluate(results, logText) {
       }
     }
     const ids = new Set(deliveries.map(delivery => delivery.providerEventId))
+    const duplicated = new Map()
     let seen = 0
-    let duplicated = 0
     for (const id of ids) {
       seen += providerEvents.get(id) || 0
-      duplicated += duplicates.get(id) || 0
+      for (const [prefix, byId] of duplicates) {
+        duplicated.set(prefix, (duplicated.get(prefix) || 0) + (byId.get(id) || 0))
+      }
     }
     if (seen !== scenario.expectProviderEvents) {
       failures.push(`expected ${scenario.expectProviderEvents} Provider Event line(s), saw ${seen}`)
     }
-    // Paired with totalProviderEvents > 0 above: channel-reader was logging.
-    if (duplicated !== 0) {
-      failures.push(`expected no Duplicate provider message line, saw ${duplicated}`)
+    // A twin hand-off of a message channel-reader already accepted logs one
+    // accepted: line; the fixture names how many each scenario has.
+    const accepted = duplicated.get('accepted') || 0
+    if (accepted !== scenario.expectAcceptDuplicates) {
+      failures.push(
+        `expected ${scenario.expectAcceptDuplicates} accepted: Duplicate provider message line(s), saw ${accepted}`
+      )
+    }
+    // Any other prefix (provider:) means a message reached channel-reader
+    // twice. Paired with totalProviderEvents > 0 above: channel-reader was logging.
+    for (const [prefix, count] of duplicated) {
+      if (prefix !== 'accepted' && count !== 0) {
+        failures.push(`expected no ${prefix}: Duplicate provider message line, saw ${count}`)
+      }
     }
     if (failures.length) {
       red += 1
       lines.push(`SCENARIO FAIL: ${scenario.name}: ${failures.join('; ')}`)
     } else {
-      lines.push(`SCENARIO PASS: ${scenario.name} (${seen} Provider Event line(s))`)
+      lines.push(
+        `SCENARIO PASS: ${scenario.name} (${seen} Provider Event line(s), ${accepted} accepted: Duplicate line(s))`
+      )
     }
   }
   lines.push(`scenarios: ${results.scenarios.length - red} passed, ${red} failed`)

@@ -74,9 +74,14 @@ chmod +x "$WORK/sbin/kubectl"
 # lane-objects.cjs writes, with a reader stand-in that answers each delivery as
 # the fixture expects (as headRun in slack-bot-identity-lane.test.mjs does), so
 # no request leaves the host. channel-reader.log has one `Provider Event:` line
-# (channel-reader/src/main.ts) per expected hand-off: every one for S43, every
-# one but the last for S44. S43's channel-reader-late.log repeats the first of
-# those lines. Built only when S43 or S44 is selected.
+# (channel-reader/src/main.ts) per distinct Key of the expected hand-offs (the
+# receiving channel's namespace/name and the provider event id): every one for
+# S43, every one but the last (scenario 7's) for S44. Both also hold one
+# `Duplicate provider message ignored: accepted:<Key>` line per further
+# hand-off of a Key (a twin channel-reader already accepted), so each is red
+# only for its Provider Event count. S43's channel-reader-late.log repeats the
+# first Provider Event line (scenario 1's) and no duplicate line. Built only
+# when S43 or S44 is selected.
 if want_case S43 || want_case S44; then
   reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
   reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
@@ -101,16 +106,32 @@ if want_case S43 || want_case S44; then
   let i = 0
   const post = async () => ({ status: 200, body: answers[expects[i++]] })
   const results = await server.replay(fixture, apps, Math.floor(Date.now() / 1000), post)
-  const lines = results.deliveries
-    .filter(delivery => delivery.expect === "handoff")
-    .map(delivery => `[Main]   Provider Event: ${delivery.providerEventId}\n`)
+  const lines = []
+  const accepted = []
+  const scenarioOf = []
+  const keys = new Set()
+  for (const delivery of results.deliveries.filter(d => d.expect === "handoff")) {
+    const key = `${apps.apps[delivery.app].namespace}/${apps.apps[delivery.app].name}:${delivery.providerEventId}`
+    if (keys.has(key)) {
+      accepted.push(`[Main] Duplicate provider message ignored: accepted:${key}\n`)
+    } else {
+      keys.add(key)
+      lines.push(`[Main]   Provider Event: ${delivery.providerEventId}\n`)
+      scenarioOf.push(delivery.scenario)
+    }
+  }
+  const first = fixture.scenarios[0].name
+  const last = fixture.scenarios[fixture.scenarios.length - 1].name
+  if (scenarioOf[0] !== first || scenarioOf[scenarioOf.length - 1] !== last || !accepted.length) {
+    throw new Error(`mode C lines do not start with ${first}, end with ${last} and carry accepted: lines`)
+  }
   const replay = `${JSON.stringify(results)}\n`
   for (const name of ["S43", "S44"]) fs.mkdirSync(path.join(outDir, name))
   fs.writeFileSync(path.join(outDir, "S43", "replay.json"), replay)
-  fs.writeFileSync(path.join(outDir, "S43", "channel-reader.log"), lines.join(""))
+  fs.writeFileSync(path.join(outDir, "S43", "channel-reader.log"), [...lines, ...accepted].join(""))
   fs.writeFileSync(path.join(outDir, "S43", "channel-reader-late.log"), lines[0])
   fs.writeFileSync(path.join(outDir, "S44", "replay.json"), replay)
-  fs.writeFileSync(path.join(outDir, "S44", "channel-reader.log"), lines.slice(0, -1).join(""))
+  fs.writeFileSync(path.join(outDir, "S44", "channel-reader.log"), [...lines.slice(0, -1), ...accepted].join(""))
 })().catch(err => { console.error(err); process.exit(1) })
 ' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" || build_rc=$?
   for built in S43/replay.json S43/channel-reader.log S43/channel-reader-late.log S44/replay.json \
@@ -828,17 +849,22 @@ for shell in $shells; do
   fi
 
   # S43: mode C. channel-reader's log holds every expected Provider Event line
-  # from the first read after the replay, so the log wait ends at once. One more line lands
-  # LATE_AFTER seconds after that read: after the loop's 5 s sleep would end,
-  # before the settle sleep does. The read after the settle sleep is the one
-  # the verdict uses, so the verdict is red and the lane exits 1. Cleanup
-  # restores the profile (revision read occurrence 5, as in S39a).
+  # and every expected accepted: duplicate line from the first read after the
+  # replay, so the log wait ends at once. One more Provider Event line (scenario
+  # 1's) lands LATE_AFTER seconds after that read: after the loop's 5 s sleep
+  # would end, before the settle sleep does. The read after the settle sleep is
+  # the one the verdict uses, so scenario 1, and only it, is red for its
+  # Provider Event count and the lane exits 1. Cleanup restores the profile
+  # (revision read occurrence 5, as in S39a).
   if want_case S43; then
     stub_case "$shell" S43 C \
       "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"counters\":{},\"windowLateAfterSeconds\":$LATE_AFTER}" \
       "revision=rev-lane 3 $REV_READ_SUB" "revision=rev-before 5 $REV_READ_SUB"
     check 'S43 exit 1' exit_is 1
     check 'S43 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S43 scenario 1 is red for the late Provider Event line only' count_is 1 "$CASE/out.txt" \
+      'SCENARIO FAIL: a mention of bot A reaches both apps, B first: expected 1 Provider Event line(s), saw 2'
+    check 'S43 one red scenario' has "$CASE/out.txt" 'scenarios: 6 passed, 1 failed'
     check 'S43 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S43 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check 'S43 witness: the log is read exactly twice after the replay' window_reads_is 2
@@ -850,9 +876,11 @@ for shell in $shells; do
     case_end
   fi
 
-  # S44: mode C. channel-reader's log stays one Provider Event short after the
-  # replay, so the log wait runs to its bound, sleeps the settle and reads
-  # again; the verdict is red. A correct wait reads the log about 20 times after
+  # S44: mode C. channel-reader's log stays one Provider Event line (scenario
+  # 7's) short after the replay, with every expected accepted: duplicate line,
+  # so the log wait runs to its bound, sleeps the settle and reads again; the
+  # verdict is red for scenario 7's Provider Event count only. A correct wait
+  # reads the log about 20 times after
   # the replay; the 31st read of the pod log (the settle wait's read comes
   # first, so it is the 30th after the replay) fails, so a wait without its
   # bound ends the lane instead of hanging the suite. The time check covers the
@@ -864,6 +892,9 @@ for shell in $shells; do
       'fail=97 31 logs channel-reader-pod'
     check 'S44 exit 1' exit_is 1
     check 'S44 red scenario' has "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S44 scenario 7 is red for the missing Provider Event line only' count_is 1 "$CASE/out.txt" \
+      'SCENARIO FAIL: /approve with a mention of bot A: expected 1 Provider Event line(s), saw 0'
+    check 'S44 one red scenario' has "$CASE/out.txt" 'scenarios: 6 passed, 1 failed'
     check 'S44 LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
     check 'S44 no log read failed' lacks "$CASE/out.txt" 'cannot read channel-reader-chatllm logs'
     check "S44 window reads span at least $((LOG_WAIT + LOG_SETTLE - 2))s" \

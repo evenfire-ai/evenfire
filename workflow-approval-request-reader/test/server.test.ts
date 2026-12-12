@@ -16,6 +16,12 @@ import {
   slackHumanEvent,
 } from './fixtures/slackCapture.js'
 import {
+  CAPTURE_A_ORIGINAL,
+  CAPTURE_A_SHARE_COMMENT_MESSAGE,
+  SHARE_CAPTURE_BOT_A_USER_ID,
+  SHARE_CAPTURE_TEAM_ID,
+} from './fixtures/slackShareCapture.js'
+import {
   type FakeChannelReader,
   type FakeControlApi,
   type FakeSlackTarget,
@@ -763,7 +769,7 @@ describe('workflow approval request reader server', () => {
     )
   })
 
-  it('rate limits repeated provider callbacks before control-api work', async () => {
+  it('rate limits authenticated Telegram callbacks on one budget for the medium, after the secret check', async () => {
     const body = JSON.stringify({
       callback_query: {
         id: 'tg-event',
@@ -778,25 +784,125 @@ describe('workflow approval request reader server', () => {
       rateLimitWindowMs: 60_000,
       rateLimitMaxRequests: 1,
     }
+    // Every Telegram request of this module instance shares the `telegram` bucket, so the
+    // test runs one day ahead, past the window of every earlier Telegram request.
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + 24 * 60 * 60 * 1000)
+    try {
+      // A wrong secret is refused by the authentication and consumes no bucket.
+      const unauthenticated = await postWebhook(cfg, 'telegram', body, {
+        'x-telegram-bot-api-secret-token': 'wrong-telegram-secret',
+        'x-forwarded-for': '203.0.113.44',
+      })
+      const first = await postWebhook(cfg, 'telegram', body, {
+        'x-telegram-bot-api-secret-token': 'telegram-secret',
+        'x-forwarded-for': '203.0.113.44',
+      })
+      // Another forwarded address has no budget of its own.
+      const second = await postWebhook(cfg, 'telegram', body, {
+        'x-telegram-bot-api-secret-token': 'telegram-secret',
+        'x-forwarded-for': '203.0.113.45',
+      })
 
-    const first = await postWebhook(cfg, 'telegram', body, {
-      'x-telegram-bot-api-secret-token': 'telegram-secret',
-      'x-forwarded-for': '203.0.113.44',
-    })
-    const second = await postWebhook(cfg, 'telegram', body, {
-      'x-telegram-bot-api-secret-token': 'telegram-secret',
-      'x-forwarded-for': '203.0.113.44',
-    })
-
-    expect(first.status).toBe(200)
-    expect(second).toEqual({
-      status: 429,
-      body: { error: 'rate_limited' },
-    })
-    expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
+      expect(unauthenticated).toEqual({
+        status: 401,
+        body: { error: 'invalid_provider_signature' },
+      })
+      expect(first.status).toBe(200)
+      expect(second).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
+      expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
+  // Expired buckets are removed at most once per window. Each target id resolves to its
+  // own channel, so each callback writes its own bucket, `slack:<channel ref>`.
   it('removes expired rate limit buckets from memory and keeps current ones', async () => {
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: `channels/sweep-${params.targetId.slice('slack:sweep-'.length)}`,
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })(cfg, params)
+    )
+    const slackBody = (triggerId: string) =>
+      JSON.stringify({
+        actions: [{ value: `approve:${APPROVAL_ID}` }],
+        user: { id: 'U123' },
+        team: { id: 'T123' },
+        channel: { id: 'C123' },
+        trigger_id: triggerId,
+      })
+    const cfg = { ...baseConfig, rateLimitWindowMs: 60_000 }
+    const headers = {
+      'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+      'x-slack-signature': 'v0=signature',
+    }
+    const click = (n: number) =>
+      postWebhook(cfg, 'slack', slackBody(`slack-sweep-event-${n}`), headers, `slack:sweep-${n}`)
+    const deleted = vi.spyOn(Map.prototype, 'delete')
+    const set = vi.spyOn(Map.prototype, 'set')
+    const keysOf = (spy: typeof deleted | typeof set) =>
+      spy.mock.calls
+        .map(([key]) => key)
+        .filter(key => typeof key === 'string' && key.startsWith('slack:channels/sweep-'))
+    // The module instance is shared by every test of this file, and an earlier Telegram
+    // test runs one day ahead. Two days ahead, every older bucket has expired and the
+    // sweep that test scheduled is due.
+    const start = Date.now() + 2 * 24 * 60 * 60 * 1000
+    const now = vi.spyOn(Date, 'now')
+    let setKeys: unknown[] = []
+    let deletedKeys: unknown[] = []
+    try {
+      now.mockReturnValue(start)
+      expect((await click(1)).status).toBe(200)
+      now.mockReturnValue(start + 30_000)
+      expect((await click(2)).status).toBe(200)
+      now.mockReturnValue(start + 61_000)
+      expect((await click(3)).status).toBe(200)
+      expect(keysOf(deleted)).toEqual(['slack:channels/sweep-1'])
+
+      // The sweep at start + 61s set the next one for start + 121s. At start + 95s the
+      // bucket of channel 2 has expired, and it stays until that next sweep.
+      now.mockReturnValue(start + 95_000)
+      expect((await click(4)).status).toBe(200)
+      expect(keysOf(deleted)).toEqual(['slack:channels/sweep-1'])
+      now.mockReturnValue(start + 121_000)
+      expect((await click(5)).status).toBe(200)
+      setKeys = keysOf(set)
+      deletedKeys = keysOf(deleted)
+    } finally {
+      now.mockRestore()
+      deleted.mockRestore()
+      set.mockRestore()
+    }
+
+    expect(setKeys).toEqual([
+      'slack:channels/sweep-1',
+      'slack:channels/sweep-2',
+      'slack:channels/sweep-3',
+      'slack:channels/sweep-4',
+      'slack:channels/sweep-5',
+    ])
+    expect(deletedKeys).toEqual([
+      'slack:channels/sweep-1',
+      'slack:channels/sweep-2',
+      'slack:channels/sweep-3',
+    ])
+    // Liveness: every click was verified, so each one reached the limiter.
+    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(5)
+  })
+
+  // A bucket whose window has ended starts a new window even before the sweep removes it.
+  it('starts a new window for an expired bucket that the sweep has not removed yet', async () => {
     const telegramBody = (eventId: string) =>
       JSON.stringify({
         callback_query: {
@@ -810,58 +916,86 @@ describe('workflow approval request reader server', () => {
       ...baseConfig,
       telegramWebhookSecret: 'telegram-secret',
       rateLimitWindowMs: 60_000,
+      rateLimitMaxRequests: 1,
     }
-    const from = (peer: string) => ({
-      'x-telegram-bot-api-secret-token': 'telegram-secret',
-      'x-forwarded-for': peer,
-    })
-    const deleted = vi.spyOn(Map.prototype, 'delete')
-    const set = vi.spyOn(Map.prototype, 'set')
-    const keysOf = (spy: typeof deleted | typeof set, prefix: string) =>
-      spy.mock.calls
-        .map(([key]) => key)
-        .filter(key => typeof key === 'string' && key.startsWith(prefix))
-    // Far past any window other tests opened, so every older bucket is expired.
-    const start = Date.now() + 3_600_000
+    const telegram = { 'x-telegram-bot-api-secret-token': 'telegram-secret' }
+    // Slack callbacks only move the sweep clock: each target id has its own channel.
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (cfgArg: unknown, params: { targetId: string; botIdentity: string }) =>
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef: `channels/window-${params.targetId.slice('slack:window-'.length)}`,
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })(cfgArg, params)
+    )
+    const slack = {
+      'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+      'x-slack-signature': 'v0=signature',
+    }
+    const slackClick = (n: number) =>
+      postWebhook(
+        cfg,
+        'slack',
+        JSON.stringify({
+          actions: [{ value: `approve:${APPROVAL_ID}` }],
+          user: { id: 'U123' },
+          team: { id: 'T123' },
+          channel: { id: 'C123' },
+          trigger_id: `slack-window-event-${n}`,
+        }),
+        slack,
+        `slack:window-${n}`
+      )
+    // Three days ahead: past the earlier tests' windows and every sweep they scheduled
+    // (one Telegram test runs one day ahead, the sweep test two days ahead).
+    const start = Date.now() + 3 * 24 * 60 * 60 * 1000
     const now = vi.spyOn(Date, 'now')
-
-    now.mockReturnValue(start)
-    const reply1 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-1'), from('203.0.113.71'))
-    expect(reply1.status).toBe(200)
-    now.mockReturnValue(start + 30_000)
-    const reply2 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-2'), from('203.0.113.72'))
-    expect(reply2.status).toBe(200)
-    now.mockReturnValue(start + 61_000)
-    const reply3 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-3'), from('203.0.113.73'))
-    expect(reply3.status).toBe(200)
-    expect(keysOf(deleted, 'telegram:203.0.113.7')).toEqual(['telegram:203.0.113.71'])
-
-    // The sweep at start + 61s set the next one for start + 121s. At start + 95s the
-    // bucket of .72 has expired, and it stays until that next sweep.
-    now.mockReturnValue(start + 95_000)
-    const reply4 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-4'), from('203.0.113.74'))
-    expect(reply4.status).toBe(200)
-    expect(keysOf(deleted, 'telegram:203.0.113.7')).toEqual(['telegram:203.0.113.71'])
-    now.mockReturnValue(start + 121_000)
-    const reply5 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-5'), from('203.0.113.75'))
-    expect(reply5.status).toBe(200)
-    now.mockRestore()
-
-    expect(keysOf(set, 'telegram:203.0.113.7')).toEqual([
-      'telegram:203.0.113.71',
-      'telegram:203.0.113.72',
-      'telegram:203.0.113.73',
-      'telegram:203.0.113.74',
-      'telegram:203.0.113.75',
-    ])
-    expect(keysOf(deleted, 'telegram:203.0.113.7')).toEqual([
-      'telegram:203.0.113.71',
-      'telegram:203.0.113.72',
-      'telegram:203.0.113.73',
-    ])
+    try {
+      // A sweep runs at start; the next one is due at start + 60s.
+      now.mockReturnValue(start)
+      expect((await slackClick(1)).status).toBe(200)
+      // The Telegram bucket opens at start + 10s and is spent.
+      now.mockReturnValue(start + 10_000)
+      expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-1'), telegram)).status).toBe(200)
+      now.mockReturnValue(start + 11_000)
+      expect(await postWebhook(cfg, 'telegram', telegramBody('tg-window-2'), telegram)).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
+      // The sweep at start + 60s keeps the Telegram bucket (its window ends at start + 70s)
+      // and sets the next sweep for start + 120s.
+      now.mockReturnValue(start + 60_000)
+      expect((await slackClick(2)).status).toBe(200)
+      // At start + 75s the Telegram window has ended and no sweep is due: the request
+      // opens a new window instead of counting against the old one.
+      now.mockReturnValue(start + 75_000)
+      expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status).toBe(200)
+    } finally {
+      now.mockRestore()
+    }
+    // Liveness: both Slack clicks and both allowed Telegram decisions were submitted.
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(4)
   })
 
-  it('rate limits Slack callbacks independently per target id', async () => {
+  // pr01-slack-accept-mark X8 (R21, R25): the Slack bucket is keyed by the channel
+  // control-api resolved, so two target ids of one channel share it, and a target id of
+  // another channel has its own.
+  it('rate limits Slack callbacks per verified channel, after verification', async () => {
+    vi.mocked(verifySlackTargetSignature).mockImplementation(
+      async (cfg: unknown, params: { targetId: string; botIdentity: string }) =>
+        slackTargetAnswer({
+          ok: true,
+          hostRef: 'sandbox-recipes/figure-d-recipe',
+          communicationChannelRef:
+            params.targetId === 'slack:rate-target-c' ? 'channels/slack-other' : 'channels/slack-app',
+          providerWorkspaceId: 'T123',
+          channelName: 'slack-app',
+          channelNamespace: 'channels',
+        })(cfg, params)
+    )
     const slackBody = (triggerId: string) =>
       JSON.stringify({
         actions: [{ value: `approve:${APPROVAL_ID}` }],
@@ -898,18 +1032,23 @@ describe('workflow approval request reader server', () => {
     const third = await postWebhook(
       cfg,
       'slack',
-      slackBody('slack-rate-event-a-2'),
+      slackBody('slack-rate-event-c-1'),
       headers,
-      'slack:rate-target-a'
+      'slack:rate-target-c'
     )
 
     expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    expect(third).toEqual({
+    // Target b resolves to target a's channel: the bucket is already spent.
+    expect(second).toEqual({
       status: 429,
       body: { error: 'rate_limited' },
     })
-    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(2)
+    // Target c resolves to another channel, whose bucket is untouched.
+    expect(third.status).toBe(200)
+    // PR01 X1: the Slack bucket is consumed after verification, so the refused callback
+    // was verified, and only the two allowed ones were submitted.
+    expect(verifySlackTargetSignature).toHaveBeenCalledTimes(3)
+    expect(submitMcpHostDecision).toHaveBeenCalledTimes(2)
   })
 
   it('hands Slack threaded messages to channel-reader when configured', async () => {
@@ -969,7 +1108,8 @@ describe('workflow approval request reader server', () => {
           providerEventId: 'slack:T123:C123:1710000000.000001',
           providerMessageTs: '1710000000.000001',
         }),
-        true
+        true,
+        expect.any(Number)
       )
     })
   })
@@ -1191,7 +1331,8 @@ describe('workflow approval request reader server', () => {
           providerMessageTs: '1710000000.000002',
           threadTs: '1710000000.000001',
         }),
-        false
+        false,
+        expect.any(Number)
       )
     })
   })
@@ -1248,7 +1389,8 @@ describe('workflow approval request reader server', () => {
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000004',
         }),
-        false
+        false,
+        expect.any(Number)
       )
     })
   })
@@ -1304,7 +1446,8 @@ describe('workflow approval request reader server', () => {
           providerChannelId: 'C123',
           providerEventId: 'slack:T123:C123:1710000000.000003',
         }),
-        false
+        false,
+        expect.any(Number)
       )
     })
   })
@@ -1428,7 +1571,10 @@ describe('workflow approval request reader server', () => {
     expect(submitMcpHostDecision).not.toHaveBeenCalled()
   })
 
-  it('dedupes Slack message and app_mention envelopes for the same message', async () => {
+  // pr01-slack-accept-mark R11 (X5): the reader keeps no Slack dedupe state. Both envelopes
+  // of one message are handed off with one provider event id, and channel-reader's accept
+  // mark runs one job for it.
+  it('hands off both Slack message and app_mention envelopes of one message, with one provider event id', async () => {
     vi.mocked(verifySlackTargetSignature).mockImplementation(
       slackTargetAnswer({
         ok: true,
@@ -1477,13 +1623,21 @@ describe('workflow approval request reader server', () => {
       SLACK_TARGET_ID
     )
 
-    expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    await new Promise(resolve => setTimeout(resolve, 0))
-    expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(1)
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(second).toEqual({ status: 200, body: { ok: true } })
+    await vi.waitFor(() => {
+      expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(2)
+    })
+    const commands = vi
+      .mocked(handoffSlackMessageToChannelReader)
+      .mock.calls.map(call => call[2].providerEventId)
+    expect(commands).toEqual([
+      'slack:T123:C123:1710000999.000001',
+      'slack:T123:C123:1710000999.000001',
+    ])
   })
 
-  it('strips Slack mentions when a message envelope wins app_mention dedupe', async () => {
+  it('strips Slack mentions from a message envelope; its app_mention twin is handed off with the same provider event id', async () => {
     vi.mocked(verifySlackTargetSignature).mockImplementation(
       slackTargetAnswer({
         ok: true,
@@ -1529,7 +1683,8 @@ describe('workflow approval request reader server', () => {
           content: 'hello',
           providerEventId: 'slack:T123:C123:1710000999.000002',
         }),
-        true
+        true,
+        expect.any(Number)
       )
     })
     const second = await postWebhook(
@@ -1540,10 +1695,14 @@ describe('workflow approval request reader server', () => {
       SLACK_TARGET_ID
     )
 
-    expect(first.status).toBe(200)
-    expect(second.status).toBe(200)
-    await new Promise(resolve => setTimeout(resolve, 0))
-    expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(1)
+    expect(first).toEqual({ status: 200, body: { ok: true } })
+    expect(second).toEqual({ status: 200, body: { ok: true } })
+    await vi.waitFor(() => {
+      expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(2)
+    })
+    expect(vi.mocked(handoffSlackMessageToChannelReader).mock.calls[1]![2]).toMatchObject({
+      providerEventId: 'slack:T123:C123:1710000999.000002',
+    })
   })
 
   it('passes Slack thread context to channel-reader for app mentions', async () => {
@@ -1601,7 +1760,8 @@ describe('workflow approval request reader server', () => {
           providerMessageTs: '1710000001.000001',
           threadTs: null,
         }),
-        true
+        true,
+        expect.any(Number)
       )
     })
   })
@@ -2134,7 +2294,7 @@ describe('workflow approval request reader server', () => {
 
 // These tests run the real control-api and channel-reader clients against fake
 // servers, so they see the verify-signature answer and the hand-off body on the wire.
-describe('Slack bot identity, mentions and per-channel dedupe', () => {
+describe('Slack bot identity, mentions and per-channel admission', () => {
   const TARGET_A: FakeSlackTarget = {
     targetId: 'slack:bot-a',
     hostRef: 'host-a',
@@ -2232,6 +2392,17 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     hostRef: 'host-teams-two',
     name: 'teams-two',
     appId: 'teams-app-two',
+  }
+  // Bot A of the BUG-344 share fixtures, on a channel that answers every
+  // message, so the capture payloads can be delivered as Slack sent them.
+  const TARGET_CAPTURE_A_OPEN: FakeSlackTarget = {
+    targetId: 'slack:capture-a-open',
+    hostRef: 'host-capture-a-open',
+    namespace: 'channels',
+    name: 'slack-capture-a-open',
+    botUserId: SHARE_CAPTURE_BOT_A_USER_ID,
+    providerWorkspaceId: SHARE_CAPTURE_TEAM_ID,
+    replyOnlyWhenMentioned: false,
   }
   // A target whose control-api answers 200 without a host ref.
   const TARGET_NO_HOST_REF: FakeSlackTarget = {
@@ -2341,6 +2512,7 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
         TARGET_A_BAD_SIGNATURE,
         TARGET_A_OPEN_ALIAS,
         TARGET_NO_HOST_REF,
+        TARGET_CAPTURE_A_OPEN,
       ],
       teamsTargets: [TEAMS_ONE, TEAMS_TWO, TEAMS_ONE_ALIAS, TEAMS_NO_REF],
     })
@@ -2543,8 +2715,11 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     ])
   })
 
-  // S19: the dedupe key is the channel control-api resolved, not the target id in the URL.
-  it('an event delivered again through another URL of the same channel is ignored', async () => {
+  // S19 (pr01-slack-accept-mark R6, R34; S-b): the reader keeps no Slack dedupe state, so
+  // an event delivered again through another URL of the same channel is handed off, and
+  // channel-reader's accept mark (keyed by the channel) decides it. A delivery to another
+  // channel is never blocked by the first.
+  it('an event delivered again through another URL of the same channel is handed off', async () => {
     const payload = slackHumanEvent({
       eventType: 'message',
       text: 'status of the alias build please',
@@ -2556,14 +2731,20 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     const otherChannel = await deliverSlack(TARGET_B_OPEN, payload)
 
     expect(first).toEqual({ status: 200, body: { ok: true } })
-    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true } })
     expect(otherChannel).toEqual({ status: 200, body: { ok: true } })
     expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
-    await waitForHandoffs(channelReader, 2)
+    await waitForHandoffs(channelReader, 3)
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(channelReader.handoffs.map(handoff => handoff.host)).toEqual([
       TARGET_A_OPEN.hostRef,
+      TARGET_A_OPEN_ALIAS.hostRef,
       TARGET_B_OPEN.hostRef,
+    ])
+    expect(channelReader.handoffs.map(handoff => handoff.body.providerTarget)).toEqual([
+      expect.objectContaining({ communicationChannelName: TARGET_A_OPEN.name }),
+      expect.objectContaining({ communicationChannelName: TARGET_A_OPEN.name }),
+      expect.objectContaining({ communicationChannelName: TARGET_B_OPEN.name }),
     ])
   })
 
@@ -2600,16 +2781,16 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(channelReader.handoffs[0]!.host).toBe(TEAMS_ONE.hostRef)
   })
 
-  // S19c: the same rule at every other site that marks a provider event seen. Each test
-  // delivers one event through the canonical and the alias URL of one channel; the alias
-  // delivery reaches auth, so only the dedupe can drop it.
+  // S19c: each test delivers one event through the canonical and the alias URL of one
+  // channel; the alias delivery reaches auth. A Teams site drops it by its dedupe; a Slack
+  // site hands it off (pr01-slack-accept-mark X5), and channel-reader decides.
   async function calledOnce(mock: ReturnType<typeof vi.fn>): Promise<void> {
     await vi.waitFor(() => expect(mock).toHaveBeenCalled())
     await new Promise(resolve => setTimeout(resolve, 30))
     expect(mock).toHaveBeenCalledTimes(1)
   }
 
-  it('a Slack verify enrolment delivered again through another URL of the same channel is ignored', async () => {
+  it('a Slack verify enrolment delivered again through another URL of the same channel is handed off', async () => {
     const payload = slackHumanEvent({
       eventType: 'message',
       text: `${mention(BOT_A_USER_ID)} verify 654321`,
@@ -2620,13 +2801,16 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     const alias = await deliverSlack(TARGET_A_OPEN_ALIAS, payload)
 
     expect(first).toEqual({ status: 200, body: { ok: true } })
-    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true } })
     expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
-    await calledOnce(handoffSlackEnrollmentToChannelReader)
-    expect(channelReader.handoffs.map(handoff => handoff.body.kind)).toEqual(['slack.enrollment'])
+    await vi.waitFor(() => expect(handoffSlackEnrollmentToChannelReader).toHaveBeenCalledTimes(2))
+    expect(channelReader.handoffs.map(handoff => handoff.body.kind)).toEqual([
+      'slack.enrollment',
+      'slack.enrollment',
+    ])
   })
 
-  it('a Slack tool approval action delivered again through another URL of the same channel is ignored', async () => {
+  it('a Slack tool approval action delivered again through another URL of the same channel is handed off', async () => {
     const payload = {
       type: 'block_actions',
       trigger_id: 'trigger-alias-tool-1',
@@ -2641,12 +2825,15 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     const alias = await postSlackForm(TARGET_A_OPEN_ALIAS, payload)
 
     expect(first).toEqual({ status: 200, body: { ok: true } })
-    expect(alias).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(alias).toEqual({ status: 200, body: { ok: true } })
     expect(verifyCallsFor(TARGET_A_OPEN_ALIAS)).toBe(1)
-    await calledOnce(handoffSlackMessageToChannelReader)
-    expect(vi.mocked(handoffSlackMessageToChannelReader).mock.calls[0]![2]).toMatchObject({
-      content: 'tool:d:aliasDedupeAct01',
-    })
+    await vi.waitFor(() => expect(handoffSlackMessageToChannelReader).toHaveBeenCalledTimes(2))
+    const clicks = vi.mocked(handoffSlackMessageToChannelReader).mock.calls.map(call => call[2])
+    expect(clicks).toEqual([
+      expect.objectContaining({ content: 'tool:d:aliasDedupeAct01' }),
+      expect.objectContaining({ content: 'tool:d:aliasDedupeAct01' }),
+    ])
+    expect(clicks[1]!.providerEventId).toBe(clicks[0]!.providerEventId)
   })
 
   it('a Teams file consent delivered again through another URL of the same channel is ignored', async () => {
@@ -2817,6 +3004,166 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(handoffs[0]!.body.content).toBe('hi')
   })
 
+  // PR01 S19 (R69-R73, R77); pr01-slack-accept-mark X7: no Slack hand-off carries the
+  // retry number (a message with or without the header, a click, an enrollment), and a
+  // malformed header is still refused after verification, with no handoff.
+  it('no Slack handoff carries the retry number', async () => {
+    const consoleWarn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const deliverCapture = (payload: Record<string, unknown>, retryNum?: string) =>
+      postWebhook(
+        cfg,
+        'slack',
+        JSON.stringify(payload),
+        {
+          'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+          'x-slack-signature': 'v0=fake-signature',
+          ...(retryNum === undefined ? {} : { 'x-slack-retry-num': retryNum }),
+        },
+        TARGET_CAPTURE_A_OPEN.targetId
+      )
+    try {
+      // R73: a sign, letters and a repeated header (Node joins it with ", ").
+      const malformed = ['abc', '-1', '1, 2']
+      for (const header of malformed) {
+        expect(await deliverCapture(CAPTURE_A_ORIGINAL, header)).toEqual({
+          status: 400,
+          body: { error: 'invalid_slack_retry_num' },
+        })
+      }
+      // R69: the same event without the header is handed off.
+      expect(await deliverCapture(CAPTURE_A_ORIGINAL)).toEqual({
+        status: 200,
+        body: { ok: true },
+      })
+      // R70: a Slack retry number of 2.
+      expect(await deliverCapture(CAPTURE_A_SHARE_COMMENT_MESSAGE, '2')).toEqual({
+        status: 200,
+        body: { ok: true },
+      })
+      // R71: a click, which Slack never retries.
+      const click = await postSlackForm(TARGET_A_OPEN, {
+        type: 'block_actions',
+        trigger_id: 'trigger-retry-num-1',
+        user: { id: HUMAN_USER_ID },
+        team: { id: SLACK_TEAM_ID },
+        channel: { id: SLACK_CHANNEL_ID },
+        message: { ts: '1800000998.000001' },
+        actions: [{ value: 'tool:a:retryNumClick001' }],
+      })
+      expect(click).toEqual({ status: 200, body: { ok: true } })
+      // R72: an enrollment, delivered with a retry number.
+      const enrollmentTs = nextTs()
+      const enrollment = await postWebhook(
+        cfg,
+        'slack',
+        JSON.stringify(
+          slackHumanEvent({
+            eventType: 'message',
+            text: `${mention(BOT_A_USER_ID)} verify 246810`,
+            ts: enrollmentTs,
+          })
+        ),
+        {
+          'x-slack-request-timestamp': `${Math.floor(Date.now() / 1000)}`,
+          'x-slack-signature': 'v0=fake-signature',
+          'x-slack-retry-num': '1',
+        },
+        TARGET_A_OPEN.targetId
+      )
+      expect(enrollment).toEqual({ status: 200, body: { ok: true } })
+
+      const handoffs = await waitForHandoffs(channelReader, 4)
+      expect(handoffs).toHaveLength(4)
+      // Every request was verified, so the 400s were answered after verification.
+      expect(controlApi.slackVerifyCalls).toHaveLength(7)
+      const captureEventId = (payload: Record<string, unknown>) =>
+        handoffs.find(handoff =>
+          String(handoff.body.providerEventId).endsWith(
+            String((payload.event as Record<string, unknown>).client_msg_id)
+          )
+        )
+      const originalBody = captureEventId(CAPTURE_A_ORIGINAL)?.body
+      expect(originalBody).toMatchObject({ kind: 'slack.message', content: 'BUG-344 original' })
+      expect(originalBody).not.toHaveProperty('slackRetryNum')
+      const retriedBody = captureEventId(CAPTURE_A_SHARE_COMMENT_MESSAGE)?.body
+      expect(retriedBody).toMatchObject({ kind: 'slack.message' })
+      expect(retriedBody).not.toHaveProperty('slackRetryNum')
+      const clickBody = handoffs.find(
+        handoff => handoff.body.content === 'tool:a:retryNumClick001'
+      )?.body
+      expect(clickBody).toMatchObject({ kind: 'slack.message', mentionedTargetBot: false })
+      expect(clickBody).not.toHaveProperty('slackRetryNum')
+      const enrollmentBody = handoffs.find(handoff => handoff.body.kind === 'slack.enrollment')
+        ?.body
+      expect(enrollmentBody).toMatchObject({ nonce: '246810', providerMessageTs: enrollmentTs })
+      expect(Object.keys(enrollmentBody ?? {}).sort()).toEqual(
+        [
+          'kind',
+          'nonce',
+          'providerUserId',
+          'providerWorkspaceId',
+          'providerChannelId',
+          'providerChannelType',
+          'providerChannelTitle',
+          'providerEventId',
+          'providerMessageTs',
+          'responseThreadTs',
+          'providerTarget',
+        ].sort()
+      )
+
+      // One log line per malformed header, without the header value.
+      const invalid = consoleWarn.mock.calls
+        .map(call => JSON.parse(String(call[0])) as Record<string, unknown>)
+        .filter(entry => entry.msg === 'slack_retry_num_invalid')
+      expect(invalid).toHaveLength(malformed.length)
+      for (const [index, entry] of invalid.entries()) {
+        expect(Object.values(entry)).not.toContain(malformed[index])
+        expect(entry.targetId).toBe(TARGET_CAPTURE_A_OPEN.targetId)
+      }
+    } finally {
+      consoleWarn.mockRestore()
+    }
+  })
+
+  // PR01 S9 (R24, R25): outside a DM a mention-only target takes an app_mention only
+  // when the text mentions its own bot.
+  it('app_mention without the target bot mention is ignored in a mention-only channel', async () => {
+    const foreign = await deliverHuman(
+      TARGET_A,
+      'app_mention',
+      `${mention(BOT_B_USER_ID)} status please`,
+      nextTs()
+    )
+    expect(foreign).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(verifyCallsFor(TARGET_A)).toBe(1)
+
+    const own = await deliverHuman(
+      TARGET_A,
+      'app_mention',
+      `${mention(BOT_B_USER_ID)} ${mention(BOT_A_USER_ID)} status please`,
+      nextTs()
+    )
+    const dm = await deliverHuman(
+      TARGET_A,
+      'app_mention',
+      'status please',
+      nextTs(),
+      SLACK_DM_CHANNEL_ID
+    )
+    expect(own).toEqual({ status: 200, body: { ok: true } })
+    expect(dm).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 2)
+    // Liveness witness: the two accepted app_mentions of the same test were handed off,
+    // and the foreign one was not.
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs.map(handoff => handoff.body.providerChannelId)).toEqual([
+      SLACK_CHANNEL_ID,
+      SLACK_DM_CHANNEL_ID,
+    ])
+    expect(verifyCallsFor(TARGET_A)).toBe(3)
+  })
+
   it('a leading human mention is not addressed to the bot', async () => {
     const ts = nextTs()
     const text = `${mention(HUMAN_USER_ID)} ${mention(BOT_A_USER_ID)} hi`
@@ -2843,11 +3190,14 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
       const first = await deliverHuman(TARGET_A, firstType, text, ts)
       const second = await deliverHuman(TARGET_A, secondType, text, ts)
 
+      // pr01-slack-accept-mark R11 (X5): both envelopes are handed off with one provider
+      // event id; channel-reader's accept mark runs one job.
       expect(first).toEqual({ status: 200, body: { ok: true } })
-      expect(second).toEqual({ status: 200, body: { ok: true, ignored: true } })
-      const handoffs = await waitForHandoffs(channelReader, 1)
-      expect(handoffs).toHaveLength(1)
-      expect(handoffs[0]!.body.content).toBe('hi')
+      expect(second).toEqual({ status: 200, body: { ok: true } })
+      const handoffs = await waitForHandoffs(channelReader, 2)
+      expect(handoffs).toHaveLength(2)
+      expect(handoffs.map(handoff => handoff.body.content)).toEqual(['hi', 'hi'])
+      expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
       expect(verifyCallsFor(TARGET_A)).toBe(2)
     }
   )
@@ -2862,15 +3212,18 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
       await deliverHuman(TARGET_B, 'app_mention', text, ts),
     ]
 
+    // Bot B's message is refused by its mention gate; bot A's app_mention twin is handed
+    // off (pr01-slack-accept-mark R11, X5).
     expect(results).toEqual([
       { status: 200, body: { ok: true } },
       { status: 200, body: { ok: true, ignored: true } },
-      { status: 200, body: { ok: true, ignored: true } },
+      { status: 200, body: { ok: true } },
       { status: 200, body: { ok: true } },
     ])
-    await waitForHandoffs(channelReader, 2)
-    expect(channelReader.handoffs).toHaveLength(2)
+    await waitForHandoffs(channelReader, 3)
+    expect(channelReader.handoffs).toHaveLength(3)
     expect(handoffsTo(TARGET_A).map(handoff => handoff.body.content)).toEqual([
+      `${mention(BOT_B_USER_ID)} hi`,
       `${mention(BOT_B_USER_ID)} hi`,
     ])
     expect(handoffsTo(TARGET_B).map(handoff => handoff.body.content)).toEqual([text])
@@ -2940,7 +3293,8 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(handoffs[0]!.body).toMatchObject({ kind: 'slack.enrollment', nonce: '123456' })
   })
 
-  it('a retry to the same target is ignored', async () => {
+  // pr01-slack-accept-mark R6 (X5): a retry is handed off; channel-reader decides.
+  it('a retry to the same target is handed off', async () => {
     const payload = slackHumanEvent({
       eventType: 'message',
       text: `${mention(BOT_A_USER_ID)} hi`,
@@ -2950,14 +3304,16 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     const retry = await deliverSlack(TARGET_A, payload)
 
     expect(first).toEqual({ status: 200, body: { ok: true } })
-    expect(retry).toEqual({ status: 200, body: { ok: true, ignored: true } })
-    const handoffs = await waitForHandoffs(channelReader, 1)
-    expect(handoffs).toHaveLength(1)
+    expect(retry).toEqual({ status: 200, body: { ok: true } })
+    const handoffs = await waitForHandoffs(channelReader, 2)
+    expect(handoffs).toHaveLength(2)
+    expect(handoffs[1]!.body.providerEventId).toBe(handoffs[0]!.body.providerEventId)
     expect(verifyCallsFor(TARGET_A)).toBe(2)
   })
 
-  // The event is marked as seen only after the bot identity check passed, so Slack's
-  // retry of a delivery the reader refused is processed, once.
+  // A delivery refused at the bot identity check is not handed off, so Slack's retry of it
+  // is processed. The reader keeps no Slack dedupe state (pr01-slack-accept-mark X5): a
+  // later delivery is handed off too, and channel-reader decides.
   it('a retry after a failed bot identity check is processed', async () => {
     const payload = slackHumanEvent({
       eventType: 'message',
@@ -2988,10 +3344,9 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
     expect(handoffs[0]!.body).toMatchObject({ kind: 'slack.message', content: 'hi' })
 
     const again = await deliverSlack(TARGET_A_RETRY, payload)
-    expect(again).toEqual({ status: 200, body: { ok: true, ignored: true } })
+    expect(again).toEqual({ status: 200, body: { ok: true } })
     expect(verifyCallsFor(TARGET_A_RETRY)).toBe(3)
-    await new Promise(resolve => setTimeout(resolve, 30))
-    expect(channelReader.handoffs).toHaveLength(1)
+    expect(await waitForHandoffs(channelReader, 2)).toHaveLength(2)
   })
 
   it('a button click is not treated as an unhandled event', async () => {
@@ -3362,10 +3717,14 @@ describe('Slack bot identity, mentions and per-channel dedupe', () => {
         text: `/approve ${mention(BOT_A_USER_ID)}`,
         deliveries: [
           { target: TARGET_A, eventType: 'message', accepted: true },
-          { target: TARGET_A, eventType: 'app_mention', accepted: false },
+          // The app_mention twin is handed off too (pr01-slack-accept-mark X5).
+          { target: TARGET_A, eventType: 'app_mention', accepted: true },
           { target: TARGET_B, eventType: 'message', accepted: false },
         ],
-        expected: [{ host: TARGET_A.hostRef, content: '/approve', mentionedTargetBot: true }],
+        expected: [
+          { host: TARGET_A.hostRef, content: '/approve', mentionedTargetBot: true },
+          { host: TARGET_A.hostRef, content: '/approve', mentionedTargetBot: true },
+        ],
       },
       {
         name: 'own mention between the command words',

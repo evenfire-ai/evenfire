@@ -54,8 +54,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => ({
       approvalRequestId: WORKFLOW_APPROVAL_REQUEST_ID,
@@ -82,6 +82,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']) {
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
       sent.push({ content, options })
@@ -263,7 +264,10 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   it('an unauthorized sender gets no command notice', async () => {
     const warn = vi.spyOn(console, 'warn')
     const rpc = rpcClient()
-    rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: false }))
+    rpc.authorizeProviderMessage = vi.fn(async () => ({
+      authorized: false,
+      reason: 'unresolved' as const,
+    }))
     const { reader, sent } = slackReader(rpc)
 
     await reader.handleSlackHandoff(slackHandoff('unauthorized', '/approve', false))

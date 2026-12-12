@@ -70,7 +70,7 @@ describe('CR-01 · Slack client options and error logging', () => {
     await close(refusing)
 
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: SLACK_FIXTURE_TOKEN })
 
     // Liveness: the connect catch ran and logged the SDK request error once,
@@ -107,7 +107,7 @@ describe('CR-01 · Slack client options and error logging', () => {
       target.url = apiUrl(server)
       const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
       vi.spyOn(console, 'log').mockImplementation(() => {})
-      const adapter = new SlackAdapter(null)
+      const adapter = new SlackAdapter()
       await adapter.connect({ slackBotToken: SLACK_FIXTURE_TOKEN })
       expect(errorSpy).not.toHaveBeenCalled()
 

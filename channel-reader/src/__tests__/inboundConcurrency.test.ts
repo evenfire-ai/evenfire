@@ -106,8 +106,8 @@ function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient'
       status: 'completed' as const,
       response: 'ok',
     })),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -135,6 +135,7 @@ function makeStubAdapter(
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'status-msg-1'),
     editMessage: vi.fn(async () => undefined),
@@ -343,7 +344,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
   })
 
   it('S20 · survives_crd_restart_during_inflight_download', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-initial-token' })
 
     let releaseFetch!: () => void
@@ -2208,6 +2209,47 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       expect(authorizedEvents.filter(id => id === twin.providerEventId)).toHaveLength(0)
       // Witness: both accepted jobs reached mcp-host, P once.
       expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
+    })
+  })
+
+  // S14 (R13): production twins share the Key (Slack redelivers the same
+  // event id), so the accept mark answers the twin before the queue.
+  it('T-A4-e (same Key) · the twin of an accepted Slack post is answered ok with no notice and no queue slot', async () => {
+    await withQueueBounds(2, 256, async () => {
+      const h = slackHarness()
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      const post = slackHandoff('C1', { content: 'post P' })
+      const twin = slackHandoff('C1', {
+        content: 'post P',
+        providerEventId: post.providerEventId,
+        providerMessageTs: post.providerMessageTs,
+      })
+      expect(await h.reader.handleSlackHandoff(post)).toEqual({ ok: true })
+      expect(await h.reader.handleSlackHandoff(twin)).toEqual({ ok: true })
+      expect(noticeCalls(h.adapter)).toHaveLength(0)
+      const queued = [...queueInternals(h.reader).conversationQueues.values()].reduce(
+        (sum, state) => sum + state.queue.length,
+        0
+      )
+      expect(queued).toBe(1)
+      // Witness: the queue was full when the twin came; a fresh Key is refused
+      // with the notice.
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(1)
+
+      h.gate.release(first.providerEventId)
+      await h.reader.flushConversationQueues()
+      expect(h.gate.entered.filter(id => id === post.providerEventId)).toHaveLength(1)
+      expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
+      // Witness: the accepted post ran its job once.
+      expect(
+        log.mock.calls
+          .map(call => String(call[0]))
+          .filter(line => line.includes('Provider Event:') && line.includes(post.providerEventId))
+      ).toHaveLength(1)
     })
   })
 })

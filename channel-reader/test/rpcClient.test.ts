@@ -215,6 +215,84 @@ describe('RPCClient - sendMessage()', () => {
     expect(result.error).not.toHaveProperty('retryAfterSeconds')
     expect(result.error?.code).not.toBe('RUNTIME_SERVICE_ADMISSION_LIMITED')
   })
+
+  // r3 S5 (rpcClient half), R208, X8: only an async create gets the 15 s
+  // per-attempt bound, and a timed-out attempt ends in dev's catch.
+  it('an async create is bounded at 15 s and a synchronous one is not', async () => {
+    vi.useFakeTimers()
+    // Node's AbortSignal.timeout runs on an internal timer the fake clock does
+    // not drive, so this stand-in arms the same abort on the fake clock.
+    const timeout = vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+      const controller = new AbortController()
+      setTimeout(() => {
+        controller.abort(
+          new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+        )
+      }, ms)
+      return controller.signal
+    })
+    // The fake mcp-host answers only when the test tells it to; otherwise an
+    // abort of the request's signal is the only way the call ends.
+    let answer: ((response: unknown) => void) | undefined
+    mockFetch.mockImplementation(
+      (_url: string, init: RequestInit) =>
+        new Promise((resolve, reject) => {
+          answer = resolve
+          init.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+        })
+    )
+
+    try {
+      const client = new RPCClient('http://mcp-host:8080')
+
+      let asyncResult: unknown
+      const asyncCreate = client
+        .sendMessage(makeMessage(), { async: true })
+        .then(result => (asyncResult = result))
+      expect(mockFetch).toHaveBeenCalledOnce()
+      expect(mockFetch.mock.calls[0]?.[0]).toBe(
+        'http://mcp-host:8080/v1/runtime/messages?async=true'
+      )
+      expect(mockFetch.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal)
+      expect(timeout).toHaveBeenCalledWith(15_000)
+      await vi.advanceTimersByTimeAsync(14_999)
+      expect(asyncResult).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(1)
+      await expect(asyncCreate).resolves.toEqual({
+        success: false,
+        error: {
+          code: 'LLM_API_CALL_FAILED',
+          message: 'The operation was aborted due to timeout',
+          retryable: true,
+          provider: 'unknown',
+        },
+      })
+      expect(mockFetch).toHaveBeenCalledOnce()
+
+      let syncResult: unknown
+      const syncCreate = client
+        .sendMessage(makeMessage({ messageId: 'msg-2' }))
+        .then(result => (syncResult = result))
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+      expect(mockFetch.mock.calls[1]?.[0]).toBe('http://mcp-host:8080/v1/runtime/messages')
+      expect(mockFetch.mock.calls[1]?.[1]).not.toHaveProperty('signal')
+      expect(timeout).toHaveBeenCalledOnce()
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(syncResult).toBeUndefined()
+      // Liveness witness: the pending call is the synchronous create, and it
+      // settles as soon as mcp-host answers it.
+      answer?.({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve({ success: true, status: 'completed', model: 'gpt-4' }),
+      })
+      await expect(syncCreate).resolves.toMatchObject({ success: true, model: 'gpt-4' })
+      expect(mockFetch).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+      timeout.mockRestore()
+    }
+  })
 })
 
 describe('RPCClient - sendWorkflowApprovalDecision()', () => {

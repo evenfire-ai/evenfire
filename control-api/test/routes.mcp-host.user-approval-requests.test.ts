@@ -1536,6 +1536,50 @@ describe('User Approval Request Routes', () => {
       expect(res.body.error).toBe('communication_channel_access_denied')
     })
 
+    it('answers 500 when the Slack channel access check cannot read the channel', async () => {
+      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      vi.mocked(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).mockResolvedValueOnce({
+        id: 'medium-account-1',
+        userId: '00000000-0000-4000-8000-000000000001',
+        medium: 'slack',
+        providerUserId: 'U123',
+        providerWorkspaceId: 'T123',
+        providerChannelId: 'D123',
+        communicationChannelRef: 'channels/agent-a-slack',
+        disabledAt: null,
+      } as never)
+      // The real Slack access check runs here; only its channel read fails.
+      gateway.failGetResource(
+        'communicationchannels',
+        Object.assign(new Error('HTTP-Code: 503 Message: service unavailable'), { code: 503 })
+      )
+      const channelRead = vi.spyOn(gateway, 'getResource')
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/resolve')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          providerIdentity: {
+            medium: 'slack',
+            providerUserId: 'U123',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'D123',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-slack',
+            },
+          },
+        })
+
+      expect(
+        channelRead.mock.calls.filter(([plural]) => plural === 'communicationchannels')
+      ).toHaveLength(1)
+      expect(res.status).toBe(500)
+    })
+
     it('requires stable Slack workspace identity', async () => {
       const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
 
