@@ -427,3 +427,42 @@ export function offSwitchContinuationToast(
     }
   }
 }
+
+/**
+ * The Modes and channels card's Result lines (spec section 6.2, "Result").
+ * Each line says which mode a chat type runs at and why; the first reason that
+ * applies, in the order of `ResultReason`, is the one shown.
+ */
+export const RESULT_CEILING_MANUAL = 'Manual: the highest mode is Manual'
+export const RESULT_CEILING_MANUAL_FIXED_CHANNELS =
+  'Manual: the highest mode keeps Desktop and email at Manual'
+export const RESULT_SWITCH_OFF = 'Manual: "May run above Manual" is off'
+export const RESULT_POLICY_NOBODY = 'Manual: the policy is Nobody (Desktop only)'
+export const RESULT_POLICY_UNKNOWN = 'Manual: the stored policy is unknown'
+export const RESULT_LISTED_BLOCKED = 'Manual: listed people are blocked'
+export const RESULT_NONE_LISTED = 'Manual: no one is listed'
+
+/** Desktop: every session over the RPC channel. */
+export const resultDesktopText = (mode: string): string =>
+  `Each chat runs at the mode its user chose, up to ${mode}`
+
+/** Telegram, Slack and Teams. */
+export const resultEveryoneText = (mode: string): string => `${mode} for everyone`
+export const resultListedText = (mode: string, count: number): string =>
+  `${mode} for ${listedPeopleCount(count)}, Manual for everyone else`
+export const resultClusterDefaultText = (mode: string): string =>
+  `${mode} for anyone the cluster default allows (not shown here)`
+
+/** Email: a sender raises their own chat by command. */
+const EMAIL_EARLIER_RAISES = 'Earlier raises apply again.'
+export const resultEmailText = (mode: string): string =>
+  `Manual, until a sender raises their own chat by command (up to ${mode}). ${EMAIL_EARLIER_RAISES}`
+export const resultEmailListedText = (mode: string, count: number): string =>
+  `Manual, until one of ${listedPeopleCount(count)} raises their own chat by command (up to ${mode}). ${EMAIL_EARLIER_RAISES}`
+export const resultEmailClusterDefaultText = (mode: string): string =>
+  `Manual, until a sender the cluster default allows raises their own chat by command (up to ${mode}). ${EMAIL_EARLIER_RAISES}`
+
+/** "1 listed person", "2 listed people". */
+function listedPeopleCount(count: number): string {
+  return count === 1 ? '1 listed person' : `${count} listed people`
+}
