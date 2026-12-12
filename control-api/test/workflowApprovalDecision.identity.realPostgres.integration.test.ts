@@ -10,6 +10,9 @@ import { type DbClient, initDb } from '../src/db.js'
 import { createInternalWorkflowApprovalReaderRouter } from '../src/routes/internal/workflowApprovalReader.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
+import { claimNotificationDeliveries } from '../src/services/notificationDeliveryQueueService.js'
+import { acknowledgeNotificationDelivery } from '../src/services/notificationDeliveryTerminalService.js'
+import { enqueueApprovalRequestedNotification } from '../src/services/notificationEmitter.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
 import { recordProviderApprovalDecision } from '../src/services/workflowApprovalProviderDecisionService.js'
 import { issueMcpHostControlJwt } from '../src/utils/auth/mcpHostJwtToken.js'
@@ -208,28 +211,63 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     return result.rows[0].id
   }
 
+  // A pending approval whose `approval.requested` delivery is `sent`, reached
+  // as in production: the producer enqueues it, the poller of the binding
+  // claims it and acknowledges it as `providerUserId`.
   async function sentRequest(input: {
     hostRef: string
-    userId: string
+    audience: Audience
+    providerUserId: string
     binding: Binding
   }): Promise<string> {
-    const approvalRequestId = await createApproval({
-      hostRef: input.hostRef,
-      audience: { userId: input.userId },
-      binding: input.binding,
+    const { hostRef, audience, providerUserId, binding } = input
+    const approvalRequestId = await createApproval({ hostRef, audience, binding })
+    await enqueueApprovalRequestedNotification(pool, {
+      approvalRequestId,
+      recipeNamespace: SANDBOX_NS,
+      recipeName: 'recipe',
+      targetUserId: audience.userId,
+      payload: {
+        message: 'approve?',
+        metadata: { workflowTrigger: { providerBinding: binding } },
+      },
+      expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
     })
-    await pool.query(
-      `INSERT INTO notification_deliveries (event_type, dedupe_key, audience, payload, status)
-       VALUES ('approval.requested', $1, $2, $3, 'sent')`,
-      [
-        `dedupe-${suffix()}`,
-        JSON.stringify({ userId: input.userId }),
-        JSON.stringify({
-          approvalRequestId,
-          metadata: { workflowTrigger: { providerBinding: input.binding } },
-        }),
-      ]
+    const delivery = await pool.query<{ id: string }>(
+      `SELECT id FROM notification_deliveries WHERE dedupe_key = $1`,
+      [`${approvalRequestId}:approval.requested`]
     )
+    expect(delivery.rowCount).toBe(1)
+    const deliveryId = delivery.rows[0].id
+
+    const claimed = await claimNotificationDeliveries({
+      medium: binding.medium,
+      hostRef,
+      db: pool,
+      ...(binding.medium === 'slack'
+        ? {
+            communicationChannelRef: binding.communicationChannelRef,
+            providerWorkspaceId: binding.providerWorkspaceId,
+          }
+        : { providerChannelIds: [binding.providerChannelId] }),
+    })
+    expect(claimed.map(row => row.id)).toEqual([deliveryId])
+
+    const acknowledged = await acknowledgeNotificationDelivery(
+      {
+        id: deliveryId,
+        medium: binding.medium,
+        providerUserId,
+        providerChannelId: binding.providerChannelId,
+        providerWorkspaceId: binding.providerWorkspaceId || null,
+        hostRef,
+        ownsCommunicationChannel: async () => {
+          throw new Error('an approval delivery never asks for the channel owner')
+        },
+      },
+      pool
+    )
+    expect(acknowledged).toBe(true)
     return approvalRequestId
   }
 
@@ -257,13 +295,22 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
         ref,
       })
     }
+    // A Slack delivery whose binding has a ref is claimed and acknowledged
+    // through the approver's identity, not through the account rows.
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-two-bots' })
     const binding: Binding = {
       medium: 'slack',
       providerChannelId: s.channelId,
       providerWorkspaceId: s.workspaceId,
       communicationChannelRef: s.ref,
     }
-    const approvalRequestId = await sentRequest({ hostRef: s.hostRef, userId, binding })
+    const requestInput = {
+      hostRef: s.hostRef,
+      audience: { userId },
+      providerUserId: 'U-two-bots',
+      binding,
+    }
+    const approvalRequestId = await sentRequest(requestInput)
     const app = routeApp()
     const token = controlToken(s.hostRef)
     const identity = {
@@ -284,7 +331,7 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     expect(resolved.body).toEqual({ approvalRequestId })
 
     // Control: a second pending request of the same recipe is ambiguous.
-    await sentRequest({ hostRef: s.hostRef, userId, binding })
+    await sentRequest(requestInput)
     const ambiguous = await resolvePending(app, token, identity)
     expect(ambiguous.status).toBe(409)
     expect(ambiguous.body).toEqual({ error: 'pending_workflow_approval_ambiguous' })
@@ -313,11 +360,14 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     })
     const approvalRequestId = await sentRequest({
       hostRef: s.hostRef,
-      userId,
+      audience: { userId },
+      providerUserId: '424242',
       binding: { medium: 'telegram', providerChannelId: chatId, providerWorkspaceId: '' },
     })
 
-    const resolved = await resolvePending(routeApp(), controlToken(s.hostRef), {
+    const app = routeApp()
+    const token = controlToken(s.hostRef)
+    const resolved = await resolvePending(app, token, {
       medium: 'telegram',
       providerUserId: '424242',
       providerChannelId: chatId,
@@ -325,6 +375,16 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
 
     expect(resolved.status).toBe(200)
     expect(resolved.body).toEqual({ approvalRequestId })
+
+    // The request is bound to one chat: the user's other chat, whose account
+    // row is also active, resolves nothing.
+    const fromOtherChat = await resolvePending(app, token, {
+      medium: 'telegram',
+      providerUserId: '424242',
+      providerChannelId: `${chatId}9`,
+    })
+    expect(fromOtherChat.status).toBe(404)
+    expect(fromOtherChat.body).toEqual({ error: 'pending_workflow_approval_not_found' })
   })
 
   function aliasFor(ref: string): string {
