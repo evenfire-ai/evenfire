@@ -711,6 +711,11 @@ assert_public_pulls_are_isolated() {
 
 assert_local_image_operations_preserve_status() {
   local fixture output status
+  # These cases inject exit codes. Leave time for the fake Docker processes
+  # and their Node invocations to reach the intended operation under load.
+  local MINIKUBE_DOCKER_INFO_TIMEOUT_SECONDS=30
+  local MINIKUBE_DOCKER_PULL_TIMEOUT_SECONDS=30
+  local MINIKUBE_DOCKER_BUILD_TIMEOUT_SECONDS=30
 
   fixture="$TMP_DIR/base-inspect-failure-repo/repo"
   output="$TMP_DIR/base-inspect-failure.out"

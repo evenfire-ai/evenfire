@@ -910,14 +910,21 @@ describe('XLSX allocation failures from a part stream', () => {
     }))
     const originalSend = process.send
     if (!process.send) process.send = (() => true) as unknown as typeof process.send
-    const listenersBefore = new Set(process.listeners('message'))
     const sends: unknown[] = []
     try {
-      await import('../worker')
-      const handler = process
-        .listeners('message')
-        .find(listener => !listenersBefore.has(listener)) as (job: XlsxJob) => Promise<void>
+      // Capture the worker handler without subscribing it to Vitest's IPC.
+      const handlers: ((job: XlsxJob) => Promise<void>)[] = []
+      const listenOnce = process.once.bind(process)
+      const registration = vi.spyOn(process, 'once').mockImplementation((event, listener) => {
+        if (event !== 'message') return listenOnce(event, listener)
+        handlers.push(listener as (job: XlsxJob) => Promise<void>)
+        return process
+      })
+      await import('../worker').finally(() => registration.mockRestore())
+      expect(handlers).toHaveLength(1)
+      const [handler] = handlers
       expect(handler).toBeDefined()
+      expect(process.listeners('message')).not.toContain(handler)
       process.send = ((message: unknown) => {
         sends.push(message)
         return true
@@ -947,9 +954,6 @@ describe('XLSX allocation failures from a part stream', () => {
       expect(sends[1]).toEqual({ ok: false, reason: 'document_limits_exceeded', limit: 'heap' })
     } finally {
       process.send = originalSend
-      for (const listener of process.listeners('message')) {
-        if (!listenersBefore.has(listener)) process.removeListener('message', listener)
-      }
       vi.doUnmock('jszip')
       vi.resetModules()
     }

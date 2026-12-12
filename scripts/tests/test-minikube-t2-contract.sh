@@ -64,12 +64,13 @@ done
 tmp="$(mktemp -d "$TMP_ROOT/evenfire-t2-contract.XXXXXX")"
 scenarios_pid=
 docker_env_pid=
+auth_build_pid=
 cleanup() {
   local pid
-  for pid in "$scenarios_pid" "$docker_env_pid"; do
+  for pid in "$scenarios_pid" "$docker_env_pid" "$auth_build_pid"; do
     [ -z "$pid" ] || kill -TERM "$pid" 2>/dev/null || true
   done
-  for pid in "$scenarios_pid" "$docker_env_pid"; do
+  for pid in "$scenarios_pid" "$docker_env_pid" "$auth_build_pid"; do
     [ -z "$pid" ] || wait "$pid" || true
   done
   rm -rf "$tmp"
@@ -79,7 +80,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 # These suites own their temporary repositories and mock cluster/Docker
-# state. Run both while the remaining contracts execute, using the existing
+# state. Run them while the remaining contracts execute, using the existing
 # deadline runner to reap their process groups if this check is interrupted.
 node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-transition-scenarios -- \
   bash "$ROOT/scripts/tests/test-minikube-t2-scenarios.sh" >"$tmp/scenarios.out" 2>&1 &
@@ -87,6 +88,15 @@ scenarios_pid=$!
 node "$MINIKUBE_DIR/run-with-deadline.mjs" --timeout-seconds 1200 --label t0-docker-cli -- \
   bash "$ROOT/scripts/tests/test-minikube-docker-cli-env.sh" >"$tmp/docker-env.out" 2>&1 &
 docker_env_pid=$!
+# Keep these suites in order and give their fixtures the parent's cleanup.
+mkdir "$tmp/fixtures"
+TMPDIR="$tmp/fixtures" node "$MINIKUBE_DIR/run-with-deadline.mjs" \
+  --timeout-seconds 1200 --label t0-auth-and-build -- \
+  bash -euo pipefail -c 'bash "$1"; bash "$2"; bash "$3"' bash \
+  "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh" \
+  "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh" \
+  "$ROOT/scripts/tests/test-minikube-build-section-headers.sh" >"$tmp/auth-build.out" 2>&1 &
+auth_build_pid=$!
 
 # shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
 source "$ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
@@ -1094,8 +1104,6 @@ bash "$ROOT/scripts/tests/test-minikube-gfs-provision-order.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-sync-state.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-restore.sh"
 python3 "$ROOT/scripts/tests/test-discover-configmap-key-consumers-properties.py"
-bash "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh"
-bash "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh"
 bash "$ROOT/scripts/tests/test-minikube-mutation-boundary.sh"
 bash "$ROOT/scripts/tests/test-minikube-targeted-gfs-sync.sh"
 bash "$ROOT/scripts/tests/test-minikube-t2-lock-race.sh"
@@ -1103,7 +1111,6 @@ bash "$ROOT/scripts/tests/test-minikube-t1-gfs-restore.sh"
 bash "$ROOT/scripts/tests/test-real-postgres-local-preflight.sh"
 bash "$ROOT/scripts/tests/test-minikube-port-forward-owner.sh"
 bash "$ROOT/scripts/tests/test-minikube-build-images-hardening.sh"
-bash "$ROOT/scripts/tests/test-minikube-build-section-headers.sh"
 bash "$ROOT/scripts/tests/test-minikube-pre-gate-shadow.sh"
 
 bash "$ROOT/scripts/tests/test-minikube-image-capability-fixture.sh"
@@ -1115,5 +1122,8 @@ cat "$tmp/scenarios.out"
 wait "$docker_env_pid" || contract_status=$?
 docker_env_pid=
 cat "$tmp/docker-env.out"
+wait "$auth_build_pid" || contract_status=$?
+auth_build_pid=
+cat "$tmp/auth-build.out"
 [ "$contract_status" -eq 0 ] || exit "$contract_status"
 printf 'PASS: local Minikube T0/T1/T2 contract checks\n'
