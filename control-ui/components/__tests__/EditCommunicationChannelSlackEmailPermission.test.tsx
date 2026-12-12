@@ -1,6 +1,6 @@
 import React from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { ToastProvider } from '@components/Toast'
 import EditCommunicationChannelPage from '../../app/communication-channels/[name]/edit/page'
@@ -87,30 +87,59 @@ const ALL_PROVIDERS_SPEC: ChannelSpec = {
 const permissionPath = (name: string) =>
   `/api/v1/admin/communication-channels/${name}/slack-email-permission`
 
+type MockedChannel = { spec: ChannelSpec; permission: unknown }
+
 /**
- * Mocks the page's reads. `permission` is what the email-permission read answers: a body, or an
- * Error the request rejects with.
+ * Mocks the page's reads for every channel in `channels`, keyed by name. `permission` is what that
+ * channel's email-permission read answers: a body, an Error the request rejects with, or a promise
+ * that keeps the read pending until the test settles it.
  */
-function mockChannel(name: string, spec: ChannelSpec, permission: unknown) {
-  navigation.params = { name }
+function mockChannels(channels: Record<string, MockedChannel>) {
   vi.mocked(api.apiGet).mockImplementation(async path => {
     if (path === '/api/v1/admin/hosts') return { items: [{ metadata: { name: 'agent-a' } }] }
-    if (path === `/api/v1/admin/communication-channels/${name}`) {
-      return {
-        item: {
-          metadata: { name, namespace: 'channels' },
-          spec: { access: { users: [], teams: [] }, hostRef: 'agent-a', ...spec },
-        },
+    for (const [name, { spec, permission }] of Object.entries(channels)) {
+      if (path === `/api/v1/admin/communication-channels/${name}`) {
+        return {
+          item: {
+            metadata: { name, namespace: 'channels' },
+            spec: { access: { users: [], teams: [] }, hostRef: 'agent-a', ...spec },
+          },
+        }
+      }
+      if (path === `/api/v1/admin/communication-channels/${name}/credentials`) {
+        return { name, keys: [] }
+      }
+      if (path === permissionPath(name)) {
+        if (permission instanceof Error) throw permission
+        return permission
       }
     }
-    if (path === `/api/v1/admin/communication-channels/${name}/credentials`) {
-      return { name, keys: [] }
-    }
-    if (path === permissionPath(name)) {
-      if (permission instanceof Error) throw permission
-      return permission
-    }
     throw new Error(`unexpected read ${path}`)
+  })
+}
+
+/** Opens the page on `name`, the only channel its reads know. */
+function mockChannel(name: string, spec: ChannelSpec, permission: unknown) {
+  navigation.params = { name }
+  mockChannels({ [name]: { spec, permission } })
+}
+
+/** A permission read the test settles itself, after the page has moved on to another channel. */
+function deferredPermission() {
+  let resolve!: (body: unknown) => void
+  let reject!: (error: Error) => void
+  const promise = new Promise<unknown>((onResolve, onReject) => {
+    resolve = onResolve
+    reject = onReject
+  })
+  return { promise, resolve, reject }
+}
+
+/** Settles a pending read and waits until the page has handled it. */
+async function settleRead(settle: () => void) {
+  await act(async () => {
+    settle()
+    await new Promise(done => setTimeout(done, 0))
   })
 }
 
@@ -118,13 +147,24 @@ function readsOf(path: string): number {
   return vi.mocked(api.apiGet).mock.calls.filter(([called]) => called === path).length
 }
 
-async function renderLoadedPage() {
-  render(
+function pageTree() {
+  return (
     <ToastProvider>
       <EditCommunicationChannelPage />
     </ToastProvider>
   )
+}
+
+/** Renders the page on its Provider step; `navigate` moves the mounted page to another channel. */
+async function renderLoadedPage() {
+  const { rerender } = render(pageTree())
   fireEvent.click(await screen.findByRole('button', { name: /Provider/ }))
+  return {
+    navigate(name: string) {
+      navigation.params = { name }
+      rerender(pageTree())
+    },
+  }
 }
 
 function selectProvider(name: string) {
@@ -237,6 +277,92 @@ describe('Slack email permission on the channel edit page', () => {
     expect(readsOf('/api/v1/admin/communication-channels/telegram-channel')).toBe(1)
     expect(readsOf(permissionPath('telegram-channel'))).toBe(0)
     expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
+  })
+})
+
+describe('an email-permission answer that arrives after the page moved to another channel', () => {
+  /** Only the second Slack channel lists this conversation, so its title shows that it loaded. */
+  const SECOND_SLACK_SPEC: ChannelSpec = {
+    ...SLACK_SPEC,
+    slack: [{ ...SLACK_CONVERSATION, channelId: 'C2', title: 'Slack Support' }],
+  }
+
+  it("a late answer does not replace the current channel's answer", async () => {
+    const firstRead = deferredPermission()
+    mockChannels({
+      'slack-a': { spec: SLACK_SPEC, permission: firstRead.promise },
+      'slack-b': { spec: SECOND_SLACK_SPEC, permission: { state: 'unknown' } },
+    })
+    navigation.params = { name: 'slack-a' }
+    const { navigate } = await renderLoadedPage()
+    await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
+
+    navigate('slack-b')
+    expect(await screen.findByText('Slack Support')).toBeInTheDocument()
+    expect(await screen.findByText(/cannot verify the permission/)).toBeInTheDocument()
+
+    await settleRead(() => firstRead.resolve({ state: 'missing' }))
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.getByText(/cannot verify the permission/)).toBeInTheDocument()
+    // Witnesses: the second channel is on screen, and each channel was read once.
+    expect(screen.getByText('Slack Support')).toBeInTheDocument()
+    expect(screen.getByText(SLACK_SUBTITLE)).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-a'))).toBe(1)
+    expect(readsOf(permissionPath('slack-b'))).toBe(1)
+  })
+
+  it("a late failure does not replace the current channel's answer", async () => {
+    const firstRead = deferredPermission()
+    mockChannels({
+      'slack-a': { spec: SLACK_SPEC, permission: firstRead.promise },
+      'slack-b': { spec: SECOND_SLACK_SPEC, permission: { state: 'missing' } },
+    })
+    navigation.params = { name: 'slack-a' }
+    const { navigate } = await renderLoadedPage()
+    await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
+
+    navigate('slack-b')
+    expect(await screen.findByText('Slack Support')).toBeInTheDocument()
+    expect(await screen.findByRole('alert')).toHaveTextContent('users:read.email')
+
+    await settleRead(() => firstRead.reject(new Error('Request failed with 502')))
+
+    expect(screen.getByRole('alert')).toHaveTextContent('users:read.email')
+    expect(screen.queryByText(/cannot verify the permission/)).not.toBeInTheDocument()
+    expect(screen.queryByText('Request failed with 502')).not.toBeInTheDocument()
+    // Witnesses: the second channel is on screen, and each channel was read once.
+    expect(screen.getByText('Slack Support')).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-a'))).toBe(1)
+    expect(readsOf(permissionPath('slack-b'))).toBe(1)
+  })
+
+  it('a late answer shows nothing on a channel that is not Slack', async () => {
+    const firstRead = deferredPermission()
+    mockChannels({
+      'slack-a': { spec: SLACK_SPEC, permission: firstRead.promise },
+      'telegram-channel': {
+        spec: { telegramSettings: { botHandle: '@ops_bot', replyOnlyWhenMentioned: true } },
+        permission: { state: 'granted' },
+      },
+    })
+    navigation.params = { name: 'slack-a' }
+    const { navigate } = await renderLoadedPage()
+    await waitFor(() => expect(readsOf(permissionPath('slack-a'))).toBe(1))
+
+    navigate('telegram-channel')
+    // The read settles only after the Telegram channel loaded: the load itself clears the notice,
+    // so an earlier answer would be hidden whether or not the read was invalidated.
+    expect(await screen.findByText(BASE_SUBTITLE)).toBeInTheDocument()
+
+    await settleRead(() => firstRead.resolve({ state: 'missing' }))
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText(/users:read\.email/)).not.toBeInTheDocument()
+    // Witnesses: the Telegram channel is on screen, and only the Slack channel was read.
+    expect(screen.getByText(BASE_SUBTITLE)).toBeInTheDocument()
+    expect(readsOf(permissionPath('slack-a'))).toBe(1)
+    expect(readsOf(permissionPath('telegram-channel'))).toBe(0)
   })
 })
 
