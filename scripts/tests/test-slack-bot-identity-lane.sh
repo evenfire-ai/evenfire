@@ -1072,7 +1072,7 @@ for shell in $shells; do
     check 'S47a one refusal' prefix_count_is 1 "$CASE/out.txt" 'FAIL: '
     check 'S47a names the identity rows' has "$CASE/out.txt" \
       '1 row(s) of external_channel_identities for Slack team T00000001 already exist; a previous run did not clean up'
-    check 'S47a names the unmatched rows' has "$CASE/out.txt" \
+    check 'S47a names the remembered-sender rows' has "$CASE/out.txt" \
       '2 row(s) of external_channel_unmatched_senders for Slack team T00000001 already exist'
     check 'S47a gives the delete command' has "$CASE/out.txt" \
       "Delete them with: kubectl --context $CONTEXT -n control-plane exec deployment/control-postgres -- psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c \"DELETE FROM external_channel_identities WHERE provider_scope_id = 'T00000001'\""

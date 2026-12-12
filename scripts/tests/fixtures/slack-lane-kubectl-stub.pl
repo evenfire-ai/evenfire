@@ -47,7 +47,9 @@
 # set `db`; each key it omits has its default, the T2 seed's value except for the
 # id: `fixtureUsers` 1 (active users with the fixture email), `fixtureUserId`
 # 00000000-0000-4000-8000-000000000001 (that user's id),
-# `laneIdentities` 0 and `laneUnmatched` 0 (rows of the fixture's team),
+# `laneIdentities` 0 and `laneUnmatched` 0 (the fixture team's rows in
+# external_channel_identities and in external_channel_unmatched_senders, which
+# also holds senders matched to a user who may not use the channel),
 # `emailLinkOrigin` "email" (the origin the email-link read returns once
 # `replayed` is set; null: no row). The cleanup delete adds 1 to `db.cleanups`
 # and zeroes the counts.

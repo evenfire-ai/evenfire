@@ -23,9 +23,11 @@
 # for a user who may use the receiving channel. After the replay the lane reads
 # the account's active identity from control-postgres and requires origin
 # `email`; the value is kept in <run dir>/email-link.txt. Before the run the lane
-# refuses a profile that already holds an identity or an unmatched sender of the
-# fixture's team, and on exit it deletes that team's identities, unmatched
-# senders and projected account rows.
+# refuses a profile that already holds an identity or a remembered sender of the
+# fixture's team, and on exit it deletes that team's identities, remembered
+# senders and projected account rows. A remembered sender is a row of
+# external_channel_unmatched_senders: control-api writes one for a sender whose
+# email lookup linked nobody, also when the matched user may not use the channel.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
@@ -169,12 +171,12 @@ create NetworkPolicies from $LANE_DIR/manifests.yaml ($CHANNELS_NS and $CONTROL_
 set $SLACK_ROOT_ENV on deployment/$CONTROL_API in $CONTROL_PLANE_NS; removed on exit
 replay $(node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(f.scenarios.reduce((n,s)=>n+s.deliveries.length,0)+" deliveries in "+f.scenarios.length+" scenarios")' "$LANE_DIR/envelopes.json")
 expect $(expected_provider_events) Provider Event line(s) in $CHANNEL_READER
-read $POSTGRES in $CONTROL_PLANE_NS: refuse identities or unmatched senders of Slack team $FIXTURE_TEAM
+read $POSTGRES in $CONTROL_PLANE_NS: refuse identities or remembered senders of Slack team $FIXTURE_TEAM
   left by an earlier run; require exactly one active user with the email $FIXTURE_EMAIL
   and read that user's id, which the access of each lane CommunicationChannel names
 require Slack account $FIXTURE_USER linked to that user with origin email after the replay
   (<run dir>/email-link.txt)
-delete on exit the identities, unmatched senders and projected Slack account rows of team $FIXTURE_TEAM
+delete on exit the identities, remembered senders and projected Slack account rows of team $FIXTURE_TEAM
 PLAN
 }
 
@@ -361,7 +363,7 @@ cleanup() {
   if [ "$DB_ROWS_POSSIBLE" = true ]; then
     # The replay can have made control-api link or record the fixture's sender.
     # Only rows of the fixture's Slack team go; the preconditions refused a
-    # profile that already held identities or unmatched senders of that team.
+    # profile that already held identities or remembered senders of that team.
     cleanup_step 20 log -n "$CONTROL_PLANE_NS" exec "$POSTGRES" -- "${PSQL_ARGS[@]}" "$SQL_CLEANUP" || failed=1
   fi
   if [ "$CREATED_MANIFESTS" = true ]; then
