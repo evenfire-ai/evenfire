@@ -1,20 +1,27 @@
 /**
- * Loosening items for an Approvals save.
+ * Loosening for an Approvals save: the per-tool section's items and the Modes
+ * and channels card's lines.
  *
- * A change loosens when, after it, some tool call can happen without a person
- * where it needed one before. The per-tool save lists every item in a dialog,
- * and computes the items again at the write (`saveTools`, step 6).
- * `looseningItemsConfirmed` is that step's check: every item at the write must
- * be among the items the admin confirmed. `sameLooseningItems` compares two
- * lists as sets.
+ * A change loosens when, after it, some tool call or mode raise can happen
+ * without a person where it needed one before (spec §6.6). Each save lists
+ * what loosens in a dialog and computes it again at the write: the per-tool
+ * save in `saveTools`, step 6, and the card's save in its own step 6 (§6.9).
  *
- * The Approvals tab writes only `tools` and a first save's policy, so only
- * those rules are here. Rules for the ceiling, the channel switches, the
- * policy and the approvers come with the editors that write them.
+ * The card writes the highest mode, the policy, and each channel's switch,
+ * listed people and `enabled`. Its rule is `cardLooseningLines` at the end of
+ * this file: a line for each chat type and owner whose outcome
+ * (`reachableMode`) rises. `__tests__/approvalLoosening.cardOracle.test.ts`
+ * pins it to mcp-host's outcome table
+ * (mcp-host/test/fixtures/wire/mcp-host-approval-reach.json).
+ *
+ * The per-tool section writes only `tools` and a first save's policy, and the
+ * rest of this file is its rule. `looseningItemsConfirmed` is its step 6
+ * check: every item at the write must be among the items the admin confirmed.
+ * `sameLooseningItems` compares two lists as sets.
  *
  * `__tests__/approvalLoosening.oracle.test.ts` pins the tool rules to
  * mcp-host's own answers (mcp-host/test/fixtures/wire/mcp-host-approval-asks.json).
- * The function misses no loosening. Over the tools mcp-host registers, it is
+ * `looseningItems` misses no loosening. Over the tools mcp-host registers, it is
  * stricter than mcp-host only where `TOOL_LOOSENING_EXCEPTIONS` says why. It
  * does not see which tools a Host registers, so it also lists items for a
  * tool the Host lacks: git_read without a safe git (a follower item too),
@@ -28,7 +35,16 @@
  * (`leader_required_removed`), even though the save does not edit it.
  */
 import { NATIVE_TOOLS, type NativeToolMeta } from '@/components/HostApprovalSection/constants'
-import { type EffectiveApproval, effectiveApproval } from './approvalEffective'
+import {
+  type ApprovalMode,
+  type EffectiveApproval,
+  FIXED_MODE_CHANNEL_TYPES,
+  SESSION_CHANNEL_TYPES,
+  type SessionChannelType,
+  effectiveApproval,
+  modeRank,
+  reachableMode,
+} from './approvalEffective'
 import { isPlainObject } from './unknownValue'
 
 export const LOOSENING_RULES = [
@@ -281,4 +297,135 @@ export function sameLooseningItems(a: LooseningItem[], b: LooseningItem[]): bool
   const left = new Set(a.map(itemKey))
   const right = new Set(b.map(itemKey))
   return left.size === right.size && [...left].every(key => right.has(key))
+}
+
+/** owner null = anyone not listed; now 'cluster_default' only on a first save (Telegram, Slack, Teams). */
+export type CardLooseningLine = {
+  channel: SessionChannelType
+  owner: string | null
+  now: ApprovalMode | 'cluster_default'
+  after: ApprovalMode
+}
+
+/** One chat type and owner, with the outcome before and after a card save. */
+type CardOutcomePair = {
+  channel: SessionChannelType
+  owner: string | null
+  before: ApprovalMode
+  after: ApprovalMode
+}
+
+/**
+ * Every chat type and owner of a card save, in `SESSION_CHANNEL_TYPES` order,
+ * with `reachableMode` before and after it. A messaging channel's owners are
+ * anyone not listed (null), then each person listed on it before or after,
+ * sorted. Desktop has no list, so anyone (null) is its only owner. A `before`
+ * of undefined (a first save) reads as `{}`, the code defaults.
+ */
+function cardOutcomePairs(
+  before: Record<string, unknown> | undefined,
+  after: Record<string, unknown>
+): CardOutcomePair[] {
+  const from = before ?? {}
+  const listedBefore = effectiveApproval(from).channels
+  const listedAfter = effectiveApproval(after).channels
+  const pairs: CardOutcomePair[] = []
+  for (const channel of SESSION_CHANNEL_TYPES) {
+    const owners: Array<string | null> = [null]
+    if (channel !== 'rpc') {
+      const people = new Set([
+        ...listedBefore[channel].approvers,
+        ...listedAfter[channel].approvers,
+      ])
+      owners.push(...[...people].sort())
+    }
+    for (const owner of owners) {
+      pairs.push({
+        channel,
+        owner,
+        before: reachableMode(from, channel, owner ?? undefined),
+        after: reachableMode(after, channel, owner ?? undefined),
+      })
+    }
+  }
+  return pairs
+}
+
+/**
+ * The card's loosening lines (spec §6.6, "Card changes"): one per chat type
+ * and owner whose outcome is higher after the save than before. The dialog
+ * before Save computes them from the card's base to its draft; the save's
+ * step 6 computes them again from its fresh read to the block it will send.
+ *
+ * The one outcome function, `reachableMode`, decides every line, so a raised
+ * highest mode, a switch turned on, a wider policy, a person added under
+ * "Only listed people" and an unblocked channel all count, and nothing else
+ * does. Removing the stored ceiling (Allow all in Telegram, Slack and Teams
+ * only) raises those three from Auto and lowers Desktop: only the rises are
+ * lines.
+ *
+ * `before` undefined is a first save on an agent with no `spec.approval`.
+ * Desktop and email are measured from `{}`, where both run at Manual. The
+ * "Now" of Telegram, Slack and Teams depends on the cluster default, which the
+ * page cannot read and which may have been stricter, so each owner whose
+ * outcome after the save is above Manual gets a line with `now:
+ * 'cluster_default'`.
+ */
+export function cardLooseningLines(input: {
+  before: Record<string, unknown> | undefined
+  after: Record<string, unknown>
+}): CardLooseningLine[] {
+  const firstSave = input.before === undefined
+  const lines: CardLooseningLine[] = []
+  for (const { channel, owner, before, after } of cardOutcomePairs(input.before, input.after)) {
+    if (firstSave && FIXED_MODE_CHANNEL_TYPES.has(channel)) {
+      if (modeRank(after) > modeRank('manual')) {
+        lines.push({ channel, owner, now: 'cluster_default', after })
+      }
+      continue
+    }
+    if (modeRank(after) > modeRank(before)) lines.push({ channel, owner, now: before, after })
+  }
+  return lines
+}
+
+/**
+ * What a card save lowers, for the two sentences of its success notice
+ * (§6.9, step 10): `toManual` when some chat type and owner falls from above
+ * Manual to Manual, `leftAllowAll` when some Telegram, Slack or Teams owner
+ * falls from Allow all. A first save (`before` undefined) is measured from
+ * `{}`, the code defaults, as the dialog measures Desktop and email: the
+ * cluster default it replaces cannot be read.
+ */
+export function cardLowerings(input: {
+  before: Record<string, unknown> | undefined
+  after: Record<string, unknown>
+}): { toManual: boolean; leftAllowAll: boolean } {
+  let toManual = false
+  let leftAllowAll = false
+  for (const { channel, before, after } of cardOutcomePairs(input.before, input.after)) {
+    if (before !== 'manual' && after === 'manual') toManual = true
+    if (FIXED_MODE_CHANNEL_TYPES.has(channel) && before === 'allow_all' && after !== 'allow_all') {
+      leftAllowAll = true
+    }
+  }
+  return { toManual, leftAllowAll }
+}
+
+/** A line's identity: its chat type, owner, mode before and mode after. */
+function cardLineKey(line: CardLooseningLine): string {
+  return JSON.stringify([line.channel, line.owner, line.now, line.after])
+}
+
+/**
+ * Whether every line at the write is among the lines the admin confirmed (the
+ * card's step 6). A confirmed line that is gone by the write does not count
+ * against it.
+ */
+export function cardLinesConfirmed(
+  confirmed: readonly CardLooseningLine[],
+  atWrite: readonly CardLooseningLine[]
+): boolean {
+  const keys = new Set(confirmed.map(cardLineKey))
+  return atWrite.every(line => keys.has(cardLineKey(line)))
 }
