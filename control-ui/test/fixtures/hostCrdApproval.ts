@@ -62,6 +62,36 @@ export function pruneApprovalBlock(
   }) as Record<string, unknown>
 }
 
+function undeclaredNodePaths(value: unknown, node: SchemaNode | undefined, path: string): string[] {
+  if (!node?.properties || !isRecord(value)) return []
+  const paths: string[] = []
+  for (const [key, child] of Object.entries(value)) {
+    const childNode = node.properties[key]
+    if (childNode) paths.push(...undeclaredNodePaths(child, childNode, `${path}.${key}`))
+    else paths.push(`${path}.${key}`)
+  }
+  return paths
+}
+
+/**
+ * Full `spec.approval.…` paths of the topmost keys the schema does not declare,
+ * as the apiserver's strict field validation names them: an undeclared object
+ * is named at its own path, not at its leaves, and `tools` keys are never
+ * reported (`tools` declares no properties). Sorted byte-wise, the order of the
+ * reply captured in
+ * control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json.
+ */
+export function undeclaredApprovalPaths(
+  block: Record<string, unknown>,
+  schema: HostCrdApprovalSchema
+): string[] {
+  return undeclaredNodePaths(
+    block,
+    { properties: schema.approvalProperties as Record<string, SchemaNode> },
+    'spec.approval'
+  ).sort()
+}
+
 /** Fills `allowModeChange` on channel blocks that are present; never creates a channel block. */
 export function defaultApprovalBlock(
   block: Record<string, unknown>,

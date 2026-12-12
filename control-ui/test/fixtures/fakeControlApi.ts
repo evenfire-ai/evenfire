@@ -20,13 +20,24 @@
  *     `versionRule`, one whose `spec.approval` differs from the stored block
  *     (key order ignored) answers
  *     `409 { error: 'conflict', reason: 'approval_requires_version' }`;
+ *   - a PUT whose `spec.approval` differs from the stored block is sent with
+ *     strict field validation (resourceService.ts): when the block holds a field
+ *     the chosen Host CRD does not declare (./hostCrdApproval
+ *     `undeclaredApprovalPaths`), it answers
+ *     `422 { error: 'approval_field_unsupported', fields, errors }`
+ *     (hostFieldValidation.ts `hostSchemaFieldsRejectedBody`) and stores
+ *     nothing. The version rule's refusal comes first; between this 422 and a
+ *     stale version's 409, the order is the apiserver's, as captured in
+ *     control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json
+ *     (`ordering.first`). With `ignoresStrictFieldValidation`, the field is
+ *     pruned instead, as an apiserver that ignores the option would;
  *   - every accepted write moves the version, even with an unchanged spec,
  *     because control-api writes a fresh administrative-intent annotation;
  *   - an accepted write whose stored spec is unchanged moves the version a
  *     second time, after the answer is taken: the answer carries a version the
  *     store has already left (control-api's post-write generation patch, below);
- *   - `spec.approval` is pruned and defaulted by the chosen Host CRD, as the
- *     apiserver does (./hostCrdApproval);
+ *   - an accepted `spec.approval` is pruned and defaulted by the chosen Host
+ *     CRD, as the apiserver does (./hostCrdApproval);
  *   - the 200 body gains `warnings` when `spec.model` newly assigns a model
  *     listed in `staleModels`: one the stored spec does not reference in
  *     `spec.model`, `spec.allowedModels` or `spec.llmPolicy.fallbacks`
@@ -52,7 +63,8 @@
  * Not modelled: the model allowlist (every model is accepted), warnings for
  * fallbacks and `allowedModels` entries, other Host validation, the
  * CommunicationChannel read behind the capping check (the two options stand
- * for it), and pruning on read. The apiserver also prunes a stored block on read when the CRD lacks a
+ * for it), strict field validation of `spec` keys outside `spec.approval`, and
+ * pruning on read. The apiserver also prunes a stored block on read when the CRD lacks a
  * field; the fake serves a seed as given, so a seed written under a newer CRD
  * stands for a CRD that changed between the read and the write.
  *
@@ -68,12 +80,16 @@
  * takes no npm package imports: Node builtins and ./hostCrdApproval only.
  */
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   type HostCrdApprovalVersion,
   defaultApprovalBlock,
   loadHostCrdApprovalSchema,
   pruneApprovalBlock,
+  undeclaredApprovalPaths,
 } from './hostCrdApproval'
 
 export type HostObject = {
@@ -175,6 +191,12 @@ export type FakeControlApiOptions = {
    * approval change warns that the channels were not checked.
    */
   failedChannelLists?: string[]
+  /**
+   * An apiserver that ignores strict field validation: an approval change that
+   * holds a field the CRD lacks is stored with that field pruned, instead of
+   * answering 422. Default false.
+   */
+  ignoresStrictFieldValidation?: boolean
 }
 
 /** control-api's warning for a newly assigned stale model (staleModelWarning.ts). */
@@ -376,6 +398,41 @@ function conflict(reason: 'resource_changed' | 'approval_requires_version'): Ans
 function invalid(field: string, message: string): Answer {
   return { status: 422, body: { errors: [{ field, message }] } }
 }
+
+/**
+ * control-api's 422 for an approval change strict field validation refused
+ * (hostFieldValidation.ts `hostSchemaFieldsRejectedBody`), for paths that are
+ * all under `spec.approval`. Pinned to it by
+ * control-api/test/routes.hostPut.fakeContract.test.ts.
+ */
+function approvalFieldUnsupported(paths: string[]): Answer {
+  return {
+    status: 422,
+    body: {
+      error: 'approval_field_unsupported',
+      fields: paths,
+      errors: paths.map(field => ({
+        field,
+        message: `${field} is not in this cluster's Host schema`,
+      })),
+    },
+  }
+}
+
+// Whether the apiserver checks strict field validation before a write's
+// version precondition, as control-api's capture of it records.
+const STRICT_CHECK_FIRST =
+  (
+    JSON.parse(
+      readFileSync(
+        resolve(
+          dirname(fileURLToPath(import.meta.url)),
+          '../../../control-api/test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json'
+        ),
+        'utf8'
+      )
+    ) as { ordering: { first: 'strict' | 'version' } }
+  ).ordering.first === 'strict'
 
 /** clerumErrorHandler's 4xx body for getResource's K8sNotFoundError. */
 function hostNotFound(name: string): Answer {
@@ -622,11 +679,21 @@ export function createFakeControlApi(options: FakeControlApiOptions): FakeContro
         ? approvalCappingWarnings(body.spec, current.spec, listFails)
         : []
     const version = sentVersion(body)
-    if (version !== undefined) {
-      if (version !== current.metadata.resourceVersion) return conflict('resource_changed')
-    } else if (options.versionRule && !sameJson(body.spec.approval, current.spec.approval)) {
+    const approvalChanged = !sameJson(body.spec.approval, current.spec.approval)
+    // control-api's own version rule, before the write reaches the apiserver.
+    if (version === undefined && options.versionRule && approvalChanged) {
       return conflict('approval_requires_version')
     }
+    // Sent with strict field validation: the apiserver refuses a field the CRD lacks.
+    const undeclared =
+      approvalChanged && !options.ignoresStrictFieldValidation && isRecord(body.spec.approval)
+        ? undeclaredApprovalPaths(body.spec.approval, schema)
+        : []
+    if (STRICT_CHECK_FIRST && undeclared.length > 0) return approvalFieldUnsupported(undeclared)
+    if (version !== undefined && version !== current.metadata.resourceVersion) {
+      return conflict('resource_changed')
+    }
+    if (undeclared.length > 0) return approvalFieldUnsupported(undeclared)
     const warnings: Array<StaleModelWarning | ApprovalCappingWarning> = [
       ...staleModelWarnings(body.spec, current.spec, options.staleModels ?? []),
       ...cappingWarnings,

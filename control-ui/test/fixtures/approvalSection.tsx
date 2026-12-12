@@ -62,6 +62,7 @@ export function createSectionFake(
     crd?: 'current' | 'v0.12.1'
     spec?: Record<string, unknown>
     others?: Record<string, HostObject>
+    ignoresStrictFieldValidation?: boolean
   } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
@@ -69,6 +70,7 @@ export function createSectionFake(
     hosts: { ...options.others, foo: seedHost('foo', spec) },
     crd: options.crd ?? 'current',
     versionRule: true,
+    ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake

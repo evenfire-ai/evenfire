@@ -255,8 +255,65 @@ describe('fake control-api: Host PUT', () => {
     })
   })
 
-  it('v0.12.1 crd prunes modeCeiling on write', async () => {
-    const fake = createFake({ crd: 'v0.12.1' })
+  it('v0.12.1: an approval-changing PUT that carries modeCeiling answers 422 approval_field_unsupported and stores nothing', async () => {
+    const fake = createFake({ crd: 'v0.12.1', versionRule: true })
+    const before = fake.stored('foo')
+
+    const refused = await putHost(fake, {
+      metadata: { resourceVersion: before.metadata.resourceVersion },
+      spec: {
+        ...before.spec,
+        approval: {
+          modeCeiling: 'manual',
+          channels: { teams: { allowModeChange: false } },
+          tools: { shell_exec: true },
+        },
+      },
+    })
+
+    expect(refused.status).toBe(422)
+    expect(refused.statusText).toBe('Unprocessable Entity')
+    expect(await refused.json()).toEqual({
+      error: 'approval_field_unsupported',
+      fields: ['spec.approval.channels.teams', 'spec.approval.modeCeiling'],
+      errors: [
+        {
+          field: 'spec.approval.channels.teams',
+          message: "spec.approval.channels.teams is not in this cluster's Host schema",
+        },
+        {
+          field: 'spec.approval.modeCeiling',
+          message: "spec.approval.modeCeiling is not in this cluster's Host schema",
+        },
+      ],
+    })
+    expect(fake.stored('foo')).toEqual(before)
+    expect(fake.log.map(entry => [entry.method, entry.applied, entry.response?.status])).toEqual([
+      ['PUT', false, 422],
+    ])
+  })
+
+  it('v0.12.1: a PUT that copies the stored block is stored', async () => {
+    const approval = { defaultPolicy: 'cli_only', channels: { telegram: { enabled: true } } }
+    const fake = createFake({
+      crd: 'v0.12.1',
+      versionRule: true,
+      hosts: { foo: seedHost(approval) },
+    })
+    const read = fake.stored('foo')
+
+    const response = await putHost(fake, {
+      metadata: { resourceVersion: read.metadata.resourceVersion },
+      spec: { ...read.spec, contextRef: 'ctx-b' },
+    })
+
+    expect(response.status).toBe(200)
+    expect(fake.stored('foo').spec.contextRef).toBe('ctx-b')
+    expect(fake.stored('foo').spec.approval).toEqual(approval)
+  })
+
+  it('with ignoresStrictFieldValidation, v0.12.1 prunes modeCeiling on write', async () => {
+    const fake = createFake({ crd: 'v0.12.1', ignoresStrictFieldValidation: true })
     const read = fake.stored('foo')
 
     const response = await putHost(fake, {

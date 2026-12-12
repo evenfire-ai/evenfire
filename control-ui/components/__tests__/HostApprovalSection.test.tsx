@@ -816,13 +816,15 @@ describe('HostApprovalSection — saving', () => {
     expect(sectionButton('Edit')).toBeEnabled()
   })
 
-  it('a field the cluster did not store is named with what is stored now, in the edit view', async () => {
+  it('on an apiserver that ignores strict validation, a field the cluster did not store is named with what is stored now, in the edit view', async () => {
     // As in the protocol's T5: the seed holds modeCeiling, which the v0.12.1
     // CRD lacks. The apiserver prunes on read too, so this needs the CRD to
-    // change between the save's read and its write.
+    // change between the save's read and its write. control-api sends the
+    // write with strict field validation; this apiserver ignores the option
+    // and prunes instead of refusing.
     const fake = createSectionFake(
       { modeCeiling: 'auto', tools: { json_transform: true } },
-      { crd: 'v0.12.1' }
+      { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
     )
     const { onSettled } = renderSection(fake)
     clickEdit()

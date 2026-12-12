@@ -97,13 +97,18 @@ function seedHost(name: string, spec: Record<string, unknown> = {}): HostObject 
 /** The fake control-api as control-api runs since spec §6.8, in place of `fetch`. */
 function createFake(
   approval: Record<string, unknown> | null | undefined,
-  options: { crd?: 'current' | 'v0.12.1'; spec?: Record<string, unknown> } = {}
+  options: {
+    crd?: 'current' | 'v0.12.1'
+    spec?: Record<string, unknown>
+    ignoresStrictFieldValidation?: boolean
+  } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
   const fake = createFakeControlApi({
     hosts: { foo: seedHost('foo', spec) },
     crd: options.crd ?? 'current',
     versionRule: true,
+    ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake
@@ -410,21 +415,23 @@ describe('per-tool save protocol (spec §6.4)', () => {
   })
 
   describe('prune check', () => {
-    it('T5 v0.12.1: a pruned field is reported with what is live', async () => {
+    it('T5 v0.12.1, on an apiserver that ignores strict validation: a pruned field is reported with what is live', async () => {
       // The block holds fields the v0.12.1 CRD lacks, as written under a newer
       // CRD; the fake serves seeds as given and prunes on write only. The
       // apiserver prunes on read too (Task 25c checked it on a cluster), so
       // under a v0.12.1 CRD the save's read never shows these fields: the
       // scenario needs the CRD to change between that read and the write.
-      // telegram's allowModeChange is pruned too, but its default is the value
-      // sent.
+      // control-api sends the write with strict field validation, which an
+      // apiserver that honours it refuses (422 approval_field_unsupported); this
+      // one ignores the option and prunes. telegram's allowModeChange is pruned
+      // too, but its default is the value sent.
       const fake = createFake(
         {
           modeCeiling: 'auto',
           channels: { telegram: { enabled: true, allowModeChange: true } },
           tools: { ...BASE_TOOLS },
         },
-        { crd: 'v0.12.1' }
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
       )
       const outcome = await saveTools(toolsSave())
 
@@ -442,12 +449,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       })
     })
 
-    it('T5m v0.12.1: a pruned Manual ceiling is reported, since absent is not Manual (#1828 M1)', async () => {
+    it('T5m v0.12.1, on an apiserver that ignores strict validation: a pruned Manual ceiling is reported, since absent is not Manual (#1828 M1)', async () => {
       // Absent runs Telegram, Slack and Teams at allow_all, so a dropped
       // `manual` is a real loss, not a value that reads the same.
       const fake = createFake(
         { modeCeiling: 'manual', tools: { ...BASE_TOOLS } },
-        { crd: 'v0.12.1' }
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
       )
       const outcome = await saveTools(toolsSave())
 

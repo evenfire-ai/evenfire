@@ -22,6 +22,10 @@ import { rootLogger } from '../../observability/logger.js'
 import { contextAllowlist } from '../../services/access/mcpInvocable.js'
 import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
 import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
+import {
+  HostSchemaFieldsRejectedError,
+  hostSchemaFieldsRejectedBody,
+} from '../../services/hostFieldValidation.js'
 import { stripHookRefFromHosts } from '../../services/hostGuardrailRefs.js'
 import {
   K8sConflictError,
@@ -849,6 +853,12 @@ export function createAdminResourcesRouter(
             res.status(422).json(err.issue)
             return
           }
+          // The create set spec.approval and was sent with strict field
+          // validation: the cluster's Host CRD lacks a field it carries.
+          if (err instanceof HostSchemaFieldsRejectedError) {
+            res.status(422).json(hostSchemaFieldsRejectedBody(err.paths))
+            return
+          }
           throw err
         }
         res
@@ -1122,6 +1132,12 @@ export function createAdminResourcesRouter(
           // from the stored block, compared literally, is refused.
           if (err instanceof ApprovalRequiresVersionError) {
             res.status(409).json({ error: 'conflict', reason: 'approval_requires_version' })
+            return
+          }
+          // The PUT changed spec.approval and was sent with strict field
+          // validation: the cluster's Host CRD lacks a field it carries.
+          if (err instanceof HostSchemaFieldsRejectedError) {
+            res.status(422).json(hostSchemaFieldsRejectedBody(err.paths))
             return
           }
           throw err

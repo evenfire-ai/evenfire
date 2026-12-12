@@ -139,6 +139,7 @@ function createFake(
     schedule?: FakeControlApiOptions['schedule']
     activeFixedModeChannels?: string[]
     failedChannelLists?: string[]
+    ignoresStrictFieldValidation?: boolean
   } = {}
 ): FakeControlApi {
   const spec = { ...options.spec, ...(approval === undefined ? {} : { approval }) }
@@ -149,6 +150,7 @@ function createFake(
     schedule: options.schedule,
     activeFixedModeChannels: options.activeFixedModeChannels,
     failedChannelLists: options.failedChannelLists,
+    ignoresStrictFieldValidation: options.ignoresStrictFieldValidation,
   })
   vi.stubGlobal('fetch', fake.fetch)
   return fake
@@ -675,15 +677,18 @@ describe('Set to Manual now (spec §6.3)', () => {
   })
 
   describe('prune check (R5)', () => {
-    it('T5 a pruned modeCeiling is not stored', async () => {
+    it('T5 on an apiserver that ignores strict validation: a pruned modeCeiling is not stored', async () => {
       // The block was written under a newer CRD; the fake serves seeds as
       // given, and the v0.12.1 CRD prunes modeCeiling on write. The apiserver
       // prunes on read too (Task 25c checked it on a cluster), so under a
       // v0.12.1 CRD the switch's read never shows modeCeiling: the scenario
-      // needs the CRD to change between the read and the write.
+      // needs the CRD to change between the read and the write. control-api
+      // sends the write with strict field validation, which an apiserver that
+      // honours it refuses (422 approval_field_unsupported); this one ignores
+      // the option and prunes.
       const fake = createFake(
         { modeCeiling: 'auto', tools: { system_info: true } },
-        { crd: 'v0.12.1' }
+        { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
       )
       const outcome = await setManualNow('foo')
 

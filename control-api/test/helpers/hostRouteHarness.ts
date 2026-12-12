@@ -41,9 +41,19 @@
  *   `managedFields`;
  * - `patchNamespacedCustomObject` is a JSON merge patch (RFC 7386), the strategy
  *   of `reconcileAdministrativeIntentGeneration`;
- * - on every create, replace and patch, a Host's `spec.approval` is pruned and
+ * - on every create, replace and patch it accepts, a Host's `spec.approval` is pruned and
  *   defaulted with the Host CRD fixture (control-ui/test/fixtures/hostCrdApproval.ts),
  *   the same model the fake control-api uses. Seeds are stored as given;
+ * - a Host create or replace sent with `fieldValidation: 'Strict'` that holds a
+ *   field the CRD does not declare is refused with the 400 Task 1 captured
+ *   (test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json,
+ *   `strictFieldValidationRejection`), and nothing is stored. The undeclared
+ *   fields are the fixture's `undeclaredApprovalPaths` and the top-level `spec`
+ *   keys the current charts/clerum-crds/crds/host.yaml does not declare (both
+ *   CRDs declare the same ones). The strict check comes before or after the
+ *   stored-state checks (not found, already exists, the version and uid
+ *   preconditions) as the capture's `ordering.first` says. Without the option
+ *   such a field is pruned, as above;
  * - errors are `@kubernetes/client-node` `ApiException`s carrying a metav1
  *   Status body, as the real client throws them. `failNextRead` makes the next
  *   object read throw a given error instead, for a failure the routes do not
@@ -51,7 +61,9 @@
  *   body is recorded, for an apiserver refusal this model has no rule for
  *   (an RBAC 403, for example). `failLists` makes every list of one plural
  *   throw a given error until it is called again without one;
- * - `listCalls` records every list, a failed one included.
+ * - `listCalls` records every list, a failed one included; `createBodies` and
+ *   `replaceBodies` record every create and replace body with its
+ *   `fieldValidation`, a refused one included.
  * There is no delete.
  *
  * `seedConfirmedTelegramChannel` stores an active Telegram channel for a Host
@@ -61,12 +73,15 @@ import { type MockInstance, vi } from 'vitest'
 import express, { type Express, type NextFunction, type Request, type Response } from 'express'
 import { ApiException } from '@kubernetes/client-node'
 import { EventEmitter } from 'node:events'
+import { readFileSync } from 'node:fs'
 import request from 'supertest'
+import { parse } from 'yaml'
 import {
   type HostCrdApprovalVersion,
   defaultApprovalBlock,
   loadHostCrdApprovalSchema,
   pruneApprovalBlock,
+  undeclaredApprovalPaths,
 } from '../../../control-ui/test/fixtures/hostCrdApproval'
 import { config } from '../../src/config.js'
 import { pool } from '../../src/db.js'
@@ -117,12 +132,16 @@ export type HarnessAllowedModel = {
   stale: boolean
 }
 
-/** A body the routes sent to the apiserver. */
+/**
+ * A body the routes sent to the apiserver. `fieldValidation` is present exactly
+ * when the call carried that key, so a key sent as `undefined` shows.
+ */
 export type HarnessWrite = {
   plural: string
   namespace: string
   name: string
   body: HarnessObject
+  fieldValidation?: string
 }
 
 export type PersistHostIntentInput = {
@@ -174,6 +193,8 @@ export interface HostRouteHarness {
     listSecrets(): Promise<unknown[]>
     getSecret(name: string): Promise<never>
   }
+  /** Every create body, in order, including refused ones. */
+  createBodies: HarnessWrite[]
   /** Every replace body, in order, including refused ones. */
   replaceBodies: HarnessWrite[]
   /** Every merge-patch body, in order, including refused ones. */
@@ -285,9 +306,58 @@ export function kubernetesStatus(
   )
 }
 
+// The apiserver's strict field validation refusals, captured on a v0.12.1 Host CRD.
+const STRICT_CAPTURE = JSON.parse(
+  readFileSync(
+    new URL('../fixtures/wire/host-strict-field-validation.v0.12.1.wire.json', import.meta.url),
+    'utf8'
+  )
+) as { ordering: { first: 'strict' | 'version' } }
+
+type CrdDocument = {
+  spec: {
+    versions: Array<{
+      schema: { openAPIV3Schema: { properties: { spec: { properties: Record<string, unknown> } } } }
+    }>
+  }
+}
+const HOST_CRD = parse(
+  readFileSync(new URL('../../../charts/clerum-crds/crds/host.yaml', import.meta.url), 'utf8')
+) as CrdDocument
+/** The top-level `spec` keys the current Host CRD declares; v0.12.1 declares the same. */
+const DECLARED_HOST_SPEC_KEYS: ReadonlySet<string> = new Set(
+  Object.keys(HOST_CRD.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties)
+)
+
+/**
+ * The apiserver's refusal of a Host write sent with `fieldValidation: 'Strict'`
+ * that holds fields its CRD does not declare, as `@kubernetes/client-node`
+ * throws it: built like Task 1's capture, with code 400 and the Status as a
+ * JSON string body (the client declares no 400 for these calls, so it keeps the
+ * raw text). The message names each path once, sorted byte-wise.
+ */
+export function strictFieldValidationRejection(paths: readonly string[]): ApiException<unknown> {
+  const fields = [...paths]
+    .sort()
+    .map(path => `unknown field "${path}"`)
+    .join(', ')
+  const message = `Host in version "${CLERUM_VERSION}" cannot be handled as a Host: strict decoding error: ${fields}`
+  const body = `${JSON.stringify({
+    kind: 'Status',
+    apiVersion: 'v1',
+    metadata: {},
+    status: 'Failure',
+    message,
+    reason: 'BadRequest',
+    code: 400,
+  })}\n`
+  return new ApiException(400, 'Unknown API Status Code!', body, {})
+}
+
 function createApiserver(crd: HostCrdApprovalVersion) {
   const schema = loadHostCrdApprovalSchema(crd)
   const objects = new Map<string, HarnessObject>()
+  const createBodies: HarnessWrite[] = []
   const replaceBodies: HarnessWrite[] = []
   const patchBodies: HarnessWrite[] = []
   const listCalls: Array<{ plural: string; namespace: string }> = []
@@ -307,6 +377,25 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       'Conflict',
       `Operation cannot be fulfilled on ${plural}.${CLERUM_GROUP} "${name}": ${why}`
     )
+
+  const strictFirst = STRICT_CAPTURE.ordering.first === 'strict'
+
+  /**
+   * Strict field validation of a Host write: throws the captured refusal when
+   * the write was sent with `Strict` and holds a field the CRD does not declare.
+   */
+  function rejectUndeclared(plural: string, object: HarnessObject, fieldValidation?: string): void {
+    if (plural !== 'hosts' || fieldValidation !== 'Strict' || !isRecord(object.spec)) return
+    const paths = [
+      ...(isRecord(object.spec.approval)
+        ? undeclaredApprovalPaths(object.spec.approval, schema)
+        : []),
+      ...Object.keys(object.spec)
+        .filter(key => !DECLARED_HOST_SPEC_KEYS.has(key))
+        .map(key => `spec.${key}`),
+    ]
+    if (paths.length > 0) throw strictFieldValidationRejection(paths)
+  }
 
   /** The apiserver's decode of a Host write: `spec.approval` pruned and defaulted. */
   function admit(plural: string, object: HarnessObject): HarnessObject {
@@ -351,6 +440,19 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   }
 
   type Target = { namespace: string; plural: string; name: string }
+  type WriteOptions = { body: HarnessObject; fieldValidation?: string }
+
+  function sentWrite(params: Target & WriteOptions): HarnessWrite {
+    return {
+      plural: params.plural,
+      namespace: params.namespace,
+      name: params.name,
+      body: copy(params.body),
+      ...(Object.hasOwn(params, 'fieldValidation')
+        ? { fieldValidation: params.fieldValidation }
+        : {}),
+    }
+  }
 
   const customApi = {
     async getNamespacedCustomObject({ namespace, plural, name }: Target) {
@@ -375,12 +477,11 @@ function createApiserver(crd: HostCrdApprovalVersion) {
           .map(([, object]) => copy(object)),
       }
     },
-    async createNamespacedCustomObject({
-      namespace,
-      plural,
-      body,
-    }: Omit<Target, 'name'> & { body: HarnessObject }) {
+    async createNamespacedCustomObject(params: Omit<Target, 'name'> & WriteOptions) {
+      const { namespace, plural, body, fieldValidation } = params
       const name = body.metadata.name
+      createBodies.push(sentWrite({ ...params, name }))
+      if (strictFirst) rejectUndeclared(plural, body, fieldValidation)
       if (objects.has(keyOf(namespace, plural, name))) {
         throw kubernetesStatus(
           409,
@@ -388,6 +489,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
           `${plural}.${CLERUM_GROUP} "${name}" already exists`
         )
       }
+      if (!strictFirst) rejectUndeclared(plural, body, fieldValidation)
       const { status: _ignored, ...admitted } = admit(plural, copy(body))
       const created = copy({
         ...admitted,
@@ -403,18 +505,15 @@ function createApiserver(crd: HostCrdApprovalVersion) {
       objects.set(keyOf(namespace, plural, name), created)
       return copy(created)
     },
-    async replaceNamespacedCustomObject({
-      namespace,
-      plural,
-      name,
-      body,
-    }: Target & { body: HarnessObject }) {
-      replaceBodies.push({ plural, namespace, name, body: copy(body) })
+    async replaceNamespacedCustomObject(params: Target & WriteOptions) {
+      const { namespace, plural, name, body, fieldValidation } = params
+      replaceBodies.push(sentWrite(params))
       if (replaceFailure) {
         const failure = replaceFailure
         replaceFailure = undefined
         throw failure
       }
+      if (strictFirst) rejectUndeclared(plural, body, fieldValidation)
       const current = requireCurrent(namespace, plural, name)
       const precondition = body.metadata?.resourceVersion
       if (!precondition) {
@@ -438,6 +537,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
           `Precondition failed: UID in precondition: ${body.metadata.uid}, UID in object meta: ${current.metadata.uid}`
         )
       }
+      if (!strictFirst) rejectUndeclared(plural, body, fieldValidation)
       return update(namespace, plural, current, admit(plural, copy(body)))
     },
     async patchNamespacedCustomObject({
@@ -495,6 +595,7 @@ function createApiserver(crd: HostCrdApprovalVersion) {
   return {
     customApi,
     store,
+    createBodies,
     replaceBodies,
     patchBodies,
     listCalls,
@@ -610,6 +711,7 @@ export function buildHostRouteHarness(options: HostRouteHarnessOptions = {}): Ho
     app,
     store: apiserver.store,
     gateway,
+    createBodies: apiserver.createBodies,
     replaceBodies: apiserver.replaceBodies,
     patchBodies: apiserver.patchBodies,
     adminOperations,

@@ -73,9 +73,11 @@
  * - E24 (a reload while the switch runs) and E25 (two browser tabs).
  * - Ruling 52: every seeded block goes through the run's CRD, and the CRD
  *   never changes in a run, so no per-tool PUT stores less than it sends;
- *   the per-tool prune check (§6.4 step 9) never fires here. The switch's
- *   does (§6.3 step 5): under the v0.12.1 CRD it writes a `modeCeiling` the
- *   CRD prunes, and an absent ceiling is not Manual, so it fails not stored.
+ *   the per-tool prune check (§6.4 step 9) never fires here. Under the
+ *   v0.12.1 CRD the switch writes a `modeCeiling` the CRD lacks: control-api
+ *   sends it with strict field validation and answers 422
+ *   `approval_field_unsupported` (§6.9), nothing is stored, and the switch
+ *   fails with the 422's fields.
  *
  * The agents are `alpha` and `beta`, names no other test file uses: the
  * Host-changed notice also crosses threads on its BroadcastChannel.
@@ -1387,9 +1389,9 @@ function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
  * can know: one whose answer it never received (hung, dropped or timed out),
  * or a 5xx. Read from the fake's log, not from the outcome. This suite's PUT
  * answers that are 2xx always hold a Host, so a 2xx answer never leaves the
- * ceiling in doubt: it shows what was stored. Under the v0.12.1 CRD that can
- * be less than the switch sent (see "What is out of the model"); then
- * `switchSettledNotManual` says the run ended on a Host that is not Manual.
+ * ceiling in doubt: it shows what was stored. Under the v0.12.1 CRD the
+ * switch's PUT answers 422 and stores nothing (see "What is out of the
+ * model").
  */
 function switchMayHaveSaved(w: World, record: SwitchRecord): boolean {
   return w.fake.log.some(entry => {
@@ -1993,9 +1995,10 @@ function checkS4(w: World): void {
     const before = ceilingKeyOf(event.before)
     const after = ceilingKeyOf(event.after)
     if (event.owner?.kind === 'switch') {
-      // Under v0.12.1 the CRD prunes the modeCeiling the switch sends (step 5).
-      const pruned = w.crd === 'v0.12.1' && blockOf(event.after)?.modeCeiling === undefined
-      if (!manualEverywhere(event.after) && !pruned) {
+      // Under v0.12.1 the CRD lacks the modeCeiling the switch sends: its PUT
+      // is refused (422), and the stored Host keeps no ceiling.
+      const unstorable = w.crd === 'v0.12.1' && blockOf(event.after)?.modeCeiling === undefined
+      if (!manualEverywhere(event.after) && !unstorable) {
         flag(w, 'S4', `switch PUT #${event.entry?.seq} stored ${after}`)
       }
       continue
@@ -2156,8 +2159,8 @@ function checkL3(w: World): void {
     const { conflicts, held } = l3Run(w, record)
     if (!held) continue
     // L3 promises a save where one can be stored: not on an agent with no
-    // approval block (the switch writes none), nor under a CRD that prunes
-    // the ceiling it writes.
+    // approval block (the switch writes none), nor under a CRD that lacks the
+    // ceiling it writes (its PUT answers 422, so l3Run holds no such run).
     if (
       outcome.kind === 'failed' &&
       (outcome.noApprovalBlock || switchSettledNotManual(w, record))

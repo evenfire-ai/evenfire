@@ -17,7 +17,11 @@
  * Both sides start from one object: it is seeded in the in-memory apiserver,
  * read through the real GET, and that answer seeds the fake.
  *
- * The script runs once per Host CRD version. On the current CRD it also records
+ * The script runs once per Host CRD version, and so does a second one on strict
+ * field validation: a Host write that changes `spec.approval` is sent with
+ * `fieldValidation: 'Strict'`, so on the v0.12.1 CRD a field that CRD lacks is
+ * refused with `422 approval_field_unsupported` instead of pruned. On the
+ * current CRD the first script also records
  * the bodies Control UI tests consume, in test/fixtures/wire/: with
  * UPDATE_WIRE_GOLDENS=1 it writes them; otherwise it asserts they are unchanged.
  * Two of them are not script steps, and both are recorded with
@@ -150,7 +154,8 @@ const SCRIPT: Step[] = [
     }),
   },
   {
-    // Versioned: a version-less write could not change spec.approval.
+    // Versioned: a version-less write could not change spec.approval. Every
+    // field it sets is one both CRDs declare, so both store it.
     label: VERSIONED_APPROVAL_CHANGE,
     method: 'PUT',
     path: HOST_PATH,
@@ -160,7 +165,6 @@ const SCRIPT: Step[] = [
         ...specOf(a, NO_APPROVAL_CHANGE),
         approval: {
           defaultPolicy: 'cli_only',
-          modeCeiling: 'manual',
           channels: { telegram: { enabled: true } },
           tools: { shell_exec: false },
         },
@@ -168,7 +172,8 @@ const SCRIPT: Step[] = [
     }),
   },
   {
-    // v0.12.1 prunes modeCeiling, so there this write leaves the spec unchanged.
+    // v0.12.1 lacks modeCeiling: there strict field validation refuses this
+    // write with 422 approval_field_unsupported, and nothing is stored.
     label: CURRENT_CRD_ONLY_CHANGE,
     method: 'PUT',
     path: HOST_PATH,
@@ -609,7 +614,7 @@ const RBAC_FORBIDDEN_MESSAGE =
   'hosts.clerum.io "foo" is forbidden: User "system:serviceaccount:control-plane:control-api" cannot update resource "hosts" in API group "clerum.io" in the namespace "mcp-host"'
 
 // Accepted PUTs whose stored spec changes (a new generation) or stays the same,
-// per Host CRD: v0.12.1 prunes the only change CURRENT_CRD_ONLY_CHANGE makes.
+// per Host CRD: v0.12.1 refuses CURRENT_CRD_ONLY_CHANGE, so it is in neither.
 const SPEC_CHANGING_PUTS = {
   current: [
     NO_APPROVAL_CHANGE,
@@ -629,8 +634,81 @@ const SPEC_CHANGING_PUTS = {
 }
 const SPEC_UNCHANGED_PUTS = {
   current: [UNCHANGED_FIRST, UNCHANGED_SECOND],
-  'v0.12.1': [CURRENT_CRD_ONLY_CHANGE, UNCHANGED_FIRST, UNCHANGED_SECOND],
+  'v0.12.1': [UNCHANGED_FIRST, UNCHANGED_SECOND],
 }
+
+// control-api's 422 for a write strict field validation refused over one field
+// under spec.approval (hostFieldValidation.ts hostSchemaFieldsRejectedBody).
+const MODE_CEILING_UNSUPPORTED = {
+  error: 'approval_field_unsupported',
+  fields: ['spec.approval.modeCeiling'],
+  errors: [
+    {
+      field: 'spec.approval.modeCeiling',
+      message: "spec.approval.modeCeiling is not in this cluster's Host schema",
+    },
+  ],
+}
+
+// The apiserver's strict field validation refusals, captured on a v0.12.1 Host CRD.
+const STRICT_CAPTURE = JSON.parse(
+  readFileSync(new URL('host-strict-field-validation.v0.12.1.wire.json', WIRE_DIR), 'utf8')
+) as {
+  rejections: Array<{ case: string; named: string[] }>
+  ordering: { first: 'strict' | 'version' }
+}
+const capturedNamed = (name: string): string[] => {
+  const entry = STRICT_CAPTURE.rejections.find(rejection => rejection.case === name)
+  if (!entry) throw new Error(`no captured rejection "${name}"`)
+  return entry.named
+}
+
+// The strict script: each Host CRD stores what it declares and refuses the
+// rest, and a stale write that also carries an undeclared field meets the
+// apiserver's checks in the order Task 1 captured.
+const STRICT_READ = 'strict: read'
+const STRICT_TWO_FIELDS = "strict: versioned PUT adding Teams' switch and a ceiling"
+const STRICT_RE_READ = 'strict: re-read'
+const STRICT_COPIED = 'strict: versioned PUT copying the block, contextRef changed'
+const STRICT_STALE = "strict: PUT with the first read's stale version and a ceiling"
+
+const STRICT_SCRIPT: Step[] = [
+  { label: STRICT_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: STRICT_TWO_FIELDS,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => {
+      const approval = specOf(a, STRICT_READ).approval as Record<string, unknown>
+      return withApproval(a, STRICT_READ, {
+        modeCeiling: 'auto',
+        channels: {
+          ...(approval.channels as Record<string, unknown>),
+          teams: { allowModeChange: false },
+        },
+      })
+    },
+  },
+  { label: STRICT_RE_READ, method: 'GET', path: HOST_PATH },
+  {
+    label: STRICT_COPIED,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      metadata: { resourceVersion: versionOf(a, STRICT_RE_READ) },
+      spec: { ...specOf(a, STRICT_RE_READ), contextRef: 'ctx-strict' },
+    }),
+  },
+  {
+    label: STRICT_STALE,
+    method: 'PUT',
+    path: HOST_PATH,
+    body: a => ({
+      ...withApproval(a, STRICT_RE_READ, { modeCeiling: 'manual' }),
+      metadata: { resourceVersion: versionOf(a, STRICT_READ) },
+    }),
+  },
+]
 
 describe.each(['current', 'v0.12.1'] as const)(
   'fake control-api against the real Host routes (%s Host CRD)',
@@ -739,6 +817,20 @@ describe.each(['current', 'v0.12.1'] as const)(
       }
       expect(intentOf(UNCHANGED_FIRST)).not.toBe(intentOf(UNCHANGED_SECOND))
     })
+
+    // Registered for the v0.12.1 CRD only, so no run reports a skipped test.
+    if (crd === 'v0.12.1') {
+      it('real routes: on the v0.12.1 CRD, an approval change the CRD cannot store answers approval_field_unsupported and stores nothing', () => {
+        const observation = observed(CURRENT_CRD_ONLY_CHANGE)
+        expect(observation.status).toBe(422)
+        expect(observation.body).toEqual(MODE_CEILING_UNSUPPORTED)
+        expect(observation.storedMoved).toBe(false)
+        // The replace was sent, with Strict, and refused.
+        expect(
+          effects.get(CURRENT_CRD_ONLY_CHANGE)?.replaces.map(write => write.fieldValidation)
+        ).toEqual(['Strict'])
+      })
+    }
 
     // Registered for the current CRD only, so no run reports a skipped test.
     if (crd !== 'current') return
@@ -940,3 +1032,81 @@ describe('fake control-api against the real Host routes on capping approval chan
     })
   })
 })
+
+describe.each(['current', 'v0.12.1'] as const)(
+  'fake control-api against the real Host routes on strict field validation (%s Host CRD)',
+  crd => {
+    const effects = new Map<string, StepEffects>()
+    let real: Observation[] = []
+    let faked: Observation[] = []
+    const observed = (label: string): Observation => {
+      const observation = real.find(candidate => candidate.label === label)
+      if (!observation) throw new Error(`no real observation for "${label}"`)
+      return observation
+    }
+
+    beforeAll(async () => {
+      const harness = buildHostRouteHarness({ crd, allowedModels: ALLOWED_MODELS })
+      try {
+        harness.store.seed('hosts', SEED)
+        const seedRead = await request(harness.app)
+          .get(HOST_PATH)
+          .set('x-correlation-id', CORRELATION_ID)
+        expect(seedRead.status).toBe(200)
+        const fake = createFakeControlApi({
+          hosts: { foo: seedRead.body as HostObject },
+          crd,
+          versionRule: true,
+        })
+        real = await runScript(realSide(harness, effects), STRICT_SCRIPT)
+        faked = await runScript(fakeSide(fake), STRICT_SCRIPT)
+      } finally {
+        harness.dispose()
+      }
+    })
+
+    it('answers and stores as the real routes at every step of the strict script', () => {
+      expect(faked.map(observation => observation.label)).toEqual(
+        STRICT_SCRIPT.map(step => step.label)
+      )
+      for (const [index, observation] of real.entries()) {
+        expect.soft(comparable(faked[index]), observation.label).toEqual(comparable(observation))
+      }
+    })
+
+    it('real routes: each CRD stores what it declares, and refuses the rest in the captured order', () => {
+      const sentWith = (label: string) =>
+        effects.get(label)?.replaces.map(write => write.fieldValidation)
+      const twoFields = observed(STRICT_TWO_FIELDS)
+      const stale = observed(STRICT_STALE)
+      if (crd === 'current') {
+        expect(twoFields.status).toBe(200)
+        expect(twoFields.storedMoved).toBe(true)
+        expect(stale).toMatchObject({
+          status: 409,
+          body: { error: 'conflict', reason: 'resource_changed' },
+        })
+      } else {
+        expect(twoFields.status).toBe(422)
+        expect(twoFields.body).toMatchObject({
+          error: 'approval_field_unsupported',
+          fields: capturedNamed('replaceTwoApprovalPaths'),
+        })
+        expect(twoFields.storedMoved).toBe(false)
+        expect(stale).toMatchObject(
+          STRICT_CAPTURE.ordering.first === 'strict'
+            ? { status: 422, body: MODE_CEILING_UNSUPPORTED }
+            : { status: 409, body: { error: 'conflict', reason: 'resource_changed' } }
+        )
+      }
+      expect(stale.storedMoved).toBe(false)
+      expect(sentWith(STRICT_TWO_FIELDS)).toEqual(['Strict'])
+      expect(sentWith(STRICT_STALE)).toEqual(['Strict'])
+      // A write that copies the stored block is sent without the option, and stored.
+      expect(observed(STRICT_COPIED).status).toBe(200)
+      expect(observed(STRICT_COPIED).storedMoved).toBe(true)
+      expect(effects.get(STRICT_COPIED)?.replaces).toHaveLength(1)
+      expect(effects.get(STRICT_COPIED)?.replaces[0]).not.toHaveProperty('fieldValidation')
+    })
+  }
+)

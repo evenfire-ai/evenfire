@@ -1,0 +1,98 @@
+/**
+ * Strict field validation for Host writes (spec 2026-11-24-control-ui-approval-settings
+ * §6.9, B0 D1s): control-api sends `fieldValidation: 'Strict'` on a Host write
+ * that changes `spec.approval`, so an apiserver whose Host CRD does not declare a
+ * field refuses the write instead of pruning it. These tests pin the reading of
+ * that refusal to the apiserver's reply as Task 1 captured it
+ * (test/fixtures/wire/host-strict-field-validation.v0.12.1.wire.json), and the
+ * 422 body control-api answers with.
+ */
+import { describe, expect, it } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
+import { readFileSync } from 'node:fs'
+import {
+  hostSchemaFieldsRejectedBody,
+  strictRejectionPaths,
+} from '../src/services/hostFieldValidation.js'
+
+type CapturedRejection = { case: string; named: string[]; code: number; body: string }
+
+const CAPTURE = JSON.parse(
+  readFileSync(
+    new URL('./fixtures/wire/host-strict-field-validation.v0.12.1.wire.json', import.meta.url),
+    'utf8'
+  )
+) as { rejections: CapturedRejection[] }
+
+/** A refusal as `@kubernetes/client-node` 1.4.0 throws it for a status the call does not declare. */
+function thrownAsTheClientDoes(code: number, body: unknown): ApiException<unknown> {
+  return new ApiException(code, 'Unknown API Status Code!', body, {})
+}
+
+function statusBody(code: number, reason: string, message: string): string {
+  return `${JSON.stringify({ kind: 'Status', apiVersion: 'v1', metadata: {}, status: 'Failure', message, reason, code })}\n`
+}
+
+describe('strictRejectionPaths', () => {
+  it('reads every path the captured rejections name', () => {
+    expect(CAPTURE.rejections.length).toBeGreaterThan(0)
+    for (const entry of CAPTURE.rejections) {
+      expect(
+        strictRejectionPaths(thrownAsTheClientDoes(entry.code, entry.body)),
+        entry.case
+      ).toEqual(entry.named)
+    }
+  })
+
+  it('reads no path from a 400 that names none, and nothing from another status', () => {
+    expect(
+      strictRejectionPaths(thrownAsTheClientDoes(400, statusBody(400, 'BadRequest', 'bad request')))
+    ).toEqual([])
+    expect(
+      strictRejectionPaths(
+        thrownAsTheClientDoes(
+          409,
+          statusBody(409, 'Conflict', 'the object has been modified; please apply your changes')
+        )
+      )
+    ).toBeUndefined()
+    expect(strictRejectionPaths(new Error('x'))).toBeUndefined()
+  })
+})
+
+describe('hostSchemaFieldsRejectedBody', () => {
+  it('answers approval_field_unsupported with the paths under spec.approval, and every path in errors', () => {
+    expect(hostSchemaFieldsRejectedBody(['spec.approval.modeCeiling', 'spec.notDeclared'])).toEqual(
+      {
+        error: 'approval_field_unsupported',
+        fields: ['spec.approval.modeCeiling'],
+        errors: [
+          {
+            field: 'spec.approval.modeCeiling',
+            message: "spec.approval.modeCeiling is not in this cluster's Host schema",
+          },
+          {
+            field: 'spec.notDeclared',
+            message: "spec.notDeclared is not in this cluster's Host schema",
+          },
+        ],
+      }
+    )
+  })
+
+  it('answers the ordinary 422 when no path is under spec.approval, and names spec when none was read', () => {
+    const outside = hostSchemaFieldsRejectedBody(['spec.notDeclared'])
+    expect(outside).toEqual({
+      errors: [
+        {
+          field: 'spec.notDeclared',
+          message: "spec.notDeclared is not in this cluster's Host schema",
+        },
+      ],
+    })
+    expect(outside).not.toHaveProperty('error')
+    expect(hostSchemaFieldsRejectedBody([])).toEqual({
+      errors: [{ field: 'spec', message: "spec is not in this cluster's Host schema" }],
+    })
+  })
+})
