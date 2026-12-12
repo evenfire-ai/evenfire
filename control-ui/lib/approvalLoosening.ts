@@ -362,8 +362,8 @@ function cardOutcomePairs(
  * highest mode, a switch turned on, a wider policy, a person added under
  * "Only listed people" and an unblocked channel all count, and nothing else
  * does. Removing the stored ceiling (Allow all in Telegram, Slack and Teams
- * only) raises those three from Auto and lowers Desktop: only the rises are
- * lines.
+ * only) raises those three from Auto and lowers Desktop (and email, when its
+ * switch is on): only the rises are lines.
  *
  * `before` undefined is a first save on an agent with no `spec.approval`.
  * Desktop and email are measured from `{}`, where both run at Manual. The
