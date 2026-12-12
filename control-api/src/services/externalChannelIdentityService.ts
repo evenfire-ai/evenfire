@@ -203,6 +203,7 @@ export async function resolveExternalChannelSender(
       const link = await linkIdentityAndAccountByEmail({
         key,
         userId: matchedUserId,
+        email: lookup.email,
         providerChannelId: input.providerChannelId,
         communicationChannelRef: channel.ref,
       })
@@ -567,21 +568,29 @@ class EmailLinkKeyUnlinked extends Error {
 
 /**
  * The match transaction, run after the access read passed: the matched user is
- * still active, the key has no active identity and is not blocked, then the
- * key's unmatched rows are deleted, the identity is written with
- * `origin = 'email'` and, in the same transaction, the projected account row of
- * the receiving channel. `held` names the user of an active identity the
- * transaction found, or the other user whose identity won the insert (no row is
- * written for it here); `refused` means no identity and no account row were
- * created: the user is no longer active, an unlink blocked the key, or no
- * active identity could be read after the insert. In that last case the delete
- * of the unmatched rows still commits. When this call created the identity and
- * the key then shows an unlink that the blocked-key check did not see,
- * everything rolls back, that delete included.
+ * still active and still has the email the sender was matched by (`email`,
+ * compared as `matchActiveUserByEmail` compares it), the key has no active
+ * identity and is not blocked, then the key's unmatched rows are deleted, the
+ * identity is written with `origin = 'email'` and, in the same transaction, the
+ * projected account row of the receiving channel. `held` names the user of an
+ * active identity the transaction found, or the other user whose identity won
+ * the insert (no row is written for it here); `refused` means no identity and no
+ * account row were created: the user is no longer active or no longer has that
+ * email, an unlink blocked the key, or no active identity could be read after
+ * the insert. In that last case the delete of the unmatched rows still commits.
+ * When this call created the identity and the key then shows an unlink that the
+ * blocked-key check did not see, everything rolls back, that delete included.
+ *
+ * The user row is read `FOR SHARE`: a user whose committed email already differs
+ * is refused at once, a change still uncommitted on a user who matches is waited
+ * for and the row is compared again, and a later change waits for this
+ * transaction. The user check comes first, so a user who fails it answers
+ * `refused` even when the key has an active identity.
  */
 async function linkIdentityAndAccountByEmail(params: {
   key: SlackIdentityKey
   userId: string
+  email: string
   providerChannelId: string
   communicationChannelRef: string
 }): Promise<EmailLinkResult> {
@@ -589,8 +598,10 @@ async function linkIdentityAndAccountByEmail(params: {
   try {
     return await withTransaction(async db => {
       const user = await db.query(
-        `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
-        [userId]
+        `SELECT 1 FROM users
+          WHERE id = $1 AND lifecycle_state = 'active' AND lower(email) = lower($2)
+            FOR SHARE`,
+        [userId, params.email]
       )
       if ((user.rowCount ?? 0) === 0) return { kind: 'refused' }
       const rows = await selectIdentitiesOfKeyForUpdate(db, key)

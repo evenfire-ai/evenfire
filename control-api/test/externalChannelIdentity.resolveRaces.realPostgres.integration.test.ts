@@ -8,6 +8,7 @@ import request from 'supertest'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
+import type { Logger } from '../src/observability/logger.js'
 import { createUserApprovalRequestsRoutes } from '../src/routes/mcp-host/user-approval-requests.routes.js'
 import { disableCommunicationChannelAccounts } from '../src/services/externalChannelIdentityService.js'
 import { DirectRunAttributionBindingService } from '../src/services/tracing/directRunAttributionBindingService.js'
@@ -23,11 +24,12 @@ import './realPostgres.requirement.ts'
 
 // Concurrent Slack sender resolves on real
 // PostgreSQL, the key's unmatched rows deleted by a match and by a
-// code link, and a code link that commits while a no-match lookup waits
-// on `users.info`. Every resolve goes through the real mcp-host resolve
+// code link, a code link that commits while a no-match lookup waits
+// on `users.info`, and a user's email change that commits between the email
+// match and the link. Every resolve goes through the real mcp-host resolve
 // route (`POST /workflow-approval-mediums/resolve`) with an mcp-host control
 // token, as the test plan requires. The harness copies the resolve suite's Slack Web API
-// fake and `db.js` binding. Each concurrent request runs on its own pool
+// fake, `db.js` binding and capture of the identity service's logger. Each concurrent request runs on its own pool
 // client: the service takes them from the shared pool, and the race helper
 // checks that two distinct backends wait on the lock.
 //
@@ -37,7 +39,24 @@ import './realPostgres.requirement.ts'
 // a SHARE ROW EXCLUSIVE lock on the written table until both writers wait on
 // it (`pg_locks`), so both insert at the same moment after the release.
 
-const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+const routeTestState = vi.hoisted(() => ({
+  databasePool: null as unknown,
+  identityLogger: null as Logger | null,
+}))
+
+// The service's own child logger, kept so a test can read what it logs.
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const createChild = actual.rootLogger.child.bind(actual.rootLogger)
+  actual.rootLogger.child = ((bindings: Record<string, unknown>) => {
+    const child = createChild(bindings)
+    if (bindings.module === 'external-channel-identity') {
+      routeTestState.identityLogger = child as unknown as Logger
+    }
+    return child
+  }) as typeof actual.rootLogger.child
+  return actual
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -607,6 +626,38 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     return rows.map(row => row.matched_user_id)
   }
 
+  /** Records what the identity service logs until `restore`. */
+  function captureIdentityLogs(): { lines: unknown[][]; restore: () => void } {
+    const logger = routeTestState.identityLogger
+    if (!logger) throw new Error('the identity service created no logger')
+    const lines: unknown[][] = []
+    const spies = (['debug', 'info', 'warn', 'error'] as const).map(level =>
+      vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => {
+        lines.push([level, ...args])
+      }) as never)
+    )
+    return {
+      lines,
+      restore: () => {
+        for (const spy of spies) spy.mockRestore()
+      },
+    }
+  }
+
+  /** Waits until one backend waits on `updater`, at the link's read of the user row. */
+  async function waitForLinkAtUserRow(updater: OpenTransaction): Promise<void> {
+    await waitFor(
+      async () => (await blockedBy(updater.pid)).length === 1,
+      'the link waiting on the user row'
+    )
+    const [waiter] = await blockedBy(updater.pid)
+    const { rows } = await pool.query<{ query: string }>(
+      `SELECT query FROM pg_stat_activity WHERE pid = $1`,
+      [waiter]
+    )
+    expect(rows[0]?.query).toMatch(/FROM users\s[\s\S]*FOR SHARE/)
+  }
+
   /** I2: no active Slack row without an active identity of its key held by the row's user. */
   async function identityRowViolations(): Promise<string[]> {
     const i2 = await pool.query(
@@ -938,6 +989,147 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
     expect(await deniedSenders()).toEqual([ana])
+  })
+
+  it('an email change that commits while the link waits for the user row refuses the link, and the next message links once the email is back', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    const logs = captureIdentityLogs()
+    try {
+      const updater = await openTransaction()
+      let settled: Promise<unknown> | null = null
+      try {
+        await updater.client.query(
+          `UPDATE users SET email = 'renamed@example.test', email_set_at = now() WHERE id = $1`,
+          [ana]
+        )
+        const pending = resolve('slack-a')
+        settled = Promise.allSettled([pending])
+        await waitForLinkAtUserRow(updater)
+        expect(await identities()).toEqual([])
+        expect(await accounts()).toEqual([])
+        await updater.commit()
+        await expect(pending).resolves.toEqual(NOT_FOUND)
+      } finally {
+        await updater.rollback()
+        await settled
+      }
+
+      expect(slack.usersInfoCalls).toBe(1)
+      expect(await identities()).toEqual([])
+      expect(await accounts()).toEqual([])
+      // A 404 for a sender with no matching user would be remembered here.
+      expect(await unmatched()).toEqual([])
+      expect(logs.lines).toEqual([])
+
+      await pool.query(
+        `UPDATE users SET email = 'ana@example.test', email_set_at = now() WHERE id = $1`,
+        [ana]
+      )
+      await expect(resolve('slack-a')).resolves.toEqual(resolved(ana))
+    } finally {
+      logs.restore()
+    }
+
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect(logs.lines).toEqual([
+      [
+        'info',
+        {
+          communicationChannelRef: 'channels/slack-a',
+          userId: ana,
+          providerScopeId: WORKSPACE,
+          providerAccountId: SENDER,
+        },
+        'slack email link created',
+      ],
+    ])
+    expect(JSON.stringify(logs.lines)).not.toContain('@')
+  })
+
+  it('an email change of letter case only that commits while the link waits still links a sender whose Slack email has capitals', async () => {
+    const ana = await insertUser('Ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ANA@example.test'
+
+    const updater = await openTransaction()
+    let settled: Promise<unknown> | null = null
+    try {
+      await updater.client.query(
+        `UPDATE users SET email = 'ana@example.test', email_set_at = now() WHERE id = $1`,
+        [ana]
+      )
+      const pending = resolve('slack-a')
+      settled = Promise.allSettled([pending])
+      await waitForLinkAtUserRow(updater)
+      await updater.commit()
+      await expect(pending).resolves.toEqual(resolved(ana))
+    } finally {
+      await updater.rollback()
+      await settled
+    }
+
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect(await accounts()).toEqual([
+      {
+        user_id: ana,
+        provider_channel_id: CONV,
+        communication_channel_ref: 'channels/slack-a',
+        projected: true,
+        active: true,
+      },
+    ])
+  })
+
+  it('a matched user whose email is changed and who is then given access, both while the access read waits, is not linked', async () => {
+    const ana = await insertUser('ana@example.test')
+    await pool.query(`DELETE FROM user_agents WHERE user_id = $1`, [ana])
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+
+    holdUsersInfo()
+    const pending = resolve('slack-a')
+    const settled = Promise.allSettled([pending])
+    let holder: OpenTransaction | null = null
+    try {
+      await waitFor(() => heldUsersInfo.length === 1, 'users.info arrival')
+      holder = await openTransaction()
+      await holder.client.query(`LOCK TABLE user_agents IN ACCESS EXCLUSIVE MODE`)
+      releaseUsersInfo()
+      await waitFor(
+        async () => (await lockWaiters('user_agents')).length > 0,
+        'access read waiting on user_agents'
+      )
+      // The email changes first: the grant's foreign key locks the user row
+      // until the holder commits, and the update would wait for it.
+      await pool.query(
+        `UPDATE users SET email = 'renamed@example.test', email_set_at = now() WHERE id = $1`,
+        [ana]
+      )
+      await holder.client.query(`INSERT INTO user_agents(user_id, agent_name) VALUES ($1, $2)`, [
+        ana,
+        HOST,
+      ])
+      await holder.commit()
+      // 404, not 403: the access read saw the grant and the link refused.
+      await expect(pending).resolves.toEqual(NOT_FOUND)
+    } finally {
+      releaseUsersInfo()
+      await holder?.rollback()
+      await settled
+    }
+
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+    expect(await unmatched()).toEqual([])
   })
 
   it("two concurrent deletes of the channels holding the key's only rows leave the identity active", async () => {
