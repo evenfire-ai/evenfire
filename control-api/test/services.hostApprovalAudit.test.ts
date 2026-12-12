@@ -3,10 +3,12 @@ import { Writable } from 'node:stream'
 import pino from 'pino'
 import { rootLogger } from '../src/observability/logger.js'
 import {
+  CHANNEL_TYPES,
   type HostApprovalChange,
   MAX_TOOL_KEYS,
   MAX_TOOL_NAME_LENGTH,
   MAX_VALUE_LENGTH,
+  VALUE_TOO_LONG,
   buildApprovalChangeSummary,
   buildHostApprovalChange,
   logHostApprovalChange,
@@ -320,26 +322,34 @@ describe('buildHostApprovalChange', () => {
       expect(parsed.truncated).toBeUndefined()
     })
 
-    // Every native, every field, and a model of escape-heavy characters on both sides.
-    const worstChange = (modelLength: number, extraTools: string[] = []) => {
+    // Every native, every field loosened, and a model of escape-heavy
+    // characters on both sides. Each channel's approver list is replaced
+    // whole; the CRD sets no cap on its length.
+    const worstChange = (modelLength: number, extraTools: string[] = [], approverCount = 1) => {
       const toolsBefore: Record<string, boolean> = {}
       const toolsAfter: Record<string, boolean> = {}
       for (const name of [...MCP_HOST_NATIVE_TOOL_NAMES, ...extraTools]) {
         toolsBefore[name] = true
         toolsAfter[name] = false
       }
-      const channels = ['telegram', 'email', 'slack', 'teams']
-      const approval = (flag: boolean) => ({
-        modeCeiling: flag ? 'manual' : 'allow_all',
-        defaultPolicy: flag ? 'cli_only' : 'designated_approvers',
-        shellClassifierModel: (flag ? '\u0085' : '\u0086').repeat(modelLength),
+      const approval = (tight: boolean) => ({
+        modeCeiling: tight ? 'manual' : 'allow_all',
+        defaultPolicy: tight ? 'cli_only' : 'designated_approvers',
+        shellClassifierModel: (tight ? '\u0085' : '\u0086').repeat(modelLength),
         channels: Object.fromEntries(
-          channels.map(channel => [
+          CHANNEL_TYPES.map(channel => [
             channel,
-            { enabled: flag, allowModeChange: flag, approvers: [flag ? 'a' : 'b'] },
+            {
+              enabled: !tight,
+              allowModeChange: !tight,
+              approvers: Array.from(
+                { length: approverCount },
+                (_, i) => `${tight ? 'old' : 'new'}-${channel}-${i}`
+              ),
+            },
           ])
         ),
-        tools: flag ? toolsBefore : toolsAfter,
+        tools: tight ? toolsBefore : toolsAfter,
       })
       return { before: approval(true), after: approval(false) }
     }
@@ -349,36 +359,50 @@ describe('buildHostApprovalChange', () => {
       tools: Array<{ name: string }>
       fields: Record<string, { old: unknown; new: unknown }>
     }
+    const LOOSENED_DECISION_FIELDS = {
+      modeCeiling: { old: 'manual', new: 'allow_all' },
+      defaultPolicy: { old: 'cli_only', new: 'designated_approvers' },
+      ...Object.fromEntries(
+        CHANNEL_TYPES.flatMap(channel =>
+          ['enabled', 'allowModeChange'].map(field => [
+            `channels.${channel}.${field}`,
+            { old: false, new: true },
+          ])
+        )
+      ),
+    }
 
-    // The headroom measured for this worst case (every field changed, four
-    // channels, escape-heavy model): the registered natives alone still fit in
-    // tier 2, with almost no room left; one more native tool falls to tier 3,
-    // which the next test pins. If a new native tool lands, this case moves to
-    // tier 3 and must be re-measured.
+    // The real worst case: approver counts of several digits leave no tier-2
+    // room once every native and every field changed, so the summary is
+    // counts-only. It still carries every native and every loosened decision
+    // field; only the free-text model falls to a count.
     it.each([16, 128])(
-      'a %i-character escape-heavy model with every native never hides the ceiling raise or the policy widening',
+      'the real worst case (%i-character escape-heavy model, 10^4 approvers per channel) keeps every loosened decision field',
       modelLength => {
-        const { before, after } = worstChange(modelLength)
+        const { before, after } = worstChange(modelLength, [], 10_000)
         const change = buildHostApprovalChange({ before, after })
         const text = serializeApprovalChangeSummary(change as NonNullable<typeof change>)
         expect(text.length).toBeLessThanOrEqual(4096)
-        const parsed = JSON.parse(text) as Parsed
-        expect(parsed.truncated).toBeUndefined()
-        expect(parsed.fields.modeCeiling).toEqual({ old: 'manual', new: 'allow_all' })
-        expect(parsed.fields.defaultPolicy).toEqual({
-          old: 'cli_only',
-          new: 'designated_approvers',
-        })
-        expect(parsed.fields['channels.slack.allowModeChange']).toEqual({ old: true, new: false })
-        expect(Object.keys(parsed.fields)).toHaveLength(11)
+        const parsed = JSON.parse(text) as Parsed & {
+          fieldCount: number
+          approversAdded: number
+          nativeToolsTruncated?: number
+        }
+        expect(parsed.truncated).toBe(true)
+        expect(parsed.nativeToolsTruncated).toBeUndefined()
+        expect(parsed.fields['channels.slack.allowModeChange']).toEqual({ old: false, new: true })
+        expect(parsed.fields).toEqual(LOOSENED_DECISION_FIELDS)
+        expect(parsed.fieldCount).toBe(11)
+        expect(parsed.approversAdded).toBe(40_000)
         expect(parsed.tools).toHaveLength(MCP_HOST_NATIVE_TOOL_NAMES.length)
-        expect(parsed.fields.shellClassifierModel?.new).toBe('(value too long)')
-        expect(parsed.valuesShortened).toBe(true)
       }
     )
 
-    it.each([1, 4, 10])(
-      'tier 3 with %i extra natives keeps the ceiling and policy values beside the counts',
+    // Measured on this worst case: three more native tools still fit in tier
+    // 3; from the fourth on, tier 4 cuts native entries and keeps every
+    // decision field. A new native tool in mcp-host moves this boundary.
+    it.each([1, 3])(
+      'tier 3 with %i extra natives keeps every decision field beside the counts',
       extraCount => {
         const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)
         const { before, after } = worstChange(128, extra)
@@ -394,14 +418,95 @@ describe('buildHostApprovalChange', () => {
         expect(parsed.truncated).toBe(true)
         expect(parsed.nativeToolsTruncated).toBeUndefined()
         expect(parsed.tools).toHaveLength(MCP_HOST_NATIVE_TOOL_NAMES.length + extraCount)
-        expect(parsed.fields).toEqual({
-          modeCeiling: { old: 'manual', new: 'allow_all' },
-          defaultPolicy: { old: 'cli_only', new: 'designated_approvers' },
-        })
-        // The per-channel booleans fall to counts.
+        expect(parsed.fields).toEqual(LOOSENED_DECISION_FIELDS)
+        // Only the free-text model falls to the count.
         expect(parsed.fieldCount).toBe(11)
       }
     )
+
+    it.each([4, 10])(
+      'tier 4 with %i extra natives cuts native entries, never a decision field',
+      extraCount => {
+        const extra = Array.from({ length: extraCount }, (_, i) => `synthetic_native_${i}`)
+        const { before, after } = worstChange(128, extra)
+        const change = buildHostApprovalChange({ before, after })
+        const spy = vi.spyOn(rootLogger, 'child').mockReturnValue({ warn: vi.fn() } as never)
+        let text: string
+        try {
+          text = serializeApprovalChangeSummary(change as NonNullable<typeof change>, {
+            isNative: name => MCP_HOST_NATIVE_TOOL_NAMES.includes(name) || extra.includes(name),
+          })
+        } finally {
+          spy.mockRestore()
+        }
+        expect(text.length).toBeLessThanOrEqual(4096)
+        const parsed = JSON.parse(text) as Parsed & { nativeToolsTruncated: number }
+        expect(parsed.truncated).toBe(true)
+        expect(parsed.nativeToolsTruncated).toBeGreaterThan(0)
+        expect(parsed.tools.length + parsed.nativeToolsTruncated).toBe(
+          MCP_HOST_NATIVE_TOOL_NAMES.length + extraCount
+        )
+        expect(parsed.fields).toEqual(LOOSENED_DECISION_FIELDS)
+      }
+    )
+
+    it('tier 4 keeps every decision field in its longest form while it cuts natives, with room to spare', () => {
+      // The longest value each decision field can carry once tier 2 has run:
+      // a non-enum ceiling becomes VALUE_TOO_LONG, a non-enum policy the
+      // not-a-policy marker, and a channel flag the request did not send as a
+      // boolean keeps its number (JSON numbers top out at 24 characters).
+      const longest = (side: 'old' | 'new') => ({
+        modeCeiling: (side === 'old' ? '\u0085' : '\u0086').repeat(MAX_VALUE_LENGTH),
+        defaultPolicy: side === 'old' ? 'cli_only' : 'typed-by-an-admin',
+        channels: Object.fromEntries(
+          CHANNEL_TYPES.map(channel => [
+            channel,
+            {
+              enabled: side === 'old' ? -1.7976931348623157e308 : -2.2250738585072014e-308,
+              allowModeChange: side === 'old' ? -2.2250738585072014e-308 : -1.7976931348623157e308,
+              approvers: Array.from({ length: 10_000 }, (_, i) => `${side}-${channel}-${i}`),
+            },
+          ])
+        ),
+        tools: Object.fromEntries(
+          Array.from({ length: 200 }, (_, i) => [
+            `native_${String(i).padStart(3, '0')}_${'x'.repeat(MAX_TOOL_NAME_LENGTH)}`,
+            side === 'old',
+          ])
+        ),
+      })
+      const change = buildHostApprovalChange({ before: longest('old'), after: longest('new') })
+      const warn = vi.fn()
+      const spy = vi.spyOn(rootLogger, 'child').mockReturnValue({ warn } as never)
+      let text: string
+      try {
+        text = serializeApprovalChangeSummary(change as NonNullable<typeof change>, {
+          isNative: () => true,
+        })
+      } finally {
+        spy.mockRestore()
+      }
+      expect(text.length).toBeLessThanOrEqual(4096)
+      const parsed = JSON.parse(text) as Parsed & { nativeToolsTruncated: number }
+      expect(parsed.truncated).toBe(true)
+      expect(parsed.nativeToolsTruncated).toBeGreaterThan(0)
+      // buildHostApprovalChange keeps MAX_TOOL_KEYS of these non-registry names.
+      expect(parsed.tools.length + parsed.nativeToolsTruncated).toBe(MAX_TOOL_KEYS)
+      expect(Object.keys(parsed.fields).sort()).toEqual(
+        Object.keys(LOOSENED_DECISION_FIELDS).sort()
+      )
+      expect(parsed.fields.modeCeiling).toEqual({ old: VALUE_TOO_LONG, new: VALUE_TOO_LONG })
+      expect(parsed.fields.defaultPolicy).toEqual({ old: 'cli_only', new: '(not a policy value)' })
+      expect(parsed.fields['channels.teams.enabled']).toEqual({
+        old: -1.7976931348623157e308,
+        new: -2.2250738585072014e-308,
+      })
+      expect(warn).toHaveBeenCalledTimes(1)
+      // With no native entry left, the object is this text without the
+      // entries: far below the cap, so tier 4 can always cut down to it.
+      const withoutNatives = JSON.stringify({ ...parsed, tools: [] })
+      expect(withoutNatives.length).toBeLessThan(4096 / 2)
+    })
 
     // L1254: FIELD_ENUMS is read with Object.hasOwn. A field whose key is an
     // Object.prototype member is no enum field (serializeApprovalChangeSummary

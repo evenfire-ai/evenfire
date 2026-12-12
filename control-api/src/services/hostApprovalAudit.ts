@@ -319,6 +319,21 @@ export const FIELD_ENUMS: Record<string, readonly string[]> = {
 }
 const TOO_LONG_ESCAPED_LENGTH = JSON.stringify(VALUE_TOO_LONG).length
 
+/**
+ * The fields that decide whether a person is asked, who, and through which
+ * channel: the two enums and every channel's `enabled` and `allowModeChange`.
+ * A shortened summary keeps their old and new beside the counts, because each
+ * one can loosen approval. Their values are bounded (an enum value, a boolean,
+ * null, a number, this audit's markers or a string no longer than
+ * `VALUE_TOO_LONG` once tier 2 has run), so keeping them costs a fixed size.
+ * `shellClassifierModel` is free text and falls to a count.
+ */
+export const DECISION_FIELDS: readonly string[] = [
+  ...Object.keys(FIELD_ENUMS),
+  ...CHANNEL_TYPES.flatMap(type => CHANNEL_FIELDS.map(field => `channels.${type}.${field}`)),
+]
+const DECISION_FIELD_SET = new Set(DECISION_FIELDS)
+
 export type SummaryOptions = {
   /** Tests only: the native-name predicate. Defaults to mcp-host's registry. */
   isNative?: (name: string) => boolean
@@ -331,8 +346,9 @@ export type SummaryOptions = {
  * (`summary`). The text is always valid JSON of at most
  * `MAX_APPROVAL_CHANGE_SUMMARY_LENGTH` characters, never a JSON string cut
  * mid-way. Native tool entries are kept ahead of everything else except the
- * changed `modeCeiling` and `defaultPolicy`, which rank above them because
- * they decide whether a person is asked, and who. In four tiers:
+ * changed `DECISION_FIELDS` (the two enums and the eight per-channel
+ * booleans), which rank above them because they decide whether a person is
+ * asked, who, and through which channel. In four tiers:
  *
  * 1. Entries of other tools are dropped one by one, from the end, and counted
  *    into `toolsTruncated`, until the text fits.
@@ -341,16 +357,18 @@ export type SummaryOptions = {
  *    is longer than the marker's escaped form. Enum and boolean values always
  *    keep their old and new, and the approver counts stay. The text then
  *    carries `valuesShortened: true`.
- * 3. The field values fall back to counts: a counts-only object marked
- *    `truncated: true` (field, tool and approver-channel counts, the approver
- *    totals and the two flags) that holds every native entry and the changed
- *    `modeCeiling` and `defaultPolicy`, old and new (they decide whether a
- *    person is asked, and who). The other fields show only as counts.
- * 4. Only if even that cannot fit (mcp-host gaining about 15 more native
- *    tools), native entries are cut from the end of the counts-only object,
- *    which keeps `modeCeiling` and `defaultPolicy`, counted in
- *    `nativeToolsTruncated`, and a `host_approval_summary_oversize` warning
- *    is logged, so nothing disappears silently.
+ * 3. A counts-only object marked `truncated: true` (field, tool and
+ *    approver-channel counts, the approver totals and the two flags) that
+ *    holds every native entry and the old and new of every changed decision
+ *    field. Only `shellClassifierModel` and keys outside the audited leaves
+ *    show as counts. Approver lists have no size cap in the CRD, so a save
+ *    that replaces many approvers reaches this tier even with few natives; a
+ *    loosened channel still shows its old and new here.
+ * 4. Only if even that cannot fit, native entries are cut from the end of the
+ *    counts-only object, counted in `nativeToolsTruncated`, and a
+ *    `host_approval_summary_oversize` warning is logged, so nothing
+ *    disappears silently. The decision fields are never cut: with no native
+ *    entry left the object always fits, because every value in it is bounded.
  */
 export function serializeApprovalChangeSummary(
   change: HostApprovalChange,
@@ -403,11 +421,10 @@ export function serializeApprovalChangeSummary(
   })
   if (fits(markerText)) return markerText
 
-  // Tiers 3 and 4. The two fields that decide whether a person is asked and
-  // who (modeCeiling, defaultPolicy) keep their old and new beside the counts.
+  // Tiers 3 and 4.
   const counts = Object.values(change.approvers)
   const keyFields = Object.fromEntries(
-    Object.entries(shortFields).filter(([key]) => Object.hasOwn(FIELD_ENUMS, key))
+    Object.entries(shortFields).filter(([key]) => DECISION_FIELD_SET.has(key))
   )
   const countsOnly = (tools: HostApprovalToolChange[], cut: number): Record<string, unknown> => ({
     truncated: true,
@@ -426,9 +443,9 @@ export function serializeApprovalChangeSummary(
   if (fits(tier3)) return tier3
 
   // Tier 4: native entries are cut from the end until the text fits. With
-  // none left it always fits, the two fields included: its strings are enum
-  // values, this audit's markers or values no longer than VALUE_TOO_LONG
-  // (tier 2), and the rest are counts and flags.
+  // none left it always fits, the decision fields included: their keys are a
+  // fixed set, their strings are enum values, this audit's markers or values
+  // no longer than VALUE_TOO_LONG (tier 2), and the rest are counts and flags.
   let kept = natives.length
   let text = tier3
   while (kept > 0 && !fits(text)) {
