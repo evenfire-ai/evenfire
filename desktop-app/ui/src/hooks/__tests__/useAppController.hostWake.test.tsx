@@ -782,10 +782,20 @@ describe('C4 · wake-aware opening', () => {
   // E14 does not check the hold itself. An `uncertain` hold leaves the chat
   // visible until the next render, so a click in that frame asks the store for
   // a wake; the store's hold answers `held` without reaching main.
+  //
+  // That frame exists only while the held host has no session entry. The hold
+  // resets every entry of the host, and that store write makes React render in
+  // a microtask, before any click can land. So the opening is parked on its
+  // last-active write, which comes before its reconcile creates the entry.
   it('E14 in the frame the host is held asks the store, which refuses the wake', async () => {
     const { clerum, app } = await boot()
     unmount = app.unmount
+    const lastActiveWrite = deferred<void>()
+    clerum.chat.setLastActive.mockImplementation(() => lastActiveWrite.promise)
     await openChat(app, 'c1')
+    await waitFor(() => expect(clerum.chat.setLastActive).toHaveBeenCalledWith(AGENT, 'c1'))
+    await waitFor(() => expect(clerum.rpc.wakeHost).toHaveBeenCalledWith(AGENT, { fresh: false }))
+    expect(app.result.current.sessionStateByChatId).toEqual({})
     const { handleRenameChatForAgent, handleRetryActiveChatWake, hostWakeStore } =
       app.result.current
     clerum.rpc.wakeHost.mockClear()
@@ -802,6 +812,9 @@ describe('C4 · wake-aware opening', () => {
     expect(requestWake.mock.calls).toEqual([[AGENT, { fresh: true, reason: 'intent' }]])
     await expect(requestWake.mock.results[0]?.value).resolves.toEqual({ result: 'held' })
     expect(clerum.rpc.wakeHost).not.toHaveBeenCalled()
+    await act(async () => {
+      lastActiveWrite.resolve()
+    })
   })
 
   async function armedWithReadsFailing() {
