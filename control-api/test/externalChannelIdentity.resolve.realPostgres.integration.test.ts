@@ -6,6 +6,7 @@ import { Pool } from 'pg'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
+import type { Logger } from '../src/observability/logger.js'
 import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
@@ -28,7 +29,24 @@ import './realPostgres.requirement.ts'
 // key-wide disablers, on real PostgreSQL with a local Slack Web API fake and a
 // CommunicationChannel gateway double.
 
-const routeTestState = vi.hoisted(() => ({ databasePool: null as unknown }))
+const routeTestState = vi.hoisted(() => ({
+  databasePool: null as unknown,
+  identityLogger: null as Logger | null,
+}))
+
+// The service's own child logger, kept so a test can read what it logs.
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const createChild = actual.rootLogger.child.bind(actual.rootLogger)
+  actual.rootLogger.child = ((bindings: Record<string, unknown>) => {
+    const child = createChild(bindings)
+    if (bindings.module === 'external-channel-identity') {
+      routeTestState.identityLogger = child as unknown as Logger
+    }
+    return child
+  }) as typeof actual.rootLogger.child
+  return actual
+})
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
@@ -77,6 +95,8 @@ type SlackFake = {
   usersInfoStatus: number
   email: string | null
   senderTeamId: string | null
+  /** Account flags `users.info` adds to the user, such as `is_restricted`. */
+  accountFlags: Record<string, boolean>
   authCalls: number
   usersInfoCalls: number
 }
@@ -106,6 +126,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     usersInfoStatus: 200,
     email: null,
     senderTeamId: WORKSPACE,
+    accountFlags: {},
     authCalls: 0,
     usersInfoCalls: 0,
   }
@@ -167,6 +188,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
             user: {
               id: url.searchParams.get('user'),
               team_id: slack.senderTeamId,
+              ...slack.accountFlags,
               profile: slack.email === null ? {} : { email: slack.email },
             },
           })
@@ -211,6 +233,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       usersInfoStatus: 200,
       email: null,
       senderTeamId: WORKSPACE,
+      accountFlags: {},
       authCalls: 0,
       usersInfoCalls: 0,
     })
@@ -551,6 +574,95 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     ])
     expect(await identities()).toEqual([])
     expect(await accounts()).toEqual([])
+  })
+
+  it.each([
+    ['a multi-channel guest', 'is_restricted'],
+    ['a single-channel guest', 'is_ultra_restricted'],
+    ['a bot', 'is_bot'],
+    ['a deactivated account', 'deleted'],
+  ])('%s whose email matches a user is not linked and is remembered', async (_who, flag) => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    slack.accountFlags = { [flag]: true }
+    const notFound = { ok: false, status: 404, error: 'medium_account_not_found' }
+
+    await expect(resolve('slack-a')).resolves.toEqual(notFound)
+    expect(slack.usersInfoCalls).toBe(1)
+    await expect(resolve('slack-a')).resolves.toEqual(notFound)
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(slack.authCalls).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 2, outcome: 'provider_only', matched_user_id: null },
+    ])
+    expect(await identities()).toEqual([])
+    expect(await accounts()).toEqual([])
+
+    // The same account links once Slack reports the flag as false and the day is over.
+    slack.accountFlags = { [flag]: false }
+    await pool.query(
+      `UPDATE external_channel_unmatched_senders SET looked_up_at = now() - interval '25 hours'`
+    )
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+  })
+
+  it('a new user does not start a lookup of a sender Slack alone decided', async () => {
+    addChannel('slack-a', [])
+    slack.email = 'ana@example.test'
+    slack.accountFlags = { is_restricted: true }
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(1)
+
+    await insertUser('ana@example.test')
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 2, outcome: 'provider_only', matched_user_id: null },
+    ])
+  })
+
+  it('each email link logs one line that names the channel, the user and the Slack account, and no email', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    addChannel('slack-b', [ana])
+    const logger = routeTestState.identityLogger
+    if (!logger) throw new Error('the identity service created no logger')
+    const lines: unknown[][] = []
+    const spies = (['debug', 'info', 'warn', 'error'] as const).map(level =>
+      vi.spyOn(logger, level).mockImplementation(((...args: unknown[]) => {
+        lines.push([level, ...args])
+      }) as never)
+    )
+    try {
+      slack.email = 'nobody@example.test'
+      await expect(resolve('slack-b')).resolves.toMatchObject({ status: 404 })
+      expect(lines).toEqual([])
+
+      slack.email = 'ana@example.test'
+      await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+      await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+      await expect(resolve('slack-b')).resolves.toEqual({ ok: true, userId: ana })
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+    }
+
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+    expect(lines).toEqual([
+      [
+        'info',
+        {
+          communicationChannelRef: 'channels/slack-a',
+          userId: ana,
+          providerScopeId: WORKSPACE,
+          providerAccountId: SENDER,
+        },
+        'slack email link created',
+      ],
+    ])
+    expect(JSON.stringify(lines)).not.toContain('@')
   })
 
   it('a workspace mismatch, a missing scope and a failed lookup write nothing', async () => {

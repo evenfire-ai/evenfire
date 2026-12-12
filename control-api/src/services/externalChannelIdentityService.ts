@@ -97,9 +97,10 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  *    no lookup. A lookup is remembered for a day; one that compared emails is
  *    forgotten earlier when a user is added or given another email.
  * 4. The Slack email lookup and match. A sender with no email, with an email
- *    that matches no single active user, or of a Slack team other than the
- *    bot's is remembered and answers 404. A message workspace other than the
- *    bot's team, a missing scope or a failed lookup writes nothing.
+ *    that matches no single active user, of a Slack team other than the bot's,
+ *    or whose Slack account is a guest, a bot or deactivated is remembered and
+ *    answers 404. A message workspace other than the bot's team, a missing
+ *    scope or a failed lookup writes nothing.
  * 5. For an email match, the matched user's access check for the receiving
  *    channel (denied: the sender is remembered and the answer is 403; thrown:
  *    nothing written), then one transaction that writes the identity and the
@@ -171,6 +172,7 @@ export async function resolveExternalChannelSender(
     case 'workspace_mismatch':
       return NOT_FOUND
     case 'external_team':
+    case 'not_email_linkable':
     case 'no_email':
       await rememberSender(channel.ref, key, {
         outcome: 'provider_only',
@@ -206,6 +208,15 @@ export async function resolveExternalChannelSender(
       })
       switch (link.kind) {
         case 'linked':
+          log.info(
+            {
+              communicationChannelRef: channel.ref,
+              userId: matchedUserId,
+              providerScopeId: key.providerScopeId,
+              providerAccountId: key.providerAccountId,
+            },
+            'slack email link created'
+          )
           return { ok: true, userId: matchedUserId }
         case 'held':
           return finishResolve(input, deps, link.userId, null)
@@ -411,6 +422,7 @@ type SlackLookupOutcome =
   | { kind: 'email'; email: string }
   | { kind: 'no_email' }
   | { kind: 'external_team' }
+  | { kind: 'not_email_linkable' }
   | { kind: 'workspace_mismatch' }
   | { kind: 'permission_missing' }
   | { kind: 'failed' }
@@ -422,8 +434,9 @@ type SlackLookupOutcome =
  * one outcome per cause: `failed` (token unreadable or missing, or a Slack call
  * that failed), `workspace_mismatch` (the message's workspace is not the bot's
  * team), `permission_missing` (no `users:read.email` scope), `external_team`
- * (the sender's team is missing or is not the bot's team), `no_email` or
- * `email`. Each failure is logged with its provider error code only.
+ * (the sender's team is missing or is not the bot's team),
+ * `not_email_linkable` (the sender is a guest, a bot or a deactivated account),
+ * `no_email` or `email`. Each failure is logged with its provider error code only.
  */
 async function lookupSlackSenderEmail(
   gateway: K8sGateway,
@@ -479,6 +492,11 @@ async function lookupSlackSenderEmail(
       'slack sender team differs from the bot team'
     )
     return { kind: 'external_team' }
+  }
+  // Only active full members of the workspace are linked by email, even when the
+  // email of another kind of account matches a user.
+  if (info.isGuest || info.isBot || info.isDeactivated) {
+    return { kind: 'not_email_linkable' }
   }
   return info.email ? { kind: 'email', email: info.email } : { kind: 'no_email' }
 }

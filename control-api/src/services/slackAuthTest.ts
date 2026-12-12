@@ -18,7 +18,15 @@ export type SlackAuthTestResult =
   | { ok: false; providerError: string }
 
 export type SlackUsersInfoEmailResult =
-  | { ok: true; email: string | null; teamId: string | null }
+  | {
+      ok: true
+      email: string | null
+      teamId: string | null
+      /** A single-channel or multi-channel guest of the workspace. */
+      isGuest: boolean
+      isBot: boolean
+      isDeactivated: boolean
+    }
   | { ok: false; providerError: string }
 
 function recordValue(value: unknown): Record<string, unknown> | null {
@@ -130,8 +138,8 @@ export async function slackAuthTest(botToken: string): Promise<SlackAuthTestResu
 
 /**
  * One `users.info` call for a Slack user: the user's `profile.email` (present
- * only when the token holds `users:read.email`) and `user.team_id`. Errors as
- * `callSlack`. Callers never log the body or the email.
+ * only when the token holds `users:read.email`), `user.team_id`, and whether
+ * the account is a guest, a bot or deactivated. Errors as `callSlack`. Callers never log the body or the email.
  */
 export async function slackUsersInfoEmail(
   botToken: string,
@@ -145,6 +153,9 @@ export async function slackUsersInfoEmail(
     ok: true,
     email: nonEmptyString(profile?.email),
     teamId: nonEmptyString(user?.team_id),
+    isGuest: user?.is_restricted === true || user?.is_ultra_restricted === true,
+    isBot: user?.is_bot === true,
+    isDeactivated: user?.deleted === true,
   }
 }
 
