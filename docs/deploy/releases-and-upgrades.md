@@ -683,10 +683,11 @@ that reference and 409 when you change its credentials.
 Channels created in Control UI already use their own Secret. List the others
 before you upgrade, in every namespace of the cluster: managed tenants keep their
 channels in `channels-<slug>`. No output and no error means there is nothing to
-repair:
+repair in the cluster that `KCTX` names:
 
 ```bash
-kubectl get communicationchannels.clerum.io --all-namespaces -o json \
+KCTX='<kubectl context of the cluster you upgrade>'
+kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -o json \
   | jq -r '.items[]
       | select(.spec.credentialsSecretRef != null
           and .spec.credentialsSecretRef.name != "cc-\(.metadata.name)-credentials")
@@ -698,7 +699,8 @@ To repair one, see
 
 Before you roll the new HCC image:
 
-1. Apply the CRDs (`kubectl apply -f ./charts/clerum-crds/crds/`). The
+1. Apply the CRDs
+   (`kubectl --context "$KCTX" apply -f ./charts/clerum-crds/crds/`). The
    CommunicationChannel CRD now declares `status.conditions`.
 2. Apply the HCC channels Role (`host-context-controller-channels-runtime`). It
    gains `get`, `list`, `create` and `delete` on `serviceaccounts`, `roles` and
@@ -707,7 +709,9 @@ Before you roll the new HCC image:
    re-run `deploy/scripts/bootstrap-rbac.sh`, or the RBAC sync step of your
    deployment pipeline.
 3. Roll out the channel-reader image of this release together with or before
-   the new HCC image.
+   the new HCC image: it is the `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` value on
+   the HCC Deployment. When it is unset, HCC uses the default built into its
+   own image.
 
 Managed (MCC) tenants run HCC with a channels namespace `channels-<slug>`, whose
 HCC channels Role comes from MCC, not from `deploy/base`. Update that Role with

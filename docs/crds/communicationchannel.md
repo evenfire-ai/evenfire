@@ -57,16 +57,17 @@ channels use it.
    list the keys of providers that this channel does not use:
 
    ```bash
+   KCTX='<kubectl context of the cluster>'
    NAMESPACE='channels'   # the namespace of the CommunicationChannel
    CHANNEL='<ccname>'
    OTHER_SECRET='<name in spec.credentialsSecretRef>'
-   kubectl -n "$NAMESPACE" get secret "$OTHER_SECRET" -o json \
+   kubectl --context "$KCTX" -n "$NAMESPACE" get secret "$OTHER_SECRET" -o json \
      | jq --arg name "cc-$CHANNEL-credentials" '{apiVersion, kind, type: "Opaque",
          metadata: {name: $name, namespace: .metadata.namespace},
          data: (.data | with_entries(select(.key | IN(
            "telegram-bot-token", "slack-bot-token", "slack-signing-secret",
            "teams-app-password", "email-username", "email-password"))))}' \
-     | kubectl create -f -
+     | kubectl --context "$KCTX" create -f -
    ```
 
    If `kubectl create` answers `AlreadyExists`, the channel already has its own
@@ -79,12 +80,17 @@ channels use it.
 2. Point the channel at its own Secret:
 
    ```bash
-   kubectl -n "$NAMESPACE" patch communicationchannels.clerum.io "$CHANNEL" --type merge \
-     -p "{\"spec\":{\"credentialsSecretRef\":{\"name\":\"cc-$CHANNEL-credentials\"}}}"
+   kubectl --context "$KCTX" -n "$NAMESPACE" patch communicationchannels.clerum.io "$CHANNEL" \
+     --type merge -p "{\"spec\":{\"credentialsSecretRef\":{\"name\":\"cc-$CHANNEL-credentials\"}}}"
    ```
 
 The other Secret stays in place. The edit page in Control UI cannot make this
 repair, because it sends the stored reference back.
+
+A channel with a dot in its name cannot be repaired: the CRD accepts no dot in
+`spec.credentialsSecretRef.name`, so step 2 is refused. Delete that channel with
+`kubectl`, which leaves the Secret it names in place, and create it again under a
+name without a dot.
 
 ### Telegram
 

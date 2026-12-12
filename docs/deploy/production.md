@@ -394,7 +394,10 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
        ```
 
     3. Roll out the channel-reader image of this release together with or
-       before the new HCC image. An older channel-reader stops every channel
+       before the new HCC image. HCC creates the reader Deployments, so the
+       image is the `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` value on the HCC
+       Deployment; when it is unset, HCC uses the default built into its own
+       image. An older channel-reader stops every channel
        of its Host when it is refused one CommunicationChannel's Secret; this
        release's channel-reader leaves that channel out, logs it, and serves
        the others.
@@ -443,8 +446,8 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   Roll back by hand in this order: HCC, wait until the label check below
   lists nothing, then RPC Proxy, then control-api.
   - If you already deleted the retired shared channel-reader RBAC objects,
-    re-apply them before you roll HCC back (see **Retired shared
-    channel-reader RBAC** below).
+    re-apply them before you roll HCC back. **Retired shared channel-reader
+    RBAC** below says how, and which file not to apply whole.
   - After HCC rolls back, ignore the `SecretResolved` condition on
     CommunicationChannels. An earlier HCC does not write it, so the last value
     stays: a channel can still read `SecretFound`, and Control UI can still show
@@ -575,7 +578,10 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   `deploy/base/channels/rbac.yaml`, `deploy/base/cluster-wide/clusterroles.yaml`
   and `deploy/base/cluster-wide/clusterrolebindings.yaml`, for example with
   `deploy/scripts/bootstrap-rbac.sh` and `kubectl apply -f` run from a checkout
-  of that release), and only then rolls the previous HCC image. Without the
+  of that release), and only then rolls the previous HCC image. From
+  `channel-reader.yaml` apply only the ServiceAccount document: the file also
+  holds the ConfigMap `clerum-channel-reader-config`, and its base values would
+  replace the ones your overlay sets. Without the
   ServiceAccount the API server refuses the pods the previous HCC creates, and
   without the Roles a reader pod on that ServiceAccount cannot list
   CommunicationChannels or read their Secrets.
