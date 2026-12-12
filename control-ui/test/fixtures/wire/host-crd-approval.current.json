@@ -122,6 +122,6 @@
   },
   "_source": {
     "command": "parsed from charts/clerum-crds/crds/host.yaml at spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.approval",
-    "sha256": "cc2614c998ffafd03f79821bcc31a71dac13a328f1e9cd054ba6c7e9c988b909"
+    "sha256": "7df2bdb8e0230cfc38e9e8c2e817fccff649ed461dc710e8befe7a1459f47fcd"
   }
 }
