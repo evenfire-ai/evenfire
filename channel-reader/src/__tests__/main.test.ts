@@ -16,6 +16,7 @@ import {
 } from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
+import { createEndedProgressStream } from '../testSupport/endedProgressStream'
 import type { ChannelAdapter, Message } from '../types'
 
 vi.mock('../progressClient', () => ({
@@ -1843,6 +1844,14 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
     vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
     rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: true }))
+    // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts); the
+    // final answer then comes from getTaskResult.
+    let created = 0
+    rpc.sendMessage = vi.fn(async () => {
+      created += 1
+      return { success: true, taskId: `task-fixture-${created}`, status: 'pending' as const }
+    })
+    vi.mocked(createProgressStream).mockImplementation(createEndedProgressStream)
     // A deliverable Slack adapter: without one the hand-off is refused with
     // 503 before the enqueue (X205).
     const adapter: ChannelAdapter = {
@@ -1851,7 +1860,7 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async () => undefined),
+      sendMessage: vi.fn(async () => 'status-message'),
       editMessage: vi.fn(async () => undefined),
     }
     const reader = new ChannelReader({
@@ -1892,6 +1901,12 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
       expect(normalize(authorizeCalls[1])).toEqual(normalize(authorizeCalls[0]))
       const sendCalls = vi.mocked(rpc.sendMessage).mock.calls
       expect(normalize(sendCalls[1])).toEqual(normalize(sendCalls[0]))
+      // Both runs posted the final answer over their status message.
+      await vi.waitFor(() => expect(adapter.editMessage).toHaveBeenCalledTimes(2))
+      expect(vi.mocked(adapter.editMessage).mock.calls.map(call => call[2])).toEqual([
+        completedResponse.response,
+        completedResponse.response,
+      ])
     } finally {
       await new Promise<void>((resolve, reject) =>
         server.close(error => (error ? reject(error) : resolve()))

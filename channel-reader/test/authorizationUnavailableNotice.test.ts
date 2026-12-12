@@ -24,6 +24,12 @@ vi.mock('../src/config', () => ({
   },
 }))
 
+// The run of every created task ends at once (see the helper).
+vi.mock('../src/progressClient', async () => ({
+  createProgressStream: (await import('../src/testSupport/endedProgressStream'))
+    .createEndedProgressStream,
+}))
+
 type Medium = 'slack' | 'teams' | 'telegram'
 type Authorization = { authorized: boolean; reason?: 'unresolved' | 'error' }
 
@@ -33,6 +39,7 @@ const UNRESOLVED: Authorization = { authorized: false, reason: 'unresolved' }
 const AUTHORIZED: Authorization = { authorized: true }
 /** The notice TTL: one notice per key per minute. */
 const ONE_MINUTE_MS = 60 * 1000
+const FINAL_ANSWER = 'done'
 const UNRESOLVED_SLACK_COPY_START = "I can't accept messages from this Slack account."
 
 let warn: ReturnType<typeof vi.spyOn>
@@ -72,7 +79,8 @@ interface BuildReaderOptions {
   /** The answers of authorizeProviderMessage, in order; the last one repeats. */
   authorizations?: Authorization[]
   withAdapter?: boolean
-  sendThrows?: boolean
+  /** The adapter refuses the notice; every other post works. */
+  noticeThrows?: boolean
 }
 
 /**
@@ -83,20 +91,29 @@ function buildReader(options: BuildReaderOptions = {}) {
   const medium = options.medium ?? 'slack'
   const authorizations = options.authorizations ?? [UNDECIDED]
 
-  const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, _content: string) => {
-    if (options.sendThrows) throw new Error('send refused')
+  const refuseNotice = (content: string): void => {
+    if (options.noticeThrows && content === AUTHORIZATION_UNAVAILABLE_NOTICE) {
+      throw new Error('send refused')
+    }
+  }
+  const sendEphemeral = vi.fn(async (_channelId: string, _userId: string, content: string) => {
+    refuseNotice(content)
   })
-  const sendMessage = vi.fn(async (_channelId: string, _content: string, _replyTo?: string) => {
-    if (options.sendThrows) throw new Error('send refused')
-    return undefined
+  const sendMessage = vi.fn(async (_channelId: string, content: string, _replyTo?: string) => {
+    refuseNotice(content)
+    return 'status-message-1'
   })
+  /** The final answer replaces the status message. */
+  const editMessage = vi.fn(
+    async (_channelId: string, _messageId: string, _content: string) => undefined
+  )
   const adapter: ChannelAdapter = {
     channelType: medium,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
     fetchMessages: vi.fn(async () => []),
     sendMessage,
-    editMessage: vi.fn(async () => undefined),
+    editMessage,
     sendEphemeral,
   }
 
@@ -106,17 +123,21 @@ function buildReader(options: BuildReaderOptions = {}) {
     authorizeCalls += 1
     return answer
   })
-  /** The create call to mcp-host. */
+  /** The create call to mcp-host, with its answer to an async create. */
   const create = vi.fn(async (_message: Message) => ({
     success: true,
-    status: 'completed' as const,
-    response: 'done',
+    taskId: 'task-fixture-1',
+    status: 'pending' as const,
   }))
   const rpcClient = {
     healthCheck: vi.fn(async () => true),
     sendMessage: create,
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
-    getTaskResult: vi.fn(),
+    getTaskResult: vi.fn(async () => ({
+      success: true,
+      status: 'completed' as const,
+      response: FINAL_ANSWER,
+    })),
     sendApproval: vi.fn(),
     sendDenial: vi.fn(),
     sendWorkflowApprovalDecision: vi.fn(),
@@ -170,6 +191,7 @@ function buildReader(options: BuildReaderOptions = {}) {
     texts,
     sendEphemeral,
     sendMessage,
+    editMessage,
     authorizeProviderMessage,
     create,
   }
@@ -351,7 +373,7 @@ describe('authorization-unavailable notice', () => {
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
       const h = buildReader({
         medium,
-        sendThrows: true,
+        noticeThrows: true,
         authorizations: [UNDECIDED, AUTHORIZED],
       })
       const next = h.buildMessage('C2', 'U2')
@@ -401,6 +423,9 @@ describe('authorization-unavailable notice', () => {
       await h.reader.handleMessages([message])
       expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(2)
       expect(h.create).toHaveBeenCalledTimes(1)
+      // Processed to the end: the final answer is posted, once.
+      await vi.waitFor(() => expect(h.editMessage).toHaveBeenCalledTimes(1))
+      expect(h.editMessage.mock.calls[0]?.[2]).toBe(FINAL_ANSWER)
     }
   )
 })
