@@ -403,8 +403,6 @@ for:
   server accepts;
 - a value set while no such channel was active, kept after one becomes active;
 - a channel that becomes active between the check and the Host write;
-- two writes at once: an API write without `metadata.resourceVersion` that
-  keeps a stored low value can revert a raise saved in between;
 - a change under a stored `designated_approvers` that removes an owner from a
   channel's `approvers`, sets that channel's `enabled: false`, or removes
   `channels` or that channel's block: the check compares `defaultPolicy`
