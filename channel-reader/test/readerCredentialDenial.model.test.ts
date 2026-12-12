@@ -107,7 +107,6 @@ type Witness = {
   denials: number
   foreignDenials: number
   foreignOnlyPasses: number
-  foreignOnlyNoReadable: number
   restChecks: number
   startRejections: number
   eventsInPass: number
@@ -126,7 +125,6 @@ function newWitness(): Witness {
     denials: 0,
     foreignDenials: 0,
     foreignOnlyPasses: 0,
-    foreignOnlyNoReadable: 0,
     restChecks: 0,
     startRejections: 0,
     eventsInPass: 0,
@@ -445,8 +443,6 @@ class World {
       (result.ok || expected.outcome === 'none-readable')
     ) {
       this.witness.foreignOnlyPasses += 1
-      if (pass.kind === 'restart' && expected.outcome === 'none-readable')
-        this.witness.foreignOnlyNoReadable += 1
     }
     if (state.fires > pass.fires) this.witness.eventsInPass += 1
     if (expected.outcome === 'connect-failed') this.witness.connectFailures += 1
