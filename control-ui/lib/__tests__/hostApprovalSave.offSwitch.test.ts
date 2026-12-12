@@ -19,6 +19,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
+import { offSwitchFailedText } from '../../components/HostApprovalsTab/constants'
+import type { FailedOffSwitch } from '../../components/HostApprovalsTab/types'
 import {
   type VirtualClock,
   createVirtualClock,
@@ -28,6 +30,7 @@ import { materializeHostResource } from '../../test/fixtures/contextResource'
 import {
   type FakeControlApi,
   type FakeControlApiOptions,
+  type FakeHold,
   type FakeLogEntry,
   type HostObject,
   createFakeControlApi,
@@ -1466,5 +1469,52 @@ describe('Set to Manual now (spec §6.3)', () => {
       })
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([504, 200])
     })
+
+    it.each<[string, (put: FakeHold) => Promise<void>]>([
+      [
+        "answered by control-api's 500",
+        async put => put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body),
+      ],
+      [
+        "answered by the proxy's 504",
+        async put => put.respondWith(PROXY_504.status, PROXY_504.body),
+      ],
+      ['whose answer was lost', async put => put.dropResponse()],
+      [
+        'with no answer in 8 s',
+        async put => {
+          put.hang()
+          await runOnlyTimer('request')
+        },
+      ],
+    ])(
+      'a PUT %s, then the older-CRD 422: Manual was not saved, with no command (B0 review)',
+      async (_name, end) => {
+        // The v0.12.1 CRD lacks modeCeiling, and every PUT of the run sends it
+        // under strict field validation. Whatever became of the first PUT's
+        // answer, it stored nothing either: the 422 settles the ceiling.
+        const fake = createFake({ modeCeiling: 'auto' }, { crd: 'v0.12.1' })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const switching = setManualNow('foo')
+        await put.arrived
+        await end(put)
+        const outcome = await drive(switching)
+
+        const message = fieldsUnsupportedMessage(['spec.approval.modeCeiling'])
+        expect(outcome).toEqual({ kind: 'failed', message, fallback: null, mayHaveSaved: false })
+        // The lead the tab and the root toast show for it.
+        expect(offSwitchFailedText(outcome as FailedOffSwitch)).toBe(
+          `Manual was not saved. ${message}`
+        )
+        expect(writes(fake), 'a PUT per attempt').toHaveLength(2)
+        expect(writes(fake)[1]).toMatchObject({
+          applied: false,
+          delivered: true,
+          response: { status: 422 },
+        })
+        expect(reads(fake), 'a fresh read per attempt').toHaveLength(2)
+        expect(storedApproval(fake), 'nothing stored').toEqual({ modeCeiling: 'auto' })
+      }
+    )
   })
 })

@@ -1378,8 +1378,11 @@ function switchInInstance(w: World, record: SwitchRecord): boolean {
 /**
  * Whether the run's last read or answer showed the ceiling is not Manual now,
  * after which no earlier PUT of the run can store it: a read with no approval
- * block (the switch writes nothing then), or a 2xx PUT answer holding a Host
- * that is not Manual on every channel.
+ * block (the switch writes nothing then), a 2xx PUT answer holding a Host
+ * that is not Manual on every channel, or a PUT answered 422
+ * `approval_field_unsupported` (§6.9): the CRD lacks the `modeCeiling` every
+ * PUT of the run sends, so none of them stored it. The answers are read from
+ * the fake's log.
  */
 function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
   const outcome = record.outcome
@@ -1387,11 +1390,18 @@ function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
   return w.fake.log.some(entry => {
     const tag = w.owners.get(entry.seq)
     const body = entry.response?.body
+    if (
+      tag?.kind !== 'switch' ||
+      tag.id !== record.id ||
+      entry.kind !== 'write' ||
+      !entry.delivered
+    ) {
+      return false
+    }
+    if (entry.response?.status === 422) {
+      return isRecord(body) && body.error === 'approval_field_unsupported'
+    }
     return (
-      tag?.kind === 'switch' &&
-      tag.id === record.id &&
-      entry.kind === 'write' &&
-      entry.delivered &&
       entry.response?.status === 200 &&
       isRecord(body) &&
       isRecord(body.spec) &&

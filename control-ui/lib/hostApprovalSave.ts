@@ -637,7 +637,10 @@ export const NO_APPROVAL_BLOCK_MESSAGE =
  *   `mayHaveSaved` is true when a PUT of this run may still have stored
  *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
  *   with no Host, and no later answer of the run settled the ceiling. The run
- *   ended on another error after that, so the ceiling may be Manual now.
+ *   ended on another error after that, so the ceiling may be Manual now. Two
+ *   answers settle it as not stored: a PUT answer holding a Host that is not
+ *   Manual (step 5), and the older-CRD 422 (step 6), since every PUT of the
+ *   run sends the `modeCeiling` that cluster's Host CRD lacks.
  *   `noApprovalBlock` marks step 3's outcome for an agent with no
  *   `spec.approval` (absent or null): the switch never creates the block, so
  *   it writes nothing; `message` is `NO_APPROVAL_BLOCK_MESSAGE` and
@@ -869,11 +872,21 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   // a 429. Neither stored anything.
   if (status === 409) return { kind: 'retry', message, retryAfterMs: 0 }
   if (status === 429) return { kind: 'retry', message, retryAfterMs: retryAfterMsOf(put.error) }
-  // Step 6. apiSend has already sent a 401 down the session path. The
-  // older-CRD 422 shows no command: on that cluster it stores nothing either.
+  // Step 6. apiSend has already sent a 401 down the session path.
   if (status === 422) {
     const fields = unsupportedFields(put.error)
-    if (fields) return offSwitchFailed(run, fieldsUnsupportedMessage(fields), { command: false })
+    // The older-CRD 422 settles the ceiling as not stored. Every PUT of the
+    // run sends the same modeCeiling, which this cluster's Host CRD lacks:
+    // control-api refused an earlier one the same way, and an older
+    // control-api, during a rollout, pruned it. So Manual was not saved, even
+    // after a PUT whose answer was lost. It shows no command: on that cluster
+    // the command stores nothing either.
+    if (fields) {
+      return offSwitchFailed(run, fieldsUnsupportedMessage(fields), {
+        mayHaveSaved: false,
+        command: false,
+      })
+    }
     return offSwitchFailed(run, fieldErrorsMessage(put.error) ?? message)
   }
   if (status !== undefined && status < 500) return offSwitchFailed(run, message)
