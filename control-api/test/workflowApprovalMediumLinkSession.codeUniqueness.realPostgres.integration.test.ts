@@ -1,7 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto'
-import { Pool } from 'pg'
+import { Pool, type PoolClient } from 'pg'
 import { type DbClient, initDb } from '../src/db.js'
+import {
+  WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+  applyWorkflowApprovalLinkCodeUnique,
+} from '../src/migrations/workflowApprovalLinkCodeUnique.js'
 import { retireDesktopUser } from '../src/services/directory/users.js'
 import {
   confirmMediumLinkSessionFromReader,
@@ -17,6 +22,7 @@ import './realPostgres.requirement.ts'
 const testState = vi.hoisted(() => ({
   databasePool: null as unknown,
   queuedCodes: [] as number[],
+  afterTransactionQuery: null as null | ((text: string) => Promise<void> | undefined),
 }))
 
 vi.mock('node:crypto', async importOriginal => {
@@ -31,6 +37,26 @@ vi.mock('node:crypto', async importOriginal => {
 
 vi.mock('../src/db.js', async importOriginal => {
   const actual = await importOriginal<typeof import('../src/db.js')>()
+  // A test can hold a transaction after one of its statements has answered.
+  const wrapClient = (client: PoolClient): PoolClient =>
+    new Proxy(client, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target)
+        if (property === 'query') {
+          return async (...args: unknown[]) => {
+            const result = await (value as (...a: unknown[]) => Promise<unknown>).apply(
+              target,
+              args
+            )
+            const first = args[0] as string | { text?: string }
+            const text = typeof first === 'string' ? first : (first?.text ?? '')
+            await testState.afterTransactionQuery?.(text)
+            return result
+          }
+        }
+        return typeof value === 'function' ? value.bind(target) : value
+      },
+    })
   const testPool = new Proxy(
     {},
     {
@@ -39,6 +65,7 @@ vi.mock('../src/db.js', async importOriginal => {
         if (!target || typeof target !== 'object') {
           throw new Error('realpg_test_database_pool_not_bound')
         }
+        if (property === 'connect') return async () => wrapClient(await target.connect())
         const value = Reflect.get(target, property, target)
         return typeof value === 'function' ? value.bind(target) : value
       },
@@ -62,7 +89,9 @@ type Medium = 'slack' | 'teams'
 const SENTINEL = '__reader_link__'
 const WORKSPACE = 'T0LINKCODE1'
 const CHANNEL_REF = 'channels/link-code'
+const INDEX_NAME = 'idx_wamc_unconsumed_link_code'
 const CODE_C = '042042'
+const CODE_D = '424242'
 // Sorts after every id that gen_random_uuid() can return.
 const HIGHEST_ID = 'ffffffff-ffff-ffff-ffff-ffffffffffff'
 
@@ -91,6 +120,36 @@ function databaseUrl(baseUrl: string, database: string): string {
   const url = new URL(baseUrl)
   url.pathname = `/${database}`
   return url.toString()
+}
+
+async function waitFor(condition: () => Promise<boolean>, label: string): Promise<void> {
+  const deadline = Date.now() + 10_000
+  while (!(await condition())) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`)
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}
+
+// Holds the one confirm that runs inside it between its unlocked session read
+// and its next statement.
+type PeekHold = { reached: boolean; released: Promise<void>; release: () => void }
+const peekHolds = new AsyncLocalStorage<PeekHold>()
+
+function peekHold(): PeekHold {
+  let release!: () => void
+  const released = new Promise<void>(resolve => {
+    release = resolve
+  })
+  return { reached: false, released, release }
+}
+
+function holdAfterPeek(text: string): Promise<void> | undefined {
+  const hold = peekHolds.getStore()
+  if (!hold || hold.reached) return undefined
+  if (!/^\s*SELECT[\s\S]*FROM workflow_approval_medium_challenges/.test(text)) return undefined
+  if (text.includes('FOR UPDATE')) return undefined
+  hold.reached = true
+  return hold.released
 }
 
 function hashOf(code: string): string {
@@ -143,6 +202,7 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
     // TRUNCATE, so rows are stored in the order each test inserts them.
     await pool.query('TRUNCATE workflow_approval_medium_challenges')
     testState.queuedCodes = []
+    testState.afterTransactionQuery = null
     draws.mockClear()
   })
 
@@ -248,6 +308,160 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
     )
     expect(rowCount).toBe(1)
   }
+
+  async function indexDefinition(target: Pool): Promise<string | undefined> {
+    const { rows } = await target.query<{ indexdef: string }>(
+      `SELECT indexdef FROM pg_indexes
+        WHERE tablename = 'workflow_approval_medium_challenges' AND indexname = $1`,
+      [INDEX_NAME]
+    )
+    return rows[0]?.indexdef
+  }
+
+  function expectIndexOnUnconsumedSessions(definition: string | undefined): void {
+    expect(definition).toContain(`CREATE UNIQUE INDEX ${INDEX_NAME}`)
+    expect(definition).toContain('(medium, code_hash)')
+    expect(definition).toContain(`provider_user_id = '${SENTINEL}'`)
+    expect(definition).toContain('consumed_at IS NULL')
+  }
+
+  it('a fresh database has 0166 and a create then a confirm succeed', async () => {
+    const receipts = await pool.query('SELECT 1 FROM schema_migrations WHERE version = $1', [
+      WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+    ])
+    expect(receipts.rowCount).toBe(1)
+    expectIndexOnUnconsumedSessions(await indexDefinition(pool))
+
+    const user = await createUser()
+    const session = await create(user, [CODE_C])
+    expect(session.nonce).toBe(CODE_C)
+    expect((await rowById(session.id)).user_id).toBe(user)
+    expect(await confirm(CODE_C)).toMatchObject({ ok: true, account: { userId: user } })
+  })
+
+  it('the index admits one unconsumed session per medium and code', async () => {
+    const user = await createUser()
+    const codeHash = hashOf(CODE_C)
+    const expiresAt = new Date(Date.now() + 120_000).toISOString()
+    const first = await seed({ userId: user, codeHash, expiresAt })
+
+    await expect(seed({ userId: user, codeHash, expiresAt })).rejects.toMatchObject({
+      code: '23505',
+      constraint: INDEX_NAME,
+    })
+
+    const otherMedium = await seed({ userId: user, medium: 'teams', codeHash, expiresAt })
+    const otherWriters = [
+      await seed({ userId: user, providerUserId: 'U0OTHER1', codeHash, expiresAt }),
+      await seed({ userId: user, providerUserId: 'U0OTHER1', codeHash, expiresAt }),
+    ]
+    await pool.query(
+      'UPDATE workflow_approval_medium_challenges SET consumed_at = now() WHERE id = $1',
+      [first]
+    )
+    const afterConsume = await seed({ userId: user, codeHash, expiresAt })
+
+    expect((await rowsOf(CODE_C)).map(row => row.id).sort()).toEqual(
+      [first, otherMedium, ...otherWriters, afterConsume].sort()
+    )
+  })
+
+  it('a create that draws a held code draws another', async () => {
+    const userA = await createUser()
+    const userB = await createUser()
+
+    const sessionA = await create(userA, [CODE_C])
+    const sessionB = await create(userB, [CODE_C, CODE_D])
+    expect(draws).toHaveBeenCalledTimes(3)
+    expect(sessionA.nonce).toBe(CODE_C)
+    expect(sessionB.nonce).toBe(CODE_D)
+    expect((await rowsOf(CODE_C)).map(row => [row.id, row.consumed_at])).toEqual([
+      [sessionA.id, null],
+    ])
+
+    expect(await confirm(CODE_C)).toMatchObject({ ok: true, account: { userId: userA } })
+    expect(await confirm(CODE_D)).toMatchObject({ ok: true, account: { userId: userB } })
+  })
+
+  it('five conflicts end the create loudly', async () => {
+    const userA = await createUser()
+    const userB = await createUser()
+    const sessionA = await create(userA, [CODE_C])
+    draws.mockClear()
+
+    // More held codes than attempts, so a sixth draw would also be forced.
+    await expect(create(userB, Array(8).fill(CODE_C))).rejects.toThrow(
+      'link_session_code_unavailable'
+    )
+
+    expect(draws).toHaveBeenCalledTimes(5)
+    const { rows } = await pool.query(
+      'SELECT id, user_id, consumed_at FROM workflow_approval_medium_challenges'
+    )
+    expect(rows).toEqual([{ id: sessionA.id, user_id: userA, consumed_at: null }])
+  })
+
+  it('an expired holder is retired and its code issued again', async () => {
+    const userA = await createUser()
+    const userB = await createUser()
+    const sessionA = await create(userA, [CODE_C])
+    await age(sessionA.id)
+    const past = new Date(Date.now() - 60_000).toISOString()
+    const codeHash = hashOf(CODE_C)
+    const otherMedium = await seed({ userId: userA, medium: 'teams', codeHash, expiresAt: past })
+    const otherWriter = await seed({
+      userId: userA,
+      providerUserId: 'U0OTHER1',
+      codeHash,
+      expiresAt: past,
+    })
+    draws.mockClear()
+
+    const sessionB = await create(userB, [CODE_C, CODE_D])
+    expect(sessionB.nonce).toBe(CODE_C)
+    expect(draws).toHaveBeenCalledTimes(1)
+
+    expect((await rowById(sessionA.id)).consumed_at).not.toBeNull()
+    const expired = await pool.query(
+      `SELECT id FROM workflow_approval_medium_challenges
+        WHERE code_hash = $1 AND expires_at <= now()`,
+      [codeHash]
+    )
+    expect(expired.rows.map(row => row.id).sort()).toEqual(
+      [sessionA.id, otherMedium, otherWriter].sort()
+    )
+    expect((await rowById(otherMedium)).consumed_at).toBeNull()
+    expect((await rowById(otherWriter)).consumed_at).toBeNull()
+    expect(
+      (await rowsOf(CODE_C))
+        .filter(row => row.medium === 'slack' && row.provider_user_id === SENTINEL)
+        .filter(row => row.consumed_at === null)
+        .map(row => row.id)
+    ).toEqual([sessionB.id])
+
+    expect(await confirm(CODE_C)).toMatchObject({ ok: true, account: { userId: userB } })
+  })
+
+  it('a confirm whose peeked session a create retires answers consumed', async () => {
+    const userA = await createUser()
+    const userB = await createUser()
+    const sessionA = await create(userA, [CODE_C])
+    await age(sessionA.id)
+
+    testState.afterTransactionQuery = holdAfterPeek
+    const hold = peekHold()
+    const held = peekHolds.run(hold, () => confirm(CODE_C))
+    try {
+      await waitFor(async () => hold.reached, 'the confirm to finish its peek')
+      const sessionB = await create(userB, [CODE_C, CODE_D])
+      expect(sessionB.nonce).toBe(CODE_C)
+    } finally {
+      hold.release()
+    }
+
+    expect(await held).toEqual({ ok: false, error: 'link_session_consumed' })
+    expect(await confirm(CODE_C)).toMatchObject({ ok: true, account: { userId: userB } })
+  })
 
   it('old consumed rows of a code do not shadow the live session', async () => {
     const userX = await createUser()
@@ -363,4 +577,99 @@ describeRealPostgres('Link session codes (real PostgreSQL)', () => {
     ])
     expect(await confirm('000007')).toEqual({ ok: false, error: 'link_session_not_found' })
   })
+
+  it('0166 retires every member of a duplicate group and builds the index', async () => {
+    const target = await createDatabase()
+    await target.query(`DROP INDEX ${INDEX_NAME}`)
+    const userId = randomUUID()
+    const live = new Date(Date.now() + 120_000).toISOString()
+    const expired = '2026-01-01T10:02:00.000Z'
+    const consumedAt = '2026-01-01T10:01:00.000Z'
+    const [h1, h2, h3, h4, h6] = ['1', '2', '3', '4', '6'].map(digit => hashOf(digit.repeat(6)))
+    const insert = (row: Omit<SeedRow, 'userId'>) => seed({ userId, ...row }, target)
+
+    const duplicates = [
+      await insert({ codeHash: h1!, expiresAt: expired }),
+      await insert({ codeHash: h1!, expiresAt: live }),
+      await insert({ codeHash: h2!, expiresAt: live }),
+      await insert({ codeHash: h2!, expiresAt: live }),
+    ]
+    const consumed = [
+      await insert({ codeHash: h2!, expiresAt: expired, consumedAt }),
+      await insert({ codeHash: h4!, expiresAt: expired, consumedAt }),
+    ]
+    const unconsumed = [
+      await insert({ codeHash: h3!, expiresAt: live }),
+      await insert({ codeHash: h4!, expiresAt: live }),
+      await insert({ medium: 'teams', codeHash: h1!, expiresAt: live }),
+      await insert({ providerUserId: 'U0OTHER1', codeHash: h6!, expiresAt: live }),
+      await insert({ providerUserId: 'U0OTHER1', codeHash: h6!, expiresAt: live }),
+    ]
+
+    await applyWorkflowApprovalLinkCodeUnique(target)
+
+    const { rows } = await target.query<SessionRow>(
+      'SELECT id, consumed_at FROM workflow_approval_medium_challenges'
+    )
+    expect(rows).toHaveLength(duplicates.length + consumed.length + unconsumed.length)
+    const changed = rows.filter(
+      row => row.consumed_at !== null && row.consumed_at.toISOString() > consumedAt
+    )
+    expect(changed.map(row => row.id).sort()).toEqual([...duplicates].sort())
+    for (const id of consumed) {
+      expect((await rowById(id, target)).consumed_at?.toISOString()).toBe(consumedAt)
+    }
+    for (const id of unconsumed) expect((await rowById(id, target)).consumed_at).toBeNull()
+    expectIndexOnUnconsumedSessions(await indexDefinition(target))
+  }, 120_000)
+
+  it('0166 keeps the timestamp of a row consumed while it waits', async () => {
+    const target = await createDatabase()
+    await target.query(`DROP INDEX ${INDEX_NAME}`)
+    const userId = randomUUID()
+    const codeHash = hashOf('555555')
+    const expiresAt = new Date(Date.now() + 120_000).toISOString()
+    const consumedMeanwhile = await seed({ userId, codeHash, expiresAt }, target)
+    const other = await seed({ userId, codeHash, expiresAt }, target)
+    const consumedAt = '2026-01-01T10:01:00.000Z'
+
+    const writer = await target.connect()
+    const migrator = await target.connect()
+    try {
+      await writer.query('BEGIN')
+      await writer.query(
+        'UPDATE workflow_approval_medium_challenges SET consumed_at = $2 WHERE id = $1',
+        [consumedMeanwhile, consumedAt]
+      )
+      const { rows } = await migrator.query<{ pid: number }>('SELECT pg_backend_pid() AS pid')
+      await migrator.query('BEGIN')
+      const applied = applyWorkflowApprovalLinkCodeUnique(migrator).then(
+        () => migrator.query('COMMIT'),
+        async error => {
+          await migrator.query('ROLLBACK')
+          throw error
+        }
+      )
+      try {
+        await waitFor(async () => {
+          const waiting = await target.query(
+            `SELECT 1 FROM pg_stat_activity WHERE pid = $1 AND wait_event_type = 'Lock'`,
+            [rows[0]!.pid]
+          )
+          return waiting.rowCount === 1
+        }, 'the migration to wait for the consumed row')
+      } finally {
+        await writer.query('COMMIT')
+      }
+      await applied
+    } finally {
+      writer.release()
+      migrator.release()
+    }
+
+    expect((await rowById(consumedMeanwhile, target)).consumed_at?.toISOString()).toBe(consumedAt)
+    const otherConsumedAt = (await rowById(other, target)).consumed_at
+    expect(otherConsumedAt?.getTime()).toBeGreaterThan(new Date(consumedAt).getTime())
+    expectIndexOnUnconsumedSessions(await indexDefinition(target))
+  }, 120_000)
 })

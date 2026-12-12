@@ -112,7 +112,8 @@ describeRealPostgres('migrations 0163 and 0165 Slack identities (real PostgreSQL
     return pool
   }
 
-  // The schema 0162 leaves. 0165 alters a table 0163 creates, so it is skipped too.
+  // The schema 0162 leaves, plus the link-code index of 0166, which needs none
+  // of the skipped versions. 0165 alters a table 0163 creates, so it is skipped too.
   async function databaseAt0162(prefix: string): Promise<Pool> {
     const pool = await databaseWithout(prefix, [migration0163(), migration0164(), migration0165()])
     const state = await schemaState(pool)
