@@ -913,6 +913,16 @@ describe('fake control-api against the real Host routes on capping approval chan
   )
 
   it('records the capping warnings Control UI tests consume', () => {
+    // The state the all-together step starts from: fakeControlApi.test.ts seeds
+    // its BEFORE_ALL_TOGETHER with this block, so the recorded warnings answer it.
+    const readBefore = cappingReadLabel(CAPPING, ALL_TOGETHER)
+    expect(
+      real.active.find(observation => observation.label === readBefore)?.stored.spec.approval
+    ).toEqual({
+      modeCeiling: 'allow_all',
+      defaultPolicy: 'channel_users',
+      channels: { telegram: { allowModeChange: false } },
+    })
     expect(observed('active', ALL_TOGETHER).stored.spec.approval).toEqual({
       modeCeiling: 'auto',
       defaultPolicy: 'designated_approvers',
