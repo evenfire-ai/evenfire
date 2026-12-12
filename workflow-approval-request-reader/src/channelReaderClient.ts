@@ -58,9 +58,11 @@ export type ChannelReaderHandoffResult = { ok: true } | ChannelReaderHandoffFail
 
 /**
  * channel-reader's answers that a later delivery can change: 503 before it accepts the
- * event, and 500 when its handler threw. Repeating a Slack 500 is safe: channel-reader's
- * Slack handlers throw only before they accept the event, so the repeat is handled as the
- * first delivery. Its 501 is a missing handler, which a repeat meets again.
+ * event, and 500 when its handler threw. Repeating a Slack 500 is safe with the
+ * channel-reader of this version: its Slack handlers throw only before they accept the
+ * event, so the repeat is handled as the first delivery. The channel-reader of v0.13.0 and
+ * earlier can answer an enrollment with 500 after it used the code
+ * (docs/how-to/connect-slack.md). Its 501 is a missing handler, which a repeat meets again.
  */
 const RETRYABLE_HANDOFF_STATUSES: ReadonlySet<number> = new Set([500, 503])
 
