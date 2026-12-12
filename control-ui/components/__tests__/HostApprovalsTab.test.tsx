@@ -651,7 +651,8 @@ describe('HostApprovalsTab', () => {
       expect(toast, "control-api's refusal").toContain('is forbidden')
       expect(tab.toasts('success')).toEqual([])
       // Minor 5's partner: a per-tool continuation problem stays 8 s; only the
-      // switch's failure, which carries the kubectl fallback, stays longer.
+      // switch's failure, which carries the kubectl fallback unless it is the
+      // older-CRD one, stays longer.
       expect(emitted).toEqual([[toast, { tone: 'error', durationMs: 8000 }]])
       expect(approvalOf(fake.stored('foo')), 'nothing written').toEqual({
         tools: { json_transform: true },
@@ -933,6 +934,16 @@ describe('HostApprovalsTab', () => {
         continuationToast('foo', { kind: 'saved', stored, via: 'response' }),
         'without approval warnings: the success toast'
       ).toEqual({ message: savedFor('foo'), options: { tone: 'success' } })
+    })
+
+    it('an older-CRD per-tool continuation carries the older-CRD message as an error (spec B0 §6.4)', () => {
+      expect(
+        continuationToast('foo', { kind: 'unsupported', fields: ['spec.approval.modeCeiling'] })
+      ).toEqual({
+        message:
+          "Per-tool overrides for agent foo were not saved. This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs.",
+        options: { tone: 'error', durationMs: 8000 },
+      })
     })
 
     it('T8r a remounted tab reloads on the Host-changed notice', async () => {

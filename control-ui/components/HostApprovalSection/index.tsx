@@ -10,6 +10,7 @@ import {
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
   approvalWarningSentences,
+  fieldsUnsupportedMessage,
   notStoredMessage,
   saveTools,
 } from '@lib/hostApprovalSave'
@@ -637,6 +638,14 @@ function OutcomeMessage({ message, messageRef, retryDisabled, onRetry }: Outcome
             ))}
           </ul>
         </>
+      )
+      break
+    case 'unsupported':
+      // The older-CRD message, in place of the field list (spec §6.4).
+      body = (
+        <p className="cu-host-approval-section__message-text">
+          {fieldsUnsupportedMessage(outcome.fields)}
+        </p>
       )
       break
     case 'not_stored':

@@ -724,6 +724,38 @@ describe('HostApprovalSection — saving', () => {
     expect(rowSelect('system_info').value, 'the draft').toBe('required')
   })
 
+  it('an older CRD refusal shows the older-CRD message in place of the field list and keeps the draft', async () => {
+    // The seed holds modeCeiling, which the v0.12.1 CRD lacks: control-api
+    // sends the save with strict field validation and answers 422
+    // approval_field_unsupported (spec B0 §6.4, §6.9).
+    const fake = createSectionFake(
+      { modeCeiling: 'auto', tools: { json_transform: true } },
+      { crd: 'v0.12.1' }
+    )
+    const { onSettled } = renderSection(fake)
+    clickEdit()
+    setRow('system_info', 'required')
+    await clickSave()
+    await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+
+    expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+      [false, 422],
+    ])
+    expect(onSettled.mock.calls[0][0]).toEqual({
+      kind: 'unsupported',
+      fields: ['spec.approval.modeCeiling'],
+    })
+    expect(sectionMessage()?.textContent).toBe(
+      "This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs."
+    )
+    expect(sectionMessage()?.textContent).not.toContain('The save was refused')
+    expect(rowSelect('system_info').value, 'the draft').toBe('required')
+    expect(fake.stored('foo').spec.approval, 'nothing stored').toEqual({
+      modeCeiling: 'auto',
+      tools: { json_transform: true },
+    })
+  })
+
   it('an error keeps the draft and shows the message with Retry, which saves again', async () => {
     const fake = createSectionFake({ tools: { json_transform: true } })
     const { onSettled } = renderSection(fake)

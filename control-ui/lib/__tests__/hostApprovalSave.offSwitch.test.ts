@@ -44,6 +44,7 @@ import {
   type OffSwitchOutcome,
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
+  fieldsUnsupportedMessage,
   isSettingManual,
   notStoredMessage,
   saveTools,
@@ -1145,6 +1146,28 @@ describe('Set to Manual now (spec §6.3)', () => {
         [false, 422],
       ])
       expect(reads(fake), 'no retry').toHaveLength(1)
+    })
+
+    it('an older Host CRD refuses Manual: failed with the older-CRD message and no command', async () => {
+      // The v0.12.1 CRD lacks modeCeiling. control-api sends the switch's
+      // write with strict field validation, and the apiserver refuses it:
+      // control-api answers 422 approval_field_unsupported (spec B0 §6.3).
+      // The how-to's command would store nothing there either.
+      const fake = createFake({ modeCeiling: 'auto' }, { crd: 'v0.12.1' })
+      const outcome = await setManualNow('foo')
+
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: fieldsUnsupportedMessage(['spec.approval.modeCeiling']),
+        fallback: null,
+        mayHaveSaved: false,
+      })
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect(reads(fake), 'no retry').toHaveLength(1)
+      expect(clock.now(), 'no wait').toBe(0)
+      expect(storedApproval(fake), 'nothing stored').toEqual({ modeCeiling: 'auto' })
     })
 
     it('a 403 on the PUT returns its formatted error and the fallback, with no retry', async () => {

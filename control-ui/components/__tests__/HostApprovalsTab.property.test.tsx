@@ -78,7 +78,7 @@
  *   v0.12.1 CRD the switch writes a `modeCeiling` the CRD lacks: control-api
  *   sends it with strict field validation and answers 422
  *   `approval_field_unsupported` (§6.9), nothing is stored, and the switch
- *   fails with the 422's fields.
+ *   fails with the older-CRD message and no kubectl command (§6.3).
  *
  * The agents are `alpha` and `beta`, names no other test file uses: the
  * Host-changed notice also crosses threads on its BroadcastChannel.
@@ -1277,6 +1277,7 @@ function saveInView(w: World, save: SaveRecord): boolean {
 const DRAFT_KEPT: ReadonlySet<ToolsSaveOutcome['kind']> = new Set([
   'conflict',
   'created_elsewhere',
+  'unsupported',
   'refused',
   'error',
   'gave_up',
@@ -1520,10 +1521,14 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       const text = mayHaveSaved
         ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
         : `Manual was not saved for agent ${record.agent}. `
+      // The kubectl command follows unless the outcome has none: after the
+      // older-CRD 422 (§6.3) it stores nothing on that cluster either.
+      const command = 'To set Manual by hand, run: kubectl'
       due.push({
         owner,
         matches: shown =>
-          shown.startsWith(text) && shown.includes('To set Manual by hand, run: kubectl'),
+          shown.startsWith(text) &&
+          (outcome.fallback !== null ? shown.includes(command) : !shown.includes('kubectl')),
         tone: 'error',
         property: 'L4',
         onShown,

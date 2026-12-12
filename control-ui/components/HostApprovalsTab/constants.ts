@@ -10,6 +10,7 @@ import {
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
   approvalWarningSentences,
+  fieldsUnsupportedMessage,
   notStoredMessage,
 } from '@lib/hostApprovalSave'
 import type { ContinuationToast, FailedOffSwitch } from './types'
@@ -294,7 +295,8 @@ export const CONTINUATION_PROBLEM_DURATION_MS = 8000
 /**
  * How long the root toast of a switch that failed after its tab was left
  * stays. It carries the kubectl fallback, which no tab shows
- * then, so it stays long enough to copy; Toast has no persistent mode.
+ * then, so it stays long enough to copy; Toast has no persistent mode. The
+ * older-CRD failure, which has no command, stays as long.
  */
 export const SWITCH_FAILURE_CONTINUATION_DURATION_MS = 30_000
 
@@ -314,7 +316,7 @@ function problem(message: string, tone: 'warning' | 'error' = 'error'): Continua
 function stopReason(
   outcome: Extract<
     ToolsSaveOutcome,
-    { kind: 'conflict' | 'created_elsewhere' | 'refused' | 'error' | 'gave_up' }
+    { kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up' }
   >
 ): string {
   switch (outcome.kind) {
@@ -322,6 +324,8 @@ function stopReason(
       return TOOLS_CHANGED_MESSAGE
     case 'created_elsewhere':
       return APPROVAL_CREATED_ELSEWHERE_MESSAGE
+    case 'unsupported':
+      return fieldsUnsupportedMessage(outcome.fields)
     case 'refused':
       return `The save was refused: ${outcome.errors
         .map(({ field, message }) => (field ? `${field}: ${message}` : message))
@@ -379,8 +383,10 @@ export const SWITCH_TOAST_STILL_RUNNING_TEXT = `${STILL_RUNNING_TEXT}: ${SKIP_TO
  * what still runs without a card, and adds the manifest warning
  * (`switchManifestWarning`) when a manifest sets the agent's settings, so it
  * stays longer than other successes (`SWITCH_SUCCESS_CONTINUATION_DURATION_MS`).
- * A failure carries the kubectl fallback, since no tab shows it, and stays
- * longer than other problems (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`).
+ * A failure carries the kubectl fallback when it has one, since no tab shows
+ * it, and stays longer than other problems
+ * (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`). The older-CRD failure has none
+ * (`fallback: null`): on that cluster the command stores nothing either.
  */
 export function offSwitchContinuationToast(
   host: string,
@@ -413,8 +419,9 @@ export function offSwitchContinuationToast(
       const lead = outcome.mayHaveSaved
         ? `Manual may have been saved for agent ${host}. Reload to check.`
         : `Manual was not saved for agent ${host}.`
+      const command = outcome.fallback !== null ? [OFF_SWITCH_FALLBACK_INTRO, outcome.fallback] : []
       return {
-        message: `${lead} ${asSentence(outcome.message)} ${OFF_SWITCH_FALLBACK_INTRO} ${outcome.fallback}`,
+        message: [lead, asSentence(outcome.message), ...command].join(' '),
         options: { tone: 'error', durationMs: SWITCH_FAILURE_CONTINUATION_DURATION_MS },
       }
     }

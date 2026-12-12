@@ -48,6 +48,7 @@ import {
   __setApprovalClockForTests,
   approvalWarningCodesOf,
   approvalWarningSentences,
+  fieldsUnsupportedMessage,
   getApprovalClock,
   notStoredMessage,
   realApprovalClock,
@@ -790,6 +791,46 @@ describe('per-tool save protocol (spec §6.4)', () => {
       expect(reads(fake), 'reads: no re-read').toHaveLength(1)
     })
 
+    it("an older Host CRD refuses the save: unsupported with the 422's fields, nothing stored", async () => {
+      // The block holds modeCeiling, which the v0.12.1 CRD lacks; the fake
+      // serves seeds as given. control-api sends the change with strict field
+      // validation, and the apiserver refuses it: control-api answers 422
+      // approval_field_unsupported (spec B0 §6.9).
+      const fake = createFake({ modeCeiling: 'auto', tools: { ...BASE_TOOLS } }, { crd: 'v0.12.1' })
+      const outcome = await saveTools(toolsSave())
+
+      expect(outcome).toEqual({ kind: 'unsupported', fields: ['spec.approval.modeCeiling'] })
+      expect(writes(fake)).toHaveLength(1)
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [false, 422],
+      ])
+      expect(reads(fake), 'reads: no re-read').toHaveLength(1)
+      expect(storedApproval(fake), 'nothing stored').toEqual({
+        modeCeiling: 'auto',
+        tools: BASE_TOOLS,
+      })
+    })
+
+    it('Review Focus 5: a 422 without approval_field_unsupported still shows the field list', async () => {
+      // Rollout skew: PR A's control-api answers its lock's 422 with `errors`
+      // only. control-api's recorded 422 stands for it.
+      const fake = createFake({ tools: { ...BASE_TOOLS } })
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveTools(toolsSave())
+      await put.arrived
+      put.respondWith(HOST_PUT_422.status, HOST_PUT_422.body)
+      const outcome = await saving
+
+      expect(HOST_PUT_422.body).not.toHaveProperty('error')
+      expect(outcome).toEqual({
+        kind: 'refused',
+        errors: (HOST_PUT_422.body as { errors: unknown[] }).errors,
+      })
+      expect(writes(fake), 'PUTs: no retry').toHaveLength(1)
+      expect(reads(fake), 'reads: no re-read').toHaveLength(1)
+      expect(storedApproval(fake)).toEqual({ tools: BASE_TOOLS })
+    })
+
     it('a failed read before the PUT keeps the draft', async () => {
       const fake = createFake({ tools: { ...BASE_TOOLS } })
       const read = fake.hold({ method: 'GET', path: FOO })
@@ -903,6 +944,14 @@ describe('per-tool save protocol (spec §6.4)', () => {
     )
     expect(notStoredMessage(['modeCeiling', 'channels.teams.enabled'])).toBe(
       "This cluster's Host schema is older than this Control UI and did not store: modeCeiling, channels.teams.enabled. Ask your platform team to apply the current CRDs."
+    )
+  })
+
+  it('the older-CRD message is spec B0 §6.3 and §6.9 verbatim, with the fields joined by commas', () => {
+    expect(
+      fieldsUnsupportedMessage(['spec.approval.channels.teams', 'spec.approval.modeCeiling'])
+    ).toBe(
+      "This cluster's Host schema is older than this Control UI and cannot store: spec.approval.channels.teams, spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs."
     )
   })
 })

@@ -101,6 +101,22 @@ export function notStoredMessage(fields: readonly string[]): string {
 }
 
 /**
+ * The older-CRD message (spec §6.3, §6.9): for `{ kind: 'unsupported' }` in
+ * place of step 11's field list, and for the switch's failure at its step 6.
+ * `fields` are the 422's `fields`, the paths under `spec.approval` the
+ * cluster's Host CRD does not declare.
+ */
+export function fieldsUnsupportedMessage(fields: readonly string[]): string {
+  return `This cluster's Host schema is older than this Control UI and cannot store: ${fields.join(', ')}. Nothing was saved. Ask your platform team to apply the current CRDs.`
+}
+
+/**
+ * control-api's `error` for an approval change the cluster's Host CRD cannot
+ * store (hostFieldValidation.ts `APPROVAL_FIELD_UNSUPPORTED`).
+ */
+const APPROVAL_FIELD_UNSUPPORTED = 'approval_field_unsupported'
+
+/**
  * control-api's approval warning codes (hostSpecValidation.ts
  * `hostApprovalCappingWarnings`). Each names one change that caps Telegram,
  * Slack or Teams sessions: a lower ceiling, a more restricting policy, or a
@@ -199,8 +215,13 @@ export type ToolsSaveInput = {
  * - `not_stored`: the PUT was applied, but the cluster did not keep `fields`
  *   (`notStoredMessage`). `live` maps each to its effective value now stored
  *   (./approvalEffective; null for a tool with no override, or the default
- *   shell judge).
- * - `refused`: control-api's 422, field by field.
+ *   shell judge). Since B0 control-api refuses such a write instead
+ *   (`unsupported`), so this needs an older control-api, or an apiserver
+ *   that ignores strict field validation.
+ * - `unsupported`: control-api's 422 `approval_field_unsupported`: the
+ *   cluster's Host CRD does not declare `fields`, the 422's paths under
+ *   `spec.approval`, so nothing was written (`fieldsUnsupportedMessage`).
+ * - `refused`: any other 422 of control-api, field by field.
  * - `error`: nothing was written. `message` is the formatted error of a read
  *   before the PUT (`REQUEST_TIMED_OUT_MESSAGE` when the 10 s timer ended it),
  *   of a 4xx PUT other than 409 and 422 (a 401 has already gone down the
@@ -220,6 +241,7 @@ export type ToolsSaveOutcome =
   | { kind: 'created_elsewhere' }
   | { kind: 'reconfirm'; items: LooseningItem[] }
   | { kind: 'not_stored'; fields: string[]; live: Record<string, unknown> }
+  | { kind: 'unsupported'; fields: string[] }
   | { kind: 'refused'; errors: Array<{ field: string; message: string }> }
   | { kind: 'error'; message: string }
   | { kind: 'maybe'; message: 'The save may not have applied. Reload to check.' }
@@ -377,8 +399,28 @@ function fieldErrors(error: unknown): Array<{ field: string; message: string }> 
   }))
 }
 
+/**
+ * The `fields` of control-api's 422 for an approval change the cluster's Host
+ * CRD cannot store (per-tool step 11, switch step 6): a body with `error:
+ * 'approval_field_unsupported'` and a non-empty list of paths. undefined for
+ * any other body, which keeps the field-list handling. Nothing is dropped
+ * then: control-api's `errors` name the same paths, and PR A's control-api,
+ * during a rollout, answers its lock's 422 with `errors` only.
+ */
+function unsupportedFields(error: unknown): string[] | undefined {
+  const body = isPlainObject(error) ? error.body : undefined
+  if (!isPlainObject(body) || body.error !== APPROVAL_FIELD_UNSUPPORTED) return undefined
+  const { fields } = body
+  if (!Array.isArray(fields) || fields.length === 0) return undefined
+  return fields.every((field): field is string => typeof field === 'string') ? fields : undefined
+}
+
 /** Step 11. */
-function refusal(error: unknown): ToolsSaveOutcome {
+function refusal(
+  error: unknown
+): Extract<ToolsSaveOutcome, { kind: 'refused' | 'error' | 'unsupported' }> {
+  const fields = unsupportedFields(error)
+  if (fields) return { kind: 'unsupported', fields }
   const errors = fieldErrors(error)
   // Not the list this step shows: the formatted error says what control-api answered.
   return errors ? { kind: 'refused', errors } : { kind: 'error', message: messageOf(error) }
@@ -580,10 +622,15 @@ export const NO_APPROVAL_BLOCK_MESSAGE =
  *   this run may have written. `stored` is that read.
  * - `failed`: nothing this run sent is known to have stored Manual. `message`
  *   is the last error: the client's formatted error of the last request,
- *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, each
- *   `field: message` of a 422, the step-9 message for a PUT answer that does
- *   not hold Manual, or "Reload the page to save" for a read with no
- *   version. `fallback` is the how-to's kubectl command (step 6).
+ *   `REQUEST_TIMED_OUT_MESSAGE` for one the 8 s timer ended, the older-CRD
+ *   message (`fieldsUnsupportedMessage`) for control-api's 422
+ *   `approval_field_unsupported`, each `field: message` of any other 422,
+ *   the step-9 message for a PUT answer that does not hold Manual, or
+ *   "Reload the page to save" for a read with no version. `fallback` is the
+ *   how-to's kubectl command (step 6), or null after that older-CRD 422
+ *   (spec §6.3): on such a cluster the command's JSON patch stores nothing
+ *   either, and step 3's merge patch would store an empty `spec.approval`,
+ *   which replaces the cluster default.
  *   `mayHaveSaved` is true when a PUT of this run may still have stored
  *   Manual: one was sent and its answer was lost, timed out, a 5xx or a 2xx
  *   with no Host, and no later answer of the run settled the ceiling. The run
@@ -604,7 +651,7 @@ export type OffSwitchOutcome =
   | {
       kind: 'failed'
       message: string
-      fallback: string
+      fallback: string | null
       mayHaveSaved: boolean
       noApprovalBlock?: true
     }
@@ -808,7 +855,7 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
     // 409. If it left the object as it was, something rewrites the ceiling the
     // switch sends, and it would rewrite an earlier PUT's the same way. So
     // Manual was not saved, even after a PUT whose answer was lost.
-    return offSwitchFailed(run, notStoredMessage(['modeCeiling']), false)
+    return offSwitchFailed(run, notStoredMessage(['modeCeiling']), { mayHaveSaved: false })
   }
 
   const status = put.timedOut ? undefined : statusOf(put.error)
@@ -817,8 +864,13 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   // a 429. Neither stored anything.
   if (status === 409) return { kind: 'retry', message, retryAfterMs: 0 }
   if (status === 429) return { kind: 'retry', message, retryAfterMs: retryAfterMsOf(put.error) }
-  // Step 6. apiSend has already sent a 401 down the session path.
-  if (status === 422) return offSwitchFailed(run, fieldErrorsMessage(put.error) ?? message)
+  // Step 6. apiSend has already sent a 401 down the session path. The
+  // older-CRD 422 shows no command: on that cluster it stores nothing either.
+  if (status === 422) {
+    const fields = unsupportedFields(put.error)
+    if (fields) return offSwitchFailed(run, fieldsUnsupportedMessage(fields), { command: false })
+    return offSwitchFailed(run, fieldErrorsMessage(put.error) ?? message)
+  }
   if (status !== undefined && status < 500) return offSwitchFailed(run, message)
   // Step 4: no answer (the 8 s timer included), or a 5xx, 502 or 504. The
   // write may have landed, so from here this run never says "already".
@@ -904,17 +956,22 @@ function fieldErrorsMessage(error: unknown): string | undefined {
 
 /**
  * A failed run. `mayHaveSaved` is whether a PUT of the run may still have
- * stored Manual: by default, whether one may have been applied.
+ * stored Manual: by default, whether one may have been applied. `command`
+ * is whether the outcome carries the how-to's kubectl command as its
+ * `fallback`: always, except after control-api's older-CRD 422 (step 6).
  */
 function offSwitchFailed(
   run: OffSwitchRun,
   message: string,
-  mayHaveSaved: boolean = run.mayHaveWritten
+  {
+    mayHaveSaved = run.mayHaveWritten,
+    command = true,
+  }: { mayHaveSaved?: boolean; command?: boolean } = {}
 ): OffSwitchOutcome {
   return {
     kind: 'failed',
     message,
-    fallback: offSwitchFallback(run.host, run.namespace ?? run.callerNamespace),
+    fallback: command ? offSwitchFallback(run.host, run.namespace ?? run.callerNamespace) : null,
     mayHaveSaved,
   }
 }
