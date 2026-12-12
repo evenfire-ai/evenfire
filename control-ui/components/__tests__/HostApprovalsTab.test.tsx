@@ -1,7 +1,8 @@
 /**
  * The Approvals tab (spec §6.2, §6.5, §6.10, §6.12), named after the spec §7
  * A3 rows it settles: R7, R8 (T8c, Ruling 14), R8r, R9s, R14 (T16), R15 (T17)
- * and R18, and the A5 changes C7, C10, C11, C13, C17 and C18.
+ * and R18, the A5 changes C7, C10, C11, C13, C17 and C18, and PR B1's D7
+ * (spec §6.9 "Display state").
  *
  * Most tests render the tab alone over the fake control-api
  * (`renderApprovalsTab`): only `fetch` is replaced, so the real `lib/api`
@@ -509,6 +510,57 @@ describe('HostApprovalsTab', () => {
       // b stores no ceiling.
       await waitFor(() => expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET))
       expect(overrides(driver.readView())).toEqual(B_VIEW)
+      expect(unanswered(fake)).toEqual([])
+      tab.unmount()
+    })
+  })
+
+  describe('write groups (spec §6.9 "Display state", D7)', () => {
+    // A per-tool save owns the tools group only; the policy belongs to the
+    // settings group, which the switch, the card and a first save seed. Were a
+    // non-first per-tool answer to seed the settings group, a load that
+    // started before the save settled could land with newer settings and the
+    // tab would keep the save's older ones.
+    it('a non-first per-tool save seeds only the tools group: the Policy row keeps the shown load until a newer load lands', async () => {
+      const fake = tabFake({
+        modeCeiling: 'auto',
+        defaultPolicy: 'channel_users',
+        tools: { json_transform: true },
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      const driver = await approvalSettingsDriver()
+      expect(rowValue('Policy')).toBe('Any channel user')
+
+      // Another writer restricts the policy; nothing tells this tab.
+      fake.writeExternal('foo', spec => {
+        spec.approval = { ...(spec.approval as Record<string, unknown>), defaultPolicy: 'cli_only' }
+      })
+
+      await driver.edit()
+      // system_info never asks by default, so Required tightens it: no dialog.
+      await driver.editTool('system_info', 'required')
+      const refresh = fake.hold({ method: 'GET', path: FOO_DETAIL })
+      await driver.save()
+      await act(async () => {
+        await refresh.arrived
+      })
+
+      // The save landed over the other writer's policy, and its tools show.
+      expect(approvalOf(fake.stored('foo'))).toEqual({
+        modeCeiling: 'auto',
+        defaultPolicy: 'cli_only',
+        tools: SAVED_TOOLS,
+      })
+      expect(overrides(driver.readView()), 'the saved tools').toEqual(SAVED_VIEW)
+      // The policy is the settings group's: still the shown load's.
+      expect(rowValue('Policy'), 'the policy while the refresh is out').toBe('Any channel user')
+
+      // The refresh, sent after the save settled, shows the stored policy.
+      await act(async () => {
+        refresh.deliverNow()
+      })
+      await waitFor(() => expect(rowValue('Policy')).toBe('Nobody (Desktop only)'))
+      expect(overrides(driver.readView())).toEqual(SAVED_VIEW)
       expect(unanswered(fake)).toEqual([])
       tab.unmount()
     })
