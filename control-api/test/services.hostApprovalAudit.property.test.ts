@@ -117,7 +117,6 @@ const nearWorstPair: fc.Arbitrary<[Side, Side]> = fc
       present: true,
       natives: [...MCP_HOST_NATIVE_TOOL_NAMES],
       others,
-      otherValue: true,
     }
     return [
       {
@@ -127,6 +126,7 @@ const nearWorstPair: fc.Arbitrary<[Side, Side]> = fc
         shellClassifierModel: modelBefore,
         channels: channels(false, approversBefore),
         nativeValue: true,
+        otherValue: true,
       },
       {
         ...base,
@@ -135,6 +135,7 @@ const nearWorstPair: fc.Arbitrary<[Side, Side]> = fc
         shellClassifierModel: modelAfter,
         channels: channels(true, approversAfter),
         nativeValue: false,
+        otherValue: false,
       },
     ]
   })

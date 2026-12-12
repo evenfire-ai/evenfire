@@ -372,6 +372,26 @@ describe('buildHostApprovalChange', () => {
       ),
     }
 
+    // The tier-2 boundary: with one approver per channel the same change still
+    // fits once the escape-heavy model becomes VALUE_TOO_LONG, with every
+    // field and every native kept.
+    it.each([16, 128])(
+      'with one approver per channel, a %i-character escape-heavy model still fits in tier 2',
+      modelLength => {
+        const { before, after } = worstChange(modelLength, [], 1)
+        const change = buildHostApprovalChange({ before, after })
+        const text = serializeApprovalChangeSummary(change as NonNullable<typeof change>)
+        expect(text.length).toBeLessThanOrEqual(4096)
+        const parsed = JSON.parse(text) as Parsed
+        expect(parsed.truncated).toBeUndefined()
+        expect(parsed.valuesShortened).toBe(true)
+        expect(Object.keys(parsed.fields)).toHaveLength(11)
+        expect(parsed.fields.shellClassifierModel?.new).toBe('(value too long)')
+        expect(parsed.fields['channels.slack.allowModeChange']).toEqual({ old: false, new: true })
+        expect(parsed.tools).toHaveLength(MCP_HOST_NATIVE_TOOL_NAMES.length)
+      }
+    )
+
     // The real worst case: approver counts of several digits leave no tier-2
     // room once every native and every field changed, so the summary is
     // counts-only. It still carries every native and every loosened decision
@@ -400,7 +420,12 @@ describe('buildHostApprovalChange', () => {
 
     // Measured on this worst case: three more native tools still fit in tier
     // 3; from the fourth on, tier 4 cuts native entries and keeps every
-    // decision field. A new native tool in mcp-host moves this boundary.
+    // decision field. A new native tool in mcp-host moves this boundary. Once
+    // mcp-host registers four or more natives, a worst-case save loses native
+    // entries from the end of their alphabetical order, so `shell_exec` and
+    // the `workflow_*` tools go first whether they were tightened or
+    // loosened. Before that lands, decide the cut order: for example, cut
+    // entries that tighten approval before entries that loosen it.
     it.each([1, 3])(
       'tier 3 with %i extra natives keeps every decision field beside the counts',
       extraCount => {
@@ -457,7 +482,7 @@ describe('buildHostApprovalChange', () => {
       // boolean keeps its number (JSON numbers top out at 24 characters).
       const longest = (side: 'old' | 'new') => ({
         modeCeiling: (side === 'old' ? '\u0085' : '\u0086').repeat(MAX_VALUE_LENGTH),
-        defaultPolicy: side === 'old' ? 'cli_only' : 'typed-by-an-admin',
+        defaultPolicy: side === 'old' ? 'designated_approvers' : 'typed-by-an-admin',
         channels: Object.fromEntries(
           CHANNEL_TYPES.map(channel => [
             channel,
@@ -496,7 +521,10 @@ describe('buildHostApprovalChange', () => {
         Object.keys(LOOSENED_DECISION_FIELDS).sort()
       )
       expect(parsed.fields.modeCeiling).toEqual({ old: VALUE_TOO_LONG, new: VALUE_TOO_LONG })
-      expect(parsed.fields.defaultPolicy).toEqual({ old: 'cli_only', new: '(not a policy value)' })
+      expect(parsed.fields.defaultPolicy).toEqual({
+        old: 'designated_approvers',
+        new: '(not a policy value)',
+      })
       expect(parsed.fields['channels.teams.enabled']).toEqual({
         old: -1.7976931348623157e308,
         new: -2.2250738585072014e-308,
