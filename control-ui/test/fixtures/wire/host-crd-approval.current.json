@@ -9,11 +9,11 @@
     "modeCeiling": {
       "type": "string",
       "enum": ["manual", "auto", "allow_all"],
-      "description": "Highest interactive approval mode sessions on this Host may run. manual asks on every gated tool. auto judges shell on supported models and runs http_request with no card. allow_all runs gated tools. Outside Telegram, Slack and Teams, cron_manage asks as in manual and a guardrail ask shows its card. Telegram, Slack and Teams have no approval step: there a guardrail ask and a cron_manage create or enable on a stateless Host are refused, and every other cron_manage call runs. Absent, once mcp-host has read the Host, means allow_all for Telegram, Slack and Teams sessions and manual for every other session; a Host not read yet reads manual. mcp-host reads this from the Host CR only (dev mode reads CLERUM_APPROVAL_CONFIG). An older CRD prunes the field, which is the same as absent: control-api refuses an approval change that the cluster's CRD cannot store. While a Telegram, Slack or Teams channel of this Host is active, control-api accepts a lower value and answers with a warning that those sessions get approval cards again."
+      "description": "Highest interactive approval mode sessions on this Host may run. manual asks on every gated tool. auto judges shell on supported models and runs http_request with no card. allow_all runs gated tools. Outside Telegram, Slack and Teams, cron_manage asks as in manual and a guardrail ask shows its card. Telegram, Slack and Teams have no approval step: there a guardrail ask and a cron_manage create or enable on a stateless Host are refused, and every other cron_manage call runs. Absent, once mcp-host has read the Host, means allow_all for Telegram, Slack and Teams sessions and manual for every other session; a Host not read yet reads manual. mcp-host reads this from the Host CR only (dev mode reads CLERUM_APPROVAL_CONFIG). An older CRD prunes the field, which is the same as absent. control-api does not rely on that: it refuses an approval change that the cluster's CRD cannot store. While a Telegram, Slack or Teams channel of this Host is active, control-api accepts a lower value and answers with a warning that those sessions get approval cards again."
     },
     "shellClassifierModel": {
       "type": "string",
-      "description": "Model the shell classifier calls when this Host's model provider is OpenAI. Absent means gpt-5.5. A model the classifier does not allow shows the shell card. With any other provider, auto keeps judging shell with the model serving the turn. An older CRD prunes this field, which is the same as absent: control-api refuses an approval change that the cluster's CRD cannot store."
+      "description": "Model the shell classifier calls when this Host's model provider is OpenAI. Absent means gpt-5.5. A model the classifier does not allow shows the shell card. With any other provider, auto keeps judging shell with the model serving the turn. An older CRD prunes this field, which is the same as absent. control-api does not rely on that: it refuses an approval change that the cluster's CRD cannot store."
     },
     "channels": {
       "type": "object",
@@ -122,6 +122,6 @@
   },
   "_source": {
     "command": "parsed from charts/clerum-crds/crds/host.yaml at spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.approval",
-    "sha256": "ee336053ed66108bfbf0e09beaaf699367fed5f91caf125cb840512d07086d63"
+    "sha256": "cc2614c998ffafd03f79821bcc31a71dac13a328f1e9cd054ba6c7e9c988b909"
   }
 }
