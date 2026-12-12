@@ -751,11 +751,6 @@ describeRealPostgres('External channel identity resolve races (real PostgreSQL)'
     const ana = await insertUser('ana@example.test')
     addChannel('slack-a', [ana])
     addChannel('slack-b', [ana])
-    await pool.query(
-      `UPDATE external_channel_unmatched_senders
-          SET looked_up_at = now() - interval '25 hours'
-        WHERE communication_channel_ref = 'channels/slack-a'`
-    )
     await expect(resolve('slack-a')).resolves.toEqual(resolved(ana))
     expect(slack.usersInfoCalls).toBe(3)
 

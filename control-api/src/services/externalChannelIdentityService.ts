@@ -85,22 +85,28 @@ function receivingChannel(target: ProviderTargetBindingInput | null | undefined)
  * Resolves a Slack sender to an Evenfire user for the mcp-host resolve route.
  *
  * The route has already refused a `providerTarget.hostRef` that is not one of
- * the caller's `hostRefs`. In order: (1) an account row of the
- * conversation, (2) an active identity of the key whose user is active,
- * (2b) a key blocked by a user or admin unlink, then the receiving channel's
- * `spec.hostRef` equal to `providerTarget.hostRef`, else 403, (3) a sender
- * remembered for the receiving channel: one with no match answers 404 with no
- * lookup; one whose matched user was denied gets that user's access checked
- * again, and while it is denied answers 403 with no lookup, (4) the Slack email
- * lookup and match: a sender with no email, with an email that matches no
- * single active user, or of a Slack team other than the bot's is remembered and
- * answers 404; a message workspace other than the bot's team, a missing scope
- * or a failed lookup writes nothing, (5) for an email match, the matched user's
- * access check for the receiving channel (denied: the sender is remembered and
- * the answer is 403; thrown: nothing written), then one transaction that writes
- * the identity and the projected account row together; after steps (1) and (2),
- * the access check and the projection of an account row for the receiving
- * channel.
+ * the caller's `hostRefs`. In order:
+ *
+ * 1. An account row of the conversation.
+ * 2. An active identity of the key whose user is active; then a key blocked by
+ *    a user or admin unlink answers 404, and a receiving channel whose
+ *    `spec.hostRef` is not `providerTarget.hostRef` answers 403.
+ * 3. A sender remembered for the receiving channel. One that could not be
+ *    matched answers 404 with no lookup. One whose matched user was denied gets
+ *    that user's access checked again and, while it is denied, answers 403 with
+ *    no lookup. A lookup is remembered for a day; one that compared emails is
+ *    forgotten earlier when a user is added or given another email.
+ * 4. The Slack email lookup and match. A sender with no email, with an email
+ *    that matches no single active user, or of a Slack team other than the
+ *    bot's is remembered and answers 404. A message workspace other than the
+ *    bot's team, a missing scope or a failed lookup writes nothing.
+ * 5. For an email match, the matched user's access check for the receiving
+ *    channel (denied: the sender is remembered and the answer is 403; thrown:
+ *    nothing written), then one transaction that writes the identity and the
+ *    projected account row together.
+ *
+ * After steps 1 and 2, the access check and the projection of an account row
+ * for the receiving channel.
  */
 export async function resolveExternalChannelSender(
   input: ResolveExternalChannelSenderInput,
@@ -302,7 +308,10 @@ type SenderLookup =
 /**
  * Step 3: the sender's row when its lookup is less than a day old, counting
  * this message on it; else null. A row with no outcome was written before
- * migration 0165 and is not remembered.
+ * migration 0165 and is not remembered. A row whose lookup compared the email
+ * with the users is not remembered once a user was added, or changed email,
+ * after that lookup: the sender may match now. A `provider_only` row compared
+ * no email, so no user change concerns it.
  */
 async function readRememberedSender(
   ref: string,
@@ -317,6 +326,8 @@ async function readRememberedSender(
         AND sender.provider_account_id = $3
         AND sender.outcome IS NOT NULL
         AND sender.looked_up_at > now() - ${REMEMBERED_LOOKUP_INTERVAL}
+        AND (sender.outcome = 'provider_only'
+             OR NOT EXISTS (SELECT 1 FROM users WHERE users.email_set_at > sender.looked_up_at))
       RETURNING sender.outcome, sender.matched_user_id AS "matchedUserId"`,
     [ref, key.providerScopeId, key.providerAccountId]
   )
@@ -371,7 +382,8 @@ export async function deleteUnmatchedSendersOfKey(
  * The one active user whose email equals `email`, ignoring case, or null when
  * no user or several match, and the database time of that read as text with its
  * microseconds. Both come from one statement, so the time is never later than
- * the view of `users` the match was read from.
+ * the view of `users` the match was read from, and a user whose email was set
+ * after it (`users.email_set_at`) is one the match may have missed.
  */
 export async function matchActiveUserByEmail(
   db: DbClient,

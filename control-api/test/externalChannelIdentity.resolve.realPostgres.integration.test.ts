@@ -6,7 +6,7 @@ import { Pool } from 'pg'
 import { config } from '../src/config.js'
 import { type DbClient, initDb } from '../src/db.js'
 import type { K8sGateway } from '../src/k8s.js'
-import { retireDesktopUser } from '../src/services/directory/users.js'
+import { retireDesktopUser, updateAdminUserContext } from '../src/services/directory/users.js'
 import {
   disableCommunicationChannelAccounts,
   matchActiveUserByEmail,
@@ -253,6 +253,33 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     return id
   }
 
+  /**
+   * Retires a user through the admin service. An active operator link makes the
+   * retirement keep the user row (outcome "retired") instead of deleting it.
+   */
+  async function retireUser(userId: string) {
+    const actorId = randomUUID()
+    await pool.query(
+      `INSERT INTO control_admin_users (id, username, password_hash, role, status)
+       VALUES ($1, $2, 'resolve-retire-fixture', 'admin', 'active')`,
+      [actorId, `retire-actor-${actorId}`]
+    )
+    await pool.query(
+      `INSERT INTO gfs_desktop_operator_links
+         (id, lineage_id, generation, user_id, control_admin_id, state, source, created_by, row_version)
+       VALUES (gen_random_uuid(), gen_random_uuid(), 1, $1::uuid, $2::uuid,
+               'active', 'initial_setup', $2::uuid, 1)`,
+      [userId, actorId]
+    )
+    return retireDesktopUser(
+      { kind: 'control_admin', controlAdminId: actorId },
+      userId,
+      'slack identity retired with the account',
+      'resolve-retire-fixture-v1',
+      `resolve-retire-request-${actorId}`
+    )
+  }
+
   function addChannel(name: string, users: string[], hostRef = HOST): string {
     channels.set(`${NS}/${name}`, { users, hostRef })
     return `${NS}/${name}`
@@ -325,6 +352,15 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       outcome: string | null
       matched_user_id: string | null
     }>
+  }
+
+  async function emailSetAt(userId: string): Promise<string> {
+    const { rows } = await pool.query<{ at: string }>(
+      `SELECT email_set_at::text AS at FROM users WHERE id = $1`,
+      [userId]
+    )
+    expect(rows).toHaveLength(1)
+    return rows[0]!.at
   }
 
   async function insertIdentity(userId: string, origin: 'email' | 'code') {
@@ -762,27 +798,118 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
     expect(slack.usersInfoCalls).toBe(1)
   })
 
-  it('a recent unmatched row answers 404 without a lookup; after a day the lookup runs again', async () => {
+  it('a recent unmatched row answers 404 without a lookup; a user added later with the email links on the next message', async () => {
     addChannel('slack-a', [])
     slack.email = 'late@example.test'
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
-    const late = await insertUser('late@example.test')
-    channels.set('channels/slack-a', { users: [late], hostRef: HOST })
-
     await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
     expect(slack.usersInfoCalls).toBe(1)
     expect((await unmatched())[0]?.attempt_count).toBe(2)
     expect(await identities()).toEqual([])
 
-    await pool.query(
-      `UPDATE external_channel_unmatched_senders SET looked_up_at = now() - interval '25 hours'`
+    const late = await insertUser('late@example.test')
+    channels.set('channels/slack-a', { users: [late], hostRef: HOST })
+    const order = await pool.query(
+      `SELECT u.email_set_at > s.looked_up_at AS after_lookup
+         FROM users u, external_channel_unmatched_senders s WHERE u.id = $1`,
+      [late]
     )
+    expect(order.rows).toEqual([{ after_lookup: true }])
+
     await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: late })
+    expect(slack.usersInfoCalls).toBe(2)
     expect(slack.authCalls).toBe(2)
     expect(await identities()).toEqual([
       { user_id: late, origin: 'email', disabled_reason: null, active: true },
     ])
     expect(await unmatched()).toEqual([])
+  })
+
+  it("a user whose email an admin changes to the sender's links on the next message", async () => {
+    const ana = await insertUser('old-address@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(1)
+    const before = await emailSetAt(ana)
+
+    await updateAdminUserContext(ana, 'ana@example.test', undefined, [])
+
+    expect(await emailSetAt(ana)).not.toBe(before)
+    await expect(resolve('slack-a')).resolves.toEqual({ ok: true, userId: ana })
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await identities()).toEqual([
+      { user_id: ana, origin: 'email', disabled_reason: null, active: true },
+    ])
+  })
+
+  it('an admin save that keeps the email starts no new lookup', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [ana])
+    slack.email = 'nobody@example.test'
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    const before = await emailSetAt(ana)
+
+    await updateAdminUserContext(ana, 'ana@example.test', 'Renamed Ana', [])
+
+    const saved = await pool.query(`SELECT name FROM users WHERE id = $1`, [ana])
+    expect(saved.rows).toEqual([{ name: 'Renamed Ana' }])
+    expect(await emailSetAt(ana)).toBe(before)
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(slack.authCalls).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 2, outcome: 'no_user_match', matched_user_id: null },
+    ])
+  })
+
+  it('a denied sender whose matched user retires stays denied until a user is added, then matches nobody', async () => {
+    const ana = await insertUser('ana@example.test')
+    addChannel('slack-a', [])
+    slack.email = 'ana@example.test'
+    await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+
+    expect(await retireUser(ana)).toMatchObject({ outcome: 'retired' })
+    await expect(resolve('slack-a')).resolves.toEqual(ACCESS_DENIED)
+    expect(slack.usersInfoCalls).toBe(1)
+    expect(await remembered()).toEqual([
+      { attempt_count: 2, outcome: 'match_denied', matched_user_id: ana },
+    ])
+
+    await insertUser('someone-else@example.test')
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    expect(slack.usersInfoCalls).toBe(2)
+    expect(await remembered()).toEqual([
+      { attempt_count: 3, outcome: 'no_user_match', matched_user_id: null },
+    ])
+    expect(await identities()).toEqual([])
+  })
+
+  it('a sender whose remembered lookup a new user ended is looked up on every message while Slack fails, with the row kept', async () => {
+    addChannel('slack-a', [])
+    slack.email = 'nobody@example.test'
+    await expect(resolve('slack-a')).resolves.toMatchObject({ status: 404 })
+    const row = async () =>
+      (
+        await pool.query(
+          `SELECT attempt_count, outcome, matched_user_id, looked_up_at::text, last_seen_at::text
+             FROM external_channel_unmatched_senders`
+        )
+      ).rows
+    const before = await row()
+    expect(before).toHaveLength(1)
+
+    await insertUser('someone-else@example.test')
+    slack.usersInfoStatus = 500
+    for (let message = 1; message <= 2; message += 1) {
+      await expect(resolve('slack-a')).resolves.toEqual({
+        ok: false,
+        status: 502,
+        error: 'email_lookup_failed',
+      })
+      expect(slack.usersInfoCalls).toBe(1 + message)
+    }
+    expect(await row()).toEqual(before)
   })
 
   it('a lookup after the day bound that still finds no match restarts the bound', async () => {
@@ -1343,21 +1470,6 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
 
   it('retiring a user disables its identity and every row of the key', async () => {
     const userId = await insertUser('retire-fixture@example.test')
-    const actorId = randomUUID()
-    await pool.query(
-      `INSERT INTO control_admin_users (id, username, password_hash, role, status)
-       VALUES ($1, $2, 'resolve-retire-fixture', 'admin', 'active')`,
-      [actorId, `retire-actor-${actorId}`]
-    )
-    // An active operator link makes the retirement keep the user row (outcome
-    // "retired"), so the identity and account rows survive to be read back.
-    await pool.query(
-      `INSERT INTO gfs_desktop_operator_links
-         (id, lineage_id, generation, user_id, control_admin_id, state, source, created_by, row_version)
-       VALUES (gen_random_uuid(), gen_random_uuid(), 1, $1::uuid, $2::uuid,
-               'active', 'initial_setup', $2::uuid, 1)`,
-      [userId, actorId]
-    )
     await insertIdentity(userId, 'email')
     await insertAccount(userId, `${NS}/slack-a`)
     const projectedRow = await insertAccount(userId, `${NS}/slack-b`)
@@ -1366,13 +1478,7 @@ describeRealPostgres('External channel identity resolve (real PostgreSQL)', () =
       [projectedRow]
     )
 
-    const result = await retireDesktopUser(
-      { kind: 'control_admin', controlAdminId: actorId },
-      userId,
-      'slack identity retired with the account',
-      'resolve-retire-fixture-v1',
-      'resolve-retire-request-v1'
-    )
+    const result = await retireUser(userId)
 
     expect(result).toMatchObject({ id: userId, outcome: 'retired', replayed: false })
     expect(await identities()).toEqual([

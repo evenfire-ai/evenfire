@@ -344,6 +344,7 @@ export async function updateAdminUserContext(
     const userResult = await db.query(
       `UPDATE users
           SET email = $2,
+              email_set_at = CASE WHEN email IS DISTINCT FROM $2 THEN now() ELSE email_set_at END,
               name = CASE WHEN $3 THEN $4 ELSE name END,
               updated_at = NOW()
         WHERE id = $1
