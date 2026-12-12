@@ -721,7 +721,7 @@ interface LLMProvider {
 
 - SDK: `@anthropic-ai/sdk` v0.32.0
 - Default model: `claude-sonnet-4-6`
-- Max tokens per request: 4096
+- Max tokens per request: 16384 by default, overridable with `MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS` (callers may pass `max_tokens`)
 - Tool format: Claude tool_use blocks
 - Tool responses: `tool_result` blocks inside `role: "user"` messages
 - System message: separate `system` parameter (extracted from messages array)

@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { type ChatMessage, FinishReason } from '../../core/types'
+import { logger } from '../../logger'
 import { TOOL_RESULT_IMAGE_TEXT } from '../../visualInput/messageProjection'
-import { ClaudeProvider } from '../claude'
+import { ClaudeProvider, resolveClaudeMaxOutputTokens } from '../claude'
 import { PNG_2X2_BASE64 } from './codexImageFixtures'
 
 describe('Claude visual request limits', () => {
@@ -428,6 +429,89 @@ describe('Claude token usage mapping', () => {
       input_tokens: 37,
       output_tokens: 12,
       total_tokens: 49,
+    })
+  })
+})
+
+describe('Claude max_tokens default', () => {
+  const parts = { stable: 'stable', context: 'ctx', stableHash: 'h1', contextHash: 'h2' }
+  const messages: ChatMessage[] = [{ role: 'user', content: 'Write the file.' }]
+  const tools = [{ name: 'write', description: 'write a file', parameters: { type: 'object' } }]
+
+  type EntryPoint = (
+    provider: ClaudeProvider,
+    options?: { max_tokens?: number }
+  ) => Promise<unknown>
+  const entryPoints: Array<[string, EntryPoint]> = [
+    ['completeSingleTurn', (p, o) => p.completeSingleTurn(messages, o)],
+    ['completeSingleTurnAndCache', (p, o) => p.completeSingleTurnAndCache(parts, messages, o)],
+    ['completeSingleTurnWithTools', (p, o) => p.completeSingleTurnWithTools(messages, tools, o)],
+    [
+      'completeSingleTurnWithToolsAndCache',
+      (p, o) => p.completeSingleTurnWithToolsAndCache(parts, messages, tools, o),
+    ],
+  ]
+
+  function setup() {
+    const mockClient = createMockClaudeClient()
+    mockClient.messages.create.mockResolvedValue({
+      content: [{ type: 'text', text: 'ok' }],
+      stop_reason: 'end_turn',
+      usage: { input_tokens: 1, output_tokens: 1 },
+    })
+    return { mockClient, provider: new ClaudeProvider(mockClient as never, 'claude-sonnet-4-6') }
+  }
+
+  it.each(entryPoints)('%s sends 16384 when the caller passes no max_tokens', async (_, call) => {
+    const { mockClient, provider } = setup()
+    await call(provider)
+    expect(mockClient.messages.create).toHaveBeenCalledTimes(1)
+    expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(16384)
+  })
+
+  it.each(entryPoints)('%s honours an explicit max_tokens', async (_, call) => {
+    const { mockClient, provider } = setup()
+    await call(provider, { max_tokens: 777 })
+    expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(777)
+  })
+
+  describe('MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs()
+      vi.restoreAllMocks()
+    })
+
+    it.each(entryPoints)('%s sends the configured default', async (_, call) => {
+      vi.stubEnv('MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS', '8000')
+      const { mockClient, provider } = setup()
+      await call(provider)
+      expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(8000)
+    })
+
+    it('lets an explicit max_tokens win over the configured default', async () => {
+      vi.stubEnv('MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS', '8000')
+      const { mockClient, provider } = setup()
+      await provider.completeSingleTurn(messages, { max_tokens: 777 })
+      expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(777)
+    })
+
+    it.each(['abc', '0', '-5', '1.5', '21334', '1e9'])(
+      'falls back to 16384 and warns for %j',
+      async value => {
+        vi.stubEnv('MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS', value)
+        const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {})
+        const { mockClient, provider } = setup()
+        await provider.completeSingleTurn(messages)
+        expect(mockClient.messages.create.mock.calls[0][0].max_tokens).toBe(16384)
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({ envVar: 'MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS', value }),
+          expect.any(String)
+        )
+      }
+    )
+
+    it('accepts the largest value a non-streaming request can take', () => {
+      expect(resolveClaudeMaxOutputTokens('21333')).toBe(21333)
     })
   })
 })

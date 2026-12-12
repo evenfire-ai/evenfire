@@ -26,9 +26,44 @@ import type { LlmProvider } from './registryCore'
 import { type ToolNameEnvelopeKey, fromWireResponse, toWireRequest } from './toolWireNames'
 import type { ClassifiedError, SingleTurnProvider } from './types'
 
+// Tool-call arguments (e.g. inline file content for a workspace write) are
+// generated as output tokens, so a low ceiling truncates them mid-JSON with
+// stop_reason=max_tokens. Requests are non-streaming, so the ceiling also has
+// to keep worst-case generation under the SDK's 10-minute request timeout.
+const DEFAULT_MAX_OUTPUT_TOKENS = 16384
+// Anthropic charges the output-tokens-per-minute rate limit by the requested
+// max_tokens up front, so a low-tier key can need a smaller default than 16384
+// to avoid a 429 on every call. The upper bound is what the Anthropic SDK
+// estimates still fits a non-streaming request in its 10-minute timeout
+// (128k tokens per hour); newer SDK versions refuse non-streaming calls above it.
+const MAX_NON_STREAMING_OUTPUT_TOKENS = Math.floor((128_000 * 10) / 60)
+const MAX_OUTPUT_TOKENS_ENV = 'MCP_HOST_CLAUDE_MAX_OUTPUT_TOKENS'
+
+export function resolveClaudeMaxOutputTokens(
+  env: string | undefined = process.env[MAX_OUTPUT_TOKENS_ENV]
+): number {
+  if (env === undefined || env.trim() === '') return DEFAULT_MAX_OUTPUT_TOKENS
+  const parsed = Number(env)
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_NON_STREAMING_OUTPUT_TOKENS) {
+    logger.warn(
+      {
+        envVar: MAX_OUTPUT_TOKENS_ENV,
+        value: env,
+        min: 1,
+        max: MAX_NON_STREAMING_OUTPUT_TOKENS,
+        fallback: DEFAULT_MAX_OUTPUT_TOKENS,
+      },
+      `Ignoring invalid ${MAX_OUTPUT_TOKENS_ENV} (must be an integer within bounds); using fallback`
+    )
+    return DEFAULT_MAX_OUTPUT_TOKENS
+  }
+  return parsed
+}
+
 export class ClaudeProvider implements SingleTurnProvider {
   private client: Anthropic
   private defaultModel: string
+  private defaultMaxOutputTokens: number
 
   getVisualDeliveryLimits(operation: ImageTransportOperation) {
     return resolveOfficialVisualDeliveryLimits('claude', this.client.baseURL, operation)
@@ -41,6 +76,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       this.client = apiKeyOrClient
     }
     this.defaultModel = defaultModel
+    this.defaultMaxOutputTokens = resolveClaudeMaxOutputTokens()
     logger.info({ model: defaultModel }, 'Claude transport initialized')
   }
 
@@ -174,7 +210,7 @@ export class ClaudeProvider implements SingleTurnProvider {
             content: m.content,
           }
         }),
-        max_tokens: options?.max_tokens ?? 4096,
+        max_tokens: options?.max_tokens ?? this.defaultMaxOutputTokens,
         temperature: options?.temperature,
       },
       { signal: options?.signal }
@@ -230,7 +266,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       system: systemPrompt || undefined,
       messages: formattedMessages,
       tools: claudeTools.length > 0 ? claudeTools : undefined,
-      max_tokens: options?.max_tokens ?? 4096,
+      max_tokens: options?.max_tokens ?? this.defaultMaxOutputTokens,
       temperature: options?.temperature,
     }
     assertVisualRequestFits(
@@ -331,7 +367,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       system: systemBlocks.length > 0 ? systemBlocks : undefined,
       messages: formattedMessages,
       tools: claudeTools.length > 0 ? claudeTools : undefined,
-      max_tokens: options?.max_tokens ?? 4096,
+      max_tokens: options?.max_tokens ?? this.defaultMaxOutputTokens,
       temperature: options?.temperature,
     }
     assertVisualRequestFits(
@@ -414,7 +450,7 @@ export class ClaudeProvider implements SingleTurnProvider {
       model: this.defaultModel,
       system: systemBlocks.length > 0 ? systemBlocks : undefined,
       messages: claudeMessages,
-      max_tokens: options?.max_tokens ?? 4096,
+      max_tokens: options?.max_tokens ?? this.defaultMaxOutputTokens,
       temperature: options?.temperature,
     }
     assertVisualRequestFits(
