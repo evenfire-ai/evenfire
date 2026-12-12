@@ -71,7 +71,16 @@ type Binding = {
   communicationChannelRef?: string
 }
 
-type Audience = { userId: string }
+type Audience = { userId: string } | { teamId: string }
+
+// The trigger fields beside the binding. The requester counts only when
+// `namespace`, `name` and `caller` are all present.
+type TriggerIntent = {
+  namespace: string
+  name: string
+  caller: string
+  requesterUserId: string
+}
 
 function suffix(): string {
   return randomBytes(4).toString('hex')
@@ -134,16 +143,25 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     hostRef: string
     audience: Audience
     binding: Binding | null
+    intent?: TriggerIntent
   }): Promise<string> {
+    const { audience, binding, intent } = input
     const payload = {
-      metadata: input.binding ? { workflowTrigger: { providerBinding: input.binding } } : {},
+      metadata: binding ? { workflowTrigger: { ...intent, providerBinding: binding } } : {},
     }
     const result = await pool.query<{ id: string }>(
       `INSERT INTO workflow_approval_requests
-         (recipe_namespace, recipe_name, expires_at, status, target_user_id, payload, idempotency_key)
-       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4)
+         (recipe_namespace, recipe_name, expires_at, status, target_user_id, target_team_id,
+          payload, idempotency_key)
+       VALUES ($1, 'recipe', now() + INTERVAL '1 hour', 'pending', $2, $3, $4, $5)
        RETURNING id`,
-      [SANDBOX_NS, input.audience.userId, JSON.stringify(payload), `idem-${suffix()}`]
+      [
+        SANDBOX_NS,
+        'userId' in audience ? audience.userId : null,
+        'teamId' in audience ? audience.teamId : null,
+        JSON.stringify(payload),
+        `idem-${suffix()}`,
+      ]
     )
     const approvalRequestId = result.rows[0].id
     await pool.query(
@@ -219,17 +237,20 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
     audience: Audience
     providerUserId: string
     binding: Binding
+    intent?: TriggerIntent
   }): Promise<string> {
-    const { hostRef, audience, providerUserId, binding } = input
-    const approvalRequestId = await createApproval({ hostRef, audience, binding })
+    const { hostRef, audience, providerUserId, binding, intent } = input
+    const approvalRequestId = await createApproval({ hostRef, audience, binding, intent })
     await enqueueApprovalRequestedNotification(pool, {
       approvalRequestId,
       recipeNamespace: SANDBOX_NS,
       recipeName: 'recipe',
-      targetUserId: audience.userId,
+      ...('userId' in audience
+        ? { targetUserId: audience.userId }
+        : { targetTeamId: audience.teamId }),
       payload: {
         message: 'approve?',
-        metadata: { workflowTrigger: { providerBinding: binding } },
+        metadata: { workflowTrigger: { ...intent, providerBinding: binding } },
       },
       expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
     })
@@ -646,6 +667,122 @@ describeRealPostgres('Slack approval decisions and text-reply resolve', () => {
       approvalRequestId,
     ])
     expect(status.rows[0].status).toBe('approved')
+  })
+
+  // One approval with a team audience, its delivery claimed and acknowledged
+  // through the identity of an active member of that team.
+  async function teamDecisionSetup(input: { requesterUserId?: string } = {}) {
+    const s = scenario()
+    const userId = await createUser()
+    const team = await pool.query<{ id: string }>(
+      `INSERT INTO teams (id, name) VALUES (gen_random_uuid(), $1) RETURNING id`,
+      [`approvers-${suffix()}`]
+    )
+    const teamId = team.rows[0].id
+    await pool.query(
+      `INSERT INTO team_members (team_id, user_id, role, status) VALUES ($1, $2, 'admin', 'active')`,
+      [teamId, userId]
+    )
+    await pool.query(
+      `INSERT INTO team_workflow_triggers (team_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+      [teamId, SANDBOX_NS]
+    )
+    await pool.query(
+      `INSERT INTO workflow_recipe_allowed_teams (team_id, recipe_namespace, recipe_name) VALUES ($1, $2, 'recipe')`,
+      [teamId, SANDBOX_NS]
+    )
+    await pool.query(`INSERT INTO user_agents (user_id, agent_name) VALUES ($1, 'agent-a')`, [
+      userId,
+    ])
+    await createIdentity({ userId, workspaceId: s.workspaceId, accountId: 'U-CLICK' })
+    const cluster = fakeSlackChannelCluster()
+    const [namespace, name] = s.ref.split('/')
+    cluster.addChannel(
+      name,
+      { ...slackSpec({ flag: false, secret: `secret-${suffix()}` }), access: { users: [userId] } },
+      namespace
+    )
+    const approvalRequestId = await sentRequest({
+      hostRef: s.hostRef,
+      audience: { teamId },
+      providerUserId: 'U-CLICK',
+      binding: {
+        medium: 'slack',
+        providerChannelId: s.channelId,
+        providerWorkspaceId: s.workspaceId,
+        communicationChannelRef: s.ref,
+      },
+      ...(input.requesterUserId
+        ? {
+            intent: {
+              namespace: SANDBOX_NS,
+              name: 'recipe',
+              caller: s.hostRef,
+              requesterUserId: input.requesterUserId,
+            },
+          }
+        : {}),
+    })
+    const claims = jwt.decode(controlToken(s.hostRef)) as McpHostControlClaims
+    return {
+      s,
+      userId,
+      teamId,
+      approvalRequestId,
+      alias: aliasFor(s.ref),
+      gateway: cluster.gateway,
+      claims: { ...claims, hostRefs: [s.hostRef, 'agent-a'] },
+    }
+  }
+
+  async function decisionOf(approvalRequestId: string) {
+    const result = await pool.query(
+      `SELECT status, decision_maker->>'teamId' AS "teamId", decided_by_user_id AS "decidedBy"
+         FROM workflow_approval_requests WHERE id = $1`,
+      [approvalRequestId]
+    )
+    return result.rows
+  }
+
+  it('a Slack button of an active team member decides a team approval and records the team', async () => {
+    const setup = await teamDecisionSetup()
+    const { result, eventResult } = await decide(setup)
+
+    expect(result).toMatchObject({ ok: true })
+    expect(eventResult).toBe('decided')
+    expect(await decisionOf(setup.approvalRequestId)).toEqual([
+      { status: 'approved', teamId: setup.teamId, decidedBy: setup.userId },
+    ])
+  })
+
+  it('a Slack button of a deleted team member is refused and the team approval stays pending', async () => {
+    const setup = await teamDecisionSetup()
+    const deleted = await pool.query(
+      `UPDATE team_members SET status = 'deleted' WHERE team_id = $1 AND user_id = $2`,
+      [setup.teamId, setup.userId]
+    )
+    expect(deleted.rowCount).toBe(1)
+    const { result, eventResult } = await decide(setup)
+
+    expect(result).toEqual({ ok: false, status: 403, error: 'approval_not_authorized' })
+    // 'forbidden' is the team check; an identity that does not match records
+    // 'unverified_medium'.
+    expect(eventResult).toBe('forbidden')
+    expect(await decisionOf(setup.approvalRequestId)).toEqual([
+      { status: 'pending', teamId: null, decidedBy: null },
+    ])
+  })
+
+  it('a Slack button of a team member who is not the requester of the run is refused', async () => {
+    const requesterUserId = await createUser()
+    const setup = await teamDecisionSetup({ requesterUserId })
+    const { result, eventResult } = await decide(setup)
+
+    expect(result).toEqual({ ok: false, status: 403, error: 'approval_requester_mismatch' })
+    expect(eventResult).toBe('forbidden')
+    expect(await decisionOf(setup.approvalRequestId)).toEqual([
+      { status: 'pending', teamId: null, decidedBy: null },
+    ])
   })
 
   // The reader's can-approve route and the mcp-host resolve and provider
