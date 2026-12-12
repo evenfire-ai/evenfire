@@ -537,13 +537,17 @@ request is bound to a CommunicationChannel, control-api matches the clicker's
 Slack link for that workspace. It then requires that the alias names that
 CommunicationChannel, that the CommunicationChannel exists, that its Host is one
 of the Hosts the deciding caller acts for, and that the linked user can use it.
+It does not require the click to come from the workspace or the conversation
+the request was sent to. This is intended: the decision belongs to the person,
+so anyone who may decide the request can do it from any Slack workspace where
+their account is linked, including a channel shared through Slack Connect.
 Every other Slack decision matches the clicker's verified Slack account, which
 the confirmation above also records. Legacy `userNames` groups are a chat-only
 allowlist and are rejected as approval identity.
 
 ## Talk to the agent
 
-Message the app in a confirmed conversation. In a 1:1 DM any message reaches the
+Message the app in a DM, or in a channel where it is a member. In a 1:1 DM any message reaches the
 agent. In a channel, with the default **Only reply when mentioned**, mention the
 app. `workflow-approval-request-reader` verifies the Slack signature, hands the
 message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and

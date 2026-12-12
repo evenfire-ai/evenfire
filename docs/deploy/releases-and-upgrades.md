@@ -1007,6 +1007,17 @@ Roll the images in this order:
 4. control-ui. Before control-api has rolled, the channel edit page cannot read
    the Slack permission and shows that it cannot verify it.
 
+If you roll control-api back to an image older than this release, a Slack link
+removed while that image serves comes back after you upgrade again: the older
+image disables only the account of the conversation, and the link in
+`external_channel_identities` stays active, so the person's next message restores
+the account. Remove those links again after the upgrade.
+
+When a CommunicationChannel's `spec.hostRef` changes, control-api can accept
+delivery claims, acknowledgements and failures from the previous Host for up to
+30 seconds, because it keeps each channel's Host in memory for that time.
+Linking and resolving senders reads the Host live.
+
 Deploy channel-reader before mcp-host for this release. With a new mcp-host and
 an old channel-reader, two communication channels of one Host that serve the
 same conversation get separate sessions, but the old channel-reader still
@@ -1019,17 +1030,24 @@ prompt after that approval has ended, when the second channel asks: for up to
 it because no approval is pending.
 
 The order above still has a window. From the control-api rollout until mcp-host
-has rolled, Slack workflow approval notifications stop: control-api refuses the
-old components' delivery claims with `communication_channel_ref_required`, and
-the old mcp-host refuses the new channel-reader's claims. Once both have
-rolled:
+has rolled, every Slack notification that channel-reader claims stops: workflow
+approval requests and updates, run results and plugin notifications. control-api
+refuses the old components' delivery claims with
+`communication_channel_ref_required`, and the old mcp-host refuses the new
+channel-reader's claims. The reverse pair stops them too: a new mcp-host answers
+every Slack claim of an old channel-reader with
+`400 communicationChannelRef is required`, which happens when channel-reader is
+rolled back alone or when both roll at the same time. This window is accepted:
+no component accepts the old claim for one more release. It belongs to the
+upgrade that crosses this release, not to later ones. Once both have rolled:
 
 - an approval request is sent only while it is still pending and has not
   expired, so a request that expires or is decided elsewhere during the window
   never reaches Slack;
 - an approval update (for example approved or denied) is sent only within
   5 minutes of the change, so an update older than that is lost;
-- a run result is sent late, if it is less than 7 days old.
+- a run result is sent late, if it is less than 7 days old;
+- a plugin notification is sent late, if it is less than 72 hours old.
 
 Keep the time between the control-api and mcp-host rollouts short, and check
 right after the apply that host-context-controller moved every Host:
