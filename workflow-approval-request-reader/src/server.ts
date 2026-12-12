@@ -67,8 +67,8 @@ type RequestStage =
   | 'slack_handoff'
   | 'background_message'
 const rateLimitBuckets = new Map<string, { windowStartedAt: number; count: number }>()
-// Expired buckets are removed at most once per window (rateLimitAllowed): the key
-// holds a target id or channel the sender chooses, so the map must not keep them.
+// Expired buckets are removed at most once per window (rateLimitAllowed), so the map does
+// not keep a bucket for every target or channel that ever sent an authenticated request.
 let rateLimitSweepAt = 0
 // In-memory dedupe of Teams provider events is a best-effort retry guard only. A rolling
 // restart can allow a Teams retry through again; downstream approval handling must remain
