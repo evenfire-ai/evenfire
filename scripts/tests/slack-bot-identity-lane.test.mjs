@@ -114,9 +114,9 @@ test('the apps config refuses a missing field and a shared token', () => {
 })
 
 // The fake provider over HTTP, as control-api calls it. `serve` listens on
-// a free port; requests carry the bot token as a bearer header, as
-// control-api's slackAuthTest does (POST, JSON content type). Slack reads
-// users.info's `user` from the query string or a form body.
+// a free port; requests carry the bot token as a bearer header. auth.test is
+// POST and users.info is GET with `?user=`, as control-api's `callSlack` sends
+// them; the form-body case is the POST form Slack also accepts.
 const EMAIL_SCOPE = 'users:read.email'
 const HUMAN = fixture.workspace.humanUserId
 const HUMAN_EMAIL = fixture.workspace.users[HUMAN].email
@@ -137,15 +137,14 @@ async function withFakeProvider(fixtureForRun, run) {
 }
 
 async function slackCall(root, method, token, { query = '', form = null } = {}) {
-  const headers = { authorization: `Bearer ${token}` }
-  let body
+  const headers = { authorization: `Bearer ${token}`, 'content-type': 'application/json' }
+  const init = { method: method === 'auth.test' ? 'POST' : 'GET', headers }
   if (form) {
+    init.method = 'POST'
+    init.body = new URLSearchParams(form).toString()
     headers['content-type'] = 'application/x-www-form-urlencoded'
-    body = new URLSearchParams(form).toString()
-  } else {
-    headers['content-type'] = 'application/json'
   }
-  const response = await fetch(`${root}/${method}${query}`, { method: 'POST', headers, body })
+  const response = await fetch(`${root}/${method}${query}`, init)
   return { status: response.status, scopes: response.headers.get('x-oauth-scopes'), body: await response.json() }
 }
 
@@ -328,12 +327,14 @@ test('the fixture carries only generic Slack ids', () => {
 })
 
 const laneObjects = require(path.join(laneDir, 'lane-objects.cjs'))
+const ACCESS_USER_ID = '00000000-0000-4000-8000-000000000001'
 
 test('the lane objects give the fake provider and each channel the same per-run credentials', () => {
   const list = laneObjects.buildLaneObjects(fixture, {
     namespace: 'channels',
     hostRef: 'chatllm',
     readerOrigin: 'http://reader.example.test:8098',
+    accessUserId: ACCESS_USER_ID,
   })
   assert.equal(list.kind, 'List')
   assert.equal(list.items.length, 1 + 2 * laneObjects.APPS.length)
@@ -350,6 +351,7 @@ test('the lane objects give the fake provider and each channel the same per-run 
     const cc = list.items.find(item => item.kind === 'CommunicationChannel' && item.metadata.name === channel)
     assert.equal(apps.apps[key].name, channel)
     assert.equal(cc.spec.hostRef, 'chatllm')
+    assert.deepEqual(cc.spec.access, { users: [ACCESS_USER_ID] })
     assert.equal(cc.spec.credentialsSecretRef.name, secret.metadata.name)
     assert.equal(cc.spec.slackSettings.replyOnlyWhenMentioned, true)
     assert.equal(cc.spec.slackSettings.workspaceId, 'T00000001')
@@ -363,6 +365,7 @@ test('the lane objects give the fake provider and each channel the same per-run 
     namespace: 'channels',
     hostRef: 'chatllm',
     readerOrigin: 'http://reader.example.test:8098',
+    accessUserId: ACCESS_USER_ID,
   })
   assert.notEqual(
     JSON.parse(other.items[0].stringData['apps.json']).apps.A.token,
@@ -371,6 +374,15 @@ test('the lane objects give the fake provider and each channel the same per-run 
   assert.throws(
     () => laneObjects.buildLaneObjects(fixture, { namespace: 'channels', hostRef: '', readerOrigin: 'x' }),
     /hostRef is required/
+  )
+  assert.throws(
+    () =>
+      laneObjects.buildLaneObjects(fixture, {
+        namespace: 'channels',
+        hostRef: 'chatllm',
+        readerOrigin: 'http://reader.example.test:8098',
+      }),
+    /accessUserId is required/
   )
 })
 

@@ -16,13 +16,18 @@
 #
 # Email link: the fixture's human (workspace.humanUserId) has the email of
 # workspace.users, which must belong to exactly one active Evenfire user (the T2
-# seed's admin). channel-reader authorizes each handed-off message, so control-api
-# links that Slack account to the user by email. After the replay the lane reads
+# seed's admin). The lane names that user in the access of each lane channel; the
+# user must already have the agent $HOST_REF, directly or through a team, which
+# the lane does not check. channel-reader authorizes each handed-off message, so
+# control-api links that Slack account to the user by email, which it does only
+# for a user who may use the receiving channel. After the replay the lane reads
 # the account's active identity from control-postgres and requires origin
 # `email`; the value is kept in <run dir>/email-link.txt. Before the run the lane
-# refuses a profile that already holds an identity or an unmatched sender of the
-# fixture's team, and on exit it deletes that team's identities, unmatched
-# senders and projected account rows.
+# refuses a profile that already holds an identity or a remembered sender of the
+# fixture's team, and on exit it deletes that team's identities, remembered
+# senders and projected account rows. A remembered sender is a row of
+# external_channel_unmatched_senders: control-api writes one for a sender whose
+# email lookup linked nobody, also when the matched user may not use the channel.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
@@ -166,21 +171,24 @@ create NetworkPolicies from $LANE_DIR/manifests.yaml ($CHANNELS_NS and $CONTROL_
 set $SLACK_ROOT_ENV on deployment/$CONTROL_API in $CONTROL_PLANE_NS; removed on exit
 replay $(node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(f.scenarios.reduce((n,s)=>n+s.deliveries.length,0)+" deliveries in "+f.scenarios.length+" scenarios")' "$LANE_DIR/envelopes.json")
 expect $(expected_provider_events) Provider Event line(s) in $CHANNEL_READER
-read $POSTGRES in $CONTROL_PLANE_NS: refuse identities or unmatched senders of Slack team $FIXTURE_TEAM
+read $POSTGRES in $CONTROL_PLANE_NS: refuse identities or remembered senders of Slack team $FIXTURE_TEAM
   left by an earlier run; require exactly one active user with the email $FIXTURE_EMAIL
+  and read that user's id, which the access of each lane CommunicationChannel names
 require Slack account $FIXTURE_USER linked to that user with origin email after the replay
   (<run dir>/email-link.txt)
-delete on exit the identities, unmatched senders and projected Slack account rows of team $FIXTURE_TEAM
+delete on exit the identities, remembered senders and projected Slack account rows of team $FIXTURE_TEAM
 PLAN
 }
 
 validate_environment
-# The lane's only SQL. Every value in it was checked by read_fixture_identity.
-# Keywords are upper case: the tests' kubectl stub classes a call by its
-# lower-case verbs. psql runs the cleanup's three statements of one -c string
-# in one transaction.
+# The lane's only SQL. The only values substituted into it are $FIXTURE_TEAM,
+# $FIXTURE_USER and $FIXTURE_EMAIL, which read_fixture_identity checked; the
+# rest is this script's own text. Keywords are upper case: the tests' kubectl
+# stub classes a call by its lower-case verbs. psql runs the cleanup's three
+# statements of one -c string in one transaction.
 SQL_LANE_ROWS="SELECT (SELECT count(*) FROM external_channel_identities WHERE provider_scope_id = '$FIXTURE_TEAM'), (SELECT count(*) FROM external_channel_unmatched_senders WHERE provider_scope_id = '$FIXTURE_TEAM')"
 SQL_FIXTURE_USERS="SELECT count(*) FROM users WHERE lower(email) = lower('$FIXTURE_EMAIL') AND lifecycle_state = 'active'"
+SQL_FIXTURE_USER_ID="SELECT id FROM users WHERE lower(email) = lower('$FIXTURE_EMAIL') AND lifecycle_state = 'active'"
 SQL_EMAIL_LINK="SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id WHERE i.medium = 'slack' AND i.provider_scope_id = '$FIXTURE_TEAM' AND i.provider_account_id = '$FIXTURE_USER' AND i.disabled_at IS NULL AND lower(u.email) = lower('$FIXTURE_EMAIL')"
 SQL_CLEANUP="DELETE FROM external_channel_identities WHERE provider_scope_id = '$FIXTURE_TEAM'; DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = '$FIXTURE_TEAM'; DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = '$FIXTURE_TEAM' AND projected"
 if [ "$DRY_RUN" = true ]; then
@@ -355,7 +363,7 @@ cleanup() {
   if [ "$DB_ROWS_POSSIBLE" = true ]; then
     # The replay can have made control-api link or record the fixture's sender.
     # Only rows of the fixture's Slack team go; the preconditions refused a
-    # profile that already held identities or unmatched senders of that team.
+    # profile that already held identities or remembered senders of that team.
     cleanup_step 20 log -n "$CONTROL_PLANE_NS" exec "$POSTGRES" -- "${PSQL_ARGS[@]}" "$SQL_CLEANUP" || failed=1
   fi
   if [ "$CREATED_MANIFESTS" = true ]; then
@@ -462,6 +470,10 @@ note_rows_leftover external_channel_unmatched_senders "$lane_unmatched"
 fixture_users="$(db_read "$SQL_FIXTURE_USERS")" || die "cannot read the users with the fixture email from $POSTGRES"
 [ "$fixture_users" = 1 ] ||
   die "exactly one active Evenfire user must have the fixture email $FIXTURE_EMAIL, found '$fixture_users'; the lane creates no user"
+fixture_user_id="$(db_read "$SQL_FIXTURE_USER_ID")" || die "cannot read the id of the fixture user from $POSTGRES"
+fixture_user_id_re='^[0-9a-f-]{36}$'
+[[ "$fixture_user_id" =~ $fixture_user_id_re ]] ||
+  die "unexpected id of the fixture user from $POSTGRES: '$fixture_user_id'"
 kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" ||
   die "$CHANNEL_READER is not Ready before the run"
 revision_before="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||
@@ -477,7 +489,8 @@ ok "preconditions hold on $KUBECONTEXT"
 
 header 'Setup'
 CREATED_OBJECTS=true
-node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" |
+node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" \
+  "$fixture_user_id" |
   kctl create -f - >/dev/null ||
   die 'cannot create the lane channels and their Secrets'
 CREATED_MANIFESTS=true

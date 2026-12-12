@@ -386,15 +386,36 @@ rejected by the CRD's `anyOf`. See the
 
 ## Turn on email linking
 
-Every Slack channel requires the `users:read.email` bot scope. With it, a Slack
-sender whose Slack email equals the email of exactly one active Evenfire user is
-linked to that user the first time they write to the app, with no code. Members
-mode and channel access still decide whether the linked person may use the
-agent. Without the scope, the channel keeps the links it has and links nobody
-new: a message from a sender who is not linked gets no answer and no notice,
-and the channel's edit page shows an error that names the scope. control-api
-reads the scope from `auth.test`, and Slack's `users.info` returns no email
-without it.
+Every Slack channel requires the `users:read.email` bot scope. With it, a
+message links its Slack sender to an Evenfire user, with no code, when both of
+these hold:
+
+- the sender's Slack email equals the email of exactly one active Evenfire user;
+- that user can use the channel: they have the channel's agent, directly or
+  through a team, and the channel's access names them or one of their teams.
+
+Slack guests, bots and deactivated accounts are never linked by email, whatever
+email they have. A guest can link with a code
+([Confirm your Slack identity](#confirm-your-slack-identity)).
+
+When the matched user cannot use the channel, no link is written and the app
+answers with the notice about **Social channels > Slack**. Once that user gets
+access, the sender's next message writes the link.
+
+When a lookup does not link the sender, because no single active user matches,
+the matched user cannot use the channel, or the account is one that is never
+linked by email, Evenfire remembers that result on the channel for up to one day
+instead of asking Slack on every message. These changes in Evenfire take effect on the
+sender's next message: the matched user gets access to the channel, a user is
+created with the sender's email, or a user's email is changed to it. A change
+made only in Slack, such as a corrected email or a guest who becomes a full
+member, can take up to one day to have an effect. Until then the person can link
+with a code.
+
+Without the scope, the channel keeps the links it has and links nobody new: a
+message from a sender who is not linked gets no answer and no notice, and the
+channel's edit page shows an error that names the scope. control-api reads the
+scope from `auth.test`, and Slack's `users.info` returns no email without it.
 
 Email linking replaces `verify` for new people. The code link
 ([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
@@ -403,7 +424,8 @@ person whose Slack email differs from their Evenfire email.
 Email linking trusts the email that Slack reports for the account. Whoever
 controls that email in your Slack workspace, its Owners and Admins, SCIM
 provisioning, or the SAML identity provider that manages its accounts, can
-link a Slack account to the Evenfire user with the same email.
+link a Slack account to the Evenfire user with the same email. Guests, bots
+and deactivated accounts are never linked by email.
 
 A link persists until it is removed. Evenfire does not check the email again,
 so a link stays when the Slack email changes later. The person removes their

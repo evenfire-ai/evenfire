@@ -2,11 +2,13 @@
 // Prints, as one Kubernetes v1 List on stdout, the per-run objects of the Slack
 // bot identity lane: the fake provider's apps.json Secret, and for each fake
 // app a credentials Secret plus a Slack CommunicationChannel on the given Host
-// with replyOnlyWhenMentioned true. Bot tokens and signing secrets are
-// generated here for each run and only ever written to this stdout, which the
-// lane pipes into `kubectl create -f -`.
+// with replyOnlyWhenMentioned true, whose access names one Evenfire user.
+// control-api links a Slack sender by email only when the matched user may use
+// the receiving channel. Bot tokens and signing secrets are generated here for
+// each run and only ever written to this stdout, which the lane pipes into
+// `kubectl create -f -`.
 //
-//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin>
+//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId>
 
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -25,8 +27,12 @@ function credentialsSecretName(channel) {
   return `cc-${channel}-credentials`
 }
 
-function buildLaneObjects(fixture, { namespace, hostRef, readerOrigin }, random = randomHex) {
-  for (const [name, value] of Object.entries({ namespace, hostRef, readerOrigin })) {
+function buildLaneObjects(
+  fixture,
+  { namespace, hostRef, readerOrigin, accessUserId },
+  random = randomHex
+) {
+  for (const [name, value] of Object.entries({ namespace, hostRef, readerOrigin, accessUserId })) {
     if (!value) throw new Error(`${name} is required`)
   }
   const apps = {}
@@ -65,6 +71,7 @@ function buildLaneObjects(fixture, { namespace, hostRef, readerOrigin }, random 
       metadata: { name: channel, namespace, labels: LANE_LABELS },
       spec: {
         hostRef,
+        access: { users: [accessUserId] },
         credentialsSecretRef: { name: credentialsSecretName(channel) },
         slackSettings: {
           botHandle: fixture.apps[key].userName,
@@ -80,12 +87,14 @@ function buildLaneObjects(fixture, { namespace, hostRef, readerOrigin }, random 
 }
 
 function main(argv) {
-  const [fixturePath, namespace, hostRef, readerOrigin] = argv
+  const [fixturePath, namespace, hostRef, readerOrigin, accessUserId] = argv
   if (!fixturePath) {
-    throw new Error('usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin>')
+    throw new Error(
+      'usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId>'
+    )
   }
   const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
-  const list = buildLaneObjects(fixture, { namespace, hostRef, readerOrigin })
+  const list = buildLaneObjects(fixture, { namespace, hostRef, readerOrigin, accessUserId })
   process.stdout.write(`${JSON.stringify(list)}\n`)
 }
 
