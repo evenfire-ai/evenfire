@@ -44,6 +44,18 @@ describe('reachableMode', () => {
     expect(mismatches).toHaveLength(0)
   })
 
+  it('an empty owner is never listed: Manual, while a real listed owner reaches Allow all', () => {
+    const block = (approvers: string[]) => ({
+      modeCeiling: 'allow_all',
+      defaultPolicy: 'designated_approvers',
+      channels: { slack: { enabled: true, approvers } },
+    })
+    expect(reachableMode(block(['']), 'slack', '')).toBe('manual')
+    expect(reachableMode(block(['person-a@example.test']), 'slack', 'person-a@example.test')).toBe(
+      'allow_all'
+    )
+  })
+
   it('the fixture has 1800 rows and at least one row of each mode', () => {
     expect(REACH.rows).toHaveLength(1800)
     for (const mode of ['manual', 'auto', 'allow_all']) {

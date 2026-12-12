@@ -337,7 +337,8 @@ function cardOutcomePairs(
         ...listedBefore[channel].approvers,
         ...listedAfter[channel].approvers,
       ])
-      owners.push(...[...people].sort())
+      // An empty owner never runs above Manual, so it is not an owner to check.
+      owners.push(...[...people].filter(person => person !== '').sort())
     }
     for (const owner of owners) {
       pairs.push({

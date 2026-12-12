@@ -234,7 +234,7 @@ export function modeRank(mode: ApprovalMode): 0 | 1 | 2 {
  * capped at manual when its switch is off; otherwise by the policy: `open`
  * allows allow_all, `cli_only` and an unknown policy cap at manual, and
  * `designated_approvers` allows allow_all only when the channel is enabled
- * and lists `owner`. `owner` undefined is anyone not listed. Pinned to every
+ * and lists `owner`. `owner` undefined or '' is anyone not listed. Pinned to every
  * row of mcp-host's mcp-host-approval-reach.json by the reach test.
  */
 export function reachableMode(
@@ -252,8 +252,12 @@ export function reachableMode(
     } else if (effective.policy === 'open') {
       cap = 'allow_all'
     } else if (effective.policy === 'designated_approvers') {
+      // An empty owner never runs above Manual (as mcp-host's readChannelCap).
       cap =
-        settings.enabled && owner !== undefined && settings.approvers.includes(owner)
+        settings.enabled &&
+        owner !== undefined &&
+        owner !== '' &&
+        settings.approvers.includes(owner)
           ? 'allow_all'
           : 'manual'
     } else {

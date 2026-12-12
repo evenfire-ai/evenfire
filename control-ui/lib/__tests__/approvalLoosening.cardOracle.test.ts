@@ -410,6 +410,21 @@ describe('cardLooseningLines: named cases', () => {
     ).toEqual([{ channel: 'slack', owner: PERSON_B, now: 'manual', after: 'auto' }])
   })
 
+  it('an added empty owner yields no line, an added real id does (the partner)', () => {
+    expect(
+      cardLooseningLines({
+        before: onlyListed([PERSON_A]),
+        after: onlyListed([PERSON_A, '']),
+      })
+    ).toEqual([])
+    expect(
+      cardLooseningLines({
+        before: onlyListed([PERSON_A]),
+        after: onlyListed([PERSON_A, PERSON_B]),
+      })
+    ).toEqual([{ channel: 'slack', owner: PERSON_B, now: 'manual', after: 'auto' }])
+  })
+
   it('a removed person yields none', () => {
     const input = { before: onlyListed([PERSON_A, PERSON_B]), after: onlyListed([PERSON_A]) }
     expect(cardLooseningLines(input)).toEqual([])
