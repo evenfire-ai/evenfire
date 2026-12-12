@@ -86,6 +86,8 @@ type Lookups = {
     channel: { namespace: string; name: string }
   ) => FakeAdapter | undefined
   adapterForChannel: (medium: string, channel: CommunicationChannelCRD) => FakeAdapter | undefined
+  adapterForMessage: (message: Message) => FakeAdapter | undefined
+  adapterForChannelType: (medium: string) => FakeAdapter | undefined
   rememberTeamsConversation: (...args: unknown[]) => void
 }
 
@@ -287,6 +289,24 @@ describe('reader adapter binding', () => {
     expect(warnings().join('\n')).not.toContain('fixture-nonce')
     expect(confirmSlackLinkSession).not.toHaveBeenCalled()
     expect(confirmTeamsLinkSession).not.toHaveBeenCalled()
+  })
+
+  it("a message without a channel ref never gets the medium's default adapter", async () => {
+    const c0 = telegramChannel('c0', S0)
+    state.secrets.set(S0, 'granted')
+    const reader = newReader()
+    await bindDirect(reader, [c0])
+    const c0Adapter = telegramAdapterOf(reader, 'c0')
+    const withRef = telegramMessage(c0, 'm-c0')
+
+    expect(lookups(reader).adapterForMessage({ ...withRef, providerIdentity: undefined })).toBe(
+      undefined
+    )
+    // Witnesses: the same message with its ref gets the channel's adapter, which
+    // is also the default one the lookup above could have returned.
+    expect(c0Adapter).toBeDefined()
+    expect(lookups(reader).adapterForMessage(withRef)).toBe(c0Adapter)
+    expect(lookups(reader).adapterForChannelType('telegram')).toBe(c0Adapter)
   })
 
   describe('a queued job whose CC lost its adapter is skipped before the agent runs', () => {
