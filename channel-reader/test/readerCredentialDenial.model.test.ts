@@ -908,14 +908,6 @@ describe('reader credential denial model', () => {
     expect(witness.swaps).toBeGreaterThan(0)
     expect(witness.denials).toBeGreaterThan(0)
     expect(witness.foreignDenials).toBeGreaterThan(0)
-    require('node:fs').appendFileSync(
-      process.env.WITNESS_OUT ?? '/dev/null',
-      JSON.stringify({
-        foreignOnlyPasses: witness.foreignOnlyPasses,
-        foreignOnlyNoReadable: witness.foreignOnlyNoReadable,
-        foreignDenials: witness.foreignDenials,
-      }) + '\n'
-    )
     expect(witness.foreignOnlyPasses).toBeGreaterThan(0)
     expect(witness.restChecks).toBeGreaterThan(0)
     expect(witness.startRejections).toBeGreaterThan(0)
