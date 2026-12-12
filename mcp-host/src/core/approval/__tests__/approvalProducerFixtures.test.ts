@@ -25,15 +25,19 @@ import {
   CUSTOM_TOOL_PROBE,
   MCP_TOOL_PROBE,
   type ProducerFile,
+  type ReachRow,
   type ToolDelta,
   buildApprovalProducerFixtures,
+  buildApprovalReachFixture,
 } from './approvalProducerFixtures.build'
 
 const UPDATE = process.env.UPDATE_WIRE_GOLDENS === '1'
 const WIRE_DIR = join(__dirname, '..', '..', '..', '..', 'test', 'fixtures', 'wire')
 const TOOL_FILE = 'mcp-host-tool-approval.json'
 const ASKS_FILE = 'mcp-host-approval-asks.json'
+const REACH_FILE = 'mcp-host-approval-reach.json'
 const SIZE_BUDGET_BYTES = 512 * 1024
+const REACH_SIZE_BUDGET_BYTES = 768 * 1024
 
 /** The asks key's fields, in key order, with every value each one takes. */
 const KEY_VALUES: ReadonlyArray<readonly [string, readonly string[]]> = [
@@ -52,6 +56,13 @@ function serialize(file: ProducerFile): string {
   return `${JSON.stringify(file, null, 2)}\n`
 }
 
+/** The reach file: `_source`, then each row as compact JSON on its own line. */
+function serializeReach(file: ProducerFile): string {
+  const { rows, ...rest } = file as ProducerFile & { rows: unknown[] }
+  const lines = rows.map(row => `    ${JSON.stringify(row)}`).join(',\n')
+  return `{\n  "_source": ${JSON.stringify(rest._source)},\n  "rows": [\n${lines}\n  ]\n}\n`
+}
+
 function headCommit(): string {
   const commit = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()
   if (!/^[0-9a-f]{40}$/.test(commit)) {
@@ -66,13 +77,17 @@ function withoutCommit(file: ProducerFile): ProducerFile {
 }
 
 /** Writes the file in record mode; in both modes, the file must equal what mcp-host computes. */
-function pin(file: string, produced: ProducerFile): void {
+function pin(
+  file: string,
+  produced: ProducerFile,
+  write: (file: ProducerFile) => string = serialize
+): void {
   const path = join(WIRE_DIR, file)
   if (UPDATE) {
     mkdirSync(WIRE_DIR, { recursive: true })
     writeFileSync(
       path,
-      serialize({ ...produced, _source: { commit: headCommit(), ...produced._source } })
+      write({ ...produced, _source: { commit: headCommit(), ...produced._source } })
     )
   }
   expect(existsSync(path), `${file} is missing: run with UPDATE_WIRE_GOLDENS=1`).toBe(true)
@@ -453,5 +468,123 @@ describe('approval producer fixtures for Control UI', () => {
 
   it('leaves the environment as it found it', () => {
     expect({ ...process.env }).toEqual(envBefore)
+  })
+})
+
+describe('mcp-host-approval-reach.json', () => {
+  const produced = buildApprovalReachFixture()
+
+  /** The mode of the one row with these inputs. */
+  function modeAt(inputs: Partial<ReachRow>): string {
+    const rows = produced.rows.filter(row =>
+      Object.entries(inputs).every(([field, value]) => row[field as keyof ReachRow] === value)
+    )
+    expect(rows, JSON.stringify(inputs)).toHaveLength(1)
+    return rows[0].mode
+  }
+
+  it('has 1800 rows, one per input combination', () => {
+    expect(produced.rows).toHaveLength(4 * 3 * 5 * 3 * 2 * 5)
+    const keys = produced.rows.map(row =>
+      [row.ceiling, row.channelSwitch, row.policy, row.enabled, row.owner, row.channelType].join(
+        '|'
+      )
+    )
+    expect(new Set(keys).size).toBe(1800)
+  })
+
+  it('equals what mcp-host computes, as committed', () => {
+    pin(REACH_FILE, produced, serializeReach)
+  })
+
+  it('keeps the file under 768 KiB', () => {
+    const commit = '0'.repeat(40)
+    const bytes = Buffer.byteLength(
+      serializeReach({ ...produced, _source: { commit, ...produced._source } })
+    )
+    expect(bytes).toBeLessThan(REACH_SIZE_BUDGET_BYTES)
+  })
+
+  it('records the modes the spec names', () => {
+    const telegram: Partial<ReachRow> = {
+      channelType: 'telegram',
+      policy: 'designated_approvers',
+      enabled: 'absent',
+      channelSwitch: 'absent',
+      ceiling: 'auto',
+    }
+    expect(modeAt({ ...telegram, owner: 'listed' })).toBe('auto')
+    expect(modeAt({ ...telegram, owner: 'not_listed' })).toBe('manual')
+    expect(modeAt({ ...telegram, owner: 'listed', enabled: 'off' })).toBe('manual')
+    expect(
+      modeAt({
+        channelType: 'email',
+        channelSwitch: 'absent',
+        policy: 'channel_users',
+        ceiling: 'allow_all',
+        enabled: 'absent',
+        owner: 'listed',
+      })
+    ).toBe('manual')
+    expect(
+      modeAt({
+        channelType: 'email',
+        channelSwitch: 'on',
+        policy: 'channel_users',
+        ceiling: 'allow_all',
+        enabled: 'absent',
+        owner: 'listed',
+      })
+    ).toBe('allow_all')
+    expect(
+      modeAt({
+        channelType: 'rpc',
+        policy: 'cli_only',
+        ceiling: 'auto',
+        channelSwitch: 'absent',
+        enabled: 'absent',
+        owner: 'listed',
+      })
+    ).toBe('auto')
+    expect(
+      modeAt({
+        channelType: 'slack',
+        policy: 'unknown',
+        ceiling: 'allow_all',
+        channelSwitch: 'absent',
+        enabled: 'absent',
+        owner: 'listed',
+      })
+    ).toBe('manual')
+    expect(
+      modeAt({
+        channelType: 'teams',
+        policy: 'unset',
+        ceiling: 'absent',
+        channelSwitch: 'absent',
+        enabled: 'absent',
+        owner: 'listed',
+      })
+    ).toBe('allow_all')
+    expect(
+      modeAt({
+        channelType: 'slack',
+        policy: 'cli_only',
+        ceiling: 'allow_all',
+        channelSwitch: 'on',
+        enabled: 'absent',
+        owner: 'listed',
+      })
+    ).toBe('manual')
+    expect(
+      modeAt({
+        channelType: 'telegram',
+        policy: 'channel_users',
+        ceiling: 'manual',
+        channelSwitch: 'on',
+        enabled: 'on',
+        owner: 'listed',
+      })
+    ).toBe('manual')
   })
 })

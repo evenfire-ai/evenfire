@@ -77,7 +77,14 @@ import { type GitReadAvailability, probeGitReadWith } from '../../tools/gitRead/
 import { NativeToolRegistry } from '../../tools/nativeToolRegistry'
 import type { WorkflowCallerContext } from '../../tools/workflowShared'
 import type { Attachment } from '../../types'
-import { type ApprovalMode, effectiveApprovalMode, readChannelCap } from '../approvalMode'
+import {
+  type ApprovalConfigSnapshot,
+  type ApprovalMode,
+  effectiveApprovalMode,
+  readChannelCap,
+  readModeCeiling,
+  requestedApprovalMode,
+} from '../approvalMode'
 import { decideApproval } from '../decideApproval'
 
 export const CHANNEL_TYPES = ['rpc', 'telegram', 'slack', 'teams', 'email'] as const
@@ -1247,5 +1254,118 @@ export async function buildApprovalProducerFixtures(): Promise<ApprovalProducerF
     }
   } finally {
     await closeGfsRuntime(runtime)
+  }
+}
+
+/** The synthetic owners of the reach rows: one the Host lists, one it does not. */
+export const REACH_LISTED_OWNER = 'listed-owner@example.test'
+export const REACH_OTHER_OWNER = 'other-owner@example.test'
+/** A `defaultPolicy` outside the CRD enum, as a dev-mode or ConfigMap Host can carry. */
+export const REACH_UNKNOWN_POLICY = 'not-a-policy'
+
+export const REACH_CEILINGS = ['absent', 'manual', 'auto', 'allow_all'] as const
+export const REACH_SWITCHES = ['absent', 'on', 'off'] as const
+export const REACH_POLICIES = [
+  'unset',
+  'channel_users',
+  'designated_approvers',
+  'cli_only',
+  'unknown',
+] as const
+export const REACH_ENABLED = ['absent', 'on', 'off'] as const
+export const REACH_OWNERS = ['listed', 'not_listed'] as const
+export const REACH_CHANNEL_TYPES = ['rpc', 'email', 'telegram', 'slack', 'teams'] as const
+
+export interface ReachRow {
+  ceiling: (typeof REACH_CEILINGS)[number]
+  channelSwitch: (typeof REACH_SWITCHES)[number]
+  policy: (typeof REACH_POLICIES)[number]
+  enabled: (typeof REACH_ENABLED)[number]
+  owner: (typeof REACH_OWNERS)[number]
+  channelType: (typeof REACH_CHANNEL_TYPES)[number]
+  /** The Host's approval block this row was computed from. */
+  block: Record<string, unknown>
+  /** The channel cap: the channel switch, then the policy for this owner. */
+  cap: ApprovalMode
+  /** The mode a session runs at: min(requested, ceiling, cap), asking for allow_all. */
+  mode: ApprovalMode
+}
+
+export interface ReachFile extends ProducerFile {
+  _source: {
+    commit?: string
+    listedOwner: typeof REACH_LISTED_OWNER
+    otherOwner: typeof REACH_OTHER_OWNER
+    unknownPolicy: typeof REACH_UNKNOWN_POLICY
+  }
+  rows: ReachRow[]
+}
+
+/** The Host block for one row. The rpc channel has no block of its own. */
+function reachBlock(
+  row: Pick<ReachRow, 'ceiling' | 'channelSwitch' | 'policy' | 'enabled' | 'channelType'>
+): Record<string, unknown> {
+  const block: Record<string, unknown> = {}
+  if (row.ceiling !== 'absent') block.modeCeiling = row.ceiling
+  if (row.policy !== 'unset') {
+    block.defaultPolicy = row.policy === 'unknown' ? REACH_UNKNOWN_POLICY : row.policy
+  }
+  if (row.channelType !== 'rpc') {
+    const entry: Record<string, unknown> = {}
+    if (row.channelSwitch !== 'absent') entry.allowModeChange = row.channelSwitch === 'on'
+    if (row.enabled !== 'absent') entry.enabled = row.enabled === 'on'
+    entry.approvers = [REACH_LISTED_OWNER]
+    block.channels = { [row.channelType]: entry }
+  }
+  return block
+}
+
+/**
+ * Every input combination of the four readers mcp-host composes for a
+ * session's mode (stateMachine.ts:755-767): the ceiling, the channel switch,
+ * the policy, the channel block's enabled flag, the session owner and the
+ * channel type, each with the mode and the cap that mcp-host computes.
+ */
+export function buildApprovalReachFixture(): ReachFile {
+  const rows: ReachRow[] = []
+  for (const ceiling of REACH_CEILINGS)
+    for (const channelSwitch of REACH_SWITCHES)
+      for (const policy of REACH_POLICIES)
+        for (const enabled of REACH_ENABLED)
+          for (const owner of REACH_OWNERS)
+            for (const channelType of REACH_CHANNEL_TYPES) {
+              const block = reachBlock({ ceiling, channelSwitch, policy, enabled, channelType })
+              const approval = block as unknown as ApprovalConfig
+              const snapshot: ApprovalConfigSnapshot = {
+                hostLoaded: true,
+                hostSpec: approval,
+                effective: approval,
+              }
+              const ownerAddress = owner === 'listed' ? REACH_LISTED_OWNER : REACH_OTHER_OWNER
+              const cap = readChannelCap(snapshot, channelType, ownerAddress)
+              const mode = effectiveApprovalMode(
+                requestedApprovalMode(channelType, 'allow_all'),
+                readModeCeiling(snapshot, channelType),
+                cap
+              )
+              rows.push({
+                ceiling,
+                channelSwitch,
+                policy,
+                enabled,
+                owner,
+                channelType,
+                block,
+                cap,
+                mode,
+              })
+            }
+  return {
+    _source: {
+      listedOwner: REACH_LISTED_OWNER,
+      otherOwner: REACH_OTHER_OWNER,
+      unknownPolicy: REACH_UNKNOWN_POLICY,
+    },
+    rows,
   }
 }
