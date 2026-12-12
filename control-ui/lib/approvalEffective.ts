@@ -179,3 +179,86 @@ export function toolsEqual(
   }
   return true
 }
+
+export type MessagingChannel = keyof EffectiveApproval['channels']
+
+/** 'fixed_channels_only': no stored modeCeiling ("Allow all in Telegram, Slack and Teams only"). */
+export type HighestMode = ApprovalMode | 'fixed_channels_only'
+
+/** The settings the Modes and channels card owns, on effective values. */
+export type CardSettings = {
+  highestMode: HighestMode
+  policy: EffectiveApproval['policy']
+  channels: Record<MessagingChannel, EffectiveChannel>
+}
+
+/**
+ * The card's settings of a block. An absent ceiling is `fixed_channels_only`;
+ * a present value that is not a mode is `manual`. Each channel's listed
+ * people are a set of exact strings (sorted, without duplicates).
+ */
+export function cardSettingsOf(block: Record<string, unknown> | undefined): CardSettings {
+  const effective = effectiveApproval(block)
+  return {
+    highestMode: effective.modeCeilingSet ? effective.modeCeiling : 'fixed_channels_only',
+    policy: effective.policy,
+    channels: effective.channels,
+  }
+}
+
+/**
+ * Paths of the owned settings that differ, on effective values. The strings
+ * are the ones `unstoredLeaves` (hostApprovalSave.ts) uses.
+ */
+export function cardSettingDifferences(a: CardSettings, b: CardSettings): string[] {
+  const paths: string[] = []
+  if (a.highestMode !== b.highestMode) paths.push('modeCeiling')
+  if (JSON.stringify(a.policy) !== JSON.stringify(b.policy)) paths.push('defaultPolicy')
+  for (const type of Object.keys(a.channels) as MessagingChannel[]) {
+    for (const field of ['allowModeChange', 'approvers', 'enabled'] as const) {
+      if (JSON.stringify(a.channels[type][field]) !== JSON.stringify(b.channels[type][field])) {
+        paths.push(`channels.${type}.${field}`)
+      }
+    }
+  }
+  return paths
+}
+
+export function modeRank(mode: ApprovalMode): 0 | 1 | 2 {
+  return mode === 'allow_all' ? 2 : mode === 'auto' ? 1 : 0
+}
+
+/**
+ * The mode a session on `channel` can reach: the lower of the channel's
+ * ceiling and its cap. Desktop (`rpc`) has no cap. A messaging channel is
+ * capped at manual when its switch is off; otherwise by the policy: `open`
+ * allows allow_all, `cli_only` and an unknown policy cap at manual, and
+ * `designated_approvers` allows allow_all only when the channel is enabled
+ * and lists `owner`. `owner` undefined is anyone not listed. Pinned to every
+ * row of mcp-host's mcp-host-approval-reach.json by the reach test.
+ */
+export function reachableMode(
+  block: Record<string, unknown>,
+  channel: SessionChannelType,
+  owner: string | undefined
+): ApprovalMode {
+  const effective = effectiveApproval(block)
+  const ceiling = effective.ceilings[channel]
+  let cap: ApprovalMode = 'allow_all'
+  if (channel !== 'rpc') {
+    const settings = effective.channels[channel]
+    if (!settings.allowModeChange) {
+      cap = 'manual'
+    } else if (effective.policy === 'open') {
+      cap = 'allow_all'
+    } else if (effective.policy === 'designated_approvers') {
+      cap =
+        settings.enabled && owner !== undefined && settings.approvers.includes(owner)
+          ? 'allow_all'
+          : 'manual'
+    } else {
+      cap = 'manual'
+    }
+  }
+  return modeRank(ceiling) <= modeRank(cap) ? ceiling : cap
+}
