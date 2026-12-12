@@ -178,13 +178,33 @@ describe('reader adapter binding', () => {
       const siblings = state.adapters.slice()
       expect(siblings).toHaveLength(withSibling ? 2 : 0)
 
+      const refusedLine = (channelType: string, handoffKind: string, providerEventId: unknown) => ({
+        level: 'warn',
+        msg: 'provider_handoff_refused_no_adapter',
+        channelType,
+        handoffKind,
+        providerEventId,
+        communicationChannel: `channels/${channelType}-b`,
+        name: 'Error',
+        code: 'Error',
+        message: 'CommunicationChannel has no adapter of its own',
+      })
+      const refusedLines: unknown[] = []
       for (const workflowRunId of [undefined, 'run-fixture-1']) {
-        await expect(
-          reader.handleSlackHandoff(slackHandoff('slack-b', workflowRunId ? { workflowRunId } : {}))
-        ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
-        await expect(
-          reader.handleTeamsHandoff(teamsHandoff('teams-b', workflowRunId ? { workflowRunId } : {}))
-        ).resolves.toEqual({ ok: false, status: 503, error: 'teams_adapter_unavailable' })
+        const slack = slackHandoff('slack-b', workflowRunId ? { workflowRunId } : {})
+        await expect(reader.handleSlackHandoff(slack)).resolves.toEqual({
+          ok: false,
+          status: 503,
+          error: 'slack_adapter_unavailable',
+        })
+        refusedLines.push(refusedLine('slack', 'slack.message', slack.providerEventId))
+        const teams = teamsHandoff('teams-b', workflowRunId ? { workflowRunId } : {})
+        await expect(reader.handleTeamsHandoff(teams)).resolves.toEqual({
+          ok: false,
+          status: 503,
+          error: 'teams_adapter_unavailable',
+        })
+        refusedLines.push(refusedLine('teams', 'teams.message', teams.providerEventId))
       }
       await reader.flushConversationQueues()
       expect(rpc.authorizeProviderMessage).not.toHaveBeenCalled()
@@ -210,8 +230,64 @@ describe('reader adapter binding', () => {
           missingAdapter('teams', 'teams-b'),
         ])
       }
+      // One line per refused handoff, with every field of it, and none for the
+      // sibling's accepted ones.
+      expect(warnedEvents('provider_handoff_refused_no_adapter')).toEqual(refusedLines)
     }
   )
+
+  it('an enrollment or a file consent for a CC with no adapter is refused and logged', async () => {
+    const slackB = slackChannel('slack-b')
+    const teamsB = teamsChannel('teams-b')
+    state.secrets.set(ownSecret('slack-b'), 404).set(ownSecret('teams-b'), 404)
+    const confirmSlackLinkSession = vi.fn()
+    const confirmTeamsLinkSession = vi.fn()
+    const reader = newReader(makeRpc({ confirmSlackLinkSession, confirmTeamsLinkSession }))
+    await bindDirect(reader, [slackB, teamsB])
+
+    const slack = slackHandoff('slack-b')
+    const teams = { ...teamsHandoff('teams-b'), providerReplyToMessageId: 'activity-root' }
+    const outcomes = [
+      await reader.handleSlackHandoff({
+        ...slack,
+        kind: 'slack.enrollment',
+        nonce: 'fixture-nonce',
+        providerEventId: null,
+      }),
+      await reader.handleTeamsHandoff({
+        ...teams,
+        kind: 'teams.enrollment',
+        nonce: 'fixture-nonce',
+      }),
+      await reader.handleTeamsHandoff({
+        ...teams,
+        kind: 'teams.file-consent',
+        action: 'accept',
+        workflowRunId: 'run-fixture-1',
+        artifactName: 'report.txt',
+      }),
+    ]
+
+    expect(outcomes).toEqual([
+      { ok: false, status: 503, error: 'slack_adapter_unavailable' },
+      { ok: false, status: 503, error: 'teams_adapter_unavailable' },
+      { ok: false, status: 503, error: 'teams_adapter_unavailable' },
+    ])
+    expect(
+      warnedEvents('provider_handoff_refused_no_adapter').map(line => [
+        line.handoffKind,
+        line.providerEventId,
+        line.communicationChannel,
+      ])
+    ).toEqual([
+      ['slack.enrollment', null, 'channels/slack-b'],
+      ['teams.enrollment', teams.providerEventId, 'channels/teams-b'],
+      ['teams.file-consent', teams.providerEventId, 'channels/teams-b'],
+    ])
+    expect(warnings().join('\n')).not.toContain('fixture-nonce')
+    expect(confirmSlackLinkSession).not.toHaveBeenCalled()
+    expect(confirmTeamsLinkSession).not.toHaveBeenCalled()
+  })
 
   describe('a queued job whose CC lost its adapter is skipped before the agent runs', () => {
     async function excludedWhileHeld(content: string, authorization = { authorized: true }) {

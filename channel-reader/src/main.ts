@@ -1408,7 +1408,8 @@ export class ChannelReader {
    * The initialized adapter bound to this CommunicationChannel, or undefined.
    * Never another channel's adapter: the medium's default adapter belongs to
    * another channel and would send with that channel's bot. The first miss of
-   * a pair is logged once per adapter set; callers skip or answer 503.
+   * a pair is logged once per adapter set; callers skip, or refuse the handoff
+   * and log it (`refuseHandoffWithoutAdapter`).
    */
   private adapterForCommunicationChannelRef(
     channelType: ChannelType,
@@ -1868,6 +1869,30 @@ export class ChannelReader {
     return outcome
   }
 
+  /**
+   * The 503 for a handoff whose channel has no adapter of its own. Each one is a
+   * provider event the user gets no answer to, so each one is logged, by
+   * provider event and channel only: no content, sender or token.
+   */
+  private refuseHandoffWithoutAdapter(
+    channelType: 'slack' | 'teams',
+    handoff: SlackHandoffRequest | TeamsHandoffRequest
+  ): SlackHandoffResponse {
+    const target = handoff.providerTarget
+    logCaughtError(
+      'warn',
+      'provider_handoff_refused_no_adapter',
+      new Error('CommunicationChannel has no adapter of its own'),
+      {
+        channelType,
+        handoffKind: handoff.kind,
+        providerEventId: handoff.providerEventId || null,
+        communicationChannel: `${target.communicationChannelNamespace}/${target.communicationChannelName}`,
+      }
+    )
+    return { ok: false, status: 503, error: `${channelType}_adapter_unavailable` }
+  }
+
   async handleSlackHandoff(request: SlackHandoffRequest): Promise<SlackHandoffResponse> {
     if (request.kind === 'slack.message' || request.kind === 'slack.attachment-message.v1') {
       const message = this.slackMessageFromHandoff(request)
@@ -1875,7 +1900,7 @@ export class ChannelReader {
       // Refused before any work: without the channel's own adapter nothing can
       // send the reply or the workflow result, so the agent must not run.
       if (!this.adapterForMessage(message)) {
-        return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+        return this.refuseHandoffWithoutAdapter('slack', request)
       }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
@@ -1898,7 +1923,7 @@ export class ChannelReader {
       // Refused before any work, as for Slack, and before the conversation is
       // remembered, so a refused handoff leaves no conversation entry behind.
       if (!this.adapterForMessage(message)) {
-        return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+        return this.refuseHandoffWithoutAdapter('teams', request)
       }
       this.rememberTeamsConversation(
         request.providerTarget,
@@ -1949,7 +1974,7 @@ export class ChannelReader {
       name: providerTarget.communicationChannelName,
     })
     if (!(adapter instanceof TeamsAdapter)) {
-      return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+      return this.refuseHandoffWithoutAdapter('teams', handoff)
     }
     adapter.rememberConversation(handoff.providerConversationId, handoff.serviceUrl)
     if (handoff.action === 'decline') {
@@ -2047,7 +2072,7 @@ export class ChannelReader {
       name: providerTarget.communicationChannelName,
     })
     if (!adapter) {
-      return { ok: false, status: 503, error: 'slack_adapter_unavailable' }
+      return this.refuseHandoffWithoutAdapter('slack', handoff)
     }
     const conversationMetadata =
       adapter instanceof SlackAdapter
@@ -2103,7 +2128,7 @@ export class ChannelReader {
       name: providerTarget.communicationChannelName,
     })
     if (!adapter) {
-      return { ok: false, status: 503, error: 'teams_adapter_unavailable' }
+      return this.refuseHandoffWithoutAdapter('teams', handoff)
     }
     this.rememberTeamsConversation(
       providerTarget,
