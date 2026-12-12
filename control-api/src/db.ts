@@ -36,6 +36,10 @@ import {
   NOTIFICATION_PREFERRED_MEDIUM_ALLOWS_TEAMS_MIGRATION,
   applyNotificationPreferredMediumAllowsTeams,
 } from './migrations/notificationPreferredMediumAllowsTeams.js'
+import {
+  WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+  applyWorkflowApprovalLinkCodeUnique,
+} from './migrations/workflowApprovalLinkCodeUnique.js'
 import { rootLogger } from './observability/logger.js'
 import {
   OIDC_DESKTOP_SIGN_IN_MIGRATION,
@@ -7058,6 +7062,10 @@ export const CONTROL_API_MIGRATIONS: DbMigration[] = [
     version: EXTERNAL_CHANNEL_REMEMBERED_SENDERS_MIGRATION,
     apply: applyExternalChannelRememberedSenders,
     lockRetries: 2,
+  },
+  {
+    version: WORKFLOW_APPROVAL_LINK_CODE_UNIQUE_MIGRATION,
+    apply: applyWorkflowApprovalLinkCodeUnique,
   },
 ]
 

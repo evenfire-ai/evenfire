@@ -28,6 +28,27 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     mockedWithTransaction.mockReset()
   })
 
+  // A create whose first code is free runs two statements: the retire of an
+  // expired session that holds the code, then the insert.
+  function queueCreateAnswers() {
+    mockedPoolQuery.mockResolvedValueOnce({ rows: [], rowCount: 0 }).mockResolvedValueOnce({
+      rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
+      rowCount: 1,
+    })
+  }
+
+  function insertParameters(): unknown {
+    expect(mockedPoolQuery).toHaveBeenCalledTimes(2)
+    const [retireSql, retireParameters] = mockedPoolQuery.mock.calls[0]!
+    const [insertSql, parameters] = mockedPoolQuery.mock.calls[1]!
+    expect(retireSql).toContain('UPDATE workflow_approval_medium_challenges')
+    expect(insertSql).toContain('INSERT INTO workflow_approval_medium_challenges')
+    expect(insertSql).toContain('ON CONFLICT (medium, code_hash)')
+    // Both statements name the same medium and code.
+    expect(retireParameters).toEqual([parameters[1], parameters[5]])
+    return parameters
+  }
+
   it('rejects Telegram reader-driven link sessions before storing a nonce', async () => {
     await expect(
       createMediumLinkSession({
@@ -40,9 +61,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   it('creates Slack reader-driven link sessions scoped to a workspace', async () => {
-    mockedPoolQuery.mockResolvedValueOnce({
-      rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
-    })
+    queueCreateAnswers()
 
     await expect(
       createMediumLinkSession({
@@ -57,7 +76,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       deepLinkUrl: null,
     })
 
-    expect(mockedPoolQuery).toHaveBeenCalledWith(expect.any(String), [
+    expect(insertParameters()).toEqual([
       'user-1',
       'slack',
       '__reader_link__',
@@ -70,9 +89,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   it('creates Slack reader-driven link sessions before the workspace is detected', async () => {
-    mockedPoolQuery.mockResolvedValueOnce({
-      rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
-    })
+    queueCreateAnswers()
 
     await expect(
       createMediumLinkSession({
@@ -86,7 +103,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       deepLinkUrl: null,
     })
 
-    expect(mockedPoolQuery).toHaveBeenCalledWith(expect.any(String), [
+    expect(insertParameters()).toEqual([
       'user-1',
       'slack',
       '__reader_link__',
@@ -99,16 +116,14 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   it('creates Teams link sessions without overwriting the channel thread preference by default', async () => {
-    mockedPoolQuery.mockResolvedValueOnce({
-      rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
-    })
+    queueCreateAnswers()
 
     await createMediumLinkSession({
       userId: 'user-1',
       medium: 'teams',
     })
 
-    expect(mockedPoolQuery).toHaveBeenCalledWith(expect.any(String), [
+    expect(insertParameters()).toEqual([
       'user-1',
       'teams',
       '__reader_link__',
@@ -121,9 +136,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
   })
 
   it('stores an explicit Teams thread reply opt-out', async () => {
-    mockedPoolQuery.mockResolvedValueOnce({
-      rows: [{ id: 'session-1', expiresAt: '2026-06-16T12:00:00.000Z' }],
-    })
+    queueCreateAnswers()
 
     await createMediumLinkSession({
       userId: 'user-1',
@@ -131,10 +144,43 @@ describe('workflowApprovalMediumLinkSessionService', () => {
       replyInThreads: false,
     })
 
-    expect(mockedPoolQuery).toHaveBeenCalledWith(
-      expect.any(String),
-      expect.arrayContaining(['user-1', 'teams', false])
+    expect(insertParameters()).toEqual(expect.arrayContaining(['user-1', 'teams', false]))
+  })
+
+  it.each([
+    ['an unsupported medium', { medium: 'email' }, 'unsupported_medium'],
+    [
+      'a workspace longer than 256 characters',
+      { medium: 'slack', providerWorkspaceId: 'T'.repeat(257) },
+      'invalid_provider_workspace_id',
+    ],
+    [
+      'a channel ref longer than 256 characters',
+      { medium: 'slack', communicationChannelRef: 'c'.repeat(257) },
+      'invalid_provider_workspace_id',
+    ],
+    [
+      'a thread preference that is not a boolean',
+      { medium: 'teams', replyInThreads: 'yes' },
+      'reply_in_threads_must_be_boolean',
+    ],
+  ])('rejects %s before drawing a code', async (_label, input, error) => {
+    await expect(createMediumLinkSession({ userId: 'user-1', ...input })).rejects.toThrow(error)
+
+    expect(mockedPoolQuery).not.toHaveBeenCalled()
+  })
+
+  it('rejects the create when the insert fails', async () => {
+    mockedPoolQuery
+      .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+      .mockRejectedValueOnce(new Error('connection lost'))
+
+    await expect(createMediumLinkSession({ userId: 'user-1', medium: 'slack' })).rejects.toThrow(
+      'connection lost'
     )
+
+    // The failed insert is not a held code: no other code is drawn.
+    expect(mockedPoolQuery).toHaveBeenCalledTimes(2)
   })
 
   it('rejects Telegram link-session confirmations before reading the nonce', async () => {
@@ -204,7 +250,7 @@ describe('workflowApprovalMediumLinkSessionService', () => {
     }
     const query = vi.fn(async (sql: string) => {
       if (sql.includes('FROM workflow_approval_medium_challenges') && !sql.includes('FOR UPDATE')) {
-        return { rows: [{ userId: 'user-1' }], rowCount: 1 }
+        return { rows: [{ id: 'session-1', userId: 'user-1' }], rowCount: 1 }
       }
       if (sql.includes('FROM users WHERE id = $1')) return { rows: [{}], rowCount: 1 }
       if (sql.includes('FROM workflow_approval_medium_challenges')) {
@@ -287,6 +333,13 @@ describe('workflowApprovalMediumLinkSessionService', () => {
         },
       })
     ).resolves.toEqual({ ok: true, account: slackAccount })
+
+    // One unlocked read chooses the session; the lock takes that row by id.
+    const sessionReads = callsMatching(db, 'FROM workflow_approval_medium_challenges')
+    expect(sessionReads).toHaveLength(2)
+    expect(sessionReads[0]?.[0]).not.toContain('FOR UPDATE')
+    expect(sessionReads[1]?.[0]).toContain('FOR UPDATE')
+    expect(sessionReads[1]?.[1]).toEqual(['session-1'])
 
     expect(callsMatching(db, 'INSERT INTO external_channel_identities')[0]?.[1]).toEqual([
       'user-1',

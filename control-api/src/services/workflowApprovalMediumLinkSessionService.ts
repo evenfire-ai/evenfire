@@ -15,6 +15,7 @@ import {
 const LINK_SESSION_PROVIDER_USER_ID = '__reader_link__'
 const LINK_SESSION_HASH_PREFIX = 'reader-link-sha256'
 const LINK_SESSION_TTL_SECONDS = 2 * 60
+const LINK_SESSION_CODE_ATTEMPTS = 5
 
 export type WorkflowApprovalLinkSession = {
   id: string
@@ -65,31 +66,49 @@ export async function createMediumLinkSession(params: {
   const replyInThreads =
     medium === 'teams' && params.replyInThreads !== undefined ? params.replyInThreads : null
 
-  const nonce = randomVerificationCode()
-  const result = await pool.query(
-    `INSERT INTO workflow_approval_medium_challenges
-       (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash,
-        expires_at, reply_in_threads)
-     VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '1 second' * $7, $8)
-     RETURNING id, expires_at AS "expiresAt"`,
-    [
-      params.userId,
-      medium,
-      LINK_SESSION_PROVIDER_USER_ID,
-      providerWorkspaceId,
-      communicationChannelRef,
-      nonceHash(nonce),
-      LINK_SESSION_TTL_SECONDS,
-      replyInThreads,
-    ]
-  )
-  const row = result.rows[0] as { id: string; expiresAt: string }
-  return {
-    id: row.id,
-    nonce,
-    expiresAt: row.expiresAt,
-    deepLinkUrl: null,
+  // idx_wamc_unconsumed_link_code admits one unconsumed session per medium and
+  // code, so a code another session holds is drawn again. The sentinel is part
+  // of the SQL text because PostgreSQL cannot match a parameter to the index
+  // predicate.
+  for (let attempt = 0; attempt < LINK_SESSION_CODE_ATTEMPTS; attempt += 1) {
+    const nonce = randomVerificationCode()
+    const codeHash = nonceHash(nonce)
+    // The index predicate cannot read the clock: an expired session that was
+    // never confirmed holds its code until it is retired here.
+    await pool.query(
+      `UPDATE workflow_approval_medium_challenges
+          SET consumed_at = NOW()
+        WHERE medium = $1
+          AND provider_user_id = '${LINK_SESSION_PROVIDER_USER_ID}'
+          AND code_hash = $2
+          AND consumed_at IS NULL
+          AND expires_at <= NOW()`,
+      [medium, codeHash]
+    )
+    const result = await pool.query(
+      `INSERT INTO workflow_approval_medium_challenges
+         (user_id, medium, provider_user_id, provider_workspace_id, provider_channel_id, code_hash,
+          expires_at, reply_in_threads)
+       VALUES ($1, $2, $3, $4, $5, $6, NOW() + interval '1 second' * $7, $8)
+       ON CONFLICT (medium, code_hash)
+         WHERE provider_user_id = '${LINK_SESSION_PROVIDER_USER_ID}' AND consumed_at IS NULL
+         DO NOTHING
+       RETURNING id, expires_at AS "expiresAt"`,
+      [
+        params.userId,
+        medium,
+        LINK_SESSION_PROVIDER_USER_ID,
+        providerWorkspaceId,
+        communicationChannelRef,
+        codeHash,
+        LINK_SESSION_TTL_SECONDS,
+        replyInThreads,
+      ]
+    )
+    const row = result.rows[0] as { id: string; expiresAt: string } | undefined
+    if (row) return { id: row.id, nonce, expiresAt: row.expiresAt, deepLinkUrl: null }
   }
+  throw new Error('link_session_code_unavailable')
 }
 
 export async function confirmMediumLinkSessionFromReader(params: {
@@ -164,20 +183,24 @@ async function confirmMediumLinkSessionInTransaction(
   | { ok: false; error: string }
 > {
   // Lock order shared with the retire and the email match: the session's
-  // user `FOR SHARE` before the session `FOR UPDATE`.
+  // user `FOR SHARE` before the session `FOR UPDATE`. Old sessions keep their
+  // code, so the peek chooses the unconsumed session that holds the code, else
+  // the newest one, and the session lock takes that row by `id`.
   const peek = await db.query(
-    `SELECT user_id AS "userId"
+    `SELECT id, user_id AS "userId"
        FROM workflow_approval_medium_challenges
       WHERE medium = $1
         AND provider_user_id = $2
-        AND code_hash = $3`,
+        AND code_hash = $3
+      ORDER BY (consumed_at IS NULL) DESC, created_at DESC, id DESC
+      LIMIT 1`,
     [identity.medium, LINK_SESSION_PROVIDER_USER_ID, nonceHash(nonce)]
   )
-  const peekUserId = (peek.rows[0] as { userId: string } | undefined)?.userId
-  if (!peekUserId) return { ok: false, error: 'link_session_not_found' }
+  const peeked = peek.rows[0] as { id: string; userId: string } | undefined
+  if (!peeked) return { ok: false, error: 'link_session_not_found' }
   const activeUser = await db.query(
     `SELECT 1 FROM users WHERE id = $1 AND lifecycle_state = 'active' FOR SHARE`,
-    [peekUserId]
+    [peeked.userId]
   )
   if ((activeUser.rowCount ?? 0) === 0) return { ok: false, error: 'link_session_not_found' }
   const session = await db.query(
@@ -189,11 +212,9 @@ async function confirmMediumLinkSessionInTransaction(
             expires_at <= NOW() AS "isExpired",
             consumed_at AS "consumedAt"
        FROM workflow_approval_medium_challenges
-      WHERE medium = $1
-        AND provider_user_id = $2
-        AND code_hash = $3
+      WHERE id = $1
       FOR UPDATE`,
-    [identity.medium, LINK_SESSION_PROVIDER_USER_ID, nonceHash(nonce)]
+    [peeked.id]
   )
   const row = session.rows[0] as
     | {
@@ -206,7 +227,7 @@ async function confirmMediumLinkSessionInTransaction(
         consumedAt: string | null
       }
     | undefined
-  if (!row || row.userId !== peekUserId) return { ok: false, error: 'link_session_not_found' }
+  if (!row) return { ok: false, error: 'link_session_not_found' }
   if (row.consumedAt) return { ok: false, error: 'link_session_consumed' }
   if (row.isExpired) return { ok: false, error: 'link_session_expired' }
   if (

@@ -70,7 +70,8 @@ const ALLOWED_BLOCKING_LOCKS = [
  * run on a table that predates it, each valid only in a commit of that version
  * alone. 0163 swaps the Slack approval-medium index atomically with its
  * identity backfill, and adds the case-insensitive email index. 0165 adds the
- * index on users.email_set_at.
+ * index on users.email_set_at. 0166 retires the link sessions that share a code
+ * and builds its unique index in the same commit.
  */
 const ALLOWED_POST_PR1_INDEX_LOCKS = [
   {
@@ -93,6 +94,13 @@ const ALLOWED_POST_PR1_INDEX_LOCKS = [
     mode: 'ShareLock',
     reason:
       'already under AccessExclusiveLock from ADD COLUMN email_set_at until COMMIT, so the build of users_email_set_at_idx adds no blocking',
+  },
+  {
+    versions: '0166_workflow_approval_link_code_unique',
+    relname: 'workflow_approval_medium_challenges',
+    mode: 'ShareLock',
+    reason:
+      'SHARE lets reads go on and blocks every write of the previous image to the table until COMMIT, for the build of idx_wamc_unconsumed_link_code',
   },
 ] as const
 const ACCESS_FOUNDATION_MARKER = 'CREATE TABLE IF NOT EXISTS external_user_sessions'
@@ -630,7 +638,7 @@ describeRealPostgres('PR1 migration locks on real PostgreSQL', () => {
     }
   })
 
-  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163 and 0165 list', async () => {
+  it('builds no index on a pre-existing table inside a transaction after PR1, except the closed 0163, 0165 and 0166 list', async () => {
     // Liveness: the transactions after PR1 were recorded, including 0151's own
     // table and the in-transaction index on it, which the pattern below must see.
     const transactionSql = fresh.pr2Transactions.flatMap(transaction => transaction.sql).join('\n')
