@@ -92,10 +92,11 @@ docker_env_pid=$!
 mkdir "$tmp/fixtures"
 TMPDIR="$tmp/fixtures" node "$MINIKUBE_DIR/run-with-deadline.mjs" \
   --timeout-seconds 1200 --label t0-auth-and-build -- \
-  bash -euo pipefail -c 'bash "$1"; bash "$2"; bash "$3"' bash \
+  bash -euo pipefail -c 'bash "$1"; bash "$2"; bash "$3"; "$4"' bash \
   "$ROOT/scripts/tests/test-minikube-sync-auth-key.sh" \
   "$ROOT/scripts/tests/test-minikube-sync-auth-key-durable.sh" \
-  "$ROOT/scripts/tests/test-minikube-build-section-headers.sh" >"$tmp/auth-build.out" 2>&1 &
+  "$ROOT/scripts/tests/test-minikube-build-section-headers.sh" \
+  "$ROOT/scripts/tests/test-minikube-pull-images.sh" >"$tmp/auth-build.out" 2>&1 &
 auth_build_pid=$!
 
 # shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
@@ -162,7 +163,6 @@ CODEX_SCRATCH_ROOT="$TMP_ROOT" node --test "$ROOT/scripts/tests/password-recover
 "$ROOT/scripts/tests/test-minikube-t2-port-forward-refresh.sh"
 "$ROOT/scripts/tests/test-minikube-filter-gfs-resources.sh"
 "$ROOT/scripts/tests/test-minikube-t1-docker-boundary.sh"
-"$ROOT/scripts/tests/test-minikube-pull-images.sh"
 "$ROOT/scripts/tests/test-minikube-k8s-api-egress-policy.sh"
 "$ROOT/scripts/tests/test-minikube-writer-recovery-state.sh"
 "$ROOT/scripts/tests/test-minikube-fenced-recovery-render.sh"
