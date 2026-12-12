@@ -1,12 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
 import * as fs from 'node:fs/promises'
 import type * as http from 'node:http'
 import * as os from 'node:os'
 import * as path from 'node:path'
+import { Readable } from 'node:stream'
 import { buildAttachmentFileReference, classifyBytes } from '@clerum/gfs-interaction-policy'
+import { type PendingCronResult, wireCronDispatch } from '../agent/cronDispatch'
+import { CronScheduler } from '../agent/cronScheduler'
+import { createIncomingAdmission } from '../agent/incomingAdmission'
 import { AgentStateMachine } from '../agent/stateMachine'
 import { TaskLimitError } from '../agent/taskExecutionBudget'
+import type { TaskExecutor } from '../agent/taskExecutor'
 import { config } from '../config'
 import {
   type StoreHandle,
@@ -31,12 +37,55 @@ import { IncomingMessageHandler, type PendingTaskEntry } from '../messageHandler
 import { progressReporterRegistry } from '../progress/sseProgressReporter'
 import { MessageQueue } from '../queue/messageQueue'
 import { ResultStore } from '../resultStore'
+import {
+  ChannelAttachmentIngestTracker,
+  createChannelAttachmentIngestHandler,
+} from '../server/channelAttachmentIngest'
 import type { IncomingMessage, ProviderIdentity } from '../server/types'
-import { SessionProcessor, resolveCanonicalSessionKey } from '../session'
+import { SessionProcessor } from '../session'
 import { parseSessionKey } from '../session/types'
 import { workspaceOrTargetKeyForIdentity } from '../workflow/channelIdentity'
 import { resolveProviderWorkflowCallerContext } from '../workflow/providerWorkflowCallerContextClient'
+import { deriveUserKeyFromSessionKey } from '../workspace/userKey'
 import { putTestBuffer } from './channelAttachmentTestHelpers'
+
+// control-api's resolve answers, recorded from the live route by its resolve route test.
+const RECORDED_RESOLVE_ANSWERS = (
+  JSON.parse(
+    readFileSync(
+      path.resolve(__dirname, '../../../tests/contracts/control-api-resolve-response-bodies.json'),
+      'utf8'
+    )
+  ) as { cases: Array<{ case: string; status: number; body: Record<string, unknown> }> }
+).cases
+
+function recordedResolveAnswer(name: string) {
+  const found = RECORDED_RESOLVE_ANSWERS.find(entry => entry.case === name)
+  if (!found) throw new Error(`No recorded resolve answer named "${name}"`)
+  return found
+}
+
+// The error the broker client raises for a recorded non-ok answer.
+function recordedResolveRefusal(name: string): WorkflowBrokerRequestError {
+  const recorded = recordedResolveAnswer(name)
+  if (recorded.status < 400) throw new Error(`Recorded answer "${name}" is not a refusal`)
+  return new WorkflowBrokerRequestError(
+    recorded.status,
+    String(recorded.body.error),
+    `recorded answer: ${name}`
+  )
+}
+
+function recordedResolvedUserId(name: string): string {
+  const recorded = recordedResolveAnswer(name)
+  if (recorded.status !== 200 || typeof recorded.body.userId !== 'string') {
+    throw new Error(`Recorded answer "${name}" names no user`)
+  }
+  return recorded.body.userId
+}
+
+const SLACK_WORKFLOW_ACCESS_DENIED =
+  'Could not verify this Slack workspace conversation for workflow access.'
 
 vi.mock('../workflow/providerWorkflowCallerContextClient', () => ({
   resolveProviderWorkflowCallerContext: vi.fn(),
@@ -54,11 +103,7 @@ const HEALTHY_STATFS = async () => ({
  * card, long after the run returned; an in-process test that decides in the
  * same tick would land in the run's tail instead.
  */
-async function waitForSuspendedRun(
-  sessionProcessor: SessionProcessor,
-  msg: Pick<IncomingMessage, 'sender' | 'channelType' | 'channelId' | 'threadId'>
-): Promise<void> {
-  const key = resolveCanonicalSessionKey(msg)
+async function waitForSuspendedRun(sessionProcessor: SessionProcessor, key: string): Promise<void> {
   await vi.waitFor(() =>
     expect(
       (sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions.has(key)
@@ -98,17 +143,18 @@ async function seedAttachment(params: {
   threadId?: string
   linkedUserId?: string
   expiresAtEpoch?: number
+  /** A literal key for a row an earlier writer left. */
+  sessionKey?: string
 }): Promise<{ attachmentId: string; sessionKey: string }> {
   const medium = params.medium ?? 'telegram'
   const sender = params.sender ?? 'u-prov'
   const channelId = params.channelId ?? 'chat-appr'
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
-  const sessionKey = resolveCanonicalSessionKey({
-    sender,
-    channelType: medium,
-    channelId,
-    threadId: params.threadId,
-  })
+  // The session of makeIdentity's CommunicationChannel (channels/<medium>-bot).
+  // Callers seed Telegram rows only, so no Teams channel id normalisation applies.
+  const sessionKey =
+    params.sessionKey ??
+    `${sender}:${medium}:${channelId}|cc=channels/${medium}-bot:${params.threadId ?? 'default'}`
   const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
   const classification = classifyBytes({
     bytes: params.bytes,
@@ -197,6 +243,8 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     }>
     mcpCallTool?: ReturnType<typeof vi.fn>
     approvalTools?: Record<string, boolean>
+    /** main.ts's own map, for scenarios that poll through handleTaskResult. */
+    pendingTaskResults?: ResultStore<PendingTaskEntry>
   }) {
     const storeHandle = makeSqliteStore({ dbPath: opts.dbPath })
     const attachmentStore = new ChannelAttachmentStore({
@@ -211,7 +259,8 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
     const queue = new MessageQueue()
     const lifecycle = new TaskLifecycle()
     queue.setLifecycle(lifecycle)
-    const pendingTaskResults = new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
+    const pendingTaskResults =
+      opts.pendingTaskResults ?? new ResultStore<PendingTaskEntry>(10 * 60 * 1000, e => e.storedAt)
     const resolverSpy = vi.fn(opts.resolveCaller)
     const agent = new AgentStateMachine(queue, lifecycle, {
       autoStart: false,
@@ -596,12 +645,10 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       nextShouldSuspend = true
       const r1 = await sendTeams('Branch 1 approve', 't-approve')
       expect(r1.status).toBe('waiting_approval')
-      await waitForSuspendedRun(pod.sessionProcessor, {
-        sender: 'teams-u1',
-        channelType: 'teams',
-        channelId: rawChannelId,
-        threadId: 't-approve',
-      })
+      await waitForSuspendedRun(
+        pod.sessionProcessor,
+        'teams-u1:teams:19:room@thread.tacv2|cc=channels/teams-bot:t-approve'
+      )
       const a1 = await pod.agent.handleApproval(
         'teams-u1',
         r1.approval!.requestId,
@@ -617,12 +664,10 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       nextShouldSuspend = true
       const r2 = await sendTeams('Branch 2 deny', 't-deny')
       expect(r2.status).toBe('waiting_approval')
-      await waitForSuspendedRun(pod.sessionProcessor, {
-        sender: 'teams-u1',
-        channelType: 'teams',
-        channelId: rawChannelId,
-        threadId: 't-deny',
-      })
+      await waitForSuspendedRun(
+        pod.sessionProcessor,
+        'teams-u1:teams:19:room@thread.tacv2|cc=channels/teams-bot:t-deny'
+      )
       const d2 = await pod.agent.handleDenial(
         'teams-u1',
         r2.approval!.requestId,
@@ -758,6 +803,1361 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       })
       expect(m2.success).toBe(true)
       expect(m2.response).toContain('after-reconcile')
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  // A 403 `communication_channel_access_denied` for CommunicationChannel A
+  // ends A's records only. control-api answers that 403 from
+  // control-api/src/routes/mcp-host/user-approval-requests.routes.ts:929 and :950
+  // (`code: 'communication_channel_access_denied'`, pinned by
+  // control-api/test/routes.mcp-host.user-approval-requests.test.ts:1536); the broker
+  // client turns it into WorkflowBrokerRequestError(403, code, message), as S80 above does.
+  it.each([['authorize'], ['handleIncomingMessage'], ['task-result poll']] as const)(
+    'a 403 for CommunicationChannel A at the %s site ends A and keeps every record of CC B',
+    async site => {
+      config.serverPort = 0
+      // main.ts's own result map, so the poll site reads A's entry.
+      const mainAgent = mainRpcTestSeams.createAgent(new MessageQueue(), new TaskLifecycle())
+      const mainPendingTaskResults = (
+        mainAgent as unknown as { pendingTaskResults: ResultStore<PendingTaskEntry> }
+      ).pendingTaskResults
+      await mainAgent.stop()
+      const pod = buildPod({
+        dbPath,
+        tmpDir,
+        pendingTaskResults: mainPendingTaskResults,
+        resolveCaller: async msg => ({
+          targetUserId: 'linked-user-a',
+          conversationId: msg.channelId,
+        }),
+        llmResponder: async messages => {
+          const last = messages[messages.length - 1]
+          if (last?.role === 'user' && last.content.includes('GATE')) {
+            return {
+              content: null,
+              tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+              finish_reason: FinishReason.ToolUse,
+            }
+          }
+          return { content: 'done-42' }
+        },
+      })
+      mainRpcTestSeams.setAgent(pod.agent)
+      mainRpcTestSeams.setMessageQueue(pod.queue)
+      mainRpcTestSeams.setTaskLifecycle(pod.lifecycle)
+      const rpcServer = await mainRpcTestSeams.startRPCServer()
+      const rawServer = (rpcServer as unknown as { server: http.Server }).server
+      const addr = rawServer.address()
+      if (!addr || typeof addr === 'string') throw new Error('Expected TCP port')
+      const baseUrl = `http://127.0.0.1:${addr.port}`
+
+      const identityA = makeIdentity('slack', 'S42', 'C42', 'W42')
+      const identityB: ProviderIdentity = {
+        ...identityA,
+        providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+      }
+      const keyA = 'S42:slack:C42|cc=channels/slack-bot:default'
+      const keyB = 'S42:slack:C42|cc=channels/slack-bot-b:default'
+      const message = (
+        messageId: string,
+        content: string,
+        providerIdentity: ProviderIdentity,
+        threadId?: string
+      ): IncomingMessage => ({
+        content,
+        channelType: 'slack',
+        channelId: 'C42',
+        sender: 'S42',
+        ...(threadId ? { threadId } : {}),
+        timestamp: new Date().toISOString(),
+        messageId,
+        hostRef: config.hostName,
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity,
+      })
+      const db = pod.storeHandle.worker.db
+      const sessionState = (key: string) =>
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(key) as
+            | { state: string }
+            | undefined
+        )?.state
+      const approvalOf = (taskId: string | undefined) => {
+        const entry = mainPendingTaskResults.get(taskId!)
+        return entry?.status === 'waiting_approval' ? entry.approval?.requestId : undefined
+      }
+
+      try {
+        // Through A: a pending approval.
+        const a = pod.sendAsync(message('m-42-a', 'GATE a', identityA))
+        await waitForSuspendedRun(pod.sessionProcessor, keyA)
+        await vi.waitFor(() => expect(approvalOf(a.taskId)).toBeDefined())
+        const reqA = approvalOf(a.taskId)!
+        // Through B, distinct message ids: a waiting executor (b1), a queued task behind it
+        // (b2), and a completed task in another thread, which leaves a terminal lifecycle
+        // record and a pendingTaskResults entry (b3).
+        const b1 = pod.sendAsync(message('m-42-b1', 'GATE b1', identityB))
+        await waitForSuspendedRun(pod.sessionProcessor, keyB)
+        await vi.waitFor(() => expect(approvalOf(b1.taskId)).toBeDefined())
+        const reqB = approvalOf(b1.taskId)!
+        const b2 = pod.sendAsync(message('m-42-b2', 'plain b2', identityB))
+        const b3 = pod.sendAsync(message('m-42-b3', 'plain b3', identityB, 't42-b3'))
+        await vi.waitFor(() => expect(pod.lifecycle.getStatus(b3.taskId!)).toBe('completed'))
+        expect(sessionState(keyA)).toBe('awaiting_approval')
+
+        const bRecords = () => ({
+          b1Approval: pod.agent.getPendingApprovals().some(p => p.requestId === reqB),
+          b1Result: mainPendingTaskResults.get(b1.taskId!)?.status,
+          b2Status: pod.lifecycle.getStatus(b2.taskId!),
+          b3Status: pod.lifecycle.getStatus(b3.taskId!),
+          b3Result: mainPendingTaskResults.get(b3.taskId!)?.status,
+        })
+        const bBefore = bRecords()
+        expect(bBefore).toEqual({
+          b1Approval: true,
+          b1Result: 'waiting_approval',
+          b2Status: 'pending',
+          b3Status: 'completed',
+          b3Result: 'completed',
+        })
+
+        const edgeHeaders = {
+          'content-type': 'application/json',
+          'x-clerum-edge-caller': 'channel-reader',
+          'x-clerum-edge-host-ref': config.hostName,
+          'x-clerum-edge-channel-type': 'slack',
+          'x-clerum-edge-channel-id': 'C42',
+          'x-clerum-edge-sender': 'S42',
+        }
+        vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+          new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied A')
+        )
+        if (site === 'authorize') {
+          expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual(
+            { authorized: false, reason: 'unresolved' }
+          )
+        } else if (site === 'handleIncomingMessage') {
+          const res = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
+            method: 'POST',
+            headers: edgeHeaders,
+            body: JSON.stringify(message('m-42-a2', 'again through A', identityA)),
+          })
+          const body = (await res.json()) as { error?: { code: string } }
+          expect(body.error?.code).toBe('CHANNEL_IDENTITY_UNRESOLVED')
+        } else {
+          const res = await fetch(`${baseUrl}/v1/runtime/tasks/${a.taskId}/result`, {
+            headers: edgeHeaders,
+          })
+          const body = (await res.json()) as { error?: { code: string } }
+          expect(body.error?.code).toBe('approval_identity_revoked')
+        }
+        // Witness: the site asked the broker once and got the 403.
+        expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+
+        // A ended: approval gone, executor retired, session ended.
+        expect(pod.agent.getPendingApprovals().map(p => p.requestId)).not.toContain(reqA)
+        expect(pod.lifecycle.get(a.taskId!)).toBeNull()
+        expect(mainPendingTaskResults.get(a.taskId!)).toBeUndefined()
+        expect(sessionState(keyA)).toBe('ended')
+        // Every B record kept.
+        expect(bRecords()).toEqual(bBefore)
+        expect(sessionState(keyB)).toBe('awaiting_approval')
+
+        // B's approval is decided afterwards and runs to completion, then b2 runs.
+        const decision = await pod.agent.handleApproval('S42', reqB, false, 'slack', 'C42')
+        expect(decision.success).toBe(true)
+        await vi.waitFor(() => expect(pod.lifecycle.getStatus(b1.taskId!)).toBe('completed'))
+        await vi.waitFor(() => expect(pod.lifecycle.getStatus(b2.taskId!)).toBe('completed'))
+        expect(pod.mcpCallTool).toHaveBeenCalledTimes(1)
+      } finally {
+        await rpcServer.stop()
+        await pod.shutdown()
+      }
+    }
+  )
+
+  // A key disabled at control-api (a user unlink of the account row or an admin removal)
+  // answers 404 at the next resolve. The answers come from the recorded
+  // resolve answers in tests/contracts/control-api-resolve-response-bodies.json; the
+  // broker client turns a non-ok answer into WorkflowBrokerRequestError(status, body.error).
+  // Unlike the 403 above, the 404 revokes the sender's key in every CommunicationChannel.
+  it.each([
+    ['key disabled by a user unlink of an account row'],
+    ['key disabled by an admin removal'],
+  ] as const)(
+    'a recorded "%s" answer at authorize ends the sender\'s records in CommunicationChannel A and B',
+    async caseName => {
+      const recorded = recordedResolveAnswer(caseName)
+      expect(recorded.status).toBe(404)
+      const memberU = '0d5e7c1a-3b2f-4a6e-9c81-5f2a7b3c4d01'
+      const pod = buildPod({
+        dbPath,
+        tmpDir,
+        resolveCaller: async msg => ({ targetUserId: memberU, conversationId: msg.channelId }),
+        llmResponder: async messages => {
+          const last = messages[messages.length - 1]
+          if (last?.role === 'user' && last.content.includes('GATE')) {
+            return {
+              content: null,
+              tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+              finish_reason: FinishReason.ToolUse,
+            }
+          }
+          return { content: 'done-41' }
+        },
+      })
+      mainRpcTestSeams.setAgent(pod.agent)
+
+      const identityA = makeIdentity('slack', 'S41', 'C41', 'W41')
+      const identityB: ProviderIdentity = {
+        ...identityA,
+        providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+      }
+      const keyA = 'S41:slack:C41|cc=channels/slack-bot:default'
+      const keyB = 'S41:slack:C41|cc=channels/slack-bot-b:default'
+      const message = (
+        messageId: string,
+        content: string,
+        providerIdentity: ProviderIdentity
+      ): IncomingMessage => ({
+        content,
+        channelType: 'slack',
+        channelId: 'C41',
+        sender: 'S41',
+        timestamp: new Date().toISOString(),
+        messageId,
+        hostRef: config.hostName,
+        admittedLinkedUserId: memberU,
+        providerIdentity,
+      })
+      const db = pod.storeHandle.worker.db
+      const sessionState = (key: string) =>
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(key) as
+            | { state: string }
+            | undefined
+        )?.state
+      const pendingRequestIds = () => pod.agent.getPendingApprovals().map(p => p.requestId)
+
+      try {
+        const a = pod.sendAsync(message('m-41-a', 'GATE a', identityA))
+        await waitForSuspendedRun(pod.sessionProcessor, keyA)
+        await vi.waitFor(() => expect(pendingRequestIds()).toHaveLength(1))
+        const reqA = pendingRequestIds()[0]!
+        const b = pod.sendAsync(message('m-41-b', 'GATE b', identityB))
+        await waitForSuspendedRun(pod.sessionProcessor, keyB)
+        await vi.waitFor(() => expect(pendingRequestIds()).toHaveLength(2))
+        const reqB = pendingRequestIds().find(id => id !== reqA)!
+        expect(sessionState(keyA)).toBe('awaiting_approval')
+        expect(sessionState(keyB)).toBe('awaiting_approval')
+
+        vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+          new WorkflowBrokerRequestError(
+            recorded.status,
+            String(recorded.body.error),
+            `recorded answer: ${caseName}`
+          )
+        )
+        expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual({
+          authorized: false,
+          reason: 'unresolved',
+        })
+        // Witness: authorize asked the broker once and got the recorded 404.
+        expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+
+        // Both CommunicationChannels ended: approvals gone, executors retired, sessions ended.
+        expect(pendingRequestIds()).not.toContain(reqA)
+        expect(pendingRequestIds()).not.toContain(reqB)
+        expect(pod.lifecycle.get(a.taskId!)).toBeNull()
+        expect(pod.lifecycle.get(b.taskId!)).toBeNull()
+        expect(sessionState(keyA)).toBe('ended')
+        expect(sessionState(keyB)).toBe('ended')
+        expect(pod.mcpCallTool).not.toHaveBeenCalled()
+      } finally {
+        await pod.shutdown()
+      }
+    }
+  )
+
+  // Shared setup for the recorded-answer cases below: sender S of one Slack key reaches the
+  // host through CommunicationChannel A and B; a message containing GATE suspends on the
+  // gated tool.
+  function recordedAnswerPod(opts: {
+    sender: string
+    channelId: string
+    linkedUserId: string
+    afterToolContent?: string
+    pendingTaskResults?: ResultStore<PendingTaskEntry>
+  }) {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      ...(opts.pendingTaskResults ? { pendingTaskResults: opts.pendingTaskResults } : {}),
+      resolveCaller: async msg => ({
+        targetUserId: opts.linkedUserId,
+        conversationId: msg.channelId,
+      }),
+      llmResponder: async messages => {
+        const last = messages[messages.length - 1]
+        if (last?.role === 'user' && last.content.includes('GATE')) {
+          return {
+            content: null,
+            tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+            finish_reason: FinishReason.ToolUse,
+          }
+        }
+        if (last?.role === 'tool' && opts.afterToolContent)
+          return { content: opts.afterToolContent }
+        return { content: `done-${opts.sender}` }
+      },
+    })
+    const identityA = makeIdentity('slack', opts.sender, opts.channelId, `W-${opts.sender}`)
+    const identityB: ProviderIdentity = {
+      ...identityA,
+      providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+    }
+    const keyA = `${opts.sender}:slack:${opts.channelId}|cc=channels/slack-bot:default`
+    const keyB = `${opts.sender}:slack:${opts.channelId}|cc=channels/slack-bot-b:default`
+    const message = (
+      messageId: string,
+      content: string,
+      providerIdentity: ProviderIdentity,
+      admittedLinkedUserId = opts.linkedUserId
+    ): IncomingMessage => ({
+      content,
+      channelType: 'slack',
+      channelId: opts.channelId,
+      sender: opts.sender,
+      timestamp: new Date().toISOString(),
+      messageId,
+      hostRef: config.hostName,
+      admittedLinkedUserId,
+      providerIdentity,
+    })
+    const db = pod.storeHandle.worker.db
+    const sessionRow = (key: string) =>
+      db.prepare('SELECT id, state FROM sessions WHERE session_key = ?').get(key) as
+        | { id: string; state: string }
+        | undefined
+    const pendingRequestIds = () => pod.agent.getPendingApprovals().map(p => p.requestId)
+    return { pod, identityA, identityB, keyA, keyB, message, sessionRow, pendingRequestIds }
+  }
+
+  it.each([['handleIncomingMessage'], ['task-result poll']] as const)(
+    'after an accepted first message, a recorded unmatched-sender 404 at the %s site ends the sender in CommunicationChannel A and B',
+    async site => {
+      config.serverPort = 0
+      const mainAgent = mainRpcTestSeams.createAgent(new MessageQueue(), new TaskLifecycle())
+      const mainPendingTaskResults = (
+        mainAgent as unknown as { pendingTaskResults: ResultStore<PendingTaskEntry> }
+      ).pendingTaskResults
+      await mainAgent.stop()
+      // The first message is accepted with the recorded first email match.
+      const memberU = recordedResolvedUserId('first email match')
+      const t = recordedAnswerPod({
+        sender: 'S40',
+        channelId: 'C40',
+        linkedUserId: memberU,
+        pendingTaskResults: mainPendingTaskResults,
+      })
+      const { pod } = t
+      mainRpcTestSeams.setAgent(pod.agent)
+      mainRpcTestSeams.setMessageQueue(pod.queue)
+      mainRpcTestSeams.setTaskLifecycle(pod.lifecycle)
+      const rpcServer = await mainRpcTestSeams.startRPCServer()
+      const addr = (rpcServer as unknown as { server: http.Server }).server.address()
+      if (!addr || typeof addr === 'string') throw new Error('Expected TCP port')
+      const baseUrl = `http://127.0.0.1:${addr.port}`
+      const edgeHeaders = {
+        'content-type': 'application/json',
+        'x-clerum-edge-caller': 'channel-reader',
+        'x-clerum-edge-host-ref': config.hostName,
+        'x-clerum-edge-channel-type': 'slack',
+        'x-clerum-edge-channel-id': 'C40',
+        'x-clerum-edge-sender': 'S40',
+      }
+
+      try {
+        const a = pod.sendAsync(t.message('m-40-a', 'GATE a', t.identityA))
+        await waitForSuspendedRun(pod.sessionProcessor, t.keyA)
+        await vi.waitFor(() =>
+          expect(mainPendingTaskResults.get(a.taskId!)?.status).toBe('waiting_approval')
+        )
+        const b = pod.sendAsync(t.message('m-40-b', 'GATE b', t.identityB))
+        await waitForSuspendedRun(pod.sessionProcessor, t.keyB)
+        await vi.waitFor(() => expect(t.pendingRequestIds()).toHaveLength(2))
+        const [reqA, reqB] = [
+          mainPendingTaskResults.get(a.taskId!)?.approval?.requestId,
+          mainPendingTaskResults.get(b.taskId!)?.approval?.requestId,
+        ]
+        expect(reqA).toBeDefined()
+        expect(reqB).toBeDefined()
+
+        vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+          recordedResolveRefusal('sender whose email matches no user')
+        )
+        if (site === 'handleIncomingMessage') {
+          const res = await fetch(`${baseUrl}/v1/runtime/messages?async=true`, {
+            method: 'POST',
+            headers: edgeHeaders,
+            body: JSON.stringify(t.message('m-40-a2', 'second message through A', t.identityA)),
+          })
+          const body = (await res.json()) as { error?: { code: string } }
+          expect(body.error?.code).toBe('CHANNEL_IDENTITY_UNRESOLVED')
+        } else {
+          const res = await fetch(`${baseUrl}/v1/runtime/tasks/${a.taskId}/result`, {
+            headers: edgeHeaders,
+          })
+          const body = (await res.json()) as { error?: { code: string } }
+          expect(body.error?.code).toBe('approval_identity_revoked')
+        }
+        // Witness: the site asked the broker once and got the recorded 404.
+        expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+
+        // A workspace-wide revoke: both CommunicationChannels end, the poll entry goes.
+        expect(t.pendingRequestIds()).not.toContain(reqA)
+        expect(t.pendingRequestIds()).not.toContain(reqB)
+        expect(mainPendingTaskResults.get(a.taskId!)).toBeUndefined()
+        expect(t.sessionRow(t.keyA)?.state).toBe('ended')
+        expect(t.sessionRow(t.keyB)?.state).toBe('ended')
+        expect(pod.mcpCallTool).not.toHaveBeenCalled()
+      } finally {
+        await rpcServer.stop()
+        await pod.shutdown()
+      }
+    }
+  )
+
+  it('a queued task whose pre-session resolve answers a recorded 404 completes without a session and revokes nothing; a recorded other live user gets the resend text', async () => {
+    const memberU = recordedResolvedUserId('first email match')
+    const memberV = recordedResolvedUserId(
+      'code link by another user after the owner unlinked the key'
+    )
+    const t = recordedAnswerPod({ sender: 'S40Q', channelId: 'C40Q', linkedUserId: memberU })
+    const { pod } = t
+    mainRpcTestSeams.setAgent(pod.agent)
+    try {
+      const a = await pod.send(t.message('m-40q-a', 'GATE a', t.identityA))
+      expect(a.status).toBe('waiting_approval')
+      const reqA = a.approval!.requestId
+
+      const callsBefore = pod.resolverSpy.mock.calls.length
+      pod.resolverSpy.mockRejectedValueOnce(
+        recordedResolveRefusal('sender whose email matches no user')
+      )
+      const unmatched = await pod.send(t.message('m-40q-b1', 'plain through B', t.identityB))
+      expect(pod.resolverSpy.mock.calls.length - callsBefore).toBe(1)
+      expect(unmatched.response).toContain(SLACK_WORKFLOW_ACCESS_DENIED)
+      expect(t.sessionRow(t.keyB)).toBeUndefined()
+      // No revoke: S's approval in the other task is still listed.
+      expect(t.pendingRequestIds()).toEqual([reqA])
+      expect(t.sessionRow(t.keyA)?.state).toBe('awaiting_approval')
+
+      pod.resolverSpy.mockResolvedValueOnce({ targetUserId: memberV, conversationId: 'C40Q' })
+      const otherUser = await pod.send(t.message('m-40q-b2', 'plain through B again', t.identityB))
+      expect(pod.resolverSpy.mock.calls.length - callsBefore).toBe(2)
+      expect(otherUser.response).toBe(
+        'Your channel account link changed while this message was queued. Please resend your message.'
+      )
+      expect(t.pendingRequestIds()).toEqual([reqA])
+      expect(pod.mcpCallTool).not.toHaveBeenCalled()
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('an attachment ingest whose resolve answers a recorded unmatched-sender 404 is refused with linked_user_unresolved', async () => {
+    const t = recordedAnswerPod({
+      sender: 'S40I',
+      channelId: 'C40I',
+      linkedUserId: recordedResolvedUserId('first email match'),
+    })
+    const { pod } = t
+    try {
+      const resolveCallerContext = vi.fn(async () => {
+        throw recordedResolveRefusal('sender whose email matches no user')
+      })
+      const insertAttachment = vi.fn(
+        (row: Parameters<NonNullable<typeof pod.storeHandle.store.insertChannelAttachment>>[0]) =>
+          pod.storeHandle.store.insertChannelAttachment!(row)
+      )
+      const ingest = createChannelAttachmentIngestHandler({
+        store: pod.attachmentStore,
+        insertAttachment,
+        resolveCallerContext,
+        tracker: new ChannelAttachmentIngestTracker(),
+        sessionStoreMode: 'sqlite',
+      })
+      const res = await ingest({
+        metadata: {
+          channelType: 'slack',
+          channelId: 'C40I',
+          sender: 'S40I',
+          messageId: 'm-40i-1',
+          providerIdentity: t.identityA,
+          providerAttachmentId: 'slack-att-40i',
+          filename: 'notes.txt',
+          declaredMediaType: 'text/plain',
+        },
+        stream: Readable.from([Buffer.from('attachment body')]),
+        caller: {
+          caller: 'channel-reader',
+          channelType: 'slack',
+          channelId: 'C40I',
+          sender: 'S40I',
+        },
+      })
+      expect(resolveCallerContext).toHaveBeenCalledTimes(1)
+      expect(res.status).toBe(403)
+      expect((res.body as { error: { code: string } }).error.code).toBe('linked_user_unresolved')
+      expect(insertAttachment).not.toHaveBeenCalled()
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it.each([
+    ['code link by another user after the owner unlinked the key'],
+    ['new user created with the address of a deleted user'],
+  ] as const)(
+    'a recorded "%s" answer at authorize ends the earlier user\'s approval and keeps the idle session of CommunicationChannel B for the new user',
+    async caseName => {
+      const memberU = recordedResolvedUserId('first email match')
+      const memberV = recordedResolvedUserId(caseName)
+      expect(memberV).not.toBe(memberU)
+      const t = recordedAnswerPod({ sender: 'S43', channelId: 'C43', linkedUserId: memberU })
+      const { pod } = t
+      mainRpcTestSeams.setAgent(pod.agent)
+      try {
+        const idle = await pod.send(t.message('m-43-b1', 'plain through B', t.identityB))
+        expect(idle.success).toBe(true)
+        const a = await pod.send(t.message('m-43-a', 'GATE a', t.identityA))
+        expect(a.status).toBe('waiting_approval')
+        const reqA = a.approval!.requestId
+        const bBefore = t.sessionRow(t.keyB)
+        expect(bBefore?.state).toBe('idle')
+        const userKeyBefore = deriveUserKeyFromSessionKey(t.keyB)
+
+        vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
+          targetUserId: memberV,
+          conversationId: 'C43',
+        } as never)
+        expect(await handleProviderMessageAuthorization({ providerIdentity: t.identityA })).toEqual(
+          {
+            authorized: true,
+          }
+        )
+        expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+
+        // The earlier user's approval and suspended turn end with their session.
+        expect(t.pendingRequestIds()).not.toContain(reqA)
+        expect(pod.lifecycle.get(a.taskId!)).toBeNull()
+        expect(t.sessionRow(t.keyA)?.state).toBe('ended')
+        // The idle session of B stays, under the same workspace user key.
+        expect(t.sessionRow(t.keyB)).toEqual(bBefore)
+        expect(deriveUserKeyFromSessionKey(t.keyB)).toBe(userKeyBefore)
+
+        // The next message of the new user through B runs in that same session.
+        pod.resolverSpy.mockResolvedValue({ targetUserId: memberV, conversationId: 'C43' })
+        const next = await pod.send(
+          t.message('m-43-b2', 'plain through B for V', t.identityB, memberV)
+        )
+        expect(next.success).toBe(true)
+        expect(next.response).toBe('done-S43')
+        expect(t.sessionRow(t.keyB)?.id).toBe(bBefore?.id)
+        expect(pod.mcpCallTool).not.toHaveBeenCalled()
+      } finally {
+        await pod.shutdown()
+      }
+    }
+  )
+
+  it('a recorded first email match for the same user ends nothing, and a recorded unmatched-sender 404 for a sender with no records ends nothing', async () => {
+    const memberU = recordedResolvedUserId('first email match')
+    const t = recordedAnswerPod({ sender: 'S41K', channelId: 'C41K', linkedUserId: memberU })
+    const { pod } = t
+    mainRpcTestSeams.setAgent(pod.agent)
+    try {
+      const a = await pod.send(t.message('m-41k-a', 'GATE a', t.identityA))
+      expect(a.status).toBe('waiting_approval')
+      const reqA = a.approval!.requestId
+
+      vi.mocked(resolveProviderWorkflowCallerContext).mockResolvedValueOnce({
+        targetUserId: memberU,
+        conversationId: 'C41K',
+      } as never)
+      expect(await handleProviderMessageAuthorization({ providerIdentity: t.identityA })).toEqual({
+        authorized: true,
+      })
+      expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(1)
+      expect(t.pendingRequestIds()).toEqual([reqA])
+      expect(t.sessionRow(t.keyA)?.state).toBe('awaiting_approval')
+
+      vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+        recordedResolveRefusal('sender whose email matches no user')
+      )
+      expect(
+        await handleProviderMessageAuthorization({
+          providerIdentity: makeIdentity('slack', 'S41K-OTHER', 'C41K', 'W-S41K'),
+        })
+      ).toEqual({ authorized: false, reason: 'unresolved' })
+      expect(vi.mocked(resolveProviderWorkflowCallerContext)).toHaveBeenCalledTimes(2)
+      expect(t.pendingRequestIds()).toEqual([reqA])
+      expect(t.sessionRow(t.keyA)?.state).toBe('awaiting_approval')
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it.each([
+    ['sender whose email matches no user'],
+    ['matched user without access to the receiving channel'],
+    ['bot token without the email lookup scope'],
+    ['slack lookup provider failure'],
+  ] as const)(
+    'a cold resume whose caller resolve answers a recorded "%s" refusal completes the task with the workflow access denial',
+    async caseName => {
+      const memberU = recordedResolvedUserId('first email match')
+      const keyA = 'S46R:slack:C46R|cc=channels/slack-bot:default'
+      const t1 = recordedAnswerPod({
+        sender: 'S46R',
+        channelId: 'C46R',
+        linkedUserId: memberU,
+        afterToolContent: 'The workflow was triggered and queued.',
+      })
+      let requestId: string
+      try {
+        const suspended = await t1.pod.send(
+          t1.message('m-46r-1', 'GATE before the restart', t1.identityA)
+        )
+        expect(suspended.status).toBe('waiting_approval')
+        requestId = suspended.approval!.requestId
+      } finally {
+        await t1.pod.coldCrash()
+      }
+
+      const t2 = recordedAnswerPod({
+        sender: 'S46R',
+        channelId: 'C46R',
+        linkedUserId: memberU,
+        afterToolContent: 'The workflow was triggered and queued.',
+      })
+      const { pod } = t2
+      try {
+        await pod.agent.bootstrap()
+        expect(t2.pendingRequestIds()).toEqual([requestId])
+        pod.resolverSpy.mockRejectedValue(recordedResolveRefusal(caseName))
+
+        const decision = await pod.agent.handleApproval('S46R', requestId, false, 'slack', 'C46R')
+        expect(decision.success).toBe(true)
+        await vi.waitFor(() => expect(pod.mcpCallTool).toHaveBeenCalledTimes(1))
+        await vi.waitFor(() => expect(t2.sessionRow(keyA)?.state).toBe('idle'))
+        // Witness: the resumed task asked for its caller context and got the refusal.
+        expect(pod.resolverSpy).toHaveBeenCalled()
+        const lastAssistant = pod.storeHandle.worker.db
+          .prepare(
+            "SELECT m.content FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.session_key = ? AND m.role = 'assistant' ORDER BY m.ordinal DESC LIMIT 1"
+          )
+          .get(keyA) as { content: string } | undefined
+        expect(lastAssistant?.content).toContain(SLACK_WORKFLOW_ACCESS_DENIED)
+      } finally {
+        await pod.shutdown()
+      }
+    }
+  )
+
+  it('one task of CC A reads its attachment, suspends, is decided, releases its session, and the next message through A runs', async () => {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      resolveCaller: async msg => ({
+        targetUserId: 'linked-user-a',
+        conversationId: msg.channelId,
+      }),
+      llmResponder: async messages => {
+        const last = messages[messages.length - 1]
+        if (last?.role === 'user' && last.content.includes('GATE')) {
+          return {
+            content: null,
+            tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+            finish_reason: FinishReason.ToolUse,
+          }
+        }
+        return { content: 'done-47' }
+      },
+    })
+    const identityA = makeIdentity('slack', 'S47', 'C47', 'W47')
+    const keyA = 'S47:slack:C47|cc=channels/slack-bot:default'
+    const hydrations: Array<{ key: string; ids: string[] }> = []
+    const listActive = pod.storeHandle.store.listActiveChannelAttachments!.bind(
+      pod.storeHandle.store
+    )
+    pod.storeHandle.store.listActiveChannelAttachments = async (key, linkedUserId, limit, now) => {
+      const rows = await listActive(key, linkedUserId, limit, now)
+      hydrations.push({ key, ids: rows.map(row => row.attachment_id) })
+      return rows
+    }
+    const executors = (pod.agent as unknown as { activeExecutors: Map<string, TaskExecutor> })
+      .activeExecutors
+    try {
+      const ingest = createChannelAttachmentIngestHandler({
+        store: pod.attachmentStore,
+        insertAttachment: row => pod.storeHandle.store.insertChannelAttachment!(row),
+        resolveCallerContext: async () => ({ targetUserId: 'linked-user-a' }),
+        tracker: new ChannelAttachmentIngestTracker(),
+        sessionStoreMode: 'sqlite',
+      })
+      const ingestRes = await ingest({
+        metadata: {
+          channelType: 'slack',
+          channelId: 'C47',
+          sender: 'S47',
+          messageId: 'm-47-1',
+          providerIdentity: identityA,
+          providerAttachmentId: 'slack-att-47',
+          filename: 'notes.txt',
+          declaredMediaType: 'text/plain',
+        },
+        stream: Readable.from([Buffer.from('attachment body of the suspended task')]),
+        caller: { caller: 'channel-reader', channelType: 'slack', channelId: 'C47', sender: 'S47' },
+      })
+      expect(ingestRes.status).toBe(200)
+      const attachmentId = (ingestRes.body as { attachmentId: string }).attachmentId
+      // Ingest key.
+      expect(
+        pod.storeHandle.worker.db
+          .prepare('SELECT session_key FROM conversation_attachments WHERE attachment_id = ?')
+          .get(attachmentId)
+      ).toEqual({ session_key: keyA })
+
+      const first = pod.sendAsync({
+        content: 'GATE read the notes',
+        channelType: 'slack',
+        channelId: 'C47',
+        sender: 'S47',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-47-1',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+        channelAttachmentIds: [attachmentId],
+      })
+      // Enqueue key: the SessionProcessor holds A's key suspended.
+      await waitForSuspendedRun(pod.sessionProcessor, keyA)
+      // Executor key.
+      expect(executors.get(first.taskId!)?.sessionKey).toBe(keyA)
+      // The task read its attachment through its own key.
+      expect(hydrations.filter(h => h.ids.includes(attachmentId))).toHaveLength(1)
+      expect(hydrations[0]).toEqual({ key: keyA, ids: [attachmentId] })
+
+      const pending = pod.agent.getPendingApprovals()
+      expect(pending).toHaveLength(1)
+      const decision = await pod.agent.handleApproval(
+        'S47',
+        pending[0]!.requestId,
+        false,
+        'slack',
+        'C47'
+      )
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod.lifecycle.getStatus(first.taskId!)).toBe('completed'))
+      expect(pod.mcpCallTool).toHaveBeenCalledTimes(1)
+
+      const second = pod.sendAsync({
+        content: 'plain follow-up',
+        channelType: 'slack',
+        channelId: 'C47',
+        sender: 'S47',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-47-2',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+      })
+      await vi.waitFor(() => expect(pod.lifecycle.getStatus(second.taskId!)).toBe('completed'))
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('a cold boot loads the pending approval of a per-CC session, and its decision completes', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-46' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S46:slack:C46|cc=channels/slack-bot:default'
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    let requestId: string
+    try {
+      const suspended = await pod1.send({
+        content: 'GATE before the restart',
+        channelType: 'slack',
+        channelId: 'C46',
+        sender: 'S46',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-46-1',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: makeIdentity('slack', 'S46', 'C46', 'W46'),
+      })
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    try {
+      const row = pod2.storeHandle.worker.db
+        .prepare('SELECT session_key, channel_id FROM sessions WHERE session_key = ?')
+        .get(keyA) as { session_key: string; channel_id: string }
+      // The key's channel part equals the channel_id column, so boot does not skip the row.
+      expect(row).toEqual({ session_key: keyA, channel_id: 'C46|cc=channels/slack-bot' })
+      expect(parseSessionKey(row.session_key)?.channelId).toBe(row.channel_id)
+
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      const decision = await pod2.agent.handleApproval('S46', requestId, false, 'slack', 'C46')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() =>
+        expect(
+          (
+            pod2.storeHandle.worker.db
+              .prepare('SELECT state FROM sessions WHERE session_key = ?')
+              .get(keyA) as { state: string }
+          ).state
+        ).toBe('idle')
+      )
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
+  it('approval-mode command first: the fixed reply writes no row, the first task through CC A writes the per-CC row, and a cold boot loads its approval', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-46c' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S46C:slack:C46C|cc=channels/slack-bot:default'
+    const viaA = (content: string, messageId: string): IncomingMessage => ({
+      content,
+      channelType: 'slack',
+      channelId: 'C46C',
+      sender: 'S46C',
+      timestamp: new Date().toISOString(),
+      messageId,
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity: makeIdentity('slack', 'S46C', 'C46C', 'W46C'),
+    })
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    const dispatchSpy = vi.fn((msg: IncomingMessage) => pod1.send(msg))
+    const admit = createIncomingAdmission({
+      limits: { maxCount: 10, maxBytes: 16 * 1024 * 1024, maxFileBytes: 11 * 1024 * 1024 },
+      queueReady: () => true,
+      degradedReason: () => null,
+      hostProvider: () => 'openai',
+      getConversationByKey: (key, userId) =>
+        pod1.agent.getConversationManager().getSessionByKeyForUserAsync(key, userId),
+      resolveTaskModel: () => ({ provider: { getProviderType: () => 'openai' }, model: 'gpt-4o' }),
+      resolveImageInput: () => undefined,
+      applySessionModelSelection: async () => {
+        throw new Error('the cold-boot decision sends no model selection')
+      },
+      dispatch: dispatchSpy,
+      fileReferenceGfs: () => ({ status: 'unsupported' }),
+      logger: { info: vi.fn(), warn: vi.fn() },
+      getConversationManager: () => pod1.agent.getConversationManager(),
+      approvalSnapshot: () => pod1.agent.approvalSnapshot(),
+    })
+    let requestId: string
+    try {
+      // The command is the conversation's first message through CC A. In Slack
+      // the approval mode is fixed: admission answers with the fixed reply,
+      // dispatches nothing and writes no session row.
+      const command = await admit(viaA('approval-mode manual', 'm-46c-0'))
+      expect(command.success).toBe(true)
+      expect(command.response).toMatch(/^Approval mode is fixed at allow_all on this channel/)
+      expect(dispatchSpy).toHaveBeenCalledTimes(0)
+      expect(
+        pod1.storeHandle.worker.db
+          .prepare('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?')
+          .get('S46C')
+      ).toEqual({ n: 0 })
+
+      // The first task through CC A creates the row, with the per-CC channel id.
+      const suspended = await admit(viaA('GATE after the command', 'm-46c-1'))
+      expect(dispatchSpy).toHaveBeenCalledTimes(1)
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+      expect(
+        pod1.storeHandle.worker.db
+          .prepare('SELECT session_key, channel_id FROM sessions WHERE user_id = ?')
+          .all('S46C')
+      ).toEqual([{ session_key: keyA, channel_id: 'C46C|cc=channels/slack-bot' }])
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    try {
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      const decision = await pod2.agent.handleApproval('S46C', requestId, false, 'slack', 'C46C')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      await vi.waitFor(() =>
+        expect(
+          (
+            pod2.storeHandle.worker.db
+              .prepare('SELECT state FROM sessions WHERE session_key = ?')
+              .get(keyA) as { state: string }
+          ).state
+        ).toBe('idle')
+      )
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
+  it("pod half: a cron job created through CC A runs in CC A's session, one created through CC B in CC B's, an origin-less job in system:cron, with no identity call on the cron turns", async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      const make = last?.role === 'user' ? last.content.match(/MAKE-CRON-(A|B)/) : null
+      if (make) {
+        return {
+          content: null,
+          tool_calls: [
+            {
+              id: `tc-${randomUUID()}`,
+              name: 'cron_manage',
+              arguments: {
+                action: 'create',
+                name: `t49-${make[1]}`,
+                schedule: '0 * * * *',
+                task: `t49-cron-turn-${make[1]}`,
+              },
+            },
+          ],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-49' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const keyA = 'S49:slack:C49|cc=channels/slack-bot:default'
+    const keyB = 'S49:slack:C49|cc=channels/slack-bot-b:default'
+    const identityB: ProviderIdentity = {
+      ...makeIdentity('slack', 'S49', 'C49', 'W49'),
+      providerTarget: {
+        hostRef: 'ns/host-appr',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-bot-b',
+      },
+    }
+    const pod = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    const scheduler = new CronScheduler(pod.queue)
+    pod.agent.setCronScheduler(scheduler)
+    const pendingCronResults = new Map<string, PendingCronResult>()
+    wireCronDispatch(scheduler, {
+      sessionProcessor: pod.sessionProcessor,
+      pendingCronResults,
+      sanitizeAttachments: attachments => attachments,
+    })
+    const db = pod.storeHandle.worker.db
+    const sessionIdOf = (key: string) =>
+      (db.prepare('SELECT id FROM sessions WHERE session_key = ?').get(key) as { id: string }).id
+    // A cron turn is stored as the user message `Scheduled task triggered: <job id>`
+    // (messageQueue.ts createTaskFromCron).
+    const sessionOfTurn = (jobId: string) =>
+      db
+        .prepare(
+          "SELECT s.session_key AS sessionKey, s.id AS sessionId FROM messages m JOIN sessions s ON s.id = m.session_id WHERE m.role = 'user' AND m.content = ?"
+        )
+        .all(`Scheduled task triggered: ${jobId}`) as Array<{
+        sessionKey: string
+        sessionId: string
+      }>
+    const waitForSessionState = (key: string, state: string) =>
+      vi.waitFor(() =>
+        expect(
+          (
+            db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(key) as {
+              state: string
+            }
+          ).state
+        ).toBe(state)
+      )
+    try {
+      const viaA = await pod.send({
+        content: 'MAKE-CRON-A',
+        channelType: 'slack',
+        channelId: 'C49',
+        sender: 'S49',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-49-a',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: makeIdentity('slack', 'S49', 'C49', 'W49'),
+      })
+      // cron_manage is gated in manual mode (decideApproval.ts C1): approve the card.
+      expect(viaA.status).toBe('waiting_approval')
+      expect(
+        (await pod.agent.handleApproval('S49', viaA.approval!.requestId, false, 'slack', 'C49'))
+          .success
+      ).toBe(true)
+      await vi.waitFor(() => expect(scheduler.getAllJobs().map(job => job.name)).toEqual(['t49-A']))
+      await waitForSessionState(keyA, 'idle')
+      const viaB = await pod.send({
+        content: 'MAKE-CRON-B',
+        channelType: 'slack',
+        channelId: 'C49',
+        sender: 'S49',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-49-b',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityB,
+      })
+      expect(viaB.status).toBe('waiting_approval')
+      expect(
+        (await pod.agent.handleApproval('S49', viaB.approval!.requestId, false, 'slack', 'C49'))
+          .success
+      ).toBe(true)
+      await vi.waitFor(() =>
+        expect(scheduler.getAllJobs().map(job => job.name)).toEqual(['t49-A', 't49-B'])
+      )
+      await waitForSessionState(keyB, 'idle')
+
+      const jobs = scheduler.getAllJobs()
+      const jobA = jobs.find(job => job.name === 't49-A')!
+      const jobB = jobs.find(job => job.name === 't49-B')!
+      // cronManage.ts copies the creating message's CommunicationChannel target onto the origin.
+      expect(jobA.origin).toEqual({
+        channelType: 'slack',
+        channelId: 'C49',
+        sender: 'S49',
+        providerTarget: {
+          hostRef: 'ns/host-appr',
+          communicationChannelNamespace: 'channels',
+          communicationChannelName: 'slack-bot',
+        },
+      })
+      expect(jobB.origin?.providerTarget?.communicationChannelName).toBe('slack-bot-b')
+      const jobOriginLess = scheduler.createJob('t49-none', '0 * * * *', 't49-cron-turn-none')!
+      expect(jobOriginLess.origin).toBeUndefined()
+
+      const sessionA = sessionIdOf(keyA)
+      const sessionB = sessionIdOf(keyB)
+      expect(sessionA).not.toBe(sessionB)
+      const resolverCallsBeforeCron = pod.resolverSpy.mock.calls.length
+      // Witness: the two channel turns went through the identity resolver.
+      expect(resolverCallsBeforeCron).toBeGreaterThanOrEqual(2)
+
+      for (const job of [jobA, jobB, jobOriginLess]) {
+        expect(scheduler.triggerJob(job.id)).not.toBeNull()
+        await new Promise(resolve => setTimeout(resolve, 2))
+      }
+      await vi.waitFor(() => {
+        expect(sessionOfTurn(jobA.id)).toHaveLength(1)
+        expect(sessionOfTurn(jobB.id)).toHaveLength(1)
+        expect(sessionOfTurn(jobOriginLess.id)).toHaveLength(1)
+      })
+      expect(sessionOfTurn(jobA.id)).toEqual([{ sessionKey: keyA, sessionId: sessionA }])
+      expect(sessionOfTurn(jobB.id)).toEqual([{ sessionKey: keyB, sessionId: sessionB }])
+      expect(sessionOfTurn(jobOriginLess.id)[0]!.sessionKey).toBe(
+        `system:cron:${jobOriginLess.id}:default`
+      )
+      // The cron turns make no identity call.
+      expect(pod.resolverSpy).toHaveBeenCalledTimes(resolverCallsBeforeCron)
+      // Liveness: both origin-backed fires produced a result for their origin.
+      await vi.waitFor(() => expect(pendingCronResults.size).toBe(2))
+    } finally {
+      scheduler.stop()
+      await pod.shutdown()
+    }
+  })
+
+  it('a base-key task paused before the deploy resumes from its stored row and releases its own session, while a new message through CC A runs in the per-CC session', async () => {
+    const responder = async (messages: ChatMessage[]) => {
+      const last = messages[messages.length - 1]
+      if (last?.role === 'user' && last.content.includes('GATE')) {
+        return {
+          content: null,
+          tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+          finish_reason: FinishReason.ToolUse,
+        }
+      }
+      return { content: 'done-52' }
+    }
+    const resolveCaller = async (msg: IncomingMessage) => ({
+      targetUserId: 'linked-user-a',
+      conversationId: msg.channelId,
+    })
+    const baseKey = 'S52:slack:C52:default'
+    const keyA = 'S52:slack:C52|cc=channels/slack-bot:default'
+    const identityA = makeIdentity('slack', 'S52', 'C52', 'W52')
+    const pod1 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    let requestId: string
+    try {
+      const suspended = await pod1.send({
+        content: 'GATE before the deploy',
+        channelType: 'slack',
+        channelId: 'C52',
+        sender: 'S52',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-52-old',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+      })
+      expect(suspended.status).toBe('waiting_approval')
+      requestId = suspended.approval!.requestId
+    } finally {
+      await pod1.coldCrash()
+    }
+
+    const pod2 = buildPod({ dbPath, tmpDir, resolveCaller, llmResponder: responder })
+    const db = pod2.storeHandle.worker.db
+    const oldRow = () =>
+      db
+        .prepare(
+          'SELECT id, session_key, user_id, channel_type, channel_id, linked_user_id, state FROM sessions WHERE session_key = ?'
+        )
+        .get(baseKey)
+    try {
+      // Before the deploy mcp-host keyed this message without its providerTarget: the
+      // stored message carries the target, and the row holds the base key and base
+      // columns the earlier writer wrote.
+      expect(
+        db
+          .prepare('UPDATE sessions SET session_key = ?, channel_id = ? WHERE session_key = ?')
+          .run(baseKey, 'C52', keyA).changes
+      ).toBe(1)
+      const before = oldRow()
+      expect(before).toMatchObject({
+        session_key: baseKey,
+        channel_id: 'C52',
+        state: 'awaiting_approval',
+      })
+      await pod2.agent.bootstrap()
+      expect(pod2.agent.getPendingApprovals().map(p => p.requestId)).toEqual([requestId])
+
+      // A new message through CC A runs in its own session without waiting on the old one.
+      const fresh = pod2.sendAsync({
+        content: 'plain after the deploy',
+        channelType: 'slack',
+        channelId: 'C52',
+        sender: 'S52',
+        timestamp: new Date().toISOString(),
+        messageId: 'm-52-new',
+        hostRef: 'ns/host-appr',
+        admittedLinkedUserId: 'linked-user-a',
+        providerIdentity: identityA,
+      })
+      await vi.waitFor(() => expect(pod2.lifecycle.getStatus(fresh.taskId!)).toBe('completed'))
+      expect(pod2.mcpCallTool).toHaveBeenCalledTimes(0)
+      expect(
+        db.prepare('SELECT session_key FROM sessions WHERE session_key = ?').get(keyA)
+      ).toEqual({ session_key: keyA })
+      // Boot and rehydration did not rewrite the stored row.
+      expect(oldRow()).toEqual(before)
+
+      const decision = await pod2.agent.handleApproval('S52', requestId, false, 'slack', 'C52')
+      expect(decision.success).toBe(true)
+      await vi.waitFor(() => expect(pod2.mcpCallTool).toHaveBeenCalledTimes(1))
+      // Resume and release use the stored key: the old session is released and idle.
+      await vi.waitFor(() => expect((oldRow() as { state: string }).state).toBe('idle'))
+      expect(
+        (pod2.sessionProcessor as unknown as { suspendedSessions: Set<string> }).suspendedSessions
+          .size
+      ).toBe(0)
+    } finally {
+      await pod2.shutdown()
+    }
+  })
+
+  it('the first messages after the deploy open one new session per CC; the base-key session and its attachment stay with the old key', async () => {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      resolveCaller: async msg => ({
+        targetUserId: 'linked-user-a',
+        conversationId: msg.channelId,
+      }),
+    })
+    const baseKey = 'S51:slack:C51:default'
+    const keyA = 'S51:slack:C51|cc=channels/slack-bot:default'
+    const keyB = 'S51:slack:C51|cc=channels/slack-bot-b:default'
+    const identityA = makeIdentity('slack', 'S51', 'C51', 'W51')
+    const identityB: ProviderIdentity = {
+      ...identityA,
+      providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+    }
+    const { providerTarget: _target, ...identityBeforeDeploy } = identityA
+    const db = pod.storeHandle.worker.db
+    const sessionKeys = () =>
+      (
+        db.prepare('SELECT session_key FROM sessions ORDER BY session_key').all() as Array<{
+          session_key: string
+        }>
+      ).map(row => row.session_key)
+    const message = (messageId: string, providerIdentity: ProviderIdentity): IncomingMessage => ({
+      content: `plain ${messageId}`,
+      channelType: 'slack',
+      channelId: 'C51',
+      sender: 'S51',
+      timestamp: new Date().toISOString(),
+      messageId,
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity,
+    })
+    try {
+      // Before the deploy: a base-key session that owns a channel attachment.
+      const old = await pod.send(message('m-51-old', identityBeforeDeploy))
+      expect(old.success).toBe(true)
+      const { attachmentId } = await seedAttachment({
+        store: pod.attachmentStore,
+        storeHandle: pod.storeHandle,
+        bytes: Buffer.from('attachment of the base-key session'),
+        filename: 'old.txt',
+        declaredMediaType: 'text/plain',
+        sender: 'S51',
+        channelId: 'C51',
+        sessionKey: baseKey,
+      })
+      expect(sessionKeys()).toEqual([baseKey])
+      const baseSessionId = (
+        db.prepare('SELECT id FROM sessions WHERE session_key = ?').get(baseKey) as { id: string }
+      ).id
+
+      const viaA = await pod.send(message('m-51-a', identityA))
+      const viaB = await pod.send(message('m-51-b', identityB))
+      expect(viaA.success).toBe(true)
+      expect(viaB.success).toBe(true)
+      // +2 rows; the base-key row is still there and was not reused.
+      expect(sessionKeys()).toEqual([baseKey, keyA, keyB].sort())
+      expect(
+        (db.prepare('SELECT id FROM sessions WHERE session_key = ?').get(baseKey) as { id: string })
+          .id
+      ).toBe(baseSessionId)
+
+      const store = pod.storeHandle.store
+      const now = Date.now() / 1000
+      // Positive: the old key still reads its attachment.
+      expect(
+        (await store.listActiveChannelAttachments!(baseKey, 'linked-user-a', 20, now)).map(
+          row => row.attachment_id
+        )
+      ).toEqual([attachmentId])
+      // The new sessions do not.
+      expect(await store.listActiveChannelAttachments!(keyA, 'linked-user-a', 20, now)).toEqual([])
+      expect(
+        await store.getChannelAttachmentForOwner!(attachmentId, keyA, 'linked-user-a', now)
+      ).toBeNull()
+    } finally {
+      await pod.shutdown()
+    }
+  })
+
+  it('one provider event delivered through CC A and CC B admits one task in the first CC session, and a 403 for A ends it', async () => {
+    const pod = buildPod({
+      dbPath,
+      tmpDir,
+      resolveCaller: async msg => ({
+        targetUserId: 'linked-user-a',
+        conversationId: msg.channelId,
+      }),
+      llmResponder: async messages => {
+        const last = messages[messages.length - 1]
+        if (last?.role === 'user' && last.content.includes('GATE')) {
+          return {
+            content: null,
+            tool_calls: [{ id: `tc-${randomUUID()}`, name: 'srv__gated_action', arguments: {} }],
+            finish_reason: FinishReason.ToolUse,
+          }
+        }
+        return { content: 'done-54' }
+      },
+    })
+    mainRpcTestSeams.setAgent(pod.agent)
+    const identityA = makeIdentity('slack', 'S54', 'C54', 'W54')
+    const identityB: ProviderIdentity = {
+      ...identityA,
+      providerTarget: { ...identityA.providerTarget!, communicationChannelName: 'slack-bot-b' },
+    }
+    const keyA = 'S54:slack:C54|cc=channels/slack-bot:default'
+    const keyB = 'S54:slack:C54|cc=channels/slack-bot-b:default'
+    const event = (providerIdentity: ProviderIdentity): IncomingMessage => ({
+      content: 'GATE one event',
+      channelType: 'slack',
+      channelId: 'C54',
+      sender: 'S54',
+      timestamp: new Date().toISOString(),
+      messageId: 'evt-54',
+      hostRef: 'ns/host-appr',
+      admittedLinkedUserId: 'linked-user-a',
+      providerIdentity,
+    })
+    const db = pod.storeHandle.worker.db
+    try {
+      const first = pod.sendAsync(event(identityA))
+      await waitForSuspendedRun(pod.sessionProcessor, keyA)
+      const second = pod.sendAsync(event(identityB))
+      expect(second).toMatchObject({ status: 'pending', taskId: first.taskId })
+      expect(pod.lifecycle.get(first.taskId!)).not.toBeNull()
+      expect(pod.agent.getPendingApprovals()).toHaveLength(1)
+      expect(
+        db.prepare('SELECT session_key FROM sessions WHERE session_key = ?').get(keyB)
+      ).toBeUndefined()
+
+      vi.mocked(resolveProviderWorkflowCallerContext).mockRejectedValueOnce(
+        new WorkflowBrokerRequestError(403, 'communication_channel_access_denied', 'denied A')
+      )
+      expect(await handleProviderMessageAuthorization({ providerIdentity: identityA })).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+      })
+      expect(pod.agent.getPendingApprovals()).toHaveLength(0)
+      expect(pod.lifecycle.get(first.taskId!)).toBeNull()
+      expect(
+        (
+          db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(keyA) as {
+            state: string
+          }
+        ).state
+      ).toBe('ended')
     } finally {
       await pod.shutdown()
     }
@@ -930,11 +2330,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const admittedTask = queue.getTask(taskId)!
       expect(admittedTask).toBeDefined()
       sessionProcessor.enqueue(
-        resolveCanonicalSessionKey({
-          sender: 'u-79',
-          channelType: 'telegram',
-          channelId: 'chat-79',
-        }),
+        'u-79:telegram:chat-79|cc=channels/telegram-bot:default',
         admittedTask
       )
 
@@ -1028,11 +2424,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
     try {
       // Variant (a): abort during TaskExecutor.run()
-      const keyA = resolveCanonicalSessionKey({
-        sender: 'u-85a',
-        channelType: 'slack',
-        channelId: 'D_85A',
-      })
+      const keyA = 'u-85a:slack:D_85A|cc=channels/slack-bot:default'
       const runPromiseA = pod.send({
         content: 'Long processing User A turn',
         channelType: 'slack',
@@ -1091,11 +2483,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       slowEnteredPromise = new Promise<void>(resolve => {
         slowLlmEntered = resolve
       })
-      const keyB = resolveCanonicalSessionKey({
-        sender: 'u-85b',
-        channelType: 'slack',
-        channelId: 'D_85B',
-      })
+      const keyB = 'u-85b:slack:D_85B|cc=channels/slack-bot:default'
       const susp = await pod.send({
         content: 'Suspend for 85b',
         channelType: 'slack',
@@ -1108,11 +2496,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         providerIdentity: makeIdentity('slack', 'u-85b', 'D_85B', 'W85'),
       })
       expect(susp.status).toBe('waiting_approval')
-      await waitForSuspendedRun(pod.sessionProcessor, {
-        sender: 'u-85b',
-        channelType: 'slack',
-        channelId: 'D_85B',
-      })
+      await waitForSuspendedRun(pod.sessionProcessor, keyB)
       const session85B = pod.storeHandle.worker.db
         .prepare('SELECT id FROM sessions WHERE session_key = ?')
         .get(keyB) as { id: string }
@@ -1395,11 +2779,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const taskId = body.taskId!
       const admitted = queue.getTask(taskId)!
       sessionProcessor.enqueue(
-        resolveCanonicalSessionKey({
-          sender: 'u-brt1',
-          channelType: 'telegram',
-          channelId,
-        }),
+        `u-brt1:telegram:${channelId}|cc=channels/telegram-bot:default`,
         admitted
       )
       return taskId
@@ -1554,11 +2934,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
         providerIdentity: makeIdentity('slack', 'u-br07', 'D_BR07_WITNESS', 'W07'),
       })
       expect(witnessRes.status).toBe('waiting_approval')
-      const witnessKey = resolveCanonicalSessionKey({
-        sender: 'u-br07',
-        channelType: 'slack',
-        channelId: 'D_BR07_WITNESS',
-      })
+      const witnessKey = 'u-br07:slack:D_BR07_WITNESS|cc=channels/slack-bot:default'
       const witnessRow = pod.storeHandle.worker.db
         .prepare('SELECT state FROM sessions WHERE session_key = ?')
         .get(witnessKey) as { state: string }
@@ -1633,11 +3009,7 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       expect(suspendSpy).toHaveBeenCalledTimes(1)
       expect(emitSuspendedSpy).toHaveBeenCalledTimes(0)
       expect(approvalNeededEvents).toHaveLength(0)
-      const racedKey = resolveCanonicalSessionKey({
-        sender: 'u-br07-a',
-        channelType: 'slack',
-        channelId: 'D_BR07_A',
-      })
+      const racedKey = 'u-br07-a:slack:D_BR07_A|cc=channels/slack-bot:default'
       const racedRow = pod.storeHandle.worker.db
         .prepare('SELECT state FROM sessions WHERE session_key = ?')
         .get(racedKey) as { state: string }
@@ -1971,16 +3343,8 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
 
       expect(chat2ApprovalEvents).toHaveLength(0)
       expect(pod.agent.getPendingApprovals()).toHaveLength(0)
-      const chat1Key = resolveCanonicalSessionKey({
-        sender: 'u-r2a-1',
-        channelType: 'slack',
-        channelId: 'C_R2A_1',
-      })
-      const chat2Key = resolveCanonicalSessionKey({
-        sender: 'u-r2a-1',
-        channelType: 'slack',
-        channelId: 'C_R2A_2',
-      })
+      const chat1Key = 'u-r2a-1:slack:C_R2A_1|cc=channels/slack-bot:default'
+      const chat2Key = 'u-r2a-1:slack:C_R2A_2|cc=channels/slack-bot:default'
       expect(
         (
           db.prepare('SELECT state FROM sessions WHERE session_key = ?').get(chat1Key) as {

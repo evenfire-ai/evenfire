@@ -514,6 +514,9 @@ export async function handleMessageRoute(
     // boot rehydration of a persisted approval bind a turn's identity.
     delete message.admittedLinkedUserId
     delete (message as IncomingMessage & { linkedUserId?: unknown }).linkedUserId
+    // Server-owned: set only by `MessageQueue.createTaskFromCron` on a cron turn;
+    // a client value never reaches `cron_manage` or a session key.
+    delete message.providerTarget
 
     // Identity invariant for the desktop / rpc channel: the sender MUST be the
     // trusted rpc-proxy edge user, regardless of what the body claims.
@@ -1474,6 +1477,15 @@ function nullableString(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value.trim() : null
 }
 
+/** A `<namespace>/<name>` CommunicationChannel ref: two non-blank parts, no whitespace. */
+function communicationChannelRefParam(value: unknown): string | null {
+  const ref = nullableString(value)
+  if (!ref || /\s/.test(ref)) return null
+  const parts = ref.split('/')
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null
+  return ref
+}
+
 type TelegramRouteProviderTarget = {
   hostRef: string
   communicationChannelNamespace: string
@@ -1518,10 +1530,27 @@ export async function handleWorkflowApprovalNotificationClaimRoute(
       badRequest(res, 'medium is required')
       return
     }
-    const providerChannelIds = stringArray(body.providerChannelIds)
-    if (providerChannelIds.length === 0) {
-      badRequest(res, 'providerChannelIds are required')
-      return
+    const providerWorkspaceId = nullableString(body.providerWorkspaceId)
+    // A Slack group claims by its CommunicationChannel ref in one workspace and
+    // lists no conversations; Telegram and Teams groups list their conversations.
+    let providerChannelIds: string[] = []
+    let communicationChannelRef: string | null = null
+    if (medium === 'slack') {
+      communicationChannelRef = communicationChannelRefParam(body.communicationChannelRef)
+      if (!communicationChannelRef) {
+        badRequest(res, 'communicationChannelRef is required')
+        return
+      }
+      if (!providerWorkspaceId) {
+        badRequest(res, 'providerWorkspaceId is required')
+        return
+      }
+    } else {
+      providerChannelIds = stringArray(body.providerChannelIds)
+      if (providerChannelIds.length === 0) {
+        badRequest(res, 'providerChannelIds are required')
+        return
+      }
     }
     const hostRef = nullableString(body.hostRef)
     if (!hostRef) {
@@ -1532,7 +1561,8 @@ export async function handleWorkflowApprovalNotificationClaimRoute(
     const result = await handlers.workflowApprovalNotificationClaimHandler({
       medium,
       providerChannelIds,
-      providerWorkspaceId: nullableString(body.providerWorkspaceId),
+      providerWorkspaceId,
+      ...(communicationChannelRef ? { communicationChannelRef } : {}),
       hostRef,
       limit: Number.isFinite(limit) ? Math.max(1, Math.min(50, Math.floor(limit))) : 10,
     })

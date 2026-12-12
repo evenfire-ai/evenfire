@@ -86,6 +86,7 @@ describe('notificationDeliveryQueueService', () => {
       'chatllm',
       5,
       null,
+      null,
     ])
   })
 
@@ -112,6 +113,7 @@ describe('notificationDeliveryQueueService', () => {
         medium: 'slack',
         providerChannelIds: ['C123'],
         providerWorkspaceId: 'T123',
+        communicationChannelRef: 'channels/slack-a',
         hostRef: 'chatllm',
       })
     ).resolves.toMatchObject([
@@ -137,12 +139,19 @@ describe('notificationDeliveryQueueService', () => {
     expect(claimSql).toContain(
       "wama.provider_channel_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}'"
     )
+    expect(claimSql).toContain('JOIN external_channel_identities i')
+    expect(claimSql).toContain(
+      "war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}' = $6::text"
+    )
+    expect(claimSql).toContain('SELECT DISTINCT ON (cr.id) cr.*')
+    // Slack polls per CommunicationChannel: the conversation list is not sent.
     expect(txQuery).toHaveBeenCalledWith(expect.any(String), [
       'slack',
-      ['C123'],
+      [],
       'chatllm',
       10,
       'T123',
+      'channels/slack-a',
     ])
   })
 
@@ -304,10 +313,22 @@ describe('notificationDeliveryQueueService', () => {
     await expect(
       claimNotificationDeliveries({
         medium: 'slack',
-        providerChannelIds: ['C123'],
+        communicationChannelRef: 'channels/slack-a',
         hostRef: 'chatllm',
       })
     ).rejects.toThrow('provider_workspace_id_required')
+    expect(mockedWithTransaction).not.toHaveBeenCalled()
+  })
+
+  it('rejects Slack delivery claims without a CommunicationChannel ref', async () => {
+    await expect(
+      claimNotificationDeliveries({
+        medium: 'slack',
+        providerChannelIds: ['C123'],
+        providerWorkspaceId: 'T123',
+        hostRef: 'chatllm',
+      })
+    ).rejects.toThrow('communication_channel_ref_required')
     expect(mockedWithTransaction).not.toHaveBeenCalled()
   })
 

@@ -356,6 +356,49 @@ describe('verify-signature reads the target bot identity with auth.test when req
     expect(authTestRequests()).toHaveLength(1)
   })
 
+  // `slackAuthTest` also returns the `x-oauth-scopes` header as `scopes`; the
+  // cache keeps `userId` only, so the verify-signature body is the same with and
+  // without the header.
+  it('an auth.test answer that carries x-oauth-scopes leaves the success body unchanged', async () => {
+    const targetId = await seedSlackTarget(gateway)
+    const requestPaths: string[] = []
+    const server = createServer((req, res) => {
+      requestPaths.push(req.url ?? '')
+      req.resume()
+      res
+        .writeHead(200, {
+          'content-type': 'application/json',
+          'x-oauth-scopes': 'chat:write,users:read,users:read.email',
+        })
+        .end(
+          JSON.stringify({
+            ok: true,
+            team_id: WORKSPACE_ID,
+            user_id: BOT_USER_ID,
+            bot_id: 'BFIXTURE01',
+          })
+        )
+    })
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const { port } = server.address() as AddressInfo
+    const previous = config.workflowApprovalSlackApiRoot
+    config.workflowApprovalSlackApiRoot = `http://127.0.0.1:${port}/api`
+    try {
+      const res = await verifySignature(app, targetId)
+
+      expect(res.status).toBe(200)
+      expect(res.body).toEqual(JSON.parse(readFileSync(SUCCESS_BODY_FIXTURE, 'utf8')))
+      expect(res.body).not.toHaveProperty('scopes')
+      // Witness: the route reached Slack once, through the header-carrying answer.
+      expect(requestPaths).toEqual(['/api/auth.test'])
+    } finally {
+      config.workflowApprovalSlackApiRoot = previous
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
   it('a stored workspace that differs from the payload answers 403 before auth.test', async () => {
     const targetId = await seedSlackTarget(gateway)
     fake.identity(BOT_TOKEN, WORKSPACE_ID, BOT_USER_ID)

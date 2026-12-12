@@ -87,6 +87,7 @@ function readerFor(channelType: ChannelAdapter['channelType']) {
     notificationDeliveryClient: null,
     adapters: new Map([[channelType, adapter]]),
   })
+  bindChannelsToMediumAdapters(reader)
   awaitQueuedHandoffs(reader)
   return { reader, rpc, adapter, sent }
 }
@@ -788,3 +789,30 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     })
   })
 })
+
+/**
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = [
+    'slack-a',
+    'slack-b',
+    'teams-a',
+    'teams-b',
+    'telegram-a',
+    'telegram-a2',
+    'telegram-b',
+  ]
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

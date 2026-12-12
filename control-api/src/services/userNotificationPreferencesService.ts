@@ -36,6 +36,7 @@ export async function getUserNotificationPreferences(
          FROM workflow_approval_medium_accounts
         WHERE user_id = $1
           AND disabled_at IS NULL
+          AND NOT projected
         ORDER BY medium`,
       [userId]
     ),
@@ -121,6 +122,7 @@ export async function upsertUserNotificationPreferences(
         WHERE user_id = $1
           AND medium = $2
           AND disabled_at IS NULL
+          AND NOT projected
         LIMIT 1`,
       [userId, preferredMedium]
     )

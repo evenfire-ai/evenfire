@@ -181,6 +181,7 @@ describe('Slack inbound attachments (X7)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // One post with a file, delivered by one webhook replica.
     const withFile: SlackMessageHandoff = {
@@ -378,6 +379,7 @@ describe('Slack inbound attachments (X7)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
@@ -539,6 +541,7 @@ describe('Slack inbound attachments (X7)', () => {
         },
       ],
     })
+    bindChannelsToMediumAdapters(reader)
 
     // (a) Slack DM (`D999`) with replyInThreads: true -> m1 (PDF, slow) + m2 (fast follow-up)
     await reader.handleSlackHandoff({
@@ -675,6 +678,7 @@ describe('Slack inbound attachments (X7)', () => {
         },
       ],
     })
+    bindChannelsToMediumAdapters(reader)
 
     await reader.handleSlackHandoff({
       kind: 'slack.attachment-message.v1',
@@ -745,6 +749,7 @@ describe('Slack inbound attachments (X7)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     const extractApproveValue = (callIndex: number): string => {
       const updateArg = client.chat.update.mock.calls[callIndex]?.[0] as
@@ -950,6 +955,7 @@ async function connectedSlackReader() {
     notificationDeliveryClient: null,
     adapters: new Map([['slack', adapter]]),
   })
+  bindChannelsToMediumAdapters(reader)
   const sent = () =>
     (vi.mocked(rpc.sendMessage).mock.calls as unknown as Array<[Message]>).map(call => call[0])
   return { adapter, rpc, reader, sent }
@@ -1060,6 +1066,7 @@ describe('Slack message handoff intake', () => {
       notificationDeliveryClient: null,
       adapters: new Map(),
     })
+    bindChannelsToMediumAdapters(reader)
     const warn = vi.spyOn(console, 'warn')
     const mentionOnly: Message = {
       channelType: 'telegram',
@@ -1243,6 +1250,7 @@ describe('R1-L7 · an invalid handoff descriptor becomes a per-file error', () =
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
     expect(await reader.handleSlackHandoff(handoffWith(invalidEntry, pdfBytes.byteLength))).toEqual(
       { ok: true }
     )
@@ -1377,6 +1385,7 @@ describe('D17 · the Slack handoff field slackEventKind', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['slack', new SlackAdapter(null)]]),
     })
+    bindChannelsToMediumAdapters(reader)
     const enqueue = vi
       .spyOn(
         reader as unknown as { enqueueConversationMessage(msg: Message): { ok: true } },
@@ -1650,3 +1659,22 @@ describe('CR-02 · a failed Slack file download logs its reason', () => {
     expect(logged).toContain('TimeoutError')
   })
 })
+
+/**
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-cc', 'telegram-cc']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

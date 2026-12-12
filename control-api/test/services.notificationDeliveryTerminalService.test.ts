@@ -15,6 +15,9 @@ vi.mock('../src/db.js', () => {
 })
 
 const mockedPoolQuery = vi.mocked(pool.query) as ReturnType<typeof vi.fn>
+// The caller's CommunicationChannel ownership. Only a Slack ack or fail of a
+// plugin delivery with a claimed channel calls it.
+const ownsCommunicationChannel = vi.fn(async (_communicationChannelRef: string) => true)
 
 describe('notificationDeliveryTerminalService', () => {
   beforeEach(() => {
@@ -34,6 +37,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '123456',
         providerChannelId: 'telegram-chat-1',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).resolves.toBe(true)
     await expect(
@@ -43,21 +47,26 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '123456',
         providerChannelId: 'telegram-chat-1',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).resolves.toBe(false)
 
     expect(mockedPoolQuery).toHaveBeenNthCalledWith(
       1,
       expect.stringContaining("SET status = 'sent'"),
-      ['delivery-1', 'telegram', 'telegram-chat-1', 'chatllm', null, '123456']
+      ['delivery-1', 'telegram', 'telegram-chat-1', 'chatllm', null, '123456', null]
     )
     expect(mockedPoolQuery).toHaveBeenNthCalledWith(
       2,
       expect.stringContaining(
         "SET status = CASE WHEN attempts >= 5 THEN 'failed' ELSE 'retrying' END"
       ),
-      ['delivery-2', 'telegram', 'telegram-chat-1', 'chatllm', null, '123456']
+      ['delivery-2', 'telegram', 'telegram-chat-1', 'chatllm', null, '123456', null]
     )
+    // S10: a Telegram ack and fail each issue exactly one query (the UPDATE,
+    // observed above with $7 = null) and never ask for channel ownership.
+    expect(mockedPoolQuery).toHaveBeenCalledTimes(2)
+    expect(ownsCommunicationChannel).not.toHaveBeenCalled()
     const ackSql = String(mockedPoolQuery.mock.calls[0]![0])
     const failSql = String(mockedPoolQuery.mock.calls[1]![0])
     // S4: a successful 'sent' ACK records which channel delivered it; the
@@ -128,6 +137,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '424242',
         providerChannelId: 'telegram-private-1',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).resolves.toBe(true)
 
@@ -145,7 +155,53 @@ describe('notificationDeliveryTerminalService', () => {
       'chatllm',
       null,
       '424242',
+      null,
     ])
+  })
+
+  it('a Slack ack or fail reads the claimed channel, asks the caller for it, then updates', async () => {
+    for (const [action, medium] of [
+      ['ack', 'slack'],
+      ['fail', ' Slack '],
+    ] as const) {
+      mockedPoolQuery.mockReset()
+      ownsCommunicationChannel.mockClear()
+      mockedPoolQuery
+        .mockResolvedValueOnce({ rows: [{ ref: 'channels/team-a' }], rowCount: 1 } as any)
+        .mockResolvedValueOnce({ rows: [{ id: 'sdk-1' }], rowCount: 1 } as any)
+      const params = {
+        id: 'sdk-1',
+        medium,
+        providerUserId: 'U123',
+        providerChannelId: 'D123',
+        providerWorkspaceId: 'T123',
+        hostRef: 'chatllm',
+        ownsCommunicationChannel,
+      }
+      const done =
+        action === 'ack'
+          ? await acknowledgeNotificationDelivery(params)
+          : await failNotificationDelivery(params)
+
+      expect({ action, done }).toEqual({ action, done: true })
+      expect(mockedPoolQuery).toHaveBeenCalledTimes(2)
+      expect(String(mockedPoolQuery.mock.calls[0]![0])).toContain(
+        'SELECT claimed_communication_channel_ref AS ref'
+      )
+      expect(mockedPoolQuery.mock.calls[0]![1]).toEqual(['sdk-1'])
+      expect(ownsCommunicationChannel).toHaveBeenCalledTimes(1)
+      expect(ownsCommunicationChannel).toHaveBeenCalledWith('channels/team-a')
+      expect(String(mockedPoolQuery.mock.calls[1]![0])).toContain('UPDATE notification_deliveries')
+      expect(mockedPoolQuery.mock.calls[1]![1]).toEqual([
+        'sdk-1',
+        'slack',
+        'D123',
+        'chatllm',
+        'T123',
+        'U123',
+        'channels/team-a',
+      ])
+    }
   })
 
   it('transitions the SDK invocation accepted → delivered on a successful channel ACK', async () => {
@@ -173,6 +229,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '424242',
         providerChannelId: 'telegram-private-1',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).resolves.toBe(true)
 
@@ -207,6 +264,7 @@ describe('notificationDeliveryTerminalService', () => {
       providerUserId: '424242',
       providerChannelId: 'telegram-private-1',
       hostRef: 'chatllm',
+      ownsCommunicationChannel,
     })
 
     // Only the delivery UPDATE ran — no invocation transition on a failed send.
@@ -225,6 +283,7 @@ describe('notificationDeliveryTerminalService', () => {
       providerUserId: '123456',
       providerChannelId: 'telegram-chat-1',
       hostRef: 'chatllm',
+      ownsCommunicationChannel,
     })
 
     expect(mockedPoolQuery).toHaveBeenCalledTimes(1)
@@ -238,6 +297,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: 'U123',
         providerChannelId: 'C123',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).rejects.toThrow('provider_workspace_id_required')
     expect(mockedPoolQuery).not.toHaveBeenCalled()
@@ -251,6 +311,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '123456',
         providerChannelId: '',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).rejects.toThrow('provider_channel_id_required')
     await expect(
@@ -260,6 +321,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '123456',
         providerChannelId: 'telegram-chat-1',
         hostRef: '',
+        ownsCommunicationChannel,
       })
     ).rejects.toThrow('host_ref_required')
     await expect(
@@ -269,6 +331,7 @@ describe('notificationDeliveryTerminalService', () => {
         providerUserId: '',
         providerChannelId: 'telegram-chat-1',
         hostRef: 'chatllm',
+        ownsCommunicationChannel,
       })
     ).rejects.toThrow('provider_user_id_required')
     expect(mockedPoolQuery).not.toHaveBeenCalled()

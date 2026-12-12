@@ -67,10 +67,19 @@ export async function seedAttachment(params: {
   const sender = params.sender ?? 'tg-user-1'
   const channelId = params.channelId ?? 'chat-gfs'
   const linkedUserId = params.linkedUserId ?? 'linked-user-a'
+  // The session of a turn that arrives through the CommunicationChannel
+  // channels/tg, the target the save tests' turn identity carries.
   const sessionKey = resolveCanonicalSessionKey({
     sender,
     channelType: 'telegram',
     channelId,
+    providerIdentity: {
+      providerTarget: {
+        hostRef: 'ns/host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'tg',
+      },
+    },
   })
   const put = await putTestBuffer(params.store, { bytes: params.bytes, linkedUserId })
   const classification = classifyBytes({

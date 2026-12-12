@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { serializeSessionKey } from '../../session/types'
+import { resolveCanonicalSessionKey, serializeSessionKey } from '../../session/types'
 import {
   SYSTEM_USER_KEY,
   deriveUserKey,
@@ -110,4 +110,50 @@ describe('deriveUserKeyFromSessionKey', () => {
       deriveUserKeyFromSource({ sender: 'anonymous', channelType: 'telegram' })
     )
   })
+})
+
+describe('per-CommunicationChannel keys keep the base user key', () => {
+  const CC_A = {
+    hostRef: 'ns/host-a',
+    communicationChannelNamespace: 'channels',
+    communicationChannelName: 'cc-a',
+  }
+  const CC_B = { ...CC_A, communicationChannelName: 'cc-b' }
+
+  it.each([
+    ['slack', { sender: 'U51', channelType: 'slack', channelId: 'C51' }, 'afc400d30a6a923d'],
+    [
+      'teams',
+      { sender: '29:aad-51', channelType: 'teams', channelId: '19:room51@thread.tacv2' },
+      'd1c69ed4cb39edf0',
+    ],
+  ] as const)(
+    '%s: base key, CC A key and CC B key give one user key',
+    (_label, fields, userKey) => {
+      const baseKey = resolveCanonicalSessionKey({ ...fields })
+      const keyA = resolveCanonicalSessionKey({
+        ...fields,
+        providerIdentity: { providerTarget: CC_A },
+      })
+      const keyB = resolveCanonicalSessionKey({
+        ...fields,
+        providerIdentity: { providerTarget: CC_B },
+      })
+      // Witness: the three session keys are distinct, so the per-CC suffix is present.
+      expect(keyA).toBe(
+        `${fields.sender}:${fields.channelType}:${fields.channelId}|cc=channels/cc-a:default`
+      )
+      expect(keyB).toBe(
+        `${fields.sender}:${fields.channelType}:${fields.channelId}|cc=channels/cc-b:default`
+      )
+      expect(baseKey).toBe(`${fields.sender}:${fields.channelType}:${fields.channelId}:default`)
+      // Workspace files and daily logs stay under the user's one root.
+      expect(deriveUserKeyFromSessionKey(baseKey)).toBe(userKey)
+      expect(deriveUserKeyFromSessionKey(keyA)).toBe(userKey)
+      expect(deriveUserKeyFromSessionKey(keyB)).toBe(userKey)
+      expect(
+        deriveUserKeyFromSource({ sender: fields.sender, channelType: fields.channelType })
+      ).toBe(userKey)
+    }
+  )
 })

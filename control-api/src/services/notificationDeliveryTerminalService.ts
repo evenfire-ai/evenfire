@@ -26,15 +26,23 @@ function normalizeProviderWorkspaceId(value: unknown): string | null {
   return normalized ? normalized : null
 }
 
+type TerminalNotificationDeliveryParams = {
+  id: string
+  medium: unknown
+  providerUserId?: unknown
+  providerChannelId?: unknown
+  providerWorkspaceId?: unknown
+  hostRef?: unknown
+  /**
+   * Whether the caller Host owns a CommunicationChannel, by its `ns/name` ref.
+   * A Slack ack or fail of a plugin delivery asks it for the channel the
+   * delivery was claimed through; a read error propagates.
+   */
+  ownsCommunicationChannel: (communicationChannelRef: string) => Promise<boolean>
+}
+
 export async function acknowledgeNotificationDelivery(
-  params: {
-    id: string
-    medium: unknown
-    providerUserId?: unknown
-    providerChannelId?: unknown
-    providerWorkspaceId?: unknown
-    hostRef?: unknown
-  },
+  params: TerminalNotificationDeliveryParams,
   db: DbClient = pool
 ): Promise<boolean> {
   // Record which channel actually delivered the notification. Only a successful
@@ -44,6 +52,11 @@ export async function acknowledgeNotificationDelivery(
   // desktop ACK path (notificationAckService sets delivered_medium = 'desktop')
   // and applies to every channel delivery (approvals + SDK) for uniform medium
   // attribution — the column is nullable TEXT with no CHECK, so this is additive.
+  // A plugin SDK delivery is acked (and failed) only through the medium its
+  // claim recorded in claimed_medium and, through Slack, only by the owner of
+  // the channel recorded in claimed_communication_channel_ref, through an
+  // active, code-confirmed row of that channel (see
+  // updateTerminalNotificationDelivery).
   const result = await updateTerminalNotificationDelivery(
     params,
     "status = 'sent', delivered_medium = $2",
@@ -60,14 +73,7 @@ export async function acknowledgeNotificationDelivery(
 }
 
 export async function failNotificationDelivery(
-  params: {
-    id: string
-    medium: unknown
-    providerUserId?: unknown
-    providerChannelId?: unknown
-    providerWorkspaceId?: unknown
-    hostRef?: unknown
-  },
+  params: TerminalNotificationDeliveryParams,
   db: DbClient = pool
 ): Promise<boolean> {
   // A failed/retrying delivery is not a real delivery: do not write
@@ -103,38 +109,6 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
        FROM notification_deliveries nd
        JOIN workflow_approval_requests war
          ON war.id::text = nd.payload->>'approvalRequestId'
-       JOIN workflow_approval_medium_accounts wama
-         ON (
-              wama.user_id::text = nd.audience->>'userId'
-              OR EXISTS (
-                SELECT 1
-                  FROM team_members tm
-                 WHERE tm.team_id::text = nd.audience->>'teamId'
-                   AND tm.user_id = wama.user_id
-                   AND tm.status = 'active'
-              )
-            )
-        AND wama.medium = $1
-        AND ($4::text IS NULL OR wama.provider_workspace_id = $4)
-        AND wama.disabled_at IS NULL
-        AND (
-              (
-                $1 = 'telegram'
-                AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'telegram'
-                AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $2
-              )
-              OR (
-                -- Case 2: telegram approval without a binding was delivered to
-                -- the user's account channel; match the response there.
-                $1 = 'telegram'
-                AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NULL
-                AND wama.provider_channel_id = $2
-              )
-              OR (
-                $1 <> 'telegram'
-                AND wama.provider_channel_id = $2
-              )
-            )
        JOIN workflow_approval_trigger_intents wati
          ON wati.approval_request_id = war.id
         AND wati.trigger_caller_key = $3
@@ -143,7 +117,44 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
         AND war.status = 'pending'
         AND war.expires_at > NOW()
         AND war.recipe_name = $5
-        AND wama.provider_user_id = $6
+        -- An approver with several active rows in the conversation
+        -- (one per bot) still matches each request once.
+        AND EXISTS (
+              SELECT 1
+                FROM workflow_approval_medium_accounts wama
+               WHERE (
+                  wama.user_id::text = nd.audience->>'userId'
+                  OR EXISTS (
+                    SELECT 1
+                      FROM team_members tm
+                     WHERE tm.team_id::text = nd.audience->>'teamId'
+                       AND tm.user_id = wama.user_id
+                       AND tm.status = 'active'
+                  )
+                )
+            AND wama.medium = $1
+            AND ($4::text IS NULL OR wama.provider_workspace_id = $4)
+            AND wama.disabled_at IS NULL
+            AND (
+                  (
+                    $1 = 'telegram'
+                    AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'telegram'
+                    AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $2
+                  )
+                  OR (
+                    -- Case 2: telegram approval without a binding was delivered to
+                    -- the user's account channel; match the response there.
+                    $1 = 'telegram'
+                    AND nd.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' IS NULL
+                    AND wama.provider_channel_id = $2
+                  )
+                  OR (
+                    $1 <> 'telegram'
+                    AND wama.provider_channel_id = $2
+                  )
+                )
+                 AND wama.provider_user_id = $6
+            )
       ORDER BY nd.created_at DESC
       LIMIT 2`,
     [medium, providerChannelId, hostRef, providerWorkspaceId, recipeName, providerUserId]
@@ -155,18 +166,33 @@ export async function resolvePendingWorkflowApprovalDelivery(params: {
 }
 
 async function updateTerminalNotificationDelivery(
-  params: {
-    id: string
-    medium: unknown
-    providerUserId?: unknown
-    providerChannelId?: unknown
-    providerWorkspaceId?: unknown
-    hostRef?: unknown
-  },
+  params: TerminalNotificationDeliveryParams,
   setClause: string,
   db: DbClient
 ): Promise<{ updated: boolean; eventType: string | null; notificationId: string | null }> {
   const terminalParams = normalizeTerminalParams(params)
+  // A Slack plugin delivery is bound to the CommunicationChannel its claim
+  // recorded: the caller must own that channel. No row (an unknown id or an
+  // approval event) and a NULL column give no claimed ref and no owner call;
+  // the UPDATE then refuses a Slack plugin delivery. Other media pass NULL.
+  let claimedCommunicationChannelRef: string | null = null
+  if (terminalParams[1] === 'slack') {
+    const claimed = await db.query(
+      `SELECT claimed_communication_channel_ref AS ref
+         FROM notification_deliveries
+        WHERE id = $1
+          AND event_type = 'plugin_workload_sdk.notification'`,
+      [terminalParams[0]]
+    )
+    const row = claimed.rows[0] as { ref?: string | null } | undefined
+    claimedCommunicationChannelRef = row?.ref ?? null
+    if (
+      claimedCommunicationChannelRef !== null &&
+      !(await params.ownsCommunicationChannel(claimedCommunicationChannelRef))
+    ) {
+      return { updated: false, eventType: null, notificationId: null }
+    }
+  }
   const result = await db.query(
     `UPDATE notification_deliveries
         SET ${setClause}
@@ -220,6 +246,12 @@ async function updateTerminalNotificationDelivery(
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
+                         -- A Slack binding with a ref is acknowledged
+                         -- through identities (clause below).
+                         AND (
+                               $2 <> 'slack'
+                               OR NULLIF(notification_deliveries.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+                             )
                        )
                      )
             )
@@ -269,6 +301,10 @@ async function updateTerminalNotificationDelivery(
                          AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
                          AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
                          AND wama.provider_channel_id = $3
+                         AND (
+                               $2 <> 'slack'
+                               OR NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NULL
+                             )
                        )
                      )
             )
@@ -314,12 +350,68 @@ async function updateTerminalNotificationDelivery(
                          $2 <> 'telegram'
                          AND notification_deliveries.payload->>'providerChannelId' = wama.provider_channel_id
                          AND wama.provider_channel_id = $3
+                         AND (
+                               $2 <> 'slack'
+                               OR NOT EXISTS (
+                                 SELECT 1
+                                   FROM workflow_approval_requests war
+                                  WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
+                                    AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
+                               )
+                             )
                        )
                      )
             )
           )
           OR (
+            -- A Slack conversational delivery whose binding carries its
+            -- CommunicationChannel ref was claimed through an identity.
+            -- Acknowledge and fail match any active identity of the audience
+            -- whose provider account is the caller's value, in the binding
+            -- conversation and workspace, for the Host whose trigger intent
+            -- created the approval.
+            $2 = 'slack'
+            AND event_type IN ('approval.requested', 'approval.updated', 'workflow.run.completed')
+            AND EXISTS (
+              SELECT 1
+                FROM workflow_approval_requests war
+                JOIN workflow_approval_trigger_intents wati
+                  ON wati.approval_request_id = war.id
+                 AND wati.trigger_caller_key = $4
+                JOIN external_channel_identities i
+                  ON (
+                       i.user_id::text = notification_deliveries.audience->>'userId'
+                       OR EXISTS (
+                         SELECT 1
+                           FROM team_members tm
+                          WHERE tm.team_id::text = notification_deliveries.audience->>'teamId'
+                            AND tm.user_id = i.user_id
+                            AND tm.status = 'active'
+                       )
+                     )
+                 AND i.medium = 'slack'
+                 AND i.disabled_at IS NULL
+                 AND i.provider_account_id = $6
+                 AND i.provider_scope_id = war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}'
+               WHERE war.id::text = notification_deliveries.payload->>'approvalRequestId'
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,medium}' = 'slack'
+                 AND NULLIF(war.payload #>> '{metadata,workflowTrigger,providerBinding,communicationChannelRef}', '') IS NOT NULL
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerChannelId}' = $3
+                 AND war.payload #>> '{metadata,workflowTrigger,providerBinding,providerWorkspaceId}' = $5
+            )
+          )
+          OR (
             event_type = 'plugin_workload_sdk.notification'
+            -- Only the medium the delivery was claimed through: a NULL (never
+            -- claimed, or claimed by an image that did not record it) never
+            -- equals, so such a delivery answers 404 and is claimed again.
+            AND notification_deliveries.claimed_medium = $2
+            -- Slack: only the channel the delivery was claimed through ($7,
+            -- whose owner was checked above; NULL never matches), and only a
+            -- code-confirmed row of that channel. The live column is checked
+            -- again here because a re-claim through another channel can land
+            -- between the owner read above and this UPDATE.
+            AND ($2 <> 'slack' OR notification_deliveries.claimed_communication_channel_ref = $7::text)
             AND EXISTS (
               SELECT 1
                 FROM workflow_approval_medium_accounts wama
@@ -329,11 +421,12 @@ async function updateTerminalNotificationDelivery(
                  AND wama.provider_channel_id = $3
                  AND ($5::text IS NULL OR wama.provider_workspace_id = $5)
                  AND wama.disabled_at IS NULL
+                 AND ($2 <> 'slack' OR (wama.communication_channel_ref = $7::text AND NOT wama.projected))
             )
           )
         )
       RETURNING id, event_type AS "eventType", payload->>'notificationId' AS "notificationId"`,
-    terminalParams
+    [...terminalParams, claimedCommunicationChannelRef]
   )
   const row = result.rows[0] as { eventType?: string; notificationId?: string } | undefined
   return {

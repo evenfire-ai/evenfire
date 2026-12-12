@@ -336,14 +336,18 @@ describe('unresolved sender notice', () => {
   })
 
   it('never sends on reason error', async () => {
-    const { deliver, sendEphemeral } = buildReader({ reason: 'error' })
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ reason: 'error' })
     await deliver('C1', 'U1')
+    // The message reached authorization, so the missing notice is the reason's doing.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
   })
 
   it('never sends when the reason is absent', async () => {
-    const { deliver, sendEphemeral } = buildReader({ reason: undefined })
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({ reason: undefined })
     await deliver('C1', 'U1')
+    // The message reached authorization, so the missing notice is the reason's doing.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
   })
 
@@ -351,8 +355,13 @@ describe('unresolved sender notice', () => {
     // Slack, Teams, and Telegram all send now (Telegram via sendMessage, asserted
     // below), so this can no longer be phrased as "non-Slack" -- email is the
     // only medium sendUnresolvedSenderNotice's top guard still drops.
-    const { deliver, sendEphemeral, sendMessage } = buildReader({ medium: 'email' })
+    const { deliver, sendEphemeral, sendMessage, authorizeProviderMessage } = buildReader({
+      medium: 'email',
+    })
     await deliver('C1', 'U1')
+    // One authorization with the default 'unresolved' reason: the notice path was
+    // entered, and only the medium guard can stop it.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
     expect(sendMessage).not.toHaveBeenCalled()
   })
@@ -609,12 +618,53 @@ describe('unresolved notice link', () => {
     await deliver('C1', 'U1')
     const text = sendEphemeral.mock.calls[0][2]
     expect(text).toBe(
-      "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-        'If you think you should already have access, contact your admin.'
+      "I can't accept messages from this Slack account. Contact your organization's admin. " +
+        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'profile: Social channels > Slack.'
     )
     expect(text).not.toContain('undefined')
     // No profile URL configured means no dangling path fragment either.
     expect(text).not.toContain('/channels')
+  })
+})
+
+// Every refused sender of a medium gets the same notice. The Slack copy names no
+// email address; the Teams copy points to Connect Microsoft Teams.
+describe('unresolved sender notice copy', () => {
+  const slackCopy =
+    "I can't accept messages from this Slack account. Contact your organization's admin. " +
+    'If you use Evenfire with a different email, link this account from your Evenfire ' +
+    'profile: Social channels > Slack.'
+  const teamsCopy =
+    "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
+    'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
+    'If you think you should already have access, contact your admin.'
+
+  it('sends the Slack copy once, with no email address in it', async () => {
+    const { deliver, sendEphemeral, authorizeProviderMessage } = buildReader({
+      medium: 'slack',
+      profileUiUrl: undefined,
+    })
+    await deliver('C1', 'U1')
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendEphemeral).toHaveBeenCalledTimes(1)
+    const text = String(sendEphemeral.mock.calls[0][2])
+    expect(text).toBe(slackCopy)
+    expect(text).not.toContain('@')
+  })
+
+  it('sends the Teams copy once: the Connect Microsoft Teams text, no email', async () => {
+    const { deliver, sendMessage, authorizeProviderMessage } = buildReader({
+      medium: 'teams',
+      profileUiUrl: undefined,
+    })
+    await deliver('C1', 'U1')
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(sendMessage).toHaveBeenCalledTimes(1)
+    const text = String(sendMessage.mock.calls[0][1])
+    expect(text).toBe(teamsCopy)
+    expect(text).not.toMatch(/email/i)
+    expect(text).not.toContain('Slack')
+    expect(text).not.toContain('@')
   })
 })

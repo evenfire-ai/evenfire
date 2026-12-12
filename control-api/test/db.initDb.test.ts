@@ -72,12 +72,15 @@ describe('db.initDb', () => {
     // PR1 version. PR2 uses 18 transactions for schema changes, constraint
     // validations, and receipts. The two retention versions,
     // 0159_oidc_member_links, 0160_oidc_desktop_sign_in,
-    // 0161_notification_channel_fallback_default_off and
-    // 0162_notification_preferred_medium_allows_teams use one each.
+    // 0161_notification_channel_fallback_default_off,
+    // 0162_notification_preferred_medium_allows_teams,
+    // 0163_external_channel_identities, 0164_delivery_claimed_medium,
+    // 0165_external_channel_remembered_senders and
+    // 0166_workflow_approval_link_code_unique use one each.
     const { PR1_MIGRATION_VERSIONS } = await import('../src/migrations/migrationRunner.js')
-    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 24)
+    expect(sqls.filter(sql => sql === 'BEGIN')).toHaveLength(2 + PR1_MIGRATION_VERSIONS.length + 28)
     expect(sqls.filter(sql => sql === 'COMMIT')).toHaveLength(
-      2 + PR1_MIGRATION_VERSIONS.length + 24
+      2 + PR1_MIGRATION_VERSIONS.length + 28
     )
     expect(sqls.filter(sql => /^ALTER TABLE \w+ VALIDATE CONSTRAINT \w+$/.test(sql))).toHaveLength(
       8

@@ -77,11 +77,18 @@ describe('slackAppManifest', () => {
       'files:read',
       'files:write',
       'users:read',
+      'users:read.email',
       'assistant:write',
     ]) {
       expect(scopes).toContain(scope)
     }
-    expect(scopes).toHaveLength(14)
+    expect(scopes).toHaveLength(15)
+  })
+
+  it('requests users:read.email, which email linking requires', () => {
+    // Without it users.info omits the email and control-api answers
+    // lookup_permission_missing: the channel links nobody new.
+    expect(listItemsUnder(yaml, 'bot:')).toContain('users:read.email')
   })
 
   it('includes_files_read_scope', () => {

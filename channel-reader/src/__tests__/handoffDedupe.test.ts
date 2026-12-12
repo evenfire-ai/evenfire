@@ -91,6 +91,28 @@ function telegramGroupMessage(channelName: string, botId: string): Message {
   }
 }
 
+function stubSlackAdapter(): ChannelAdapter {
+  return {
+    channelType: 'slack',
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent-1'),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
+
+/**
+ * A Slack hand-off is accepted only for a CommunicationChannel with a Slack adapter of its
+ * own. The readers here are built without initialize(), so bind each channel to the `slack` key.
+ */
+function bindSlackChannels(reader: ChannelReader, names: string[]): void {
+  const internals = reader as unknown as { adapterKeysByCommunicationChannel: Map<string, string> }
+  for (const name of names) {
+    internals.adapterKeysByCommunicationChannel.set(`slack:channels/${name}`, 'slack')
+  }
+}
+
 function providerEventLines(log: { mock: { calls: unknown[][] } }): string[] {
   return log.mock.calls
     .map(call => String(call[0]))
@@ -111,8 +133,9 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([['slack', stubSlackAdapter()]]),
     })
+    bindSlackChannels(reader, ['slack-a', 'slack-b'])
     awaitQueuedHandoffs(reader)
 
     await expect(reader.handleSlackHandoff(slackHandoff('slack-a'))).resolves.toEqual({ ok: true })
@@ -187,6 +210,7 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindSlackChannels(reader, ['slack-a'])
     awaitQueuedHandoffs(reader)
     // C0FIXTURE is a channel, not a 1:1 DM: a command that does not mention the
     // bot decides nothing and is answered with the mention notice.

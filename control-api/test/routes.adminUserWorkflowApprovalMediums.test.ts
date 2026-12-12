@@ -6,7 +6,6 @@ import { createAdminRouter } from '../src/routes/admin/index.js'
 
 const directorySvc = vi.hoisted(() => ({
   adminDeleteTeam: vi.fn(),
-  adminDeleteUser: vi.fn(),
   createInvitation: vi.fn(),
   createTeamForUser: vi.fn(),
   findMembership: vi.fn(),
@@ -36,7 +35,6 @@ const directorySvc = vi.hoisted(() => ({
   updateMemberRole: vi.fn(),
 }))
 const mediumSvc = vi.hoisted(() => ({
-  createMediumLinkSession: vi.fn(),
   disableVerifiedMediumAccount: vi.fn(),
   listVerifiedMediumAccountsWithPreference: vi.fn(),
   preferVerifiedMediumAccount: vi.fn(),
@@ -45,9 +43,6 @@ const mediumSvc = vi.hoisted(() => ({
 vi.mock('../src/services/directory/index.js', () => directorySvc)
 vi.mock('../src/services/workflowApprovalMediumIdentityService.js', () => ({
   disableVerifiedMediumAccount: mediumSvc.disableVerifiedMediumAccount,
-}))
-vi.mock('../src/services/workflowApprovalMediumLinkSessionService.js', () => ({
-  createMediumLinkSession: mediumSvc.createMediumLinkSession,
 }))
 vi.mock('../src/services/workflowApprovalMediumPreferenceService.js', () => ({
   listVerifiedMediumAccountsWithPreference: mediumSvc.listVerifiedMediumAccountsWithPreference,
@@ -98,12 +93,6 @@ describe('routes/admin user workflow approval media', () => {
         isPreferred: true,
       },
     ])
-    mediumSvc.createMediumLinkSession.mockResolvedValue({
-      id: '22222222-2222-4222-8222-222222222222',
-      nonce: 'nonce-a',
-      expiresAt: '2026-06-01T00:10:00.000Z',
-      deepLinkUrl: null,
-    })
     mediumSvc.preferVerifiedMediumAccount.mockResolvedValue({
       id: accountId,
       userId: 'u1',
@@ -118,17 +107,6 @@ describe('routes/admin user workflow approval media', () => {
     const listed = await request(app()).get('/admin/users/u1/workflow-approval-mediums').expect(200)
     expect(listed.body.items).toHaveLength(1)
     expect(mediumSvc.listVerifiedMediumAccountsWithPreference).toHaveBeenCalledWith('u1')
-
-    const link = await request(app())
-      .post('/admin/users/u1/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'slack', providerWorkspaceId: 'T123' })
-      .expect(202)
-    expect(link.body).toMatchObject({ nonce: 'nonce-a' })
-    expect(mediumSvc.createMediumLinkSession).toHaveBeenCalledWith({
-      userId: 'u1',
-      medium: 'slack',
-      providerWorkspaceId: 'T123',
-    })
 
     await request(app())
       .put(`/admin/users/u1/workflow-approval-mediums/${accountId}/preference`)
@@ -145,27 +123,20 @@ describe('routes/admin user workflow approval media', () => {
     expect(directorySvc.updateAdminUserContext).not.toHaveBeenCalled()
   })
 
-  it('rejects link sessions for unknown users and Slack link sessions without workspace', async () => {
-    directorySvc.getAdminUserContext.mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 'u1' })
-    mediumSvc.createMediumLinkSession.mockRejectedValue(new Error('slack_workspace_id_required'))
-
-    await request(app())
-      .post('/admin/users/missing/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'telegram' })
-      .expect(404)
-    await request(app())
-      .post('/admin/users/u1/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'slack' })
-      .expect(400, { error: 'slack_workspace_id_required' })
-  })
-
-  it('rejects admin Telegram link sessions as target-scoped only', async () => {
+  it('no longer creates link sessions', async () => {
     directorySvc.getAdminUserContext.mockResolvedValue({ id: 'u1' })
-    mediumSvc.createMediumLinkSession.mockRejectedValue(new Error('telegram_target_required'))
+    mediumSvc.listVerifiedMediumAccountsWithPreference.mockResolvedValue([])
+    const instance = app()
 
-    await request(app())
+    await request(instance)
       .post('/admin/users/u1/workflow-approval-mediums/link-sessions')
-      .send({ medium: 'telegram' })
-      .expect(400, { error: 'telegram_target_required' })
+      .send({ medium: 'slack', providerWorkspaceId: 'T123' })
+      .expect(404)
+    expect(directorySvc.getAdminUserContext).not.toHaveBeenCalled()
+
+    // Witness: the same router looks the user up and answers on the list route.
+    await request(instance).get('/admin/users/u1/workflow-approval-mediums').expect(200)
+    expect(directorySvc.getAdminUserContext).toHaveBeenCalledWith('u1')
+    expect(mediumSvc.listVerifiedMediumAccountsWithPreference).toHaveBeenCalledTimes(1)
   })
 })

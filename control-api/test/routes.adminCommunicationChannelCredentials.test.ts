@@ -4,6 +4,14 @@ import request from 'supertest'
 import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 
+// The CC delete disables the channel's account rows in the database;
+// these route tests have no database, so the service is replaced and its call
+// asserted where the delete succeeds.
+const identityMocks = vi.hoisted(() => ({
+  disableCommunicationChannelAccounts: vi.fn(),
+}))
+vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks)
+
 // vi.fn() arrays mirror the pattern in routes.adminChannelSecrets.test.ts —
 // minimal hand-crafted gateway double that exposes only the K8sGateway methods
 // the CC-credentials cascade touches. K8sGateway has no `patchResource`; the
@@ -31,6 +39,7 @@ function makeApp(): express.Express {
 describe('admin communicationchannels — credentials cascade', () => {
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
   })
 
   // ── B4: mandatory credentials for provider CommunicationChannels ─────────
@@ -429,6 +438,7 @@ describe('admin communicationchannels — credentials cascade', () => {
       'foo',
       'channels'
     )
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledWith('channels/foo')
     // A name-addressed delete would remove a same-name Secret created in the
     // gap after the CC was deleted. The preconditions bind the delete to the
     // object this request read.
@@ -522,5 +532,29 @@ describe('admin communicationchannels — credentials cascade', () => {
     })
     expect(errorSpy).toHaveBeenCalled()
     errorSpy.mockRestore()
+  })
+
+  it('DELETE: a failure to disable the account rows after CC delete fails the request', async () => {
+    gatewayMock.getResource.mockResolvedValue({
+      metadata: { name: 'foo', namespace: 'channels' },
+      spec: { hostRef: 'h1' },
+    })
+    gatewayMock.deleteResource.mockResolvedValue({ deleted: true })
+    identityMocks.disableCommunicationChannelAccounts.mockRejectedValue(
+      new Error('account rows not disabled')
+    )
+
+    const res = await request(makeApp()).delete('/admin/communicationchannels/foo')
+
+    expect(res.status).toBe(500)
+    // Witness: the request failed at the account rows, after the CC was deleted.
+    expect(gatewayMock.deleteResource).toHaveBeenCalledExactlyOnceWith(
+      'communicationchannels',
+      'foo',
+      'channels'
+    )
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
+      'channels/foo'
+    )
   })
 })

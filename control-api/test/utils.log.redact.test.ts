@@ -193,4 +193,81 @@ describe('token-leak redaction', () => {
     expect(lines[2]).toContain('"method":"GET"')
     for (const line of lines) expect(line).not.toContain(token)
   })
+
+  // The email link reads a provider mailbox field; a logged object that carries
+  // it keeps no address.
+  it('removes email addresses at the top level, one level down and under profile', () => {
+    const paths = [
+      'email',
+      '*.email',
+      'providerEmail',
+      '*.providerEmail',
+      'profile.email',
+      '*.profile.email',
+    ]
+    for (const path of paths) {
+      expect(TOKEN_LEAK_REDACT_PATHS).toContain(path)
+      expect(REQUIRED_REDACT_PATHS).toContain(path)
+    }
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    logger.info(
+      {
+        email: 'top-level@example.test',
+        providerEmail: 'provider@example.test',
+        profile: { email: 'profile@example.test', realName: 'Fixture Person' },
+        user: { email: 'nested@example.test', id: 'U0FIXTURE' },
+        lookup: { providerEmail: 'nested-provider@example.test' },
+        response: { profile: { email: 'nested-profile@example.test' } },
+      },
+      'email lookup'
+    )
+
+    // Witness: the record was written with its non-email fields intact.
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('"realName":"Fixture Person"')
+    expect(lines[0]).toContain('"id":"U0FIXTURE"')
+    expect(lines[0]).not.toContain('@example.test')
+  })
+
+  it('a nested users.info body does not leak the email', () => {
+    expect(TOKEN_LEAK_REDACT_PATHS).toContain('*.user.profile.email')
+    expect(REQUIRED_REDACT_PATHS).toContain('*.user.profile.email')
+    const lines: string[] = []
+    const sink = new Writable({
+      write(chunk, _encoding, done) {
+        lines.push(String(chunk))
+        done()
+      },
+    })
+    // The redaction options of the control-api root logger.
+    const logger = pino({ redact: { paths: [...TOKEN_LEAK_REDACT_PATHS], remove: true } }, sink)
+    logger.info(
+      {
+        body: {
+          ok: true,
+          user: {
+            id: 'U0USERSINFO',
+            team_id: 'T0USERSINFO',
+            profile: { email: 'users-info@example.test' },
+          },
+        },
+      },
+      'slack users.info answer'
+    )
+
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain('users-info@example.test')
+    // Witness: the record kept the user object, with only the email removed.
+    expect(JSON.parse(lines[0]!).body).toEqual({
+      ok: true,
+      user: { id: 'U0USERSINFO', team_id: 'T0USERSINFO', profile: {} },
+    })
+  })
 })

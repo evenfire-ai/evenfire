@@ -12,6 +12,10 @@ const BOT_SCOPES = [
   'files:read',
   'files:write',
   'users:read',
+  // The sender's email for linking a Slack account to an Evenfire user by email.
+  // control-api reads it from auth.test's x-oauth-scopes; without it users.info
+  // omits the email and the channel links nobody new.
+  'users:read.email',
   // Labels the app as an agent in Slack and gives it the agent entry point.
   'assistant:write',
 ]

@@ -11,7 +11,23 @@
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
-# for the run, so auth.test resolves each app's bot identity.
+# for the run, so auth.test resolves each app's bot identity and scopes, and
+# users.info gives the sender's email.
+#
+# Email link: the fixture's human (workspace.humanUserId) has the email of
+# workspace.users, which must belong to exactly one active Evenfire user (the T2
+# seed's admin). The lane names that user in the access of each lane channel; the
+# user must already have the agent $HOST_REF, directly or through a team, which
+# the lane does not check. channel-reader authorizes each handed-off message, so
+# control-api links that Slack account to the user by email, which it does only
+# for a user who may use the receiving channel. After the replay the lane reads
+# the account's active identity from control-postgres and requires origin
+# `email`; the value is kept in <run dir>/email-link.txt. Before the run the lane
+# refuses a profile that already holds an identity or a remembered sender of the
+# fixture's team, and on exit it deletes that team's identities, remembered
+# senders and projected account rows. A remembered sender is a row of
+# external_channel_unmatched_senders: control-api writes one for a sender whose
+# email lookup linked nobody, also when the matched user may not use the channel.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
@@ -20,8 +36,9 @@
 # The trap's own lines and its kubectl output are kept in
 # <run dir>/cleanup.log, so they survive a closed stdout or stderr.
 #
-# Exit codes: 0 every scenario green; 1 a scenario is red; 2 harness or
-# precondition failure (including a failed cleanup).
+# Exit codes: 0 every scenario green and the account linked by email; 1 a
+# scenario is red or the account is not linked by email; 2 harness or
+# precondition failure (including a failed cleanup or a failed database read).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -42,6 +59,13 @@ FAKE_PORT=8080
 FAKE_APPS_SECRET=fake-slack-provider-apps
 LANE_CHANNELS="lane-slack-a lane-slack-b"
 SLACK_ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
+POSTGRES=deployment/control-postgres
+# The minikube overlay's control-api connection string names this role and
+# database (deploy/overlays/minikube/configmaps/control-api-config.yaml); the
+# seed scripts read control-postgres the same way
+# (scripts/minikube/seed-sandbox-ui-test-data.sh).
+PSQL_ARGS=(psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c)
+EMAIL_LINK_WAIT_SECONDS=30
 ROLLOUT_TIMEOUT=120s
 # The exit trap must finish inside T2's 300-second kill grace. Every kubectl
 # call of cleanup runs through cleanup_step, under a cap that ends it with KILL,
@@ -113,6 +137,23 @@ validate_environment() {
   for file in server.cjs envelopes.json evaluate.cjs lane-objects.cjs manifests.yaml; do
     [ -f "$LANE_DIR/$file" ] || die "missing lane file $LANE_DIR/$file"
   done
+  read_fixture_identity
+}
+
+# read_fixture_identity: sets FIXTURE_TEAM, FIXTURE_USER and FIXTURE_EMAIL from
+# envelopes.json (workspace.teamId, workspace.humanUserId and that user's email
+# in workspace.users). Each value must match a narrow pattern, because the lane
+# writes them into SQL.
+read_fixture_identity() {
+  local values team_re='^T[A-Z0-9]+$' user_re='^U[A-Z0-9]+$' email_re='^[a-z0-9._-]+@[a-z0-9.-]+$'
+  values="$(node -e 'const w=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).workspace;const u=(w.users||{})[w.humanUserId]||{};console.log([w.teamId,w.humanUserId,u.email].join(" "))' \
+    "$LANE_DIR/envelopes.json")" || die "cannot read the fixture identity from $LANE_DIR/envelopes.json"
+  FIXTURE_TEAM='' FIXTURE_USER='' FIXTURE_EMAIL=''
+  read -r FIXTURE_TEAM FIXTURE_USER FIXTURE_EMAIL <<<"$values"
+  [[ "$FIXTURE_TEAM" =~ $team_re ]] || die "envelopes.json workspace.teamId '$FIXTURE_TEAM' is not a Slack team id"
+  [[ "$FIXTURE_USER" =~ $user_re ]] || die "envelopes.json workspace.humanUserId '$FIXTURE_USER' is not a Slack user id"
+  [[ "$FIXTURE_EMAIL" =~ $email_re ]] ||
+    die "envelopes.json workspace.users gives $FIXTURE_USER no lowercase email ('$FIXTURE_EMAIL')"
 }
 
 expected_provider_events() {
@@ -130,10 +171,26 @@ create NetworkPolicies from $LANE_DIR/manifests.yaml ($CHANNELS_NS and $CONTROL_
 set $SLACK_ROOT_ENV on deployment/$CONTROL_API in $CONTROL_PLANE_NS; removed on exit
 replay $(node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(f.scenarios.reduce((n,s)=>n+s.deliveries.length,0)+" deliveries in "+f.scenarios.length+" scenarios")' "$LANE_DIR/envelopes.json")
 expect $(expected_provider_events) Provider Event line(s) in $CHANNEL_READER
+read $POSTGRES in $CONTROL_PLANE_NS: refuse identities or remembered senders of Slack team $FIXTURE_TEAM
+  left by an earlier run; require exactly one active user with the email $FIXTURE_EMAIL
+  and read that user's id, which the access of each lane CommunicationChannel names
+require Slack account $FIXTURE_USER linked to that user with origin email after the replay
+  (<run dir>/email-link.txt)
+delete on exit the identities, remembered senders and projected Slack account rows of team $FIXTURE_TEAM
 PLAN
 }
 
 validate_environment
+# The lane's only SQL. The only values substituted into it are $FIXTURE_TEAM,
+# $FIXTURE_USER and $FIXTURE_EMAIL, which read_fixture_identity checked; the
+# rest is this script's own text. Keywords are upper case: the tests' kubectl
+# stub classes a call by its lower-case verbs. psql runs the cleanup's three
+# statements of one -c string in one transaction.
+SQL_LANE_ROWS="SELECT (SELECT count(*) FROM external_channel_identities WHERE provider_scope_id = '$FIXTURE_TEAM'), (SELECT count(*) FROM external_channel_unmatched_senders WHERE provider_scope_id = '$FIXTURE_TEAM')"
+SQL_FIXTURE_USERS="SELECT count(*) FROM users WHERE lower(email) = lower('$FIXTURE_EMAIL') AND lifecycle_state = 'active'"
+SQL_FIXTURE_USER_ID="SELECT id FROM users WHERE lower(email) = lower('$FIXTURE_EMAIL') AND lifecycle_state = 'active'"
+SQL_EMAIL_LINK="SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id WHERE i.medium = 'slack' AND i.provider_scope_id = '$FIXTURE_TEAM' AND i.provider_account_id = '$FIXTURE_USER' AND i.disabled_at IS NULL AND lower(u.email) = lower('$FIXTURE_EMAIL')"
+SQL_CLEANUP="DELETE FROM external_channel_identities WHERE provider_scope_id = '$FIXTURE_TEAM'; DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = '$FIXTURE_TEAM'; DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = '$FIXTURE_TEAM' AND projected"
 if [ "$DRY_RUN" = true ]; then
   print_plan
   echo 'dry run: no cluster call made'
@@ -153,6 +210,7 @@ READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READE
 CREATED_OBJECTS=false
 CREATED_MANIFESTS=false
 CONTROL_API_PATCHED=false
+DB_ROWS_POSSIBLE=false
 revision_before=''
 cleanup_signal=0
 cleanup_deadline=0
@@ -163,6 +221,11 @@ CHANNEL_READER_REVISION_JSONPATH='jsonpath={.spec.template.metadata.annotations.
 
 control_api_slack_root() {
   kctl -n "$CONTROL_PLANE_NS" get deployment "$CONTROL_API" -o "$CONTROL_API_ROOT_JSONPATH"
+}
+
+# db_read <sql>: one read of control-postgres; prints the unaligned rows.
+db_read() {
+  kctl -n "$CONTROL_PLANE_NS" exec "$POSTGRES" -- "${PSQL_ARGS[@]}" "$1"
 }
 
 # cleanup_say <text>: one line of cleanup output. It is appended to cleanup.log
@@ -297,6 +360,12 @@ cleanup() {
       failed=1
     fi
   fi
+  if [ "$DB_ROWS_POSSIBLE" = true ]; then
+    # The replay can have made control-api link or record the fixture's sender.
+    # Only rows of the fixture's Slack team go; the preconditions refused a
+    # profile that already held identities or remembered senders of that team.
+    cleanup_step 20 log -n "$CONTROL_PLANE_NS" exec "$POSTGRES" -- "${PSQL_ARGS[@]}" "$SQL_CLEANUP" || failed=1
+  fi
   if [ "$CREATED_MANIFESTS" = true ]; then
     cleanup_step 25 log delete -f "$LANE_DIR/manifests.yaml" --ignore-not-found \
       --timeout="$CLEANUP_DELETE_TIMEOUT" || failed=1
@@ -380,7 +449,31 @@ kctl -n "$CHANNELS_NS" get configmap "$FAKE" >/dev/null 2>&1 &&
   note_leftover configmap "$FAKE"
 kctl -n "$CHANNELS_NS" get deployment "$FAKE" >/dev/null 2>&1 &&
   note_leftover deployment "$FAKE"
+# Identity rows of the fixture's Slack team exist only after a lane run, so a
+# row found now is a leftover: cleanup deletes that team's rows, and a row this
+# run did not make must not be deleted silently.
+lane_rows="$(db_read "$SQL_LANE_ROWS")" || die "cannot read the identity rows of Slack team $FIXTURE_TEAM from $POSTGRES"
+lane_identities='' lane_unmatched=''
+IFS='|' read -r lane_identities lane_unmatched <<<"$lane_rows"
+for count in "$lane_identities" "$lane_unmatched"; do
+  case "$count" in
+    '' | *[!0-9]*) die "unexpected identity row counts from $POSTGRES: '$lane_rows'" ;;
+  esac
+done
+note_rows_leftover() {
+  [ "$2" -eq 0 ] || leftovers="$leftovers
+$2 row(s) of $1 for Slack team $FIXTURE_TEAM already exist; a previous run did not clean up. Delete them with: kubectl --context $KUBECONTEXT -n $CONTROL_PLANE_NS exec $POSTGRES -- ${PSQL_ARGS[*]} \"DELETE FROM $1 WHERE provider_scope_id = '$FIXTURE_TEAM'\""
+}
+note_rows_leftover external_channel_identities "$lane_identities"
+note_rows_leftover external_channel_unmatched_senders "$lane_unmatched"
 [ -z "$leftovers" ] || die "the profile holds objects from an earlier run:$leftovers"
+fixture_users="$(db_read "$SQL_FIXTURE_USERS")" || die "cannot read the users with the fixture email from $POSTGRES"
+[ "$fixture_users" = 1 ] ||
+  die "exactly one active Evenfire user must have the fixture email $FIXTURE_EMAIL, found '$fixture_users'; the lane creates no user"
+fixture_user_id="$(db_read "$SQL_FIXTURE_USER_ID")" || die "cannot read the id of the fixture user from $POSTGRES"
+fixture_user_id_re='^[0-9a-f-]{36}$'
+[[ "$fixture_user_id" =~ $fixture_user_id_re ]] ||
+  die "unexpected id of the fixture user from $POSTGRES: '$fixture_user_id'"
 kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout="$ROLLOUT_TIMEOUT" ||
   die "$CHANNEL_READER is not Ready before the run"
 revision_before="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||
@@ -396,7 +489,8 @@ ok "preconditions hold on $KUBECONTEXT"
 
 header 'Setup'
 CREATED_OBJECTS=true
-node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" |
+node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" \
+  "$fixture_user_id" |
   kctl create -f - >/dev/null ||
   die 'cannot create the lane channels and their Secrets'
 CREATED_MANIFESTS=true
@@ -446,6 +540,9 @@ ok "$CHANNEL_READER settled on $channel_reader_pod"
 
 header 'Replay'
 fake_pod="$(ready_pod_name "$CHANNELS_NS" "app=$FAKE")" || die "$FAKE has no Ready pod"
+# From the first delivery on, control-api can write identity rows for the
+# fixture's team; cleanup deletes them even when the replay fails part way.
+DB_ROWS_POSSIBLE=true
 kctl -n "$CHANNELS_NS" exec "$fake_pod" -c server -- node /app/server.cjs replay "$RUN_EPOCH" \
   >"$RUN_DIR/replay.json" || die 'the replay did not complete'
 log "replay results: $RUN_DIR/replay.json"
@@ -480,5 +577,29 @@ verdict_rc=0
 node "$LANE_DIR/evaluate.cjs" verdict "$RUN_DIR/replay.json" "$RUN_DIR/channel-reader.log" \
   >"$RUN_DIR/verdict.txt" || verdict_rc=$?
 cat "$RUN_DIR/verdict.txt"
-echo "LANE_EXIT=$verdict_rc" | tee -a "$RUN_DIR/verdict.txt"
-exit "$verdict_rc"
+# channel-reader authorized each handed-off message through control-api, which
+# links the fixture's human by email. The link is read until it shows origin
+# email or the bound passes; any other origin, or none, is a red lane.
+email_rc=0
+email_origin=''
+email_wait_end=$((SECONDS + EMAIL_LINK_WAIT_SECONDS))
+while :; do
+  email_origin="$(db_read "$SQL_EMAIL_LINK")" ||
+    die "cannot read the identity of Slack account $FIXTURE_USER from $POSTGRES"
+  [ "$email_origin" = email ] && break
+  [ "$SECONDS" -ge "$email_wait_end" ] && break
+  sleep 3
+done
+printf '%s\n' "${email_origin:-none}" >"$RUN_DIR/email-link.txt"
+if [ "$email_origin" = email ]; then
+  echo "EMAIL LINK OK: Slack account $FIXTURE_USER of $FIXTURE_TEAM is linked to $FIXTURE_EMAIL by email" |
+    tee -a "$RUN_DIR/verdict.txt"
+else
+  echo "EMAIL LINK FAIL: Slack account $FIXTURE_USER of $FIXTURE_TEAM has no active identity of $FIXTURE_EMAIL with origin email after ${EMAIL_LINK_WAIT_SECONDS}s (origin '${email_origin:-none}')" |
+    tee -a "$RUN_DIR/verdict.txt"
+  email_rc=1
+fi
+lane_rc=$verdict_rc
+[ "$lane_rc" -ne 0 ] || lane_rc=$email_rc
+echo "LANE_EXIT=$lane_rc" | tee -a "$RUN_DIR/verdict.txt"
+exit "$lane_rc"

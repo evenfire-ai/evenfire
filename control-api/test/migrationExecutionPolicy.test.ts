@@ -232,13 +232,17 @@ describe('D34 migration execution policy', () => {
       '0155_workflow_run_failure_reason',
       '0156_workflow_authorization_pause',
     ])
-    expect(RUNNER_MIGRATION_VERSIONS.slice(-6)).toEqual([
+    expect(RUNNER_MIGRATION_VERSIONS.slice(-10)).toEqual([
       '0157_governed_trace_retention_indexed',
       '0158_governed_trace_retention_hardening',
       '0159_oidc_member_links',
       '0160_oidc_desktop_sign_in',
       '0161_notification_channel_fallback_default_off',
       '0162_notification_preferred_medium_allows_teams',
+      '0163_external_channel_identities',
+      '0164_delivery_claimed_medium',
+      '0165_external_channel_remembered_senders',
+      '0166_workflow_approval_link_code_unique',
     ])
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0117_control_admin_invitation_replace_inviter')
     expect(PR1_MIGRATION_VERSIONS).not.toContain('0118_control_admin_replace_inviter_accept_guard')
@@ -584,10 +588,10 @@ describe('D34 PR1 migration runner', () => {
 
     expect(applied).toEqual(RUNNER_MIGRATION_VERSIONS)
     // One transaction per version without post-schema work (0137-0150,
-    // 0153-0154, 0157 to 0162_notification_preferred_medium_allows_teams); a
-    // version with it commits its schema, each validation and its receipt
-    // separately: 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
-    const transactions = 22 + 6 + 3 + 3 + 4
+    // 0153-0154, 0157 to 0166_workflow_approval_link_code_unique); a version
+    // with it commits its schema, each validation and its receipt separately:
+    // 0151 1 + 4 + 1, 0152 1 + 1 + 1, 0155 1 + 1 + 1, 0156 1 + 2 + 1.
+    const transactions = 26 + 6 + 3 + 3 + 4
     expect(queries.filter(({ sql }) => sql === 'BEGIN')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'COMMIT')).toHaveLength(transactions)
     expect(queries.filter(({ sql }) => sql === 'ROLLBACK')).toHaveLength(0)
@@ -870,7 +874,7 @@ describe('D34 PR1 migration runner', () => {
     }
   })
 
-  it('registers lock retries only on the migrations that take a lock on users, team_members or user_notification_preferences', async () => {
+  it('registers lock retries only on the migrations that take a lock on users, team_members, user_notification_preferences or notification_deliveries', async () => {
     const { CONTROL_API_MIGRATIONS } = await import('../src/db.js')
     const withRetries = CONTROL_API_MIGRATIONS.filter(
       migration => (migration as { lockRetries?: number }).lockRetries !== undefined
@@ -887,6 +891,14 @@ describe('D34 PR1 migration runner', () => {
       ['0161_notification_channel_fallback_default_off', 2],
       // 0162's ALTER TABLE takes the same lock on the same table.
       ['0162_notification_preferred_medium_allows_teams', 2],
+      // 0163 builds users_lower_email_idx, which needs a lock on users.
+      ['0163_external_channel_identities', 2],
+      // 0164's ALTER TABLE needs an exclusive lock on notification_deliveries,
+      // which every channel claim poll reads and updates.
+      ['0164_delivery_claimed_medium', 2],
+      // 0165's ALTER TABLE needs an exclusive lock on users, which every sign-in
+      // reads and updates.
+      ['0165_external_channel_remembered_senders', 2],
     ])
   })
 
@@ -1185,6 +1197,10 @@ describe('PR1 earlier-head guard', () => {
       '0160_oidc_desktop_sign_in',
       '0161_notification_channel_fallback_default_off',
       '0162_notification_preferred_medium_allows_teams',
+      '0163_external_channel_identities',
+      '0164_delivery_claimed_medium',
+      '0165_external_channel_remembered_senders',
+      '0166_workflow_approval_link_code_unique',
     ])
   })
 })

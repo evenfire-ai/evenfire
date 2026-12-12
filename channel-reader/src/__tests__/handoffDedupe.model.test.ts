@@ -138,6 +138,7 @@ class Real {
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
+    bindChannelsToMediumAdapters(this.reader)
     const internals = this.reader as unknown as {
       handleApprovalCommand: (msg: Message, ...rest: unknown[]) => Promise<void>
       workflowApprovalCoordinator: {
@@ -401,3 +402,22 @@ describe('channel-reader hand-off dedupe and mention model', () => {
     }
   })
 })
+
+/**
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-a', 'slack-b']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

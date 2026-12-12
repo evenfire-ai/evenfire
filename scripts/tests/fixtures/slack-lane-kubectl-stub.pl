@@ -19,7 +19,8 @@
 #                          and the marker files; in mode C also `replay.json`
 #                          and `channel-reader.log`, and `channel-reader-late.log`
 #                          when `state.json` sets `windowLateAfterSeconds`
-#                          (written by the test)
+#                          (written by the test). Each `create -f -` appends its
+#                          stdin and a newline to `create-input.json` there
 #   SLACK_LANE_STUB_TABLE  the probe table
 #   SLACK_LANE_STUB_MODE   A: `rollout status deployment/fake-slack-provider`
 #                          fails, so cleanup runs with every run flag true
@@ -40,6 +41,18 @@
 #                          missing file ends the call with exit 98. A and B
 #                          never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
+#
+# control-postgres: the stub answers the lane's five psql command lines, with the
+# fixture's team, human and email written out, and no other. `state.json` may
+# set `db`; each key it omits has its default, the T2 seed's value except for the
+# id: `fixtureUsers` 1 (active users with the fixture email), `fixtureUserId`
+# 00000000-0000-4000-8000-000000000001 (that user's id),
+# `laneIdentities` 0 and `laneUnmatched` 0 (the fixture team's rows in
+# external_channel_identities and in external_channel_unmatched_senders, which
+# also holds senders matched to a user who may not use the channel),
+# `emailLinkOrigin` "email" (the origin the email-link read returns once
+# `replayed` is set; null: no row). The cleanup delete adds 1 to `db.cleanups`
+# and zeroes the counts.
 #
 # `actions` has one line per action: `<action> <occurrence> <command substring>`.
 # The occurrence counts the calls whose command line (after `--context <name>`)
@@ -257,6 +270,29 @@ my $status = 0;
 my $out = '';
 my $err = '';
 my $root_env = 'WORKFLOW_APPROVAL_SLACK_API_ROOT';
+my $psql = '-n control-plane exec deployment/control-postgres -- psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c ';
+my $team = q{'T00000001'};
+my $email = q{'admin@evenfire.local'};
+my %sql = (
+  laneRows => "SELECT (SELECT count(*) FROM external_channel_identities WHERE provider_scope_id = $team), "
+    . "(SELECT count(*) FROM external_channel_unmatched_senders WHERE provider_scope_id = $team)",
+  fixtureUsers => "SELECT count(*) FROM users WHERE lower(email) = lower($email) AND lifecycle_state = 'active'",
+  fixtureUserId => "SELECT id FROM users WHERE lower(email) = lower($email) AND lifecycle_state = 'active'",
+  emailLink => 'SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id '
+    . "WHERE i.medium = 'slack' AND i.provider_scope_id = $team AND i.provider_account_id = 'U00000001' "
+    . "AND i.disabled_at IS NULL AND lower(u.email) = lower($email)",
+  cleanup => "DELETE FROM external_channel_identities WHERE provider_scope_id = $team; "
+    . "DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = $team; "
+    . "DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = $team AND projected",
+);
+my %db_seed = (
+  fixtureUsers => 1,
+  fixtureUserId => '00000000-0000-4000-8000-000000000001',
+  laneIdentities => 0,
+  laneUnmatched => 0,
+  emailLinkOrigin => 'email',
+);
+my $db = { %db_seed, %{ $state->{db} // {} } };
 
 if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_env/) {
   $out = $state->{env};
@@ -293,6 +329,9 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 } elsif ($line eq 'create -f -') {
   # kubectl creates each item it can and reports each one that already exists
   # (its create builder continues on error), then exits 1.
+  open my $input, '>>', "$dir/create-input.json" or fatal("cannot write $dir/create-input.json: $!");
+  print {$input} "$stdin\n";
+  close $input or fatal("cannot close $dir/create-input.json: $!");
   my $list = JSON::PP->new->decode($stdin);
   for my $item (@{ $list->{items} }) {
     my $kind = lc $item->{kind};
@@ -373,6 +412,20 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
     unless grep { m{^communicationchannel/lane-slack-} } keys %{ $state->{objects} };
 } elsif ($line =~ /^delete -f (\S+) --ignore-not-found --timeout=20s$/) {
   delete $state->{objects}{$_} for manifest_objects($1);
+} elsif ($line eq "$psql$sql{laneRows}") {
+  $out = "$db->{laneIdentities}|$db->{laneUnmatched}\n";
+} elsif ($line eq "$psql$sql{fixtureUsers}") {
+  $out = "$db->{fixtureUsers}\n";
+} elsif ($line eq "$psql$sql{fixtureUserId}") {
+  $out = "$db->{fixtureUserId}\n";
+} elsif ($line eq "$psql$sql{emailLink}") {
+  $out = "$db->{emailLinkOrigin}\n" if $state->{replayed} && defined $db->{emailLinkOrigin};
+} elsif ($line eq "$psql$sql{cleanup}") {
+  $out = "DELETE 0\n";
+  $db->{cleanups} = ($db->{cleanups} // 0) + 1;
+  $db->{laneIdentities} = 0;
+  $db->{laneUnmatched} = 0;
+  $state->{db} = $db;
 } else {
   append_log("unknown $logged");
   fatal("unknown command line '$line'");

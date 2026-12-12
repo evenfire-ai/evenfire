@@ -21,16 +21,17 @@ send to link your account.
    **From scratch**, and pick the workspace.
 2. Under **OAuth & Permissions**, add these **Bot Token Scopes**:
 
-   | Scope                                                              | Used for                                                            |
-   | ------------------------------------------------------------------ | ------------------------------------------------------------------- |
-   | `app_mentions:read`                                                | receiving `app_mention` events                                      |
-   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs |
-   | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)     |
-   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`) |
-   | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)             |
-   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)   |
-   | `users:read`                                                       | naming DM conversations at link time (`users.info`)                 |
-   | `assistant:write`                                                  | labelling the app as an agent in Slack                              |
+   | Scope                                                              | Used for                                                             |
+   | ------------------------------------------------------------------ | -------------------------------------------------------------------- |
+   | `app_mentions:read`                                                | receiving `app_mention` events                                       |
+   | `channels:history`, `groups:history`, `im:history`, `mpim:history` | receiving `message` events from channels, private channels, and DMs  |
+   | `chat:write`                                                       | posting and editing replies (`chat.postMessage`, `chat.update`)      |
+   | `files:read`                                                       | downloading files users share with the bot (`url_private_download`)  |
+   | `files:write`                                                      | delivering workflow result documents (`files.uploadV2`)              |
+   | `channels:read`, `groups:read`, `im:read`, `mpim:read`             | reading conversation metadata at link time (`conversations.info`)    |
+   | `users:read`                                                       | naming DM conversations at link time (`users.info`)                  |
+   | `users:read.email`                                                 | linking a sender to the Evenfire user with the same email (required) |
+   | `assistant:write`                                                  | labelling the app as an agent in Slack                               |
 
    Drop the `im` / `mpim` entries if the agent will only live in channels, and
    the `groups` entries if only public channels are in play.
@@ -87,6 +88,7 @@ oauth_config:
       - files:read
       - files:write
       - users:read
+      - users:read.email
       - assistant:write
 settings:
   org_deploy_enabled: false
@@ -382,17 +384,127 @@ rejected by the CRD's `anyOf`. See the
 [CRD reference](../crds/communicationchannel.md) and
 [examples](../../charts/clerum-crds/examples/channels.yaml).
 
+## Turn on email linking
+
+Every Slack channel requires the `users:read.email` bot scope. With it, a
+message links its Slack sender to an Evenfire user, with no code, when both of
+these hold:
+
+- the sender's Slack email equals the email of exactly one active Evenfire user;
+- that user can use the channel: they have the channel's agent, directly or
+  through a team, and the channel's access names them or one of their teams.
+
+Slack guests, bots and deactivated accounts are never linked by email, whatever
+email they have. A guest can link with a code
+([Confirm your Slack identity](#confirm-your-slack-identity)).
+
+When the matched user cannot use the channel, no link is written and the app
+answers with the notice about **Social channels > Slack**. Once that user gets
+access, the sender's next message writes the link.
+
+When a lookup does not link the sender, because no single active user matches,
+the matched user cannot use the channel, or the account is one that is never
+linked by email, Evenfire remembers that result on the channel for up to one day
+instead of asking Slack on every message. These changes in Evenfire take effect on the
+sender's next message: the matched user gets access to the channel, a user is
+created with the sender's email, or a user's email is changed to it. A change
+made only in Slack, such as a corrected email or a guest who becomes a full
+member, can take up to one day to have an effect. Until then the person can link
+with a code.
+
+Without the scope, the channel keeps the links it has and links nobody new: a
+message from a sender who is not linked gets no answer and no notice, and the
+channel's edit page shows an error that names the scope. control-api reads the
+scope from `auth.test`, and Slack's `users.info` returns no email without it.
+
+Email linking replaces `verify` for new people. The code link
+([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
+person whose Slack email differs from their Evenfire email, and for a Slack
+guest.
+
+Email linking trusts the email that Slack reports for the account. Whoever
+controls that email in your Slack workspace, its Owners and Admins, SCIM
+provisioning, or the SAML identity provider that manages its accounts, can
+link a Slack account to the Evenfire user with the same email. Guests, bots
+and deactivated accounts are never linked by email.
+
+A link persists until it is removed. Evenfire does not check the email again,
+so a link stays when the Slack email changes later. The person removes their
+own Slack link in the Profile UI, page **Social channels**, with **Delete
+connection**. An administrator removes it in the Control UI, under **Users &
+Teams**, on the user's page, tab **Approval DMs**, with **Revoke**. Either removal ends
+the link for every conversation of that Slack workspace. Retiring the user
+ends their links as well. Email linking does not link a removed Slack account
+again; the person can link it again with a code.
+
+Deleting a communication channel does not end a link. The link's conversations
+on that channel are removed, and the person's next message through another
+communication channel of the same Slack workspace that they can access resolves
+to the same Evenfire user without a new email lookup. While a link has no
+conversation, it cannot be removed in the Profile UI or the Control UI; it can
+be removed again after such a message, and retiring the user ends it.
+
+For each Slack app:
+
+1. Add `users:read.email`: re-apply the manifest from the channel's edit page,
+   or add it under **OAuth & Permissions → Bot Token Scopes**.
+2. **Settings → Install App → Reinstall to Workspace.**
+3. Re-check the bot token, since a reinstall can issue a new one. If it
+   changed, paste it into the channel's credentials and save.
+4. Check that **Features → App Home → Show Tabs → Messages Tab** is on, with
+   "Allow users to send Slash commands and messages from the messages tab"
+   ticked.
+5. Reload the channel's edit page: the error about `users:read.email` is gone.
+   Then send the app a test DM from a Slack account whose email is an Evenfire
+   user's email, and check that the app answers.
+
+### Before upgrading: Slack accounts linked to two users
+
+The release that adds email linking runs migration
+`0163_external_channel_identities`, which gives each Slack account one Evenfire
+user. It stops when one Slack account is linked to two users, and the new
+control-api image does not roll out. Find such accounts first, in the
+control-api database (`profiles` on `control-postgres`):
+
+```sql
+SELECT provider_workspace_id, provider_user_id,
+       array_agg(DISTINCT user_id) AS user_ids
+FROM workflow_approval_medium_accounts
+WHERE medium = 'slack'
+  AND disabled_at IS NULL
+  AND communication_channel_ref IS NOT NULL
+  AND provider_workspace_id IS NOT NULL
+GROUP BY provider_workspace_id, provider_user_id
+HAVING count(DISTINCT user_id) > 1;
+```
+
+For each row, decide which user keeps the Slack account, and remove it from the
+others: **Users and teams → the user → Approval DMs → Revoke** on that Slack
+entry. Run the query again until it returns no rows.
+
+If the migration stops anyway (the migration Job fails and its log gives the
+number of such accounts), the old control-api keeps serving: remove the extra
+links as above, and deploy again.
+
+The release notes give the order for the rest of the upgrade:
+[Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
+
 ## Confirm your Slack identity
 
-**Do this before trying to chat.** Until a conversation is confirmed, the agent
-answers nothing. `channel-reader` calls `authorizeProviderMessage` on every
-inbound message and drops anything it cannot tie to a linked identity, logging
-`Ignoring unauthorized slack message from <user> in <channel>`. The bot looks
-dead, but the events are arriving and being refused. `verify` is the only thing
-that works in an unconfirmed conversation.
+**Do this before trying to chat if email linking cannot link you**: your Slack
+email differs from your Evenfire email, your Slack account is a guest, or you
+removed the link. Until a sender
+is linked, the agent answers nothing. `channel-reader` calls
+`authorizeProviderMessage` on every inbound message and drops anything it
+cannot tie to a linked identity, logging
+`Ignoring unauthorized slack message from <user> in <channel>`. When control-api
+finds no Evenfire user for the sender, the app answers with a notice that
+points to **Social channels > Slack** in the Evenfire profile. `verify` works
+for a sender who is not linked yet.
 
 Slack conversations are bound to a user rather than configured by hand. Each
-person does this once per conversation:
+person does this once per Slack workspace: the link it writes covers every
+conversation of that workspace that the app serves.
 
 1. In the Profile UI, open the Slack verification panel
    (`/channels/slack`; legacy `/settings/social/slack` redirects here) and start verification. It issues a six-digit
@@ -418,13 +530,24 @@ person does this once per conversation:
    the conversation type and title, and who confirmed it, and fills in
    `slackSettings.workspaceId` if it was empty.
 
-The `userIds` plus `workspaceId` pair recorded here is the only identity form
-valid for workflow approval decisions. Legacy `userNames` groups are a chat-only
+Approval decisions in Slack do not read the `userIds` and `workspaceId` recorded
+in `spec.slack[]`; control-api matches the person who decides against its own
+records. When a Slack button names the bot by its alias only and the approval
+request is bound to a CommunicationChannel, control-api matches the clicker's
+Slack link for that workspace. It then requires that the alias names that
+CommunicationChannel, that the CommunicationChannel exists, that its Host is one
+of the Hosts the deciding caller acts for, and that the linked user can use it.
+It does not require the click to come from the workspace or the conversation
+the request was sent to. This is intended: the decision belongs to the person,
+so anyone who may decide the request can do it from any Slack workspace where
+their account is linked, including a channel shared through Slack Connect.
+Every other Slack decision matches the clicker's verified Slack account, which
+the confirmation above also records. Legacy `userNames` groups are a chat-only
 allowlist and are rejected as approval identity.
 
 ## Talk to the agent
 
-Message the app in a confirmed conversation. In a 1:1 DM any message reaches the
+Message the app in a DM, or in a channel where it is a member. In a 1:1 DM any message reaches the
 agent. In a channel, with the default **Only reply when mentioned**, mention the
 app. `workflow-approval-request-reader` verifies the Slack signature, hands the
 message to `channel-reader`, and `channel-reader` forwards it to `mcp-host` and
@@ -611,6 +734,11 @@ A release that also changes the Telegram approval commands deploys `mcp-host`
 after `channel-reader`; see
 [Upgrade order in Connect Telegram](connect-telegram.md#upgrade-order).
 
+The release that adds email linking also deploys `mcp-host` after
+`channel-reader`, and control-ui last. Its order, the checks before and after
+it, and the window in which Slack approval notifications stop are in
+[Slack email linking rollout order](../deploy/releases-and-upgrades.md#slack-email-linking-rollout-order).
+
 Each wrong order leaves a window until the missing service is deployed:
 
 - **New reader, old control-api.** The reader asks control-api for the bot's
@@ -650,31 +778,31 @@ shows `rate_limited: path=reader limit=address`,
 The `targetId` in a reader warning decodes to the channel that was hit, which is how
 you catch a wrong Request URL.
 
-| Symptom                                          | Cause and check                                                                                                                                                                        |
-| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Slack: "didn't respond with the challenge value" | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                 |
-| `409 slack_signing_secret_missing`               | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                  |
-| `409 slack_bot_token_missing` | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error. Slack treats each refusal as a failed delivery and retries it. For an app that receives 1,000 or more events per hour, Slack can disable the app's event subscriptions when more than 95% of deliveries fail within 60 minutes; they must then be re-enabled by hand in the Slack app's settings after the token is saved. Apps under 1,000 events per hour are not disabled automatically |
-| `502 slack_auth_test_failed` | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack. A bot user id read in the last 10 minutes is reused, so this error can appear up to 10 minutes after a token is revoked, and it stops on the first message after a working token is saved |
-| `500` from the signature check on a message or mention | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause |
-| `502 slack_bot_user_id_missing` | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order)) |
-| `502 channel_ref_missing` | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api |
-| `502 control_api_target_incomplete` | As `channel_ref_missing`, for the other field the reader needs from that answer, `hostRef`. The reader log names the missing field; the response body does not |
-| `401 invalid_provider_signature`                 | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                              |
-| `404` / `400 invalid_target_id`                  | Malformed or truncated URL, usually a partial paste                                                                                                                                    |
-| Retrying in Slack changes nothing                | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                |
-| Nothing arrives at all                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                |
-| Slack cannot verify the Request URL              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                    |
-| `Ignoring unauthorized slack message`            | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                     |
-| App answers only when tagged                     | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                           |
-| Missing message events                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                   |
-| Every file shared with the app is reported as not readable | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token |
-| `verify` never lands                             | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                   |
-| Verification fails                               | Code expired or already used; issue a new one from the Profile UI                                                                                                                      |
-| Events arrive but replies fail                   | Bot token wrong or stale. A reinstall can issue a new `xoxb-`; update it on the channel                                                                                                |
-| Two identical app names when verifying           | Two channels on the host both have Slack enabled. Only one has credentials. Clear the Slack App Name on the wrong one                                                                  |
-| Approval buttons do nothing                      | Interactivity & Shortcuts has no Request URL. Slack blocks the click itself, so the reader log is completely silent. Its tooltip says "not configured to handle interactive responses" |
-| "No pending approval found" on click             | The 10-minute token expired, or `channel-reader` restarted. Saving a channel edit in the Control UI restarts it                                                                        |
-| Agent stopped responding to Slack entirely       | An unanswered approval suspended that conversation. Look for `Queue: N pending, 1 processing`, then approve, deny, or clear it as above                                                |
+| Symptom                                                    | Cause and check                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Slack: "didn't respond with the challenge value"           | Read the reader log. The `targetId` tells you which channel Slack actually hit, and the status tells you why it failed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| `409 slack_signing_secret_missing`                         | The URL points at a channel whose Secret has no `slack-signing-secret`, almost always the wrong channel's Request URL                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `409 slack_bot_token_missing`                              | The channel's Secret has no `slack-bot-token`. Messages and mentions sent to the app are refused until the Bot User OAuth token is saved on the channel. control-api reads the bot token only for those, so the `url_verification` handshake and button clicks are not refused with this error. Slack treats each refusal as a failed delivery and retries it. For an app that receives 1,000 or more events per hour, Slack can disable the app's event subscriptions when more than 95% of deliveries fail within 60 minutes; they must then be re-enabled by hand in the Slack app's settings after the token is saved. Apps under 1,000 events per hour are not disabled automatically                                                                                           |
+| `502 slack_auth_test_failed`                               | Slack's `auth.test` refused the bot token, did not answer within 3 seconds, or answered with something that is not Slack's JSON. `providerError` says which: Slack's own error (for example `invalid_auth`), `http_<status>` (a non-2xx answer, or a 2xx answer whose body is not Slack's JSON), `timeout`, or `missing_user_id`. It is in the reader log line `control-api slack target signature verify non-2xx`. For a Slack error, re-copy the Bot User OAuth token; a reinstall can issue a new one. For `http_<status>` or `timeout`, check what sits between control-api and Slack. A bot user id read in the last 10 minutes is reused, so this error can appear up to 10 minutes after a token is revoked, and it stops on the first message after a working token is saved |
+| `500` from the signature check on a message or mention     | control-api could not reach Slack's `auth.test` (DNS, refused connection, TLS, or blocked egress). The control-api log has the error as `event: unhandled_error` with `err: fetch failed`. Check egress from control-api to Slack; the bot token is not the cause                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `502 slack_bot_user_id_missing`                            | control-api's verify response lacks the bot user id: the reader runs a newer release than control-api. That happens when the reader is deployed before control-api, or when control-api is rolled back and the reader is not. Only messages and mentions from people are refused, `verify` codes included; deploy control-api at the reader's release (see [Upgrade order](#upgrade-order))                                                                                                                                                                                                                                                                                                                                                                                          |
+| `502 channel_ref_missing`                                  | control-api answered the signature check with a 200 that has no `communicationChannelRef`. The reader refuses every request to that URL, including the `url_verification` challenge and button clicks, instead of passing on a message that no `channel-reader` would accept. control-api itself never sends such an answer: a channel without `hostRef` or `credentialsSecretRef` gets `409 slack_target_not_ready`. Check that `WORKFLOW_APPROVAL_READER_CONTROL_API_BASE_URL` points at control-api                                                                                                                                                                                                                                                                               |
+| `502 control_api_target_incomplete`                        | As `channel_ref_missing`, for the other field the reader needs from that answer, `hostRef`. The reader log names the missing field; the response body does not                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| `401 invalid_provider_signature`                           | Right channel, wrong secret. Re-copy the Signing Secret from **Basic Information**, not the Client Secret                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| `404` / `400 invalid_target_id`                            | Malformed or truncated URL, usually a partial paste                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Retrying in Slack changes nothing                          | Retry re-sends to the stored URL. Clear the field and paste the new one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Nothing arrives at all                                     | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Slack cannot verify the Request URL                        | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `Ignoring unauthorized slack message`                      | The sender is not linked to an Evenfire user who may use this channel. If the app answered with the notice about **Social channels > Slack**: when no active Evenfire user has that Slack email, the account is a guest, or the link was removed, link the account with a code ([Confirm your Slack identity](#confirm-your-slack-identity)); when the linked user may not use this channel, give them access to it. With no notice, the lookup did not finish: the channel lacks `users:read.email` (its edit page names the scope), or control-api logs `slack email lookup failed` with the reason in `providerError`                                                                                                                                                             |
+| App answers only when tagged                               | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| Missing message events                                     | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Every file shared with the app is reported as not readable | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `verify` never lands                                       | Sent with a leading slash (`/verify`), so Slack intercepted it. Send `verify 123456`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Verification fails                                         | Code expired or already used; issue a new one from the Profile UI                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Events arrive but replies fail                             | Bot token wrong or stale. A reinstall can issue a new `xoxb-`; update it on the channel                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| Two identical app names when verifying                     | Two channels on the host both have Slack enabled. Only one has credentials. Clear the Slack App Name on the wrong one                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| Approval buttons do nothing                                | Interactivity & Shortcuts has no Request URL. Slack blocks the click itself, so the reader log is completely silent. Its tooltip says "not configured to handle interactive responses"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| "No pending approval found" on click                       | The 10-minute token expired, or `channel-reader` restarted. Saving a channel edit in the Control UI restarts it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Agent stopped responding to Slack entirely                 | An unanswered approval suspended that conversation. Look for `Queue: N pending, 1 processing`, then approve, deny, or clear it as above                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 
 More FAQ: [FAQ](../faq.md).

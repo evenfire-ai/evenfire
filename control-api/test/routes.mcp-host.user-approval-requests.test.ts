@@ -27,12 +27,17 @@ vi.mock('../src/services/workflowApprovalMediumLinkSessionService.js', () => ({
 vi.mock('../src/services/workflows/workflowTriggerApprovalService.js', () => ({
   createWorkflowTriggerApprovalRequest: vi.fn(),
 }))
-vi.mock('../src/services/notificationDeliveryQueueService.js', () => ({
-  claimNotificationDeliveries: vi.fn(),
-  acknowledgeNotificationDelivery: vi.fn(),
-  failNotificationDelivery: vi.fn(),
-  resolvePendingWorkflowApprovalDelivery: vi.fn(),
-}))
+vi.mock('../src/services/notificationDeliveryQueueService.js', async importOriginal => {
+  const actual =
+    await importOriginal<typeof import('../src/services/notificationDeliveryQueueService.js')>()
+  return {
+    normalizeNotificationDeliveryMedium: actual.normalizeNotificationDeliveryMedium,
+    claimNotificationDeliveries: vi.fn(),
+    acknowledgeNotificationDelivery: vi.fn(),
+    failNotificationDelivery: vi.fn(),
+    resolvePendingWorkflowApprovalDelivery: vi.fn(),
+  }
+})
 vi.mock('../src/services/workflowApprovalMediumOperationalIdentityService.js', () => ({
   findVerifiedOperationalMediumAccount: vi.fn(),
 }))
@@ -122,6 +127,18 @@ function issueProviderDecisionControlToken(
   return mcpHostJwt.issueMcpHostControlJwt(SANDBOX_NS, SANDBOX_CALLER_RECIPE, [SANDBOX_CALLER], {
     scopes,
   }).token
+}
+
+// The resolve route answers only for a target Host the caller owns. The
+// caller key stays SANDBOX_CALLER (the first hostRef); 'agent-a' is the Host
+// the resolve bodies below target.
+function issueResolveControlToken() {
+  return mcpHostJwt.issueMcpHostControlJwt(
+    SANDBOX_NS,
+    SANDBOX_CALLER_RECIPE,
+    [SANDBOX_CALLER, 'agent-a'],
+    { scopes: ['workflow:approval:resolve'] }
+  ).token
 }
 
 async function seedAutonomousWorkflowRecipe(gateway: MockGateway): Promise<void> {
@@ -1336,6 +1353,40 @@ describe('User Approval Request Routes', () => {
       expect(call.caller.scopes).toContain('workflow:approval:decide')
     })
 
+    it('passes a non-canonical medium spelling to the provider decision in lower case', async () => {
+      const token = issueProviderDecisionControlToken()
+      vi.mocked(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).mockResolvedValueOnce({ ok: true, duplicate: false } as never)
+
+      const res = await request(app)
+        .post(`/api/v1/workflow-approvals/${APPROVAL_ID}/provider-decision`)
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          decision: 'approve',
+          providerIdentity: {
+            medium: 'Slack',
+            providerUserId: 'U123',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'C123',
+            providerEventId: 'slack:T123:C123:1700000001.000001',
+          },
+        })
+
+      expect(res.status).toBe(200)
+      expect(
+        workflowApprovalProviderDecisionService.recordProviderApprovalDecision
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          mediumIdentity: expect.objectContaining({
+            medium: 'slack',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'C123',
+          }),
+        })
+      )
+    })
+
     it('preserves the Figure D providerTarget.communicationChannelAlias (D1 STRICT bind)', async () => {
       // Regression: parseProviderTarget dropped communicationChannelAlias (it
       // only parsed hostRef/ns/name/botId/botUsername). A Figure D telegram
@@ -1446,7 +1497,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('returns the bound Clerum user id for verified Telegram provider identity', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce({
@@ -1499,7 +1550,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('rejects a verified Telegram identity after current channel access is removed', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce({
@@ -1537,7 +1588,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('requires stable Slack workspace identity', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1557,6 +1608,137 @@ describe('User Approval Request Routes', () => {
       ).not.toHaveBeenCalled()
     })
 
+    it.each(['Telegram', ' telegram '])(
+      'runs the Telegram channel checks for a non-canonical medium spelling (%s)',
+      async medium => {
+        const token = issueResolveControlToken()
+        vi.mocked(
+          workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+        ).mockResolvedValueOnce({
+          id: 'medium-account-1',
+          userId: '00000000-0000-4000-8000-000000000001',
+          medium: 'telegram',
+          providerUserId: '123456',
+          providerWorkspaceId: null,
+          providerChannelId: 'tg-chat-1',
+          disabledAt: null,
+        })
+        vi.mocked(
+          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
+        ).mockResolvedValue(false)
+
+        const res = await request(app)
+          .post('/api/v1/workflow-approval-mediums/resolve')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            providerIdentity: {
+              medium,
+              providerUserId: '123456',
+              providerChannelId: 'tg-chat-1',
+              providerChannelType: 'private',
+              providerTarget: {
+                hostRef: 'agent-a',
+                communicationChannelNamespace: 'channels',
+                communicationChannelName: 'agent-a-telegram',
+              },
+            },
+          })
+
+        expect(res.status).toBe(403)
+        expect(res.body.error).toBe('communication_channel_access_denied')
+        expect(
+          workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+        ).toHaveBeenCalledWith(expect.objectContaining({ medium: 'telegram' }), undefined, {
+          channelBinding: 'identity-only',
+        })
+        expect(
+          workflowApprovalTelegramChannelGateService.verifyTelegramOperationalChannelBinding
+        ).toHaveBeenCalledTimes(1)
+        expect(
+          workflowApprovalMediumTelegramVerificationService.userCanAccessTelegramCommunicationChannel
+        ).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('runs the Slack sender checks for an upper-case slack medium', async () => {
+      const token = issueResolveControlToken()
+      vi.mocked(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).mockResolvedValueOnce({
+        id: 'medium-account-2',
+        userId: '00000000-0000-4000-8000-000000000002',
+        medium: 'slack',
+        providerUserId: 'U123',
+        providerWorkspaceId: 'T123',
+        providerChannelId: 'C123',
+        communicationChannelRef: 'channels/agent-a-slack',
+        displayName: null,
+        disabledAt: null,
+      })
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approval-mediums/resolve')
+        .set('Authorization', `Bearer ${token}`)
+        .send({
+          providerIdentity: {
+            medium: 'SLACK',
+            providerUserId: 'U123',
+            providerWorkspaceId: 'T123',
+            providerChannelId: 'C123',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-slack',
+            },
+          },
+        })
+
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'communication_channel_access_denied' })
+      expect(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).toHaveBeenCalledTimes(1)
+      expect(
+        workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+      ).toHaveBeenCalledWith(
+        expect.objectContaining({
+          medium: 'slack',
+          providerUserId: 'U123',
+          providerWorkspaceId: 'T123',
+          providerChannelId: 'C123',
+        }),
+        undefined,
+        { channelBinding: 'identity-only' }
+      )
+    })
+
+    it.each([
+      [' SLACK ', 'slack workspace identity is required'],
+      ['Teams', 'teams tenant identity is required'],
+    ])(
+      'rejects a non-canonical %s medium without a workspace or tenant before any lookup',
+      async (medium, error) => {
+        const token = issueResolveControlToken()
+
+        const res = await request(app)
+          .post('/api/v1/workflow-approval-mediums/resolve')
+          .set('Authorization', `Bearer ${token}`)
+          .send({
+            providerIdentity: {
+              medium,
+              providerUserId: 'U123',
+              providerChannelId: 'C123',
+            },
+          })
+
+        expect(res.status).toBe(400)
+        expect(res.body).toEqual({ error })
+        expect(
+          workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
+        ).not.toHaveBeenCalled()
+      }
+    )
+
     it('keeps counting in process memory when the Postgres limiter cannot count, and answers 429 over the limit', async () => {
       // The db mock has no rateLimitPool, so every checkAndIncrement reports
       // backendAvailable:false, as it does when the limiter pool is saturated.
@@ -1564,7 +1746,7 @@ describe('User Approval Request Routes', () => {
       config.approvalRlRequestPerMin = 3
       try {
         const limitedApp = createApp(gateway as never)
-        const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+        const token = issueResolveControlToken()
         const send = () =>
           request(limitedApp)
             .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1590,7 +1772,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('requires stable provider channel identity', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1610,7 +1792,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('rejects oversized provider identity parts before resolving medium accounts', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
 
       const res = await request(app)
         .post('/api/v1/workflow-approval-mediums/resolve')
@@ -1631,7 +1813,7 @@ describe('User Approval Request Routes', () => {
     })
 
     it('does not leak unknown provider identities', async () => {
-      const token = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const token = issueResolveControlToken()
       vi.mocked(
         workflowApprovalMediumOperationalIdentityService.findVerifiedOperationalMediumAccount
       ).mockResolvedValueOnce(null)
@@ -1644,6 +1826,11 @@ describe('User Approval Request Routes', () => {
             medium: 'telegram',
             providerUserId: 'unknown-user',
             providerChannelId: 'tg-chat-1',
+            providerTarget: {
+              hostRef: 'agent-a',
+              communicationChannelNamespace: 'channels',
+              communicationChannelName: 'agent-a-telegram',
+            },
           },
         })
 
@@ -1884,6 +2071,34 @@ describe('User Approval Request Routes', () => {
       })
     })
 
+    it('passes a non-canonical medium spelling to pending resolution in lower case', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      vi.mocked(
+        notificationDeliveryQueueService.resolvePendingWorkflowApprovalDelivery
+      ).mockResolvedValueOnce({
+        status: 'found',
+        approvalRequestId: APPROVAL_ID,
+      })
+
+      const res = await request(app)
+        .post('/api/v1/workflow-approvals/pending/resolve')
+        .set('Authorization', `Bearer ${auth}`)
+        .send({ recipeName: RECIPE, providerIdentity: { ...providerIdentity, medium: 'Telegram' } })
+
+      expect(res.status).toBe(200)
+      expect(res.body.approvalRequestId).toBe(APPROVAL_ID)
+      expect(
+        notificationDeliveryQueueService.resolvePendingWorkflowApprovalDelivery
+      ).toHaveBeenCalledWith({
+        medium: 'telegram',
+        providerUserId: '123456',
+        providerWorkspaceId: null,
+        providerChannelId: 'telegram-chat-1',
+        hostRef: SANDBOX_CALLER,
+        recipeName: RECIPE,
+      })
+    })
+
     it('preserves ambiguity instead of selecting the latest pending approval', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
       vi.mocked(
@@ -1903,8 +2118,197 @@ describe('User Approval Request Routes', () => {
   })
 
   describe('mcp-host workflow approval notification delivery routes', () => {
+    it('refuses a Slack claim for a CommunicationChannel the caller Host does not own, before the service', async () => {
+      const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const getResourceSpy = vi.spyOn(gateway, 'getResource')
+
+      const res = await request(app)
+        .get('/api/v1/workflow-approval-notifications/deliveries')
+        .set('Authorization', `Bearer ${auth}`)
+        .query({
+          medium: 'slack',
+          providerWorkspaceId: 'T0FIXTURE',
+          communicationChannelRef: 'channels/cc-a',
+          limit: '10',
+        })
+
+      expect(res.status).toBe(403)
+      expect(res.body).toEqual({ error: 'communication_channel_access_denied' })
+      expect(getResourceSpy).toHaveBeenCalledWith('communicationchannels', 'cc-a', 'channels')
+      expect(notificationDeliveryQueueService.claimNotificationDeliveries).not.toHaveBeenCalled()
+    })
+
+    describe('owner of the polled CommunicationChannel', () => {
+      const CHANNEL_NS = 'channels'
+      const OTHER_CALLER_RECIPE = 'other-caller-recipe'
+
+      function ownerToken() {
+        return issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      }
+
+      function otherHostToken() {
+        return mcpHostJwt.issueMcpHostControlJwt(
+          SANDBOX_NS,
+          OTHER_CALLER_RECIPE,
+          [`${SANDBOX_NS}/${OTHER_CALLER_RECIPE}`],
+          { scopes: ['workflow:approval:resolve'] }
+        ).token
+      }
+
+      async function createChannel(name: string, hostRef: string) {
+        await gateway.createResource(
+          'communicationchannels',
+          { metadata: { name }, spec: { hostRef } },
+          CHANNEL_NS
+        )
+      }
+
+      function slackClaim(token: string, communicationChannelRef: string) {
+        return request(app)
+          .get('/api/v1/workflow-approval-notifications/deliveries')
+          .set('Authorization', `Bearer ${token}`)
+          .query({
+            medium: 'slack',
+            providerWorkspaceId: 'T0FIXTURE',
+            communicationChannelRef,
+            limit: '10',
+          })
+      }
+
+      function channelReads(spy: { mock: { calls: unknown[][] } }): number {
+        return spy.mock.calls.filter(call => call[0] === 'communicationchannels').length
+      }
+
+      /** Moves the monotonic clock the route reads; `Date` and timers are untouched. */
+      function shiftMonotonicClock() {
+        const realNow = performance.now.bind(performance)
+        let offset = 0
+        const spy = vi.spyOn(performance, 'now').mockImplementation(() => realNow() + offset)
+        return {
+          advance(ms: number) {
+            offset += ms
+          },
+          restore() {
+            spy.mockRestore()
+          },
+        }
+      }
+
+      beforeEach(() => {
+        vi.mocked(notificationDeliveryQueueService.claimNotificationDeliveries).mockResolvedValue(
+          []
+        )
+      })
+
+      it('the Slack claim reads the channel owner once inside 30 seconds', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+
+        const first = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        const second = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        const telegram = await request(app)
+          .get('/api/v1/workflow-approval-notifications/deliveries')
+          .set('Authorization', `Bearer ${ownerToken()}`)
+          .query({ medium: 'telegram', providerChannelId: ['telegram-chat-1'], limit: '10' })
+
+        expect(first.status).toBe(200)
+        expect(second.status).toBe(200)
+        expect(telegram.status).toBe(200)
+        expect(channelReads(read)).toBe(1)
+        expect(read).toHaveBeenCalledWith('communicationchannels', 'cc-a', CHANNEL_NS)
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).toHaveBeenCalledTimes(
+          3
+        )
+      })
+
+      it('the owner is read again after 30 seconds', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+        const clock = shiftMonotonicClock()
+        try {
+          const first = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+          expect(first.status).toBe(200)
+          expect(channelReads(read)).toBe(1)
+
+          clock.advance(29_000)
+          const inside = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+          expect(inside.status).toBe(200)
+          expect(channelReads(read)).toBe(1)
+
+          clock.advance(1_000)
+          const after = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+          expect(after.status).toBe(200)
+          expect(channelReads(read)).toBe(2)
+        } finally {
+          clock.restore()
+        }
+      })
+
+      it('a claim by another Host, for a missing channel or a malformed ref is refused, and the next such claim reads again', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+
+        // Witness: the owner's claim passes and stores the owner.
+        const owner = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        expect(owner.status).toBe(200)
+        expect(channelReads(read)).toBe(1)
+
+        // Another Host is refused from a live read every time.
+        for (const expectedReads of [2, 3]) {
+          const other = await slackClaim(otherHostToken(), `${CHANNEL_NS}/cc-a`)
+          expect(other.status).toBe(403)
+          expect(other.body).toEqual({ error: 'communication_channel_access_denied' })
+          expect(channelReads(read)).toBe(expectedReads)
+        }
+
+        // A missing channel is refused and remembered as nothing: once it is
+        // created for the caller, the next claim reads it and passes.
+        for (const expectedReads of [4, 5]) {
+          const missing = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-missing`)
+          expect(missing.status).toBe(403)
+          expect(missing.body).toEqual({ error: 'communication_channel_access_denied' })
+          expect(channelReads(read)).toBe(expectedReads)
+        }
+        await createChannel('cc-missing', SANDBOX_CALLER)
+        const created = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-missing`)
+        expect(created.status).toBe(200)
+        expect(channelReads(read)).toBe(6)
+
+        // A malformed ref is refused with no read, each time.
+        for (let i = 0; i < 2; i += 1) {
+          const malformed = await slackClaim(ownerToken(), `${CHANNEL_NS} /cc-a`)
+          expect(malformed.status).toBe(403)
+          expect(malformed.body).toEqual({ error: 'communication_channel_access_denied' })
+          expect(channelReads(read)).toBe(6)
+        }
+
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).toHaveBeenCalledTimes(
+          2
+        )
+      })
+
+      it('a failed owner read answers 500 and stores nothing', async () => {
+        await createChannel('cc-a', SANDBOX_CALLER)
+        const read = vi.spyOn(gateway, 'getResource')
+        gateway.failGetResource('communicationchannels', { statusCode: 503 })
+
+        const failed = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        expect(failed.status).toBe(500)
+        expect(channelReads(read)).toBe(1)
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).not.toHaveBeenCalled()
+
+        const next = await slackClaim(ownerToken(), `${CHANNEL_NS}/cc-a`)
+        expect(next.status).toBe(200)
+        expect(channelReads(read)).toBe(2)
+        expect(notificationDeliveryQueueService.claimNotificationDeliveries).toHaveBeenCalledTimes(
+          1
+        )
+      })
+    })
+
     it('claims notification deliveries for the mcp-host caller using workflow-control JWT', async () => {
       const auth = issueProviderDecisionControlToken(['workflow:approval:resolve'])
+      const getResourceSpy = vi.spyOn(gateway, 'getResource')
       vi.mocked(notificationDeliveryQueueService.claimNotificationDeliveries).mockResolvedValueOnce(
         [
           {
@@ -1940,9 +2344,11 @@ describe('User Approval Request Routes', () => {
         medium: 'telegram',
         providerChannelIds: ['telegram-chat-1'],
         providerWorkspaceId: null,
+        communicationChannelRef: null,
         hostRef: SANDBOX_CALLER,
         limit: '10',
       })
+      expect(getResourceSpy).not.toHaveBeenCalled()
     })
 
     it('acknowledges and fails notification deliveries for the mcp-host caller', async () => {
@@ -1982,6 +2388,7 @@ describe('User Approval Request Routes', () => {
           providerChannelId: 'telegram-chat-1',
           providerWorkspaceId: null,
           hostRef: SANDBOX_CALLER,
+          ownsCommunicationChannel: expect.any(Function),
         }
       )
       expect(notificationDeliveryQueueService.failNotificationDelivery).toHaveBeenCalledWith({
@@ -1991,6 +2398,7 @@ describe('User Approval Request Routes', () => {
         providerChannelId: 'telegram-chat-1',
         providerWorkspaceId: null,
         hostRef: SANDBOX_CALLER,
+        ownsCommunicationChannel: expect.any(Function),
       })
     })
   })

@@ -10,7 +10,10 @@
 #     (scripts/tests/fixtures/kubectl-signal-probe.txt);
 #   - the log wait, the read after its settle sleep and the verdict's exit
 #     code (S43, S44), with the stub's mode C: it replays results and
-#     channel-reader logs that the lane's own producers build once per run.
+#     channel-reader logs that the lane's own producers build once per run;
+#   - the email link and the access of the lane channels (S46) and the
+#     control-postgres preconditions (S47): the stub answers the lane's psql
+#     reads, the fixture user's id included, and its cleanup delete.
 # Also checks the stateful stub's own answers to a create over an existing
 # object and to a read of a missing channel, against kubectl's text, and
 # checks the Makefile target and the image the fake provider reuses.
@@ -32,10 +35,10 @@ pass() { passed=$((passed + 1)); echo "PASS: $*"; }
 fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
-# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45); the other
+# (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47); the other
 # checks always run. An unknown name is refused, so a mistyped selection cannot
 # pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -69,15 +72,15 @@ chmod +x "$WORK/bin/kubectl"
 cp "$STUB_SRC" "$WORK/sbin/kubectl"
 chmod +x "$WORK/sbin/kubectl"
 
-# The stub's mode C files for S43 and S44, built once by the lane's own
+# The stub's mode C files for S43, S44 and S46, built once by the lane's own
 # producers: replay.json is `server.cjs replay` output over the apps config that
 # lane-objects.cjs writes, with a reader stand-in that answers each delivery as
 # the fixture expects (as headRun in slack-bot-identity-lane.test.mjs does), so
 # no request leaves the host. channel-reader.log has one `Provider Event:` line
 # (channel-reader/src/main.ts) per expected hand-off: every one for S43, every
-# one but the last for S44. S43's channel-reader-late.log repeats the first of
-# those lines. Built only when S43 or S44 is selected.
-if want_case S43 || want_case S44; then
+# one but the last for S44, every one for S46. S43's channel-reader-late.log
+# repeats the first of those lines. Built only when S43, S44 or S46 is selected.
+if want_case S43 || want_case S44 || want_case S46; then
   reader_service="$(awk -F= '$1 == "READER_SERVICE" { print $2; exit }' "$LANE")"
   reader_ns="$(awk -F= '$1 == "CHANNELS_NS" { print $2; exit }' "$LANE")"
   reader_port="$(awk -F= '$1 == "READER_PORT" { print $2; exit }' "$LANE")"
@@ -93,7 +96,8 @@ if want_case S43 || want_case S44; then
   const fixture = JSON.parse(fs.readFileSync(path.join(laneDir, "envelopes.json"), "utf8"))
   const { buildLaneObjects } = require(path.join(laneDir, "lane-objects.cjs"))
   const server = require(path.join(laneDir, "server.cjs"))
-  const list = buildLaneObjects(fixture, { namespace: "channels", hostRef: "chatllm", readerOrigin })
+  const accessUserId = "00000000-0000-4000-8000-000000000001"
+  const list = buildLaneObjects(fixture, { namespace: "channels", hostRef: "chatllm", readerOrigin, accessUserId })
   const secret = list.items.find(item => item.kind === "Secret" && item.metadata.name === "fake-slack-provider-apps")
   const apps = server.validateAppsConfig(JSON.parse(secret.stringData["apps.json"]))
   const answers = { handoff: { ok: true }, ignored: { ok: true, ignored: true } }
@@ -105,18 +109,23 @@ if want_case S43 || want_case S44; then
     .filter(delivery => delivery.expect === "handoff")
     .map(delivery => `[Main]   Provider Event: ${delivery.providerEventId}\n`)
   const replay = `${JSON.stringify(results)}\n`
-  for (const name of ["S43", "S44"]) fs.mkdirSync(path.join(outDir, name))
+  for (const name of ["S43", "S44", "S46a", "S46b"]) fs.mkdirSync(path.join(outDir, name))
   fs.writeFileSync(path.join(outDir, "S43", "replay.json"), replay)
   fs.writeFileSync(path.join(outDir, "S43", "channel-reader.log"), lines.join(""))
   fs.writeFileSync(path.join(outDir, "S43", "channel-reader-late.log"), lines[0])
   fs.writeFileSync(path.join(outDir, "S44", "replay.json"), replay)
   fs.writeFileSync(path.join(outDir, "S44", "channel-reader.log"), lines.slice(0, -1).join(""))
+  for (const name of ["S46a", "S46b"]) {
+    fs.writeFileSync(path.join(outDir, name, "replay.json"), replay)
+    fs.writeFileSync(path.join(outDir, name, "channel-reader.log"), lines.join(""))
+  }
 })().catch(err => { console.error(err); process.exit(1) })
 ' "$ROOT/scripts/e2e/fake-slack-provider" "$WORK/mode-c" "$reader_origin" || build_rc=$?
   for built in S43/replay.json S43/channel-reader.log S43/channel-reader-late.log S44/replay.json \
-    S44/channel-reader.log; do
+    S44/channel-reader.log S46a/replay.json S46a/channel-reader.log S46b/replay.json \
+    S46b/channel-reader.log; do
     if [ "$build_rc" -ne 0 ] || [ ! -s "$WORK/mode-c/$built" ]; then
-      echo "FAIL: the mode C file $built for S43 and S44 was not built (node exit $build_rc)" >&2
+      echo "FAIL: the mode C file $built for S43, S44 and S46 was not built (node exit $build_rc)" >&2
       exit 1
     fi
   done
@@ -321,8 +330,9 @@ done
 
 # ---------------------------------------------------------------------------
 # Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
-# settle wait's bound (S41), the log wait and the verdict (S43, S44), and a
-# failed setup step (S45).
+# settle wait's bound (S41), the log wait and the verdict (S43, S44), a
+# failed setup step (S45), the email link and the lane channels' access (S46)
+# and the control-postgres preconditions, the fixture user's id included (S47).
 # ---------------------------------------------------------------------------
 ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
@@ -343,6 +353,16 @@ FAIL_LINE='FAIL: cleanup did not restore the profile; inspect it before the next
 RESTORING='cleanup: restoring the profile'
 STILL_CARRIES="cleanup: channel-reader-chatllm did not return to the credentials revision it had before the run"
 EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
+# The lane's control-postgres command lines, as the stub models them.
+L_PSQL='-n control-plane exec deployment/control-postgres -- psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c '
+L_DB_LANE_ROWS="${L_PSQL}SELECT (SELECT count(*) FROM external_channel_identities WHERE provider_scope_id = 'T00000001'), (SELECT count(*) FROM external_channel_unmatched_senders WHERE provider_scope_id = 'T00000001')"
+L_DB_USERS="${L_PSQL}SELECT count(*) FROM users WHERE lower(email) = lower('admin@evenfire.local') AND lifecycle_state = 'active'"
+L_DB_USER_ID="${L_PSQL}SELECT id FROM users WHERE lower(email) = lower('admin@evenfire.local') AND lifecycle_state = 'active'"
+L_DB_LINK="${L_PSQL}SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id WHERE i.medium = 'slack' AND i.provider_scope_id = 'T00000001' AND i.provider_account_id = 'U00000001' AND i.disabled_at IS NULL AND lower(u.email) = lower('admin@evenfire.local')"
+L_DB_CLEANUP="${L_PSQL}DELETE FROM external_channel_identities WHERE provider_scope_id = 'T00000001'; DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = 'T00000001'; DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = 'T00000001' AND projected"
+# The lane's bound of the email-link read, written here on purpose so that a
+# lane edit of it turns S46b red.
+EMAIL_LINK_WAIT=30
 # The bound of the lane's settle wait, a literal in the lane's source.
 HANDOFF_READY="$(awk -F= '$1 == "HANDOFF_READY_SECONDS" { print $2; exit }' "$LANE")"
 # The lane's log-wait bound and settle sleep, written here on purpose so that a
@@ -448,6 +468,29 @@ state_get() {
     "$CASE/stub/state.json" "$1"
 }
 state_is() { [ "$(state_get "$1")" = "$2" ]; }
+# db_cleanups_is <n>: the stub ran the lane's cleanup delete n times.
+db_cleanups_is() {
+  [ "$(node -e 'const s=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log((s.db&&s.db.cleanups)||0)' \
+    "$CASE/stub/state.json")" -eq "$1" ]
+}
+# email_link_is <value>: the run directory's email-link.txt holds that one line.
+email_link_is() {
+  local file
+  file="$(find "$CASE/evidence" -mindepth 2 -maxdepth 2 -name email-link.txt)"
+  [ -n "$file" ] && [ "$(cat "$file")" = "$1" ]
+}
+# lane_channels_access_is <user id>: the lane made one create, and in it the
+# access of each lane CommunicationChannel names that user and nobody else.
+lane_channels_access_is() {
+  node -e '
+const lines = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean)
+if (lines.length !== 1) process.exit(1)
+const channels = JSON.parse(lines[0]).items.filter(item => item.kind === "CommunicationChannel")
+const names = channels.map(item => item.metadata.name).sort().join(" ")
+const want = JSON.stringify({ users: [process.argv[2]] })
+process.exit(names === "lane-slack-a lane-slack-b" && channels.every(item => JSON.stringify(item.spec.access) === want) ? 0 : 1)
+' "$CASE/stub/create-input.json" "$1"
+}
 # window_span_at_least <seconds>: the last window read started at least that
 # many seconds after the first (the stub's windowReadAt start times).
 window_span_at_least() {
@@ -970,6 +1013,104 @@ for shell in $shells; do
     check 'S45g no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
     check 'S45g RESTORED' restored yes
     check 'S45g the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # S46: mode C, every scenario green. S46a: the email-link read finds origin
+  # email; the lane exits 0 and cleanup deletes the fixture team's rows once.
+  # The created lane channels give access to the user whose id the lane read.
+  # S46b: the account is linked by code; the read runs to its bound and the
+  # lane exits 1, though every scenario is green.
+  if want_case S46; then
+    stub_case "$shell" S46a C "$EMPTY_STATE" "revision=rev-lane 3 $REV_READ_SUB" \
+      "revision=rev-before 5 $REV_READ_SUB"
+    check 'S46a exit 0' exit_is 0
+    check 'S46a no red scenario' lacks "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S46a EMAIL LINK OK' has "$CASE/out.txt" \
+      'EMAIL LINK OK: Slack account U00000001 of T00000001 is linked to admin@evenfire.local by email'
+    check 'S46a LANE_EXIT=0' has "$CASE/out.txt" 'LANE_EXIT=0'
+    check 'S46a email-link.txt records email' email_link_is email
+    check 'S46a witness: the email-link read ran once' count_is 1 "$CALLS" "done $L_DB_LINK"
+    check 'S46a witness: the preconditions read the lane rows' count_is 1 "$CALLS" "done $L_DB_LANE_ROWS"
+    check 'S46a witness: the preconditions read the fixture users' count_is 1 "$CALLS" "done $L_DB_USERS"
+    check "S46a witness: the preconditions read the fixture user's id" count_is 1 "$CALLS" "done $L_DB_USER_ID"
+    check 'S46a each lane channel gives access to the fixture user' \
+      lane_channels_access_is 00000000-0000-4000-8000-000000000001
+    check 'S46a cleanup deleted the team rows once' count_is 1 "$CALLS" "done $L_DB_CLEANUP"
+    check 'S46a the stub ran the delete once' db_cleanups_is 1
+    check 'S46a RESTORED' restored yes
+    check 'S46a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S46a witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S46a the stub modelled every call' no_unknown_calls
+    case_end
+
+    stub_case "$shell" S46b C \
+      '{"env":"","objects":{},"revision":"rev-before","counters":{},"db":{"emailLinkOrigin":"code"}}' \
+      "revision=rev-lane 3 $REV_READ_SUB" "revision=rev-before 5 $REV_READ_SUB"
+    check 'S46b exit 1' exit_is 1
+    check 'S46b no red scenario' lacks "$CASE/out.txt" 'SCENARIO FAIL'
+    check 'S46b EMAIL LINK FAIL names the origin' has "$CASE/out.txt" \
+      "EMAIL LINK FAIL: Slack account U00000001 of T00000001 has no active identity of admin@evenfire.local with origin email after ${EMAIL_LINK_WAIT}s (origin 'code')"
+    check 'S46b LANE_EXIT=1' has "$CASE/out.txt" 'LANE_EXIT=1'
+    check 'S46b email-link.txt records code' email_link_is code
+    check 'S46b witness: the email-link read ran more than once' count_at_least 2 "$CALLS" "done $L_DB_LINK"
+    check 'S46b cleanup deleted the team rows once' count_is 1 "$CALLS" "done $L_DB_CLEANUP"
+    check 'S46b RESTORED' restored yes
+    check 'S46b no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S46b the stub modelled every call' no_unknown_calls
+    case_end
+  fi
+
+  # S47: control-postgres preconditions refuse the run before any change. Rows of
+  # the fixture's team are leftovers, named with their delete command and never
+  # deleted; a fixture email held by no active user or by two refuses too, and so
+  # does an answer to the id read that is not an id.
+  if want_case S47; then
+    stub_case "$shell" S47a A \
+      '{"env":"","objects":{},"revision":"rev-before","counters":{},"db":{"laneIdentities":1,"laneUnmatched":2}}'
+    check 'S47a exit 2' exit_is 2
+    check 'S47a one refusal' prefix_count_is 1 "$CASE/out.txt" 'FAIL: '
+    check 'S47a names the identity rows' has "$CASE/out.txt" \
+      '1 row(s) of external_channel_identities for Slack team T00000001 already exist; a previous run did not clean up'
+    check 'S47a names the remembered-sender rows' has "$CASE/out.txt" \
+      '2 row(s) of external_channel_unmatched_senders for Slack team T00000001 already exist'
+    check 'S47a gives the delete command' has "$CASE/out.txt" \
+      "Delete them with: kubectl --context $CONTEXT -n control-plane exec deployment/control-postgres -- psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c \"DELETE FROM external_channel_identities WHERE provider_scope_id = 'T00000001'\""
+    check 'S47a no create, apply, set or delete' no_change_calls
+    check 'S47a no cleanup delete' count_is 0 "$CALLS" "start $L_DB_CLEANUP"
+    check 'S47a the stub ran no delete' db_cleanups_is 0
+    check 'S47a no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S47a witness: the refusing read ran' count_is 1 "$CALLS" "done $L_DB_LANE_ROWS"
+    check 'S47a witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S47a the stub modelled every call' no_unknown_calls
+    case_end
+
+    for users in 0 2; do
+      stub_case "$shell" "S47-users-$users" A \
+        "{\"env\":\"\",\"objects\":{},\"revision\":\"rev-before\",\"counters\":{},\"db\":{\"fixtureUsers\":$users}}"
+      check "S47 users $users: exit 2" exit_is 2
+      check "S47 users $users: die message" has "$CASE/out.txt" \
+        "FAIL: exactly one active Evenfire user must have the fixture email admin@evenfire.local, found '$users'; the lane creates no user"
+      check "S47 users $users: no create, apply, set or delete" no_change_calls
+      check "S47 users $users: no FAIL line" lacks "$CLEANUP_LOG" "$FAIL_LINE"
+      check "S47 users $users: witness: the refusing read ran" count_is 1 "$CALLS" "done $L_DB_USERS"
+      check "S47 users $users: witness: cleanup ran" has "$CLEANUP_LOG" "$RESTORING"
+      check "S47 users $users: the stub modelled every call" no_unknown_calls
+      case_end
+    done
+
+    stub_case "$shell" S47-user-id A \
+      '{"env":"","objects":{},"revision":"rev-before","counters":{},"db":{"fixtureUserId":""}}'
+    check 'S47 user id: exit 2' exit_is 2
+    check 'S47 user id: one refusal' prefix_count_is 1 "$CASE/out.txt" 'FAIL: '
+    check 'S47 user id: die message' has "$CASE/out.txt" \
+      "FAIL: unexpected id of the fixture user from deployment/control-postgres: ''"
+    check 'S47 user id: no create, apply, set or delete' no_change_calls
+    check 'S47 user id: no cleanup delete' count_is 0 "$CALLS" "start $L_DB_CLEANUP"
+    check 'S47 user id: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S47 user id: witness: the id read ran once' count_is 1 "$CALLS" "done $L_DB_USER_ID"
+    check 'S47 user id: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S47 user id: the stub modelled every call' no_unknown_calls
     case_end
   fi
 done

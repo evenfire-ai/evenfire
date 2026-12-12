@@ -79,6 +79,7 @@ function instrumentedReader() {
     notificationDeliveryClient: null,
     adapters: new Map([['slack', adapter]]),
   })
+  bindChannelsToMediumAdapters(reader)
   const internals = reader as unknown as ApprovalEntryPoints
   // Call-through spies: the real handlers run, the spies only count entries.
   const handleApprovalCommand = vi.spyOn(internals, 'handleApprovalCommand')
@@ -168,3 +169,22 @@ describe('channel-reader approval command set', () => {
     expect(casesRun).toBeGreaterThan(0)
   })
 })
+
+/**
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-a']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

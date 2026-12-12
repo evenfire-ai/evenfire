@@ -391,6 +391,7 @@ function harness() {
     notificationDeliveryClient: null,
     adapters: new Map<string, ChannelAdapter>(Object.entries(adapters)),
   })
+  bindChannelsToMediumAdapters(reader)
   awaitQueuedHandoffs(reader)
   const internals = reader as unknown as ReaderInternals
   const replies: Reply[] = []
@@ -1341,3 +1342,22 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
     }
   })
 })
+
+/**
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['slack-a', 'teams-a', 'telegram-a', 'telegram-b', 'telegram-no-username']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

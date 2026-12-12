@@ -113,6 +113,7 @@ describe('Teams inbound attachments (X8)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['teams', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     const handoff: TeamsMessageHandoff = {
       kind: 'teams.attachment-message.v1',
@@ -364,6 +365,7 @@ describe('Teams inbound attachments (X8)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['teams', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // m1 (act-1, PDF, slow) and m2 (act-2, "summarize it") arrive back-to-back in 1:1 chat
     await reader.handleTeamsHandoff({
@@ -447,6 +449,7 @@ describe('Teams inbound attachments (X8)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['teams', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // Root post (id=1001, PDF)
     await reader.handleTeamsHandoff({
@@ -585,6 +588,7 @@ describe('Teams inbound attachments (X8)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['teams', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     const makeError = (idx: number) => ({
       filename: `err-${idx}.bin`,
@@ -692,6 +696,7 @@ describe('Teams inbound attachments (X8)', () => {
       notificationDeliveryClient: null,
       adapters: new Map([['teams', adapter]]),
     })
+    bindChannelsToMediumAdapters(reader)
 
     // 1. Legacy channel handoff (no providerThreadRootId) with percent-encoded `;messageid=17000%3A1`
     await reader.handleTeamsHandoff({
@@ -755,3 +760,22 @@ describe('Teams inbound attachments (X8)', () => {
     expect(normalizeSessionChannelId('slack', 'C123;messageid=123')).toBe('C123;messageid=123')
   })
 })
+
+/**
+ * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
+ * readers in this file are built without initialize(), so this binds every CommunicationChannel
+ * the tests use to its medium's adapter, the adapter the removed default fallback returned.
+ */
+function bindChannelsToMediumAdapters(reader: unknown): void {
+  const internals = reader as {
+    adapters: Map<string, unknown>
+    adapterKeysByCommunicationChannel: Map<string, string>
+  }
+  const names = ['teams-cc']
+  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
+    if (!internals.adapters.has(medium)) continue
+    for (const name of names) {
+      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
+    }
+  }
+}

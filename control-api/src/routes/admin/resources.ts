@@ -20,6 +20,7 @@ import { uninstallMcpServer } from '../../oauth/mcpServerUninstall.js'
 import { deleteSharedGrantsForContextExcept } from '../../oauth/store.js'
 import { rootLogger } from '../../observability/logger.js'
 import { contextAllowlist } from '../../services/access/mcpInvocable.js'
+import { disableCommunicationChannelAccounts } from '../../services/externalChannelIdentityService.js'
 import { buildApprovalChangeSummary } from '../../services/hostApprovalAudit.js'
 import { ApprovalRequiresVersionError } from '../../services/hostApprovalRules.js'
 import { stripHookRefFromHosts } from '../../services/hostGuardrailRefs.js'
@@ -1352,6 +1353,18 @@ export function createAdminResourcesRouter(
             }
           }
         }
+      }
+
+      if (plural === 'communicationchannels') {
+        // The channel's account rows can no longer authorize; disable them,
+        // clear preferences that point at them and drop its unmatched senders.
+        // Identities stay. A failure here is the route's error: the CR is gone
+        // and the operator must see that the rows were not disabled.
+        const disabledAccounts = await disableCommunicationChannelAccounts(`${ns}/${name}`)
+        log.info(
+          { communicationChannelRef: `${ns}/${name}`, disabledAccounts },
+          'Disabled the deleted CommunicationChannel account rows'
+        )
       }
 
       res.status(200).json(deleted)

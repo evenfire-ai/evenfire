@@ -1818,9 +1818,10 @@ Delivery is dual-path:
    (`NOTIFICATION_DESKTOP_GRACE_SECONDS`, default 90s), channel-reader claims queued
    rows only for users who opted in, and delivers to the user's preferred account when
    one is stored; otherwise to an account of the preferred medium when the user has an
-   active account of that medium, or else of the medium of the most recently verified
-   active account. A stored preferred medium with no active account of the user (left
-   behind when its last account is disconnected) is skipped this way. Its consequences:
+   active, code-confirmed account of that medium (a Slack row projected by resolve does
+   not count), or else of the medium of the most recently verified active, code-confirmed
+   account. A stored preferred medium with no active, code-confirmed account of the user
+   (left behind when its last account is disconnected) is skipped this way. Its consequences:
    the stored medium is not rewritten and the preferences GET keeps returning it; the
    approval claim does not apply the skip, so for such a user without a preferred account
    it keeps matching no account, as before; and approval and plugin notification deliveries share one claim
@@ -1832,14 +1833,16 @@ approval without a provider channel binding, the claim that channel-reader polls
 (`claimNotificationDeliveries`) selects Telegram accounts only, and only when the
 user's stored preference points to Telegram: the stored preferred account is that
 Telegram account; or, when no account is stored, the stored preferred medium is
-`telegram`; or, when neither is stored, the user's most recently verified active
+`telegram`; or, when neither is stored, the user's most recently verified active,
+code-confirmed
 account is a Telegram account. For a user who stores `slack` or `teams` as the
 preferred medium, who stores another account as the preferred account, or whose most
-recently verified active account is a Slack or Teams account,
+recently verified active, code-confirmed account is a Slack or Teams account,
 channel-reader sends no Telegram push for such an approval. control-api's own approval
 delivery worker (`claimUserBoundNotificationDeliveries`) does not read the stored
 preference: for an approval from a `sandbox-recipes` host that has no provider binding
-medium, it can still push to the user's most recently updated active account when that
+medium, it can still push to the user's most recently updated active, code-confirmed
+account when that
 account is a Telegram or Slack account. The approval stays pending and the user can
 decide it in the Desktop App. This routing is unchanged by migration
 `0162_notification_preferred_medium_allows_teams`; the migration only makes `teams` one

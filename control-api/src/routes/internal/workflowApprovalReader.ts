@@ -13,6 +13,7 @@ import {
   createSlackBotUserIdCache,
   slackAuthTest,
 } from '../../services/slackAuthTest.js'
+import { matchSlackButtonDecisionIdentity } from '../../services/workflowApprovalMediumOperationalIdentityService.js'
 import { tryDecodeSlackTargetId } from '../../utils/slackTargetId.js'
 import { tryDecodeTeamsTargetId } from '../../utils/teamsTargetId.js'
 
@@ -931,6 +932,30 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         if (approvalRow.isExpired) {
           deny('approval_expired')
           return
+        }
+
+        // A Slack request whose binding carries its CommunicationChannel
+        // ref is decided through the clicker's identity (the same predicate as
+        // the strict decision path, advisory here: no lock, no host check).
+        if (medium === 'slack') {
+          const slackMatch = await matchSlackButtonDecisionIdentity({
+            db: pool,
+            approvalRequestId,
+            providerUserId,
+            providerWorkspaceId: providerWorkspaceId || null,
+            channelAlias,
+            gateway,
+            lockIdentity: false,
+            allowedHostRefs: null,
+          })
+          if (slackMatch.status === 'refused') {
+            deny(slackMatch.reason)
+            return
+          }
+          if (slackMatch.status === 'accepted') {
+            res.status(200).json({ canApprove: true })
+            return
+          }
         }
 
         // 2. Verified account must exist for this provider identity.

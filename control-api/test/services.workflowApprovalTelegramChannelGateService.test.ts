@@ -128,6 +128,30 @@ describe('workflowApprovalTelegramChannelGateService', () => {
     ).resolves.toEqual({ ok: false, error: 'communication_channel_not_found' })
   })
 
+  it('a CommunicationChannel read error propagates; a missing channel is still refused', async () => {
+    const gateway = await gatewayWithTelegramChannel()
+    const call = (providerTarget: typeof TARGET) =>
+      verifyTelegramOperationalChannelBinding({
+        gateway: gateway as never,
+        providerChannelId: 'group-1',
+        providerChannelType: 'group',
+        providerTarget,
+      })
+
+    await expect(call(TARGET)).resolves.toEqual({ ok: true })
+
+    gateway.failGetResource(
+      'communicationchannels',
+      Object.assign(new Error('apiserver unavailable'), { statusCode: 503 })
+    )
+    await expect(call(TARGET)).rejects.toMatchObject({ statusCode: 503 })
+
+    await expect(call({ ...TARGET, communicationChannelName: 'other-telegram' })).resolves.toEqual({
+      ok: false,
+      error: 'communication_channel_not_found',
+    })
+  })
+
   it('fails closed for unsupported Telegram channel chat type and bot target mismatch', async () => {
     const gateway = await gatewayWithTelegramChannel()
 

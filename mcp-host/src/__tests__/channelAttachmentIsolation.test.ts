@@ -227,11 +227,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
       }),
     })
 
-    const sessionKey = resolveCanonicalSessionKey({
-      sender: 'U_PROV',
-      channelType: 'slack',
-      channelId: 'D_ISO_1',
-    })
+    // The session of the identity's CommunicationChannel (channels/slack-chan).
+    const sessionKey = 'U_PROV:slack:D_ISO_1|cc=channels/slack-chan:default'
 
     try {
       // Turn 1 as User A
@@ -875,11 +872,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
 
     try {
       // (a) User A owns idle session on (telegram, chat-br03) with approval_mode = 'auto'.
-      const keyA = resolveCanonicalSessionKey({
-        sender: 'tg-br03',
-        channelType: 'telegram',
-        channelId: 'chat-br03',
-      })
+      // These messages carry no provider identity: the base key.
+      const keyA = 'tg-br03:telegram:chat-br03:default'
       const convA = await manager.getOrCreate(keyA, {
         userId: 'tg-br03',
         channelType: 'telegram',
@@ -1240,11 +1234,8 @@ describe('Channel attachment & identity isolation (S68, S72, S77, S78, S82, S88)
     const stack = makeStack({ dbPath, tmpDir, liveUserRef: liveUser })
 
     try {
-      const abortKey = resolveCanonicalSessionKey({
-        sender: 'U_BR11_ABORT',
-        channelType: 'slack',
-        channelId: 'D_BR11_ABORT',
-      })
+      // The session of slackIdentity's CommunicationChannel (channels/slack-chan).
+      const abortKey = 'U_BR11_ABORT:slack:D_BR11_ABORT|cc=channels/slack-chan:default'
       const setSpy = vi.spyOn(stack.promptCache, 'set')
       let enteredRead!: () => void
       const enteredReadPromise = new Promise<void>(resolve => {

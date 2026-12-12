@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { config } from '../config.js'
 import { type DbClient, pool, withTransaction } from '../db.js'
+import { type SlackIdentityKey, disableSlackIdentityKey } from './externalChannelIdentityService.js'
 import { enqueueWorkflowApprovalMediumChallengeDelivery } from './workflowApprovalMediumChallengeDeliveryService.js'
 
 export type WorkflowApprovalMedium = 'telegram' | 'slack' | 'teams' | 'discord'
@@ -316,7 +317,8 @@ export async function listVerifiedMediumAccounts(
 }
 
 // Ownership + active guard in one query: the account must exist, belong to the
-// user, and not be disabled. Used to validate a preferred_account_id before it
+// user, and not be disabled. Rows the email link projected are not
+// selectable as a preferred account. Used to validate a preferred_account_id before it
 // is persisted on user_notification_preferences.
 export async function getVerifiedMediumAccountById(
   userId: string,
@@ -333,7 +335,7 @@ export async function getVerifiedMediumAccountById(
             display_name AS "displayName",
             disabled_at AS "disabledAt"
        FROM workflow_approval_medium_accounts
-      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+      WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL AND NOT projected
       LIMIT 1`,
     [accountId, userId]
   )
@@ -345,6 +347,21 @@ export async function disableVerifiedMediumAccount(params: {
   accountId: string
 }): Promise<boolean> {
   return withTransaction(async db => {
+    // An admin unlink of a Slack row removes the person's Slack key: its
+    // identity (`admin_removal`) and every active row of the key.
+    const slackKey = await db.query(
+      `SELECT provider_workspace_id AS "providerScopeId",
+              provider_user_id AS "providerAccountId"
+         FROM workflow_approval_medium_accounts
+        WHERE id = $1 AND user_id = $2 AND disabled_at IS NULL
+          AND medium = 'slack' AND provider_workspace_id IS NOT NULL`,
+      [params.accountId, params.userId]
+    )
+    const key = slackKey.rows[0] as SlackIdentityKey | undefined
+    if (key) {
+      await disableSlackIdentityKey(db, key, 'admin_removal')
+      return true
+    }
     const result = await db.query(
       `UPDATE workflow_approval_medium_accounts
           SET disabled_at = NOW(), updated_at = NOW()
