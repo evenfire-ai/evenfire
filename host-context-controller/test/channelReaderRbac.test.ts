@@ -1169,15 +1169,101 @@ describe('CommunicationChannel SecretResolved condition', () => {
     expect(w.condition('c2')?.reason).toBe('NoSecretRef')
     expect(await gauge()).toBeUndefined()
 
-    // A second failing turn reads c2 only and sends no patch.
+    // A second failing turn reads both and sends no patch.
     w.calls.length = 0
     w.failNext(`create Role/${READER}`, apiError(503))
     await expect(w.reconciler.reconcile(w.host)).rejects.toThrow()
     expect(w.calls).toContain(`create Role/${READER}`)
     expect(w.calls.filter(c => c.startsWith('get status '))).toEqual([
+      'get status CommunicationChannel/c1',
       'get status CommunicationChannel/c2',
     ])
     expect(w.calls.filter(c => c.startsWith('patch status '))).toEqual([])
+    expect(w.condition('c1')).toBeUndefined()
+  })
+
+  describe('a failed reader step and a stored verdict about something else', () => {
+    const unknown = (name: string, host = H) => ({
+      status: 'Unknown',
+      reason: 'ReaderNotReconciled',
+      message: `HCC could not set up the channel reader of Host "${host}", so it is not known whether the reader can use Secret "${NS}/${name}".`,
+    })
+    const turns = (w: ReturnType<typeof createWorld>, hostName: string) => {
+      const host = hostName === H ? w.host : w.host2
+      const roleKey = `Role/channel-reader-${hostName}`
+      return {
+        async fail() {
+          const verb = w.objects.has(roleKey) ? 'replace' : 'create'
+          w.calls.length = 0
+          w.failNext(`${verb} ${roleKey}`, apiError(403))
+          await expect(w.reconciler.reconcile(host)).rejects.toThrow()
+          expect(w.calls).toContain(`${verb} ${roleKey}`)
+          return w.calls.filter(c => c === 'patch status CommunicationChannel/c1').length
+        },
+        recover: () => w.reconciler.reconcile(host),
+      }
+    }
+
+    it('a channel moved to a Host whose reader RBAC fails', async () => {
+      const w = createWorld()
+      w.addChannel('c1', own('c1'))
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+      await w.reconciler.reconcile(w.host)
+      expect(w.condition('c1')).toMatchObject({ status: 'True', message: found(own('c1')) })
+
+      w.channels.get('c1')!.spec.hostRef = H2
+      w.channels.get('c1')!.metadata.resourceVersion = '900'
+      const beta = turns(w, H2)
+      expect(await beta.fail()).toBe(1)
+      expect(w.condition('c1')).toMatchObject(unknown(own('c1'), H2))
+      expect(await gauge(H2)).toBeUndefined()
+
+      // The same failure again leaves the condition as it is.
+      expect(await beta.fail()).toBe(0)
+      expect(w.calls).toContain('get status CommunicationChannel/c1')
+      expect(w.condition('c1')).toMatchObject(unknown(own('c1'), H2))
+
+      await beta.recover()
+      expect(w.condition('c1')).toMatchObject({
+        status: 'True',
+        reason: 'SecretFound',
+        message: `Secret "${NS}/${own('c1')}" is available to the channel reader of Host "${H2}".`,
+      })
+    })
+
+    it.each([
+      ['had none', undefined, 'NoSecretRef'],
+      ['named another Secret', FOREIGN, 'ReaderAccessNotGranted'],
+    ])('a channel that %s and now names its own', async (_title, before, storedReason) => {
+      const w = createWorld()
+      w.addChannel('c1', before)
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+      await w.reconciler.reconcile(w.host)
+      expect(w.condition('c1')?.reason).toBe(storedReason)
+
+      w.channels.get('c1')!.spec.credentialsSecretRef = { name: own('c1') }
+      w.channels.get('c1')!.metadata.resourceVersion = '900'
+      const alpha = turns(w, H)
+      expect(await alpha.fail()).toBe(1)
+      expect(w.condition('c1')).toMatchObject(unknown(own('c1')))
+
+      await alpha.recover()
+      expect(w.condition('c1')).toMatchObject({ status: 'True', message: found(own('c1')) })
+    })
+
+    it('keeps a stored SecretNotFound for the same Host and Secret', async () => {
+      const w = createWorld()
+      w.addChannel('c1', own('c1'))
+      await w.reconciler.reconcile(w.host)
+      const stored = { ...w.condition('c1')! }
+      expect(stored.reason).toBe('SecretNotFound')
+
+      // A second channel changes the Role, so this turn writes it.
+      w.addChannel('c2', own('c2'))
+      expect(await turns(w, H).fail()).toBe(0)
+      expect(w.calls).toContain('get status CommunicationChannel/c1')
+      expect(w.condition('c1')).toEqual(stored)
+    })
   })
 
   it('a reader RBAC failure with a foreign ref', async () => {

@@ -81,8 +81,9 @@ export type CommunicationChannelCredentialsBadge = {
  * `SecretNotFound` and `Reader access failed` for any other reason (the
  * controller writes only `ReaderAccessNotGranted` there). `True` shows
  * `Credentials ready` for `SecretFound` and `No credentials Secret` for
- * `NoSecretRef`. No condition, status `Unknown`, or `True` with another reason
- * shows `Unknown`.
+ * `NoSecretRef`. No condition, status `Unknown` (`ReaderNotReconciled`: the
+ * controller could not set up the reader for the channel's current Host or
+ * reference), or `True` with another reason shows `Unknown`.
  */
 export function communicationChannelCredentialsBadge(
   conditions: CommunicationChannelCondition[] | undefined

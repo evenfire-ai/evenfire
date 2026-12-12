@@ -208,15 +208,22 @@ the channel's credentials Secret. Control UI shows it as the Credentials badge.
 | `True` | `NoSecretRef` | The channel names no Secret, so the reader needs none. |
 | `False` | `SecretNotFound` | The channel names its own Secret, and that Secret does not exist. |
 | `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)). |
+| `Unknown` | `ReaderNotReconciled` | The channel moved to another Host or now names its own Secret, and HCC could not set up the reader of its Host. Look at the Host's status for the error. |
 
 The stored condition stays as it is while HCC has not synced its list of
-CommunicationChannels. It also stays when a Host reconcile ends before the
-channel-reader step, for example because the Host's own Secret is missing, and,
-for a channel that names its own Secret, when the reconcile fails to apply the
-reader's ServiceAccount, Role or RoleBinding, to read the credentials Secrets or
-to apply the channel-reader Deployment. In those three cases a channel with no
-condition yet gets none, and a channel whose reference has just changed keeps the
-verdict of the old one. While the Host has no channel-reader Deployment, a change
+CommunicationChannels, and when a Host reconcile ends before the channel-reader
+step, for example because the Host's own Secret is missing. In those two cases a
+channel with no condition yet gets none, and a channel whose reference or Host
+has just changed keeps the old verdict.
+
+A Host reconcile can also reach the channel-reader step and fail there: it
+cannot apply the reader's ServiceAccount, Role or RoleBinding, read the
+credentials Secrets or apply the channel-reader Deployment. A channel that names
+its own Secret then keeps a stored condition that is about the same Host and
+Secret. Any other stored condition becomes `Unknown`, and a channel with no
+condition yet gets none.
+
+While the Host has no channel-reader Deployment, a change
 to a credentials Secret writes nothing; the next Host reconcile that reaches the
 channel-reader step writes the condition. HCC does not write to a channel whose
 Host does not exist.

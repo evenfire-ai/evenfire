@@ -418,15 +418,21 @@ type ChannelSecretConditionInput = {
    * Deployment step threw. A revision patch passes the computed set even when
    * its Deployment patch throws, and writes no condition when its RBAC step or
    * a Secret read throws. While undefined, channels that name their own
-   * credentials Secret get no verdict (logged), so their stored condition
-   * stays, and the unavailable-credentials gauge is left unchanged.
+   * credentials Secret get no verdict (logged): a stored condition about the
+   * same Host and Secret stays, one about another Host or reference becomes
+   * `Unknown`, and the unavailable-credentials gauge is left unchanged.
    */
   notFoundSecretNames: ReadonlySet<string> | undefined
 }
 
 type ChannelSecretCondition = {
-  status: 'True' | 'False'
-  reason: 'NoSecretRef' | 'ReaderAccessNotGranted' | 'SecretNotFound' | 'SecretFound'
+  status: 'True' | 'False' | 'Unknown'
+  reason:
+    | 'NoSecretRef'
+    | 'ReaderAccessNotGranted'
+    | 'SecretNotFound'
+    | 'SecretFound'
+    | 'ReaderNotReconciled'
   message: string
 }
 
@@ -4034,7 +4040,10 @@ export class HostReconciler {
    * inputs, never from the cache or the Host status. A turn that did not
    * resolve the credentials Secrets, for example because its reader RBAC step
    * failed, does not know what the stored Role grants: it gives no verdict for
-   * a channel that names its own Secret and leaves the count unchanged.
+   * a channel that names its own Secret and leaves the count unchanged. Such a
+   * channel keeps a stored condition that is about this Host and this Secret,
+   * and a channel without one gets none. Any other stored condition describes
+   * a Host or a reference the channel no longer has, so it becomes `Unknown`.
    *
    * Nothing raised here leaves this method: a failed write is logged and the
    * next channel is written, and a failed admission check ends the method, so
@@ -4051,6 +4060,8 @@ export class HostReconciler {
     const verdicts: Array<{
       channel: ChannelReaderSnapshot['channels'][number]
       condition: ChannelSecretCondition
+      /** Set when the turn has no verdict: the stored conditions that stay. */
+      keeps?: ChannelSecretCondition[]
     }> = []
     for (const channel of snapshot.channels) {
       const secretName = channel.secretName
@@ -4072,26 +4083,30 @@ export class HostReconciler {
             message: `Secret "${namespace}/${secretName}" is not this channel's credentials Secret ("${namespace}/${communicationChannelCredentialsSecretName(channel.name)}"). HCC grants the channel reader of Host "${hostName}" access to a channel's own credentials Secret only, so this reference grants none.`,
           },
         })
-      } else if (notFoundSecretNames === undefined) {
-        continue
-      } else if (notFoundSecretNames.has(secretName)) {
-        verdicts.push({
-          channel,
-          condition: {
-            status: 'False',
-            reason: 'SecretNotFound',
-            message: `Secret "${namespace}/${secretName}" was not found for Host "${hostName}".`,
-          },
-        })
       } else {
-        verdicts.push({
-          channel,
-          condition: {
-            status: 'True',
-            reason: 'SecretFound',
-            message: `Secret "${namespace}/${secretName}" is available to the channel reader of Host "${hostName}".`,
-          },
-        })
+        const notFound: ChannelSecretCondition = {
+          status: 'False',
+          reason: 'SecretNotFound',
+          message: `Secret "${namespace}/${secretName}" was not found for Host "${hostName}".`,
+        }
+        const found: ChannelSecretCondition = {
+          status: 'True',
+          reason: 'SecretFound',
+          message: `Secret "${namespace}/${secretName}" is available to the channel reader of Host "${hostName}".`,
+        }
+        if (notFoundSecretNames === undefined) {
+          const unknown: ChannelSecretCondition = {
+            status: 'Unknown',
+            reason: 'ReaderNotReconciled',
+            message: `HCC could not set up the channel reader of Host "${hostName}", so it is not known whether the reader can use Secret "${namespace}/${secretName}".`,
+          }
+          verdicts.push({ channel, condition: unknown, keeps: [found, notFound] })
+        } else {
+          verdicts.push({
+            channel,
+            condition: notFoundSecretNames.has(secretName) ? notFound : found,
+          })
+        }
       }
     }
     if (
@@ -4123,7 +4138,7 @@ export class HostReconciler {
         verdicts.filter(verdict => verdict.condition.status === 'False').length
       )
     }
-    for (const { channel, condition } of verdicts) {
+    for (const { channel, condition, keeps } of verdicts) {
       for (let attempt = 1; attempt <= CHANNEL_SECRET_CONDITION_MAX_ATTEMPTS; attempt += 1) {
         if (!admitted()) return
         let live: CommunicationChannelStatusRead
@@ -4152,11 +4167,14 @@ export class HostReconciler {
         const hasStatusObject = typeof live.status === 'object' && live.status !== null
         const existing = live.status?.conditions ?? []
         const prior = existing.find(stored => stored.type === 'SecretResolved')
+        if (keeps !== undefined && prior === undefined) break
         if (
-          prior !== undefined &&
-          prior.status === condition.status &&
-          prior.reason === condition.reason &&
-          prior.message === condition.message
+          [condition, ...(keeps ?? [])].some(
+            same =>
+              prior?.status === same.status &&
+              prior.reason === same.reason &&
+              prior.message === same.message
+          )
         ) {
           break
         }

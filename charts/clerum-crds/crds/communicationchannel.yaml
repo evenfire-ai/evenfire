@@ -339,7 +339,7 @@ spec:
                         enum: ["True", "False", "Unknown"]
                       reason:
                         type: string
-                        description: Machine-readable reason (e.g. NoSecretRef, ReaderAccessNotGranted, SecretNotFound, SecretFound).
+                        description: Machine-readable reason (e.g. NoSecretRef, ReaderAccessNotGranted, SecretNotFound, SecretFound, ReaderNotReconciled).
                       message:
                         type: string
                         description: Human-readable explanation.

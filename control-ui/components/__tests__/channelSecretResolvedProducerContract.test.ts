@@ -43,12 +43,13 @@ const BADGE_LABELS: Record<string, string> = {
   'False/SecretNotFound': 'Missing Secret',
   'True/NoSecretRef': 'No credentials Secret',
   'True/SecretFound': 'Credentials ready',
+  'Unknown/ReaderNotReconciled': 'Unknown',
 }
 
 describe('channel SecretResolved producer contract', () => {
   it('reads every verdict of the producer', () => {
     expect(method).toContain("type: 'SecretResolved'")
-    const verdicts = [...method.matchAll(/\bcondition: \{/g)]
+    const verdicts = [...method.matchAll(/\bcondition: \{|: ChannelSecretCondition = \{/g)]
     const literalPairs = [...method.matchAll(/status: '(\w+)',\s+reason: '(\w+)'/g)]
     expect(literalPairs.length).toBeGreaterThan(0)
     expect(literalPairs).toHaveLength(verdicts.length)
@@ -61,7 +62,7 @@ describe('channel SecretResolved producer contract', () => {
       const badge = communicationChannelCredentialsBadge([
         {
           type: 'SecretResolved',
-          status: status as 'True' | 'False',
+          status: status as 'True' | 'False' | 'Unknown',
           reason,
           message: 'fixture message',
           lastTransitionTime: '2026-12-07T10:00:00Z',
