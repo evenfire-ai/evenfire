@@ -1,21 +1,13 @@
-import { generateKeyPairSync } from 'node:crypto'
+import { inject } from 'vitest'
 import { installControlApiJwtTestKeys } from '../../scripts/testing/controlApiJwtTestKeys.js'
 
-/**
- * Shared test fixture: a real, randomly generated RSA public key so config
- * suites exercise the non-dev path without the removed historical default.
- * Suites that verify missing-key behavior delete this variable explicitly.
- */
-function testPublicKey(): string {
-  return generateKeyPairSync('rsa', {
-    modulusLength: 2048,
-    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
-    publicKeyEncoding: { type: 'spki', format: 'pem' },
-  }).publicKey
+const { EXTERNAL_REST_API_JWT_PUBLIC_KEY, ...signingKeys } = inject('externalRestJwtTestKeys')
+for (const [name, value] of Object.entries(signingKeys)) {
+  process.env[name] ??= value
 }
 
+// Validate the RPC verifier keys against the signer selected in this worker.
 installControlApiJwtTestKeys()
-
 if (!process.env.EXTERNAL_REST_API_JWT_PUBLIC_KEY) {
-  process.env.EXTERNAL_REST_API_JWT_PUBLIC_KEY = testPublicKey()
+  process.env.EXTERNAL_REST_API_JWT_PUBLIC_KEY = EXTERNAL_REST_API_JWT_PUBLIC_KEY
 }
