@@ -1,4 +1,5 @@
 import * as k8s from '@kubernetes/client-node'
+import { safeErrorLogMessage } from '../http/errorHandler.js'
 import { rootLogger } from '../observability/logger.js'
 import { governedTraceAdministrativeIntentReconcileFailedTotal } from '../observability/metrics.js'
 import {
@@ -11,6 +12,12 @@ import {
 } from '../types.js'
 import { buildHostApprovalChange, logHostApprovalChange } from './hostApprovalAudit.js'
 import { ApprovalRequiresVersionError, approvalBlocksEqual } from './hostApprovalRules.js'
+import {
+  HostSchemaFieldsRejectedError,
+  STRICT_FIELD_VALIDATION,
+  strictRejectionPaths,
+  strictRejectionReason,
+} from './hostFieldValidation.js'
 import {
   addNonEmpty,
   extractK8sStatus,
@@ -200,6 +207,36 @@ async function persistHostFailure(intent: HostAdministrativeIntent | null): Prom
     'failed',
     'kubernetes_write_failed'
   )
+}
+
+/**
+ * The typed error for a Host write sent with strict field validation that the
+ * apiserver refused for its schema: a 400 whose Status message says `strict
+ * decoding error`. undefined when `err` is no such refusal: any other error, a
+ * 400 without that phrase included, is thrown unchanged by the caller, so the
+ * client gets the apiserver's answer as for any other write. Only a write sent
+ * with `Strict` is read this way.
+ */
+function strictRejection(name: string, err: unknown): HostSchemaFieldsRejectedError | undefined {
+  const paths = strictRejectionPaths(err)
+  if (paths === undefined) return undefined
+  if (paths.length === 0) {
+    // A strict decoding error that names no readable field: its format has
+    // drifted from the captured one. The client still gets a 422 naming
+    // `spec`; this log keeps the drift visible with the Status reason and the
+    // sanitised message (safeErrorLogMessage: the Status message, never the
+    // apiserver's headers).
+    rootLogger.warn(
+      {
+        event: 'host_strict_rejection_unread',
+        host: name,
+        reason: strictRejectionReason(err),
+        err: safeErrorLogMessage(err),
+      },
+      'Host write refused under strict field validation; the refusal names no readable field'
+    )
+  }
+  return new HostSchemaFieldsRejectedError(paths, err)
 }
 
 /**
@@ -508,6 +545,10 @@ export class ResourceService {
       },
       spec: body.spec,
     }
+    // A Host create that sets spec.approval is sent with strict field
+    // validation, so a CRD that lacks one of its fields refuses it instead of
+    // pruning it. Every other create is sent as before.
+    const strict = isHostResource(plural) && body.spec?.approval !== undefined
 
     let created: unknown
     try {
@@ -517,10 +558,12 @@ export class ResourceService {
         namespace: ns,
         plural,
         body: resource,
+        ...(strict ? { fieldValidation: STRICT_FIELD_VALIDATION } : {}),
       })
     } catch (err) {
       await persistHostFailure(intent)
-      throw err
+      const rejected = strict ? strictRejection(body.metadata.name, err) : undefined
+      throw rejected ?? err
     }
     auditHostApprovalChange({
       plural,
@@ -636,18 +679,21 @@ export class ResourceService {
         )
       }
 
-      // Version rule: without a reader resourceVersion nothing
-      // fences this write against a stale client, so its `spec.approval` must
-      // equal the stored block, compared literally (CRD defaults and pruning
-      // are not applied). Checked on every attempt, against that attempt's read.
-      if (
+      // Whether this attempt changes the stored `spec.approval`, compared
+      // literally (CRD defaults and pruning are not applied), against this
+      // attempt's read. Computed once: the version rule and strict field
+      // validation both use it.
+      const approvalChanged =
         isHostResource(plural) &&
-        !readerResourceVersion &&
         !approvalBlocksEqual(
           body.spec.approval,
           (current as { spec?: { approval?: unknown } }).spec?.approval
         )
-      ) {
+
+      // Version rule: without a reader resourceVersion nothing
+      // fences this write against a stale client, so its `spec.approval` must
+      // equal the stored block.
+      if (approvalChanged && !readerResourceVersion) {
         await persistHostFailure(intent)
         throw new ApprovalRequiresVersionError(name)
       }
@@ -700,6 +746,10 @@ export class ResourceService {
               resourceVersion: readerResourceVersion ?? current.metadata?.resourceVersion,
             },
           },
+          // A Host write that changes spec.approval is sent with strict field
+          // validation, so a CRD that lacks one of its fields refuses it
+          // instead of pruning it. Every other write is sent as before.
+          ...(approvalChanged ? { fieldValidation: STRICT_FIELD_VALIDATION } : {}),
         })
       } catch (err) {
         if (extractK8sStatus(err) === 409) {
@@ -714,7 +764,8 @@ export class ResourceService {
           }
         }
         await persistHostFailure(intent)
-        throw err
+        const rejected = approvalChanged ? strictRejection(name, err) : undefined
+        throw rejected ?? err
       }
       auditHostApprovalChange({
         plural,

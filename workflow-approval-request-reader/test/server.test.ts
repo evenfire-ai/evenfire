@@ -796,6 +796,71 @@ describe('workflow approval request reader server', () => {
     expect(submitMcpHostDecision).toHaveBeenCalledTimes(1)
   })
 
+  it('removes expired rate limit buckets from memory and keeps current ones', async () => {
+    const telegramBody = (eventId: string) =>
+      JSON.stringify({
+        callback_query: {
+          id: eventId,
+          data: `approve:${APPROVAL_ID}`,
+          from: { id: 123 },
+          message: { chat: { id: 456 } },
+        },
+      })
+    const cfg = {
+      ...baseConfig,
+      telegramWebhookSecret: 'telegram-secret',
+      rateLimitWindowMs: 60_000,
+    }
+    const from = (peer: string) => ({
+      'x-telegram-bot-api-secret-token': 'telegram-secret',
+      'x-forwarded-for': peer,
+    })
+    const deleted = vi.spyOn(Map.prototype, 'delete')
+    const set = vi.spyOn(Map.prototype, 'set')
+    const keysOf = (spy: typeof deleted | typeof set, prefix: string) =>
+      spy.mock.calls
+        .map(([key]) => key)
+        .filter(key => typeof key === 'string' && key.startsWith(prefix))
+    // Far past any window other tests opened, so every older bucket is expired.
+    const start = Date.now() + 3_600_000
+    const now = vi.spyOn(Date, 'now')
+
+    now.mockReturnValue(start)
+    const reply1 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-1'), from('203.0.113.71'))
+    expect(reply1.status).toBe(200)
+    now.mockReturnValue(start + 30_000)
+    const reply2 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-2'), from('203.0.113.72'))
+    expect(reply2.status).toBe(200)
+    now.mockReturnValue(start + 61_000)
+    const reply3 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-3'), from('203.0.113.73'))
+    expect(reply3.status).toBe(200)
+    expect(keysOf(deleted, 'telegram:203.0.113.7')).toEqual(['telegram:203.0.113.71'])
+
+    // The sweep at start + 61s set the next one for start + 121s. At start + 95s the
+    // bucket of .72 has expired, and it stays until that next sweep.
+    now.mockReturnValue(start + 95_000)
+    const reply4 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-4'), from('203.0.113.74'))
+    expect(reply4.status).toBe(200)
+    expect(keysOf(deleted, 'telegram:203.0.113.7')).toEqual(['telegram:203.0.113.71'])
+    now.mockReturnValue(start + 121_000)
+    const reply5 = await postWebhook(cfg, 'telegram', telegramBody('tg-sweep-5'), from('203.0.113.75'))
+    expect(reply5.status).toBe(200)
+    now.mockRestore()
+
+    expect(keysOf(set, 'telegram:203.0.113.7')).toEqual([
+      'telegram:203.0.113.71',
+      'telegram:203.0.113.72',
+      'telegram:203.0.113.73',
+      'telegram:203.0.113.74',
+      'telegram:203.0.113.75',
+    ])
+    expect(keysOf(deleted, 'telegram:203.0.113.7')).toEqual([
+      'telegram:203.0.113.71',
+      'telegram:203.0.113.72',
+      'telegram:203.0.113.73',
+    ])
+  })
+
   it('rate limits Slack callbacks independently per target id', async () => {
     const slackBody = (triggerId: string) =>
       JSON.stringify({

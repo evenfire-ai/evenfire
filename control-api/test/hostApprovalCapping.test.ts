@@ -5,9 +5,8 @@ import { fileURLToPath } from 'node:url'
 import { parse } from 'yaml'
 import { config } from '../src/config.js'
 import {
-  type HostWriteWarning,
   hasActiveFixedModeChannel,
-  hostApprovalLockIssue,
+  hostApprovalCappingWarnings,
   hostSpecValidationLogger,
 } from '../src/routes/admin/hostSpecValidation.js'
 import { addTelegramTargetAssociation } from '../src/services/workflowApprovalMediumTelegramTargetAssociationService.js'
@@ -15,14 +14,12 @@ import type { TelegramApprovalTarget } from '../src/services/workflowApprovalMed
 import { MockGateway } from './mockGateway.js'
 
 // While a Host has an active Telegram, Slack or Teams channel, mcp-host
-// runs those sessions at allow_all. control-api refuses a Host write that would
-// cap them again through a more restricting approver policy or allowModeChange
-// false for one of those channels. A lower ceiling is accepted with a warning
-// (owner decision M2 on #1828): it is the kill switch. Only a change for the
-// worse against the stored spec is a candidate, and the channel list is read
-// once, only when there is one. A failed list stops a write with a refusal
-// candidate; one that only lowers the ceiling is accepted with a warning that
-// the channels were not checked.
+// runs those sessions at allow_all. control-api accepts a Host write that would
+// cap them again, through a lower ceiling, a more restricting approver policy
+// or allowModeChange false for one of those channels, with one warning per
+// change. Only a change for the worse against the stored spec is checked, and
+// the channel list is read once, only when there is one. A failed list answers
+// approval_channels_unchecked for each checked change instead.
 
 const ACTIVE = 'while a Telegram, Slack or Teams channel is active for this Host'
 const CEILING_WARNING = {
@@ -36,14 +33,33 @@ const CHANNELS_UNCHECKED_WARNING = {
   message:
     'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again',
 }
-const POLICY_ERROR = {
+const POLICY_WARNING = {
+  code: 'approval_policy_restricted',
   field: 'spec.approval.defaultPolicy',
-  message: `spec.approval.defaultPolicy cannot restrict approvers ${ACTIVE}`,
+  message: `spec.approval.defaultPolicy limits who runs above Manual ${ACTIVE}: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again`,
 }
-const switchError = (channel: 'telegram' | 'slack' | 'teams') => ({
+const UNCHECKED_POLICY = {
+  code: 'approval_channels_unchecked',
+  field: 'spec.approval.defaultPolicy',
+  message:
+    'spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again',
+}
+type Channel = 'telegram' | 'slack' | 'teams'
+const switchWarning = (channel: Channel, Type: string) => ({
+  code: 'approval_channel_capped',
   field: `spec.approval.channels.${channel}.allowModeChange`,
-  message: `spec.approval.channels.${channel}.allowModeChange cannot be false ${ACTIVE}`,
+  message: `spec.approval.channels.${channel}.allowModeChange is false ${ACTIVE}: the ${Type} sessions of this Host will get approval cards again`,
 })
+const uncheckedSwitch = (channel: Channel, Type: string) => ({
+  code: 'approval_channels_unchecked',
+  field: `spec.approval.channels.${channel}.allowModeChange`,
+  message: `spec.approval.channels.${channel}.allowModeChange is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its ${Type} sessions will get approval cards again`,
+})
+const CHANNEL_TYPES: Array<[Channel, string]> = [
+  ['telegram', 'Telegram'],
+  ['slack', 'Slack'],
+  ['teams', 'Teams'],
+]
 
 const HOST = 'agent-a'
 
@@ -51,34 +67,28 @@ function lookupReturning(active: boolean) {
   return vi.fn(async (_hostName: string) => active)
 }
 
+function lookupRejecting() {
+  return vi.fn(async (_hostName: string): Promise<boolean> => {
+    throw new Error('communicationchannels list failed')
+  })
+}
+
 function spec(approval?: unknown): Record<string, unknown> {
   return approval === undefined ? { contextRef: 'ctx-a' } : { contextRef: 'ctx-a', approval }
 }
 
-/** The lock's answer and the warnings it pushed. */
-async function lockIssue(
+/** The warnings the check answers for this write. */
+function cappingWarnings(
   stored: Record<string, unknown> | undefined,
   incoming: Record<string, unknown>,
   lookup: (hostName: string) => Promise<boolean>
 ) {
-  const warnings: HostWriteWarning[] = []
-  const issue = await hostApprovalLockIssue({
+  return hostApprovalCappingWarnings({
     incoming,
     stored,
     hostName: HOST,
     hasActiveFixedModeChannel: lookup,
-    warnings,
   })
-  return { issue, warnings }
-}
-
-/** Accepted with nothing to warn of. */
-const ACCEPTED = { issue: null, warnings: [] }
-/** Accepted, with the lowered-ceiling warning. */
-const WARNED = { issue: null, warnings: [CEILING_WARNING] }
-/** Refused with these errors, and no warning. */
-function refused(...errors: unknown[]) {
-  return { issue: { errors }, warnings: [] }
 }
 
 const channelsNamespace = config.communicationChannelsNamespace
@@ -129,7 +139,7 @@ function telegramTarget(channelName: string): TelegramApprovalTarget {
   }
 }
 
-describe('hostApprovalLockIssue', () => {
+describe('hostApprovalCappingWarnings', () => {
   it('lowering the ceiling is accepted with a warning while a Telegram, Slack or Teams channel is active', async () => {
     const lowered: Array<[unknown, unknown]> = [
       [undefined, { modeCeiling: 'manual' }],
@@ -140,7 +150,9 @@ describe('hostApprovalLockIssue', () => {
     ]
     for (const [stored, incoming] of lowered) {
       const lookup = lookupReturning(true)
-      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual(WARNED)
+      await expect(cappingWarnings(spec(stored), spec(incoming), lookup)).resolves.toEqual([
+        CEILING_WARNING,
+      ])
       // The lookup decides whether to warn.
       expect(lookup).toHaveBeenCalledTimes(1)
       expect(lookup).toHaveBeenCalledWith(HOST)
@@ -152,22 +164,21 @@ describe('hostApprovalLockIssue', () => {
       [undefined, { modeCeiling: 'allow_all' }], // equal to the unset ceiling
       [{ modeCeiling: 'manual' }, { modeCeiling: 'auto' }], // raised
       [{ modeCeiling: 'auto' }, { modeCeiling: 'allow_all' }], // raised
-      [{ modeCeiling: 'manual' }, {}], // removed: the lock ranks unset as allow_all
+      [{ modeCeiling: 'manual' }, {}], // removed: the check ranks unset as allow_all
       [{ modeCeiling: 'manual' }, undefined], // approval block removed
       [{ modeCeiling: 'manual' }, { modeCeiling: 'manual' }], // stored low, re-saved
     ]
     for (const [stored, incoming] of accepted) {
       const lookup = lookupReturning(true)
-      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual(ACCEPTED)
+      await expect(cappingWarnings(spec(stored), spec(incoming), lookup)).resolves.toEqual([])
       expect(lookup).not.toHaveBeenCalled()
     }
 
-    // R72: several candidates in one write give one error per refused field, in
-    // a fixed order. The lower ceiling in the same write adds no error and,
-    // since the write is refused, no warning.
+    // R72: several checked changes in one write give one warning per change,
+    // in a fixed order, from one lookup.
     const several = lookupReturning(true)
     await expect(
-      lockIssue(
+      cappingWarnings(
         spec(undefined),
         spec({
           modeCeiling: 'manual',
@@ -180,19 +191,23 @@ describe('hostApprovalLockIssue', () => {
         }),
         several
       )
-    ).resolves.toEqual(
-      refused(POLICY_ERROR, switchError('telegram'), switchError('slack'), switchError('teams'))
-    )
+    ).resolves.toEqual([
+      CEILING_WARNING,
+      POLICY_WARNING,
+      switchWarning('telegram', 'Telegram'),
+      switchWarning('slack', 'Slack'),
+      switchWarning('teams', 'Teams'),
+    ])
     expect(several).toHaveBeenCalledTimes(1)
 
     // R77: a stored approval block written past the schema is read the way
     // mcp-host reads it, and nothing throws. A non-object approval block reads
-    // as unset, so a lower ceiling is a candidate, and warns.
+    // as unset, so a lower ceiling is checked, and warns.
     for (const storedApproval of [[], null, 'x']) {
       const lookup = lookupReturning(true)
       await expect(
-        lockIssue(spec(storedApproval), spec({ modeCeiling: 'manual' }), lookup)
-      ).resolves.toEqual(WARNED)
+        cappingWarnings(spec(storedApproval), spec({ modeCeiling: 'manual' }), lookup)
+      ).resolves.toEqual([CEILING_WARNING])
       expect(lookup).toHaveBeenCalledTimes(1)
     }
 
@@ -200,14 +215,18 @@ describe('hostApprovalLockIssue', () => {
     for (const storedCeiling of ['bogus', null, 7]) {
       const lookup = lookupReturning(true)
       await expect(
-        lockIssue(spec({ modeCeiling: storedCeiling }), spec({ modeCeiling: 'manual' }), lookup)
-      ).resolves.toEqual(ACCEPTED)
+        cappingWarnings(
+          spec({ modeCeiling: storedCeiling }),
+          spec({ modeCeiling: 'manual' }),
+          lookup
+        )
+      ).resolves.toEqual([])
       expect(lookup).not.toHaveBeenCalled()
     }
 
     // A non-object channels block or channel entry already caps that channel,
-    // so allowModeChange false is no candidate.
-    const alreadyCapped: Array<[unknown, 'telegram' | 'slack' | 'teams']> = [
+    // so allowModeChange false is no change for the worse.
+    const alreadyCapped: Array<[unknown, Channel]> = [
       [{ channels: 'x' }, 'slack'],
       [{ channels: { slack: 7 } }, 'slack'],
       [{ channels: { telegram: 7 } }, 'telegram'],
@@ -216,24 +235,42 @@ describe('hostApprovalLockIssue', () => {
     for (const [storedApproval, channel] of alreadyCapped) {
       const lookup = lookupReturning(true)
       await expect(
-        lockIssue(
+        cappingWarnings(
           spec(storedApproval),
           spec({ channels: { [channel]: { allowModeChange: false } } }),
           lookup
         )
-      ).resolves.toEqual(ACCEPTED)
+      ).resolves.toEqual([])
       expect(lookup).not.toHaveBeenCalled()
     }
   })
 
-  it('a more restricting approver policy is refused', async () => {
+  it('U11 a more restricting policy is accepted with approval_policy_restricted', async () => {
+    const restricted: Array<[unknown, unknown]> = [
+      [undefined, 'designated_approvers'],
+      [undefined, 'cli_only'],
+      ['channel_users', 'cli_only'],
+      ['designated_approvers', 'cli_only'],
+      ['channel_users', 'nope'],
+    ]
+    for (const [storedPolicy, incomingPolicy] of restricted) {
+      const lookup = lookupReturning(true)
+      const stored = storedPolicy === undefined ? {} : { defaultPolicy: storedPolicy }
+      await expect(
+        cappingWarnings(spec(stored), spec({ defaultPolicy: incomingPolicy }), lookup),
+        `${String(storedPolicy)} -> ${String(incomingPolicy)}`
+      ).resolves.toEqual([POLICY_WARNING])
+      expect(lookup).toHaveBeenCalledTimes(1)
+      expect(lookup).toHaveBeenCalledWith(HOST)
+    }
+
     for (const storedPolicy of [undefined, null, 'channel_users', '']) {
       for (const incomingPolicy of ['cli_only', 'designated_approvers', 'bogus']) {
         const lookup = lookupReturning(true)
         const stored = storedPolicy === undefined ? {} : { defaultPolicy: storedPolicy }
         await expect(
-          lockIssue(spec(stored), spec({ defaultPolicy: incomingPolicy }), lookup)
-        ).resolves.toEqual(refused(POLICY_ERROR))
+          cappingWarnings(spec(stored), spec({ defaultPolicy: incomingPolicy }), lookup)
+        ).resolves.toEqual([POLICY_WARNING])
         expect(lookup).toHaveBeenCalledTimes(1)
       }
     }
@@ -260,7 +297,7 @@ describe('hostApprovalLockIssue', () => {
     ]
     for (const [stored, incoming] of accepted) {
       const lookup = lookupReturning(true)
-      await expect(lockIssue(spec(stored), spec(incoming), lookup)).resolves.toEqual(ACCEPTED)
+      await expect(cappingWarnings(spec(stored), spec(incoming), lookup)).resolves.toEqual([])
       expect(lookup).not.toHaveBeenCalled()
     }
 
@@ -271,12 +308,12 @@ describe('hostApprovalLockIssue', () => {
     for (const incomingPolicy of ['cli_only', 'bogus']) {
       const lookup = lookupReturning(true)
       await expect(
-        lockIssue(
+        cappingWarnings(
           spec({ defaultPolicy: 'designated_approvers', channels: designatedChannels }),
           spec({ defaultPolicy: incomingPolicy, channels: designatedChannels }),
           lookup
         )
-      ).resolves.toEqual(refused(POLICY_ERROR))
+      ).resolves.toEqual([POLICY_WARNING])
       expect(lookup).toHaveBeenCalledTimes(1)
     }
   })
@@ -292,7 +329,7 @@ describe('hostApprovalLockIssue', () => {
       cli_only: { defaultPolicy: 'cli_only' },
       bogus: { defaultPolicy: 'bogus' },
     }
-    const refusedFrom: Record<string, string[]> = {
+    const restrictedFrom: Record<string, string[]> = {
       none: ['designated_approvers', 'cli_only', 'bogus'],
       empty: ['designated_approvers', 'cli_only', 'bogus'],
       blank: ['designated_approvers', 'cli_only', 'bogus'],
@@ -302,27 +339,27 @@ describe('hostApprovalLockIssue', () => {
       cli_only: [],
       bogus: [],
     }
-    let refusedCells = 0
+    let restrictedCells = 0
     for (const [storedName, stored] of Object.entries(values)) {
       for (const [incomingName, incoming] of Object.entries(values)) {
         const lookup = lookupReturning(true)
-        const result = await lockIssue(spec(stored), spec(incoming), lookup)
-        if (refusedFrom[storedName].includes(incomingName)) {
-          refusedCells += 1
-          expect(result, `${storedName} -> ${incomingName}`).toEqual(refused(POLICY_ERROR))
+        const result = await cappingWarnings(spec(stored), spec(incoming), lookup)
+        if (restrictedFrom[storedName].includes(incomingName)) {
+          restrictedCells += 1
+          expect(result, `${storedName} -> ${incomingName}`).toEqual([POLICY_WARNING])
           expect(lookup).toHaveBeenCalledTimes(1)
         } else {
-          expect(result, `${storedName} -> ${incomingName}`).toEqual(ACCEPTED)
+          expect(result, `${storedName} -> ${incomingName}`).toEqual([])
           expect(lookup).not.toHaveBeenCalled()
         }
       }
     }
-    // Witness: the refused half of the matrix ran.
-    expect(refusedCells).toBe(17)
+    // Witness: the restricting half of the matrix ran.
+    expect(restrictedCells).toBe(17)
   })
 
-  it('allowModeChange false is refused for Telegram, Slack and Teams only', async () => {
-    for (const channel of ['telegram', 'slack', 'teams'] as const) {
+  it('U11 allowModeChange false is accepted with approval_channel_capped for Telegram, Slack and Teams, and email is not checked', async () => {
+    for (const [channel, Type] of CHANNEL_TYPES) {
       const fromStates: unknown[] = [
         undefined,
         { channels: {} },
@@ -332,46 +369,134 @@ describe('hostApprovalLockIssue', () => {
       for (const stored of fromStates) {
         const lookup = lookupReturning(true)
         await expect(
-          lockIssue(
+          cappingWarnings(
             spec(stored),
             spec({ channels: { [channel]: { enabled: true, allowModeChange: false } } }),
             lookup
           )
-        ).resolves.toEqual(refused(switchError(channel)))
+        ).resolves.toEqual([switchWarning(channel, Type)])
         expect(lookup).toHaveBeenCalledTimes(1)
       }
 
       // R67: a stored false re-saved is no change for the worse.
       const resaved = lookupReturning(true)
       await expect(
-        lockIssue(
+        cappingWarnings(
           spec({ channels: { [channel]: { allowModeChange: false } } }),
           spec({ channels: { [channel]: { allowModeChange: false } } }),
           resaved
         )
-      ).resolves.toEqual(ACCEPTED)
+      ).resolves.toEqual([])
       expect(resaved).not.toHaveBeenCalled()
     }
 
-    // R66: email false is no candidate. The same lookup answers true for a
-    // Telegram candidate in the same spec variant, so the null is not the lookup's.
+    // R66: email false is not checked. The same lookup answers true for a
+    // Telegram change in the same spec variant, so the empty answer is not the lookup's.
     const lookup = lookupReturning(true)
     const emailOff = { channels: { email: { allowModeChange: false } } }
-    await expect(lockIssue(spec(undefined), spec(emailOff), lookup)).resolves.toEqual(ACCEPTED)
+    await expect(cappingWarnings(spec(undefined), spec(emailOff), lookup)).resolves.toEqual([])
     expect(lookup).not.toHaveBeenCalled()
     await expect(
-      lockIssue(
+      cappingWarnings(
         spec(undefined),
         spec({
           channels: { email: { allowModeChange: false }, telegram: { allowModeChange: false } },
         }),
         lookup
       )
-    ).resolves.toEqual(refused(switchError('telegram')))
+    ).resolves.toEqual([switchWarning('telegram', 'Telegram')])
     expect(lookup).toHaveBeenCalledTimes(1)
   })
 
-  it('no active Telegram, Slack or Teams channel, no refusal and no warning', async () => {
+  const switchOff = (channel: Channel) => ({ channels: { [channel]: { allowModeChange: false } } })
+  it.each([
+    {
+      label: 'ceiling',
+      stored: { modeCeiling: 'auto' },
+      incoming: { modeCeiling: 'manual' },
+      listFails: false,
+      expected: CEILING_WARNING,
+    },
+    {
+      label: 'policy',
+      stored: undefined,
+      incoming: { defaultPolicy: 'cli_only' },
+      listFails: false,
+      expected: POLICY_WARNING,
+    },
+    ...CHANNEL_TYPES.map(([channel, Type]) => ({
+      label: `${Type} switch`,
+      stored: undefined,
+      incoming: switchOff(channel),
+      listFails: false,
+      expected: switchWarning(channel, Type),
+    })),
+    {
+      label: 'ceiling, failed list',
+      stored: { modeCeiling: 'auto' },
+      incoming: { modeCeiling: 'manual' },
+      listFails: true,
+      expected: CHANNELS_UNCHECKED_WARNING,
+    },
+    {
+      label: 'policy, failed list',
+      stored: undefined,
+      incoming: { defaultPolicy: 'cli_only' },
+      listFails: true,
+      expected: UNCHECKED_POLICY,
+    },
+    ...CHANNEL_TYPES.map(([channel, Type]) => ({
+      label: `${Type} switch, failed list`,
+      stored: undefined,
+      incoming: switchOff(channel),
+      listFails: true,
+      expected: uncheckedSwitch(channel, Type),
+    })),
+  ])(
+    'U18 (control-api half) each warning code alone: $label',
+    async ({ stored, incoming, listFails, expected }) => {
+      const warn = vi.spyOn(hostSpecValidationLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        const lookup = listFails ? lookupRejecting() : lookupReturning(true)
+        await expect(cappingWarnings(spec(stored), spec(incoming), lookup)).resolves.toEqual([
+          expected,
+        ])
+        expect(lookup).toHaveBeenCalledTimes(1)
+        expect(lookup).toHaveBeenCalledWith(HOST)
+      } finally {
+        warn.mockRestore()
+      }
+    }
+  )
+
+  it('warns in the order ceiling, policy, Telegram, Slack, Teams, with one channel list read', async () => {
+    const lookup = lookupReturning(true)
+    await expect(
+      cappingWarnings(
+        spec({ modeCeiling: 'allow_all' }),
+        // Its key order is not the warning order.
+        spec({
+          modeCeiling: 'auto',
+          defaultPolicy: 'cli_only',
+          channels: {
+            teams: { allowModeChange: false },
+            slack: { allowModeChange: false },
+            telegram: { allowModeChange: false },
+          },
+        }),
+        lookup
+      )
+    ).resolves.toEqual([
+      CEILING_WARNING,
+      POLICY_WARNING,
+      switchWarning('telegram', 'Telegram'),
+      switchWarning('slack', 'Slack'),
+      switchWarning('teams', 'Teams'),
+    ])
+    expect(lookup).toHaveBeenCalledTimes(1)
+  })
+
+  it('no active channel, no warning', async () => {
     const candidates: unknown[] = [
       { modeCeiling: 'manual' },
       { defaultPolicy: 'cli_only' },
@@ -381,62 +506,64 @@ describe('hostApprovalLockIssue', () => {
     ]
     for (const incoming of candidates) {
       const lookup = lookupReturning(false)
-      await expect(lockIssue(spec(undefined), spec(incoming), lookup)).resolves.toEqual(ACCEPTED)
-      // The candidate was evaluated: the lookup ran and answered false.
+      await expect(cappingWarnings(spec(undefined), spec(incoming), lookup)).resolves.toEqual([])
+      // The change was checked: the lookup ran and answered false.
       expect(lookup).toHaveBeenCalledTimes(1)
       expect(lookup).toHaveBeenCalledWith(HOST)
     }
 
     const raised = lookupReturning(false)
     await expect(
-      lockIssue(
+      cappingWarnings(
         spec({ defaultPolicy: 'designated_approvers' }),
         spec({ defaultPolicy: 'cli_only' }),
         raised
       )
-    ).resolves.toEqual(ACCEPTED)
+    ).resolves.toEqual([])
     expect(raised).toHaveBeenCalledTimes(1)
+  })
+
+  it('a Host that already stores the capping values saves with no warning and reads no list', async () => {
+    const capped = {
+      modeCeiling: 'manual',
+      defaultPolicy: 'cli_only',
+      channels: { telegram: { allowModeChange: false } },
+    }
+    const resaved = lookupReturning(true)
+    await expect(cappingWarnings(spec(capped), spec(capped), resaved)).resolves.toEqual([])
+    expect(resaved).not.toHaveBeenCalled()
+
+    // Partner: on that stored spec, turning Slack's switch off is checked.
+    const slackOff = lookupReturning(true)
+    await expect(
+      cappingWarnings(
+        spec(capped),
+        spec({
+          ...capped,
+          channels: { ...capped.channels, slack: { allowModeChange: false } },
+        }),
+        slackOff
+      )
+    ).resolves.toEqual([switchWarning('slack', 'Slack')])
+    expect(slackOff).toHaveBeenCalledTimes(1)
   })
 
   it('create uses the unset baseline', async () => {
     const lookup = lookupReturning(true)
-    const warnings: HostWriteWarning[] = []
     await expect(
-      hostApprovalLockIssue({
+      hostApprovalCappingWarnings({
         incoming: spec({ modeCeiling: 'auto' }),
         stored: undefined,
         hostName: HOST,
         hasActiveFixedModeChannel: lookup,
-        warnings,
       })
-    ).resolves.toBeNull()
-    expect(warnings).toEqual([CEILING_WARNING])
+    ).resolves.toEqual([CEILING_WARNING])
     expect(lookup).toHaveBeenCalledTimes(1)
     expect(lookup).toHaveBeenCalledWith(HOST)
-    // The other two items are still refused on create.
+    // The policy is checked on create too.
     await expect(
-      lockIssue(undefined, spec({ modeCeiling: 'auto', defaultPolicy: 'cli_only' }), lookup)
-    ).resolves.toEqual(refused(POLICY_ERROR))
-  })
-
-  it('the warning goes into the sink the caller passes, beside what it holds', async () => {
-    const stale = {
-      code: 'stale_model_assigned' as const,
-      provider: 'claude',
-      model: 'claude-sonnet-4-5',
-      field: 'spec.model.name',
-    }
-    const warnings: HostWriteWarning[] = [stale]
-    await expect(
-      hostApprovalLockIssue({
-        incoming: spec({ modeCeiling: 'manual' }),
-        stored: spec({ modeCeiling: 'auto' }),
-        hostName: HOST,
-        hasActiveFixedModeChannel: lookupReturning(true),
-        warnings,
-      })
-    ).resolves.toBeNull()
-    expect(warnings).toEqual([stale, CEILING_WARNING])
+      cappingWarnings(undefined, spec({ modeCeiling: 'auto', defaultPolicy: 'cli_only' }), lookup)
+    ).resolves.toEqual([CEILING_WARNING, POLICY_WARNING])
   })
 
   it('no candidate, no channel list', async () => {
@@ -458,23 +585,18 @@ describe('hostApprovalLockIssue', () => {
       },
     ]
     for (const approval of unchanged) {
-      await expect(lockIssue(spec(approval), spec(approval), lookup)).resolves.toEqual(ACCEPTED)
+      await expect(cappingWarnings(spec(approval), spec(approval), lookup)).resolves.toEqual([])
     }
     expect(lookup).toHaveBeenCalledTimes(0)
 
-    // Witness: the same spy counts a call as soon as the write has a candidate.
+    // Witness: the same spy counts a call as soon as the write has a checked change.
     await expect(
-      lockIssue(spec({ modeCeiling: 'auto' }), spec({ modeCeiling: 'manual' }), lookup)
-    ).resolves.toEqual(WARNED)
+      cappingWarnings(spec({ modeCeiling: 'auto' }), spec({ modeCeiling: 'manual' }), lookup)
+    ).resolves.toEqual([CEILING_WARNING])
     expect(lookup).toHaveBeenCalledTimes(1)
   })
 
   describe('a failed channel list', () => {
-    const listFailed = () =>
-      vi.fn(async (_hostName: string): Promise<boolean> => {
-        throw new Error('communicationchannels list failed')
-      })
-
     it('accepts a write that only lowers the ceiling, logs the failure and warns that the channels were not checked', async () => {
       const warn = vi.spyOn(hostSpecValidationLogger, 'warn').mockImplementation(() => undefined)
       try {
@@ -484,11 +606,10 @@ describe('hostApprovalLockIssue', () => {
           [spec({ modeCeiling: 'auto', tools: {} }), spec({ modeCeiling: 'manual', tools: {} })],
         ] as const) {
           warn.mockClear()
-          const lookup = listFailed()
-          await expect(lockIssue(stored, incoming, lookup)).resolves.toEqual({
-            issue: null,
-            warnings: [CHANNELS_UNCHECKED_WARNING],
-          })
+          const lookup = lookupRejecting()
+          await expect(cappingWarnings(stored, incoming, lookup)).resolves.toEqual([
+            CHANNELS_UNCHECKED_WARNING,
+          ])
           expect(lookup).toHaveBeenCalledTimes(1)
           expect(lookup).toHaveBeenCalledWith(HOST)
           expect(warn).toHaveBeenCalledTimes(1)
@@ -506,28 +627,67 @@ describe('hostApprovalLockIssue', () => {
       }
     })
 
-    it('still stops a write with a refusal candidate, with or without a lower ceiling', async () => {
-      const candidates: unknown[] = [
-        { defaultPolicy: 'cli_only' },
-        { channels: { slack: { allowModeChange: false } } },
-        { modeCeiling: 'manual', defaultPolicy: 'designated_approvers' },
-        { modeCeiling: 'manual', channels: { teams: { allowModeChange: false } } },
-      ]
-      for (const incoming of candidates) {
-        const lookup = listFailed()
-        const warnings: HostWriteWarning[] = []
+    it("U11 a failed channel list answers approval_channels_unchecked for every checked change, with that change's field, and logs the failure", async () => {
+      const warn = vi.spyOn(hostSpecValidationLogger, 'warn').mockImplementation(() => undefined)
+      try {
+        const lookup = lookupRejecting()
         await expect(
-          hostApprovalLockIssue({
-            incoming: spec(incoming),
-            stored: spec(undefined),
-            hostName: HOST,
-            hasActiveFixedModeChannel: lookup,
-            warnings,
-          })
-        ).rejects.toThrow('communicationchannels list failed')
-        // The candidate was evaluated: the lookup ran and threw.
+          cappingWarnings(
+            spec({ modeCeiling: 'allow_all' }),
+            spec({
+              modeCeiling: 'auto',
+              defaultPolicy: 'cli_only',
+              channels: {
+                teams: { allowModeChange: false },
+                slack: { allowModeChange: false },
+                telegram: { allowModeChange: false },
+              },
+            }),
+            lookup
+          )
+        ).resolves.toEqual([
+          CHANNELS_UNCHECKED_WARNING,
+          UNCHECKED_POLICY,
+          uncheckedSwitch('telegram', 'Telegram'),
+          uncheckedSwitch('slack', 'Slack'),
+          uncheckedSwitch('teams', 'Teams'),
+        ])
         expect(lookup).toHaveBeenCalledTimes(1)
-        expect(warnings).toEqual([])
+        expect(warn).toHaveBeenCalledTimes(1)
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: 'host_approval_channel_lookup_failed',
+            hostName: HOST,
+          }),
+          expect.any(String)
+        )
+
+        // A policy or switch change, with or without a lower ceiling, answers
+        // the unchecked warning of each change.
+        const candidates: Array<[unknown, unknown[]]> = [
+          [{ defaultPolicy: 'cli_only' }, [UNCHECKED_POLICY]],
+          [
+            { channels: { slack: { allowModeChange: false } } },
+            [uncheckedSwitch('slack', 'Slack')],
+          ],
+          [
+            { modeCeiling: 'manual', defaultPolicy: 'designated_approvers' },
+            [CHANNELS_UNCHECKED_WARNING, UNCHECKED_POLICY],
+          ],
+          [
+            { modeCeiling: 'manual', channels: { teams: { allowModeChange: false } } },
+            [CHANNELS_UNCHECKED_WARNING, uncheckedSwitch('teams', 'Teams')],
+          ],
+        ]
+        for (const [incoming, expected] of candidates) {
+          const candidateLookup = lookupRejecting()
+          await expect(
+            cappingWarnings(spec(undefined), spec(incoming), candidateLookup)
+          ).resolves.toEqual(expected)
+          expect(candidateLookup).toHaveBeenCalledTimes(1)
+        }
+      } finally {
+        warn.mockRestore()
       }
     })
   })
@@ -568,7 +728,7 @@ describe('hasActiveFixedModeChannel', () => {
     expect(channelSpec.properties.email?.items?.required).toEqual(['channelId', 'emails'])
   })
 
-  it('no active Telegram, Slack or Teams channel, no refusal', async () => {
+  it('answers false with no active Telegram, Slack or Teams channel', async () => {
     const gateway = new MockGateway(channelsNamespace)
     const active = () => hasActiveFixedModeChannel(gateway, channelsNamespace, HOST)
 

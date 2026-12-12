@@ -60,6 +60,9 @@ type RequestStage =
   | 'mcp_host'
   | 'background_message'
 const rateLimitBuckets = new Map<string, { windowStartedAt: number; count: number }>()
+// Expired buckets are removed at most once per window (rateLimitAllowed): the key
+// holds a target id or peer the sender chooses, so the map must not keep them.
+let rateLimitSweepAt = 0
 // In-memory dedupe is a best-effort retry guard only. A rolling restart can
 // allow a Slack retry through again; downstream approval handling must remain
 // idempotent and authorization-backed.
@@ -196,6 +199,12 @@ function rateLimitAllowed(
   targetId: string | null
 ): boolean {
   const now = Date.now()
+  if (now >= rateLimitSweepAt) {
+    for (const [bucketKey, bucket] of rateLimitBuckets) {
+      if (now - bucket.windowStartedAt >= cfg.rateLimitWindowMs) rateLimitBuckets.delete(bucketKey)
+    }
+    rateLimitSweepAt = now + cfg.rateLimitWindowMs
+  }
   const key =
     (medium === 'slack' || medium === 'teams') && targetId
       ? `${medium}:${targetId}`
