@@ -227,7 +227,7 @@ function strictRejection(name: string, err: unknown): HostSchemaFieldsRejectedEr
       'Host write refused under strict field validation; the refusal names no field'
     )
   }
-  return new HostSchemaFieldsRejectedError(paths)
+  return new HostSchemaFieldsRejectedError(paths, err)
 }
 
 /**

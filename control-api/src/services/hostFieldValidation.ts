@@ -18,14 +18,19 @@ import { extractK8sStatus } from './resourceServiceHelpers.js'
 export const STRICT_FIELD_VALIDATION = 'Strict' as const
 export const APPROVAL_FIELD_UNSUPPORTED = 'approval_field_unsupported' as const
 
-/** A Host write sent with strict field validation that the apiserver refused; `paths` are the fields it named. */
+/**
+ * A Host write sent with strict field validation that the apiserver refused;
+ * `paths` are the fields it named and `cause` is the apiserver's own error, so
+ * a log or a debugger reaches its status, reason and body.
+ */
 export class HostSchemaFieldsRejectedError extends Error {
   readonly paths: string[]
-  constructor(paths: string[]) {
+  constructor(paths: string[], cause: unknown) {
     super(
       paths.length > 0
         ? `the cluster's Host schema does not declare ${paths.join(', ')}`
-        : "the cluster's Host schema refused the write and named no field"
+        : "the cluster's Host schema refused the write and named no field",
+      { cause }
     )
     this.name = 'HostSchemaFieldsRejectedError'
     this.paths = paths
@@ -36,6 +41,8 @@ const UNKNOWN_FIELD = /unknown field "([^"]+)"/g
 
 /** The `message` and `reason` of the v1 Status an apiserver refusal carries, from a string or an object body. */
 function refusalStatus(err: unknown): { message?: unknown; reason?: unknown } {
+  // A caller can hand over whatever it caught, null and undefined included.
+  if (err === null || err === undefined) return {}
   const body = (err as { body?: unknown }).body
   if (body && typeof body === 'object') return body as { message?: unknown; reason?: unknown }
   if (typeof body === 'string') {

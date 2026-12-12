@@ -11,8 +11,10 @@ import { describe, expect, it } from 'vitest'
 import { ApiException } from '@kubernetes/client-node'
 import { readFileSync } from 'node:fs'
 import {
+  HostSchemaFieldsRejectedError,
   hostSchemaFieldsRejectedBody,
   strictRejectionPaths,
+  strictRejectionReason,
 } from '../src/services/hostFieldValidation.js'
 
 type CapturedRejection = { case: string; named: string[]; code: number; body: string }
@@ -94,5 +96,40 @@ describe('hostSchemaFieldsRejectedBody', () => {
     expect(hostSchemaFieldsRejectedBody([])).toEqual({
       errors: [{ field: 'spec', message: "spec is not in this cluster's Host schema" }],
     })
+  })
+})
+
+describe('HostSchemaFieldsRejectedError', () => {
+  it('keeps the apiserver error it was built from as its cause, and the paths', () => {
+    const apiserverError = thrownAsTheClientDoes(
+      400,
+      statusBody(
+        400,
+        'BadRequest',
+        'strict decoding error: unknown field "spec.approval.modeCeiling"'
+      )
+    )
+
+    const error = new HostSchemaFieldsRejectedError(['spec.approval.modeCeiling'], apiserverError)
+
+    expect(error.cause).toBe(apiserverError)
+    expect(error.paths).toEqual(['spec.approval.modeCeiling'])
+    expect(error.name).toBe('HostSchemaFieldsRejectedError')
+  })
+})
+
+describe('reading a refusal that is no object', () => {
+  it('strictRejectionReason answers undefined, not a TypeError, for null and undefined', () => {
+    // The positive partner: a refusal that carries a reason is read.
+    expect(
+      strictRejectionReason(thrownAsTheClientDoes(400, statusBody(400, 'BadRequest', 'bad')))
+    ).toBe('BadRequest')
+    expect(strictRejectionReason(null)).toBeUndefined()
+    expect(strictRejectionReason(undefined)).toBeUndefined()
+  })
+
+  it('strictRejectionPaths answers undefined for null and undefined', () => {
+    expect(strictRejectionPaths(null)).toBeUndefined()
+    expect(strictRejectionPaths(undefined)).toBeUndefined()
   })
 })
