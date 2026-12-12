@@ -1822,6 +1822,13 @@ function statusChannelWithoutSecretRef(): ChannelResource {
   return resource
 }
 
+/** The channel naming another Secret: the only case that gets ReaderAccessNotGranted. */
+function statusChannelWithForeignSecretRef(): ChannelResource {
+  const resource = statusChannelResource()
+  resource.spec.credentialsSecretRef = { name: 'shared-bot-credentials' }
+  return resource
+}
+
 /** The status write on a channel that has no status object yet. */
 function withFirstStatusWrite(
   resource: ChannelResource,
@@ -1918,7 +1925,7 @@ describe('EditCommunicationChannelPage credentials badge', () => {
     },
     {
       state: 'ReaderAccessNotGranted',
-      resource: statusChannelResource(),
+      resource: statusChannelWithForeignSecretRef(),
       condition: READER_ACCESS_NOT_GRANTED,
       label: 'Reader access failed',
       tone: 'error',

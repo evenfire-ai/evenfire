@@ -604,6 +604,13 @@ function channelWithoutSecretRef(name: string): ChannelResource {
   return resource
 }
 
+/** A channel that names another Secret: the only one that gets ReaderAccessNotGranted. */
+function channelWithForeignSecretRef(name: string): ChannelResource {
+  const resource = channelResource(name)
+  resource.spec.credentialsSecretRef = { name: 'shared-bot-credentials' }
+  return resource
+}
+
 /** The first status write on a channel that has no status object yet. */
 function withFirstStatusWrite(
   resource: ChannelResource,
@@ -641,7 +648,7 @@ const CREDENTIAL_STATES = [
     tone: 'error',
   },
   {
-    resource: channelResource('access-denied'),
+    resource: channelWithForeignSecretRef('access-denied'),
     condition: secretResolved(
       'False',
       'ReaderAccessNotGranted',
