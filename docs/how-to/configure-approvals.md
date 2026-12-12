@@ -112,7 +112,7 @@ Example policy JSON:
 }
 ```
 
-In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api refuses that edit if it brings `cli_only` or `designated_approvers`, or sets `allowModeChange: false` for one of those channels, and accepts a lower ceiling with a warning (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
+In dev mode (`CLERUM_DEV_MODE`), which has no Host watch, `modeCeiling` and `allowModeChange` are read from this JSON. Outside dev mode those keys in `CLERUM_APPROVAL_CONFIG` are ignored. A Host whose policy comes only from the ConfigMap has no ceiling and default channel switches, so Telegram, Slack and Teams sessions read the ceiling as `allow_all` and run at `allow_all`, until a ceiling or a switch is set on the Host CR; the ConfigMap's `defaultPolicy` still caps messaging sessions whose owner it does not allow. mcp-host uses `spec.approval` or `CLERUM_APPROVAL_CONFIG` as one whole object and never merges the two, so adding `spec.approval` replaces the ConfigMap policy: a `defaultPolicy`, channel block or `tools` override left only in the ConfigMap stops applying. Copy `defaultPolicy`, `channels` (with each channel's `approvers` and `allowModeChange`) and `tools` into the CR in the same edit that sets the ceiling. A channel switch not on the CR keeps its default, so Telegram, Slack and Teams sessions keep running at `allow_all` unless `allowModeChange: false` is on the CR. While a Telegram, Slack or Teams channel of the Host is active, control-api accepts that edit and answers with a warning for each change that caps those sessions: a lower ceiling, `cli_only` or `designated_approvers`, or `allowModeChange: false` for one of those channels (see [Kill switch](#kill-switch)). See [Host CRD](../crds/host.md#approval-mode-ceiling).
 
 `defaultPolicy` values (Host CRD / runtime):
 
@@ -339,52 +339,65 @@ arrives, even for a session that makes no tool call before the change is
 undone. A card answered after the change resolves under the lower
 mode.
 
-How to make the edit depends on whether the Host has an active Telegram, Slack
-or Teams channel (defined below):
-
-- No active channel: make any of these edits through control-api or by
-  writing the Host CR directly.
-- An active channel: lowering `modeCeiling` works through control-api too,
-  and its answer carries a warning (below). control-api answers 422 to a more
-  restricting `defaultPolicy` and to `allowModeChange: false` for Telegram,
-  Slack or Teams. For those two edits, write the Host CR directly
-  (`kubectl edit` or `kubectl apply`); the change applies at each session's
-  next tool call. Removing an owner from a channel's `approvers` is not
-  refused and works through control-api too.
+Make any of these edits through control-api or by writing the Host CR
+directly (`kubectl edit` or `kubectl apply`). While the Host has an active
+Telegram, Slack or Teams channel (defined below), control-api stores a lower
+`modeCeiling`, a more restricting `defaultPolicy` and `allowModeChange: false`
+for Telegram, Slack or Teams, and its answer carries a warning for each
+(below). Removing an owner from a channel's `approvers` carries no warning.
 
 While a Telegram, Slack or Teams channel of the Host is active (a
 CommunicationChannel whose `spec.hostRef` names the Host and whose `telegram`,
-`slack` or `teams` list is not empty), control-api answers 422 to a Host
-create or update that moves `defaultPolicy` to a more restricting value (from
-unset or `channel_users` to `designated_approvers` or `cli_only`, or from
-`designated_approvers` to `cli_only`), or sets `allowModeChange: false` for
-Telegram, Slack or Teams. Each refused field gets its own message, for example
-`spec.approval.defaultPolicy cannot restrict approvers while a Telegram, Slack or Teams channel is active for this Host`.
-A create or update that lowers `modeCeiling` is accepted. Unless another
-field is refused, its answer's `warnings` list carries one entry with `code`
-`approval_ceiling_lowered`, `field` `spec.approval.modeCeiling` and the
-message
-`spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again`.
+`slack` or `teams` list is not empty), control-api accepts a Host create or
+update that caps those sessions. Its answer's `warnings` list carries one
+entry for each change it checks, each with a `code`, a `field` and a
+`message`, in this order:
+
+- A lower `modeCeiling`: `code` `approval_ceiling_lowered`, `field`
+  `spec.approval.modeCeiling`, message
+  `spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again`.
+- `defaultPolicy` moved to a more restricting value (from unset or
+  `channel_users` to `designated_approvers` or `cli_only`, or from
+  `designated_approvers` to `cli_only`): `code` `approval_policy_restricted`,
+  `field` `spec.approval.defaultPolicy`, message
+  `spec.approval.defaultPolicy limits who runs above Manual while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of owners it does not allow will get approval cards again`.
+- `allowModeChange: false` set for Telegram, Slack or Teams, one entry per
+  channel in the order Telegram, Slack, Teams: `code`
+  `approval_channel_capped`, `field`
+  `spec.approval.channels.<type>.allowModeChange`, message
+  `spec.approval.channels.<type>.allowModeChange is false while a Telegram, Slack or Teams channel is active for this Host: the <Type> sessions of this Host will get approval cards again`.
+  `<type>` is `telegram`, `slack` or `teams`, and `<Type>` is `Telegram`,
+  `Slack` or `Teams`.
+
 If control-api cannot list the CommunicationChannels, it cannot tell whether
-such a channel is active. It logs the failure and still accepts a create or
-update that lowers `modeCeiling` and makes none of the refused changes, so
-the kill switch keeps working; that answer's `warnings` entry has `code`
-`approval_channels_unchecked` instead, the same `field`, and the message
-`spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again`.
-A create or update with one of the refused changes fails while the list
-fails, and nothing is written. It answers an error, usually 500; an
-apiserver 4xx such as 403 or 429 is passed through.
-Either warning comes only in the answer to the write that lowered the ceiling.
-If **Set to Manual now** gets no answer
-to its write and then finds Manual on a later read, it shows no warning,
-though those sessions get cards again all the same. Either warning judges the
-request, not what was stored: on a Host CRD that prunes `modeCeiling`
-(v0.12.1), the answer carries it although no ceiling was stored.
+such a channel is active. It logs the failure and still accepts the write, so
+the kill switch keeps working. Each checked change then gets an entry with
+`code` `approval_channels_unchecked` in place of its own, with that change's
+`field` and this message:
+
+- Ceiling:
+  `spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again`.
+- Policy:
+  `spec.approval.defaultPolicy limits who runs above Manual, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, the sessions of owners it does not allow will get approval cards again`.
+- Channel:
+  `spec.approval.channels.<type>.allowModeChange is false, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its <Type> sessions will get approval cards again`.
+
+An answer carries the active-channel entries or the
+`approval_channels_unchecked` ones, never both. A write that makes none of
+the checked changes does not list the CommunicationChannels.
+
+A warning comes only in the answer to the write that made the change. If
+**Set to Manual now** or a per-tool save gets no answer to its write and then
+finds the change on a later read, it shows no warning, though those sessions
+get cards again all the same. A warning judges the request, not what was
+stored: on a Host CRD that prunes `modeCeiling` (v0.12.1), the answer carries
+it although no ceiling was stored.
 The check compares the incoming Host CR with the stored one, not the
 effective policy: an absent stored ceiling ranks `allow_all`, so adding
-`manual` or `auto` warns, and copying a `cli_only` or `designated_approvers`
-policy from the ConfigMap into the CR is refused. A Host that already stores
-such a value saves unchanged, with no warning. The check does not cover:
+`manual` or `auto` warns, and so does copying a `cli_only` or
+`designated_approvers` policy from the ConfigMap into the CR. A Host that
+already stores such a value saves unchanged, with no warning. No warning comes
+for:
 
 - a direct `kubectl edit` or `kubectl apply` of the Host CR, which the API
   server accepts;
@@ -408,7 +421,7 @@ such a value saves unchanged, with no warning. The check does not cover:
 
 In each of these cases the Telegram, Slack and Teams sessions run at the
 lower mode and show its cards. A channel entry that channel-reader does not
-serve still counts as active, so the check refuses or warns for it too.
+serve still counts as active, so the check warns for it too.
 
 Check the spelling of `allowModeChange` and the channel names. The CRD drops
 an unknown key under `spec.approval.channels` instead of storing it. `kubectl
