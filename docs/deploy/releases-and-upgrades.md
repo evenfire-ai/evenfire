@@ -695,8 +695,9 @@ kubectl --context "$KCTX" get communicationchannels.clerum.io --all-namespaces -
 ```
 
 Until you repair a refused channel, a cron result for one of its conversations
-goes out through the Host's first adapter of the same medium, when the Host has
-one. Another channel's bot can then post it, or fail to post it and hold back
+goes out through the adapter of another channel of the Host that lists the same
+conversation. When none does, it goes out through the Host's first adapter of
+the same medium, when the Host has one. Another channel's bot can then post it, or fail to post it and hold back
 the results after it.
 
 To repair one, see
@@ -725,8 +726,8 @@ the updated CommunicationChannel CRD in that cluster before the new HCC image
 reaches the tenant.
 
 If the image rolls first, every reader ServiceAccount, Role and RoleBinding call
-answers 403 until the Role is applied: reader reconciles fail (Host status
-`channel-reader: <error>`, controller error `channel_reader_reconcile_failed`),
+answers 403 until the Role is applied: reader reconciles fail (error in the HCC
+log, controller error `channel_reader_reconcile_failed`),
 no reader Deployment is created, scaled or rolled, credential rotations are
 logged and not rolled out, Host deletes and orphan sweeps fail on the reader
 RBAC 403 after their other deletes ran, and a missing Host Secret is reported as

@@ -1872,7 +1872,9 @@ export class ChannelReader {
   /**
    * The 503 for a handoff whose channel has no adapter of its own. Each one is a
    * provider event the user gets no answer to, so each one is logged, by
-   * provider event and channel only: no content, sender or token.
+   * provider event and channel only, never the message. The event id of a button
+   * press is Slack's trigger id, or its action timestamp. For a payload with
+   * neither, the approval reader builds it from the sender and the button value.
    */
   private refuseHandoffWithoutAdapter(
     channelType: 'slack' | 'teams',

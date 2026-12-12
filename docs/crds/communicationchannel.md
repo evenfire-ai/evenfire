@@ -90,7 +90,8 @@ repair, because it sends the stored reference back.
 A channel with a dot in its name cannot be repaired: the CRD accepts no dot in
 `spec.credentialsSecretRef.name`, so step 2 is refused. Delete that channel with
 `kubectl`, which leaves the Secret it names in place, and create it again under a
-name without a dot.
+name without a dot. The Slack and Teams webhook URLs contain the channel name, so
+copy the new URL into the provider's settings.
 
 ### Telegram
 
@@ -214,7 +215,7 @@ the channel's credentials Secret. Control UI shows it as the Credentials badge.
 | `True` | `NoSecretRef` | The channel names no Secret, so the reader needs none. |
 | `False` | `SecretNotFound` | The channel names its own Secret, and that Secret does not exist. |
 | `False` | `ReaderAccessNotGranted` | The channel names another Secret (see [Credentials Secret name](#credentials-secret-name)). |
-| `Unknown` | `ReaderNotReconciled` | The channel moved to another Host or now names its own Secret, and HCC could not set up the reader of its Host. Look at the Host's status for the error. |
+| `Unknown` | `ReaderNotReconciled` | The channel moved to another Host or now names its own Secret, and HCC could not set up the reader of its Host. The HCC log has the error; the Host resource does not show it. |
 
 The stored condition stays as it is while HCC has not synced its list of
 CommunicationChannels, and when a Host reconcile ends before the channel-reader

@@ -404,7 +404,7 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
 
     If HCC rolls out before step 2, every reader ServiceAccount, Role and
     RoleBinding call in the channels namespace answers 403 until the Role is
-    applied. The Host status shows `channel-reader: <error>` and HCC records
+    applied. The HCC log has the error and HCC records
     `channel_reader_reconcile_failed`; no new reader Deployment is created,
     none is scaled or rolled, and a credential rotation is logged but not
     rolled out. Host deletes and the orphan sweep fail on the same 403 after
