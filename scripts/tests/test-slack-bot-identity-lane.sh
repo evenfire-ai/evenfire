@@ -11,8 +11,9 @@
 #   - the log wait, the read after its settle sleep and the verdict's exit
 #     code (S43, S44), with the stub's mode C: it replays results and
 #     channel-reader logs that the lane's own producers build once per run;
-#   - the email link (S46) and the control-postgres preconditions (S47): the
-#     stub answers the lane's psql reads and its cleanup delete.
+#   - the email link and the access of the lane channels (S46) and the
+#     control-postgres preconditions (S47): the stub answers the lane's psql
+#     reads, the fixture user's id included, and its cleanup delete.
 # Also checks the stateful stub's own answers to a create over an existing
 # object and to a read of a missing channel, against kubectl's text, and
 # checks the Makefile target and the image the fake provider reuses.
@@ -95,7 +96,8 @@ if want_case S43 || want_case S44 || want_case S46; then
   const fixture = JSON.parse(fs.readFileSync(path.join(laneDir, "envelopes.json"), "utf8"))
   const { buildLaneObjects } = require(path.join(laneDir, "lane-objects.cjs"))
   const server = require(path.join(laneDir, "server.cjs"))
-  const list = buildLaneObjects(fixture, { namespace: "channels", hostRef: "chatllm", readerOrigin })
+  const accessUserId = "00000000-0000-4000-8000-000000000001"
+  const list = buildLaneObjects(fixture, { namespace: "channels", hostRef: "chatllm", readerOrigin, accessUserId })
   const secret = list.items.find(item => item.kind === "Secret" && item.metadata.name === "fake-slack-provider-apps")
   const apps = server.validateAppsConfig(JSON.parse(secret.stringData["apps.json"]))
   const answers = { handoff: { ok: true }, ignored: { ok: true, ignored: true } }
@@ -329,8 +331,8 @@ done
 # ---------------------------------------------------------------------------
 # Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
 # settle wait's bound (S41), the log wait and the verdict (S43, S44), a
-# failed setup step (S45), the email link (S46) and the control-postgres
-# preconditions (S47).
+# failed setup step (S45), the email link and the lane channels' access (S46)
+# and the control-postgres preconditions, the fixture user's id included (S47).
 # ---------------------------------------------------------------------------
 ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
 L_ROOT_READ="-n control-plane get deployment control-api -o jsonpath={.spec.template.spec.containers[?(@.name==\"control-api\")].env[?(@.name==\"$ROOT_ENV\")].value}"
@@ -355,6 +357,7 @@ EMPTY_STATE='{"env":"","objects":{},"revision":"rev-before","counters":{}}'
 L_PSQL='-n control-plane exec deployment/control-postgres -- psql -U postgres -d profiles -tA -v ON_ERROR_STOP=1 -c '
 L_DB_LANE_ROWS="${L_PSQL}SELECT (SELECT count(*) FROM external_channel_identities WHERE provider_scope_id = 'T00000001'), (SELECT count(*) FROM external_channel_unmatched_senders WHERE provider_scope_id = 'T00000001')"
 L_DB_USERS="${L_PSQL}SELECT count(*) FROM users WHERE lower(email) = lower('admin@evenfire.local') AND lifecycle_state = 'active'"
+L_DB_USER_ID="${L_PSQL}SELECT id FROM users WHERE lower(email) = lower('admin@evenfire.local') AND lifecycle_state = 'active'"
 L_DB_LINK="${L_PSQL}SELECT i.origin FROM external_channel_identities i JOIN users u ON u.id = i.user_id WHERE i.medium = 'slack' AND i.provider_scope_id = 'T00000001' AND i.provider_account_id = 'U00000001' AND i.disabled_at IS NULL AND lower(u.email) = lower('admin@evenfire.local')"
 L_DB_CLEANUP="${L_PSQL}DELETE FROM external_channel_identities WHERE provider_scope_id = 'T00000001'; DELETE FROM external_channel_unmatched_senders WHERE provider_scope_id = 'T00000001'; DELETE FROM workflow_approval_medium_accounts WHERE medium = 'slack' AND provider_workspace_id = 'T00000001' AND projected"
 # The lane's bound of the email-link read, written here on purpose so that a
@@ -475,6 +478,18 @@ email_link_is() {
   local file
   file="$(find "$CASE/evidence" -mindepth 2 -maxdepth 2 -name email-link.txt)"
   [ -n "$file" ] && [ "$(cat "$file")" = "$1" ]
+}
+# lane_channels_access_is <user id>: the lane made one create, and in it the
+# access of each lane CommunicationChannel names that user and nobody else.
+lane_channels_access_is() {
+  node -e '
+const lines = require("fs").readFileSync(process.argv[1], "utf8").split("\n").filter(Boolean)
+if (lines.length !== 1) process.exit(1)
+const channels = JSON.parse(lines[0]).items.filter(item => item.kind === "CommunicationChannel")
+const names = channels.map(item => item.metadata.name).sort().join(" ")
+const want = JSON.stringify({ users: [process.argv[2]] })
+process.exit(names === "lane-slack-a lane-slack-b" && channels.every(item => JSON.stringify(item.spec.access) === want) ? 0 : 1)
+' "$CASE/stub/create-input.json" "$1"
 }
 # window_span_at_least <seconds>: the last window read started at least that
 # many seconds after the first (the stub's windowReadAt start times).
@@ -1003,6 +1018,7 @@ for shell in $shells; do
 
   # S46: mode C, every scenario green. S46a: the email-link read finds origin
   # email; the lane exits 0 and cleanup deletes the fixture team's rows once.
+  # The created lane channels give access to the user whose id the lane read.
   # S46b: the account is linked by code; the read runs to its bound and the
   # lane exits 1, though every scenario is green.
   if want_case S46; then
@@ -1017,6 +1033,9 @@ for shell in $shells; do
     check 'S46a witness: the email-link read ran once' count_is 1 "$CALLS" "done $L_DB_LINK"
     check 'S46a witness: the preconditions read the lane rows' count_is 1 "$CALLS" "done $L_DB_LANE_ROWS"
     check 'S46a witness: the preconditions read the fixture users' count_is 1 "$CALLS" "done $L_DB_USERS"
+    check "S46a witness: the preconditions read the fixture user's id" count_is 1 "$CALLS" "done $L_DB_USER_ID"
+    check 'S46a each lane channel gives access to the fixture user' \
+      lane_channels_access_is 00000000-0000-4000-8000-000000000001
     check 'S46a cleanup deleted the team rows once' count_is 1 "$CALLS" "done $L_DB_CLEANUP"
     check 'S46a the stub ran the delete once' db_cleanups_is 1
     check 'S46a RESTORED' restored yes
@@ -1044,7 +1063,8 @@ for shell in $shells; do
 
   # S47: control-postgres preconditions refuse the run before any change. Rows of
   # the fixture's team are leftovers, named with their delete command and never
-  # deleted; a fixture email held by no active user or by two refuses too.
+  # deleted; a fixture email held by no active user or by two refuses too, and so
+  # does an answer to the id read that is not an id.
   if want_case S47; then
     stub_case "$shell" S47a A \
       '{"env":"","objects":{},"revision":"rev-before","counters":{},"db":{"laneIdentities":1,"laneUnmatched":2}}'
@@ -1078,6 +1098,20 @@ for shell in $shells; do
       check "S47 users $users: the stub modelled every call" no_unknown_calls
       case_end
     done
+
+    stub_case "$shell" S47-user-id A \
+      '{"env":"","objects":{},"revision":"rev-before","counters":{},"db":{"fixtureUserId":""}}'
+    check 'S47 user id: exit 2' exit_is 2
+    check 'S47 user id: one refusal' prefix_count_is 1 "$CASE/out.txt" 'FAIL: '
+    check 'S47 user id: die message' has "$CASE/out.txt" \
+      "FAIL: unexpected id of the fixture user from deployment/control-postgres: ''"
+    check 'S47 user id: no create, apply, set or delete' no_change_calls
+    check 'S47 user id: no cleanup delete' count_is 0 "$CALLS" "start $L_DB_CLEANUP"
+    check 'S47 user id: no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S47 user id: witness: the id read ran once' count_is 1 "$CALLS" "done $L_DB_USER_ID"
+    check 'S47 user id: witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S47 user id: the stub modelled every call' no_unknown_calls
+    case_end
   fi
 done
 

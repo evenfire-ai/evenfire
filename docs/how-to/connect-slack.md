@@ -386,15 +386,22 @@ rejected by the CRD's `anyOf`. See the
 
 ## Turn on email linking
 
-Every Slack channel requires the `users:read.email` bot scope. With it, a Slack
-sender whose Slack email equals the email of exactly one active Evenfire user is
-linked to that user the first time they write to the app, with no code. Members
-mode and channel access still decide whether the linked person may use the
-agent. Without the scope, the channel keeps the links it has and links nobody
-new: a message from a sender who is not linked gets no answer and no notice,
-and the channel's edit page shows an error that names the scope. control-api
-reads the scope from `auth.test`, and Slack's `users.info` returns no email
-without it.
+Every Slack channel requires the `users:read.email` bot scope. With it, a
+message links its Slack sender to an Evenfire user, with no code, when both of
+these hold:
+
+- the sender's Slack email equals the email of exactly one active Evenfire user;
+- that user can use the channel: they have the channel's agent, directly or
+  through a team, and the channel's access names them or one of their teams.
+
+When the matched user cannot use the channel, no link is written and the app
+answers with the notice about **Social channels > Slack**. Once that user gets
+access, the sender's next message writes the link.
+
+Without the scope, the channel keeps the links it has and links nobody new: a
+message from a sender who is not linked gets no answer and no notice, and the
+channel's edit page shows an error that names the scope. control-api reads the
+scope from `auth.test`, and Slack's `users.info` returns no email without it.
 
 Email linking replaces `verify` for new people. The code link
 ([Confirm your Slack identity](#confirm-your-slack-identity)) remains for a
