@@ -982,6 +982,34 @@ describe('Modes and channels save (spec §6.9)', () => {
         teams: { allowModeChange: false },
       })
     })
+
+    it('the card never writes enabled: false: a draft that lowers it sends no enabled key, and the stored check reports it', async () => {
+      // No card control lowers `enabled` (spec §6.2); a caller that passes
+      // such a draft gets it reported, not written.
+      const block = {
+        defaultPolicy: 'designated_approvers',
+        channels: { slack: { approvers: ['U1'], allowModeChange: true } },
+      }
+      const fake = createSectionFake(block)
+      const base = baseOf(fake)
+      const outcome = await saveSettings(
+        cardSave(
+          base,
+          draftFrom(base, d => {
+            d.channels.slack.enabled = false
+          })
+        )
+      )
+
+      expect(writes(fake), 'the PUT was sent').toHaveLength(1)
+      expect(sentApproval(writes(fake)[0]), 'what the PUT sent').toEqual(block)
+      expect(outcome).toEqual({
+        kind: 'not_stored',
+        fields: ['channels.slack.enabled'],
+        live: { 'channels.slack.enabled': true },
+      })
+      expect(storedApproval(fake)).toEqual(block)
+    })
   })
 
   describe('C1: retries and timers', () => {

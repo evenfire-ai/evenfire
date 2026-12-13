@@ -743,7 +743,9 @@ export function draftSettings(draft: SettingsDraft): CardSettings {
  * - Listed people compare as a set and are written as typed: a list the admin
  *   emptied is written as `approvers: []` (§6.2).
  * - `enabled` is removed only by "Unblock" (the draft's true over the base's
- *   false): an absent `enabled` reads as true.
+ *   false): an absent `enabled` reads as true. The card never writes
+ *   `enabled: false` and never adds `enabled` (§6.2); a draft that lowers it
+ *   is left for step 9 to report.
  */
 function writeChangedSettings(
   block: Record<string, unknown>,
@@ -767,7 +769,6 @@ function writeChangedSettings(
       set.approvers = [...draft.channels[type].approvers]
     }
     const unblock = to.enabled && !from.enabled
-    if (!to.enabled && from.enabled) set.enabled = false
     if (Object.keys(set).length === 0 && !unblock) continue
     // Defensive: the Host CRD types `channels` and each entry as objects, so
     // no apiserver write stores another value here.
