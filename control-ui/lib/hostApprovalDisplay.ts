@@ -151,8 +151,13 @@ function leafOf(block: Record<string, unknown> | undefined, key: string): Leaf {
     : { present: false }
 }
 
-/** `metadata.generation`, when the source carries a number there. */
-function generationOf(source: HostResource): number | undefined {
+/**
+ * `metadata.generation`, when the source carries a number there. Shared with
+ * the card save's raise guard (./hostApprovalSave step 6), which compares a
+ * fresh read's generation with the card's base generation, taken from
+ * `settingsSource` and so read here too.
+ */
+export function generationOf(source: HostResource): number | undefined {
   const generation = source.metadata?.generation
   return typeof generation === 'number' ? generation : undefined
 }

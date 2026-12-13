@@ -21,10 +21,14 @@
  * the per-tool and card saves, after 8 s in the switch. The switch's backoff
  * and its 20 s budget run on the same clock.
  *
- * `saveTools` and `saveSettings` keep no state between calls: their callers
- * own single-flight, the draft, the dialogs and every message on screen. The
- * switch is single-flight per Host for the whole page, so it keeps the
- * running switches here (step 1); its caller owns the report (step 7).
+ * `saveTools` and `saveSettings` keep no draft or outcome between calls:
+ * their callers own single-flight, the draft, the dialogs and every message
+ * on screen. The switch is single-flight per Host for the whole page, so it
+ * keeps the running switches here (step 1); its caller owns the report (step
+ * 7). Two page-wide counts per Host keep a card raise and the switch of the
+ * same browser tab from racing (spec §6.3 B1): the switch runs started, which
+ * the card save checks before each PUT (its step 7), and the card saves that
+ * raise and have a PUT in flight, which the switch reads.
  */
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import { type HostResource, REQUEST_TIMED_OUT_MESSAGE, apiSend, getHost } from './api'
@@ -49,6 +53,7 @@ import {
   looseningItems,
   looseningItemsConfirmed,
 } from './approvalLoosening'
+import { generationOf } from './hostApprovalDisplay'
 import { type ManifestSignal, manifestSignal } from './hostManifestSignal'
 import { isPlainObject, messageOf } from './unknownValue'
 
@@ -72,6 +77,16 @@ let approvalRandom: ApprovalRandom = Math.random
 const runningSwitches = new Map<string, Promise<OffSwitchOutcome>>()
 /** Told whenever a switch starts or ends, for any Host. */
 const settingManualListeners = new Set<() => void>()
+/** The switch runs started for each Host in this page (`switchRunsStarted`). */
+const switchRunCounts = new Map<string, number>()
+/**
+ * The card saves of each Host that raise something and have a PUT in flight
+ * (`raisingSavesInFlight`), one token each rather than a number: a save that
+ * settles after a test reset then removes nothing a later save counted.
+ */
+const raisingSaves = new Map<string, Set<symbol>>()
+/** Told once when a Host's raising saves drop to none (`waitForRaisingSaves`). */
+const raisingSavesSettledListeners = new Map<string, Set<() => void>>()
 
 /** The clock and random source the approval protocols run on. */
 export function getApprovalClock(): { clock: ApprovalClock; random: ApprovalRandom } {
@@ -86,15 +101,21 @@ export function __setApprovalClockForTests(clock: ApprovalClock, random: Approva
 
 /**
  * Test-only: restores the real clock and random source, and forgets every
- * running switch and every `subscribeSettingManual` listener. A run already
+ * running switch, every `subscribeSettingManual` listener, both per-Host
+ * counts (the switch runs started and the raising card saves in flight) and
+ * every `waitForRaisingSaves` waiting on the second. A run or save already
  * started still ends, on the clock it started with, but no longer holds its
- * Host's slot or notifies anyone.
+ * Host's slot or count, or notifies anyone; a wait already started ends only
+ * at its deadline.
  */
 export function __resetHostApprovalSaveForTests(): void {
   approvalClock = realApprovalClock
   approvalRandom = Math.random
   runningSwitches.clear()
   settingManualListeners.clear()
+  switchRunCounts.clear()
+  raisingSaves.clear()
+  raisingSavesSettledListeners.clear()
 }
 
 /** How long each request of a per-tool save may take before its timer aborts it. */
@@ -659,9 +680,29 @@ export type SettingsDraft = {
 
 /**
  * "Set to Manual now" in this browser tab when Save was pressed: whether a
- * run was going, and how many runs had started for the Host by then.
+ * run was going (`isSettingManual`), and how many runs had started for the
+ * Host by then (`switchRunsStarted`).
  */
 export type SwitchMark = { runningAtSave: boolean; startedAtSave: number }
+
+/**
+ * Step 6, for `{ kind: 'generation_moved' }`: the line above the table of the
+ * confirmation dialog the card shows again (spec §6.9 step 6).
+ */
+export const RAISE_GUARD_LINE =
+  'Something else on this agent changed while you were editing, for example "Set to Manual now". Nothing is saved yet. Check the lines below before you save.'
+/**
+ * Step 6, for `{ kind: 'generation_moved' }` when the dialog cannot show (the
+ * tab unmounted or shows another agent): the root toast (spec §6.9 step 6).
+ */
+export const RAISE_GUARD_TOAST =
+  'Something else on this agent changed while you were editing, for example "Set to Manual now". Nothing was saved.'
+/**
+ * Step 7, for `{ kind: 'switch_ran' }` (spec §6.3 B1, "Card save running"). It
+ * claims no outcome of the run, which may still be going or may have failed.
+ */
+export const SWITCH_RAN_MESSAGE =
+  '"Set to Manual now" was pressed while this save ran, so nothing was saved. Your draft is kept. Check the result above, then save again.'
 
 export type SettingsSaveInput = {
   /** The agent (Host) name. */
@@ -685,8 +726,14 @@ export type SettingsSaveInput = {
  *   (step 3, `APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
  * - `reconfirm`: the write would loosen beyond the confirmed dialog; `lines`
  *   is the new list to show. Nothing was written.
- * - `generation_moved`, `switch_ran`: the raise guard and the switch check
- *   of steps 6 and 7 stopped a save that raises. Nothing was written.
+ * - `generation_moved`: the raise guard (step 6) stopped a save that raises,
+ *   because the fresh read's `generation` is not the base's. Nothing was
+ *   written, and the save did not retry. The caller takes `generation` as
+ *   its base generation and shows the dialog again with `RAISE_GUARD_LINE`
+ *   (`RAISE_GUARD_TOAST` when it cannot).
+ * - `switch_ran`: the switch check (step 7) stopped a save that raises:
+ *   "Set to Manual now" for this Host was running in this browser tab at
+ *   Save, or a run started since (`SWITCH_RAN_MESSAGE`). Nothing was written.
  * - `not_stored`: the PUT was applied, but the stored block does not hold the
  *   draft in `fields` (`notStoredMessage`). `live` maps each to its effective
  *   value now stored (null for an absent ceiling).
@@ -694,7 +741,9 @@ export type SettingsSaveInput = {
  *   cluster's Host CRD does not declare `fields`, so nothing was written
  *   (`fieldsUnsupportedMessage`).
  * - `refused`: any other 422 of control-api, field by field.
- * - `error`: nothing was written, as `ToolsSaveOutcome`'s `error`.
+ * - `error`: nothing was written, as `ToolsSaveOutcome`'s `error`; also
+ *   "Reload the page to save" for a save that raises when the fresh read or
+ *   the base has no generation (step 6).
  * - `maybe`: the PUT got no answer or a 5xx, and the re-read did not show the
  *   draft stored (or failed). The write may still land later: a known limit.
  * - `gave_up`: every attempt's PUT met a 409. Nothing was written.
@@ -892,9 +941,91 @@ async function putSettings(
 }
 
 /**
+ * The runs of "Set to Manual now" started for agent `host` in this page
+ * (spec §6.3 B1): each run counts once, when it starts; a call that joins a
+ * running switch does not. The card captures it at Save
+ * (`SwitchMark.startedAtSave`), and its save compares before each PUT.
+ */
+export function switchRunsStarted(host: string): number {
+  return switchRunCounts.get(host) ?? 0
+}
+
+/**
+ * The card saves of agent `host` in this page that raise something and have
+ * a PUT in flight (spec §6.3 B1, "A raise of this tab already sent"): each
+ * counts from just before its PUT is sent until that PUT's answer settles,
+ * or, when step 13 decides instead (no answer, a 5xx, or a 2xx with no
+ * Host), until its re-read settles. A save that raises nothing never counts.
+ */
+export function raisingSavesInFlight(host: string): number {
+  return raisingSaves.get(host)?.size ?? 0
+}
+
+/**
+ * Resolves 'settled' once agent `host` has no raising card save in flight
+ * (at once when it has none), or 'timeout' when `clock` reaches `deadlineMs`,
+ * a time on that clock, not a delay (at once when it is already there).
+ */
+export function waitForRaisingSaves(
+  host: string,
+  clock: ApprovalClock,
+  deadlineMs: number
+): Promise<'settled' | 'timeout'> {
+  if (raisingSavesInFlight(host) === 0) return Promise.resolve('settled')
+  if (clock.now() >= deadlineMs) return Promise.resolve('timeout')
+  return new Promise(resolve => {
+    const listeners = raisingSavesSettledListeners.get(host) ?? new Set<() => void>()
+    raisingSavesSettledListeners.set(host, listeners)
+    let timer: unknown
+    const settled = () => {
+      clock.clearTimeout(timer)
+      resolve('settled')
+    }
+    timer = clock.setTimeout(() => {
+      listeners.delete(settled)
+      resolve('timeout')
+    }, deadlineMs - clock.now())
+    listeners.add(settled)
+  })
+}
+
+/**
+ * Step 7: counts a card save that raises as in flight for `host`, and returns
+ * the function that ends that count. The last save of a Host to end settles
+ * every `waitForRaisingSaves` waiting on it.
+ */
+function countRaisingSave(host: string): () => void {
+  const saves = raisingSaves.get(host) ?? new Set<symbol>()
+  raisingSaves.set(host, saves)
+  const token = Symbol(host)
+  saves.add(token)
+  return () => {
+    // After a test reset, this save's set is no longer the Host's: the reset
+    // already dropped its count.
+    if (raisingSaves.get(host) !== saves) return
+    saves.delete(token)
+    if (saves.size > 0) return
+    raisingSaves.delete(host)
+    const listeners = raisingSavesSettledListeners.get(host)
+    raisingSavesSettledListeners.delete(host)
+    for (const listener of listeners ?? []) listener()
+  }
+}
+
+/**
+ * Step 7's switch check (spec §6.3 B1, "Card save running"): "Set to Manual
+ * now" for this Host was running in this browser tab when Save was pressed,
+ * or a run has started since. A save that raises then stops, whatever the
+ * run's outcome.
+ */
+function switchRanSinceSave({ host, switchMark }: SettingsSaveInput): boolean {
+  return switchMark.runningAtSave || switchRunsStarted(host) > switchMark.startedAtSave
+}
+
+/**
  * Saves the Modes and channels card's settings of one agent (spec §6.9 steps
- * 2–14). Its caller owns step 1 (single-flight, the captured input), the
- * dialogs and every message on screen.
+ * 2–14). Its caller owns step 1 (single-flight, the captured input, the
+ * switch mark), the dialogs and every message on screen.
  */
 export async function saveSettings(input: SettingsSaveInput): Promise<SettingsSaveOutcome> {
   const { base, draft } = input
@@ -928,11 +1059,38 @@ export async function saveSettings(input: SettingsSaveInput): Promise<SettingsSa
     // (no fresh block) Telegram, Slack and Teams over the cluster default.
     const lines = cardLooseningLines({ before: freshBlock, after: nextBlock })
     if (!cardLinesConfirmed(input.confirmedLines, lines)) return { kind: 'reconfirm', lines }
+    const raises = lines.length > 0
+
+    // Step 6, the raise guard, on every attempt: a save that raises lands only
+    // at the base's generation. The Host's generation moves on a change of
+    // `spec` and on nothing else, so this stops a raise over any spec change
+    // since the base, which includes a switch that wrote Manual after another
+    // raise: step 4's compare of values reads that as unchanged. The stop is
+    // not a 409 and is not retried; the caller confirms again. A save that
+    // raises nothing skips the guard, so no spec change delays a tightening.
+    if (raises) {
+      const generation = generationOf(fresh)
+      // The apiserver always sends a generation. Without one on either side
+      // the guard cannot hold, so nothing is sent.
+      if (generation === undefined || base.generation === undefined) {
+        return { kind: 'error', message: HOST_RELOAD_TO_SAVE_MESSAGE }
+      }
+      if (generation !== base.generation) return { kind: 'generation_moved', generation }
+    }
 
     // Step 7: never a PUT without the version of this read.
     const version = versionOf(fresh)
     if (version === undefined) return { kind: 'error', message: HOST_RELOAD_TO_SAVE_MESSAGE }
-    const outcome = await putSettings(clock, input, fresh, version, nextBlock)
+    // Step 7, the switch check, right before each PUT of a save that raises.
+    // Nothing awaits between the check, the count and the request leaving.
+    if (raises && switchRanSinceSave(input)) return { kind: 'switch_ran' }
+    const endCount = raises ? countRaisingSave(input.host) : undefined
+    let outcome: SettingsSaveOutcome | 'retry'
+    try {
+      outcome = await putSettings(clock, input, fresh, version, nextBlock)
+    } finally {
+      endCount?.()
+    }
     if (outcome !== 'retry') return outcome
   }
   return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
@@ -1066,7 +1224,9 @@ type OffSwitchRun = {
  * Single-flight per Host in this page (step 1): a call while a switch runs
  * for `host` returns the running promise and sends nothing, and its `options`
  * are not used. `isSettingManual` and `subscribeSettingManual` show the
- * running switch in every mounted tab.
+ * running switch in every mounted tab. A run that starts counts once in
+ * `switchRunsStarted`, which the card save checks (spec §6.3 B1); a call that
+ * joins it does not count.
  *
  * `options.namespace` is the Host's namespace as the calling tab last loaded
  * it. Only the failure's kubectl fallback uses it, and only when no read of
@@ -1079,6 +1239,7 @@ export function setManualNow(
 ): Promise<OffSwitchOutcome> {
   const running = runningSwitches.get(host)
   if (running) return running
+  switchRunCounts.set(host, switchRunsStarted(host) + 1)
   const run: Promise<OffSwitchOutcome> = runOffSwitch(host, options.namespace).finally(() => {
     // After a test reset the slot is free, or holds a newer run.
     if (runningSwitches.get(host) !== run) return
