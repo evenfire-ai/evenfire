@@ -242,19 +242,26 @@ export const CHATS_ALREADY_GAVE_TEXT =
 export const NO_EFFECT_WHEN_OFF_TEXT =
   'This has no effect if your platform team turned approvals off for the cluster.'
 
+/**
+ * Spec §6.3 B1: what the switch's success message adds after "Running chats
+ * apply it at their next tool call." when its own write created the agent's
+ * approval block (`created`). Step 7's text from "Still running without a
+ * card" follows it.
+ */
+export const CREATED_BLOCK_TEXT =
+  'This agent now has its own approval settings, which replace the cluster default: per-tool overrides the cluster default set no longer apply, so a tool it set to Required may now run without a card, and "Who can run above Manual from a channel" is now "Everyone". Review both before you raise the highest mode again.'
+
+/**
+ * Spec §6.3 B1: what the switch's older-CRD failure adds after B0's older-CRD
+ * message (`fallback: null`), in place of a command. That save sends no field
+ * the older CRD lacks.
+ */
+export const OLDER_CRD_HINT_TEXT =
+  'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts every chat at Manual.'
+
 /** `text` ending its own sentence: a full stop is added only when it has none. */
 function asSentence(text: string): string {
   return /[.!?]$/.test(text) ? text : `${text}.`
-}
-
-/**
- * control-api's warning on a lower ceiling while a Telegram, Slack or Teams
- * channel of the agent is active, or while it could not check whether one is,
- * as the switch's result and toast show it: its own message, ending its
- * sentence.
- */
-export function ceilingWarningText(message: string): string {
-  return asSentence(message)
 }
 
 /** A failed switch that sent nothing that may have stored Manual. */
@@ -267,10 +274,22 @@ const MANUAL_NOT_SAVED_TEXT = 'Manual was not saved.'
  */
 const MANUAL_MAY_HAVE_SAVED_TEXT = 'Manual may have been saved. Reload to check.'
 
-/** A failed switch with its last error, in the tab that ran it. It names no agent: only a continuation does. */
+/**
+ * The hint after an older-CRD failure, which is the only failure with no
+ * command (`fallback: null`, spec §6.3 B0 and B1).
+ */
+function olderCrdHint(outcome: FailedOffSwitch): string[] {
+  return outcome.fallback === null ? [OLDER_CRD_HINT_TEXT] : []
+}
+
+/**
+ * A failed switch with its last error, in the tab that ran it, and the
+ * older-CRD hint after that failure. It names no agent: only a continuation
+ * does.
+ */
 export function offSwitchFailedText(outcome: FailedOffSwitch): string {
   const lead = outcome.mayHaveSaved ? MANUAL_MAY_HAVE_SAVED_TEXT : MANUAL_NOT_SAVED_TEXT
-  return `${lead} ${asSentence(outcome.message)}`
+  return [lead, asSentence(outcome.message), ...olderCrdHint(outcome)].join(' ')
 }
 
 /** What comes before the how-to's kubectl command. */
@@ -383,10 +402,14 @@ export const SWITCH_TOAST_STILL_RUNNING_TEXT = `${STILL_RUNNING_TEXT}: ${SKIP_TO
  * what still runs without a card, and adds the manifest warning
  * (`switchManifestWarning`) when a manifest sets the agent's settings, so it
  * stays longer than other successes (`SWITCH_SUCCESS_CONTINUATION_DURATION_MS`).
+ * A success whose write created the agent's block adds `CREATED_BLOCK_TEXT`,
+ * and one whose answer carried approval warnings adds the page's sentence for
+ * each code, as the tab's result does (spec §6.3 B1, D11).
  * A failure carries the kubectl fallback when it has one, since no tab shows
  * it, and stays longer than other problems
  * (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`). The older-CRD failure has none
- * (`fallback: null`): on that cluster the command stores nothing either.
+ * (`fallback: null`): on that cluster the command stores nothing either. It
+ * carries the older-CRD hint instead.
  */
 export function offSwitchContinuationToast(
   host: string,
@@ -400,7 +423,8 @@ export function offSwitchContinuationToast(
         message: [
           `Manual is saved for agent ${host}.`,
           APPLIED_AT_NEXT_CALL_TEXT,
-          ...(outcome.ceilingWarning ? [ceilingWarningText(outcome.ceilingWarning)] : []),
+          ...(outcome.created ? [CREATED_BLOCK_TEXT] : []),
+          ...approvalWarningSentences(outcome.warnings),
           ...after,
         ].join(' '),
         options: { tone: 'success', durationMs: SWITCH_SUCCESS_CONTINUATION_DURATION_MS },
@@ -420,8 +444,9 @@ export function offSwitchContinuationToast(
         ? `Manual may have been saved for agent ${host}. Reload to check.`
         : `Manual was not saved for agent ${host}.`
       const command = outcome.fallback !== null ? [OFF_SWITCH_FALLBACK_INTRO, outcome.fallback] : []
+      const sentences = [lead, asSentence(outcome.message), ...olderCrdHint(outcome)]
       return {
-        message: [lead, asSentence(outcome.message), ...command].join(' '),
+        message: [...sentences, ...command].join(' '),
         options: { tone: 'error', durationMs: SWITCH_FAILURE_CONTINUATION_DURATION_MS },
       }
     }

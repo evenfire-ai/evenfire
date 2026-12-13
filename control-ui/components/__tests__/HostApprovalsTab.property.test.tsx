@@ -104,6 +104,7 @@ import {
   LOOSENING_DIALOG_TITLE,
 } from '../../components/HostApprovalSection/constants'
 import type { FirstSavePolicy, RowState } from '../../components/HostApprovalSection/types'
+import { CREATED_BLOCK_TEXT } from '../../components/HostApprovalsTab/constants'
 import { apiSend } from '../../lib/api'
 // S7 only: spec A6 makes the loosening oracle (approvalLoosening.oracle.test.ts,
 // checked against mcp-host's asks fixture) the check of the item list itself;
@@ -1391,17 +1392,15 @@ function switchInInstance(w: World, record: SwitchRecord): boolean {
 }
 
 /**
- * Whether the run's last read or answer showed the ceiling is not Manual now,
- * after which no earlier PUT of the run can store it: a read with no approval
- * block (the switch writes nothing then), a 2xx PUT answer holding a Host
- * that is not Manual on every channel, or a PUT answered 422
+ * Whether the run's last answer showed the ceiling is not Manual now, after
+ * which no earlier PUT of the run can store it: a 2xx PUT answer holding a
+ * Host that is not Manual on every channel, or a PUT answered 422
  * `approval_field_unsupported` (§6.9): the CRD lacks the `modeCeiling` every
  * PUT of the run sends, so none of them stored it. The answers are read from
- * the fake's log.
+ * the fake's log. A read with no approval block settles nothing since PR B1:
+ * the switch then writes the block (§6.3 B1, D6).
  */
 function switchSettledNotManual(w: World, record: SwitchRecord): boolean {
-  const outcome = record.outcome
-  if (outcome?.kind === 'failed' && outcome.noApprovalBlock) return true
   return w.fake.log.some(entry => {
     const tag = w.owners.get(entry.seq)
     const body = entry.response?.body
@@ -1564,12 +1563,19 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       const stillRunning =
         "Still running without a card: tools set to Skip, tools that never ask, approvals chats already gave and scheduled tasks; the agent's Approvals tab lists the tools."
       const already = outcome.kind === 'already' ? ' It was already Manual.' : ''
-      // control-api's warning on a lower ceiling (#1828 M2), as its own sentence.
-      const warning =
-        outcome.kind === 'saved' && outcome.ceilingWarning
-          ? ` ${outcome.ceilingWarning.replace(/([^.!?])$/, '$1.')}`
+      // §6.3 B1: the created-block text when the run's write created the
+      // block (D6), then the page's sentence for each approval warning code
+      // of the answer, once each (#1828 M2, D11).
+      const added =
+        outcome.kind === 'saved'
+          ? [
+              ...(outcome.created ? [CREATED_BLOCK_TEXT] : []),
+              ...new Set(outcome.warnings.map(code => APPROVAL_WARNING_TEXT[code])),
+            ]
+              .map(sentence => ` ${sentence}`)
+              .join('')
           : ''
-      const text = `Manual is saved for agent ${record.agent}.${already} ${applied}${warning} ${stillRunning}`
+      const text = `Manual is saved for agent ${record.agent}.${already} ${applied}${added} ${stillRunning}`
       due.push({
         owner,
         matches: shown => shown === text,
@@ -1872,7 +1878,9 @@ function sentSpec(entry: FakeLogEntry): Record<string, unknown> {
 
 /** The keys a Control UI approval write owns (spec §6.4 step 5, §6.3). */
 function ownedKeys(w: World, owner: Owner): Set<string> {
-  if (owner.kind === 'switch') return new Set(['approval.modeCeiling'])
+  // The switch also owns the block's existence since PR B1: on an agent with
+  // no approval block its write creates one (§6.3 B1, D6).
+  if (owner.kind === 'switch') return new Set(['approval', 'approval.modeCeiling'])
   const save = w.saves[owner.id - 1]
   const base = save.press.base?.tools ?? {}
   const draft = save.press.draft
@@ -2022,31 +2030,16 @@ function checkS4(w: World): void {
     const outcome = record.outcome
     if (!outcome) throw harnessError(`switch #${record.id} never ended`)
     const owner: Owner = { kind: 'switch', id: record.id }
-    if (outcome.kind === 'failed') {
-      // #1828 M1: an agent with no approval block. The switch never creates
-      // one, so its deciding read held none, and it says nothing was saved.
-      if (outcome.noApprovalBlock) {
-        count(w.stats, 'checks', 'S4')
-        const last = ownedReads(w, owner)
-          .filter(read => read.delivered && isRecord(hostOfRead(read)?.spec))
-          .at(-1)
-        if (!last || blockOf(hostOfRead(last)) !== undefined) {
-          flag(
-            w,
-            'S4',
-            `switch #${record.id} reported no approval block, but its last read held one`
-          )
-        }
-        if (outcome.mayHaveSaved) {
-          flag(w, 'S4', `switch #${record.id} reported no approval block and a possible save`)
-        }
-      }
-      continue
-    }
+    if (outcome.kind === 'failed') continue
     count(w.stats, 'checks', 'S4')
-    // #1828 M2: control-api's warning comes only for an agent with a live bot.
-    if (outcome.kind === 'saved' && outcome.ceilingWarning && !w.liveBot.includes(record.agent)) {
-      flag(w, 'S4', `switch #${record.id} reported a lowered-ceiling warning with no live bot`)
+    // #1828 M2, D11: control-api's approval warnings come only for an agent
+    // with a live bot (no channel list fails in this suite).
+    if (
+      outcome.kind === 'saved' &&
+      outcome.warnings.length > 0 &&
+      !w.liveBot.includes(record.agent)
+    ) {
+      flag(w, 'S4', `switch #${record.id} reported an approval warning with no live bot`)
     }
     // Ruling 69: only reads whose answer the switch received are its evidence.
     const reads = ownedReads(w, owner).filter(read => {
@@ -2260,15 +2253,11 @@ function checkL3(w: World): void {
     if (!outcome) continue
     const { conflicts, held } = l3Run(w, record)
     if (!held) continue
-    // L3 promises a save where one can be stored: not on an agent with no
-    // approval block (the switch writes none), nor under a CRD that lacks the
-    // ceiling it writes (its PUT answers 422, so l3Run holds no such run).
-    if (
-      outcome.kind === 'failed' &&
-      (outcome.noApprovalBlock || switchSettledNotManual(w, record))
-    ) {
-      continue
-    }
+    // L3 promises a save where one can be stored: not under a CRD that lacks
+    // the ceiling it writes (its PUT answers 422, so l3Run holds no such run).
+    // An agent with no approval block is no exception since PR B1: the
+    // switch's write creates the block (§6.3 B1, D6).
+    if (outcome.kind === 'failed' && switchSettledNotManual(w, record)) continue
     const elapsed = (record.settleClock ?? 0) - record.startClock
     count(w.stats, 'checks', 'L3')
     if (outcome.kind === 'failed') {
@@ -3600,12 +3589,13 @@ const PINS = {
   noBlockSwitch: (w: World) => {
     const record = w.switches[0]
     const outcome = record?.outcome
-    return outcome?.kind === 'failed' &&
-      outcome.noApprovalBlock === true &&
-      writesOf(w, { kind: 'switch', id: record.id }).length === 0 &&
-      w.fake.stored('alpha').spec.approval === undefined
+    const puts = record ? writesOf(w, { kind: 'switch', id: record.id }) : []
+    return outcome?.kind === 'saved' &&
+      outcome.created &&
+      puts.length === 1 &&
+      sameJson(w.fake.stored('alpha').spec.approval, { modeCeiling: 'manual' })
       ? null
-      : 'the switch did not end on an agent with no approval block without a write'
+      : 'the switch did not create { modeCeiling: manual } on an agent with no approval block, in one write'
   },
   absentCeilingLiveBot: (w: World) => {
     const record = w.switches[0]
@@ -3613,7 +3603,8 @@ const PINS = {
     const put = record ? writesOf(w, { kind: 'switch', id: record.id })[0] : undefined
     const before = w.timeline.find(event => event.entry?.seq === put?.seq)?.before
     return outcome?.kind === 'saved' &&
-      outcome.ceilingWarning !== undefined &&
+      outcome.warnings.includes('approval_ceiling_lowered') &&
+      !outcome.created &&
       before !== undefined &&
       blockOf(before) !== undefined &&
       blockOf(before)?.modeCeiling === undefined
@@ -3969,8 +3960,8 @@ const EXAMPLES: Example[] = [
       new UntilSettled(16),
     ],
   ],
-  // #1828 M1 and S4: an agent with no approval block. The switch writes
-  // nothing and ends with the command that adds the block.
+  // B16 (§6.3 B1, D6) and S4: an agent with no approval block. The switch's
+  // one write creates `{ modeCeiling: 'manual' }`, and the result says so.
   [
     scriptedScheduler(),
     {
@@ -4130,7 +4121,9 @@ const EXAMPLES: Example[] = [
   // base with the block. The block is removed outside, and the switch's
   // notice load puts the inheriting banner on the tab while the section
   // still edits from its base. A row set back to the base, then another
-  // changed, must keep that session's base.
+  // changed, must keep that session's base. The switch's PUT is refused
+  // (403): since PR B1 a switch that writes would create the block again
+  // (§6.3 B1, D6), and the tab would not show the banner.
   [
     scriptedScheduler(),
     {
@@ -4144,6 +4137,7 @@ const EXAMPLES: Example[] = [
       new Step(4),
       new EditTools([[2, 'skip']]),
       new External('alpha', { kind: 'remove' }),
+      new ArmFault('alpha', 'put', '403'),
       new SetToManual(false),
       new Step(6),
       new EditTools([

@@ -4,7 +4,11 @@ import React, { useSyncExternalStore } from 'react'
 import { Button } from '@components/ui'
 import { approvalBlockOf, effectiveApproval } from '@lib/approvalEffective'
 import { skipOverrides } from '@lib/approvalToolCatalog'
-import { isSettingManual, subscribeSettingManual } from '@lib/hostApprovalSave'
+import {
+  approvalWarningSentences,
+  isSettingManual,
+  subscribeSettingManual,
+} from '@lib/hostApprovalSave'
 import { NeverAskList } from './ReadViews'
 import { switchManifestWarning } from './banners'
 import {
@@ -12,6 +16,7 @@ import {
   APPLIED_AT_NEXT_CALL_TEXT,
   APPROVALS_OFF_NOTE,
   CHATS_ALREADY_GAVE_TEXT,
+  CREATED_BLOCK_TEXT,
   HOW_TO_CHANGE_LABEL,
   HOW_TO_CHANGE_URL,
   KILL_SWITCH_HOW_TO_URL,
@@ -25,7 +30,6 @@ import {
   SET_MANUAL_LABEL,
   SKIP_TOOLS_TEXT,
   STILL_RUNNING_TEXT,
-  ceilingWarningText,
   offSwitchFailedText,
 } from './constants'
 import type { FailedResultProps, OffSwitchProps, SavedResultProps } from './types'
@@ -35,8 +39,11 @@ import type { FailedResultProps, OffSwitchProps, SavedResultProps } from './type
  * Skip list comes from the switch's own read or write (`outcome.stored`),
  * never from the page, with every stored key set to Skip whatever its name.
  * That Host has approval settings of its own: the switch reports Manual only
- * from a stored `modeCeiling`. The never-ask list, the mcp-host producer
- * fixture's, is "listed below", in the read view's disclosure.
+ * from a stored `modeCeiling`. When the run's own write created them
+ * (`created`, spec §6.3 B1), the message says so, and what that replaced,
+ * before step 7's text from "Still running without a card". The never-ask
+ * list, the mcp-host producer fixture's, is "listed below", in the read
+ * view's disclosure.
  */
 function SavedMessage({ outcome }: SavedResultProps) {
   const block = approvalBlockOf(outcome.stored)
@@ -45,6 +52,7 @@ function SavedMessage({ outcome }: SavedResultProps) {
     MANUAL_SAVED_TEXT,
     ...(outcome.kind === 'already' ? [ALREADY_MANUAL_TEXT] : []),
     APPLIED_AT_NEXT_CALL_TEXT,
+    ...(outcome.kind === 'saved' && outcome.created ? [CREATED_BLOCK_TEXT] : []),
   ].join(' ')
   return (
     <p>
@@ -62,14 +70,18 @@ function SavedMessage({ outcome }: SavedResultProps) {
 }
 
 /**
- * control-api's warning that the write lowered the ceiling while a Telegram,
- * Slack or Teams channel of the agent is active, or while it could not check
- * whether one is (`outcome.ceilingWarning`), in the live region with the
+ * The page's sentence for each approval warning code of the write's answer
+ * (`outcome.warnings`, spec §6.3 B1 and §6.9 step 10, D11), never
+ * control-api's message, which names spec paths: the write lowered the
+ * ceiling while a Telegram, Slack or Teams channel of the agent is active, or
+ * control-api could not check whether one is. In the live region with the
  * message, so it is announced with it.
  */
-function CeilingWarning({ outcome }: SavedResultProps) {
-  if (outcome.kind !== 'saved' || !outcome.ceilingWarning) return null
-  return <p>{ceilingWarningText(outcome.ceilingWarning)}</p>
+function WarningSentences({ outcome }: SavedResultProps) {
+  if (outcome.kind !== 'saved') return null
+  return approvalWarningSentences(outcome.warnings).map(sentence => (
+    <p key={sentence}>{sentence}</p>
+  ))
 }
 
 /**
@@ -84,10 +96,13 @@ function ManifestWarning({ outcome }: SavedResultProps) {
 }
 
 /**
- * Step 6: a failed run's last error and the how-to's kubectl command, when
- * the outcome has one. After control-api's older-CRD 422 it has none
- * (`fallback: null`): on that cluster the command stores nothing either. An
- * alert, which is announced as it appears.
+ * Step 6: a failed run's last error and its kubectl command, when the outcome
+ * has one: the merge patch that adds the block when the run's last read had
+ * none, else the how-to's JSON patch. After control-api's older-CRD 422 it
+ * has none (`fallback: null`): on that cluster the command stores nothing
+ * either, and the message ends with the older-CRD hint instead, in the same
+ * paragraph (`offSwitchFailedText`). An alert, which is announced as it
+ * appears.
  */
 function FailedResult({ outcome }: FailedResultProps) {
   return (
@@ -156,7 +171,7 @@ export function OffSwitch({ host, result, onSetManual }: OffSwitchProps) {
           {saved ? (
             <>
               <SavedMessage outcome={saved} />
-              <CeilingWarning outcome={saved} />
+              <WarningSentences outcome={saved} />
             </>
           ) : null}
         </div>

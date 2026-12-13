@@ -546,20 +546,23 @@ agent's settings. It reads the Host, and if the stored ceiling is already
 nothing. A block with no `modeCeiling` is not Manual: its Telegram, Slack and
 Teams sessions run at Allow all, so the button writes `manual` there too.
 
-It never creates an approval block: mcp-host would then use that block
-instead of the cluster default as a whole. On a Host with no `spec.approval`
-it writes nothing, and the page says that Desktop and email sessions are
-already Manual, that Telegram, Slack and Teams sessions run at Allow all
-because the agent has no approval settings of its own, and that this command
-stops them by adding settings that replace the cluster default for this agent:
+On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
+Allow all, so the button writes there too: it creates the approval block
+`{ modeCeiling: manual }`. mcp-host then uses that block instead of the
+cluster default as a whole, so the page adds that the agent now has its own
+approval settings, which replace the cluster default: per-tool overrides the
+cluster default set no longer apply, and "Who can run above Manual from a
+channel" is now "Everyone". Review both before you raise the highest mode
+again. To keep the cluster default's `defaultPolicy`, `channels` and `tools`
+for this agent, set them on the Host (see [Dev mode](#dev-mode-no-cluster)).
+
+If the button fails on such a Host, the page shows this command, which
+creates the same block:
 
 ```bash
 kubectl -n <namespace> patch host <name> --type=merge \
   -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'
 ```
-
-To keep the cluster default's `defaultPolicy`, `channels` and `tools` for this
-agent, add them to the same patch (see [Dev mode](#dev-mode-no-cluster)).
 
 This command needs a Host CRD that declares `modeCeiling`. On an older CRD
 (v0.12.1) the field is unknown: depending on the client's field validation,
@@ -599,8 +602,9 @@ accepts the lower ceiling and answers with a warning that those sessions get
 approval cards again (see [Kill switch](#kill-switch)). If control-api cannot
 list the CommunicationChannels, it still accepts the lower ceiling and
 answers with a warning that it could not check whether such a channel is
-active. The page shows either warning with the result, and in the message it
-leaves if you navigate away before the switch ends.
+active. The page shows its own sentence for either warning, by its code, with
+the result, and in the message it leaves if you navigate away before the
+switch ends.
 
 **It can be refused.** The general Host save validates the whole spec, so an
 unrelated field can refuse it. One case: a Host whose spec names the
@@ -625,8 +629,11 @@ patch above.
 [Kill switch](#kill-switch)) and nothing is stored. The page says "Manual was
 not saved." followed by the older-CRD message, "This cluster's Host schema is
 older than this Control UI and cannot store: spec.approval.modeCeiling.
-Nothing was saved. Ask your platform team to apply the current CRDs.", and
-shows no command: on that CRD the command stores nothing either. A per-tool
+Nothing was saved. Ask your platform team to apply the current CRDs.", then
+'Until then, choosing "Nobody (Desktop only)" in Modes and channels puts
+every chat at Manual.', and shows no command: on that CRD the command stores
+nothing either. On a Host with no `spec.approval` no block is created, so the
+cluster default keeps applying. A per-tool
 save that control-api refuses the same way shows the older-CRD message, with
 the fields it names, and keeps your draft. An API server that ignores strict
 field validation drops the ceiling instead; the page then says "This cluster's

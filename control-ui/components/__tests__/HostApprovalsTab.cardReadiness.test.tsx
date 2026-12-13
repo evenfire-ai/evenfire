@@ -1,8 +1,9 @@
 /**
  * Readiness scenarios of PR B1's "Modes and channels" card (spec §6.3's B1
  * part), written before the card's constants exist: the B1 texts below are
- * literal strings. They stay out of the approval set until Task 11 turns
- * U19 and U29 green (PR A Ruling 6, the readiness exception).
+ * literal strings. They stayed out of the approval set until Task 11 turned
+ * U19 and U29 green (PR A Ruling 6, the readiness exception), and are part of
+ * it since.
  *
  * - U19: "Set to Manual now" on an agent with no `spec.approval` creates the
  *   block `{ modeCeiling: 'manual' }`. Red on the B0 head: the switch sends no

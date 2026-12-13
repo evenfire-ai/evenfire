@@ -14,7 +14,10 @@
  * do not. An answer that stands for another component's is that component's:
  * control-api's 403, 422 and 500 (control-api/test/fixtures/wire), and the
  * Hosts a manifest applied or the Control UI edited (test/fixtures/wire).
- * The expected copy is written out here, not imported from the component.
+ * PR A's expected copy is written out here, not imported from the component.
+ * PR B1's copy (the created-block text, the older-CRD hint and the approval
+ * warning sentences, spec §6.3 B1 and §6.9 step 10) is imported from its
+ * constants, as the B1 copy rule asks.
  */
 import React from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -23,6 +26,10 @@ import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import { HostApprovalsTab } from '../../components/HostApprovalsTab'
+import {
+  CREATED_BLOCK_TEXT,
+  OLDER_CRD_HINT_TEXT,
+} from '../../components/HostApprovalsTab/constants'
 import { ToastProvider } from '../../components/Toast'
 import {
   REQUEST_TIMED_OUT_MESSAGE,
@@ -32,7 +39,12 @@ import {
 } from '../../lib/api'
 import { neverAskTools } from '../../lib/approvalToolCatalog'
 import { subscribeHostChanged } from '../../lib/hostApprovalDisplay'
-import { __setApprovalClockForTests } from '../../lib/hostApprovalSave'
+import {
+  APPROVAL_LOWERED_SENTENCE,
+  APPROVAL_UNCHECKED_SENTENCE,
+  __setApprovalClockForTests,
+  isSettingManual,
+} from '../../lib/hostApprovalSave'
 import { subscribeRootToast } from '../../lib/rootToast'
 import {
   type VirtualClock,
@@ -135,22 +147,28 @@ function fallback(namespace: string, name: string): string {
   return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"add","path":"/spec/approval/modeCeiling","value":"manual"}]'`
 }
 
-// New copy (#1828 M1, for the owner's sign-off): an agent with no approval
-// settings of its own, where the switch writes nothing, and the command it
-// shows instead, which adds the block with a merge patch.
-const NO_APPROVAL_BLOCK =
-  'Desktop and email sessions are already Manual. Telegram, Slack and Teams sessions run at Allow all, because this agent has no approval settings of its own. The command below stops them: it adds approval settings whose highest mode is Manual, and those replace the cluster default for this agent.'
+// Spec §6.3 B1: the fallback for a failed run whose last read had no
+// `spec.approval`, step 3's merge patch, which adds the block.
 function noBlockFallback(namespace: string, name: string): string {
   return `kubectl -n ${namespace} patch host ${name} --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
 }
-// control-api's warning on a lower ceiling while a Telegram, Slack or Teams
-// channel is active (#1828 M2), as the switch's result and toast show it.
-const CEILING_WARNING =
-  'spec.approval.modeCeiling is lowered while a Telegram, Slack or Teams channel is active for this Host: the Telegram, Slack and Teams sessions of this Host will get approval cards again.'
-// control-api's warning on a lower ceiling when its CommunicationChannel list
-// failed (#1666 pre-merge F1), as the switch's result and toast show it.
-const CHANNELS_UNCHECKED_WARNING =
-  'spec.approval.modeCeiling is lowered, and control-api could not check whether a Telegram, Slack or Teams channel is active for this Host: if one is, its sessions will get approval cards again.'
+
+/**
+ * Spec §6.3 B1: the created-block result, the message of step 7 with the
+ * created-block text after "Running chats apply it at their next tool call."
+ */
+function createdBlockMessage(skip: string): string {
+  return manualMessage({ already: false, skip }).replace(
+    'Running chats apply it at their next tool call. ',
+    `Running chats apply it at their next tool call. ${CREATED_BLOCK_TEXT} `
+  )
+}
+
+/** control-api's own messages in a logged PUT answer's `warnings`, which the page never shows. */
+function controlApiWarnings(entry: FakeLogEntry): string[] {
+  const body = entry.response?.body as { warnings?: Array<{ message: string }> }
+  return (body.warnings ?? []).map(warning => warning.message)
+}
 
 // New copy (Task 21c, for the owner's sign-off): a failure in the tab that ran
 // the switch, and the root toasts. As in the per-tool save (C18), only a
@@ -163,9 +181,11 @@ const FALLBACK_INTRO = 'To set Manual by hand, run:'
 // manifest warning when a manifest sets the agent's settings.
 const STILL_RUNNING_TOAST =
   "Still running without a card: tools set to Skip, tools that never ask, approvals chats already gave and scheduled tasks; the agent's Approvals tab lists the tools."
-const savedFor = (agent: string, warning?: string, ceilingWarning?: string) =>
+// `added` is what spec §6.3 B1 adds before the caveat: the created-block text
+// and each approval warning's sentence.
+const savedFor = (agent: string, warning?: string, added: string[] = []) =>
   `Manual is saved for agent ${agent}. Running chats apply it at their next tool call. ` +
-  (ceilingWarning ? `${ceilingWarning} ` : '') +
+  added.map(sentence => `${sentence} `).join('') +
   STILL_RUNNING_TOAST +
   (warning ? ` ${warning}` : '')
 const alreadyFor = (agent: string, warning?: string) =>
@@ -185,6 +205,8 @@ const mayHaveSavedFor = (agent: string, message: string, command: string) =>
 // sentence, and no command follows it.
 const OLDER_CRD =
   "This cluster's Host schema is older than this Control UI and cannot store: spec.approval.modeCeiling. Nothing was saved. Ask your platform team to apply the current CRDs."
+// Spec §6.3 B1: the older-CRD failure adds the hint, in its own sentence.
+const OLDER_CRD_WITH_HINT = `${OLDER_CRD} ${OLDER_CRD_HINT_TEXT}`
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -286,6 +308,27 @@ async function runNextSwitchTimer(fake: FakeControlApi): Promise<void> {
     })
     clock.advance(clock.timers()[0].remaining)
   })
+}
+
+/**
+ * Moves the virtual clock, inside act, through the switch's backoffs until
+ * the run for foo ends: for runs whose every request is answered, so the only
+ * timer it waits on between attempts is a backoff, never a request's 8 s.
+ */
+async function runSwitchBackoffs(): Promise<void> {
+  for (let backoff = 0; backoff < 40 && isSettingManual('foo'); backoff += 1) {
+    await act(async () => {
+      await vi.waitFor(() => {
+        if (!isSettingManual('foo')) return
+        const timers = clock.timers()
+        expect(timers.length === 1 && timers[0].delay !== 8_000, 'only a backoff pending').toBe(
+          true
+        )
+      })
+      const timers = clock.timers()
+      if (isSettingManual('foo') && timers.length === 1) clock.advance(timers[0].remaining)
+    })
+  }
 }
 
 let clock: VirtualClock
@@ -602,23 +645,19 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('an agent with no approval settings: nothing written, and the command that adds them (#1828 M1)', async () => {
+    it('Tab, created block (B16, D6): on an agent with no approval settings the switch creates them and says so, then step 7', async () => {
       const fake = tabFake(undefined)
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
       await clickAndSettle()
 
-      expect(resultParagraphs()).toEqual([
-        `Manual was not saved. ${NO_APPROVAL_BLOCK}`,
-        FALLBACK_INTRO,
+      expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+        [true, { modeCeiling: 'manual' }],
       ])
-      expect(fallbackShown()).toBe(noBlockFallback('mcp-host', 'foo'))
-      expect(tab.toasts('error'), 'the root toast').toEqual([
-        `Manual was not saved. ${NO_APPROVAL_BLOCK}`,
-      ])
-      expect(reads(fake), "the switch's own read").toHaveLength(1)
-      expect(writes(fake), 'nothing written').toEqual([])
-      expect(fake.stored('foo').spec, 'no block created').not.toHaveProperty('approval')
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
+      expect(resultParagraphs()).toEqual([createdBlockMessage(NO_SKIP)])
+      expect(offSwitchResult()?.querySelector('pre'), 'no command').toBeNull()
+      expect(tab.toasts(), 'no toast: the tab shows the outcome').toEqual([])
       tab.unmount()
     })
 
@@ -637,35 +676,45 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it("shows control-api's warning when the agent has an active Telegram, Slack or Teams channel (#1828 M2)", async () => {
+    it("Tab D11: shows the page's sentence for approval_ceiling_lowered, never control-api's message (#1828 M2)", async () => {
       const fake = tabFake({ modeCeiling: 'auto' }, {}, ['foo'])
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
       await clickAndSettle()
 
+      const [put] = writes(fake)
+      expect(put.response?.status).toBe(200)
+      const answered = controlApiWarnings(put)
+      expect(answered, "control-api's own message, which names a spec path").toHaveLength(1)
       expect(resultParagraphs()).toEqual([
         manualMessage({ already: false, skip: NO_SKIP }),
-        CEILING_WARNING,
+        APPROVAL_LOWERED_SENTENCE,
       ])
       // In the live region, so it is announced with the message.
-      expect(text(switchLiveRegion())).toContain(CEILING_WARNING)
-      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
+      expect(text(switchLiveRegion())).toContain(APPROVAL_LOWERED_SENTENCE)
+      expect(text(offSwitchResult())).not.toContain(answered[0])
+      expect(text(offSwitchResult())).not.toContain('spec.approval')
       expect(tab.toasts(), 'no toast: the tab shows the outcome').toEqual([])
       tab.unmount()
     })
 
-    it("shows control-api's warning when it could not check the agent's channels (#1666 pre-merge F1)", async () => {
+    it("Tab D11: shows the page's sentence for approval_channels_unchecked, never control-api's message (#1666 pre-merge F1)", async () => {
       const fake = tabFake({ modeCeiling: 'auto' }, {}, ['foo'], ['foo'])
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
       await clickAndSettle()
 
+      const [put] = writes(fake)
+      expect(put.response?.status).toBe(200)
+      const answered = controlApiWarnings(put)
+      expect(answered, "control-api's own message, which names a spec path").toHaveLength(1)
       expect(resultParagraphs()).toEqual([
         manualMessage({ already: false, skip: NO_SKIP }),
-        CHANNELS_UNCHECKED_WARNING,
+        APPROVAL_UNCHECKED_SENTENCE,
       ])
-      expect(text(switchLiveRegion())).toContain(CHANNELS_UNCHECKED_WARNING)
-      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
+      expect(text(switchLiveRegion())).toContain(APPROVAL_UNCHECKED_SENTENCE)
+      expect(text(offSwitchResult())).not.toContain(answered[0])
+      expect(text(offSwitchResult())).not.toContain('spec.approval')
       expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
       expect(tab.toasts(), 'no toast: the tab shows the outcome').toEqual([])
       tab.unmount()
@@ -844,7 +893,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       }
     )
 
-    it('the older-CRD failure shows its message and no kubectl command, in the tab and in its root toast', async () => {
+    it('Tab, older CRD: the failure shows its message, then the hint, and no kubectl command, in the tab and in its root toast', async () => {
       // The v0.12.1 CRD lacks modeCeiling: control-api refuses the switch's
       // write with 422 approval_field_unsupported (spec B0 §6.3), and the
       // how-to's command would store nothing either. Its partner, an ordinary
@@ -858,7 +907,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       await approvalSettingsDriver()
       await clickAndSettle()
 
-      const failed = `Manual was not saved. ${OLDER_CRD}`
+      const failed = `Manual was not saved. ${OLDER_CRD_WITH_HINT}`
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [false, 422],
       ])
@@ -871,6 +920,39 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       expect(tab.toasts('error').join(' ')).not.toContain('kubectl')
       expect(fake.stored('foo').spec.approval, 'nothing stored').toEqual({ modeCeiling: 'auto' })
       expect(setToManualButton(), 'it can be pressed again').toHaveTextContent(SET_MANUAL)
+      tab.unmount()
+    })
+
+    it('Tab, no-block failure: a budget-out failure on an agent with no approval settings shows the merge patch that adds them', async () => {
+      // Every switch PUT meets a 409: the version moves just before it
+      // applies, as an HCC status write does (spec E6), until the 20 s budget
+      // runs out. Its partner, the JSON patch on an agent with settings, is
+      // the 403 case above.
+      const fake: FakeControlApi = createFakeControlApi({
+        hosts: { foo: seedHost('foo', {}) },
+        crd: 'current',
+        versionRule: true,
+        schedule: async (point, entry) => {
+          if (point === 'apply' && entry.kind === 'write') fake.bumpVersion('foo', 'status')
+        },
+      })
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      await clickSetToManual()
+      await runSwitchBackoffs()
+      await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+
+      const puts = writes(fake)
+      expect(puts.length, 'the run retried').toBeGreaterThan(1)
+      expect(new Set(puts.map(entry => entry.response?.status))).toEqual(new Set([409]))
+      expect(clock.now(), 'the 20 s budget ran out').toBeGreaterThanOrEqual(20_000)
+      expect(offSwitchResult()).toHaveAttribute('role', 'alert')
+      expect(resultParagraphs()).toEqual([
+        expect.stringMatching(/^Manual was not saved\. /),
+        FALLBACK_INTRO,
+      ])
+      expect(fallbackShown()).toBe(noBlockFallback('mcp-host', 'foo'))
+      expect(fake.stored('foo').spec, 'nothing stored').not.toHaveProperty('approval')
       tab.unmount()
     })
 
@@ -1415,7 +1497,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it("a switch that saves after the tab was left adds control-api's warning to the root toast (#1828 M2)", async () => {
+    it("a switch that saves after the tab was left adds the page's sentence for approval_ceiling_lowered to the root toast (#1828 M2, D11)", async () => {
       const fake = tabFake({ modeCeiling: 'auto' }, {}, ['foo'])
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
@@ -1437,14 +1519,16 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       } finally {
         unsubscribe()
       }
-      const saved = savedFor('foo', undefined, CEILING_WARNING)
+      const saved = savedFor('foo', undefined, [APPROVAL_LOWERED_SENTENCE])
+      expect(controlApiWarnings(writes(fake)[0]), "control-api's own message").toHaveLength(1)
+      expect(saved).not.toContain(controlApiWarnings(writes(fake)[0])[0])
       expect(tab.toasts('success')).toEqual([saved])
       expect(emitted).toEqual([[saved, { tone: 'success', durationMs: 15_000 }]])
       expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
       tab.unmount()
     })
 
-    it("a switch that saves after the tab was left adds control-api's unchecked-channels warning to the root toast (#1666 pre-merge F1)", async () => {
+    it("a switch that saves after the tab was left adds the page's sentence for approval_channels_unchecked to the root toast (#1666 pre-merge F1, D11)", async () => {
       const fake = tabFake({ modeCeiling: 'auto' }, {}, [], ['foo'])
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
@@ -1466,21 +1550,23 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       } finally {
         unsubscribe()
       }
-      const saved = savedFor('foo', undefined, CHANNELS_UNCHECKED_WARNING)
+      const saved = savedFor('foo', undefined, [APPROVAL_UNCHECKED_SENTENCE])
+      expect(controlApiWarnings(writes(fake)[0]), "control-api's own message").toHaveLength(1)
+      expect(saved).not.toContain(controlApiWarnings(writes(fake)[0])[0])
       expect(tab.toasts('success')).toEqual([saved])
       expect(emitted).toEqual([[saved, { tone: 'success', durationMs: 15_000 }]])
       expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
       tab.unmount()
     })
 
-    it('an agent with no approval settings, after the tab was left: the root toast carries the command that adds them (#1828 M1)', async () => {
+    it('an agent with no approval settings, after the tab was left: the root toast says the switch created them (B16, D6)', async () => {
       const fake = tabFake(undefined)
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
-      const read = fake.hold({ method: 'GET', path: FOO })
+      const put = fake.hold({ method: 'PUT', path: FOO })
       await clickSetToManual()
       await act(async () => {
-        await read.arrived
+        await put.arrived
       })
       const emitted: Array<[string, unknown]> = []
       const unsubscribe = subscribeRootToast((message, options) => {
@@ -1489,16 +1575,19 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       try {
         tab.leave()
         await act(async () => {
-          read.deliverNow()
+          put.deliverNow()
         })
-        await waitFor(() => expect(tab.toasts('error')).toHaveLength(1))
+        await waitFor(() => expect(tab.toasts('success')).toHaveLength(1))
       } finally {
         unsubscribe()
       }
-      const failed = `Manual was not saved for agent foo. ${NO_APPROVAL_BLOCK} To set Manual by hand, run: ${noBlockFallback('mcp-host', 'foo')}`
-      expect(tab.toasts('error')).toEqual([failed])
-      expect(emitted).toEqual([[failed, { tone: 'error', durationMs: 30_000 }]])
-      expect(writes(fake), 'nothing written').toEqual([])
+      const saved = savedFor('foo', undefined, [CREATED_BLOCK_TEXT])
+      expect(tab.toasts('success')).toEqual([saved])
+      expect(emitted).toEqual([[saved, { tone: 'success', durationMs: 15_000 }]])
+      expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+        [true, { modeCeiling: 'manual' }],
+      ])
+      expect(fake.stored('foo').spec.approval).toEqual({ modeCeiling: 'manual' })
       tab.unmount()
     })
 
@@ -1536,7 +1625,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it("after the tab was left, the older-CRD failure's root toast names the agent and carries no command", async () => {
+    it("after the tab was left, the older-CRD failure's root toast names the agent, carries the hint and no command", async () => {
       // As in the tab: the v0.12.1 CRD lacks modeCeiling, and control-api
       // refuses the switch's write (spec B0 §6.3). Its partner, a continuation
       // that carries the command, is the 403 case above.
@@ -1567,7 +1656,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       } finally {
         unsubscribe()
       }
-      const failed = `Manual was not saved for agent foo. ${OLDER_CRD}`
+      const failed = `Manual was not saved for agent foo. ${OLDER_CRD_WITH_HINT}`
       expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
         [false, 422],
       ])

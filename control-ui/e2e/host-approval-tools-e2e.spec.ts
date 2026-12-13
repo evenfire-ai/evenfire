@@ -181,7 +181,8 @@ test.describe('Approvals tab E2E -- per-tool overrides, off switch, version rule
   })
 
   test('HAT4. "Set to Manual now" stores Manual', async () => {
-    // The switch never creates an approval block, so the Host needs one.
+    // A Host with approval settings of its own (resetApprovalTools keeps the
+    // block), so the switch writes Manual into it and creates none.
     await resetApprovalTools(page)
     await openApprovalsTab(page)
     await page.getByRole('button', { name: 'Set to Manual now', exact: true }).click()
