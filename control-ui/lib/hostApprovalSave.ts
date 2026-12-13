@@ -448,23 +448,110 @@ function refusal(
 }
 
 /**
- * Step 13: after a PUT with no answer, or a 5xx, a fresh read decides. It is a
- * success, seeded from that read, only if it holds the draft. The inheritance
- * check does not apply to it: a block holding exactly what this save sent is
- * the save's own outcome, whoever's write stored it.
+ * Step 2 of the per-tool and card saves: a read of its own, on their 10 s
+ * timer; the signal keeps it out of the in-flight GET join. Step 14: a read
+ * that failed or timed out is the error to show. Nothing was written, so the
+ * caller keeps the draft.
  */
+async function readForSave(
+  clock: ApprovalClock,
+  host: string
+): Promise<{ kind: 'read'; fresh: HostResource } | { kind: 'error'; message: string }> {
+  const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal => getHost(host, { signal }))
+  if (read.state === 'answered') return { kind: 'read', fresh: read.value }
+  return {
+    kind: 'error',
+    message: read.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(read.error),
+  }
+}
+
+/**
+ * Step 7 of the per-tool and card saves: the fresh read's spec with
+ * `nextBlock` as its `approval`, under that read's version, on their 10 s
+ * timer.
+ */
+function putForSave(
+  clock: ApprovalClock,
+  host: string,
+  fresh: HostResource,
+  version: string,
+  nextBlock: Record<string, unknown>
+): Promise<Settled<unknown>> {
+  // getHost answers a Host, which carries a spec object.
+  const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
+  return timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
+    apiSend(
+      'PUT',
+      `/api/v1/admin/hosts/${encodeURIComponent(host)}`,
+      { metadata: { resourceVersion: version }, spec: { ...spec, approval: nextBlock } },
+      {},
+      {},
+      { signal }
+    )
+  )
+}
+
+/**
+ * What the per-tool and card saves do after their PUT:
+ * - `stored`: the answer holds a Host (without its `warnings`); the save
+ *   checks it (step 9). `answer` is the whole body, for step 10's warnings.
+ * - `retry`: a 409, the Host changed since this attempt's read (step 8).
+ * - `stop`: step 11's refusal of a 422, or step 12's formatted error of
+ *   another 4xx. apiSend has already sent a 401 down the session path.
+ * - `reread`: no answer, a 5xx (the proxy's 502 and 504 included), or an
+ *   answer this save cannot read, which tells it no more than no answer
+ *   (step 13).
+ */
+type PutStep =
+  | { step: 'stored'; stored: HostResource; answer: unknown }
+  | { step: 'retry' }
+  | {
+      step: 'stop'
+      outcome: Extract<ToolsSaveOutcome, { kind: 'refused' | 'error' | 'unsupported' }>
+    }
+  | { step: 'reread' }
+
+function stepAfterPut(put: Settled<unknown>): PutStep {
+  if (put.state === 'answered') {
+    const stored = answeredHost(put.value)
+    return stored === undefined ? { step: 'reread' } : { step: 'stored', stored, answer: put.value }
+  }
+  const status = put.timedOut ? undefined : statusOf(put.error)
+  if (status === 409) return { step: 'retry' }
+  if (status === 422) return { step: 'stop', outcome: refusal(put.error) }
+  if (status !== undefined && status < 500) {
+    return { step: 'stop', outcome: { kind: 'error', message: messageOf(put.error) } }
+  }
+  return { step: 'reread' }
+}
+
+/**
+ * Step 13 of the per-tool and card saves: after a PUT with no answer, or a
+ * 5xx, a fresh read decides. It gives the read Host only if `holds` finds the
+ * save's draft in its block; each save maps that to its own `saved`, and
+ * undefined to `maybe`. The inheritance check does not apply to it: a block
+ * holding exactly the draft is the save's own outcome, whoever's write
+ * stored it.
+ */
+async function rereadHolding(
+  clock: ApprovalClock,
+  host: string,
+  holds: (block: Record<string, unknown> | undefined) => boolean
+): Promise<HostResource | undefined> {
+  const read = await readForSave(clock, host)
+  // A failed re-read leaves the outcome unknown. Its own error is not shown:
+  // the message tells the admin to reload, which shows what is stored.
+  if (read.kind === 'read' && holds(approvalBlockOf(read.fresh))) return read.fresh
+  return undefined
+}
+
+/** The per-tool save's step 13 (`rereadHolding`): saved from the re-read, or maybe. */
 async function decideFromReread(
   clock: ApprovalClock,
   input: ToolsSaveInput
 ): Promise<ToolsSaveOutcome> {
-  const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
-    getHost(input.host, { signal })
-  )
-  // A failed re-read leaves the outcome unknown. Its own error is not shown:
-  // the message tells the admin to reload, which shows what is stored.
-  if (read.state === 'answered' && holdsSave(approvalBlockOf(read.value), input)) {
-    return { kind: 'saved', stored: read.value, via: 'reread' }
-  }
+  const stored = await rereadHolding(clock, input.host, block => holdsSave(block, input))
+  if (stored) return { kind: 'saved', stored, via: 'reread' }
   return { kind: 'maybe', message: MAYBE_MESSAGE }
 }
 
@@ -480,21 +567,12 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
   }
   const firstSave = firstSavePolicy !== undefined
   const { clock } = getApprovalClock()
-  const path = `/api/v1/admin/hosts/${encodeURIComponent(input.host)}`
 
   for (let attempt = 1; attempt <= PER_TOOL_MAX_ATTEMPTS; attempt += 1) {
-    // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
-    const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
-      getHost(input.host, { signal })
-    )
-    // Step 14: nothing was written, so the caller keeps the draft and shows this.
-    if (read.state === 'failed') {
-      return {
-        kind: 'error',
-        message: read.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(read.error),
-      }
-    }
-    const fresh = read.value
+    // Steps 2 and 14.
+    const read = await readForSave(clock, input.host)
+    if (read.kind === 'error') return read
+    const { fresh } = read
     const freshBlock = approvalBlockOf(fresh)
 
     // Step 3: the block appeared, or disappeared, since the section's base.
@@ -525,52 +603,31 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
     // Step 7: never a PUT without the version of this read.
     const version = versionOf(fresh)
     if (version === undefined) return { kind: 'error', message: HOST_RELOAD_TO_SAVE_MESSAGE }
-    const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
-    const put = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
-      apiSend(
-        'PUT',
-        path,
-        { metadata: { resourceVersion: version }, spec: { ...spec, approval: nextBlock } },
-        {},
-        {},
-        { signal }
-      )
-    )
+    const after = stepAfterPut(await putForSave(clock, input.host, fresh, version, nextBlock))
+    // Step 8.
+    if (after.step === 'retry') continue
+    // Steps 11 and 12.
+    if (after.step === 'stop') return after.outcome
+    // Step 13.
+    if (after.step === 'reread') return decideFromReread(clock, input)
 
-    if (put.state === 'answered') {
-      const stored = answeredHost(put.value)
-      // An answer this save cannot read tells it no more than no answer.
-      if (stored === undefined) return decideFromReread(clock, input)
-      // Step 9.
-      const unstored = unstoredLeaves(nextBlock, approvalBlockOf(stored))
-      if (unstored.length > 0) {
-        return {
-          kind: 'not_stored',
-          fields: unstored.map(([field]) => field),
-          live: Object.fromEntries(unstored),
-        }
-      }
-      // Step 10, with the answer's approval warnings: `stored` is without them.
-      const approvalWarnings = approvalWarningCodesOf(put.value)
+    // Step 9.
+    const unstored = unstoredLeaves(nextBlock, approvalBlockOf(after.stored))
+    if (unstored.length > 0) {
       return {
-        kind: 'saved',
-        stored,
-        via: 'response',
-        ...(approvalWarnings.length > 0 ? { approvalWarnings } : {}),
+        kind: 'not_stored',
+        fields: unstored.map(([field]) => field),
+        live: Object.fromEntries(unstored),
       }
     }
-
-    const status = put.timedOut ? undefined : statusOf(put.error)
-    // Step 8: the Host changed since this attempt's read.
-    if (status === 409) continue
-    // Step 11.
-    if (status === 422) return refusal(put.error)
-    // Step 12: another 4xx. apiSend has already sent a 401 down the session path.
-    if (status !== undefined && status < 500) {
-      return { kind: 'error', message: messageOf(put.error) }
+    // Step 10, with the answer's approval warnings: `stored` is without them.
+    const approvalWarnings = approvalWarningCodesOf(after.answer)
+    return {
+      kind: 'saved',
+      stored: after.stored,
+      via: 'response',
+      ...(approvalWarnings.length > 0 ? { approvalWarnings } : {}),
     }
-    // Step 13: no answer, or a 5xx (the proxy's 502 and 504 included).
-    return decideFromReread(clock, input)
   }
   return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
 }
@@ -779,30 +836,21 @@ function cardSettingValues(settings: CardSettings): Record<string, unknown> {
 }
 
 /**
- * Step 13: after a PUT with no answer, or a 5xx, a fresh read decides. It is a
- * success only if it holds the draft, first-save condition included. The
- * inheritance check does not apply to it: a block holding exactly the draft
- * is the save's own outcome, whoever's write stored it.
+ * The card save's step 13 (`rereadHolding`): saved from the re-read, with no
+ * warnings (a warning in the lost answer is not shown), or maybe.
  */
 async function decideSettingsFromReread(
   clock: ApprovalClock,
   input: SettingsSaveInput
 ): Promise<SettingsSaveOutcome> {
-  const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
-    getHost(input.host, { signal })
-  )
-  // A failed re-read leaves the outcome unknown. Its own error is not shown:
-  // the message tells the admin to reload, which shows what is stored.
-  if (read.state === 'answered' && holdsSettings(approvalBlockOf(read.value), input.draft)) {
-    return { kind: 'saved', stored: read.value, via: 'reread', warnings: [] }
-  }
+  const stored = await rereadHolding(clock, input.host, block => holdsSettings(block, input.draft))
+  if (stored) return { kind: 'saved', stored, via: 'reread', warnings: [] }
   return { kind: 'maybe', message: MAYBE_MESSAGE }
 }
 
 /**
  * Steps 7–13 for one attempt's PUT: `retry` after a 409 (step 8), else the
- * save's outcome. The PUT carries the fresh spec with `nextBlock` as its
- * block, under the fresh read's version.
+ * save's outcome.
  */
 async function putSettings(
   clock: ApprovalClock,
@@ -811,55 +859,33 @@ async function putSettings(
   version: string,
   nextBlock: Record<string, unknown>
 ): Promise<SettingsSaveOutcome | 'retry'> {
-  // As in saveTools: getHost answers a Host, which carries a spec object.
-  const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
-  const put = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
-    apiSend(
-      'PUT',
-      `/api/v1/admin/hosts/${encodeURIComponent(input.host)}`,
-      { metadata: { resourceVersion: version }, spec: { ...spec, approval: nextBlock } },
-      {},
-      {},
-      { signal }
-    )
-  )
+  const after = stepAfterPut(await putForSave(clock, input.host, fresh, version, nextBlock))
+  // Step 8.
+  if (after.step === 'retry') return 'retry'
+  // Steps 11 and 12.
+  if (after.step === 'stop') return after.outcome
+  // Step 13.
+  if (after.step === 'reread') return decideSettingsFromReread(clock, input)
 
-  if (put.state === 'answered') {
-    const stored = answeredHost(put.value)
-    // An answer this save cannot read tells it no more than no answer.
-    if (stored === undefined) return decideSettingsFromReread(clock, input)
-    // Step 9: against the draft, not the request, so a fault in step 5 is
-    // not reported as saved. A CRD default counts as stored.
-    const live = cardSettingsOf(approvalBlockOf(stored))
-    const fields = cardSettingDifferences(draftSettings(input.draft), live)
-    if (fields.length > 0) {
-      const values = cardSettingValues(live)
-      return {
-        kind: 'not_stored',
-        fields,
-        live: Object.fromEntries(fields.map(field => [field, values[field]])),
-      }
-    }
-    // Step 10, with the answer's approval warnings: `stored` is without them.
+  // Step 9: against the draft, not the request, so a fault in step 5 is not
+  // reported as saved. A CRD default counts as stored.
+  const live = cardSettingsOf(approvalBlockOf(after.stored))
+  const fields = cardSettingDifferences(draftSettings(input.draft), live)
+  if (fields.length > 0) {
+    const values = cardSettingValues(live)
     return {
-      kind: 'saved',
-      stored,
-      via: 'response',
-      warnings: approvalWarningCodesOf(put.value),
+      kind: 'not_stored',
+      fields,
+      live: Object.fromEntries(fields.map(field => [field, values[field]])),
     }
   }
-
-  const status = put.timedOut ? undefined : statusOf(put.error)
-  // Step 8: the Host changed since this attempt's read.
-  if (status === 409) return 'retry'
-  // Step 11.
-  if (status === 422) return refusal(put.error)
-  // Step 12: another 4xx. apiSend has already sent a 401 down the session path.
-  if (status !== undefined && status < 500) {
-    return { kind: 'error', message: messageOf(put.error) }
+  // Step 10, with the answer's approval warnings: `stored` is without them.
+  return {
+    kind: 'saved',
+    stored: after.stored,
+    via: 'response',
+    warnings: approvalWarningCodesOf(after.answer),
   }
-  // Step 13: no answer, or a 5xx (the proxy's 502 and 504 included).
-  return decideSettingsFromReread(clock, input)
 }
 
 /**
@@ -872,18 +898,10 @@ export async function saveSettings(input: SettingsSaveInput): Promise<SettingsSa
   const { clock } = getApprovalClock()
 
   for (let attempt = 1; attempt <= PER_TOOL_MAX_ATTEMPTS; attempt += 1) {
-    // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
-    const read = await timed(clock, PER_TOOL_REQUEST_TIMEOUT_MS, signal =>
-      getHost(input.host, { signal })
-    )
-    // Step 14: nothing was written, so the caller keeps the draft and shows this.
-    if (read.state === 'failed') {
-      return {
-        kind: 'error',
-        message: read.timedOut ? REQUEST_TIMED_OUT_MESSAGE : messageOf(read.error),
-      }
-    }
-    const fresh = read.value
+    // Steps 2 and 14.
+    const read = await readForSave(clock, input.host)
+    if (read.kind === 'error') return read
+    const { fresh } = read
     const freshBlock = approvalBlockOf(fresh)
 
     // Step 3: the block appeared, or disappeared, since the base.
