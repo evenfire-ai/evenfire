@@ -8,8 +8,9 @@
  *   block `{ modeCeiling: 'manual' }`. Red on the B0 head: the switch sends no
  *   PUT and shows the no-block message.
  * - U29: the same press on a cluster whose Host CRD predates `modeCeiling`
- *   ends in the older-CRD message and a pointer to the Modes and channels
- *   card. Red on the B0 head: no PUT is sent.
+ *   is refused with control-api's 422 `approval_field_unsupported` and ends
+ *   in the older-CRD message, followed at once by a pointer to the Modes and
+ *   channels card. Red on the B0 head: no PUT is sent.
  * - U20 (B17, baseline): a per-tool save takes the ceiling, policy and
  *   channels of the stored Host, not those of its form. Green on the B0 head.
  *
@@ -89,10 +90,13 @@ describe('HostApprovalsTab — Modes and channels readiness scenarios', () => {
 
     const puts = writes(fake)
     expect(puts.map(entry => [entry.applied, entry.response?.status])).toEqual([[false, 422]])
+    const refusal = puts[0].response?.body as { error?: unknown }
+    expect(refusal.error, "control-api's older-CRD refusal").toBe('approval_field_unsupported')
     expect(fake.stored('foo').spec.approval, 'nothing stored').toBeUndefined()
-    const shown = text(offSwitchResult())
-    expect(shown).toContain(fieldsUnsupportedMessage(['spec.approval.modeCeiling']))
-    expect(shown).toContain(UNTIL_THEN)
+    // The pointer follows the older-CRD message at once, in that order.
+    expect(text(offSwitchResult())).toContain(
+      `${fieldsUnsupportedMessage(['spec.approval.modeCeiling'])} ${UNTIL_THEN}`
+    )
     expect(text(document.body)).not.toContain('kubectl')
     tab.unmount()
   })
