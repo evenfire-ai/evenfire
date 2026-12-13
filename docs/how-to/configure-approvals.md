@@ -546,6 +546,14 @@ agent's settings. It reads the Host, and if the stored ceiling is already
 nothing. A block with no `modeCeiling` is not Manual: its Telegram, Slack and
 Teams sessions run at Allow all, so the button writes `manual` there too.
 
+If a save of the **Modes and channels** card on the same page raises a
+setting and its write is still on its way when the button reads Manual, the
+button does not report "It was already Manual". It waits for that save and
+reads again, and writes `manual` over a raise that landed. If its 20 seconds
+end first, the page says "Manual may not hold: a save from this page was
+still in flight. Press again." A save from another browser tab or another
+admin is not waited for.
+
 On a Host with no `spec.approval`, Telegram, Slack and Teams sessions run at
 Allow all, so the button writes there too: it creates the approval block
 `{ modeCeiling: manual }`. mcp-host then uses that block instead of the

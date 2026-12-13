@@ -28,7 +28,8 @@
  * 7). Two page-wide counts per Host keep a card raise and the switch of the
  * same browser tab from racing (spec §6.3 B1): the switch runs started, which
  * the card save checks before each PUT (its step 7), and the card saves that
- * raise and have a PUT in flight, which the switch reads.
+ * raise and have a PUT in flight, which the switch reads as each of its reads
+ * is sent, and waits on when that read finds Manual (its step 3).
  */
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import { type HostResource, REQUEST_TIMED_OUT_MESSAGE, apiSend, getHost } from './api'
@@ -1120,6 +1121,15 @@ const KUBERNETES_NAME =
 const NO_HOST_MESSAGE = 'Control API answered without a Host.'
 
 /**
+ * Spec §6.3 B1 ("A raise of this tab already sent", row B1g): the failure of
+ * a run whose read found Manual while a card save of this page that raises
+ * had a PUT in flight, and whose 20 s budget ended before that save settled.
+ * The run wrote nothing, and the raise may still land.
+ */
+export const IN_FLIGHT_RAISE_MESSAGE =
+  'Manual may not hold: a save from this page was still in flight. Press again.'
+
+/**
  * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
  * `manual` (or a present value that is not a mode). An absent `modeCeiling`,
  * or no `spec.approval` at all, is not Manual: mcp-host then runs Telegram,
@@ -1154,7 +1164,9 @@ const NO_HOST_MESSAGE = 'Control API answered without a Host.'
  *   message (`fieldsUnsupportedMessage`) for control-api's 422
  *   `approval_field_unsupported`, each `field: message` of any other 422,
  *   the step-9 message for a PUT answer that does not hold Manual, or
- *   "Reload the page to save" for a read with no version. `fallback` is the
+ *   "Reload the page to save" for a read with no version, or
+ *   `IN_FLIGHT_RAISE_MESSAGE` when the budget ended while the run waited for
+ *   this page's raising card saves (step 3, D5w). `fallback` is the
  *   first of these that applies (spec §6.3 B1):
  *   1. null after that older-CRD 422, even when the run's last read had no
  *      block: on such a cluster the JSON patch stores nothing either, and
@@ -1185,6 +1197,12 @@ export type OffSwitchOutcome =
 /** An attempt the run makes again (step 4), after `retryAfterMs` and a backoff. */
 type OffSwitchRetry = { kind: 'retry'; message: string; retryAfterMs: number }
 
+/**
+ * Step 3, D5w: this page's raising card saves settled inside the budget while
+ * the run waited, so it reads again at once, with no backoff.
+ */
+type OffSwitchReread = { kind: 'reread' }
+
 type OffSwitchRun = {
   host: string
   clock: ApprovalClock
@@ -1200,6 +1218,8 @@ type OffSwitchRun = {
   lastReadNoBlock: boolean
   /** The run's latest PUT was built on a read with no `spec.approval` (`created`). */
   lastPutNoBlock: boolean
+  /** Step 4's budget: no attempt starts after this time on `clock`. */
+  deadline: number
 }
 
 /**
@@ -1286,9 +1306,13 @@ async function runOffSwitch(
     mayHaveWritten: false,
     lastReadNoBlock: false,
     lastPutNoBlock: false,
+    deadline,
   }
-  for (let retry = 1; ; retry += 1) {
+  for (let retry = 1; ; ) {
     const result = await offSwitchAttempt(run)
+    // Step 3, D5w: the wait for this page's raising saves ended inside the
+    // budget. The next read starts now; it is no retry, so no backoff.
+    if (result.kind === 'reread') continue
     if (result.kind === 'saved' && run.manifestBefore) {
       return { ...result, manifestBefore: run.manifestBefore }
     }
@@ -1303,12 +1327,22 @@ async function runOffSwitch(
     // A timer can fire late (a throttled background tab): the next attempt
     // still never starts after the deadline.
     if (clock.now() > deadline) return offSwitchFailed(run, result.message)
+    retry += 1
   }
 }
 
 /** One attempt (steps 2–5): a fresh read, and a PUT unless it is already Manual. */
-async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | OffSwitchRetry> {
+async function offSwitchAttempt(
+  run: OffSwitchRun
+): Promise<OffSwitchOutcome | OffSwitchRetry | OffSwitchReread> {
   const { clock, host } = run
+  // Step 3, D5w: this page's raising card saves in flight as the read is
+  // sent, not as its answer arrives. control-api can serve this read before
+  // it applies a raise PUT whose answer then reaches the browser first: by
+  // the time this read's answer arrives the count is back to 0, though the
+  // raise landed after what the read shows (Ruling 11). Nothing awaits
+  // between this count and the read leaving.
+  const raisingAtRead = raisingSavesInFlight(host)
   // Step 2: a read of its own; the signal keeps it out of the in-flight GET join.
   const read = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
     getHost(host, { signal })
@@ -1347,9 +1381,18 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   // lets the tab say so. Only a run that sent nothing that may have landed
   // says "already".
   if (ceilingIsManual(block)) {
+    // A PUT of this run that may have landed fences every raise PUT read
+    // before it: the Host changed since this run's first read, which was not
+    // Manual, so such a raise meets a 409 and its retry stops at the card's
+    // switch check. No wait is needed here.
     if (run.mayHaveWritten) {
       return { kind: 'saved', stored: fresh, warnings: [], created: run.lastPutNoBlock }
     }
+    // D5w (spec §6.3 B1, row B1g): never "already" while a raise of this
+    // page was in flight when the read was sent, or is now. That raise can
+    // land after this read. Wait for it inside the budget, then read again:
+    // a raise that landed is not Manual, and the next attempt writes Manual.
+    if (raisingAtRead > 0 || raisingSavesInFlight(host) > 0) return waitForRaises(run)
     return { kind: 'already', stored: fresh }
   }
 
@@ -1426,6 +1469,23 @@ async function offSwitchAttempt(run: OffSwitchRun): Promise<OffSwitchOutcome | O
   // write may have landed, so from here this run never says "already".
   run.mayHaveWritten = true
   return { kind: 'retry', message, retryAfterMs: 0 }
+}
+
+/**
+ * Step 3, D5w: waits for this page's raising card saves of the run's Host to
+ * settle, until the run's deadline. Settled inside the budget, the run reads
+ * again. Otherwise it fails with `IN_FLIGHT_RAISE_MESSAGE`: it wrote nothing
+ * (a run whose PUT may have landed never waits), so `mayHaveSaved` is false,
+ * and its last read showed a block, so the fallback is the JSON patch.
+ */
+async function waitForRaises(run: OffSwitchRun): Promise<OffSwitchOutcome | OffSwitchReread> {
+  const waited = await waitForRaisingSaves(run.host, run.clock, run.deadline)
+  // The wait's own timer can fire late (a throttled background tab), after a
+  // raise that settled past the deadline: no read starts after it either.
+  if (waited === 'timeout' || run.clock.now() > run.deadline) {
+    return offSwitchFailed(run, IN_FLIGHT_RAISE_MESSAGE)
+  }
+  return { kind: 'reread' }
 }
 
 /**

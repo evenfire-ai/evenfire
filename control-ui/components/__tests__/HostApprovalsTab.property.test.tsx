@@ -112,6 +112,7 @@ import { apiSend } from '../../lib/api'
 import { looseningItems } from '../../lib/approvalLoosening'
 import {
   type ApprovalWarningCode,
+  IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
   type ToolsSaveInput,
   type ToolsSaveOutcome,
@@ -1362,9 +1363,11 @@ function settleSwitch(w: World, record: SwitchRecord): void {
     const expected =
       outcome.kind !== 'failed'
         ? 'Manual is saved.'
-        : switchMayHaveSaved(w, record) && !switchSettledNotManual(w, record)
-          ? 'Manual may have been saved. Reload to check.'
-          : 'Manual was not saved.'
+        : outcome.message === IN_FLIGHT_RAISE_MESSAGE
+          ? IN_FLIGHT_RAISE_MESSAGE
+          : switchMayHaveSaved(w, record) && !switchSettledNotManual(w, record)
+            ? 'Manual may have been saved. Reload to check.'
+            : 'Manual was not saved.'
     // Shown in the tab that ran it; a continuation is shown by its toast.
     record.shown = result.startsWith(expected)
     if (!record.shown) {
@@ -1460,9 +1463,19 @@ type ToastDue = {
   onShown?: () => void
 }
 
-/** The approval toasts (spec §6.3 step 7, §6.4 step 10, §6.5): every other toast is the page's. */
+/**
+ * The approval toasts (spec §6.3 step 7, §6.4 step 10, §6.5): every other toast
+ * is the page's. A switch that waited for a raise of this page until its
+ * budget ended toasts its message alone in its tab, and "For agent <name>: "
+ * before it in a continuation (§6.3 B1, D5w).
+ */
 function isApprovalToast(text: string): boolean {
-  return text.startsWith('Per-tool overrides') || text.startsWith('Manual ')
+  return (
+    text.startsWith('Per-tool overrides') ||
+    text.startsWith('Manual ') ||
+    text.startsWith(IN_FLIGHT_RAISE_MESSAGE) ||
+    text.startsWith('For agent ')
+  )
 }
 
 /** The toast each outcome that settled this step owes, by the copy of spec §6.3, §6.5 and Task 21c. */
@@ -1523,15 +1536,20 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       outcome.kind === 'failed' &&
       switchMayHaveSaved(w, record) &&
       !switchSettledNotManual(w, record)
+    // §6.3 B1, D5w: the run waited for a raise of this page until its budget
+    // ended. Its message is the whole text, with no lead.
+    const inFlight = outcome.kind === 'failed' && outcome.message === IN_FLIGHT_RAISE_MESSAGE
     if (switchInInstance(w, record)) {
       // In its tab the result shows the outcome; only a failure also toasts.
       if (outcome.kind === 'failed') {
-        const lead = mayHaveSaved
-          ? 'Manual may have been saved. Reload to check. '
-          : 'Manual was not saved. '
+        const lead = inFlight
+          ? IN_FLIGHT_RAISE_MESSAGE
+          : mayHaveSaved
+            ? 'Manual may have been saved. Reload to check. '
+            : 'Manual was not saved. '
         due.push({
           owner,
-          matches: text => text.startsWith(lead),
+          matches: text => (inFlight ? text === lead : text.startsWith(lead)),
           tone: 'error',
           property: 'L4',
         })
@@ -1542,9 +1560,11 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
       record.shown = true
     }
     if (outcome.kind === 'failed') {
-      const text = mayHaveSaved
-        ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
-        : `Manual was not saved for agent ${record.agent}. `
+      const text = inFlight
+        ? `For agent ${record.agent}: ${IN_FLIGHT_RAISE_MESSAGE} `
+        : mayHaveSaved
+          ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
+          : `Manual was not saved for agent ${record.agent}. `
       // The kubectl command follows unless the outcome has none: after the
       // older-CRD 422 (§6.3) it stores nothing on that cluster either.
       const command = 'To set Manual by hand, run: kubectl'

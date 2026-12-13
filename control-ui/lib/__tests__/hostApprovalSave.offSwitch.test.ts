@@ -45,16 +45,25 @@ import {
   getHost,
   setGlobalAuthErrorHandler,
 } from '../api'
+import { approvalBlockOf, cardSettingsOf } from '../approvalEffective'
+import { cardLooseningLines } from '../approvalLoosening'
 import {
+  IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
+  type SettingsDraft,
+  type SettingsSaveInput,
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
+  buildSettingsBlock,
   fieldsUnsupportedMessage,
   isSettingManual,
   notStoredMessage,
+  raisingSavesInFlight,
+  saveSettings,
   saveTools,
   setManualNow,
   subscribeSettingManual,
+  switchRunsStarted,
 } from '../hostApprovalSave'
 import { __resetReadRequestCacheForTests } from '../readRequestCache'
 
@@ -260,6 +269,41 @@ function storedApproval(fake: FakeControlApi): unknown {
 /** The `spec.approval` a logged PUT sent. */
 function sentApproval(entry: FakeLogEntry): unknown {
   return (entry.body as { spec: Record<string, unknown> }).spec.approval
+}
+
+/** The `spec.approval` of the Host a logged read answered. */
+function approvalRead(entry: FakeLogEntry): unknown {
+  return (entry.response?.body as HostObject).spec.approval
+}
+
+/**
+ * The Modes and channels card's save (spec §6.9) that raises foo's highest
+ * mode to Auto: its base is foo as the fake stores it now (Edit), its dialog's
+ * lines are confirmed, and no switch run of this page was going at Save or
+ * has started since.
+ */
+function raiseToAuto(fake: FakeControlApi): SettingsSaveInput {
+  const stored = fake.stored('foo')
+  const block = approvalBlockOf(stored)
+  const base = { block, blockExists: block !== undefined, generation: stored.metadata.generation }
+  const shown = cardSettingsOf(block)
+  const policy = shown.policy === 'open' ? 'channel_users' : shown.policy
+  if (typeof policy !== 'string') throw new Error('test bases hold a known policy')
+  const draft: SettingsDraft = {
+    highestMode: 'auto',
+    policy,
+    channels: structuredClone(shown.channels),
+  }
+  return {
+    host: 'foo',
+    base,
+    draft,
+    confirmedLines: cardLooseningLines({
+      before: block,
+      after: buildSettingsBlock(block, base, draft),
+    }),
+    switchMark: { runningAtSave: false, startedAtSave: switchRunsStarted('foo') },
+  }
 }
 
 /** The version of the Host a logged read answered. */
@@ -1124,6 +1168,155 @@ describe('Set to Manual now (spec §6.3)', () => {
       // and its next read found Manual, which it did not write.
       expect(await drive(fresh)).toEqual({ kind: 'already', stored: fake.stored('foo') })
       expect(isSettingManual('foo')).toBe(false)
+    })
+  })
+
+  describe('a raise of this tab already sent (spec §6.3 B1, row B1g, D5w)', () => {
+    it("U24w (B1g): a read of Manual while this tab's raise is in flight waits, reads again and writes Manual after the raise", async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveSettings(raiseToAuto(fake))
+      // The card's PUT is held at its apply.
+      await cardPut.arrived
+      expect(raisingSavesInFlight('foo'), 'the raise in flight').toBe(1)
+      const switching = track(setManualNow('foo'))
+      await vi.waitFor(() => expect(reads(fake).filter(entry => entry.delivered)).toHaveLength(2))
+      await flush()
+      expect(approvalRead(reads(fake)[1]), "the switch's read").toEqual({ modeCeiling: 'manual' })
+      expect(raisingSavesInFlight('foo'), 'when that read was answered').toBe(1)
+      expect(switching.settled, 'it waits; it does not report Already Manual').toBe(false)
+
+      cardPut.deliverNow()
+      expect(await saving, 'the raise landed').toMatchObject({ kind: 'saved', via: 'response' })
+      const outcome = await switching.promise
+
+      expect(outcome).toEqual(savedManual(fake.stored('foo')))
+      expect(reads(fake).map(approvalRead), 'the card, the switch, its re-read').toEqual([
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'auto' },
+      ])
+      const [raise, lower] = writes(fake)
+      expect([sentApproval(raise), sentApproval(lower)]).toEqual([
+        { modeCeiling: 'auto' },
+        { modeCeiling: 'manual' },
+      ])
+      expect([raise.applied, lower.applied]).toEqual([true, true])
+      expect(lower.seq, "the switch's PUT after the card's applied PUT").toBeGreaterThan(raise.seq)
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it("Ruling 11 (B1g): the count is taken when the read is sent: a raise answered before the read's answer still makes the run read again", async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const saving = saveSettings(raiseToAuto(fake))
+      await cardPut.arrived
+      const switchRead = fake.hold({ method: 'GET', path: FOO })
+      const switching = track(setManualNow('foo'))
+      // control-api serves the switch's read before it applies the raise.
+      await switchRead.arrived
+      expect(approvalRead(reads(fake)[1]), "the switch's read").toEqual({ modeCeiling: 'manual' })
+      // Then it applies the raise, whose answer reaches the browser before the
+      // read's: the count is back to 0 when the read's answer arrives.
+      cardPut.deliverNow()
+      expect(await saving, 'the raise landed').toMatchObject({ kind: 'saved', via: 'response' })
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto' })
+      expect(raisingSavesInFlight('foo'), "when the read's answer arrives").toBe(0)
+      switchRead.deliverNow()
+      const outcome = await switching.promise
+
+      expect(outcome, 'not Already Manual').toEqual(savedManual(fake.stored('foo')))
+      expect(reads(fake).map(approvalRead), 'the card, the switch, its re-read').toEqual([
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'manual' },
+        { modeCeiling: 'auto' },
+      ])
+      const [raise, lower] = writes(fake)
+      expect([raise.applied, lower.applied]).toEqual([true, true])
+      expect(lower.seq, "the switch's PUT after the card's applied PUT").toBeGreaterThan(raise.seq)
+      expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+    })
+
+    it('wait timeout (B1g): a raise still in flight when the budget ends fails the run with nothing written; with none in flight, Manual is already at once', async () => {
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      const saving = track(saveSettings(raiseToAuto(fake)))
+      await cardPut.arrived
+      // control-api never applies or answers the card's PUT, nor its step-13
+      // re-read: the raise counts for its two 10 s timers, the whole budget of
+      // a switch that starts with it.
+      cardPut.hang()
+      const switching = track(setManualNow('foo'))
+      await vi.waitFor(() => expect(reads(fake).filter(entry => entry.delivered)).toHaveLength(2))
+      const cardReread = fake.hold({ method: 'GET', path: FOO })
+      clock.advance(10_000)
+      await cardReread.arrived
+      cardReread.hang()
+      await flush()
+      expect(switching.settled, 'still waiting at 10 s').toBe(false)
+      clock.advance(10_000)
+      const outcome = await switching.promise
+
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: IN_FLIGHT_RAISE_MESSAGE,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
+      })
+      expect(approvalRead(reads(fake)[1]), "the switch's read saw Manual").toEqual({
+        modeCeiling: 'manual',
+      })
+      expect(reads(fake), 'no read of the switch after its first').toHaveLength(3)
+      expect(writes(fake), "the card's PUT only").toHaveLength(1)
+      expect(writes(fake)[0]).toMatchObject({ applied: false, delivered: false })
+      expect(storedApproval(fake), 'nothing written').toEqual({ modeCeiling: 'manual' })
+      expect(await saving.promise, 'the card save').toMatchObject({ kind: 'maybe' })
+      expect(raisingSavesInFlight('foo')).toBe(0)
+
+      // Partner: with no raising save in flight, a read of Manual is already,
+      // with no wait.
+      const timersBefore = clock.delays.length
+      const again = await setManualNow('foo')
+      expect(again).toEqual({ kind: 'already', stored: fake.stored('foo') })
+      expect(clock.delays.slice(timersBefore), "only the read's own timer").toEqual([REQUEST_MS])
+    })
+
+    it('a raise that settles only after the budget, its wait timer late, still fails the run: no read starts after 20 s', async () => {
+      // A throttled background tab: the card's 10 s timers fire 0.5 s late
+      // and the wait's 3 s late, while the switch's own request timers keep
+      // time. The raise settles at 21 s, past the budget, before the wait's
+      // timer fires.
+      __setApprovalClockForTests(
+        {
+          ...clock,
+          setTimeout: (fn, ms) =>
+            clock.setTimeout(fn, ms === REQUEST_MS ? ms : ms === 10_000 ? ms + 500 : ms + 3_000),
+        },
+        seededRandom(17)
+      )
+      const fake = createFake({ modeCeiling: 'manual' })
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      void saveSettings(raiseToAuto(fake))
+      await cardPut.arrived
+      cardPut.hang()
+      const switching = track(setManualNow('foo'))
+      await vi.waitFor(() => expect(reads(fake).filter(entry => entry.delivered)).toHaveLength(2))
+      const cardReread = fake.hold({ method: 'GET', path: FOO })
+      clock.advance(10_500)
+      await cardReread.arrived
+      cardReread.hang()
+      clock.advance(10_500)
+      const outcome = await switching.promise
+
+      expect(clock.now(), 'the raise settled past the budget').toBe(21_000)
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message: IN_FLIGHT_RAISE_MESSAGE,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
+      })
+      expect(reads(fake), 'no read of the switch after its first').toHaveLength(3)
+      expect(clock.pending(), "the wait's timer was cleared").toBe(0)
     })
   })
 

@@ -26,10 +26,14 @@ import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import { HostApprovalsTab } from '../../components/HostApprovalsTab'
+import { OffSwitch } from '../../components/HostApprovalsTab/OffSwitch'
 import {
   CREATED_BLOCK_TEXT,
   OLDER_CRD_HINT_TEXT,
+  offSwitchContinuationToast,
+  offSwitchFailedToast,
 } from '../../components/HostApprovalsTab/constants'
+import type { FailedOffSwitch } from '../../components/HostApprovalsTab/types'
 import { ToastProvider } from '../../components/Toast'
 import {
   REQUEST_TIMED_OUT_MESSAGE,
@@ -42,6 +46,7 @@ import { subscribeHostChanged } from '../../lib/hostApprovalDisplay'
 import {
   APPROVAL_LOWERED_SENTENCE,
   APPROVAL_UNCHECKED_SENTENCE,
+  IN_FLIGHT_RAISE_MESSAGE,
   __setApprovalClockForTests,
   isSettingManual,
 } from '../../lib/hostApprovalSave'
@@ -954,6 +959,35 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       expect(fallbackShown()).toBe(noBlockFallback('mcp-host', 'foo'))
       expect(fake.stored('foo').spec, 'nothing stored').not.toHaveProperty('approval')
       tab.unmount()
+    })
+
+    it('the in-flight failure (B1g, D5w): its message is the whole failure text, with the command; its toasts drop the lead and keep the command', () => {
+      // The outcome a run gets when its budget ends while it waits for a raise
+      // of this page (lib test "wait timeout"). The card that sends such a
+      // raise lands in a later task, so the tab is shown that outcome.
+      const failed: FailedOffSwitch = {
+        kind: 'failed',
+        message: IN_FLIGHT_RAISE_MESSAGE,
+        fallback: fallback('mcp-host', 'foo'),
+        mayHaveSaved: false,
+      }
+      const view = render(<OffSwitch host="foo" result={failed} onSetManual={() => {}} />)
+
+      expect(offSwitchResult()).toHaveAttribute('role', 'alert')
+      expect(resultParagraphs()).toEqual([IN_FLIGHT_RAISE_MESSAGE, FALLBACK_INTRO])
+      expect(fallbackShown()).toBe(fallback('mcp-host', 'foo'))
+      expect(text(offSwitchResult())).not.toContain('Manual was not saved')
+      // In the tab that ran it, the failure's toast is the same text.
+      expect(offSwitchFailedToast(failed)).toEqual({
+        message: IN_FLIGHT_RAISE_MESSAGE,
+        options: { tone: 'error', durationMs: 8_000 },
+      })
+      // After the tab was left: the agent, the message and the command.
+      expect(offSwitchContinuationToast('foo', failed, null)).toEqual({
+        message: `For agent foo: ${IN_FLIGHT_RAISE_MESSAGE} ${FALLBACK_INTRO} ${fallback('mcp-host', 'foo')}`,
+        options: { tone: 'error', durationMs: 30_000 },
+      })
+      view.unmount()
     })
 
     it("the fallback names the namespace the tab loaded when the switch's read failed", async () => {
