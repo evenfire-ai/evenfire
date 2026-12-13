@@ -137,7 +137,7 @@ function approvalRead(entry: FakeLogEntry): unknown {
   return (entry.response?.body as HostObject).spec.approval
 }
 
-/** Sets `spec.approval[key]` as another writer would. */
+/** The other writer's `spec.approval` block, whose keys a test sets in place. */
 function approvalOf(spec: Record<string, unknown>): Record<string, unknown> {
   return spec.approval as Record<string, unknown>
 }
@@ -1125,7 +1125,13 @@ describe('Modes and channels save (spec §6.9)', () => {
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto' })
     })
 
-    it("RF4 a save over a malformed channels value lists the other channels' rises", async () => {
+    it("RF4 a save over a malformed channels value lists the other channels' rises; confirmed, it lands but does not hold the draft", async () => {
+      // This seed exists only in the fake: the Host CRD types
+      // `approval.channels` as an object, so no apiserver write stores 'x'.
+      // It is the one input where a correct step 5 sends a request whose
+      // effective values differ from the draft, so it is what tells step 9's
+      // compare with the draft (D9) from a compare with the request. The
+      // message the card shows for this outcome is Task 16's decision.
       const fake = createSectionFake({ channels: 'x' })
       const base = baseOf(fake)
       const draft = draftFrom(base, d => {
@@ -1143,8 +1149,38 @@ describe('Modes and channels save (spec §6.9)', () => {
         cardSave(base, draft, { confirmedLines: [] })
       )
       expect(asked.kind).toBe('reconfirm')
-      expect(asked.kind === 'reconfirm' ? asked.lines.map(line => line.channel) : []).toEqual(risen)
-      expect(writes(fake), 'PUTs').toEqual([])
+      const lines = asked.kind === 'reconfirm' ? asked.lines : []
+      expect(lines.map(line => line.channel)).toEqual(risen)
+      expect(writes(fake), 'PUTs before confirming').toEqual([])
+
+      // Confirmed, the save lands: Slack and Teams take their defaults (on),
+      // and every enabled reads true again. The draft still has the values
+      // the malformed block read as (off and blocked), so step 9 reports them.
+      const outcome = await saveSettings(cardSave(base, draft, { confirmedLines: lines }))
+
+      expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+        [true, 200],
+      ])
+      expect(outcome).toEqual({
+        kind: 'not_stored',
+        fields: [
+          'channels.telegram.enabled',
+          'channels.email.enabled',
+          'channels.slack.allowModeChange',
+          'channels.slack.enabled',
+          'channels.teams.allowModeChange',
+          'channels.teams.enabled',
+        ],
+        live: {
+          'channels.telegram.enabled': true,
+          'channels.email.enabled': true,
+          'channels.slack.allowModeChange': true,
+          'channels.slack.enabled': true,
+          'channels.teams.allowModeChange': true,
+          'channels.teams.enabled': true,
+        },
+      })
+      expect(storedApproval(fake)).toEqual({ channels: { telegram: { allowModeChange: true } } })
     })
 
     it('RF5 a 401 on the card PUT goes through the session path and is not saved', async () => {

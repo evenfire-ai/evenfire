@@ -769,6 +769,8 @@ function writeChangedSettings(
     const unblock = to.enabled && !from.enabled
     if (!to.enabled && from.enabled) set.enabled = false
     if (Object.keys(set).length === 0 && !unblock) continue
+    // Defensive: the Host CRD types `channels` and each entry as objects, so
+    // no apiserver write stores another value here.
     const channels = isPlainObject(block.channels) ? { ...block.channels } : {}
     const entry = isPlainObject(channels[type]) ? { ...channels[type], ...set } : set
     if (unblock) delete entry.enabled
