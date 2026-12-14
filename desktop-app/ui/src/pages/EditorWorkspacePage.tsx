@@ -358,8 +358,8 @@ export function EditorWorkspacePage({
     },
   })
   useLayoutEffect(() => {
-    if (conflictDecisionOpen) setPreviewing(false)
-  }, [conflictDecisionOpen])
+    if (conflictDecisionOpen || sourceRestriction !== null) setPreviewing(false)
+  }, [conflictDecisionOpen, sourceRestriction])
 
   if (!visible || projection.kind !== 'visible' || view.kind !== 'visible') {
     return (
@@ -610,7 +610,7 @@ export function EditorWorkspacePage({
     }
   }
 
-  if (previewing && preview.current && markdown && !conflictDecisionOpen) {
+  if (previewing && preview.current && markdown && !conflictDecisionOpen && !sourceRestriction) {
     return (
       <section
         className="page editor-workspace-page"
@@ -632,7 +632,6 @@ export function EditorWorkspacePage({
           )}
         </header>
         <EditorMarkdownPreview preview={preview.current} onChange={() => setPreviewing(false)} />
-        {sourceRestriction && <p role="status">{sourceRestrictionMessage(sourceRestriction)}</p>}
         {writeRestriction.active && (
           <p role="status">
             Editing is paused because write access could not be confirmed. Attempt Save may modify
