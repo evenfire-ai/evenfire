@@ -16,6 +16,8 @@
  * confirmed, unless the test says otherwise.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 import { HOST_RELOAD_TO_SAVE_MESSAGE } from '@constants/hostDetails'
 import {
   type VirtualClock,
@@ -57,6 +59,15 @@ import {
   switchRunsStarted,
   waitForRaisingSaves,
 } from '../hostApprovalSave'
+
+// clerumErrorHandler's production 500, which it answers for any unexpected
+// error (control-api/test/fixtures/wire, recorded on a /detail read).
+const CONTROL_API_500 = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../control-api/test/fixtures/wire/host-detail-500.wire.json'),
+    'utf8'
+  )
+) as { status: number; body: unknown }
 
 // Spec §6.4 steps 8 and 13, which the card's steps 8 and 13 reuse, verbatim.
 const GAVE_UP = 'The agent kept changing while saving. Try again.'
@@ -631,6 +642,39 @@ describe('Modes and channels save (spec §6.9)', () => {
 
       expect(outcome).toEqual({ kind: 'maybe', message: MAYBE })
       expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[false, false]])
+      expect(raisingSavesInFlight('foo'), 'after the re-read').toBe(0)
+      expect(await waiting.promise).toBe('settled')
+    })
+
+    it("in-flight count: after control-api's 500 on the PUT, the raise counts until its step-13 re-read settles (Task 10 review)", async () => {
+      // Step 13 treats a 5xx like no answer: the write may have landed, so
+      // the switch must still wait for the save through its re-read.
+      const fake = createSectionFake({ modeCeiling: 'manual' })
+      const base = baseOf(fake)
+      const put = fake.hold({ method: 'PUT', path: FOO_PATH })
+      const reread = fake.hold({ method: 'GET', path: FOO_PATH, nth: 2 })
+      const saving = saveSettings(
+        cardSave(
+          base,
+          draftFrom(base, d => {
+            d.highestMode = 'auto'
+          })
+        )
+      )
+      await put.arrived
+      const waiting = track(waitForRaisingSaves('foo', clock, clock.now() + 20_000))
+      put.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
+      await reread.arrived
+      expect(writes(fake).map(entry => [entry.delivered, entry.response?.status])).toEqual([
+        [true, 500],
+      ])
+      expect(raisingSavesInFlight('foo'), 'while the re-read is held').toBe(1)
+      await flush()
+      expect(waiting.settled, 'while the re-read is held').toBe(false)
+      reread.deliverNow()
+      const outcome = await saving
+
+      expect(outcome).toEqual({ kind: 'maybe', message: MAYBE })
       expect(raisingSavesInFlight('foo'), 'after the re-read').toBe(0)
       expect(await waiting.promise).toBe('settled')
     })
