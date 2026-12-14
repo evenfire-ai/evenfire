@@ -21,6 +21,11 @@ export interface CatalogFeedRow {
   localActivitySeq: number | null
   /** The chat was created on this device. */
   origin: 'local' | null
+  /**
+   * The server took a turn of this chat: the local index says so, or a catalog
+   * page listed it with messages. A chat created here without it is a draft.
+   */
+  serverAcknowledged: boolean
   messageCount: number
   unreadTerminal: boolean
   lastTerminalAt: string | null

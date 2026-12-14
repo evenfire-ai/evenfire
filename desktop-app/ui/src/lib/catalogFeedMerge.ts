@@ -126,6 +126,7 @@ function serverRow(
     localActivityAt: null,
     localActivitySeq: null,
     origin: null,
+    serverAcknowledged: false,
     messageCount: item.messageCount,
     unreadTerminal: false,
     lastTerminalAt: null,

@@ -119,6 +119,8 @@ export interface CatalogLocalEntry {
   origin?: 'local'
   /** `updatedAt` is the server's activity (the entry was opened, not used, here). */
   updatedAtFromServer?: true
+  /** The server took a turn of this chat (main writes it into the index). */
+  serverAcknowledged?: true
 }
 
 export interface CatalogLocalIndex {

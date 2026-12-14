@@ -139,6 +139,7 @@ export function localRow(overrides: Partial<CatalogFeedRow> & { agent: string; c
     localActivityAt: null,
     localActivitySeq: null,
     origin: null,
+    serverAcknowledged: false,
     messageCount: 3,
     unreadTerminal: false,
     lastTerminalAt: null,
