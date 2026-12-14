@@ -154,6 +154,8 @@ export interface CatalogFeedsDeps {
   isDeletedLocally: (agentRef: string, chatId: string) => boolean
   getActiveChatKey: () => string | null
   renameState: (agent: string, chatId: string, issueSeq: number) => PendingRename
+  /** The title of a rename of the chat still waiting for the server, or null. */
+  renameTitle: (agent: string, chatId: string) => string | null
   placeholderFor: (chatId: string) => string
   /**
    * Called on every change of authority scope, before any request of the new

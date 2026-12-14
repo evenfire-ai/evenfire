@@ -63,6 +63,8 @@ export interface CatalogFeedMergeOptions {
   /** Module-wide chain counter; only called for a head. */
   nextChainId: () => number
   renameState: (agent: string, chatId: string, issueSeq: number) => PendingRename
+  /** The title of a rename of the chat still waiting for the server, or null. */
+  renameTitle: (agent: string, chatId: string) => string | null
   placeholderFor: (chatId: string) => string
 }
 

@@ -457,6 +457,8 @@ export function useChatListController({
       deletedChatIdsByAgentRef.current.get(agentRef)?.has(chatId) ?? false,
     getActiveChatKey: () => host.current?.getActiveChatKey() ?? null,
     renameState: catalogTitleRenameState,
+    renameTitle: (agentRef, chatId) =>
+      pendingRenamesRef.current.get(pendingRenameKey(agentRef, chatId))?.title ?? null,
     placeholderFor: agentChatPlaceholder,
     raiseSnapshotFloor: () => fsmRef.current.raiseCatalogSequenceFloor(currentCatalogSequence()),
     onPublish: (publication: CatalogPublication) => {

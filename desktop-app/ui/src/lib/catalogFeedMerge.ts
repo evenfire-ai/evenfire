@@ -97,7 +97,9 @@ function confirmedRow(
   const serverActivityAt = Date.parse(item.lastActivityAt)
   const { title } = resolveSessionTitle({
     inCache: true,
-    localTitle: prev.title,
+    // The row's own title may predate a rename still in flight (written by a
+    // path that does not know about it), so the pending title is asked for.
+    localTitle: options.renameTitle(item.agent, item.chatId) ?? prev.title,
     serverTitle: item.title,
     pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
     placeholder: options.placeholderFor(item.chatId),
@@ -125,11 +127,14 @@ function serverRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  // A row the feed does not have carries no local title for a rename to keep.
+  // A row the feed does not have yet has no title of its own; a rename still in
+  // flight (made from another feed) is the only local title that can win.
+  const pendingTitle = options.renameTitle(item.agent, item.chatId)
   const { title } = resolveSessionTitle({
-    inCache: false,
+    inCache: pendingTitle !== null,
+    ...(pendingTitle !== null ? { localTitle: pendingTitle } : {}),
     serverTitle: item.title,
-    pendingRename: 'none',
+    pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
     placeholder: options.placeholderFor(item.chatId),
   })
   return {

@@ -8,6 +8,7 @@ import { type CatalogFeeds, createCatalogFeeds } from '../../catalogFeeds'
 import type {
   CatalogFacadeIntent,
   CatalogFeedKey,
+  CatalogFeedsDeps,
   CatalogLocalIndex,
   CatalogPublication,
 } from '../../catalogFeeds.types'
@@ -33,6 +34,9 @@ export interface FeedsHarnessOptions {
   local?: (store: ChatStore) => Promise<void>
   /** Every engine read of a local index waits for this before it samples the disk. */
   readGate?: (agent: string) => Promise<void>
+  /** The controller's pending renames, as the merge asks for them. */
+  renameState?: CatalogFeedsDeps['renameState']
+  renameTitle?: CatalogFeedsDeps['renameTitle']
 }
 
 /** How a write of the unread flag settles, as main answers it. */
@@ -141,7 +145,8 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     getHostAuthorityEpoch: agent => authority.epochs.get(agent) ?? 0,
     isDeletedLocally: (agent, chatId) => authority.deleted.has(`${agent}:${chatId}`),
     getActiveChatKey: () => authority.activeKey,
-    renameState: () => 'none',
+    renameState: options.renameState ?? (() => 'none'),
+    renameTitle: options.renameTitle ?? (() => null),
     placeholderFor: chatId => `Chat ${chatId}`,
     raiseSnapshotFloor: () => {
       floorRaisedAfter.push(server.calls.length)

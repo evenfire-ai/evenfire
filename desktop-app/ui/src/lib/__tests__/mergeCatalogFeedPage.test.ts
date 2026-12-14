@@ -25,6 +25,7 @@ function options(overrides: Partial<CatalogFeedMergeOptions> = {}): CatalogFeedM
     now: NOW,
     nextChainId: () => next++,
     renameState: () => 'none',
+    renameTitle: () => null,
     placeholderFor: chatId => `Chat ${chatId}`,
     ...overrides,
   }
@@ -308,6 +309,37 @@ describe('mergeCatalogFeedPage rows', () => {
     const { rows } = head([at(CATALOG_LAG_GRACE_MS - 1), at(CATALOG_LAG_GRACE_MS)], pageOf([]))
 
     expect(keys(rows)).toEqual([`agent-a:age-${CATALOG_LAG_GRACE_MS - 1}`])
+  })
+
+  // A rename made from another feed is still waiting for the server.
+  it('row 2 titles a new row with a rename still in flight, over the server title', () => {
+    const renamed = options({
+      renameState: () => 'in-flight',
+      renameTitle: (_agent, chatId) => (chatId === 'k' ? 'Pending' : null),
+    })
+    const { rows } = head(
+      [],
+      pageOf([dbRow('agent-a', 'k', NOW, { title: 'Old' }), dbRow('agent-a', 'x', NOW - MIN)]),
+      renamed
+    )
+
+    expect(rows.map(row => [row.chatId, row.title])).toEqual([
+      ['k', 'Pending'],
+      ['x', 'agent-a x'],
+    ])
+  })
+
+  // A row whose own title was written by a path that did not know of the rename.
+  it('row 1 keeps a rename still in flight over the row’s own older title', () => {
+    const k = localRow({ agent: 'agent-a', chatId: 'k', title: 'Old', chainId: 5 })
+    const renamed = options({
+      renameState: () => 'in-flight',
+      renameTitle: () => 'Pending',
+    })
+
+    const { rows } = head([k], pageOf([dbRow('agent-a', 'k', NOW, { title: 'Old' })]), renamed)
+
+    expect(rows[0]!.title).toBe('Pending')
   })
 
   it('asks for the rename state as of the page issue sequence', () => {

@@ -344,6 +344,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       now: deps.now(),
       nextChainId,
       renameState: deps.renameState,
+      renameTitle: deps.renameTitle,
       placeholderFor: deps.placeholderFor,
     }
   }
