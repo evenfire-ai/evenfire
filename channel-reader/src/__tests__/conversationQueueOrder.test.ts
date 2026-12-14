@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
@@ -90,11 +95,18 @@ describe('per-conversation FIFO queue', () => {
       if (forwarded.length === 1) await firstReleased
       return completedResponse
     })
+    // The hand-offs name slack-a; a hand-off is accepted only for a channel
+    // with an adapter of its own, so slack-a is bound to a stub adapter.
+    const slackCc = adapterTestChannel('slack', 'slack-a', {
+      spec: { slackSettings: { workspaceId: 'T0FIXTURE' } },
+    })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', deliverableSlackAdapter()]]),
+      adapters: new Map([[channelAdapterKey('slack', slackCc), deliverableSlackAdapter()]]),
+      channels: [slackCc],
     })
+    await reader.initializeAdapters(channelCredentials([slackCc]))
 
     // Every hand-off returns once queued; the first runs and blocks in mcp-host,
     // so the next two wait behind it on the same conversation key.

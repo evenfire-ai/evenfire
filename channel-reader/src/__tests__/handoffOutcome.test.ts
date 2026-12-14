@@ -9,6 +9,11 @@ import type {
 import { AUTHORIZATION_UNAVAILABLE_NOTICE, ChannelReader } from '../main'
 import type { ProgressStreamOptions } from '../progressClient'
 import { RPCClient } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
@@ -42,6 +47,9 @@ vi.mock('../progressClient', () => ({
 // ChannelReader and RPCClient are real.
 const MCP_HOST_BASE_URL = `http://${['mcp-host', 'test'].join('.')}`
 const TARGET = 'slack-a'
+/** The CommunicationChannel the Slack hand-offs name, and the key of its adapter. */
+const SLACK_CC = adapterTestChannel('slack', TARGET)
+const SLACK_ADAPTER_KEY = channelAdapterKey('slack', SLACK_CC)
 
 afterEach(() => {
   vi.unstubAllGlobals()
@@ -180,7 +188,7 @@ class FakeMcpHost {
 type Sent = { channelId: string; content: string; replyTo: string | undefined }
 type Ephemeral = { channelId: string; userId: string; content: string }
 
-function harness(options: { withAdapter?: boolean } = {}) {
+async function harness(options: { withAdapter?: boolean } = {}) {
   const host = new FakeMcpHost()
   vi.stubGlobal('fetch', host.fetch)
   const sent: Sent[] = []
@@ -215,8 +223,13 @@ function harness(options: { withAdapter?: boolean } = {}) {
   const reader = new ChannelReader({
     rpcClient: new RPCClient(MCP_HOST_BASE_URL),
     notificationDeliveryClient: null,
-    adapters: options.withAdapter === false ? new Map() : new Map([['slack', adapter]]),
+    adapters: options.withAdapter === false ? new Map() : new Map([[SLACK_ADAPTER_KEY, adapter]]),
+    channels: [SLACK_CC],
   })
+  // Without this pass the channel has no adapter of its own (withAdapter: false).
+  if (options.withAdapter !== false) {
+    await reader.initializeAdapters(channelCredentials([SLACK_CC]))
+  }
   return { host, sent, edits, shown, ephemeral, adapter, reader, entries: processedEntries(reader) }
 }
 
@@ -273,6 +286,12 @@ function telegramMessage(messageId = '9001', content = 'list workflows'): Messag
       providerUserId: '123456',
       providerChannelId: '424242',
       providerEventId: `telegram:424242:${messageId}`,
+      // The adapter stamps the target `pollCycle` passes to `fetchMessages`.
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'telegram-a',
+      },
     },
   }
 }
@@ -290,14 +309,17 @@ function fakeAdapter(channelType: 'teams' | 'telegram'): ChannelAdapter {
 }
 
 /** A reader whose only adapter is a Teams fake, on the given mcp-host fake. */
-function teamsReader(host: FakeMcpHost) {
+async function teamsReader(host: FakeMcpHost) {
   vi.stubGlobal('fetch', host.fetch)
   const adapter = fakeAdapter('teams')
+  const teamsCc = adapterTestChannel('teams', 'teams-a')
   const reader = new ChannelReader({
     rpcClient: new RPCClient(MCP_HOST_BASE_URL),
     notificationDeliveryClient: null,
-    adapters: new Map([['teams', adapter]]),
+    adapters: new Map([[channelAdapterKey('teams', teamsCc), adapter]]),
+    channels: [teamsCc],
   })
+  await reader.initializeAdapters(channelCredentials([teamsCc]))
   return { adapter, reader, entries: processedEntries(reader) }
 }
 
@@ -305,25 +327,20 @@ function teamsReader(host: FakeMcpHost) {
  * A reader that reads Telegram messages through `pollCycle` from a Telegram
  * adapter fake whose `fetchMessages` returns `polled()` on every cycle.
  */
-function telegramPollReader(host: FakeMcpHost, polled: () => Message[]) {
+async function telegramPollReader(host: FakeMcpHost, polled: () => Message[]) {
   vi.stubGlobal('fetch', host.fetch)
   const adapter = fakeAdapter('telegram')
   adapter.fetchMessages = vi.fn(async () => polled())
+  const telegramCc = adapterTestChannel('telegram', 'telegram-a', {
+    spec: { telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }] },
+  })
   const reader = new ChannelReader({
     rpcClient: new RPCClient(MCP_HOST_BASE_URL),
     notificationDeliveryClient: null,
-    adapters: new Map([['telegram', adapter]]),
-    channels: [
-      {
-        name: 'telegram-a',
-        namespace: 'channels',
-        spec: {
-          hostRef: 'test-host',
-          telegram: [{ channelId: '424242', chatType: 'private', userIds: ['123456'] }],
-        },
-      },
-    ],
+    adapters: new Map([[channelAdapterKey('telegram', telegramCc), adapter]]),
+    channels: [telegramCc],
   })
+  await reader.initializeAdapters(channelCredentials([telegramCc]))
   const pollOnce = async (): Promise<void> => {
     await reader.pollCycle()
     await reader.flushConversationQueues()
@@ -469,7 +486,7 @@ describe('Slack hand-offs are answered at enqueue', () => {
     'a Slack message hand-off is answered at enqueue, before its job (%s, then %s)',
     async (firstKind, secondKind) => {
       quietLogs()
-      const { host, reader, shown } = harness()
+      const { host, reader, shown } = await harness()
       const gate = deferred<void>()
       host.authorize = async () => {
         await gate.promise
@@ -532,8 +549,8 @@ describe('authorization outcomes inside the job', () => {
       .filter(line => line.startsWith('[Main] Duplicate provider message ignored: accepted:'))
   }
 
-  function slackColumn(host: FakeMcpHost): Column {
-    const h = harness()
+  async function slackColumn(host: FakeMcpHost): Promise<Column> {
+    const h = await harness()
     vi.stubGlobal('fetch', host.fetch)
     return {
       handOff: async () => {
@@ -552,8 +569,8 @@ describe('authorization outcomes inside the job', () => {
     }
   }
 
-  function teamsColumn(host: FakeMcpHost): Column {
-    const t = teamsReader(host)
+  async function teamsColumn(host: FakeMcpHost): Promise<Column> {
+    const t = await teamsReader(host)
     return {
       handOff: async () => {
         const answer = await t.reader.handleTeamsHandoff(teamsHandoff('activity-authorize'))
@@ -571,8 +588,8 @@ describe('authorization outcomes inside the job', () => {
     }
   }
 
-  function telegramColumn(host: FakeMcpHost): Column {
-    const t = telegramPollReader(host, () => [telegramMessage('9001')])
+  async function telegramColumn(host: FakeMcpHost): Promise<Column> {
+    const t = await telegramPollReader(host, () => [telegramMessage('9001')])
     return {
       handOff: async () => {
         await t.pollOnce()
@@ -587,7 +604,7 @@ describe('authorization outcomes inside the job', () => {
     }
   }
 
-  const columns: Array<[string, (host: FakeMcpHost) => Column]> = [
+  const columns: Array<[string, (host: FakeMcpHost) => Promise<Column>]> = [
     ['Slack hand-off', slackColumn],
     ['Teams hand-off', teamsColumn],
     ['Telegram poll', telegramColumn],
@@ -641,7 +658,7 @@ describe('authorization outcomes inside the job', () => {
       quietLogs()
       const host = new FakeMcpHost()
       host.authorize = answer
-      const column = build(host)
+      const column = await build(host)
 
       await expect(column.handOff()).resolves.toEqual({ ok: true })
       expect(host.authorizeCount).toBe(1)
@@ -669,7 +686,7 @@ describe('authorization outcomes inside the job', () => {
         quietLogs()
         const host = new FakeMcpHost()
         host.authorize = async () => json(200, { authorized: false, reason: 'unresolved' })
-        const column = build(host)
+        const column = await build(host)
 
         await expect(column.handOff()).resolves.toEqual({ ok: true })
         expect(host.authorizeCount).toBe(1)
@@ -758,7 +775,7 @@ describe('create outcomes inside the job', () => {
     'a failed create gets one reply and leaves no job mark unless the body says it is not retryable (%s)',
     async (_name, row) => {
       quietLogs()
-      const { host, sent, reader, entries } = harness()
+      const { host, sent, reader, entries } = await harness()
       host.create = row.create
 
       await expect(reader.handleSlackHandoff(slackHandoff('ev-create'))).resolves.toEqual({
@@ -790,7 +807,7 @@ describe('create outcomes inside the job', () => {
     quietLogs()
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     try {
-      const { host, sent, reader, entries } = harness()
+      const { host, sent, reader, entries } = await harness()
       host.create = async () =>
         json(503, {
           ok: false,
@@ -823,7 +840,7 @@ describe('jobs of one sender run in order', () => {
 
     // R207: both deliveries answer ok; the repeat meets the first's accept mark
     // and takes no queue slot.
-    const repeated = harness()
+    const repeated = await harness()
     const gate = deferred<void>()
     repeated.host.authorize = async () => {
       await gate.promise
@@ -849,7 +866,7 @@ describe('jobs of one sender run in order', () => {
     // no job mark and no answer, only the authorization-unavailable notice. The
     // repeat is still refused by the accept mark: no second job runs, and the
     // user gets no second notice.
-    const variant = harness()
+    const variant = await harness()
     const answers = [json(503, { error: 'unavailable' }), json(200, { authorized: true })]
     variant.host.authorize = async () => answers.shift() ?? json(500, { error: 'unexpected' })
     await variant.reader.handleSlackHandoff(slackHandoff('ev-repeat'))
@@ -868,7 +885,7 @@ describe('jobs of one sender run in order', () => {
 
     // R213: a click is answered while authorize is pending; it is marked
     // before its command runs, and the command is awaited inside the job.
-    const clicks = harness()
+    const clicks = await harness()
     storePendingApproval(clicks.reader)
     const authorizeGate = deferred<void>()
     clicks.host.authorize = async () => {
@@ -909,7 +926,7 @@ describe('jobs of one sender run in order', () => {
   // S209 (R206)
   it('a throw inside a job is logged and the queue moves on', async () => {
     quietLogs()
-    const { host, sent, shown, reader } = harness()
+    const { host, sent, shown, reader } = await harness()
     const updateStatusAfterDecision = vi.fn(async (_content: string) => {
       throw new Error('chat.update failed')
     })
@@ -988,7 +1005,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
   it('a workflow-result handoff answers before the delivery runs', async () => {
     quietLogs()
-    const { host, sent, reader } = harness()
+    const { host, sent, reader } = await harness()
     const download = deferred<Response>()
     host.workflowResult = () => download.promise
 
@@ -1017,7 +1034,7 @@ describe('Slack hand-offs that report their own failures', () => {
     const downloadPath = '/v1/runtime/workflow-results/latest'
 
     // R126: a failed download posts the download's own failure text.
-    const failedDownload = harness()
+    const failedDownload = await harness()
     failedDownload.host.workflowResult = async () => json(404, { error: 'run fixture not found' })
     await expect(
       failedDownload.reader.handleSlackHandoff({
@@ -1034,7 +1051,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R126: a delivery that throws is logged once; the branch is not enqueued
     // and writes no job mark, only the accept mark.
-    const throwing = harness()
+    const throwing = await harness()
     const error = vi.mocked(console.error)
     error.mockClear()
     vi.mocked(throwing.adapter.sendMessage).mockRejectedValueOnce(new Error('slack post fixture'))
@@ -1059,7 +1076,7 @@ describe('Slack hand-offs that report their own failures', () => {
     const downloadPath = '/v1/runtime/workflow-results/latest'
 
     // Witness: with an adapter the same hand-off downloads the result once.
-    const withAdapter = harness()
+    const withAdapter = await harness()
     await expect(
       withAdapter.reader.handleSlackHandoff({
         ...slackHandoff('ev-download-adapter'),
@@ -1072,7 +1089,7 @@ describe('Slack hand-offs that report their own failures', () => {
     // R125: without the Slack adapter the hand-off is refused as retryable,
     // so Slack delivers the event again; nothing is fetched and no accept mark
     // is written.
-    const noAdapter = harness({ withAdapter: false })
+    const noAdapter = await harness({ withAdapter: false })
     await expect(
       noAdapter.reader.handleSlackHandoff({
         ...slackHandoff('ev-download-no-adapter'),
@@ -1085,9 +1102,9 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(noAdapter.sent).toHaveLength(0)
     expect(noAdapter.entries.size).toBe(0)
 
-    // R129: a Teams workflow-result hand-off without a Teams adapter still
-    // answers ok (the harness holds only a Slack adapter).
-    const teams = harness()
+    // A Teams workflow-result hand-off whose channel has no adapter of its own
+    // is refused too (the harness binds only a Slack channel).
+    const teams = await harness()
     await expect(
       teams.reader.handleTeamsHandoff({
         kind: 'teams.message',
@@ -1108,14 +1125,14 @@ describe('Slack hand-offs that report their own failures', () => {
         },
         workflowRunId,
       })
-    ).resolves.toEqual({ ok: true })
+    ).resolves.toEqual({ ok: false, status: 503, error: 'teams_adapter_unavailable' })
     expect(teams.host.count(downloadPath)).toBe(0)
     expect(teams.sent).toHaveLength(0)
   })
 
   it('the enrollment handoff answers after validation and confirms once', async () => {
     quietLogs()
-    const { host, sent, reader } = harness()
+    const { host, sent, reader } = await harness()
     const confirmation = deferred<Response>()
     host.confirm = () => confirmation.promise
     const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
@@ -1130,12 +1147,12 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(sent.map(reply => reply.content)).toEqual(['Slack identity confirmed.'])
 
     // R38: a missing nonce answers 400 before any confirm.
-    const invalid = harness()
+    const invalid = await harness()
     await expect(
       invalid.reader.handleSlackHandoff(enrollmentHandoff({ nonce: '' }))
     ).resolves.toEqual({ ok: false, status: 400, error: 'invalid_slack_enrollment_handoff' })
     // R38: a missing adapter answers 503 before any confirm.
-    const noAdapter = harness({ withAdapter: false })
+    const noAdapter = await harness({ withAdapter: false })
     await expect(noAdapter.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
       ok: false,
       status: 503,
@@ -1149,7 +1166,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R39 (a): a refused confirm (mcp-host's 409 with a refusal code) still
     // gets its failure reply.
-    const refused = harness()
+    const refused = await harness()
     refused.host.confirm = async () => json(409, { ok: false, error: 'link_session_expired' })
     await expect(refused.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
       ok: true,
@@ -1161,7 +1178,7 @@ describe('Slack hand-offs that report their own failures', () => {
     // R39 (b), superseded by R134: control-api unreachable. The detached step
     // logs and posts the neutral reply.
     await withProfileUiUrl(undefined, async () => {
-      const unreachable = harness()
+      const unreachable = await harness()
       const error = vi.mocked(console.error)
       error.mockClear()
       unreachable.host.confirm = async () => {
@@ -1183,7 +1200,7 @@ describe('Slack hand-offs that report their own failures', () => {
   it('an enrollment reply that cannot be sent is only logged', async () => {
     quietLogs()
     const confirmPath = '/v1/runtime/workflow-approval-mediums/link-sessions/confirm'
-    const { host, adapter, reader } = harness()
+    const { host, adapter, reader } = await harness()
     const error = vi.mocked(console.error)
     error.mockClear()
     vi.mocked(adapter.sendMessage).mockRejectedValueOnce(new Error('slack post fixture'))
@@ -1211,7 +1228,7 @@ describe('Slack hand-offs that report their own failures', () => {
     // R134 and R142 (unset): the confirm throws; one reply, the copy alone,
     // in the hand-off's channel and thread.
     await withProfileUiUrl(undefined, async () => {
-      const thrown = harness()
+      const thrown = await harness()
       thrown.host.confirm = unreachable
       await expect(
         thrown.reader.handleSlackHandoff(
@@ -1230,7 +1247,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R142 (set): the copy, a space and the Slack Social channels URL.
     await withProfileUiUrl('https://profile.example.com/', async () => {
-      const withUrl = harness()
+      const withUrl = await harness()
       withUrl.host.confirm = unreachable
       await withUrl.reader.handleSlackHandoff(enrollmentHandoff())
       await flush()
@@ -1242,7 +1259,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R136: the conversation metadata read throws before the confirm. No
     // reply, no confirm and no mark, so a later hand-off of the event confirms.
-    const reading = harness()
+    const reading = await harness()
     const readingSent: string[] = []
     const getConversationMetadata = vi
       .fn<SlackAdapter['getConversationMetadata']>()
@@ -1257,7 +1274,7 @@ describe('Slack hand-offs that report their own failures', () => {
       }),
     })
     ;(reading.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
-      'slack',
+      SLACK_ADAPTER_KEY,
       slackAdapter
     )
     const eventId = 'slack:T0FIXTURE:D0FIXTURE:enroll-metadata'
@@ -1302,7 +1319,7 @@ describe('Slack hand-offs that report their own failures', () => {
     ]
     await withProfileUiUrl(undefined, async () => {
       for (const [status, body, reply] of rows) {
-        const answered = harness()
+        const answered = await harness()
         answered.host.confirm = async () => json(status, body)
         await expect(answered.reader.handleSlackHandoff(enrollmentHandoff())).resolves.toEqual({
           ok: true,
@@ -1331,7 +1348,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R132: the same event handed off again after the first confirm started is
     // answered ok and starts nothing.
-    const late = harness()
+    const late = await harness()
     const confirmation = deferred<Response>()
     late.host.confirm = () => confirmation.promise
     // R130: the first hand-off answers while its confirm is still pending.
@@ -1351,7 +1368,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R132: two hand-offs of one event accepted while both still read the
     // conversation metadata: the second block ends before its confirm.
-    const reading = harness()
+    const reading = await harness()
     const metadata = deferred<{ providerChannelType?: string }>()
     const readingSent: string[] = []
     const slackAdapter = Object.assign(Object.create(SlackAdapter.prototype) as SlackAdapter, {
@@ -1363,7 +1380,7 @@ describe('Slack hand-offs that report their own failures', () => {
       }),
     })
     ;(reading.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
-      'slack',
+      SLACK_ADAPTER_KEY,
       slackAdapter
     )
     await expect(
@@ -1381,15 +1398,16 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(readingSent).toEqual([confirmed])
 
     // R131: a 503 before accept writes no mark, so the retry confirms.
-    const retried = harness({ withAdapter: false })
+    const retried = await harness({ withAdapter: false })
     await expect(
       retried.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
     ).resolves.toEqual({ ok: false, status: 503, error: 'slack_adapter_unavailable' })
     expect(retried.entries.size).toBe(0)
     ;(retried.reader as unknown as { adapters: Map<string, ChannelAdapter> }).adapters.set(
-      'slack',
+      SLACK_ADAPTER_KEY,
       retried.adapter
     )
+    await retried.reader.initializeAdapters(channelCredentials([SLACK_CC]))
     await expect(
       retried.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
     ).resolves.toEqual({ ok: true })
@@ -1398,7 +1416,7 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(retried.sent.map(reply => reply.content)).toEqual([confirmed])
 
     // R139: hand-offs without an event id have no mark and confirm every time.
-    const noEventId = harness()
+    const noEventId = await harness()
     await noEventId.reader.handleSlackHandoff(enrollmentHandoff())
     await noEventId.reader.handleSlackHandoff(enrollmentHandoff())
     await flush()
@@ -1406,7 +1424,7 @@ describe('Slack hand-offs that report their own failures', () => {
     expect(noEventId.entries.size).toBe(0)
 
     // R138: the code sent again is a new event id: the confirm runs again.
-    const resent = harness()
+    const resent = await harness()
     await resent.reader.handleSlackHandoff(enrollmentHandoff({ providerEventId: eventId }))
     await flush()
     await resent.reader.handleSlackHandoff(
@@ -1417,7 +1435,7 @@ describe('Slack hand-offs that report their own failures', () => {
 
     // R146: one event handed off by two CommunicationChannels of one Host
     // confirms once per channel; a repeat on one of them adds none.
-    const two = harness()
+    const two = await harness()
     const sentBy: Record<string, string[]> = { a: [], b: [] }
     const channelAdapter = (name: 'a' | 'b'): ChannelAdapter => ({
       channelType: 'slack',
@@ -1488,7 +1506,7 @@ describe('Slack tool-approval clicks', () => {
     // Case 1: a tool-approval action through the Teams hand-off.
     const teamsHost = new FakeMcpHost()
     teamsHost.approve = unreachable
-    const teams = teamsReader(teamsHost)
+    const teams = await teamsReader(teamsHost)
     const teamsPrompt = (teams.reader as unknown as ReaderInternals).teamsMessageFromHandoff(
       teamsHandoff('activity-prompt', 'run the tool')
     )
@@ -1507,7 +1525,7 @@ describe('Slack tool-approval clicks', () => {
     const telegramHost = new FakeMcpHost()
     telegramHost.approve = unreachable
     let polled: Message[] = []
-    const telegram = telegramPollReader(telegramHost, () => polled)
+    const telegram = await telegramPollReader(telegramHost, () => polled)
     storePendingApprovalFor(telegram.reader, telegramMessage('9000', 'run the tool'))
     polled = [telegramMessage('9002', `tool:a:${CLICK_TOKEN}`)]
     await telegram.pollOnce()
@@ -1517,7 +1535,7 @@ describe('Slack tool-approval clicks', () => {
     expect(telegramReplies).not.toContain(TOOL_APPROVAL_UNCONFIRMED)
 
     // Case 3: a typed /approve handed off from Slack.
-    const typed = harness()
+    const typed = await harness()
     storePendingApproval(typed.reader)
     typed.host.approve = unreachable
     await expect(
@@ -1531,7 +1549,7 @@ describe('Slack tool-approval clicks', () => {
   // S108 (R112, R214)
   it('a click whose approval call throws gets the neutral reply', async () => {
     quietLogs()
-    const { host, sent, reader } = harness()
+    const { host, sent, reader } = await harness()
     storePendingApproval(reader)
     host.approve = unreachable
 
@@ -1553,7 +1571,7 @@ describe('Slack tool-approval clicks', () => {
     expect(pendingCount(reader)).toBe(0)
 
     // R112: mcp-host answering success:false with no code is a known failure.
-    const answered = harness()
+    const answered = await harness()
     storePendingApproval(answered.reader)
     answered.host.approve = async () =>
       json(500, { success: false, error: 'Approval request not found' })
@@ -1565,7 +1583,7 @@ describe('Slack tool-approval clicks', () => {
     ])
 
     // The deny button: a throw gets the same neutral copy.
-    const denied = harness()
+    const denied = await harness()
     storePendingApproval(denied.reader)
     denied.host.deny = unreachable
     await denied.reader.handleSlackHandoff(slackHandoff('ev-deny', `tool:d:${CLICK_TOKEN}`))
@@ -1581,7 +1599,7 @@ describe('Slack tool-approval clicks', () => {
 
     // Case 1: approve refused as not pending. The failure text, and the entry
     // is deleted, so a re-click finds no pending approval.
-    const notPending = harness()
+    const notPending = await harness()
     storePendingApproval(notPending.reader)
     notPending.host.approve = async () =>
       json(200, {
@@ -1608,7 +1626,7 @@ describe('Slack tool-approval clicks', () => {
     // Case 2: deny answered with another code (mcp-host's denial_not_saved).
     // The failure text, and the entry is kept, so a second deny click reaches
     // mcp-host again.
-    const notSaved = harness()
+    const notSaved = await harness()
     storePendingApproval(notSaved.reader)
     notSaved.host.deny = async () =>
       json(200, {

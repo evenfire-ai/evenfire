@@ -259,7 +259,7 @@ echo ""
 # ═════════════════════════════════════════════════════════════════════
 log "Phase 7: RBAC Validation"
 
-for cr in control-api control-api-pod-reader clerum-channel-reader workflow-recipes-cluster-watch; do
+for cr in control-api control-api-pod-reader workflow-recipes-cluster-watch; do
   if kubectl get clusterrole "$cr" >/dev/null 2>&1; then
     pass "ClusterRole $cr exists"
   else
@@ -267,7 +267,7 @@ for cr in control-api control-api-pod-reader clerum-channel-reader workflow-reci
   fi
 done
 
-for crb in control-api control-api-pod-reader clerum-channel-reader workflow-recipes-cluster-watch; do
+for crb in control-api control-api-pod-reader workflow-recipes-cluster-watch; do
   if kubectl get clusterrolebinding "$crb" >/dev/null 2>&1; then
     pass "ClusterRoleBinding $crb exists"
   else
@@ -275,7 +275,7 @@ for crb in control-api control-api-pod-reader clerum-channel-reader workflow-rec
   fi
 done
 
-for pair in "control-plane/control-api" "mcp-host/mcp-host" "channels/clerum-channel-reader" "control-plane/workflow-recipes"; do
+for pair in "control-plane/control-api" "mcp-host/mcp-host" "control-plane/workflow-recipes"; do
   ns="${pair%%/*}"
   sa="${pair##*/}"
   if kubectl get serviceaccount "$sa" -n "$ns" >/dev/null 2>&1; then

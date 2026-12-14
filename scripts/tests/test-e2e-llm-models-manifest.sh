@@ -51,6 +51,7 @@ SCAN_DIRS=(control-ui/e2e desktop-app/test/e2e desktop-app/test/e2e-playwright t
 IGNORED_PAIRS='
 scripts/e2e/image-capabilities-fixture.mjs zai/glm-5.3-flash
 scripts/e2e/e2e-hcc-readiness-bootstrap.sh openai/e2e-readiness
+scripts/e2e/e2e-channel-reader-rbac-isolation.sh openai/e2e-channel-reader-rbac
 tests/e2e/fixtures/custom-workflow-coordinator/index.js openai/gpt-4o-mini
 '
 # - image-capabilities-fixture.mjs edits the discovered glm-5.3 rows through
@@ -60,6 +61,10 @@ tests/e2e/fixtures/custom-workflow-coordinator/index.js openai/gpt-4o-mini
 #   tombstone for a pair no catalog lists.
 # - e2e-hcc-readiness-bootstrap.sh applies placeholder Hosts that only prove
 #   controller readiness and never run a model turn.
+# - e2e-channel-reader-rbac-isolation.sh applies placeholder Hosts to check
+#   each Host's channel-reader identity, Secret access and SecretResolved
+#   conditions; their CommunicationChannels enable no medium, and the Hosts
+#   never run a model turn.
 # - custom-workflow-coordinator/index.js names gpt-4o-mini only inside
 #   probeForbiddenWrcCapabilities, which expects WRC to refuse the request
 #   (403/422) whether or not the model is allowlisted.

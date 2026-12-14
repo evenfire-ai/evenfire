@@ -1,12 +1,19 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import { config } from '../config'
+import type { ResolvedCredentials } from '../credentials'
 import type { SlackHandoffResponse, SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
   ChannelAttachmentDownloadResult,
+  CommunicationChannelCRD,
   DownloadAttachmentOptions,
   Message,
   ProviderAttachmentDescriptorV1,
@@ -177,6 +184,19 @@ function seqFromTs(ts: string | undefined): number {
   return Number.parseInt(String(ts).split('.')[0]!, 10) - 1764500000
 }
 
+/**
+ * The two target channels after `edit` edits of their specs. They share one bot
+ * token, so both are bound to one adapter, stored under the first one's key.
+ */
+function slackChannels(edit: number): CommunicationChannelCRD[] {
+  return TARGETS.map(name =>
+    adapterTestChannel('slack', name, {
+      spec: { slackSettings: { workspaceId: 'T0FIXTURE', botHandle: `fixture-bot-${edit}` } },
+    })
+  )
+}
+const SLACK_ADAPTER_KEY = channelAdapterKey('slack', slackChannels(0)[0]!)
+
 const isMessageBranch = (label: ContentLabel): boolean =>
   label !== 'resultClick' && label !== 'invalid'
 
@@ -320,24 +340,28 @@ class Real {
       ),
     }
     this.adapter = adapter
-    this.adapters = new Map<string, ChannelAdapter>([['slack', adapter]])
+    this.adapters = new Map<string, ChannelAdapter>([[SLACK_ADAPTER_KEY, adapter]])
     this.reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
       adapters: this.adapters,
+      channels: slackChannels(0),
     })
     const internals = this.reader as unknown as {
-      watcher: { getChannels: () => unknown[] }
+      watcher: { getChannels: () => CommunicationChannelCRD[] }
+      channels: CommunicationChannelCRD[]
       shutdownAdapters: () => Promise<void>
-      initializeAdapters: () => Promise<void>
+      initializeAdapters: (resolved: Map<string, ResolvedCredentials>) => Promise<void>
       handleMessages: (messages: Message[]) => Promise<void>
       handleApprovalCommand: (msg: Message, ...rest: unknown[]) => Promise<void>
       workflowApprovalCoordinator: {
         handleDecisionCommand: (msg: Message, ...rest: unknown[]) => Promise<void>
       }
     }
-    // restart() reads the channels back from the watcher; this reader has none.
-    internals.watcher = { getChannels: () => [] }
+    // restart() rebuilds the adapters only for a set that differs from the
+    // running one, so each read of the watcher returns an edited set.
+    let edits = 0
+    internals.watcher = { getChannels: () => slackChannels(++edits) }
     const shutdown = internals.shutdownAdapters.bind(this.reader)
     internals.shutdownAdapters = async () => {
       // restart() drained the queues and set its rebuild promise: the real
@@ -349,10 +373,13 @@ class Real {
         this.openRebuild = resolve
       })
     }
+    const initialize = internals.initializeAdapters.bind(this.reader)
     internals.initializeAdapters = async () => {
-      // The rebuilt adapter: the same stub, able to deliver.
+      // The rebuilt adapter: the same stub, able to deliver, bound to the
+      // channels of the new set by the real initializeAdapters.
       adapter.deliverable = true
-      this.adapters.set('slack', adapter)
+      this.adapters.set(SLACK_ADAPTER_KEY, adapter)
+      await initialize(channelCredentials(internals.channels, { sharedToken: true }))
     }
     const handleMessages = internals.handleMessages.bind(this.reader)
     internals.handleMessages = async messages => {
@@ -379,6 +406,11 @@ class Real {
       this.handlerSeqs.push(seqFromTs(msg.messageId))
       return handleDecisionCommand(msg, ...rest)
     }
+  }
+
+  /** Binds the two channels to the adapter stub, as start() does. */
+  async start(): Promise<void> {
+    await this.reader.initializeAdapters(new Map())
   }
 
   async startRebuild(): Promise<void> {
@@ -701,8 +733,8 @@ class AdapterCommand implements fc.AsyncCommand<Model, Real> {
     // the adapter it was accepted with.
     await settle(real)
     real.adapter.deliverable = this.state === 'deliverable'
-    if (this.state === 'absent') real.adapters.delete('slack')
-    else real.adapters.set('slack', real.adapter)
+    if (this.state === 'absent') real.adapters.delete(SLACK_ADAPTER_KEY)
+    else real.adapters.set(SLACK_ADAPTER_KEY, real.adapter)
     model.adapterState = this.state
   }
 
@@ -956,6 +988,7 @@ describe('channel-reader Slack accept mark model (M-CR)', () => {
               invalidWithLiveMark: 0,
             }
             const real = new Real(s, model)
+            await real.start()
             await fc.asyncModelRun(() => ({ model, real }), commands)
             if (model.rebuilding) await finishRebuild(model, real)
             await settle(real)

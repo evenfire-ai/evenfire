@@ -23,6 +23,7 @@ import type { ResolvedCredentials } from '../credentials'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import { initializeFromResolver } from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../types'
 
 vi.hoisted(() => {
@@ -204,6 +205,21 @@ function slackChannel(name: string): CommunicationChannelCRD {
   }
 }
 
+/**
+ * The same channel after an edit of its spec. `restart()` rebuilds the adapters
+ * only when the channel set differs from the running one.
+ */
+function editedSlackChannel(name: string): CommunicationChannelCRD {
+  const channel = slackChannel(name)
+  return {
+    ...channel,
+    spec: {
+      ...channel.spec,
+      slackSettings: { ...channel.spec.slackSettings, replyOnlyWhenMentioned: true },
+    },
+  }
+}
+
 function teamsChannel(name: string): CommunicationChannelCRD {
   return {
     name,
@@ -351,12 +367,11 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
     const savedDevMode = config.devMode
     config.devMode = false
     try {
-      const channels = [slackChannel('slack-a')]
       const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        channels,
+        channels: [slackChannel('slack-a')],
         credentialsResolver: {
           resolve: vi.fn(
             async (): Promise<ResolvedCredentials> => ({
@@ -365,8 +380,8 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
           ),
         },
       })
-      internals(reader).watcher = { getChannels: vi.fn(() => channels) }
-      await reader.initializeAdapters()
+      internals(reader).watcher = { getChannels: vi.fn(() => [editedSlackChannel('slack-a')]) }
+      await initializeFromResolver(reader)
       const adapterBefore = internals(reader).adapters.get('slack:channels/slack-a')
       expect(adapterBefore).toBeInstanceOf(SlackAdapter)
 
@@ -431,9 +446,10 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
     try {
       const channels = [slackChannel('slack-a'), teamsChannel('teams-a')]
       const resolverError = new Error('fixture secret read failed with status 500')
-      let failResolve = false
+      let answer: 'tokens' | 'fails' | 'no-tokens' = 'tokens'
       const resolve = vi.fn(async (cc: CommunicationChannelCRD): Promise<ResolvedCredentials> => {
-        if (failResolve) throw resolverError
+        if (answer === 'fails') throw resolverError
+        if (answer === 'no-tokens') return {}
         return cc.name === 'teams-a'
           ? { teamsAppPassword: ['fixture', 'teams', 'secret'].join('-') }
           : { slackBotToken: SLACK_TOKEN_A }
@@ -445,15 +461,21 @@ describe('X204 and X205 · message hand-offs and adapter availability', () => {
         channels,
         credentialsResolver: { resolve },
       })
-      const getChannels = vi.fn(() => channels)
+      const getChannels = vi.fn(() => [editedSlackChannel('slack-a'), teamsChannel('teams-a')])
       internals(reader).watcher = { getChannels }
-      await reader.initializeAdapters()
+      await initializeFromResolver(reader)
       expect(internals(reader).adapters.size).toBe(2)
 
-      failResolve = true
+      // A restart that cannot read a Secret tears nothing down.
+      answer = 'fails'
       await expect(reader.restart()).rejects.toBe(resolverError)
-      // The watcher stub was read, and the teardown left no adapter.
       expect(getChannels).toHaveBeenCalledTimes(1)
+      expect(internals(reader).adapters.size).toBe(2)
+
+      // A restart whose Secrets hold no token builds no adapter.
+      answer = 'no-tokens'
+      await expect(reader.restart()).resolves.toBeUndefined()
+      expect(getChannels).toHaveBeenCalledTimes(2)
       expect(internals(reader).adapters.size).toBe(0)
 
       const adapterForMessage = vi.spyOn(internals(reader), 'adapterForMessage')
@@ -503,7 +525,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
           ),
         },
       })
-      await reader.initializeAdapters()
+      await initializeFromResolver(reader)
       const adapter = internals(reader).adapters.get('slack:channels/slack-a')
       expect(adapter).toBeInstanceOf(SlackAdapter)
 
@@ -532,12 +554,11 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
     const savedDevMode = config.devMode
     config.devMode = false
     try {
-      const channels = [slackChannel('slack-a')]
       const { rpc, host } = mcpHost()
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        channels,
+        channels: [slackChannel('slack-a')],
         credentialsResolver: {
           resolve: vi.fn(
             async (): Promise<ResolvedCredentials> => ({
@@ -546,8 +567,8 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
           ),
         },
       })
-      internals(reader).watcher = { getChannels: vi.fn(() => channels) }
-      await reader.initializeAdapters()
+      internals(reader).watcher = { getChannels: vi.fn(() => [editedSlackChannel('slack-a')]) }
+      await initializeFromResolver(reader)
 
       await expect(reader.restart()).resolves.toBeUndefined()
       expect(log).toHaveBeenCalledWith('[Main] Restart complete')
@@ -591,7 +612,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
           ),
         },
       })
-      await reader.initializeAdapters()
+      await initializeFromResolver(reader)
       const defaultAdapter = internals(reader).adapters.get('slack:channels/slack-a')
       const ownAdapter = internals(reader).adapters.get('slack:channels/slack-b')
       expect(defaultAdapter).toBeInstanceOf(SlackAdapter)
@@ -634,7 +655,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
         ),
       },
     })
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
     const adapter = internals(reader).adapters.get('teams:channels/teams-a')
     expect(adapter).toBeInstanceOf(TeamsAdapter)
 
@@ -672,7 +693,7 @@ describe('Slack hand-off is refused with 503 when the adapter that resolves cann
           ),
         },
       })
-      await reader.initializeAdapters()
+      await initializeFromResolver(reader)
       const adapter = internals(reader).adapters.get('slack:channels/slack-a')
 
       const answer = await reader.handleSlackHandoff(slackMessageHandoff('slack-a', 'EvOk1'))
