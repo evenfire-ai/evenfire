@@ -3650,6 +3650,54 @@ it('reconciles a current matching observation after the latest unknown Save sett
   owner.dispose()
 })
 
+it('reconciles an already-held current match when the active Save settles unknown', async () => {
+  const pending = deferred<import('../../../../src/gfs/editorOutcome').EditorSaveResult>()
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(content('base', 1))
+    .mockResolvedValueOnce(content('draft', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'draft')
+  ).toBe(true)
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 300_000,
+      send: () => pending.promise,
+    })
+  ).toBe('started')
+  await flush()
+  owner.start()
+  await flush()
+  expect(owner.view()).toMatchObject({ text: 'draft', verifiedFloor: 2 })
+  expect(owner.saveResult()).toBe('saving')
+  pending.resolve({ kind: 'unknown' })
+  await flush()
+  expect(owner.saveResult()).toEqual({ kind: 'unknown' })
+  expect(owner.conflictObservation()).toBeNull()
+  expect(owner.view()).toMatchObject({ text: 'draft', verifiedFloor: 2 })
+  expect(owner.hasUnresolvedText()).toBe(false)
+  owner.dispose()
+})
+
 it('does not reconcile a foreign observation after an unknown Save from version alone', async () => {
   const read = vi
     .fn()

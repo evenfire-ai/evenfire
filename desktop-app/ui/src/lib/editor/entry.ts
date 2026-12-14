@@ -905,6 +905,52 @@ export class EditorEntryReadOwner {
       draft && draft.revision === snapshot.revision
         ? { attempt: attempt.token, revision: snapshot.revision, ifMatch: snapshot.ifMatch }
         : null
+    const unknownSave = this.latestUnknownSave
+    const observation = draft?.observation
+    if (
+      !unknownSave ||
+      unknownSave.attempt !== attempt.token ||
+      unknownSave.revision !== snapshot.revision ||
+      unknownSave.ifMatch !== snapshot.ifMatch ||
+      !draft ||
+      !observation ||
+      !this.observationCurrent ||
+      this.activeSave ||
+      this.choices.peek(draft) ||
+      this.sourceRestriction
+    )
+      return
+    const proof = this.proof
+    const observationRevision = this.observationRevision
+    const stateCurrent = () =>
+      this.latestUnknownSave === unknownSave &&
+      this.draft === draft &&
+      this.proof === proof &&
+      this.observationCurrent &&
+      this.observationRevision === observationRevision &&
+      draft.observation === observation &&
+      !this.activeSave &&
+      !this.choices.peek(draft) &&
+      !this.sourceRestriction
+    try {
+      if (!this.eligible() || this.view().kind !== 'visible' || !this.deps.canExpose()) return
+      if (!stateCurrent() || this.view().kind !== 'visible') return
+      const reconciled = reconcileVerifiedSave(
+        draft,
+        {
+          text: snapshot.text,
+          codec: snapshot.codec,
+          ifMatch: snapshot.ifMatch,
+        },
+        observation
+      )
+      if (reconciled.kind !== 'reconciled' || !stateCurrent()) return
+      this.setDraft(reconciled.draft)
+      this.latestUnknownSave = null
+      this.retireUncertainWarning(reconciled.draft.verifiedFloor)
+    } catch (error) {
+      globalThis.reportError(error)
+    }
   }
 
   private retireUncertainWarning(version: number): void {
