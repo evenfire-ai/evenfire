@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import type { ChatMessage } from '../../../../../src/types'
-import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
+import { type FeedsHarness, SCOPE, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
 /**
  * The engine reads whether the server took a turn of a chat from the local
@@ -130,5 +130,89 @@ describe('a page row laid over a local chat never sent (S-F1)', () => {
     expect(h.requests()).toEqual(['head', 'head'])
     expect(h.visibleKeys('all')).toEqual([])
     expect(h.visibleKeys('agent:a')).toEqual([])
+  })
+})
+
+describe('the acknowledgement a page proves is recorded in the index (E27)', () => {
+  /** A chat born here whose first send was answered at once: no task id on disk. */
+  const answeredAtOnce = (chatIds: string[]) => async (store: FeedsHarness['store']) => {
+    for (const chatId of chatIds) {
+      await store.createChat('a', chatId, { origin: 'local' })
+      await store.upsertMessages('a', chatId, [turn(`${chatId}-u1`)])
+      await store.appendMessages('a', chatId, [
+        { id: `${chatId}-a1`, role: 'assistant', content: 'answer', timestamp: T0 },
+      ])
+    }
+  }
+  const markedKeys = () => h.marks.flatMap(m => m.marks.map(mark => `${mark.agent}:${mark.chatId}`))
+  const onDisk = async (chatId: string) =>
+    (await h.store.getIndex('a')).chats.find(chat => chat.id === chatId)?.serverAcknowledged
+
+  it('K-F2: one mark per chat and scope, whatever feeds, heads and index reads follow', async () => {
+    h = await createFeedsHarness({ agents: ['a'], local: answeredAtOnce(['k']) })
+    // Liveness witness: nothing on disk says the server took k.
+    expect(await onDisk('k')).toBeUndefined()
+    h.server.setRows([dbRow('a', 'k', T0)])
+    await h.start(['all', 'agent:a'])
+
+    h.feeds.requestHead('all', { forced: true })
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+    const index = await h.store.getIndex('a')
+    h.feeds.facadeMerged(
+      'a',
+      { entries: index.chats, deletedChatIds: [] },
+      h.feeds.beginLocalRead()
+    )
+    await h.settle()
+
+    expect(markedKeys()).toEqual(['a:k'])
+    expect(h.marks[0]!.scope).toEqual(SCOPE)
+    expect(await onDisk('k')).toBe(true)
+  })
+
+  it('a mark main refuses is not sent again, and the rows keep the acknowledgement', async () => {
+    h = await createFeedsHarness({
+      agents: ['a'],
+      local: answeredAtOnce(['k']),
+      markFails: () => true,
+    })
+    h.server.setRows([dbRow('a', 'k', T0)])
+    await h.start(['all', 'agent:a'])
+    h.feeds.requestHead('all', { forced: true })
+    await h.settle()
+    const index = await h.store.getIndex('a')
+    h.feeds.facadeMerged(
+      'a',
+      { entries: index.chats, deletedChatIds: [] },
+      h.feeds.beginLocalRead()
+    )
+    await h.settle()
+
+    expect(markedKeys()).toEqual(['a:k'])
+    expect(await onDisk('k')).toBeUndefined()
+    expect(rowOf('all', 'k')?.serverAcknowledged).toBe(true)
+    expect(rowOf('agent:a', 'k')?.serverAcknowledged).toBe(true)
+  })
+
+  it('a mark carries the identity its scope started with', async () => {
+    const otherTeam = { ...SCOPE, teamId: 'team-b' }
+    h = await createFeedsHarness({ agents: ['a'], local: answeredAtOnce(['k1', 'k2']) })
+    h.server.setRows([dbRow('a', 'k1', T0)])
+    await h.start(['all'])
+    h.server.setRows([dbRow('a', 'k2', T0)])
+
+    h.feeds.enterScope({
+      generation: 2,
+      scope: 'scope-b',
+      sameUser: true,
+      authorityScope: otherTeam,
+    })
+    await h.settle()
+
+    expect(h.marks.map(m => [m.scope.teamId, m.marks.map(mark => mark.chatId)])).toEqual([
+      ['team-a', ['k1']],
+      ['team-b', ['k2']],
+    ])
   })
 })

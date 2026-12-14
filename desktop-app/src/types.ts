@@ -1199,6 +1199,15 @@ export interface ChatTombstoneListing {
   failedAgents: string[]
 }
 
+/**
+ * A chat the session catalog listed with messages: the server took a turn of
+ * it. The index records it as `serverAcknowledged` when no stored message says so.
+ */
+export interface ChatServerAcknowledgement {
+  agent: string
+  chatId: string
+}
+
 export interface ChatTombstoneAck extends ChatTombstoneKey {
   /** Set when the hide was rejected; the tombstone is acknowledged either way. */
   rejectedCode?: CatalogHideRejectionCode

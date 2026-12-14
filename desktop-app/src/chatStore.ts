@@ -14,6 +14,7 @@ import type {
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
   ChatTombstoneAck,
   ChatTombstoneKey,
   ChatTombstoneListing,
@@ -1943,6 +1944,51 @@ export class ChatStore {
         })
       } catch (error) {
         this.warnTombstoneSyncOnce(agent, error)
+      }
+    }
+  }
+
+  /**
+   * Records that the server took a turn of chats the catalog listed with
+   * messages, when no stored message says so (a first send answered at once,
+   * with no task). Marks only entries that exist and were not deleted here, and
+   * never clears the mark. A mark of another env or user is dropped; one of
+   * another team of the same user applies, since the index is not per team.
+   */
+  async markServerAcknowledged(
+    scope: ChatAuthorityScope,
+    marks: readonly ChatServerAcknowledgement[]
+  ): Promise<void> {
+    const byAgent = new Map<string, Set<string>>()
+    for (const mark of marks) {
+      const chats = byAgent.get(mark.agent) ?? new Set<string>()
+      chats.add(mark.chatId)
+      byAgent.set(mark.agent, chats)
+    }
+    const localAgents = new Set(await this.listAgentRefs())
+    for (const [agent, chatIds] of byAgent) {
+      if (!localAgents.has(agent)) continue
+      try {
+        await this.serializeIndex(agent, async () => {
+          const current = this.authorityScope
+          if (!current || !sameChatDeletionIdentity(current, scope)) return
+          const index = await this.getIndex(agent)
+          let changed = false
+          for (const chat of index.chats) {
+            if (!chatIds.has(chat.id) || chat.serverAcknowledged === true) continue
+            if (this.isDeletedInScope(index, chat.id)) continue
+            chat.serverAcknowledged = true
+            changed = true
+          }
+          if (changed) await this.saveIndex(agent, index)
+        })
+      } catch (error) {
+        // The renderer does not resend a mark: the chat stays a local draft
+        // until a later head lists it again in another scope or session.
+        console.warn(
+          `[chatStore] Server acknowledgements of "${agent}" could not be recorded`,
+          error
+        )
       }
     }
   }

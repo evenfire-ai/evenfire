@@ -80,7 +80,7 @@ describe('scope generation', () => {
     await h.start(['all'])
     const [oldHead] = h.server.pending()
 
-    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
     await h.settle()
     h.server.setRows(teamTwo)
     h.server.pending()[1]!.release()
@@ -101,8 +101,8 @@ describe('scope generation', () => {
     await h.start(['all'])
     const [oldHead] = h.server.pending()
 
-    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
-    h.feeds.enterScope({ generation: 3, scope: 'scope-a', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
+    h.feeds.enterScope({ generation: 3, scope: 'scope-a', sameUser: true, authorityScope: SCOPE })
     await h.settle()
     h.server.setRows(current)
     h.server.pending().at(-1)!.release()
@@ -120,7 +120,7 @@ describe('scope generation', () => {
     await h.start(['all'])
     const before = h.server.calls.length
 
-    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
     await h.settle()
 
     expect(h.floorRaisedAfter.at(-1)).toBe(before)
@@ -150,7 +150,7 @@ describe('single flight', () => {
     h.server.holdCalls(true)
     await h.start(['all'])
     const [headOne] = h.server.pending()
-    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
     await h.settle()
     const [, headTwo] = h.server.pending()
 
@@ -316,7 +316,7 @@ describe('cursor chains', () => {
     await h.settle()
     const [oldTail] = h.server.pending()
 
-    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
     await h.settle()
     h.server.pending()[1]!.release()
     await h.settle()
@@ -591,7 +591,7 @@ describe('the tombstone mask', () => {
     await h.start(['all'])
     const [previousListing] = h.tombstoneCalls
 
-    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
     await h.settle()
     previousListing!.release()
     await h.settle()
@@ -694,7 +694,7 @@ describe('rate limits and cooldown', () => {
     await h.settle()
     const beforeOtherUser = h.server.calls.length
 
-    h.feeds.enterScope({ generation: 2, scope: 'user-b', sameUser: false })
+    h.feeds.enterScope({ generation: 2, scope: 'user-b', sameUser: false, authorityScope: SCOPE })
     await h.settle()
     // The other user's entry heads go out at once, not after user A's window.
     expect(h.server.calls.length).toBeGreaterThan(beforeOtherUser)
@@ -874,7 +874,7 @@ describe('late answers of another generation', () => {
       await h.settle()
       const [oldForced] = h.server.pending()
 
-      h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true })
+      h.feeds.enterScope({ generation: 2, scope: 'scope-b', sameUser: true, authorityScope: SCOPE })
       await h.settle()
       h.server.pending()[1]!.release()
       await h.settle()
@@ -970,7 +970,7 @@ describe('engine rules without a scenario of their own', () => {
     h = await createFeedsHarness({ agents: ['a'] })
     h.server.setRows(sessions('a', 2))
     h.feeds.mountFeed('agent:a')
-    h.feeds.enterScope({ generation: 1, scope: 'scope-a', sameUser: true })
+    h.feeds.enterScope({ generation: 1, scope: 'scope-a', sameUser: true, authorityScope: SCOPE })
     // Mounted after the scope entry: no deferred head of its own.
     h.feeds.mountFeed('all')
     h.feeds.requestHead('agent:a', { facade: { rev: 3 } })
@@ -1139,7 +1139,7 @@ describe('engine rules without a scenario of their own', () => {
     h.feeds.setLoadMenuData(true)
     h.feeds.retryTail('all')
     h.feeds.catalogFeed('all').refresh({ forced: true })
-    h.feeds.enterScope({ generation: 9, scope: 'scope-z', sameUser: false })
+    h.feeds.enterScope({ generation: 9, scope: 'scope-z', sameUser: false, authorityScope: SCOPE })
     await h.settle(60_000)
 
     expect(h.server.calls).toHaveLength(sent)

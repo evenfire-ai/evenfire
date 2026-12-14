@@ -1223,14 +1223,15 @@ async function until(real: Real, ready: () => boolean | Promise<boolean>) {
 
 /**
  * E10 with its first send: a new chat, then a send the Host accepts (and ends),
- * a send that fails on the way (the turn is kept), or one the server refuses
- * (the turn is withdrawn). The acks come from mcp-host's own admission.
+ * a send that fails on the way (the turn is kept), one the server refuses
+ * (the turn is withdrawn), or one answered at once without a task. The acks
+ * come from mcp-host's own admission.
  */
 class SendFirst extends Step {
   selects = true
   wakes = true
   constructor(
-    readonly outcome: 'accepted' | 'failed' | 'rejected',
+    readonly outcome: 'accepted' | 'failed' | 'rejected' | 'answered',
     after: Settle
   ) {
     super(after)
@@ -1254,6 +1255,18 @@ class SendFirst extends Step {
       invokeHostMessage.mockRejectedValueOnce(new Error('network down'))
     else if (this.outcome === 'rejected') {
       invokeHostMessage.mockRejectedValueOnce(real.failures.sendRefused)
+    } else if (this.outcome === 'answered') {
+      // Answered at once, with no task: nothing stored says the server took
+      // it, and this fake catalog never lists a chat created here.
+      invokeHostMessage.mockImplementationOnce(
+        async (_host: string, request: Record<string, unknown>) =>
+          hostAdmissionAck(
+            request,
+            [],
+            { success: true, response: 'An answer without a task' },
+            { async: false }
+          )
+      )
     } else {
       invokeHostMessage.mockImplementationOnce(
         async (_host: string, request: Record<string, unknown>) =>
@@ -1719,7 +1732,12 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   ...[1, 2].map(() =>
     fc
       .tuple(
-        fc.constantFrom<'accepted' | 'failed' | 'rejected'>('accepted', 'failed', 'rejected'),
+        fc.constantFrom<'accepted' | 'failed' | 'rejected' | 'answered'>(
+          'accepted',
+          'failed',
+          'rejected',
+          'answered'
+        ),
         settleArb
       )
       .map(([outcome, after]) => new SendFirst(outcome, after))
@@ -2298,7 +2316,7 @@ describe('session lists — reference model (F4d2)', () => {
     // Liveness witnesses: first sends of every outcome ran, and some chat whose
     // first send the server never took was judged past the grace.
     if (!process.env.LIST_MODEL_PATH) {
-      for (const outcome of ['accepted', 'failed', 'rejected']) {
+      for (const outcome of ['accepted', 'failed', 'rejected', 'answered']) {
         expect(witnessed.get(`sendFirst ${outcome}`) ?? 0, outcome).toBeGreaterThan(0)
       }
       expect(witnessed.get('L-F1 past grace') ?? 0).toBeGreaterThan(0)

@@ -34,6 +34,8 @@ export interface FeedsHarnessOptions {
   local?: (store: ChatStore) => Promise<void>
   /** Every engine read of a local index waits for this before it samples the disk. */
   readGate?: (agent: string) => Promise<void>
+  /** Main's answer to a mark; the real store writes it unless it rejects first. */
+  markFails?: () => boolean
   /** The controller's pending renames, as the merge asks for them. */
   renameState?: CatalogFeedsDeps['renameState']
   renameTitle?: CatalogFeedsDeps['renameTitle']
@@ -100,8 +102,18 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
   /** How many catalog requests had left when the snapshot floor was raised. */
   const floorRaisedAfter: number[] = []
 
+  /** Every mark the engine sent to main, batch by batch. */
+  const marks: Array<{
+    scope: ChatAuthorityScope
+    marks: Array<{ agent: string; chatId: string }>
+  }> = []
   const feeds: CatalogFeeds = createCatalogFeeds({
     listCatalogSessions: listCatalogSessionsPage,
+    markServerAcknowledged: (scope, batch) => {
+      marks.push({ scope, marks: batch })
+      if (options.markFails?.()) return Promise.reject(new Error('IPC failed'))
+      return track(store.markServerAcknowledged(scope, batch))
+    },
     listTombstones: () =>
       new Promise((resolve, reject) => {
         const failing = failTombstones > 0
@@ -238,6 +250,7 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     store,
     authority,
     publications,
+    marks,
     changes,
     facadeSettled,
     headFailures,
@@ -279,7 +292,7 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     start: async (mounted: CatalogFeedKey[], generation = 1) => {
       for (const key of mounted) feeds.mountFeed(key)
       feeds.setLoadMenuData(true)
-      feeds.enterScope({ generation, scope: 'scope-a', sameUser: true })
+      feeds.enterScope({ generation, scope: 'scope-a', sameUser: true, authorityScope: SCOPE })
       await settle()
     },
   }

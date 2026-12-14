@@ -384,7 +384,7 @@ describe('a facade read across a new sign-in', () => {
 
     h.feeds.leaveScope()
     await h.store.clearUnreadTerminal(A, K)
-    h.feeds.enterScope({ generation: 2, scope: 'scope-a', sameUser: true })
+    h.feeds.enterScope({ generation: 2, scope: 'scope-a', sameUser: true, authorityScope: SCOPE })
     await h.settle()
     expect(h.shownUnread('all', A, K)).toBe(false)
 

@@ -19,7 +19,13 @@ import {
 } from '@lib/catalogFeedMerge'
 import type { CatalogFeedRow } from '@lib/catalogFeedMerge.types'
 import { resolveSessionTitle } from '@lib/resolveSessionTitle'
-import type { CatalogSessionItem, ChatTombstoneListing } from '../../../../src/types'
+import { CATALOG_HIDE_BATCH_MAX } from '../../../../src/sessionCatalogLimits'
+import type {
+  CatalogSessionItem,
+  ChatAuthorityScope,
+  ChatServerAcknowledgement,
+  ChatTombstoneListing,
+} from '../../../../src/types'
 import { type IssuedCatalogSessionsPage, nextCatalogSequence } from '../useChatStore'
 import type {
   CatalogDeferredHead,
@@ -100,6 +106,7 @@ function newMask(generation: number): CatalogLocalMask {
     localEntries: new Map(),
     failedAgents: new Set(),
     unreadWrites: new Map(),
+    acknowledged: new Set(),
   }
 }
 
@@ -161,7 +168,13 @@ function withLocalFields(row: CatalogFeedRow, local: CatalogFeedRow): CatalogFee
 }
 
 export interface CatalogFeeds {
-  enterScope: (scope: { generation: number; scope: string; sameUser: boolean }) => void
+  enterScope: (scope: {
+    generation: number
+    scope: string
+    sameUser: boolean
+    /** The identity this scope's local index belongs to, for the marks sent to main. */
+    authorityScope: ChatAuthorityScope
+  }) => void
   /** Signed out: every feed and the mask empty, nothing is requested until a scope is entered. */
   leaveScope: () => void
   setLoadMenuData: (loaded: boolean) => void
@@ -230,6 +243,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
   let disposed = false
   let generation = -1
   let scope = ''
+  // Taken when the scope starts, not when a mark leaves: the controller's view
+  // of the identity changes on render, before the scope it belongs to.
+  let authorityScope: ChatAuthorityScope | null = null
   let loadMenuData = false
   let mask = newMask(generation)
   let knownAgentNames: string[] = []
@@ -403,6 +419,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       mergeOptions(feed, page.issueSeq, filteredAgents)
     )
     feed.rows = overlayPage(merged.rows, kept)
+    recordAcknowledgements([feed])
     feed.chain = merged.chain
     feed.tailInFlight = null
     feed.headState = 'loaded'
@@ -638,7 +655,58 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
    */
   const overlayLocal = (row: CatalogFeedRow): CatalogFeedRow => {
     const local = mask.localRows.get(catalogFeedRowKey(row))
-    return withUnreadWrite(local ? withLocalFields(row, local) : row)
+    return withUnreadWrite(withAcknowledgement(local ? withLocalFields(row, local) : row))
+  }
+
+  /**
+   * The local index keeps what the disk says; a mark this scope sent to main
+   * counts as well, since the index read may predate its write.
+   */
+  const withAcknowledgement = (row: CatalogFeedRow): CatalogFeedRow =>
+    row.serverAcknowledged || !mask.acknowledged.has(catalogFeedRowKey(row))
+      ? row
+      : { ...row, serverAcknowledged: true }
+
+  /**
+   * A chat born here that a page proved the server took, while the index does
+   * not say so: a first send answered at once leaves no task id to write the
+   * mark from. Main records it once per scope, so neither a restart nor a row
+   * read again from the index brings the chat back as a draft. The mark is
+   * not sent again if it is lost: the chat then stays a draft after a restart
+   * until a head lists it with messages again.
+   */
+  const recordAcknowledgements = (scanned: Iterable<CatalogFeedState>) => {
+    const identity = authorityScope
+    if (!identity) return
+    const learned: ChatServerAcknowledgement[] = []
+    for (const feed of scanned) {
+      for (const row of feed.rows) {
+        if (row.origin !== 'local' || !row.serverAcknowledged) continue
+        const key = catalogFeedRowKey(row)
+        if (mask.acknowledged.has(key) || mask.localRows.get(key)?.serverAcknowledged) continue
+        mask.acknowledged.add(key)
+        learned.push({ agent: row.agent, chatId: row.chatId })
+      }
+    }
+    if (learned.length === 0) return
+    let raised = false
+    for (const mark of learned) {
+      for (const feed of feeds.values()) {
+        const row = findRow(feed, mark.agent, mark.chatId)
+        if (!row || row.serverAcknowledged) continue
+        replaceRow(feed, { ...row, serverAcknowledged: true })
+        raised = true
+      }
+    }
+    for (let start = 0; start < learned.length; start += CATALOG_HIDE_BATCH_MAX) {
+      deps
+        .markServerAcknowledged(identity, learned.slice(start, start + CATALOG_HIDE_BATCH_MAX))
+        .catch(() => {
+          // Deliberately not retried: at most one mark per chat and scope. The
+          // rows of this scope keep the acknowledgement either way.
+        })
+    }
+    if (raised) deps.onChange()
   }
 
   /** The rows a page brought, with what this device knows of them. */
@@ -659,9 +727,13 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       if (existing) byKey.set(key, overlayLocal(existing))
       // After a head only a local candidate joins; before it, the index is the
       // provisional view. The index read may predate a rename still in flight.
-      else if (!published || isLocalOnlyCandidate(local, now)) {
+      else {
+        // Judged with this scope's marks, or the index read that predates the
+        // mark's write would bring the chat back as a draft.
+        const known = withAcknowledgement(local)
+        if (published && !isLocalOnlyCandidate(known, now)) continue
         const title = deps.renameTitle(local.agent, local.chatId) ?? local.title
-        byKey.set(key, overlayLocal({ ...local, title }))
+        byKey.set(key, overlayLocal({ ...known, title }))
       }
     }
     feed.rows = [...byKey.values()].sort(compareCatalogFeedRows)
@@ -701,6 +773,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     for (const feed of feeds.values()) {
       if (feedIncludes(feed.key, agent)) addLocalRows(feed, agent)
     }
+    recordAcknowledgements(feeds.values())
   }
 
   const readLocalIndex = (agent: string, forGeneration: number) => {
@@ -728,6 +801,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     if (disposed) return
     generation = next.generation
     scope = next.scope
+    authorityScope = next.authorityScope
     if (tombstoneTimer !== null) deps.clearTimer(tombstoneTimer)
     tombstoneTimer = null
     tombstoneAttempt = 0
@@ -749,6 +823,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     if (disposed) return
     generation = -1
     scope = ''
+    authorityScope = null
     if (tombstoneTimer !== null) deps.clearTimer(tombstoneTimer)
     tombstoneTimer = null
     tombstoneAttempt = 0
@@ -848,6 +923,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       mergeOptions(feed, page.issueSeq, new Set())
     )
     feed.rows = overlayPage(merged.rows, kept)
+    recordAcknowledgements([feed])
     feed.chain = merged.chain
     feed.brokenStreak = 0
     deps.onPublish({
@@ -1223,7 +1299,7 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     const feed = feeds.get(key)
     const locals = index.entries
       .filter(entry => !isTombstoned(agent, entry.id))
-      .map(entry => withUnreadWrite(localRowFrom(agent, entry)))
+      .map(entry => withUnreadWrite(withAcknowledgement(localRowFrom(agent, entry))))
     if (!feed || !hasPublishedHead(feed)) {
       deps.onChange()
       return locals.sort(compareCatalogFeedRows)

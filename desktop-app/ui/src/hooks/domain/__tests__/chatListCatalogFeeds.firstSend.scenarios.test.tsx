@@ -240,3 +240,52 @@ describe('a chat the server took a turn of (S-F1)', () => {
     expect(listIds(restarted)).not.toContain(k)
   })
 })
+
+describe('a chat answered at once, without a task, that the catalog listed (A3-214)', () => {
+  it('S-16-2i: hidden on another device after a restart, it leaves the lists', async () => {
+    const first = await mounted()
+    const k = await newChatFirstSend(first, 'answered')
+    // Liveness witness: no stored message says the server took k.
+    expect(await indexEntry(k)).not.toHaveProperty('serverAcknowledged')
+    clerum.catalogServer.setRows([dbRow(A, k, Date.now())])
+    await headsAfter(MIN)
+    expect(latestIds(first)).toContain(k)
+    await waitFor(async () => expect((await indexEntry(k))?.serverAcknowledged).toBe(true))
+    first.unmount()
+    const headsBeforeRestart = headsOf(undefined)
+
+    clerum.catalogServer.setRows([])
+    clock.offset += 6 * MIN
+    const restarted = await mounted()
+    await waitFor(() => expect(headsOf(undefined)).toBeGreaterThan(headsBeforeRestart))
+    await settle()
+
+    expect(latestIds(restarted)).not.toContain(k)
+    expect(listIds(restarted)).not.toContain(k)
+  })
+
+  it('S-16-2i (facade): without the mark on disk, reading the index again does not bring it back as a draft', async () => {
+    // Main could not write the mark (it does not reject a failed write).
+    clerum.chat.markServerAcknowledged.mockResolvedValue(undefined)
+    const view = await mounted()
+    const k = await newChatFirstSend(view, 'answered')
+    clerum.catalogServer.setRows([dbRow(A, k, Date.now())])
+    await headsAfter(MIN)
+    expect(clerum.chat.markServerAcknowledged).toHaveBeenCalled()
+    clerum.catalogServer.setRows([])
+    await headsAfter(6 * MIN)
+    expect(listIds(view)).not.toContain(k)
+
+    // The agent selected again: its facade reads the index, which lacks the mark.
+    const reads = clerum.chat.getIndex.mock.calls.length
+    view.rerender({ selectedAgent: null, agentNames: [A], navItem: 'chat' })
+    await settle()
+    view.rerender({ selectedAgent: A, agentNames: [A], navItem: 'chat' })
+    await waitFor(() => expect(clerum.chat.getIndex.mock.calls.length).toBeGreaterThan(reads))
+    await settle()
+
+    expect(await indexEntry(k)).not.toHaveProperty('serverAcknowledged')
+    expect(listIds(view)).not.toContain(k)
+    expect(latestIds(view)).not.toContain(k)
+  })
+})

@@ -134,4 +134,24 @@ describe('session catalog preload members reach the main handlers', () => {
 
     await expect(clerum.chat.listUnackedTombstones(SCOPE)).resolves.toEqual([])
   })
+
+  it('chat.markServerAcknowledged records the mark in the bound store', async () => {
+    await bindChatStoreForUser('user-a', 'test-env', { teamId: 'team-a' })
+    const store = requireChatStore()
+    await store.createChat('agent-a', 'chat-acked', { origin: 'local' })
+
+    await clerum.chat.markServerAcknowledged(SCOPE, [{ agent: 'agent-a', chatId: 'chat-acked' }])
+
+    const entry = (await store.getIndex('agent-a')).chats.find(chat => chat.id === 'chat-acked')
+    expect(entry?.serverAcknowledged).toBe(true)
+  })
+
+  it('chat.markServerAcknowledged refuses a batch larger than the hide batch', async () => {
+    await bindChatStoreForUser('user-a', 'test-env', { teamId: 'team-a' })
+    const marks = Array.from({ length: 101 }, (_, i) => ({ agent: 'agent-a', chatId: `c-${i}` }))
+
+    await expect(clerum.chat.markServerAcknowledged(SCOPE, marks)).rejects.toThrow(
+      'Invalid server acknowledgements'
+    )
+  })
 })

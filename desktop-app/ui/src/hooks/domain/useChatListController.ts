@@ -448,6 +448,8 @@ export function useChatListController({
   const feeds = useMountedCatalogFeeds({
     listCatalogSessions: listCatalogSessionsPage,
     listTombstones: () => window.clerum.chat.listTombstones(),
+    markServerAcknowledged: (scope, marks) =>
+      window.clerum.chat.markServerAcknowledged(scope, marks),
     readLocalIndex: agentRef =>
       getIndexRef.current(agentRef).then(index => toLocalIndex(index, authorityScopeRef.current)),
     getAgentNames: () => agentNamesRef.current,
@@ -578,6 +580,7 @@ export function useChatListController({
         generation: authorityScopeGenerationRef.current,
         scope: currentAuthorityScopeRef.current,
         sameUser,
+        authorityScope: authorityScopeRef.current,
       })
     }
     // A toast queued for this scope must never flush into the next scope or

@@ -21,6 +21,7 @@ import {
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
   ChatTombstoneAck,
   ChatTombstoneKey,
   ChatTombstoneListing,
@@ -883,6 +884,10 @@ declare global {
         listTombstones: () => Promise<ChatTombstoneListing>
         listUnackedTombstones: (scope: ChatAuthorityScope) => Promise<ChatTombstoneKey[]>
         ackTombstones: (scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) => Promise<void>
+        markServerAcknowledged: (
+          scope: ChatAuthorityScope,
+          marks: ChatServerAcknowledgement[]
+        ) => Promise<void>
       }
       catalog: {
         /** Both reject on HTTP failure; a 429 message ends in ` catalogRetryAfterMs=<n>`. */

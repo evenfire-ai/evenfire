@@ -113,3 +113,78 @@ describe('serverAcknowledged (S-16-2f)', () => {
     expect(chats.find(chat => chat.id === 'kept')?.serverAcknowledged).toBe(true)
   })
 })
+
+describe('markServerAcknowledged (S-16-2j)', () => {
+  const answered = async (chatId: string) => {
+    await store.createChat(AGENT, chatId, { origin: 'local' })
+    await store.upsertMessages(AGENT, chatId, [localTurn(`${chatId}-u1`)])
+  }
+
+  it('marks a chat the catalog listed, across a restart', async () => {
+    await answered('k')
+
+    await store.markServerAcknowledged(SCOPE, [{ agent: AGENT, chatId: 'k' }])
+
+    expect((await entryOf('k'))?.serverAcknowledged).toBe(true)
+  })
+
+  it('drops a mark of another env or user, and applies one of another team of the same user', async () => {
+    await answered('env')
+    await answered('user')
+    await answered('team')
+
+    await store.markServerAcknowledged({ ...SCOPE, environmentKey: 'env-other' }, [
+      { agent: AGENT, chatId: 'env' },
+    ])
+    await store.markServerAcknowledged({ ...SCOPE, userId: 'user-other' }, [
+      { agent: AGENT, chatId: 'user' },
+    ])
+    await store.markServerAcknowledged({ ...SCOPE, teamId: 'team-other' }, [
+      { agent: AGENT, chatId: 'team' },
+    ])
+
+    expect(await entryOf('env')).not.toHaveProperty('serverAcknowledged')
+    expect(await entryOf('user')).not.toHaveProperty('serverAcknowledged')
+    expect((await entryOf('team'))?.serverAcknowledged).toBe(true)
+  })
+
+  it('creates no entry for an unknown chat, and no index in an agent folder without one', async () => {
+    await answered('k')
+    await fs.mkdir(join(tempDir, 'agent-empty'), { recursive: true })
+
+    await store.markServerAcknowledged(SCOPE, [
+      { agent: AGENT, chatId: 'unknown' },
+      { agent: 'agent-empty', chatId: 'k' },
+      { agent: 'agent-missing', chatId: 'k' },
+    ])
+
+    expect((await openStore().getIndex(AGENT)).chats.map(chat => chat.id)).toEqual(['k'])
+    await expect(fs.readdir(join(tempDir, 'agent-empty'))).resolves.toEqual([])
+    await expect(fs.stat(join(tempDir, 'agent-missing'))).rejects.toThrow()
+  })
+
+  it('leaves a chat deleted here untouched', async () => {
+    await answered('gone')
+    await store.deleteChat(AGENT, 'gone', SCOPE)
+    const before = await fs.readFile(join(tempDir, AGENT, 'index.json'), 'utf-8')
+
+    await store.markServerAcknowledged(SCOPE, [{ agent: AGENT, chatId: 'gone' }])
+
+    expect(await fs.readFile(join(tempDir, AGENT, 'index.json'), 'utf-8')).toBe(before)
+    expect(await entryOf('gone')).toBeUndefined()
+  })
+
+  it('is idempotent: a second mark writes nothing', async () => {
+    await answered('k')
+    await store.markServerAcknowledged(SCOPE, [{ agent: AGENT, chatId: 'k' }])
+    const written = await fs.readFile(join(tempDir, AGENT, 'index.json'), 'utf-8')
+
+    await store.markServerAcknowledged(SCOPE, [
+      { agent: AGENT, chatId: 'k' },
+      { agent: AGENT, chatId: 'k' },
+    ])
+
+    expect(await fs.readFile(join(tempDir, AGENT, 'index.json'), 'utf-8')).toBe(written)
+    expect((await entryOf('k'))?.serverAcknowledged).toBe(true)
+  })
+})

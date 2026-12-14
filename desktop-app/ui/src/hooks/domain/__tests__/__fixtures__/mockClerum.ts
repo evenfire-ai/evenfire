@@ -61,6 +61,7 @@ interface ChatMock {
   setLastActive: Fn
   getIndex: Fn
   listTombstones: Fn
+  markServerAcknowledged: Fn
 }
 
 interface CatalogMock {
@@ -194,6 +195,14 @@ export function installMockClerum(): MockClerum {
         throw error
       }
     }),
+    // Main's store is bound to the signed-in identity before the renderer can
+    // send a mark; this store is bound by the first scoped call instead.
+    markServerAcknowledged: vi.fn(
+      (scope: ChatAuthorityScope, marks: Array<{ agent: string; chatId: string }>) => {
+        if (!store.getAuthorityScope()) store.setAuthorityScope(scope)
+        return store.markServerAcknowledged(scope, marks)
+      }
+    ),
   }
 
   const catalogServer = createFakeCatalogServer()
@@ -305,5 +314,9 @@ export function catalogBridgeFor(scope: ChatAuthorityScope) {
     catalogServer,
     catalog: { listSessions: vi.fn(catalogServer.listSessions) },
     listTombstones: vi.fn(() => store.listTombstones()),
+    markServerAcknowledged: vi.fn(
+      (marksScope: ChatAuthorityScope, marks: Array<{ agent: string; chatId: string }>) =>
+        store.markServerAcknowledged(marksScope, marks)
+    ),
   }
 }
