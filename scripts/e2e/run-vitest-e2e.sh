@@ -145,6 +145,13 @@ run_selected_vitest_suites() {
   for suite in "${default_suites[@]}"; do
     [[ -f "${suite}" ]] || die "Vitest suite not found: ${suite} (renamed or deleted?). A gate cannot pass over a suite that never ran."
   done
+  if [[ "${VITEST_SUITE_GROUP}" == "node-unit" ]]; then
+    # The default node-unit suites have isolated fixtures and use no cluster.
+    run_vitest_gate --fileParallelism \
+      "--maxWorkers=${VITEST_MAX_WORKERS:-2}" "--minWorkers=${VITEST_MIN_WORKERS:-1}" \
+      "${default_suites[@]}"
+    return
+  fi
   run_vitest_gate "${default_suites[@]}"
 }
 
