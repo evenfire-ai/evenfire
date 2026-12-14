@@ -134,6 +134,7 @@ describe('routes/notifications', () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
       preferredMedium: 'telegram',
+      preferredAccountId: '7b0c6c1e-2a51-4c0d-9b0e-5f3f0d2a9c11',
       channelFallbackEnabled: true,
       verifiedMedia: ['telegram'],
     })
@@ -145,6 +146,7 @@ describe('routes/notifications', () => {
 
     expect(response.body).toEqual({
       preferredMedium: 'telegram',
+      preferredAccountId: '7b0c6c1e-2a51-4c0d-9b0e-5f3f0d2a9c11',
       channelFallbackEnabled: true,
       verifiedMedia: ['telegram'],
     })
@@ -187,6 +189,7 @@ describe('routes/notifications', () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
       preferredMedium: 'slack',
+      preferredAccountId: 'c3a1f0de-8e0b-4b57-a3f4-0b6f1f7f5d22',
       channelFallbackEnabled: false,
       verifiedMedia: ['slack'],
     })
@@ -199,6 +202,7 @@ describe('routes/notifications', () => {
 
     expect(response.body).toEqual({
       preferredMedium: 'slack',
+      preferredAccountId: 'c3a1f0de-8e0b-4b57-a3f4-0b6f1f7f5d22',
       channelFallbackEnabled: false,
       verifiedMedia: ['slack'],
     })
@@ -222,6 +226,7 @@ describe('routes/notifications', () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockResolvedValueOnce({
       preferredMedium: null,
+      preferredAccountId: null,
       channelFallbackEnabled: true,
       verifiedMedia: ['telegram'],
     })
