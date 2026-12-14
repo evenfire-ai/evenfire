@@ -160,10 +160,14 @@ function run(c: Case, options = optionsOf(c)) {
   return mergeCatalogFeedPage(c.prev, chainOf(c), c.brokenStreak, page(c), c.kind, options)
 }
 
+/** L-F1: a chat born on this device that the server never took a turn of. */
+const neverTakenDraft = (row: CatalogFeedRow) =>
+  row.origin === 'local' && row.serverAcknowledged === false
+
 /** The row 5 exceptions, from the merge table. */
 function keptException(row: CatalogFeedRow, c: Case): boolean {
   const candidate =
-    (row.messageCount === 0 && row.origin === 'local') ||
+    neverTakenDraft(row) ||
     (row.localActivityAt !== null && NOW - row.localActivityAt < CATALOG_LAG_GRACE_MS)
   const sendInFlight = row.localActivitySeq !== null && row.localActivitySeq > c.issueSeq
   return candidate || sendInFlight || key(row.agent, row.chatId) === c.activeKey
@@ -215,6 +219,15 @@ describe('mergeCatalogFeedPage properties', () => {
     })
   })
 
+  it('never drops a chat born here that the server never took a turn of, whatever its count (L-F1)', () => {
+    property(c => {
+      const outKeys = new Set(run(c).rows.map(catalogFeedRowKey))
+      for (const row of c.prev) {
+        if (neverTakenDraft(row)) expect(outKeys.has(catalogFeedRowKey(row))).toBe(true)
+      }
+    })
+  })
+
   it('is idempotent (a head up to its fresh chain id)', () => {
     property(c => {
       const first = run(c, optionsOf(c, 100))
@@ -249,15 +262,19 @@ describe('mergeCatalogFeedPage properties', () => {
     })
   })
 
-  it('gives every page row the server message count and the title the precedence cases pick', () => {
+  it('gives every page row the server message count, its acknowledgement and the title the precedence cases pick', () => {
     property(c => {
       const out = new Map(run(c).rows.map(r => [catalogFeedRowKey(r), r]))
       const prevByKey = new Map(c.prev.map(r => [catalogFeedRowKey(r), r]))
       for (const server of c.pageRows) {
         const k = key(server.hostRef, server.chatId)
         const pending = c.issueSeq < c.renameUntil ? (c.renames[k] ?? 'none') : 'none'
+        // A listed session proves a server turn only when it lists messages.
+        const acknowledged =
+          (prevByKey.get(k)?.serverAcknowledged ?? false) || server.messageCount > 0
         expect(out.get(k)).toMatchObject({
           messageCount: server.messageCount,
+          serverAcknowledged: acknowledged,
           title: expectedTitle(prevByKey.get(k), server.title, pending, server.chatId),
         })
       }

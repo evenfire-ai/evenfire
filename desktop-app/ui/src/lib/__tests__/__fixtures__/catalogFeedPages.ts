@@ -90,6 +90,50 @@ export function suspendedHostRow(
   }
 }
 
+/**
+ * The catalog row of a session the host created without taking a turn (a model
+ * picked for a chat whose first send never reached it): no messages, no turns.
+ * It crosses the ingest contract like `suspendedHostRow`.
+ */
+export function sessionWithoutTurnRow(
+  hostRef: string,
+  chatId: string,
+  lastActivityAt: number
+): SessionCatalogDbRow {
+  const parsed = validateCatalogRow(
+    serializeCatalogRow(
+      {
+        userId: CATALOG_USER_ID,
+        hostRef,
+        chatId,
+        title: null,
+        startedAtMs: lastActivityAt,
+        lastActivityAtMs: lastActivityAt,
+        turnCount: 0,
+        messageCount: 0,
+        state: 'idle',
+        activeTaskId: null,
+        pendingApproval: false,
+        pendingConnect: null,
+      },
+      1
+    )
+  )
+  if (!parsed.ok) throw new Error(`catalog row did not validate (${parsed.reason})`)
+  const event = parsed.event
+  return {
+    hostRef: event.hostRef,
+    chatId: event.chatId,
+    title: event.title,
+    lastActivityAt: event.lastActivityAtMs,
+    turnCount: event.turnCount,
+    messageCount: event.messageCount,
+    state: event.state,
+    activeTaskId: event.activeTaskId,
+    pendingApproval: event.pendingApproval,
+  }
+}
+
 const ms = (value: Date | number) => (typeof value === 'number' ? value : value.getTime())
 
 /** The catalog's order: newest first, then host and chat id ascending. */

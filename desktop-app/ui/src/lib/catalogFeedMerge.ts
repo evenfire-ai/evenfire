@@ -37,8 +37,8 @@ import type { CatalogSessionItem } from '../../../src/types'
  * chain fall to row 5 and are dropped like any other, and come back with the
  * head the caller forces when the agent is released.
  *
- * Row 5 keeps a local candidate (an unsent draft born here, or local activity
- * younger than the outbox grace), a row with local activity issued after the
+ * Row 5 keeps a local candidate (a chat born here that the server never took a
+ * turn of, or local activity younger than the outbox grace), a row with local activity issued after the
  * page (`localActivitySeq > issueSeq`) and the active chat in its own agent's
  * feed.
  */
@@ -48,9 +48,15 @@ export function catalogFeedRowKey(row: { agent: string; chatId: string }): strin
   return `${row.agent}:${row.chatId}`
 }
 
+/**
+ * A chat born here stays a draft until the server takes a turn of it, not until
+ * it has a message: a first send that failed keeps its turn, and one the server
+ * refused is withdrawn without lowering the count. Either way the catalog has
+ * nothing to list, and this row is the only place to send it again from.
+ */
 export function isLocalOnlyCandidate(row: CatalogFeedRow, now: number): boolean {
   return (
-    (row.messageCount === 0 && row.origin === 'local') ||
+    (row.origin === 'local' && !row.serverAcknowledged) ||
     (row.localActivityAt !== null && now - row.localActivityAt < CATALOG_LAG_GRACE_MS)
   )
 }

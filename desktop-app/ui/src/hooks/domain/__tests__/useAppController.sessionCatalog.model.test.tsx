@@ -24,7 +24,10 @@
  *   and the store, to read the FSM at rest.
  *
  * Invariants of this phase (spec 38 `05`, A4, reparto r16g):
- * - L1 after `FinalHead`; S1 and S3 (scope) at rest after every settled
+ * - L1 after `FinalHead`, which includes L-F1: a chat created here whose first
+ *   send failed or was withdrawn stays listed past the grace (the model knows
+ *   which chats the server took from its own commands, not from the index);
+ *   S1 and S3 (scope) at rest after every settled
  *   command; S3 (no head published under a lower `issueSeq`) per publication;
  * - S4 and L7 per catalog dispatch, against the rule as A4 states it;
  *   S11 at rest; S7 (no OS notification) always;
@@ -65,7 +68,8 @@ import {
   rateLimited,
   serverError,
 } from './__fixtures__/fakeCatalogServer'
-import { ipcHostAccessRevoked, wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
+import { hostAdmissionAck } from './__fixtures__/hostAdmissionAck'
+import { ipcHostAccessRevoked, ipcHttpError, wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
 import { type MockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -233,6 +237,12 @@ const tally = new Map<string, number>()
 function count(what: string, n = 1) {
   if (DEBUG) tally.set(what, (tally.get(what) ?? 0) + n)
 }
+/** Always counted: what the liveness witnesses of the model test read. */
+const witnessed = new Map<string, number>()
+function witness(what: string, n = 1) {
+  witnessed.set(what, (witnessed.get(what) ?? 0) + n)
+  count(what, n)
+}
 /**
  * The run's trace travels with its failure: a replayed path need not
  * reproduce it, since the real chat store's disk I/O is not scheduled.
@@ -298,6 +308,17 @@ type Real = {
   unloadedActivity: Set<string>
   /** Unsent local chats this engine announced (E10). */
   known: Set<string>
+  /**
+   * Chats created here that the server never took a turn of, by the model's own
+   * commands: a new chat joins, an accepted first send leaves, a failed or
+   * withdrawn one stays. Not read from the field under test.
+   */
+  unacknowledged: Set<string>
+  /**
+   * Accepted first sends: the disk marks them at once, a live row only from
+   * the next index read or a page that lists them (A4 Fuera). Either way.
+   */
+  acceptedHere: Set<string>
   nextId: number
   // Faults for the next request of a kind.
   failNextHead: boolean
@@ -331,6 +352,7 @@ type Real = {
     cursor: Error
     longCursor: Error
     revoked: Error
+    sendRefused: Error
     notPending: ApprovalDecisionResult
   }
   /** K7: transcript reads and wakes when the completion fired, checked at the first decide. */
@@ -621,7 +643,8 @@ function expectedFeed(real: Real, agent: string | null): Row[] {
     .map(r => ({ ...r, at: at(r, r.at) }))
   const inPage = new Set(page.map(r => `${r.agent}:${r.chatId}`))
   const headOrder = real.headOrder.get(agent === null ? 'all' : `agent:${agent}`) ?? 0
-  // Local candidates (DEC-7): unsent chats created here, or local activity within the grace.
+  // Local candidates: chats created here that the server never took a turn of
+  // (by the model's own commands), or local activity within the grace.
   const keys = new Set([...real.local.keys(), ...real.bumps.keys()])
   const candidates: Row[] = []
   for (const k of keys) {
@@ -660,6 +683,7 @@ function checkL1(
   const beforeCreate = writtenOnlyBeforeCreate(real)
   const undetermined = new Set([
     ...real.unloadedActivity,
+    ...real.acceptedHere,
     ...[...real.local.values()]
       .filter(
         l =>
@@ -729,7 +753,7 @@ async function syncLocalIndex(real: Real) {
         agent,
         chatId: chat.id,
         at: Date.parse(chat.updatedAt),
-        unsent: chat.origin === 'local' && chat.messageCount === 0,
+        unsent: real.unacknowledged.has(`${agent}:${chat.id}`),
         origin: chat.origin,
         fromServer: chat.updatedAtFromServer === true,
       })
@@ -1076,7 +1100,103 @@ class CreateChat extends Step {
     const agent = view(real).selectedAgent
     if (!agent) return
     real.clock.offset += 1_000
-    await gesture(real, () => view(real).handleCreateChat())
+    await createLocalChat(real, agent)
+  }
+}
+
+/** A chat created here: it joins `unacknowledged` once it is the open chat. */
+async function createLocalChat(real: Real, agent: string): Promise<string | null> {
+  const before = view(real).activeChatId
+  const done = await gesture(real, () => view(real).handleCreateChat())
+  const chatId = view(real).activeChatId
+  if (!done || !chatId || chatId === before || view(real).selectedAgent !== agent) return null
+  real.unacknowledged.add(`${agent}:${chatId}`)
+  return chatId
+}
+
+/** Runs scheduled work until `ready` holds (or gives up after the gesture budget). */
+async function until(real: Real, ready: () => boolean | Promise<boolean>) {
+  for (let round = 0; round < 60 && !(await ready()); round += 1) {
+    await settle()
+    await storeIdle()
+    if (real.scheduler.count() > 0) {
+      await act(async () => {
+        await real.scheduler.waitOne()
+      })
+    }
+  }
+}
+
+/**
+ * E10 with its first send: a new chat, then a send the Host accepts (and ends),
+ * a send that fails on the way (the turn is kept), or one the server refuses
+ * (the turn is withdrawn). The acks come from mcp-host's own admission.
+ */
+class SendFirst extends Step {
+  selects = true
+  wakes = true
+  constructor(
+    readonly outcome: 'accepted' | 'failed' | 'rejected',
+    after: Settle
+  ) {
+    super(after)
+    // The terminal of an own task forces a head (E18).
+    this.forces = outcome === 'accepted'
+  }
+  label() {
+    return `sendFirst(${this.outcome})`
+  }
+  async apply(real: Real) {
+    const agent = view(real).selectedAgent
+    if (!agent) return
+    real.clock.offset += 1_000
+    const chatId = await createLocalChat(real, agent)
+    if (!chatId) return
+    const key = `${agent}:${chatId}`
+    real.nextId += 1
+    const taskId = `task-local-${real.nextId}`
+    const { invokeHostMessage } = real.clerum.rpc
+    if (this.outcome === 'failed')
+      invokeHostMessage.mockRejectedValueOnce(new Error('network down'))
+    else if (this.outcome === 'rejected') {
+      invokeHostMessage.mockRejectedValueOnce(real.failures.sendRefused)
+    } else {
+      invokeHostMessage.mockImplementationOnce(
+        async (_host: string, request: Record<string, unknown>) =>
+          hostAdmissionAck(
+            request,
+            [],
+            { success: true, taskId, status: 'pending' },
+            { async: true }
+          )
+      )
+    }
+    witness(`sendFirst ${this.outcome}`)
+    let sending: Promise<void> = Promise.resolve()
+    act(() => {
+      sending = view(real)
+        .handleSendAgentMessage('hello')
+        .catch(() => undefined)
+    })
+    if (this.outcome === 'accepted') {
+      await until(real, () => real.clerum.hasProgressHandler(taskId))
+      if (real.clerum.hasProgressHandler(taskId)) {
+        real.unacknowledged.delete(key)
+        real.acceptedHere.add(key)
+        await act(async () => {
+          real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
+          real.clerum.emitTaskProgress(taskId, {
+            type: 'terminal',
+            data: { taskId, status: 'completed' },
+          })
+        })
+      }
+    }
+    let settled = false
+    void sending.finally(() => {
+      settled = true
+    })
+    await until(real, () => settled)
   }
 }
 
@@ -1460,6 +1580,13 @@ async function finalHead(real: Real) {
   count('heads', real.calls.filter(c => c.cursor === undefined).length)
   count('approves', real.approves.length)
   count('created', [...real.local.values()].filter(l => l.unsent).length)
+  witness(
+    'L-F1 past grace',
+    [...real.local.entries()].filter(
+      ([k, l]) =>
+        l.unsent && real.known.has(k) && now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
+    ).length
+  )
   count('fsm entries', Object.keys(probe.fsm?.getSnapshot() ?? {}).length)
   count(
     'catalogConnect entries',
@@ -1486,6 +1613,14 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
     .tuple(agentArb, pickArb, settleArb)
     .map(([agent, pick, after]) => new Rename(agent, pick, after)),
   settleArb.map(after => new CreateChat(after)),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(
+        fc.constantFrom<'accepted' | 'failed' | 'rejected'>('accepted', 'failed', 'rejected'),
+        settleArb
+      )
+      .map(([outcome, after]) => new SendFirst(outcome, after))
+  ),
   ...[1, 2].map(() => settleArb.map(after => new Focus(after))),
   settleArb.map(after => new AgentsChange(after)),
   settleArb.map(after => new RetryWake(after)),
@@ -1697,6 +1832,8 @@ async function setup(
     headOrder: new Map(),
     bumpOrder: new Map(),
     known: new Set(),
+    unacknowledged: new Set(),
+    acceptedHere: new Set(),
     unloadedActivity: new Set(),
     nextId: 0,
     failNextHead: false,
@@ -1970,6 +2107,9 @@ async function producedFailures(): Promise<Real['failures']> {
     cursor: await invalidCursor(),
     longCursor: await longCursorRejection(),
     revoked: await ipcHostAccessRevoked('rpc:renameSession'),
+    sendRefused: await ipcHttpError('rpc:invokeHostMessage', 401, 'Unauthorized', {
+      error: 'expired',
+    }),
     notPending: await hostApproveAnswer(
       new Response(JSON.stringify({ success: false, error: 'No pending approval for request' }), {
         status: 200,
@@ -2041,6 +2181,14 @@ describe('session lists — reference model (F4d2)', () => {
   it('agree with the catalog model for scheduled sequences', async () => {
     await runModel({ seed: SEED, numRuns: RUNS, path: process.env.LIST_MODEL_PATH })
     debug(JSON.stringify(Object.fromEntries(tally)))
+    // Liveness witnesses: first sends of every outcome ran, and some chat whose
+    // first send the server never took was judged past the grace.
+    if (!process.env.LIST_MODEL_PATH) {
+      for (const outcome of ['accepted', 'failed', 'rejected']) {
+        expect(witnessed.get(`sendFirst ${outcome}`) ?? 0, outcome).toBeGreaterThan(0)
+      }
+      expect(witnessed.get('L-F1 past grace') ?? 0).toBeGreaterThan(0)
+    }
   }, 600_000)
 
   // Sequences that once read wrong to the model, kept so it stays right about

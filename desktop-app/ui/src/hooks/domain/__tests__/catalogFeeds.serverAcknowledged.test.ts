@@ -103,3 +103,32 @@ describe('serverAcknowledged on feed rows', () => {
     expect(rowOf('agent:a', 'k')).toMatchObject({ origin: 'local', serverAcknowledged: true })
   })
 })
+
+describe('a page row laid over a local chat never sent (S-F1)', () => {
+  it('S-16-2g: listed with messages before the index read, it leaves once hidden elsewhere', async () => {
+    h = await createFeedsHarness({
+      agents: ['a'],
+      local: async store => {
+        await store.createChat('a', 'k', { origin: 'local' })
+        await store.upsertMessages('a', 'k', [turn('k1')])
+      },
+    })
+    h.server.setRows([dbRow('a', 'k', T0)])
+    h.holdIndexes(true)
+    await h.start(['all', 'agent:a'])
+    h.releaseIndexes()
+    await h.settle()
+    // Liveness witness: the index laid this device's origin over the page row.
+    expect(rowOf('all', 'k')?.origin).toBe('local')
+
+    h.server.setRows([])
+    vi.setSystemTime(T0 + 7 * 60_000)
+    h.feeds.requestHead('all', { forced: true })
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+
+    expect(h.requests()).toEqual(['head', 'head'])
+    expect(h.visibleKeys('all')).toEqual([])
+    expect(h.visibleKeys('agent:a')).toEqual([])
+  })
+})
