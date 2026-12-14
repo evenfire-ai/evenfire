@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { SessionCatalogDbRow } from '@clerum/session-catalog-contract'
 import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import type { ChatMessage } from '../../../../../src/types'
 import { type FeedsHarness, SCOPE, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
@@ -30,6 +31,13 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
+
+/** `n` sessions of `agent`, newest first, one second apart. */
+function sessionsOf(agent: string, n: number, newestAt: number): SessionCatalogDbRow[] {
+  return Array.from({ length: n }, (_, i) =>
+    dbRow(agent, `${agent}-${String(i).padStart(3, '0')}`, newestAt - i * 1000)
+  )
+}
 
 const rowOf = (key: 'all' | `agent:${string}`, chatId: string) =>
   h.feeds.visibleRows(key).find(row => row.chatId === chatId)
@@ -133,21 +141,21 @@ describe('a page row laid over a local chat never sent (S-F1)', () => {
   })
 })
 
-describe('the acknowledgement a page proves is recorded in the index (E27)', () => {
-  /** A chat born here whose first send was answered at once: no task id on disk. */
-  const answeredAtOnce = (chatIds: string[]) => async (store: FeedsHarness['store']) => {
-    for (const chatId of chatIds) {
-      await store.createChat('a', chatId, { origin: 'local' })
-      await store.upsertMessages('a', chatId, [turn(`${chatId}-u1`)])
-      await store.appendMessages('a', chatId, [
-        { id: `${chatId}-a1`, role: 'assistant', content: 'answer', timestamp: T0 },
-      ])
-    }
+/** A chat born here whose first send was answered at once: no task id on disk. */
+const answeredAtOnce = (chatIds: string[]) => async (store: FeedsHarness['store']) => {
+  for (const chatId of chatIds) {
+    await store.createChat('a', chatId, { origin: 'local' })
+    await store.upsertMessages('a', chatId, [turn(`${chatId}-u1`)])
+    await store.appendMessages('a', chatId, [
+      { id: `${chatId}-a1`, role: 'assistant', content: 'answer', timestamp: T0 },
+    ])
   }
-  const markedKeys = () => h.marks.flatMap(m => m.marks.map(mark => `${mark.agent}:${mark.chatId}`))
-  const onDisk = async (chatId: string) =>
-    (await h.store.getIndex('a')).chats.find(chat => chat.id === chatId)?.serverAcknowledged
+}
+const markedKeys = () => h.marks.flatMap(m => m.marks.map(mark => `${mark.agent}:${mark.chatId}`))
+const onDisk = async (chatId: string) =>
+  (await h.store.getIndex('a')).chats.find(chat => chat.id === chatId)?.serverAcknowledged
 
+describe('the acknowledgement a page proves is recorded in the index (E27)', () => {
   it('K-F2: one mark per chat and scope, whatever feeds, heads and index reads follow', async () => {
     h = await createFeedsHarness({ agents: ['a'], local: answeredAtOnce(['k']) })
     // Liveness witness: nothing on disk says the server took k.
@@ -214,5 +222,62 @@ describe('the acknowledgement a page proves is recorded in the index (E27)', () 
       ['team-a', ['k1']],
       ['team-b', ['k2']],
     ])
+  })
+})
+
+describe('every place a page proves the acknowledgement records it (E27)', () => {
+  it('a head that lands before the index read: the read that brings the origin marks the chat', async () => {
+    h = await createFeedsHarness({ agents: ['a'], local: answeredAtOnce(['k']) })
+    h.server.setRows([dbRow('a', 'k', T0)])
+    h.holdIndexes(true)
+    await h.start(['all'])
+    // Liveness witness: the head published k before the index said it was born here.
+    expect(h.visibleKeys('all')).toEqual(['a:k'])
+    expect(markedKeys()).toEqual([])
+
+    h.releaseIndexes()
+    await h.settle()
+
+    expect(markedKeys()).toEqual(['a:k'])
+    expect(await onDisk('k')).toBe(true)
+  })
+
+  it('a chat only a tail brings is marked by that tail', async () => {
+    h = await createFeedsHarness({ agents: ['a'], local: answeredAtOnce(['k']) })
+    h.server.setRows([...sessionsOf('a', 60, T0), dbRow('a', 'k', T0 - 3_600_000)])
+    await h.start(['all'])
+    expect(markedKeys()).toEqual([])
+
+    for (let i = 0; i < 3 && (await onDisk('k')) !== true; i += 1) {
+      h.feeds.loadMore('all')
+      await h.settle()
+    }
+
+    expect(markedKeys()).toEqual(['a:k'])
+    expect(await onDisk('k')).toBe(true)
+  })
+
+  it('a feed whose own head has not answered stops keeping the chat once another feed proved it', async () => {
+    h = await createFeedsHarness({ agents: ['a'], local: answeredAtOnce(['k']) })
+    h.server.setRows([dbRow('a', 'k', T0)])
+    h.server.holdCalls(true)
+    await h.start(['all', 'agent:a'])
+    // Liveness witness: the agent feed holds k from the index, as a draft.
+    expect(h.visibleKeys('agent:a')).toEqual(['a:k'])
+    const agentHead = h.server.pending().find(call => call.query.agent === 'a')!
+    h.server
+      .pending()
+      .find(call => call.query.agent === undefined)!
+      .release()
+    await h.settle()
+
+    // Hidden on another device; the agent feed's own head lands past the grace.
+    h.server.setRows([])
+    vi.setSystemTime(T0 + 10 * 60_000)
+    agentHead.release()
+    await h.settle()
+
+    expect(h.requests('a')).toEqual(['head'])
+    expect(h.visibleKeys('agent:a')).toEqual([])
   })
 })
