@@ -82,6 +82,8 @@ content inline and `file_read`:
   `clerum__gfs_create_file` card makes only that tool ask again. Its upload
   tool asks only for its own reasons: an override above, a guardrail, or a
   denial of the upload tool itself.
+- In a scheduled (cron) task, these overrides and denials do not stop an
+  upload: it runs with no card, and only a guardrail can block it.
 - Guardrail rules on the inline tool's exact name do not cover the upload tool,
   and `file_read` rules apply to the file it sends (see
   [Configure guardrails](configure-guardrails.md#rules-for-the-gfs-workspace-upload-tools)).

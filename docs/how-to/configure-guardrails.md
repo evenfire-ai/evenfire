@@ -119,6 +119,8 @@ but the upload tool is not denied. What happens to the upload depends on your
   `allow` like the one in the example below, the upload is allowed. It then
   runs with no card, unless the session is below allow-all and a `true` in
   `spec.approval.tools` or an earlier denial of the upload tool makes it ask.
+  In a scheduled (cron) task, neither of those applies: approval overrides and
+  denials do not stop the upload there, and only a guardrail does.
 
 To block overwrites through both tools, deny `clerum__gfs_write*`.
 
