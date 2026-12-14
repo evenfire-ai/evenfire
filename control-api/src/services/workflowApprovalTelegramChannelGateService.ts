@@ -1,4 +1,5 @@
 import type { K8sGateway } from '../k8s.js'
+import { K8sNotFoundError } from './resourceService.js'
 import {
   type ProviderTargetBindingInput,
   normalizeTelegramProviderChannelType,
@@ -94,8 +95,14 @@ export async function verifyTelegramOperationalChannelBinding(params: {
       name,
       namespace
     )) as CommunicationChannelResource
-  } catch {
-    return { ok: false, error: 'communication_channel_not_found' }
+  } catch (error) {
+    // Only a missing channel is "not found". Any other read failure (a 5xx, a
+    // timeout, a namespace outside the allowed set) propagates, so callers
+    // answer an error instead of a refusal and record no provider event.
+    if (error instanceof K8sNotFoundError) {
+      return { ok: false, error: 'communication_channel_not_found' }
+    }
+    throw error
   }
 
   if (hostRef && optionalString(channel.spec?.hostRef) !== hostRef) {
