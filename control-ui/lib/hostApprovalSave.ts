@@ -707,6 +707,13 @@ export const RAISE_GUARD_TOAST =
  */
 export const SWITCH_RAN_MESSAGE =
   '"Set to Manual now" was pressed while this save ran, so nothing was saved. Your draft is kept. Check the result above, then save again.'
+/**
+ * Step 7, for `{ kind: 'switch_ran' }` when the tab unmounted or shows
+ * another agent: the root toast's stop text after "Modes and channels for
+ * agent <host>: " (spec §6.3 B1, §11), with no draft and no result on screen.
+ */
+export const SWITCH_RAN_TOAST =
+  '"Set to Manual now" was pressed while this save ran, so nothing was saved.'
 
 export type SettingsSaveInput = {
   /** The agent (Host) name. */

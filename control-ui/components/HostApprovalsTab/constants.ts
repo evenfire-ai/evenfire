@@ -16,6 +16,7 @@ import {
   IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
   RAISE_GUARD_TOAST,
+  SWITCH_RAN_TOAST,
   type SettingsSaveOutcome,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
@@ -623,13 +624,6 @@ export function continuationToast(host: string, outcome: ToolsSaveOutcome): Cont
 }
 
 /**
- * A card save stopped by a switch run of this page, in a root toast: the
- * card's `SWITCH_RAN_MESSAGE` without what points at the card on screen
- * (the kept draft, the result above), which no tab shows then.
- */
-export const SWITCH_RAN_CONTINUATION_TEXT = '"Set to Manual now" was pressed while this save ran.'
-
-/**
  * Why a card save that stopped wrote nothing, in a root toast: the card's own
  * words, except where they point at the card on screen. A conflict says what
  * PR A's continuation says, since no Cancel shows the latest then.
@@ -638,14 +632,7 @@ function cardStopReason(
   outcome: Extract<
     SettingsSaveOutcome,
     {
-      kind:
-        | 'conflict'
-        | 'created_elsewhere'
-        | 'switch_ran'
-        | 'unsupported'
-        | 'refused'
-        | 'error'
-        | 'gave_up'
+      kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up'
     }
   >
 ): string {
@@ -654,8 +641,6 @@ function cardStopReason(
       return TOOLS_CHANGED_MESSAGE
     case 'created_elsewhere':
       return APPROVAL_CREATED_ELSEWHERE_MESSAGE
-    case 'switch_ran':
-      return SWITCH_RAN_CONTINUATION_TEXT
     case 'unsupported':
       return fieldsUnsupportedMessage(outcome.fields)
     case 'refused':
@@ -677,7 +662,10 @@ function cardStopReason(
  *   warning. With any, it is a warning that stays as long as a
  *   continuation's problem.
  * - The raise guard's stop (`generation_moved`) is `RAISE_GUARD_TOAST`
- *   (§6.9 step 6), since no dialog can ask again.
+ *   (§6.9 step 6), since no dialog can ask again, and a save a switch run
+ *   stopped (`switch_ran`) is `SWITCH_RAN_TOAST` (§6.3 B1): the shorter
+ *   forms, after the third opening, as no draft and no result are on
+ *   screen then (§11).
  */
 export function cardContinuationToast(
   host: string,
@@ -692,6 +680,8 @@ export function cardContinuationToast(
     }
     case 'generation_moved':
       return problem(`Modes and channels for agent ${host}: ${RAISE_GUARD_TOAST}`)
+    case 'switch_ran':
+      return problem(`Modes and channels for agent ${host}: ${SWITCH_RAN_TOAST}`)
     case 'reconfirm':
       return problem(`Modes and channels for agent ${host}: ${RECONFIRM_NOT_SENT_MESSAGE}`)
     case 'maybe':
@@ -702,7 +692,6 @@ export function cardContinuationToast(
       )
     case 'conflict':
     case 'created_elsewhere':
-    case 'switch_ran':
     case 'unsupported':
     case 'refused':
     case 'error':

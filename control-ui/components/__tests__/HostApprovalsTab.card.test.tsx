@@ -84,7 +84,6 @@ import {
   RETRY_LABEL,
   SAVE_LABEL,
   SAVE_REFUSED_TEXT,
-  SWITCH_RAN_CONTINUATION_TEXT,
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
@@ -115,6 +114,7 @@ import {
   RAISE_GUARD_LINE,
   RAISE_GUARD_TOAST,
   SWITCH_RAN_MESSAGE,
+  SWITCH_RAN_TOAST,
   type SettingsSaveOutcome,
   TOOLS_CHANGED_MESSAGE,
   fieldsUnsupportedMessage,
@@ -2450,7 +2450,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           [
             { kind: 'switch_ran' },
             [],
-            `Modes and channels for agent foo were not saved. ${SWITCH_RAN_CONTINUATION_TEXT}`,
+            'Modes and channels for agent foo: "Set to Manual now" was pressed while this save ran, so nothing was saved.',
             'error',
           ],
           [
@@ -2483,8 +2483,8 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           expect(toast.message, outcome.kind).toBe(message)
           expect(toast.options.tone, outcome.kind).toBe(tone)
         }
-        expect(SWITCH_RAN_CONTINUATION_TEXT).toBe(
-          '"Set to Manual now" was pressed while this save ran.'
+        expect(SWITCH_RAN_TOAST).toBe(
+          '"Set to Manual now" was pressed while this save ran, so nothing was saved.'
         )
       })
     })
