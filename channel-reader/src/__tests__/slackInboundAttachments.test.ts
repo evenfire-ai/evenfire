@@ -1035,9 +1035,9 @@ describe('Slack message handoff intake', () => {
     // Witness: both files were downloaded and the message was forwarded.
     expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual(urls)
     expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
-    // The adapter has its shared Slack client and the files.info client (R2-L1),
-    // and the shared one never read the conversation.
-    expect(slackState.instances).toHaveLength(2)
+    // The adapter has its shared Slack client, the files.info client (R2-L1) and
+    // the thread status client, and the shared one never read the conversation.
+    expect(slackState.instances).toHaveLength(3)
     const client = slackState.instances[0]!
     expect(client.conversations.history).not.toHaveBeenCalled()
     expect(client.conversations.replies).not.toHaveBeenCalled()
@@ -1494,8 +1494,18 @@ describe('R2-L1 · Slack files.info runs on a bounded client', () => {
           rejectRateLimitedCalls: true,
         },
       ],
+      // The third client sends the thread status.
+      [
+        SLACK_TOKEN,
+        {
+          attachOriginalToWebAPIRequestError: false,
+          timeout: 5000,
+          retryConfig: { retries: 0 },
+          rejectRateLimitedCalls: true,
+        },
+      ],
     ])
-    expect(slackState.instances).toHaveLength(2)
+    expect(slackState.instances).toHaveLength(3)
     const [shared, fileInfo] = slackState.instances as [
       (typeof slackState.instances)[number],
       (typeof slackState.instances)[number],
