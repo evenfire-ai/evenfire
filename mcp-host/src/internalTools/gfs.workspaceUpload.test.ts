@@ -273,7 +273,7 @@ describe('what an upload sends to GFS', () => {
 })
 
 describe('replacing a GFS file from the workspace', () => {
-  async function replace(ifMatch: number) {
+  async function replace(ifMatch: unknown) {
     fs.writeFileSync(join(root, 'replacement.md'), '# replaced\n')
     return uploadTools()
       .get(GFS_WRITE_FROM_WORKSPACE_TOOL)!
@@ -298,6 +298,24 @@ describe('replacing a GFS file from the workspace', () => {
       error: 'GFS mutation failed (gfsc 412: precondition_failed)',
     })
     expect(gfs.stored.get(FILE_RID)!.toString()).toBe('old')
+  })
+
+  it.each([
+    ['missing', undefined],
+    ['negative', -1],
+    ['fractional', 4.5],
+    ['a string', '4'],
+    ['not a number', Number.NaN],
+    ['past the safe integers', Number.MAX_SAFE_INTEGER + 1],
+  ])('with an If-Match that is %s, refuses it and asks gfsc nothing', async (_label, ifMatch) => {
+    expect(await replace(ifMatch)).toEqual({
+      success: false,
+      error: `${GFS_WRITE_FROM_WORKSPACE_TOOL} requires a non-negative safe-integer If-Match`,
+    })
+    expect(gfs.requests).toBe(0)
+    // The same call with the current version does reach gfsc.
+    expect((await replace(4)).success).toBe(true)
+    expect(gfs.requests).toBe(1)
   })
 })
 
