@@ -719,7 +719,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const authC2 = await handleProviderMessageAuthorization({
         providerIdentity: makeIdentity('slack', 'U_SCOPED', 'C2', 'W1'),
       })
-      expect(authC2).toEqual({ authorized: false, reason: 'unresolved' })
+      expect(authC2).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason: 'missing_channel_grant',
+      })
       expect(pod.agent.getPendingApprovals().map(a => a.requestId)).toEqual([reqA1])
 
       // S80 Case 2: 404 medium_account_not_found in OTHER workspace W2 MUST leave A1 in W1 intact!
@@ -729,7 +733,11 @@ describe('Channel attachment approval resume, revocation, races & scoping (S38, 
       const authW2 = await handleProviderMessageAuthorization({
         providerIdentity: makeIdentity('slack', 'U_SCOPED', 'C1', 'W2'),
       })
-      expect(authW2).toEqual({ authorized: false, reason: 'unresolved' })
+      expect(authW2).toEqual({
+        authorized: false,
+        reason: 'unresolved',
+        noticeReason: 'no_match',
+      })
       expect(pod.agent.getPendingApprovals().map(a => a.requestId)).toEqual([reqA1])
 
       // S74 Case B: User B resolves in W1 -> proactively cancels User A's A1 WITHOUT clicking the card, unblocking m2!
