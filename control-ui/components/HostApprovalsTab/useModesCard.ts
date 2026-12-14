@@ -1,0 +1,453 @@
+/**
+ * The Modes and channels card's state (spec section 6.9, card state):
+ * `{ stored, base, draft, editing }`, as the per-tool section keeps its own.
+ *
+ * - `stored` is the composed Host the card last took.
+ * - `base` is what the admin saw: the card's settings, whether `spec.approval`
+ *   existed, and the Host's `metadata.generation`. All three come from the
+ *   settings source, the response or load that last seeded the tab's
+ *   `settings` write group (`view().settingsSource`). The block is the
+ *   composed Host's only when that source had one, so the base never reads a
+ *   block its source did not have.
+ * - `draft` is the edit.
+ *
+ * A clean card takes new data as stored, base and draft; a dirty one updates
+ * `stored` only, so a load never moves its base, its generation included.
+ * After Edit the base moves only through this instance's own writes: a switch
+ * outcome, a block-creating write, a raise-guard stop, and a per-tool save
+ * answered by its PUT. In one render the new data is taken first, then the
+ * rule for a block-creating write, which changes only a card still dirty.
+ */
+import { useCallback, useMemo, useState } from 'react'
+import type { HostResource } from '@lib/api'
+import {
+  type CardSettings,
+  type EffectiveApproval,
+  type MessagingChannel,
+  approvalBlockOf,
+  cardSettingDifferences,
+  cardSettingsOf,
+} from '@lib/approvalEffective'
+import { generationOf } from '@lib/hostApprovalDisplay'
+import type { CardPolicyChoice, SettingsBase, SettingsDraft } from '@lib/hostApprovalSave'
+import { isPlainObject } from '@lib/unknownValue'
+import { parseListedPeople } from './listedPeople'
+import type { CardDraft, ModesCard, ModesCardInput, ModesCardState } from './types'
+
+export type { CardDraft, ModesCardState } from './types'
+
+type Source = ModesCardInput['source']
+
+/** The card's state, the source that came with its `stored`, and the block creations taken. */
+type Held = { card: ModesCardState; source: Source; creations: number }
+
+/** Telegram, email, Slack and Teams: the channels whose settings the card owns. */
+const MESSAGING_CHANNELS = Object.keys(cardSettingsOf(undefined).channels) as MessagingChannel[]
+
+function hostName(host: HostResource | null): string | null {
+  const name = host?.metadata?.name
+  return typeof name === 'string' && name.length > 0 ? name : null
+}
+
+function sameSource(a: Source, b: Source): boolean {
+  return a.blockExists === b.blockExists && a.generation === b.generation
+}
+
+/** The radio for an effective policy; null for one that is none of the three. */
+function policyChoiceOf(policy: EffectiveApproval['policy']): CardPolicyChoice | null {
+  if (policy === 'open') return 'channel_users'
+  if (policy === 'cli_only' || policy === 'designated_approvers') return policy
+  return null
+}
+
+/** The base new data gives: values, existence and generation, all from the settings source. */
+function baseOf(stored: HostResource | null, source: Source): SettingsBase {
+  return {
+    block: source.blockExists ? approvalBlockOf(stored) : undefined,
+    blockExists: source.blockExists,
+    generation: source.generation,
+  }
+}
+
+/** The stored list as stored, one entry per line: what Edit puts in the text area. */
+function seedTextOf(block: Record<string, unknown> | undefined, channel: MessagingChannel): string {
+  const channels = block?.channels
+  const entry = isPlainObject(channels) ? channels[channel] : undefined
+  const approvers = isPlainObject(entry) ? entry.approvers : undefined
+  // A list the CRD would not store (not an array of strings) reads as no one listed.
+  return Array.isArray(approvers) && approvers.every(a => typeof a === 'string')
+    ? approvers.join('\n')
+    : ''
+}
+
+function draftOf(base: SettingsBase): CardDraft {
+  const settings = cardSettingsOf(base.block)
+  const channels = {} as CardDraft['channels']
+  for (const channel of MESSAGING_CHANNELS) {
+    const { allowModeChange, enabled } = settings.channels[channel]
+    channels[channel] = { allowModeChange, enabled, listedText: seedTextOf(base.block, channel) }
+  }
+  return {
+    highestMode: settings.highestMode,
+    policy: base.blockExists ? policyChoiceOf(settings.policy) : null,
+    channels,
+  }
+}
+
+function settledOn(
+  stored: HostResource | null,
+  source: Source,
+  editing: boolean,
+  editSession: number
+): ModesCardState {
+  const base = baseOf(stored, source)
+  return { stored, base, draft: draftOf(base), editing, editSession, changedElsewhere: false }
+}
+
+/** A channel's listed people as the draft holds them, and whether they have errors that count. */
+type ListedList = { approvers: string[]; hasErrors: boolean }
+
+/**
+ * Only a list the admin changed is validated, and a stored list the admin did
+ * not change is sent as the base holds it (spec section 6.2). A text equal to
+ * the one Edit seeded is the base list, whatever it holds (a blank or repeated
+ * entry included). Any other text's errors count only when its entries
+ * differ from the base list as a set, and block Save only while "Only listed
+ * people" is chosen (`saveInputOf`).
+ */
+function listedListOf(state: ModesCardState, channel: MessagingChannel): ListedList {
+  const was = cardSettingsOf(state.base.block).channels[channel].approvers
+  const text = state.draft.channels[channel].listedText
+  if (text === seedTextOf(state.base.block, channel)) return { approvers: was, hasErrors: false }
+  const { entries, errors } = parseListedPeople(text, channel)
+  const changed = JSON.stringify([...new Set(entries)].sort()) !== JSON.stringify(was)
+  return { approvers: entries, hasErrors: changed && errors.length > 0 }
+}
+
+function listedListsOf(state: ModesCardState): Record<MessagingChannel, ListedList> {
+  const lists = {} as Record<MessagingChannel, ListedList>
+  for (const channel of MESSAGING_CHANNELS) lists[channel] = listedListOf(state, channel)
+  return lists
+}
+
+/** The draft's settings on effective values; a policy not chosen reads as the base's. */
+function draftSettingsOf(
+  state: ModesCardState,
+  lists: Record<MessagingChannel, ListedList>
+): CardSettings {
+  const { draft } = state
+  const channels: Record<string, unknown> = {}
+  for (const channel of MESSAGING_CHANNELS) {
+    const { allowModeChange, enabled } = draft.channels[channel]
+    channels[channel] = { allowModeChange, enabled, approvers: lists[channel].approvers }
+  }
+  const settings = cardSettingsOf({
+    ...(draft.highestMode === 'fixed_channels_only' ? {} : { modeCeiling: draft.highestMode }),
+    ...(draft.policy === null ? {} : { defaultPolicy: draft.policy }),
+    channels,
+  })
+  return draft.policy === null
+    ? { ...settings, policy: cardSettingsOf(state.base.block).policy }
+    : settings
+}
+
+/**
+ * Dirty: the draft differs from the base on effective values, or a policy was
+ * chosen on an agent with no settings of its own (spec section 6.9, States).
+ */
+function isDirtyState(state: ModesCardState): boolean {
+  const differences = cardSettingDifferences(
+    cardSettingsOf(state.base.block),
+    draftSettingsOf(state, listedListsOf(state))
+  )
+  return differences.length > 0 || (state.draft.policy !== null && !state.base.blockExists)
+}
+
+function saveInputOf(state: ModesCardState): SettingsDraft | null {
+  const { draft } = state
+  if (draft.policy === null) return null
+  const lists = listedListsOf(state)
+  // The lists show, with their errors, only under "Only listed people"; a list
+  // hidden by a change of policy is saved as it is (spec section 6.2).
+  if (
+    draft.policy === 'designated_approvers' &&
+    MESSAGING_CHANNELS.some(channel => lists[channel].hasErrors)
+  ) {
+    return null
+  }
+  const channels = {} as SettingsDraft['channels']
+  for (const channel of MESSAGING_CHANNELS) {
+    const { allowModeChange, enabled } = draft.channels[channel]
+    channels[channel] = { allowModeChange, enabled, approvers: lists[channel].approvers }
+  }
+  return { highestMode: draft.highestMode, policy: draft.policy, channels }
+}
+
+function sameDraft(a: CardDraft, b: CardDraft): boolean {
+  if (a.highestMode !== b.highestMode || a.policy !== b.policy) return false
+  return MESSAGING_CHANNELS.every(channel => {
+    const x = a.channels[channel]
+    const y = b.channels[channel]
+    return (
+      x.allowModeChange === y.allowModeChange &&
+      x.enabled === y.enabled &&
+      x.listedText === y.listedText
+    )
+  })
+}
+
+/**
+ * New data. Another agent's data, or none, ends the edit session: a draft
+ * never moves from one agent to another. A clean card takes it as stored,
+ * base and draft, and says so when it is open and the new data seeds another
+ * draft than its base did (a clean draft can differ from that seed only in
+ * text that changes no entry); a dirty card updates `stored` only.
+ */
+function takeData(held: Held, stored: HostResource | null, source: Source): Held {
+  const { card } = held
+  const name = hostName(stored)
+  if (name === null || name !== hostName(card.stored)) {
+    return { ...held, source, card: settledOn(stored, source, false, card.editSession) }
+  }
+  if (isDirtyState(card)) return { ...held, source, card: { ...card, stored } }
+  const next = settledOn(stored, source, card.editing, card.editSession)
+  const changedElsewhere =
+    card.changedElsewhere || (card.editing && !sameDraft(draftOf(card.base), next.draft))
+  return { ...held, source, card: { ...next, changedElsewhere } }
+}
+
+/**
+ * A write of this instance created the block (spec section 6.9, "When a write
+ * of this instance creates the block"; owner decision O-1). The render that
+ * brings the counter brings the write's stored Host as `stored` and `source`.
+ * A card that is still dirty after taking that data moves three things in its
+ * base: existence, the generation, and `defaultPolicy` (the stored one, or
+ * none). Every other base setting stays. The draft keeps every value, except
+ * that a policy not chosen takes the stored one.
+ */
+function takeOwnBlockCreation(held: Held): Held {
+  const { card } = held
+  if (!isDirtyState(card)) return held
+  const storedBlock = approvalBlockOf(card.stored)
+  const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
+  if (
+    storedBlock !== undefined &&
+    Object.prototype.hasOwnProperty.call(storedBlock, 'defaultPolicy')
+  ) {
+    block.defaultPolicy = storedBlock.defaultPolicy
+  } else {
+    delete block.defaultPolicy
+  }
+  const draft =
+    card.draft.policy === null
+      ? { ...card.draft, policy: policyChoiceOf(cardSettingsOf(storedBlock).policy) }
+      : card.draft
+  return {
+    ...held,
+    card: {
+      ...card,
+      base: { block, blockExists: true, generation: held.source.generation },
+      draft,
+    },
+  }
+}
+
+function advance(held: Held, input: ModesCardInput): Held {
+  let next = held
+  if (held.card.stored !== input.stored || !sameSource(held.source, input.source)) {
+    next = takeData(next, input.stored, input.source)
+  }
+  if (input.ownBlockCreations > held.creations) next = takeOwnBlockCreation(next)
+  return next.creations === input.ownBlockCreations
+    ? next
+    : { ...next, creations: input.ownBlockCreations }
+}
+
+/** An edit of the draft, while in Edit; it ends the changed-elsewhere notice. */
+function withDraft(held: Held, change: (draft: CardDraft) => CardDraft): Held {
+  if (!held.card.editing) return held
+  return {
+    ...held,
+    card: { ...held.card, draft: change(held.card.draft), changedElsewhere: false },
+  }
+}
+
+function withChannel(
+  draft: CardDraft,
+  channel: MessagingChannel,
+  change: Partial<CardDraft['channels'][MessagingChannel]>
+): CardDraft {
+  return {
+    ...draft,
+    channels: { ...draft.channels, [channel]: { ...draft.channels[channel], ...change } },
+  }
+}
+
+/** A change of the base while in Edit (the outcomes of this instance's own writes). */
+function withBase(held: Held, change: (card: ModesCardState) => ModesCardState): Held {
+  return held.card.editing ? { ...held, card: change(held.card) } : held
+}
+
+/**
+ * The Modes and channels card's state. New input is taken while rendering, so
+ * no frame shows the old data with the new input.
+ */
+export function useModesCard(input: ModesCardInput): ModesCard {
+  const { stored, source, ownBlockCreations } = input
+  const [held, setHeld] = useState<Held>(() => ({
+    card: settledOn(stored, source, false, 0),
+    source,
+    creations: ownBlockCreations,
+  }))
+  if (
+    held.card.stored !== stored ||
+    !sameSource(held.source, source) ||
+    held.creations !== ownBlockCreations
+  ) {
+    setHeld(previous => advance(previous, { stored, source, ownBlockCreations }))
+  }
+
+  const edit = useCallback(() => {
+    setHeld(previous => ({
+      ...previous,
+      card: settledOn(previous.card.stored, previous.source, true, previous.card.editSession + 1),
+    }))
+  }, [])
+
+  const cancel = useCallback(() => {
+    setHeld(previous =>
+      previous.card.editing
+        ? {
+            ...previous,
+            card: settledOn(
+              previous.card.stored,
+              previous.source,
+              false,
+              previous.card.editSession
+            ),
+          }
+        : previous
+    )
+  }, [])
+
+  const close = useCallback((editSession: number) => {
+    setHeld(previous =>
+      previous.card.editing && previous.card.editSession === editSession
+        ? {
+            ...previous,
+            card: settledOn(previous.card.stored, previous.source, false, editSession),
+          }
+        : previous
+    )
+  }, [])
+
+  const setHighestMode = useCallback((mode: CardDraft['highestMode']) => {
+    setHeld(previous => withDraft(previous, draft => ({ ...draft, highestMode: mode })))
+  }, [])
+
+  const setPolicy = useCallback((policy: CardPolicyChoice) => {
+    setHeld(previous => withDraft(previous, draft => ({ ...draft, policy })))
+  }, [])
+
+  const setSwitch = useCallback((channel: MessagingChannel, on: boolean) => {
+    setHeld(previous =>
+      withDraft(previous, draft => withChannel(draft, channel, { allowModeChange: on }))
+    )
+  }, [])
+
+  const setListedText = useCallback((channel: MessagingChannel, text: string) => {
+    setHeld(previous =>
+      withDraft(previous, draft => withChannel(draft, channel, { listedText: text }))
+    )
+  }, [])
+
+  /** "Unblock" removes `enabled: false` from the draft; nothing else sets it (spec section 6.2). */
+  const unblock = useCallback((channel: MessagingChannel) => {
+    setHeld(previous =>
+      withDraft(previous, draft => withChannel(draft, channel, { enabled: true }))
+    )
+  }, [])
+
+  /**
+   * A switch outcome of this instance, success or "Already Manual" (spec
+   * section 6.3 B1, D5): the base takes the outcome's `modeCeiling` and
+   * generation, and the block's existence only when this run created it; the
+   * draft's highest mode becomes the outcome's (Manual). Every other base
+   * setting and draft value stays.
+   */
+  const applySwitchOutcome = useCallback((outcome: HostResource, created: boolean) => {
+    setHeld(previous =>
+      withBase(previous, card => {
+        const outcomeBlock = approvalBlockOf(outcome)
+        const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
+        if (
+          outcomeBlock !== undefined &&
+          Object.prototype.hasOwnProperty.call(outcomeBlock, 'modeCeiling')
+        ) {
+          block.modeCeiling = outcomeBlock.modeCeiling
+        } else {
+          delete block.modeCeiling
+        }
+        return {
+          ...card,
+          base: {
+            block,
+            blockExists: created ? true : card.base.blockExists,
+            generation: generationOf(outcome),
+          },
+          draft: { ...card.draft, highestMode: cardSettingsOf(outcomeBlock).highestMode },
+        }
+      })
+    )
+  }, [])
+
+  /**
+   * This instance's per-tool save, answered by its PUT (spec section 6.9, card
+   * state; D3g): when the save's own fresh read had the base generation,
+   * nothing else changed `spec` since the base, so the base generation becomes
+   * the answer's. Otherwise it stays. A save decided by a re-read passes no
+   * read generation, and two unknown generations are not equal ones.
+   */
+  const applyOwnToolsWrite = useCallback(
+    (readGeneration: number | undefined, generation: number | undefined) => {
+      setHeld(previous =>
+        typeof readGeneration === 'number' &&
+        typeof generation === 'number' &&
+        readGeneration === previous.card.base.generation
+          ? {
+              ...previous,
+              card: { ...previous.card, base: { ...previous.card.base, generation } },
+            }
+          : previous
+      )
+    },
+    []
+  )
+
+  /** The raise guard stopped a save (spec section 6.9 step 6): the base takes that read's generation. */
+  const applyGuardStop = useCallback((generation: number) => {
+    setHeld(previous =>
+      withBase(previous, card => ({ ...card, base: { ...card.base, generation } }))
+    )
+  }, [])
+
+  const isDirty = useMemo(() => isDirtyState(held.card), [held.card])
+  const saveInput = useMemo(() => saveInputOf(held.card), [held.card])
+
+  return {
+    state: held.card,
+    isDirty,
+    saveInput,
+    edit,
+    cancel,
+    close,
+    setHighestMode,
+    setPolicy,
+    setSwitch,
+    setListedText,
+    unblock,
+    applySwitchOutcome,
+    applyOwnToolsWrite,
+    applyGuardStop,
+  }
+}

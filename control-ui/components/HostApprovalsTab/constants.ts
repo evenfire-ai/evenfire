@@ -3,7 +3,7 @@ import {
   RECONFIRM_NOT_SENT_MESSAGE,
 } from '@components/HostApprovalSection/constants'
 import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
-import type { EffectiveApproval } from '@lib/approvalEffective'
+import type { EffectiveApproval, MessagingChannel } from '@lib/approvalEffective'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   IN_FLIGHT_RAISE_MESSAGE,
@@ -553,3 +553,30 @@ export const resultEmailClusterDefaultText = (mode: string): string =>
 function listedPeopleCount(count: number): string {
   return count === 1 ? '1 listed person' : `${count} listed people`
 }
+
+/**
+ * The Modes and channels card's "Listed people" (spec section 6.2): the error
+ * for an entry with whitespace or a Unicode format or separator character, and
+ * the one for a repeated entry. Either blocks Save for a list the admin changed.
+ */
+export const LISTED_ID_SPACES_ERROR = 'An ID cannot contain spaces or invisible characters.'
+export const LISTED_ID_REPEAT_ERROR = 'This ID is listed twice.'
+
+/**
+ * The hint for an entry that does not look like the channel's ID form (spec
+ * section 6.2). It does not block Save. Email takes "an": the spec's template
+ * reads "a <...>" for all four.
+ */
+export const LISTED_ID_HINTS: Record<MessagingChannel, string> = {
+  telegram: 'This does not look like a Telegram user ID. It is saved as typed.',
+  slack: 'This does not look like a Slack member ID. It is saved as typed.',
+  teams: 'This does not look like a Teams user ID. It is saved as typed.',
+  email: 'This does not look like an email address. It is saved as typed.',
+}
+
+/**
+ * Shown while the card is open in Edit, clean, and took values that differ
+ * from what it showed (spec section 6.9, card state; `ModesCardState.changedElsewhere`).
+ */
+export const CHANGED_ELSEWHERE_TEXT =
+  'These settings were just changed elsewhere. The card shows the latest.'

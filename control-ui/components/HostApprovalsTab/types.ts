@@ -1,8 +1,14 @@
 import type { ReactNode, Ref } from 'react'
 import type { ToastOptions } from '@components/Toast/types'
 import type { HostResource } from '@lib/api'
+import type { HighestMode, MessagingChannel } from '@lib/approvalEffective'
 import type { ApprovalDisplayView, ApprovalTabState } from '@lib/hostApprovalDisplay'
-import type { OffSwitchOutcome } from '@lib/hostApprovalSave'
+import type {
+  CardPolicyChoice,
+  OffSwitchOutcome,
+  SettingsBase,
+  SettingsDraft,
+} from '@lib/hostApprovalSave'
 
 export interface HostApprovalsTabProps {
   /**
@@ -115,4 +121,71 @@ export interface LoadErrorBannerProps {
   /** A load is running: Retry waits for it to settle. */
   pending: boolean
   onRetry: () => void
+}
+
+/**
+ * The Modes and channels card's draft: what the admin edits (spec section 6.9,
+ * card state). Edit seeds it from the base.
+ */
+export type CardDraft = {
+  highestMode: HighestMode
+  /**
+   * The chosen "Who can run above Manual from a channel". Null while none is
+   * selected: on an agent with no settings of its own, or a stored policy that
+   * is none of the three. Save then needs a choice.
+   */
+  policy: CardPolicyChoice | null
+  /**
+   * `listedText` is the "Listed people" text area, one ID per line; Edit seeds
+   * it with the stored array as stored, joined with a line break.
+   */
+  channels: Record<
+    MessagingChannel,
+    { allowModeChange: boolean; enabled: boolean; listedText: string }
+  >
+}
+
+export type ModesCardState = {
+  /** The composed Host the card last took. */
+  stored: HostResource | null
+  /** What the admin saw: the values, existence and generation a save runs on. */
+  base: SettingsBase
+  draft: CardDraft
+  editing: boolean
+  /** Each Edit starts a new edit session; `close` ends only the one it names. */
+  editSession: number
+  /** §6.9 card state: an open, clean card that took different values says so. */
+  changedElsewhere: boolean
+}
+
+/** What the tab passes the card. */
+export type ModesCardInput = {
+  /** `view().host` of the tab's display state. */
+  stored: HostResource | null
+  /** `view().settingsSource`, from the same `view()` call as `stored`. */
+  source: ApprovalDisplayView['settingsSource']
+  /** Block-creating writes of this tab instance so far (the switch, a per-tool first save). */
+  ownBlockCreations: number
+}
+
+export type ModesCard = {
+  state: ModesCardState
+  /** The draft differs from the base on effective values, or a policy was chosen with no block. */
+  isDirty: boolean
+  /** What Save sends; null while an error, a missing policy or an unknown policy blocks Save. */
+  saveInput: SettingsDraft | null
+  edit(): void
+  cancel(): void
+  close(editSession: number): void
+  setHighestMode(mode: HighestMode): void
+  setPolicy(policy: CardPolicyChoice): void
+  setSwitch(channel: MessagingChannel, on: boolean): void
+  setListedText(channel: MessagingChannel, text: string): void
+  unblock(channel: MessagingChannel): void
+  /** A switch outcome of this instance (D5): the ceiling and generation, and existence when created. */
+  applySwitchOutcome(stored: HostResource, created: boolean): void
+  /** This instance's per-tool save answered by its PUT (D3g). */
+  applyOwnToolsWrite(readGeneration: number | undefined, generation: number | undefined): void
+  /** A raise-guard stop (§6.9 step 6): the stop's read generation becomes the base's. */
+  applyGuardStop(generation: number): void
 }
