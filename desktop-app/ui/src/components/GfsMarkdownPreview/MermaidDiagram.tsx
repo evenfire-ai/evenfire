@@ -41,6 +41,7 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
   const viewerTitleId = useId()
   const triggerRef = useRef<HTMLButtonElement | null>(null)
   const closeRef = useRef<HTMLButtonElement | null>(null)
+  const dialogRef = useRef<HTMLElement | null>(null)
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const viewerImageRef = useRef<HTMLImageElement | null>(null)
   const zoomModeRef = useRef<'fit' | 'manual'>('fit')
@@ -102,6 +103,33 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
       if (event.key === 'Escape') {
         setViewerOpen(false)
         window.requestAnimationFrame(() => triggerRef.current?.focus())
+      } else if (event.key === 'Tab') {
+        const dialog = dialogRef.current
+        if (!dialog) return
+        const focusable = Array.from(
+          dialog.querySelectorAll<HTMLElement>(
+            'button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])'
+          )
+        ).filter(
+          element =>
+            !element.hasAttribute('hidden') && element.getAttribute('aria-hidden') !== 'true'
+        )
+        const first = focusable[0]
+        const last = focusable[focusable.length - 1]
+        if (!first || !last) return
+        if (
+          event.shiftKey &&
+          (document.activeElement === first || !dialog.contains(document.activeElement))
+        ) {
+          event.preventDefault()
+          last.focus()
+        } else if (
+          !event.shiftKey &&
+          (document.activeElement === last || !dialog.contains(document.activeElement))
+        ) {
+          event.preventDefault()
+          first.focus()
+        }
       } else if (event.key === '+' || event.key === '=') {
         event.preventDefault()
         zoomModeRef.current = 'manual'
@@ -243,6 +271,7 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                   aria-labelledby={viewerTitleId}
                   aria-modal="true"
                   className="da-gfs-mermaid-viewer__dialog"
+                  ref={dialogRef}
                   role="dialog"
                 >
                   <header className="da-gfs-markdown-preview-dialog__header da-gfs-mermaid-viewer__header">
