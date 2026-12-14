@@ -6,8 +6,9 @@ import * as path from 'path'
  * test fixtures are what gfsc emits rather than what a test believes it emits.
  * gfs-controller is another service: mcp-host's rootDir keeps a static import
  * out of the typecheck, so the modules load by path at test time. Load only
- * modules that need nothing beyond each other and Node built-ins (read,
- * envelope, accessibleStore): CI does not install gfs-controller's
+ * modules whose imports, followed to the end, are gfs-controller's own files
+ * and Node built-ins (api/read, api/envelope, api/errors, api/write and
+ * authz/accessibleStore are): CI does not install gfs-controller's
  * dependencies for mcp-host, so a module that reaches one (the copy route
  * reaches pg) fails to load there.
  */
