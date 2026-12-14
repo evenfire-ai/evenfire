@@ -576,7 +576,8 @@ export const LISTED_ID_HINTS: Record<MessagingChannel, string> = {
 
 /**
  * Shown while the card is open in Edit, clean, and took values that differ
- * from what it showed (spec section 6.9, card state; `ModesCardState.changedElsewhere`).
+ * from what it showed and that did not come with a write of this tab (spec
+ * section 6.9, card state; `ModesCardState.changedElsewhere`).
  */
 export const CHANGED_ELSEWHERE_TEXT =
   'These settings were just changed elsewhere. The card shows the latest.'

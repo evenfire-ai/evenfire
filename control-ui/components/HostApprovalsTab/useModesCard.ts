@@ -201,9 +201,16 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
  * never moves from one agent to another. A clean card takes it as stored,
  * base and draft, and says so when it is open and the new data seeds another
  * draft than its base did (a clean draft can differ from that seed only in
- * text that changes no entry); a dirty card updates `stored` only.
+ * text that changes no entry), unless the data comes with a write of this
+ * instance (`ownWrite`): that change is not from elsewhere (spec section 6.9).
+ * A dirty card updates `stored` only.
  */
-function takeData(held: Held, stored: HostResource | null, source: Source): Held {
+function takeData(
+  held: Held,
+  stored: HostResource | null,
+  source: Source,
+  ownWrite: boolean
+): Held {
   const { card } = held
   const name = hostName(stored)
   if (name === null || name !== hostName(card.stored)) {
@@ -212,7 +219,8 @@ function takeData(held: Held, stored: HostResource | null, source: Source): Held
   if (isDirtyState(card)) return { ...held, source, card: { ...card, stored } }
   const next = settledOn(stored, source, card.editing, card.editSession)
   const changedElsewhere =
-    card.changedElsewhere || (card.editing && !sameDraft(draftOf(card.base), next.draft))
+    card.changedElsewhere ||
+    (card.editing && !ownWrite && !sameDraft(draftOf(card.base), next.draft))
   return { ...held, source, card: { ...next, changedElsewhere } }
 }
 
@@ -253,11 +261,14 @@ function takeOwnBlockCreation(held: Held): Held {
 }
 
 function advance(held: Held, input: ModesCardInput): Held {
+  // A counter that moved says this render's data comes with this tab's own
+  // block-creating write.
+  const ownWrite = input.ownBlockCreations > held.creations
   let next = held
   if (held.card.stored !== input.stored || !sameSource(held.source, input.source)) {
-    next = takeData(next, input.stored, input.source)
+    next = takeData(next, input.stored, input.source, ownWrite)
   }
-  if (input.ownBlockCreations > held.creations) next = takeOwnBlockCreation(next)
+  if (ownWrite) next = takeOwnBlockCreation(next)
   return next.creations === input.ownBlockCreations
     ? next
     : { ...next, creations: input.ownBlockCreations }

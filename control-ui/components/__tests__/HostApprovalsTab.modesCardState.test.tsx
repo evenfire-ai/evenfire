@@ -284,8 +284,10 @@ describe('useModesCard — "These settings were just changed elsewhere"', () => 
     expect(result.current.state.changedElsewhere).toBe(false)
   })
 
-  it("also turns on when this tab's own block-creating write reseeds a clean open card", () => {
-    // Pinned as the rule reads today: the reseed changed what the card showed.
+  it("stays off when this tab's own block-creating write reseeds a clean open card", () => {
+    // Spec §6.9: "elsewhere" is another tab, instance or writer; this tab's
+    // own write must not read as another admin's change. The partner, another
+    // writer's load, is "an open clean card says when new data changed what it showed".
     const tab = tabWith('foo', 3)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
@@ -294,7 +296,7 @@ describe('useModesCard — "These settings were just changed elsewhere"', () => 
     ).toBe(true)
     rerender(propsOf(view(tab), 1))
     expect(result.current.state.draft.policy).toBe('cli_only')
-    expect(result.current.state.changedElsewhere).toBe(true)
+    expect(result.current.state.changedElsewhere).toBe(false)
   })
 })
 
