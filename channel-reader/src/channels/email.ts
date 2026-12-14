@@ -77,6 +77,14 @@ export class EmailAdapter implements ChannelAdapter {
     this.password = null
   }
 
+  /**
+   * True while the IMAP connection is usable. False when `connect` failed, after
+   * `disconnect`, and when the server closed the connection.
+   */
+  canDeliver(): boolean {
+    return this.client?.usable === true
+  }
+
   async fetchMessages(
     channelId: string,
     allowedSenders: Set<string>,
