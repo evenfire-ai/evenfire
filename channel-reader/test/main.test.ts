@@ -555,7 +555,9 @@ describe('ChannelReader.initializeAdapters per-CC credentials', () => {
     await reader.initializeAdapters(await resolveThroughReader(reader, channels))
     await reader.pollCycle()
 
-    expect(zebraSend).toHaveBeenCalledWith('zebra-chat', 'cron complete', undefined, undefined)
+    expect(zebraSend).toHaveBeenCalledWith('zebra-chat', 'cron complete', undefined, undefined, {
+      runId: 'cron-result-1',
+    })
     expect(appleSend).not.toHaveBeenCalled()
     expect(acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', {
       channelType: 'telegram',

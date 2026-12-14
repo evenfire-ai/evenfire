@@ -1336,7 +1336,15 @@ describe('ChannelReader cron result delivery', () => {
     await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
     expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
-    expect(adapter.sendMessage).toHaveBeenCalledWith('424242', 'cron output', undefined, undefined)
+    expect(adapter.sendMessage).toHaveBeenCalledWith(
+      '424242',
+      'cron output',
+      undefined,
+      undefined,
+      {
+        runId: 'cron-result-1',
+      }
+    )
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', result.origin)
   })

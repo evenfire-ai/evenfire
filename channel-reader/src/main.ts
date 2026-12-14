@@ -227,6 +227,10 @@ const CREATE_REFUSED_TEXT =
   "I couldn't process this message. If it keeps happening, contact your admin."
 const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
 const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
+/** Shortest time between two delivery attempts of one scheduled result. */
+const CRON_RESULT_RETRY_MS = 60 * 1000
+/** How long mcp-host keeps a scheduled result that nobody acknowledged. */
+const CRON_RESULT_ATTEMPT_TTL_MS = 30 * 60 * 1000
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -945,6 +949,8 @@ function channelSetFingerprint(channels: CommunicationChannelCRD[]): string {
   )
 }
 
+type CronResult = Awaited<ReturnType<RPCClient['getCronResults']>>[number]
+
 export class ChannelReader {
   private watcher?: InstanceType<typeof CommunicationChannelWatcher>
   private adapters: Map<string, ChannelAdapter> = new Map()
@@ -1051,6 +1057,13 @@ export class ChannelReader {
    * linked" notice for 24 hours, and the reverse.
    */
   private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
+  /**
+   * Time of the last delivery attempt of each scheduled result, by result id. A
+   * result missing from one poll answer keeps its entry, because a failed poll
+   * answers an empty list. An acknowledge deletes it, and cleanupStaleApprovals
+   * after CRON_RESULT_ATTEMPT_TTL_MS.
+   */
+  private cronResultAttempts: Map<string, number> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
   /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
@@ -4366,64 +4379,138 @@ export class ChannelReader {
 
   /**
    * Poll mcp-host for pending cron task results and deliver them to channels.
-   * Cron tasks bypass the approval gate, so mcp-host only emits completed results.
+   * Cron tasks bypass the approval gate, so mcp-host only emits completed
+   * results. One that fails is logged and tried again by a later poll; the
+   * results behind it are delivered in this one.
    */
   private async pollCronResults(): Promise<void> {
+    let results: CronResult[]
     try {
-      const results = await this.rpcClient.getCronResults()
-      for (const result of results) {
-        const adapter = this.adapterForRuntimeSource(result.origin)
-        if (!adapter) {
-          console.warn(
-            `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
-          )
-          continue
-        }
-
-        // Cron tasks bypass the approval gate, so mcp-host only ever emits completed
-        // cron results (status === 'completed', no approval payload). Deliver and acknowledge.
-        console.log(
-          `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
-        )
-        if (result.origin.channelType === 'slack') {
-          const outcome = await deliverSlackAnswerOutcome(
-            {
-              ...this.slackAnswerPosts({
-                adapter,
-                channelId: result.origin.channelId,
-                logFields: { cronResultId: result.id },
-              }),
-              taskId: result.id,
-            },
-            result.response
-          )
-          // Nothing reached the channel: the result stays unacknowledged and the
-          // next poll tries it again, as after any other send that throws.
-          if (outcome.result !== 'delivered' && !outcome.posted) {
-            throw new Error('slack_cron_result_unposted')
-          }
-          if (outcome.result === 'delivered' && result.attachments?.length) {
-            await adapter.sendMessage(result.origin.channelId, '', undefined, result.attachments)
-          }
-        } else {
-          await adapter.sendMessage(
-            result.origin.channelId,
-            result.response,
-            undefined,
-            result.attachments
-          )
-        }
-        await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
-        console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
-      }
+      results = await this.rpcClient.getCronResults()
     } catch (err) {
-      // Silent — cron results are best-effort, don't break poll loop
+      // The next poll asks again.
       logCaughtError('error', 'cron_poll_failed', err)
+      return
+    }
+    for (const result of results) {
+      try {
+        await this.deliverCronResult(result)
+      } catch (err) {
+        // The result stays unacknowledged, so mcp-host offers it again.
+        logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
+      }
     }
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Deliver one scheduled result and acknowledge it once its conversation shows
+   * something of it. Throws when nothing was posted or the acknowledge failed;
+   * the result is then tried again, CRON_RESULT_RETRY_MS later at the earliest.
+   */
+  private async deliverCronResult(result: CronResult): Promise<void> {
+    const now = Date.now()
+    const lastAttemptAt = this.cronResultAttempts.get(result.id)
+    if (lastAttemptAt !== undefined && now - lastAttemptAt < CRON_RESULT_RETRY_MS) return
+
+    const adapter = this.adapterForRuntimeSource(result.origin)
+    if (!adapter) {
+      console.warn(
+        `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
+      )
+      return
+    }
+
+    this.cronResultAttempts.set(result.id, now)
+    console.log(
+      `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
+    )
+    switch (result.origin.channelType) {
+      case 'slack':
+        await this.postSlackCronResult(adapter, result)
+        break
+      case 'teams':
+      case 'telegram':
+        await this.postCronResultTextFirst(adapter, result)
+        break
+      case 'email':
+        // A scheduled result answers no mail, so the adapter finds no recipient
+        // and sends nothing. It is acknowledged all the same: a later attempt
+        // would find none either.
+        await adapter.sendMessage(
+          result.origin.channelId,
+          result.response,
+          undefined,
+          result.attachments
+        )
+        break
+    }
+    await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
+    this.cronResultAttempts.delete(result.id)
+    console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
+  }
+
+  /**
+   * Post a scheduled result on Slack: its pieces, then the attachments in one
+   * send. Throws when neither a piece nor the error text reached the channel.
+   */
+  private async postSlackCronResult(adapter: ChannelAdapter, result: CronResult): Promise<void> {
+    const { channelId } = result.origin
+    const logFields = { cronResultId: result.id }
+    const outcome = await deliverSlackAnswerOutcome(
+      { ...this.slackAnswerPosts({ adapter, channelId, logFields }), taskId: result.id },
+      result.response
+    )
+    // 'delivered' with nothing posted is an answer with no text: nothing is missing.
+    if (outcome.result !== 'delivered' && !outcome.posted) {
+      throw new Error('slack_cron_result_unposted')
+    }
+    if (!result.attachments?.length) return
+    try {
+      await adapter.sendMessage(channelId, '', undefined, result.attachments)
+    } catch (err) {
+      // The text is in the channel: another attempt would post it a second time.
+      logCaughtError('error', 'attachment_delivery_failed', err, logFields)
+    }
+  }
+
+  /**
+   * Post a scheduled result on Teams or Telegram: the text as a message of its
+   * own, then the attachments. Throws only when the text was not posted. A
+   * failed attachment is told once in the conversation.
+   */
+  private async postCronResultTextFirst(
+    adapter: ChannelAdapter,
+    result: CronResult
+  ): Promise<void> {
+    const { channelId, channelType } = result.origin
+    const logFields = { cronResultId: result.id }
+    // With a run id the Telegram adapter throws when it has no bot, instead of
+    // returning as if the text had been sent.
+    const send = async (text: string, attachments?: Attachment[]): Promise<void> => {
+      if (channelType === 'telegram') {
+        await adapter.sendMessage(channelId, text, undefined, attachments, { runId: result.id })
+      } else {
+        await adapter.sendMessage(channelId, text, undefined, attachments)
+      }
+    }
+
+    await send(result.response)
+    if (!result.attachments?.length) return
+    try {
+      await send('', result.attachments)
+    } catch (err) {
+      logCaughtError('error', 'attachment_delivery_failed', err, logFields)
+      try {
+        await send(ATTACHMENTS_FAILED_TEXT)
+      } catch (noticeErr) {
+        logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, logFields)
+      }
+    }
+  }
+
+  /**
+   * Remove stale pending approvals, dedupe marks, notice records and the
+   * attempt times of scheduled results mcp-host no longer keeps.
    */
   private cleanupStaleApprovals(): void {
     const now = Date.now()
@@ -4446,6 +4533,11 @@ export class ChannelReader {
     for (const [key, notice] of this.authorizationUnavailableNoticesSent) {
       if (now - notice.seenAt > AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
         this.authorizationUnavailableNoticesSent.delete(key)
+      }
+    }
+    for (const [id, attemptedAt] of this.cronResultAttempts) {
+      if (now - attemptedAt > CRON_RESULT_ATTEMPT_TTL_MS) {
+        this.cronResultAttempts.delete(id)
       }
     }
     // A later trip into the cap must warn again, so once eviction above drains
