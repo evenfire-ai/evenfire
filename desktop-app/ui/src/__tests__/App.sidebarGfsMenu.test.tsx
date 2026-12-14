@@ -18,7 +18,7 @@ import fc, { type AsyncCommand, type Scheduler } from 'fast-check'
 import { ERROR_TOAST_DURATION_MS } from '@constants/toasts'
 import { installAppControllerClerum } from '@hooks/domain/__tests__/__fixtures__/appControllerHarness'
 import { uninstallMockClerum } from '@hooks/domain/__tests__/__fixtures__/mockClerum'
-import { destroyEditorDocumentOwner } from '@lib/editor/documentOwner'
+import { destroyEditorDocumentOwner, editorDocumentOwner } from '@lib/editor/documentOwner'
 import { resolveGfsPreview } from '@lib/gfsPreview'
 import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
@@ -402,6 +402,7 @@ describe('App sidebar GFS resource menu', () => {
   })
 
   it('presents the admitted editor from an open Apps picker', async () => {
+    const user = userEvent.setup()
     const { bridge } = installBridge(undefined, true)
     const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
     let releaseContent!: () => void
@@ -424,8 +425,51 @@ describe('App sidebar GFS resource menu', () => {
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
     await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledOnce())
     await act(async () => releaseContent())
-    const editor = await screen.findByRole('textbox', { name: /Edit notes.txt/ })
+    const editor = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
     expect(editor).toHaveProperty('value', producer.text)
+    const documentOwner = editorDocumentOwner(document)
+    const workspace = documentOwner.getWorkspace()!
+    const readInput = producer.bridge.editorRead.mock.calls[0]![0]
+    const admitted = workspace.registry.get({
+      drive: readInput.drive,
+      resourceId: readInput.resourceId,
+    })
+    expect(admitted).toBeTruthy()
+    expect(
+      documentOwner.getLiveEntryForLifecycle(
+        workspace.workspace.identity.workspaceIncarnation,
+        admitted!.id
+      )
+    ).toBe(admitted)
+    fireEvent.change(editor, { target: { value: 'accepted editor draft' } })
+    expect(editor.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeTruthy()
+    editor.focus()
+    editor.setSelectionRange(2, 9)
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    const tabStrip = screen.getByRole('toolbar', { name: 'Workspace tabs' })
+    const editorTab = within(tabStrip).getByRole('button', { name: 'Editor' })
+    await user.click(editorTab)
+    await waitFor(() => expect(editor.isConnected).toBe(true))
+    expect(await screen.findByRole('textbox', { name: /Edit notes.txt/ })).toBe(editor)
+    expect(editor.value).toBe('accepted editor draft')
+    expect(editor.selectionStart).toBe(2)
+    expect(editor.selectionEnd).toBe(9)
+    expect(document.activeElement).toBe(editorTab)
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    await user.click(editorTab)
+    await waitFor(() => expect(editor.isConnected).toBe(true))
+    expect(editor.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    fireEvent.click(screen.getByTestId('nav-files'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    expect(document.body.textContent).not.toContain('accepted editor draft')
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
   })
 
   it('keeps producer-backed invalid UTF-8 text readable and copyable while blocking Save', async () => {
