@@ -394,6 +394,13 @@ export interface SendMessageOptions {
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
   /**
+   * Slack only: the Markdown to show, exactly as it is sent (already escaped and
+   * within the block limit, see `planSlackReply`). It goes out as one `markdown`
+   * block, and `content` is then the plain text Slack shows where it renders no
+   * blocks, such as a notification. Never used together with `slackBlocks`.
+   */
+  slackMarkdown?: string
+  /**
    * Task id of a run. With it the Slack and Telegram adapters throw where they
    * would otherwise return quietly: a disconnected client, an unresolved Slack
    * channel, or a Slack post that returns no message timestamp. A failed

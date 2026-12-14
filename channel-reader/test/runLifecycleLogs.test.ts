@@ -30,7 +30,7 @@
  * once it was called its emit helpers deliver nothing.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { channelRunErrorText } from '../src/channels/slackText'
+import { channelRunErrorText, runErrorText } from '../src/channels/slackText'
 import { formatProgressUpdate } from '../src/progressFormatter'
 import type { Attachment, ProgressStep } from '../src/types'
 import {
@@ -533,8 +533,8 @@ describe('run lifecycle logs', () => {
     })
 
     it("the decision resolves while the loop's Slack delivery is between pieces", async () => {
-      const PART_1 = 'alpha '.repeat(500).trim()
-      const PART_2 = 'omega '.repeat(500).trim()
+      const PART_1 = 'alpha '.repeat(1_500).trim()
+      const PART_2 = 'omega '.repeat(1_500).trim()
       const approval = deferred<{ success: boolean }>()
       const run = await startRun(ChannelReader, { sendApproval: () => approval.promise })
       run.host.answer = () => waitingAnswer(A)
@@ -663,8 +663,8 @@ describe('run lifecycle logs', () => {
     })
 
     it("an approve answered while the loop's Slack delivery is between pieces", async () => {
-      const PART_1 = 'alpha '.repeat(500).trim()
-      const PART_2 = 'omega '.repeat(500).trim()
+      const PART_1 = 'alpha '.repeat(1_500).trim()
+      const PART_2 = 'omega '.repeat(1_500).trim()
       const approval = deferred<{ success: boolean }>()
       const run = await startRun(ChannelReader, { sendApproval: () => approval.promise })
       run.host.answer = () => waitingAnswer(A)
@@ -947,7 +947,7 @@ describe('run lifecycle logs', () => {
 
     await vi.advanceTimersByTimeAsync(POLL)
 
-    const errorText = channelRunErrorText(`Slack ${code}`)
+    const errorText = runErrorText(false)
     // Witness: one read, four failed calls, one delivery attempt.
     expect(run.host.reads).toBe(1)
     expect(jsonLines(errors, 'slack_api_error')).toHaveLength(4)

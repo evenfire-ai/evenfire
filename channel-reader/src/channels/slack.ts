@@ -44,6 +44,10 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   rejectRateLimitedCalls: true,
 }
 
+function markdownBlocks(markdown: string): Array<{ type: 'markdown'; text: string }> {
+  return [{ type: 'markdown', text: markdown }]
+}
+
 export function isAllowedSlackDownloadHost(url: URL): boolean {
   if (url.protocol !== 'https:' || url.username || url.password) return false
   const hostname = url.hostname.toLowerCase()
@@ -456,11 +460,12 @@ export class SlackAdapter implements ChannelAdapter {
           ? `${content.trim()}\n\n[Note: ${unsupportedAttachmentNote(unsupportedAttachmentCount)}]`
           : content
       const hasText = !!content.trim()
-      const hasBlocks = !!options?.slackBlocks?.length
+      const slackMarkdown = options?.slackMarkdown
+      const hasBlocks = !!slackMarkdown || !!options?.slackBlocks?.length
       const slackBlocks =
-        hasBlocks && unsupportedAttachmentCount > 0
+        options?.slackBlocks?.length && unsupportedAttachmentCount > 0
           ? [
-              ...(options!.slackBlocks || []),
+              ...options.slackBlocks,
               {
                 type: 'section' as const,
                 text: {
@@ -495,7 +500,9 @@ export class SlackAdapter implements ChannelAdapter {
               channel: resolvedChannelId,
               text: hasText ? contentWithUnsupportedAttachmentNote : fallbackText,
               thread_ts: replyToMessageId,
-              ...(hasBlocks ? { blocks: slackBlocks as never } : {}),
+              ...(hasBlocks
+                ? { blocks: (slackMarkdown ? markdownBlocks(slackMarkdown) : slackBlocks) as never }
+                : {}),
             })
         )
         messageTs = result.ts
@@ -577,7 +584,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   /**
    * Upload a reply piece that must stay intact, such as a fenced code block
-   * longer than `chat.update` allows.
+   * longer than a `markdown` block allows.
    */
   async uploadTextSnippet(
     channelId: string,
@@ -620,7 +627,11 @@ export class SlackAdapter implements ChannelAdapter {
         channel: resolvedChannelId,
         ts: messageId,
         text: content,
-        blocks: (options?.slackBlocks ?? []) as never,
+        // Without blocks of its own the edit sends an empty list, which clears
+        // the buttons or the block the message had.
+        blocks: (options?.slackMarkdown
+          ? markdownBlocks(options.slackMarkdown)
+          : (options?.slackBlocks ?? [])) as never,
       })
     )
   }
@@ -648,21 +659,10 @@ export class SlackAdapter implements ChannelAdapter {
     }
   }
 
+  /** Rejects when Slack refuses the post or the adapter has no client, so the caller can tell. */
   async sendEphemeral(channelId: string, userId: string, content: string): Promise<void> {
-    if (!this.client) {
-      console.warn('[Slack] Not connected, cannot send ephemeral message')
-      return
-    }
-    try {
-      await this.client.chat.postEphemeral({ channel: channelId, user: userId, text: content })
-    } catch (error) {
-      // Never let a failed notice break message processing.
-      console.warn(
-        `[Slack] Could not send ephemeral notice to ${userId} in ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
-    }
+    if (!this.client) throw new Error('slack_not_connected')
+    await this.client.chat.postEphemeral({ channel: channelId, user: userId, text: content })
   }
 
   /**

@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
-import { deliverSlackAnswer } from '../../src/channels/slackDelivery'
-import { channelRunErrorText } from '../../src/channels/slackText'
+import { deliverSlackAnswer, deliverSlackAnswerOutcome } from '../../src/channels/slackDelivery'
+
+const TRY_AGAIN =
+  "⚠️ Sorry, I couldn't finish this request because of a temporary problem. Please try again."
+const ASK_ADMIN =
+  "⚠️ Sorry, I couldn't finish this request. If it keeps happening, contact your admin."
 
 function slackError(code: string): Error {
   const error = new Error(code)
@@ -42,7 +46,7 @@ describe('deliverSlackAnswer', () => {
     )
 
     expect(result).toBe('error')
-    expect(edits.at(-1)).toBe(channelRunErrorText('Slack msg_too_long'))
+    expect(edits.at(-1)).toBe(TRY_AGAIN)
     expect(posts).toEqual(['A short answer that Slack still rejects.'])
     expect(errors).toContain('chat.update')
     expect(errors).toContain('chat.postMessage')
@@ -77,7 +81,7 @@ describe('deliverSlackAnswer', () => {
       'chat.update',
       'chat.postMessage',
     ])
-    const errorText = channelRunErrorText('Slack slack_not_connected')
+    const errorText = TRY_AGAIN
     expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
     expect(post.mock.calls.map(call => call[0])).toEqual([answer, errorText])
     expect(uploadSnippet).not.toHaveBeenCalled()
@@ -121,7 +125,7 @@ describe('deliverSlackAnswer', () => {
         () => slackPlatformError(code)
       )
 
-      const errorText = channelRunErrorText(`Slack ${code}`)
+      const errorText = ASK_ADMIN
       // Witness: the four calls were made and each failure was reported.
       expect(onApiError.mock.calls.map(call => call[1])).toEqual(allOps)
       expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
@@ -136,7 +140,7 @@ describe('deliverSlackAnswer', () => {
         () => slackPlatformError('internal_error')
       )
 
-      const errorText = channelRunErrorText('Slack internal_error')
+      const errorText = TRY_AGAIN
       // Witness: the four calls were made and each failure was reported.
       expect(onApiError.mock.calls.map(call => call[1])).toEqual(allOps)
       expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
@@ -146,8 +150,8 @@ describe('deliverSlackAnswer', () => {
     })
 
     it('returns unposted when only the snippet upload fails with a permanent code', async () => {
-      const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
-      expect(fence.length).toBe(5_000)
+      const fence = '```\n' + 'x'.repeat(12_992) + '\n```'
+      expect(fence.length).toBe(13_000)
       const edit = vi.fn(async (_text: string) => {
         throw slackPlatformError('internal_error')
       })
@@ -164,7 +168,7 @@ describe('deliverSlackAnswer', () => {
         `${fence}\n\nAfter the code.`
       )
 
-      const errorText = channelRunErrorText('Slack internal_error')
+      const errorText = TRY_AGAIN
       // Witness: the placeholder edit, the upload, then the error text's edit and post.
       expect(onApiError.mock.calls.map(call => call[1])).toEqual([
         'chat.update',
@@ -186,13 +190,13 @@ describe('deliverSlackAnswer', () => {
 
     it('returns error when the edits fail with message_not_found and the posts with is_archived', async () => {
       // message_not_found is a chat.update code outside the permanent set, and
-      // it is the first failure: the last failure, not the first, decides.
+      // it is the first failure: it decides the text, the last one the result.
       const { result, edit, post, uploadSnippet, onApiError } = await deliverRejected(
         () => slackPlatformError('message_not_found'),
         () => slackPlatformError('is_archived')
       )
 
-      const errorText = channelRunErrorText('Slack message_not_found')
+      const errorText = TRY_AGAIN
       // Witness: the four calls were made and each failure was reported.
       expect(onApiError.mock.calls.map(call => call[1])).toEqual(allOps)
       expect(edit.mock.calls.map(call => call[0])).toEqual([answer, errorText])
@@ -203,7 +207,7 @@ describe('deliverSlackAnswer', () => {
   })
 
   it('returns error when a follow-up was posted and every later call fails', async () => {
-    const text = `${'review '.repeat(700)}end`
+    const text = `${'review '.repeat(2_000)}end`
     const edit = vi.fn(async (_text: string) => {
       throw slackError('ratelimited')
     })
@@ -221,7 +225,7 @@ describe('deliverSlackAnswer', () => {
     )
 
     const firstPiece = edit.mock.calls[0]?.[0] ?? ''
-    const errorText = channelRunErrorText('Slack ratelimited')
+    const errorText = TRY_AGAIN
     // Witness: the first piece was posted after its edit failed.
     expect(firstPiece.length).toBeGreaterThan(0)
     expect(text.startsWith(firstPiece)).toBe(true)
@@ -242,7 +246,7 @@ describe('deliverSlackAnswer', () => {
   it('posts an error after a follow-up fails so the acknowledgement is not left as the only state', async () => {
     const edits: string[] = []
     const posts: string[] = []
-    const text = `${'review '.repeat(700)}end`
+    const text = `${'review '.repeat(2_000)}end`
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-2',
@@ -262,15 +266,15 @@ describe('deliverSlackAnswer', () => {
     expect(result).toBe('error')
     expect(edits).toEqual([edits[0]])
     expect(edits[0]?.startsWith('⚠️')).toBe(false)
-    expect(edits[0]?.length).toBeLessThanOrEqual(4000)
-    expect(posts.at(-1)).toBe(channelRunErrorText('Slack ratelimited'))
+    expect(edits[0]?.length).toBeLessThanOrEqual(12_000)
+    expect(posts.at(-1)).toBe(TRY_AGAIN)
     expect([edits[0], ...posts.filter(value => !value.startsWith('⚠️'))].join('')).toBe(text)
   })
 
   it('returns error when a later post throws slack_post_failed and keeps the first chunk', async () => {
     const edits: string[] = []
     const posts: string[] = []
-    const text = `${'review '.repeat(1_300)}end`
+    const text = `${'review '.repeat(3_800)}end`
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-missing-ts',
@@ -292,14 +296,14 @@ describe('deliverSlackAnswer', () => {
     expect(result).toBe('error')
     expect(edits).toEqual([edits[0]])
     expect(edits[0]).not.toContain("couldn't finish")
-    expect(posts.at(-1)).toBe(channelRunErrorText('Slack slack_post_failed'))
+    expect(posts.at(-1)).toBe(TRY_AGAIN)
     expect(text.startsWith(delivered)).toBe(true)
     expect(delivered.length).toBeGreaterThan(0)
     expect(delivered.length).toBeLessThan(text.length)
   })
 
   it('uploads an over-limit fence and does not post the fence', async () => {
-    const fence = '```\n' + 'x'.repeat(5_000) + '\n```'
+    const fence = '```\n' + 'x'.repeat(13_000) + '\n```'
     const posts: string[] = []
     const uploadSnippet = vi.fn(async () => undefined)
     const result = await deliverSlackAnswer(
@@ -323,8 +327,8 @@ describe('deliverSlackAnswer', () => {
   })
 
   it('edits a short placeholder and uploads the fence when the answer opens with an oversize fence', async () => {
-    const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
-    expect(fence.length).toBe(5_000)
+    const fence = '```\n' + 'x'.repeat(12_992) + '\n```'
+    expect(fence.length).toBe(13_000)
     const edit = vi.fn(async (_text: string) => undefined)
     const post = vi.fn(async (_text: string) => undefined)
     const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
@@ -344,7 +348,7 @@ describe('deliverSlackAnswer', () => {
   })
 
   it('recovers the acknowledgement with a pointer edit when the first edit fails and the posts succeed', async () => {
-    const text = `${'review '.repeat(700)}end`
+    const text = `${'review '.repeat(2_000)}end`
     const events: string[] = []
     const edits: string[] = []
     const posts: string[] = []
@@ -375,7 +379,7 @@ describe('deliverSlackAnswer', () => {
     expect(edits).toHaveLength(2)
     const acknowledgement = edits[0]!
     expect(acknowledgement.length).toBeGreaterThan(0)
-    expect(acknowledgement.length).toBeLessThanOrEqual(4000)
+    expect(acknowledgement.length).toBeLessThanOrEqual(12_000)
     expect(edits).toEqual([acknowledgement, 'The answer is in the following message.'])
     expect(posts[0]).toBe(acknowledgement)
     expect(posts.join('')).toBe(text)
@@ -387,7 +391,7 @@ describe('deliverSlackAnswer', () => {
   it.each(['message_not_found', 'cant_update_message'])(
     'returns delivered when the acknowledgement edit and the pointer edit fail with %s and every piece was posted',
     async code => {
-      const text = `${'review '.repeat(700)}end`
+      const text = `${'review '.repeat(2_000)}end`
       const edit = vi.fn(async (_text: string) => {
         throw slackPlatformError(code)
       })
@@ -421,7 +425,7 @@ describe('deliverSlackAnswer', () => {
   )
 
   it('returns delivered when the placeholder edit and the pointer edit fail and the fence was uploaded', async () => {
-    const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
+    const fence = '```\n' + 'x'.repeat(12_992) + '\n```'
     const edit = vi.fn(async (_text: string) => {
       throw slackPlatformError('message_not_found')
     })
@@ -454,7 +458,7 @@ describe('deliverSlackAnswer', () => {
   it('posts a mention in a later chunk escaped', async () => {
     const edits: string[] = []
     const posts: string[] = []
-    const text = `${'review '.repeat(700)}<!here> end`
+    const text = `${'review '.repeat(2_000)}<!here> end`
     const result = await deliverSlackAnswer(
       {
         taskId: 'task-escape',
@@ -479,7 +483,7 @@ describe('deliverSlackAnswer', () => {
   })
 
   it('uploads the raw fence and posts escaped text', async () => {
-    const fence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(5_000) + '\n}\n```'
+    const fence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(13_000) + '\n}\n```'
     const edits: string[] = []
     const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
     const result = await deliverSlackAnswer(
@@ -504,35 +508,75 @@ describe('deliverSlackAnswer', () => {
     expect(edits[0]).toContain('x &lt; y')
   })
 
-  it('escapes the failure reason in the error text it edits', async () => {
+  it('reports the failure reason to the log callback and keeps it out of the chat', async () => {
     const answer = 'A short answer that fits in one piece.'
-    const escaped =
-      "⚠️ Sorry, I couldn't finish this request (Slack upstream said &lt;!here&gt; &amp; more). Try again or ask for a shorter answer."
+    const refusal = new Error('upstream said <!here> & more')
     const edits: string[] = []
     const posts: string[] = []
-    let editCalls = 0
+    const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
     const result = await deliverSlackAnswer(
       {
-        taskId: 'task-escaped-error',
+        taskId: 'task-reason',
         edit: async value => {
-          editCalls += 1
           edits.push(value)
-          if (editCalls === 1) throw new Error('upstream said <!here> & more')
+          if (edits.length === 1) throw refusal
         },
         post: async value => {
           posts.push(value)
           throw slackPlatformError('internal_error')
         },
         uploadSnippet: vi.fn(),
-        onApiError: () => undefined,
+        onApiError,
       },
       answer
     )
 
-    expect(edits).toEqual([answer, escaped])
-    // Witness: the acknowledgement was posted and that post failed.
+    expect(edits).toEqual([answer, TRY_AGAIN])
     expect(posts).toEqual([answer])
-    expect([...edits, ...posts].some(value => value.includes('<!here>'))).toBe(false)
+    expect(onApiError.mock.calls[0]).toEqual([refusal, 'chat.update'])
     expect(result).toBe('error')
+  })
+
+  it('passes each piece as Markdown with its plain text, and the fixed texts alone', async () => {
+    const text = `${'review '.repeat(2_000)}end`
+    const edit = vi.fn(async (_content: string, _fallbackText?: string) => undefined)
+    const post = vi.fn(async (content: string, _fallbackText?: string) => {
+      if (content !== TRY_AGAIN) throw slackError('ratelimited')
+    })
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-arguments', edit, post, uploadSnippet: vi.fn(), onApiError: () => undefined },
+      text
+    )
+
+    const [markdown, plain] = edit.mock.calls[0] ?? []
+    expect(markdown?.length).toBeGreaterThan(4_000)
+    expect(plain?.length).toBe(4_000)
+    expect(markdown?.startsWith(plain ?? 'missing')).toBe(true)
+    expect(post.mock.calls[0]).toHaveLength(2)
+    expect(post.mock.calls.at(-1)).toEqual([TRY_AGAIN])
+    expect(outcome).toEqual({ result: 'error', posted: true })
+  })
+
+  it('counts a status message that only says the answer follows as nothing posted', async () => {
+    const fence = '```\n' + 'x'.repeat(12_992) + '\n```'
+    const edit = vi.fn(async (_content: string) => undefined)
+    const post = vi.fn(async (_content: string) => {
+      throw slackPlatformError('internal_error')
+    })
+    const uploadSnippet = vi.fn(async () => {
+      throw slackPlatformError('internal_error')
+    })
+
+    const outcome = await deliverSlackAnswerOutcome(
+      { taskId: 'task-placeholder', edit, post, uploadSnippet, onApiError: () => undefined },
+      fence
+    )
+
+    // Witnesses: the placeholder was written, the upload and the error text were refused.
+    expect(edit).toHaveBeenCalledTimes(1)
+    expect(uploadSnippet).toHaveBeenCalledTimes(1)
+    expect(post.mock.calls).toEqual([[TRY_AGAIN]])
+    expect(outcome).toEqual({ result: 'error', posted: false })
   })
 })
