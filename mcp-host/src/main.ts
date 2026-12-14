@@ -171,6 +171,7 @@ import {
   IncomingMessage,
   MessageResponse,
   ProviderMessageAuthorization,
+  ProviderMessageAuthorizationResult,
   ProviderWorkflowApprovalDecision,
   ProviderWorkflowApprovalResolve,
   ProviderWorkflowResultRequest,
@@ -2890,7 +2891,7 @@ export function classifyAuthorizationFailure(error: unknown): 'unresolved' | 'er
 
 export async function handleProviderMessageAuthorization(
   input: ProviderMessageAuthorization
-): Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }> {
+): Promise<ProviderMessageAuthorizationResult> {
   const identity = input.providerIdentity
   try {
     const context = await resolveProviderWorkflowCallerContext(
@@ -2949,6 +2950,12 @@ export async function handleProviderMessageAuthorization(
       { reason: reason, err: error },
       '[Main] Provider message authorization failed closed ():'
     )
+    if (detailed === 'account_unresolved') {
+      return { authorized: false, reason, noticeReason: 'no_match' }
+    }
+    if (detailed === 'channel_access_denied') {
+      return { authorized: false, reason, noticeReason: 'missing_channel_grant' }
+    }
     return { authorized: false, reason }
   }
 }
