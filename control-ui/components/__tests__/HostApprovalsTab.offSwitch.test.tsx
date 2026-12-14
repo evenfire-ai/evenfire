@@ -437,13 +437,13 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       tab.unmount()
     })
 
-    it('shows the static line and the How to change these link beside the switch (Ruling 43(c))', async () => {
+    it('shows the static line and the How approvals work link beside the switch (Ruling 43(c))', async () => {
       const fake = tabFake({ modeCeiling: 'auto' })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
 
       expect(screen.getByText(APPROVALS_OFF_NOTE)).toBeInTheDocument()
-      const link = screen.getByRole('link', { name: 'How to change these' })
+      const link = screen.getByRole('link', { name: 'How approvals work' })
       expect(link).toHaveAttribute('href', `${HOW_TO}#approval-modes`)
       expect(link).toHaveAttribute('target', '_blank')
       expect(setToManualButton()).toHaveTextContent(SET_MANUAL)
@@ -631,7 +631,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
         .getByText(/^Tools that never ask \(/)
         .closest('details') as HTMLElement
       const warning = within(result).getByText(
-        manifestWarning('Highest mode: Allow all; Policy: Any channel user')
+        manifestWarning('Highest mode: Allow all; Policy: Everyone')
       )
       expect(result).toContainElement(details)
       expect(result).toContainElement(warning)
@@ -807,10 +807,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
     })
 
     it.each([
-      [
-        'host-kubectl-applied',
-        manifestWarning('Highest mode: Allow all; Policy: Any channel user'),
-      ],
+      ['host-kubectl-applied', manifestWarning('Highest mode: Allow all; Policy: Everyone')],
       ['host-server-side-applied', MANIFEST_WARNING_NO_VALUES],
     ])(
       'T28 on %s the message adds that the next deploy puts the manifest back',
@@ -1446,10 +1443,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
     })
 
     it.each([
-      [
-        'host-kubectl-applied',
-        manifestWarning('Highest mode: Allow all; Policy: Any channel user'),
-      ],
+      ['host-kubectl-applied', manifestWarning('Highest mode: Allow all; Policy: Everyone')],
       ['host-server-side-applied', MANIFEST_WARNING_NO_VALUES],
     ])(
       'I-1 on %s a switch that settles after the tab was left adds the manifest warning to the root toast',
@@ -1550,7 +1544,7 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       })
       await waitFor(() =>
         expect(tab.toasts('success')).toEqual([
-          alreadyFor('foo', manifestWarning('Highest mode: Allow all; Policy: Any channel user')),
+          alreadyFor('foo', manifestWarning('Highest mode: Allow all; Policy: Everyone')),
         ])
       )
       expect(writes(fake), 'nothing written').toEqual([])

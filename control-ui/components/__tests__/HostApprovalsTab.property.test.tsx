@@ -200,7 +200,7 @@ const NATIVE: Readonly<Record<Agent, readonly string[]>> = {
 }
 /** A custom row only an external writer sets. */
 const PROBE: Readonly<Record<Agent, string>> = { alpha: 'alpha_probe', beta: 'beta_probe' }
-/** Telegram approvers, which the read view shows under "Listed approvers only". */
+/** Telegram approvers, which the read view shows under "Only listed people". */
 const APPROVERS: Readonly<Record<Agent, readonly string[]>> = {
   alpha: ['alpha-7001', 'alpha-7002'],
   beta: ['beta-8001', 'beta-8002'],
@@ -270,9 +270,9 @@ const MODE_BY_LABEL: Readonly<Record<string, 'manual' | 'auto' | 'allow_all'>> =
 const CEILING_NOT_SET_LABEL =
   "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
 const POLICY_TEXT: Readonly<Record<'open' | 'cli_only' | 'designated_approvers', string>> = {
-  open: 'Any channel user',
+  open: 'Everyone',
   cli_only: 'Nobody (Desktop only)',
-  designated_approvers: 'Listed approvers only',
+  designated_approvers: 'Only listed people',
 }
 const CLUSTER_DEFAULT_TEXT = 'Set by the cluster default (not shown here).'
 const INHERITING_TEXT = 'This agent has no approval settings of its own.'

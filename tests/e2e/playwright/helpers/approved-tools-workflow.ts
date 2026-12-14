@@ -125,7 +125,7 @@ export async function workflowJourney(page: Page, testInfo: TestInfo) {
       .click()
     // An agent with no approval settings of its own asks for a policy on its first
     // save. "Nobody (Desktop only)" (`cli_only`) is not an open policy, so it adds no
-    // loosening dialog; "Any channel user" would add one. The dialog's own
+    // loosening dialog; "Everyone" would add one. The dialog's own
     // visibility is the signal, so wait for it rather than poll.
     const firstSave = page.getByRole('dialog', {
       name: 'Give this agent its own approval settings',

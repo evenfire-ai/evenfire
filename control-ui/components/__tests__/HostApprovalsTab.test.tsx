@@ -529,7 +529,7 @@ describe('HostApprovalsTab', () => {
       })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       const driver = await approvalSettingsDriver()
-      expect(rowValue('Policy')).toBe('Any channel user')
+      expect(rowValue('Policy')).toBe('Everyone')
 
       // Another writer restricts the policy; nothing tells this tab.
       fake.writeExternal('foo', spec => {
@@ -553,7 +553,7 @@ describe('HostApprovalsTab', () => {
       })
       expect(overrides(driver.readView()), 'the saved tools').toEqual(SAVED_VIEW)
       // The policy is the settings group's: still the shown load's.
-      expect(rowValue('Policy'), 'the policy while the refresh is out').toBe('Any channel user')
+      expect(rowValue('Policy'), 'the policy while the refresh is out').toBe('Everyone')
 
       // The refresh, sent after the save settled, shows the stored policy.
       await act(async () => {
@@ -1271,7 +1271,7 @@ describe('HostApprovalsTab', () => {
     // only under designated_approvers (approverPolicy.ts approverPolicyRefusal),
     // to decide whose sessions may run above Manual. Neither decides who
     // answers an approval card.
-    it('shows who can run above Manual under "Listed approvers only": the people listed for each channel type', async () => {
+    it('shows who can run above Manual under "Only listed people": the people listed for each channel type', async () => {
       const fake = tabFake({
         defaultPolicy: 'designated_approvers',
         channels: {
@@ -1286,7 +1286,7 @@ describe('HostApprovalsTab', () => {
       expect(
         screen.getByRole('heading', { name: 'Who can run above Manual from a channel' })
       ).toBeInTheDocument()
-      expect(rowValue('Policy')).toBe('Listed approvers only')
+      expect(rowValue('Policy')).toBe('Only listed people')
       expect(rowNotes('Policy')).toEqual([
         "Sessions of the people listed for a channel type may run above Manual where that channel allows it, unless that type is blocked for listed people. Everyone else's sessions there run at Manual.",
         'Settings for each channel type, whether or not this agent has that channel connected.',
@@ -1322,8 +1322,8 @@ describe('HostApprovalsTab', () => {
     })
 
     it.each([
-      [undefined, 'Any channel user'],
-      ['channel_users', 'Any channel user'],
+      [undefined, 'Everyone'],
+      ['channel_users', 'Everyone'],
       ['cli_only', 'Nobody (Desktop only)'],
       ['someone_else', 'Unknown policy "someone_else": nobody (Desktop only)'],
     ])(
@@ -1339,9 +1339,7 @@ describe('HostApprovalsTab', () => {
 
         expect(rowValue('Policy')).toBe(label)
         expect(rowNotes('Policy')).toEqual([])
-        expect(rowValue('Listed people')).toBe(
-          'Used only when the policy is "Listed approvers only".'
-        )
+        expect(rowValue('Listed people')).toBe('Used only when the policy is "Only listed people".')
         for (const channel of ['Telegram', 'Slack', 'Teams', 'Email']) {
           expect(readRow(channel), channel).toBeNull()
         }

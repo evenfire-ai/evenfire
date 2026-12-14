@@ -411,9 +411,9 @@ export const FIRST_SAVE_NOTES: readonly string[] = [
  * (approverPolicy.ts) and how to word a channel's approval card.
  */
 export const FIRST_SAVE_POLICY_LABEL = 'Who can run above Manual from a channel'
-/** Two policies: "Listed approvers only" needs approvers, which this page cannot add yet. */
+/** Two policies: "Only listed people" needs approvers, which this page cannot add yet. */
 export const FIRST_SAVE_POLICY_OPTIONS: ReadonlyArray<{ value: FirstSavePolicy; label: string }> = [
-  { value: 'channel_users', label: 'Any channel user' },
+  { value: 'channel_users', label: 'Everyone' },
   { value: 'cli_only', label: 'Nobody (Desktop only)' },
 ]
 
@@ -489,7 +489,7 @@ export const LOOSENING_RULE_TEXT: Readonly<
   // An open policy adds no approver check, so the channel switch decides,
   // and mcp-host words channel cards for the channel.
   policy_open_on_first_save: () =>
-    "Any channel user's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
+    "Everyone's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
 }
 
 const TOOLS_PATH_PREFIX = 'tools.'

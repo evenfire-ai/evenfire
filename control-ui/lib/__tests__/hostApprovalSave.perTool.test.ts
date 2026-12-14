@@ -396,7 +396,7 @@ describe('per-tool save protocol (spec §6.4)', () => {
 
     it('a first save lists its loosening against the code defaults, the open policy included', async () => {
       const fake = createFake(undefined)
-      // shell_exec asks by default; "Any channel user" is the open policy.
+      // shell_exec asks by default; "Everyone" is the open policy.
       const input = firstSave({
         draftTools: { shell_exec: false },
         firstSavePolicy: 'channel_users',

@@ -162,7 +162,7 @@ export function onOff(value: boolean): string {
  */
 export const WHO_CAN_RAISE_TITLE = 'Who can run above Manual from a channel'
 export const POLICY_LABEL = 'Policy'
-export const DESIGNATED_APPROVERS_LABEL = 'Listed approvers only'
+export const DESIGNATED_APPROVERS_LABEL = 'Only listed people'
 /**
  * The row that stands for every channel's `approvers`: on an inheriting
  * agent, and under any policy but `designated_approvers`.
@@ -209,7 +209,7 @@ export const SETTING_MANUAL_LABEL = 'Setting Manual…'
 /** The static line under the switch. */
 export const APPROVALS_OFF_NOTE =
   'Has no effect if your platform team turned approvals off for the cluster.'
-export const HOW_TO_CHANGE_LABEL = 'How to change these'
+export const HOW_TO_CHANGE_LABEL = 'How approvals work'
 
 /**
  * The approvals how-to, which keeps these anchors. The
@@ -217,7 +217,7 @@ export const HOW_TO_CHANGE_LABEL = 'How to change these'
  */
 const APPROVALS_HOW_TO_URL =
   'https://github.com/evenfire-ai/evenfire/blob/main/docs/how-to/configure-approvals.md'
-/** "How to change these": the how-to's Approval modes section, which sets each of them on the Host. */
+/** "How approvals work": the how-to's Approval modes section, which sets each of them on the Host. */
 export const HOW_TO_CHANGE_URL = `${APPROVALS_HOW_TO_URL}#approval-modes`
 /** The how-to's kill-switch section, which says what the switch does not stop. */
 export const KILL_SWITCH_HOW_TO_URL = `${APPROVALS_HOW_TO_URL}#kill-switch`

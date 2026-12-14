@@ -293,7 +293,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
       .filter(option => option.value !== '')
       .map(option => [option.value, option.textContent])
     expect(options).toEqual([
-      ['channel_users', 'Any channel user'],
+      ['channel_users', 'Everyone'],
       ['cli_only', 'Nobody (Desktop only)'],
     ])
     expect(policySelect().value, 'no policy is chosen for the admin').toBe('')
@@ -393,7 +393,7 @@ describe('HostApprovalSection dialogs (spec §6.6)', () => {
     expect(listedItems(dialogByName('alertdialog', LOOSENING_DIALOG_TITLE))).toEqual([
       [
         'Policy',
-        "Any channel user's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
+        "Everyone's sessions in a channel can run above Manual where that channel allows it, and approval cards in channels tell people to approve there. The cluster default this replaces may have been stricter.",
       ],
     ])
     expect(fake.log).toEqual([])

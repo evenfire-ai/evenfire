@@ -506,19 +506,19 @@ Open the agent in Control UI and choose the **Approvals** tab, between
   (Telegram, Slack and Teams do not change modes: they run at Allow all unless
   the highest mode or that switch caps them; email may store a higher mode
   only with its switch on),
-  who can run above Manual from a channel (the policy and, under **Listed
-  approvers only**, the people listed for each channel type, or **Blocked for
+  who can run above Manual from a channel (the policy and, under **Only listed
+  people**, the people listed for each channel type, or **Blocked for
   listed people** where that type stores `enabled: false`), and the per-tool
   overrides. mcp-host reads a channel's `approvers` and `enabled` under that
   policy only, so under any other one the page shows a single **Listed
   people** row saying they are not used. Neither decides who answers an
   approval card. The channel rows are the
   agent's settings for each channel type, whether or not it has that channel
-  connected. Under **Listed approvers only**, approver IDs and email addresses
+  connected. Under **Only listed people**, approver IDs and email addresses
   show on this page, which any admin who can open the agent can read. The
   mode, channel and approver sections are read-only. Change
   them on the Host as described in [Approval modes](#approval-modes); the
-  tab's **How to change these** link points there.
+  tab's **How approvals work** link points there.
 - **Lowers the ceiling with one button.** **Set to Manual now** is the off
   switch, described next.
 - **Edits per-tool overrides.** Each native tool is **Default / Required /
@@ -666,7 +666,7 @@ ceiling.
   cluster default. It shows the merge patch above only when that write
   fails, and no command when an older Host CRD refuses it (see the known
   limit above). Its first per-tool save asks you to pick who can
-  run above Manual from a channel ("Any channel user" or "Nobody (Desktop
+  run above Manual from a channel ("Everyone" or "Nobody (Desktop
   only)") and writes that `defaultPolicy` with the tools. With an active
   Telegram, Slack or Teams channel, choosing "Nobody (Desktop only)" saves,
   and the section shows "Telegram, Slack and Teams chats that this change
