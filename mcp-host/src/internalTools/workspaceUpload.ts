@@ -197,10 +197,10 @@ export async function readWorkspaceFileForUpload(
 
   // Text is redacted wherever it lives; the binary formats the artifact
   // download leaves intact are sent as they are, inside `.clerum-outputs` or not,
-  // unless they hold a secret byte for byte: rewriting bytes inside a binary
-  // would corrupt it silently, so such a file is refused. The match is the
-  // text redaction's own (same bytes, same length floor); a secret encoded or
-  // compressed inside the file is not seen.
+  // unless they hold a secret: rewriting bytes inside a binary would corrupt
+  // it silently, so such a file is refused. The match is the text redaction's
+  // own (same forms, same length floor): the plain value or its JSON string
+  // encoding. A secret in any other encoding, or compressed, is not seen.
   const format = path.extname(realFile)
   if (
     isBinaryArtifactFormat(format) &&
