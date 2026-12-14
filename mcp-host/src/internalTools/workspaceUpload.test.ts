@@ -190,6 +190,28 @@ describe('readWorkspaceFileForUpload refusals', () => {
     expect(opened).toHaveBeenCalledTimes(1)
     expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
   })
+
+  it.each([
+    ['grows', 'validated content, and more'],
+    ['shrinks', 'valid'],
+  ])('refuses a file that %s between the size check and the read', async (_label, changed) => {
+    const file = write('resized.txt', 'validated content')
+    const open = fs.promises.open
+    vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      const handle = await open(...args)
+      const stat = handle.stat.bind(handle)
+      vi.spyOn(handle, 'stat').mockImplementationOnce(async () => {
+        const checked = await stat()
+        // Rewritten in place: same inode, so only the size tells.
+        fs.writeFileSync(file, changed)
+        return checked
+      })
+      return handle
+    })
+    const read = await readWorkspaceFileForUpload('resized.txt', roots(), NO_SECRETS)
+    expect(fs.readFileSync(file, 'utf8')).toBe(changed)
+    expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
+  })
 })
 
 describe('readWorkspaceFileForUpload in the generated documents folder', () => {
