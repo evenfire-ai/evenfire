@@ -520,6 +520,14 @@ describe('App sidebar GFS resource menu', () => {
       screen.getAllByRole('status').some(status => status.textContent?.includes('not valid UTF-8'))
     ).toBe(true)
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    fireEvent.click(screen.getByRole('button', { name: 'Close Editor' }))
+    await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
+    expect(editor.value).toBe('accepted draft')
+    fireEvent.click(screen.getByRole('button', { name: 'Discard and close tab' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()
+    )
+    expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
   })
 
   it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
