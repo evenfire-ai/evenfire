@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import * as http from 'http'
+import { Readable } from 'node:stream'
 import { externalEgressResyncDelayMs } from './externalEgressConvergenceCoordinator'
 import { HostFleetReconcileError } from './hostReconciler'
 import { K8sRequestTimeoutError } from './k8s/k8sRequestDeadline'
@@ -14,6 +15,8 @@ import {
   listAllSharedFileSystems,
 } from './k8sClient'
 import { hccLogger } from './logger'
+import type { McpApiAuthenticator } from './mcpApiAuthentication'
+import { McpAuthorizationService } from './mcpAuthorization'
 import { registry } from './metrics'
 import {
   DESIRED_NETWORKPOLICY_INVENTORY_CHANGED_MESSAGE,
@@ -778,6 +781,167 @@ describe('MCP authorization store Kubernetes 404 normalization', () => {
     await expect(store.readMcpServer('stdio-unmanaged')).resolves.toEqual(
       authorityServer('stdio-unmanaged', { type: 'stdio' })
     )
+  })
+})
+
+describe('protected v2 Host routes over the live authorization store', () => {
+  const restoreDefaultReadMocks = () => {
+    mocks.getNamespacedCustomObject
+      .mockReset()
+      .mockRejectedValue(Object.assign(new Error('not found'), { code: 404 }))
+    mocks.readNamespacedSecret.mockReset()
+  }
+
+  beforeEach(() => {
+    restoreDefaultReadMocks()
+  })
+
+  afterEach(() => {
+    restoreDefaultReadMocks()
+  })
+
+  const INVENTORY_PATH = '/api/v2/hosts/self/mcpservers'
+
+  async function invoke(
+    server: ContextMapperServer,
+    path: string,
+    body?: string
+  ): Promise<{ statusCode: number; body: string }> {
+    const headers: Record<string, string> =
+      body === undefined ? {} : { 'content-type': 'application/json' }
+    const req = Readable.from(body === undefined ? [] : [body])
+    Object.assign(req, {
+      method: body === undefined ? 'GET' : 'POST',
+      url: path,
+      headers,
+      rawHeaders: Object.entries(headers).flat(),
+    })
+    const res = {
+      statusCode: 200,
+      body: '',
+      headersSent: false,
+      setHeader() {},
+      writeHead(status: number) {
+        this.statusCode = status
+        this.headersSent = true
+      },
+      end(chunk?: string) {
+        if (chunk) this.body += chunk
+      },
+    }
+    await (
+      server as unknown as {
+        handleRequest: (request: Readable, response: typeof res) => Promise<void>
+      }
+    ).handleRequest(req, res)
+    return { statusCode: res.statusCode, body: res.body }
+  }
+
+  it('serves a managed stdio server as streamableHttp to the Host whose Context grants it, and neither the server nor its credential to another Host', async () => {
+    const fixtureValue = ['fixture', 'stdio-a', 'value'].join('-')
+    const meta = (name: string, namespace: string) => ({
+      name,
+      namespace,
+      uid: `${name}-uid`,
+      resourceVersion: '1',
+    })
+    const objects: Record<string, unknown> = {
+      'hosts/host-a': { metadata: meta('host-a', 'mcp-host'), spec: { contextRef: 'context-a' } },
+      'hosts/host-b': { metadata: meta('host-b', 'mcp-host'), spec: { contextRef: 'context-b' } },
+      'contexts/context-a': {
+        metadata: meta('context-a', 'mcp-server'),
+        spec: { mcpServers: ['stdio-a'] },
+      },
+      'contexts/context-b': {
+        metadata: meta('context-b', 'mcp-server'),
+        spec: { mcpServers: ['http-b'] },
+      },
+      'mcpservers/stdio-a': {
+        metadata: meta('stdio-a', 'mcp-server'),
+        spec: {
+          transport: { type: 'stdio', port: 3000 },
+          managed: true,
+          auth: { type: 'bearer', secretRef: 'stdio-a-auth', secretKey: 'token' },
+          enabled: true,
+        },
+      },
+      'mcpservers/http-b': {
+        metadata: meta('http-b', 'mcp-server'),
+        spec: { transport: { type: 'streamableHttp', port: 3000 }, managed: true, enabled: true },
+      },
+    }
+    mocks.getNamespacedCustomObject.mockImplementation(
+      async ({ plural, name }: { plural: string; name: string }) => objects[`${plural}/${name}`]
+    )
+    mocks.readNamespacedSecret.mockResolvedValue({
+      metadata: meta('stdio-a-auth', 'mcp-server'),
+      data: { token: Buffer.from(fixtureValue).toString('base64') },
+    })
+
+    const provider = {
+      getAllServerInfos: () => [],
+    } as unknown as ConstructorParameters<typeof ContextMapperServer>[0]
+    const serverFor = (hostName: string): ContextMapperServer => {
+      const authenticator = {
+        authenticate: () => ({
+          subject: 'mcp-host/standalone',
+          hostName,
+          hostUid: `${hostName}-uid`,
+          namespace: 'mcp-host',
+          jti: `jti-${hostName}`,
+          issuedAt: 1,
+          expiresAt: 4_000_000_000,
+          audiences: ['host-context-controller'],
+        }),
+      } as unknown as McpApiAuthenticator
+      const server = new ContextMapperServer(
+        provider,
+        0,
+        undefined,
+        undefined,
+        () => true,
+        () => true,
+        authenticator,
+        new McpAuthorizationService(createMcpAuthorizationStore(provider))
+      )
+      server.setReady(true)
+      return server
+    }
+    const credentialBody = JSON.stringify({ serverName: 'stdio-a' })
+
+    // Host B: its own inventory is served, so the route and the store ran for it.
+    const serverB = serverFor('host-b')
+    const inventoryB = await invoke(serverB, INVENTORY_PATH)
+    expect(inventoryB.statusCode).toBe(200)
+    expect(
+      (JSON.parse(inventoryB.body) as { servers: Array<{ name: string }> }).servers.map(
+        server => server.name
+      )
+    ).toEqual(['http-b'])
+    const credentialB = await invoke(serverB, `${INVENTORY_PATH}/credential`, credentialBody)
+    expect(credentialB.statusCode).toBe(404)
+    expect(JSON.parse(credentialB.body)).toEqual({ error: 'not_found' })
+    expect(credentialB.body).not.toContain(fixtureValue)
+    expect(mocks.readNamespacedSecret).not.toHaveBeenCalled()
+
+    // Host A: the same objects and requests succeed, so the denials above are the grant's doing.
+    const serverA = serverFor('host-a')
+    const inventoryA = await invoke(serverA, INVENTORY_PATH)
+    expect(inventoryA.statusCode).toBe(200)
+    expect((JSON.parse(inventoryA.body) as { servers: unknown[] }).servers).toEqual([
+      expect.objectContaining({
+        name: 'stdio-a',
+        transport: { type: 'streamableHttp', port: 3000 },
+      }),
+    ])
+    expect(inventoryA.body).not.toContain('"managed"')
+    const credentialA = await invoke(serverA, `${INVENTORY_PATH}/credential`, credentialBody)
+    expect(credentialA.statusCode).toBe(200)
+    expect(JSON.parse(credentialA.body)).toEqual({
+      token: fixtureValue,
+      credentialRevision: expect.any(String),
+    })
+    expect(mocks.readNamespacedSecret).toHaveBeenCalled()
   })
 })
 
