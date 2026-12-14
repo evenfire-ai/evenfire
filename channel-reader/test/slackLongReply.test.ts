@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
-import type { ChannelAdapter, Message } from '../src/types'
+import type { Attachment, ChannelAdapter, Message, SendMessageOptions } from '../src/types'
 
 interface CapturedStream {
   onProgress: import('../src/progressClient').ProgressStreamOptions['onProgress']
@@ -109,6 +109,7 @@ function reader(options: {
   edit?: ChannelAdapter['editMessage']
   send?: ChannelAdapter['sendMessage']
   getTaskResult?: () => Promise<unknown>
+  cronResults?: unknown[]
   /** Register the adapter so replies (decision acknowledgements) reach it. */
   registerAdapter?: boolean
   /** Use this adapter instead of the plain fake. */
@@ -130,6 +131,8 @@ function reader(options: {
     getBaseUrl: () => 'http://mcp-host.test',
     sendApproval: vi.fn(async () => ({ success: true })),
     sendDenial: vi.fn(async () => ({ success: true })),
+    getCronResults: vi.fn(async () => options.cronResults ?? []),
+    acknowledgeCronResult: vi.fn(async () => undefined),
   }
   const editMessage = options.edit ?? vi.fn(async () => undefined)
   const sendMessage = options.send ?? vi.fn(async () => 'status-1')
@@ -194,6 +197,16 @@ function jsonLines(spy: ReturnType<typeof vi.spyOn>, msg: string): Array<Record<
     .filter(line => line.msg === msg)
 }
 
+/** The Markdown of an `editMessage` call, or its plain text when it has none. */
+function editedText(call: unknown[]): string {
+  return (call[3] as SendMessageOptions | undefined)?.slackMarkdown ?? String(call[2])
+}
+
+/** The Markdown of a `sendMessage` call, or its plain text when it has none. */
+function postedText(call: unknown[]): string {
+  return (call[4] as SendMessageOptions | undefined)?.slackMarkdown ?? String(call[1])
+}
+
 const MINUTE = 60 * 1000
 const PROMPT = 'Tool `shell_exec` requires approval.'
 
@@ -247,8 +260,8 @@ describe('Slack long replies', () => {
     for (const call of editMessage.mock.calls) {
       expect(call[1]).toBe(processingId)
     }
-    const lastEdit = String(editMessage.mock.calls.at(-1)?.[2])
-    const posted = sendMessage.mock.calls.slice(1).map(call => String(call[1]))
+    const lastEdit = editedText(editMessage.mock.calls.at(-1)!)
+    const posted = sendMessage.mock.calls.slice(1).map(postedText)
     expect(lastEdit.length).toBeLessThanOrEqual(12_000)
     expect(lastEdit).not.toBe(text.slice(0, 12_000))
     expect([lastEdit, ...posted].join('')).toBe(text)
@@ -388,7 +401,7 @@ describe('Slack long replies', () => {
     await vi.advanceTimersByTimeAsync(31 * 60 * 1000)
     expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain('Saved answer')
     expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-      "couldn't finish this request (timed out)"
+      "couldn't finish this request"
     )
   }, 30_000)
 
@@ -1239,9 +1252,9 @@ describe('Slack runs with an approval or a long reply', () => {
 
     const edits = editTexts(editMessage)
     expect(edits.some(text => text.includes(PROMPT))).toBe(false)
-    const posted = sendMessage.mock.calls.slice(1).map(call => String(call[1]))
+    const posted = sendMessage.mock.calls.slice(1).map(postedText)
     expect(posted.length).toBeGreaterThan(0)
-    expect([edits.at(-1), ...posted].join('')).toBe(answer)
+    expect([editedText(editMessage.mock.calls.at(-1)!), ...posted].join('')).toBe(answer)
   })
 
   it('a cancelled terminal during a chunked delivery adds no edit', async () => {
@@ -1281,9 +1294,9 @@ describe('Slack runs with an approval or a long reply', () => {
 
     const edits = editTexts(editMessage)
     expect(edits.some(text => text.includes('Request cancelled'))).toBe(false)
-    const posted = sendMessage.mock.calls.slice(1).map(call => String(call[1]))
+    const posted = sendMessage.mock.calls.slice(1).map(postedText)
     expect(posted).toHaveLength(2)
-    expect([edits.at(-1), ...posted].join('')).toBe(answer)
+    expect([editedText(editMessage.mock.calls.at(-1)!), ...posted].join('')).toBe(answer)
   })
 
   it('uploads an oversize fence through a real SlackAdapter and posts no fence', async () => {
@@ -1356,5 +1369,208 @@ describe('Slack runs with an approval or a long reply', () => {
     } finally {
       errors.mockRestore()
     }
+  })
+})
+
+describe('Slack answers sent by the reader as Markdown blocks', () => {
+  const TABLE = '# Title\n\n**bold** <!channel>\n\n| a | b |\n| - | - |\n| 1 | 2 |'
+  const THREE_PIECES = `${'review '.repeat(4_500)}end`
+  const IMAGE: Attachment = {
+    id: 'att-1',
+    kind: 'image',
+    mimeType: 'image/png',
+    encoding: 'base64',
+    dataBase64: 'AA==',
+  }
+
+  type SlackCall = { text: string; thread_ts?: string; blocks?: unknown[] }
+
+  /** A reader over a real SlackAdapter, with what its client was asked to send. */
+  async function slackReader(options: Parameters<typeof reader>[0]) {
+    const slack = new SlackAdapter()
+    const clientIndex = slackClients.length
+    await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
+    const client = slackClients[clientIndex]!
+    return {
+      ...reader({ ...options, adapter: slack, registerAdapter: true }),
+      client,
+      posts: () => client.chat.postMessage.mock.calls.map(call => call[0] as SlackCall),
+      updates: () => client.chat.update.mock.calls.map(call => call[0] as SlackCall),
+    }
+  }
+
+  const block = (piece: { markdown: string }) => [{ type: 'markdown', text: piece.markdown }]
+
+  function messagesOf(answer: string) {
+    const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+    expect(messages.length).toBeGreaterThan(0)
+    return messages
+  }
+
+  function pollCronResults(instance: InstanceType<typeof ChannelReader>): Promise<void> {
+    return (instance as unknown as { pollCronResults(): Promise<void> }).pollCronResults()
+  }
+
+  const cronResult = (response: string, attachments?: Attachment[]) => ({
+    id: 'cron-result-1',
+    origin: { channelType: 'slack', channelId: 'D123', sender: 'U123' },
+    response,
+    attachments,
+    cronJobId: 'cron-1',
+    cronJobName: 'report',
+    timestamp: '2026-11-16T04:43:00.000Z',
+  })
+
+  afterEach(() => {
+    streamCalls.length = 0
+    slackClients.length = 0
+    deliveredSteps.length = 0
+    vi.clearAllTimers()
+    vi.useRealTimers()
+    vi.restoreAllMocks()
+  })
+
+  it('a run writes the answer over the status message and posts the rest, with no tools line', async () => {
+    vi.useFakeTimers()
+    deliveredSteps.push({ displayName: 'Shell', state: 'success' })
+    const answer = `${TABLE}\n\n${THREE_PIECES}`
+    const pieces = messagesOf(answer)
+    expect(pieces.length).toBeGreaterThan(1)
+    const h = await slackReader({ response: answer })
+
+    await progressHandle(h.instance).handleMessageWithProgress(slackMessage('report'), h.adapter)
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    expect(h.updates()).toEqual([
+      expect.objectContaining({ text: pieces[0]!.text, blocks: block(pieces[0]!) }),
+    ])
+    // The first post is the status message.
+    expect(h.posts().slice(1)).toEqual(
+      pieces
+        .slice(1)
+        .map(piece => expect.objectContaining({ text: piece.text, blocks: block(piece) }))
+    )
+  })
+
+  it.each([
+    { name: 'a run with no answer text', result: completedResult(''), text: 'Done.' },
+    {
+      name: 'a terminal event whose result is not stored yet',
+      result: pendingResult,
+      text: 'Final response is still syncing.',
+    },
+  ])('$name shows "$text" with no tools line', async ({ result, text }) => {
+    vi.useFakeTimers()
+    deliveredSteps.push({ displayName: 'Shell', state: 'success' })
+    const h = await slackReader({ getTaskResult: async () => result })
+
+    await progressHandle(h.instance).handleMessageWithProgress(slackMessage('report'), h.adapter)
+    await streamCalls.at(-1)!.onTerminal({ taskId: 'task-long', status: 'completed' })
+
+    expect(h.updates().map(call => call.text)).toEqual([text])
+  })
+
+  it('a result read that fails after the terminal event shows the syncing text with no tools line', async () => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    deliveredSteps.push({ displayName: 'Shell', state: 'success' })
+    const h = await slackReader({
+      getTaskResult: async () => {
+        throw new Error('host_unreachable')
+      },
+    })
+
+    await progressHandle(h.instance).handleMessageWithProgress(slackMessage('report'), h.adapter)
+    await streamCalls.at(-1)!.onTerminal({ taskId: 'task-long', status: 'completed' })
+
+    expect(h.updates().map(call => call.text)).toEqual(['Final response is still syncing.'])
+  })
+
+  it('a create that returns the answer posts every piece in the thread, then the attachments once', async () => {
+    const answer = `${TABLE}\n\n${THREE_PIECES}`
+    const pieces = messagesOf(answer)
+    const h = await slackReader({})
+    h.rpc.sendMessage.mockResolvedValueOnce({
+      ...completedResult(answer),
+      attachments: [IMAGE],
+    } as never)
+
+    await progressHandle(h.instance).handleMessageWithProgress(
+      { ...slackMessage('report'), replyToMessageId: '1710000000.000001' },
+      h.adapter
+    )
+
+    const posts = h.posts()
+    expect(posts).toHaveLength(pieces.length + 1)
+    expect(posts.slice(0, -1)).toEqual(
+      pieces.map(piece => expect.objectContaining({ text: piece.text, blocks: block(piece) }))
+    )
+    expect(posts.at(-1)!.blocks).toBeUndefined()
+    expect(posts.map(post => post.thread_ts)).toEqual(posts.map(() => '1710000000.000001'))
+    expect(h.updates()).toEqual([])
+  })
+
+  it('a create whose second piece Slack refuses ends in the error text, with no attachments', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const [first, second] = messagesOf(THREE_PIECES)
+    const h = await slackReader({})
+    h.rpc.sendMessage.mockResolvedValueOnce({
+      ...completedResult(THREE_PIECES),
+      attachments: [IMAGE],
+    } as never)
+    h.client.chat.postMessage
+      .mockResolvedValueOnce({ ok: true, ts: '1710000001.000001' })
+      .mockRejectedValueOnce(slackRefusal('internal_error'))
+
+    await progressHandle(h.instance).handleMessageWithProgress(slackMessage('report'), h.adapter)
+
+    expect(h.posts().map(post => post.text)).toEqual([
+      first!.text,
+      second!.text,
+      runErrorText(true),
+    ])
+    expect(jsonLines(errors, 'slack_api_error')).toContainEqual(
+      expect.objectContaining({
+        op: 'chat.postMessage',
+        code: 'internal_error',
+        messageId: '1710000000.000001',
+      })
+    )
+  })
+
+  it('a scheduled result posts every piece and the attachments, then is acknowledged', async () => {
+    const answer = `${TABLE}\n\n${THREE_PIECES}`
+    const pieces = messagesOf(answer)
+    const h = await slackReader({ cronResults: [cronResult(answer, [IMAGE])] })
+
+    await pollCronResults(h.instance)
+
+    const posts = h.posts()
+    expect(posts).toHaveLength(pieces.length + 1)
+    expect(posts.slice(0, -1)).toEqual(
+      pieces.map(piece => expect.objectContaining({ text: piece.text, blocks: block(piece) }))
+    )
+    expect(posts.at(-1)!.blocks).toBeUndefined()
+    expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledWith(
+      'cron-result-1',
+      expect.objectContaining({ channelId: 'D123' })
+    )
+  })
+
+  it('a scheduled result that leaves nothing in the channel is not acknowledged', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const h = await slackReader({ cronResults: [cronResult('A short report.')] })
+    h.client.chat.postMessage.mockRejectedValue(slackRefusal('internal_error'))
+
+    await pollCronResults(h.instance)
+
+    // The answer and then the error text were tried.
+    expect(h.posts().map(post => post.text)).toEqual(['A short report.', runErrorText(true)])
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+    expect(jsonLines(errors, 'cron_poll_failed')).toHaveLength(1)
+    expect(jsonLines(errors, 'slack_api_error')).toContainEqual(
+      expect.objectContaining({ cronResultId: 'cron-result-1' })
+    )
   })
 })

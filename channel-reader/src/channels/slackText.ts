@@ -39,16 +39,6 @@ export function runErrorText(retryable: boolean | undefined): string {
 }
 
 /**
- * The run error text with a reason. `reason` is cut to 180 characters, then
- * escaped for Slack. Slack callers pass any reason; the timeout text (`'timed out'`) also
- * goes to Teams and Telegram and has no escapable character.
- */
-export function channelRunErrorText(reason: string): string {
-  const clean = reason.replace(/\s+/g, ' ').trim().slice(0, 180) || 'unknown error'
-  return `⚠️ Sorry, I couldn't finish this request (${escapeSlackText(clean)}). Try again or ask for a shorter answer.`
-}
-
-/**
  * Split raw `text` on paragraph, line, or word boundaries.
  * Every piece is measured by its sent length (`sentLength`), so a cut never
  * falls inside an escaped entity and no piece grows past `limit` once escaped.

@@ -16,6 +16,7 @@ import type {
   ChannelAttachmentIngestMetadataV1,
   ChannelAttachmentReceiptV1,
   ProviderTargetIdentity,
+  UnresolvedNoticeReason,
 } from './types'
 
 /**
@@ -610,9 +611,10 @@ export class RPCClient {
             console.log(`[RPC] Message processed successfully by ${result.model}`)
           }
         } else {
-          console.error(
-            `[RPC] Message processing failed: ${result.error?.message ?? 'unknown error'}`
-          )
+          logCaughtError('error', 'create_refused', result.error?.message || 'no error message', {
+            channelType: message.channelType,
+            errorCode: result.error?.code ?? null,
+          })
         }
 
         return result
@@ -631,9 +633,16 @@ export class RPCClient {
     }
   }
 
-  async authorizeProviderMessage(
-    identity: ProviderIdentity
-  ): Promise<{ authorized: boolean; reason?: 'unresolved' | 'error' }> {
+  /**
+   * Ask mcp-host whether this sender may use the agent here. `noticeReason` says
+   * why an 'unresolved' sender was refused. It is absent when mcp-host sends
+   * none, as older versions do, or a value this version does not know.
+   */
+  async authorizeProviderMessage(identity: ProviderIdentity): Promise<{
+    authorized: boolean
+    reason?: 'unresolved' | 'error'
+    noticeReason?: UnresolvedNoticeReason
+  }> {
     try {
       const response = await fetch(`${this.baseUrl}/v1/runtime/provider-messages/authorize`, {
         method: 'POST',
@@ -656,7 +665,11 @@ export class RPCClient {
         )
         return { authorized: false, reason: 'error' }
       }
-      const body = (await response.json()) as { authorized?: unknown; reason?: unknown } | null
+      const body = (await response.json()) as {
+        authorized?: unknown
+        reason?: unknown
+        noticeReason?: unknown
+      } | null
       if (!body || typeof body !== 'object') {
         console.warn(
           JSON.stringify({
@@ -669,7 +682,12 @@ export class RPCClient {
         return { authorized: false, reason: 'error' }
       }
       if (body.authorized === true) return { authorized: true }
-      if (body.reason === 'unresolved') return { authorized: false, reason: 'unresolved' }
+      if (body.reason === 'unresolved') {
+        const { noticeReason } = body
+        return noticeReason === 'no_match' || noticeReason === 'missing_channel_grant'
+          ? { authorized: false, reason: 'unresolved', noticeReason }
+          : { authorized: false, reason: 'unresolved' }
+      }
       console.warn(
         JSON.stringify({
           level: 'warn',

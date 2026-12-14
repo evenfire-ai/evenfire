@@ -933,7 +933,9 @@ describe('ChannelReader Teams final delivery', () => {
     expect(sendMessage).toHaveBeenCalledWith(
       '19:channel-1@thread.tacv2',
       '\u23f3 Processing your request...',
-      undefined
+      undefined,
+      undefined,
+      { runId: 'teams-task-1' }
     )
   })
 
@@ -995,13 +997,15 @@ describe('ChannelReader Teams final delivery', () => {
       )
 
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(editMessage).toHaveBeenCalledTimes(1)
-      expect(editMessage).toHaveBeenLastCalledWith(
-        'conversation-1',
-        'teams-status-message',
-        'Final answer',
-        { runId: 'teams-task-1' }
-      )
+      expect(editMessage.mock.calls).toEqual([
+        ['conversation-1', 'teams-status-message', 'Final answer', { runId: 'teams-task-1' }],
+        [
+          'conversation-1',
+          'teams-status-message',
+          'The answer is in the following message.',
+          { runId: 'teams-task-1' },
+        ],
+      ])
       expect(sendMessage).toHaveBeenLastCalledWith(
         'conversation-1',
         'Final answer',
@@ -1693,9 +1697,8 @@ describe('ChannelReader shell card choices', () => {
   })
 })
 
-// After the Host accepted the async POST, a failed status message falls back to
-// one synchronous re-submit on every channel, as on dev (owner decision of
-// 2026-11-18, which overturns A16 X3).
+// After the Host accepted the async POST, a failed status message is logged and
+// the message is not submitted again: the Host already runs it.
 describe('ChannelReader progress-flow failure after an accepted POST', () => {
   function rejectingAdapter(channelType: 'telegram' | 'slack'): {
     adapter: ChannelAdapter
@@ -1727,7 +1730,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     return rpc
   }
 
-  it('falls back to one synchronous re-submit for Telegram', async () => {
+  it('submits the message once for Telegram', async () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rpc = acceptingRpc()
     const { adapter, statusSend } = rejectingAdapter('telegram')
@@ -1742,16 +1745,15 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
     // The progress flow ran and its status send was rejected.
     expect(statusSend).toHaveBeenCalledOnce()
     await expect(statusSend.mock.results[0]?.value).rejects.toThrow('status message failed')
-    expect(
-      errorLog.mock.calls.some(([line]) => String(line).includes('progress_flow_failed'))
-    ).toBe(true)
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(errorLog.mock.calls.some(([line]) => String(line).includes('run_start_failed'))).toBe(
+      true
+    )
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
-    expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
   })
 
-  it('still falls back to one synchronous re-submit for Slack', async () => {
+  it('submits the message once for Slack', async () => {
     const errorLog = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const rpc = acceptingRpc()
     const { adapter, statusSend } = rejectingAdapter('slack')
@@ -1765,10 +1767,9 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       telegramMessage({ channelType: 'slack', providerIdentity: undefined }),
     ])
 
-    expect(statusSend).toHaveBeenCalled()
-    expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+    expect(statusSend).toHaveBeenCalledOnce()
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(vi.mocked(rpc.sendMessage).mock.calls[0]?.[1]).toMatchObject({ async: true })
-    expect(vi.mocked(rpc.sendMessage).mock.calls[1]?.[1]).not.toMatchObject({ async: true })
     errorLog.mockRestore()
   })
 })

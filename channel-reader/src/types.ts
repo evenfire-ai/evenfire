@@ -135,6 +135,12 @@ export interface ProviderTargetIdentity {
   providerBotUsername?: string | null
 }
 
+/**
+ * Why mcp-host refused an unresolved sender: no account is linked to this
+ * provider identity, or the account has no grant for this conversation.
+ */
+export type UnresolvedNoticeReason = 'no_match' | 'missing_channel_grant'
+
 export interface ProviderIdentity {
   medium: 'telegram' | 'slack' | 'teams'
   providerUserId: string
@@ -452,7 +458,7 @@ export interface ChannelAdapter {
     options?: SendMessageOptions
   ): Promise<void>
 
-  /** Slack only: post a message visible solely to `userId`. */
+  /** Slack only: post a message visible solely to `userId`. Rejects when it was not posted. */
   sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
 
   /**

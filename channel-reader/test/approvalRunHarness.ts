@@ -86,7 +86,6 @@ export function fakeCreateProgressStream(options: ProgressStreamOptions) {
 
 export type ChannelType = 'slack' | 'teams' | 'telegram'
 
-export const TIMED_OUT_TEXT = "couldn't finish this request (timed out)"
 export const TASK_ID = 'task-pause'
 export const SENDER = 'user-1'
 

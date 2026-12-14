@@ -11,8 +11,12 @@ import {
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
-import { deliverSlackAnswer } from './channels/slackDelivery'
-import { channelRunErrorText } from './channels/slackText'
+import {
+  type SlackAnswerDelivery,
+  deliverSlackAnswer,
+  deliverSlackAnswerOutcome,
+} from './channels/slackDelivery'
+import { runErrorText } from './channels/slackText'
 import { config } from './config'
 import {
   CredentialsResolver,
@@ -59,6 +63,7 @@ import {
   ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
+  type UnresolvedNoticeReason,
   normalizeSessionChannelId,
 } from './types'
 import { WorkflowApprovalCoordinator } from './workflowApprovalCoordinator'
@@ -127,8 +132,8 @@ interface PendingApprovalState {
   promptMessageId?: string
   /**
    * The tool's display name from mcp-host's `suspended` event, named in the
-   * decision confirmation. Absent on the synchronous paths, whose
-   * `waiting_approval` payload carries no tool name.
+   * decision confirmation. Absent when mcp-host answered the send itself with
+   * `waiting_approval`, which carries no tool name.
    */
   toolDisplayName?: string
   startResultPollingFallback?: () => void
@@ -174,6 +179,54 @@ const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
  * longer be decided: unknown, no longer waiting, or expired.
  */
 const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
+/**
+ * The code mcp-host sends when a denied call was cancelled and its request is
+ * used up, but the denial could not be stored.
+ */
+const DENIAL_NOT_SAVED_CODE = 'denial_not_saved'
+
+/** The reply to a tool decision that failed. The cause is logged, never shown. */
+function toolDecisionFailureText(code: string | undefined): string {
+  if (code === APPROVAL_NOT_PENDING_CODE) return 'This approval request is no longer pending.'
+  if (code === DENIAL_NOT_SAVED_CODE) {
+    return "The tool will not be executed, but I couldn't save your denial."
+  }
+  return "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
+}
+
+function logApprovalDecisionRefused(
+  result: { error?: string; code?: string },
+  requestId: string
+): void {
+  logCaughtError('warn', 'approval_decision_refused', result.error ?? 'no error message', {
+    requestId,
+    errorCode: result.code ?? null,
+  })
+}
+
+/** Log the error of an mcp-host answer. Its message reaches no chat. */
+function logHostRefusal(
+  level: 'error' | 'warn',
+  event: string,
+  error: { code?: string; message?: string; retryable?: boolean } | undefined,
+  fields: Record<string, string>
+): void {
+  logCaughtError(level, event, error?.message || 'no error message', {
+    ...fields,
+    errorCode: error?.code ?? null,
+    retryable: error?.retryable ?? null,
+  })
+}
+
+const WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT = 'Workflow result could not be downloaded.'
+
+/** mcp-host may have created the task: the answer was lost or asks for a retry. */
+const CREATE_UNCONFIRMED_TEXT =
+  "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
+const CREATE_REFUSED_TEXT =
+  "I couldn't process this message. If it keeps happening, contact your admin."
+const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
+const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -182,8 +235,19 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
  * retry of an event comes about 6 minutes after the first delivery.
  */
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
-/** One "you are not linked" notice per Slack user per conversation per day. */
+/**
+ * One unresolved-sender notice per day for each cause, app, user and
+ * conversation (see the key in sendUnresolvedSenderNotice).
+ */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
+/** How long a notice that could not be sent holds back the next attempt. */
+const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
+/**
+ * Sent on Slack, Teams and Telegram alike when the sender's account is linked
+ * and only the grant for this conversation is missing.
+ */
+const MISSING_CHANNEL_GRANT_NOTICE_COPY =
+  "You don't have access to me in this conversation. Ask your admin for access."
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
   'profile UI, open Social channels > Slack and choose Connect Slack. ' +
@@ -252,7 +316,7 @@ const UNRESOLVED_NOTICE_COPY_TELEGRAM =
  */
 export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
 /**
- * Limiter key prefix for a provider identity with no workspace/tenant scope.
+ * Limiter key scope for a provider identity with no workspace/tenant scope.
  * Only Telegram ever reaches this: Slack and Teams identities always carry a
  * real workspaceId (senderNoticeTarget returns null otherwise), so this literal
  * can never collide with an actual workspace or tenant id.
@@ -705,7 +769,7 @@ function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
 }
 
-/** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
+/** The prompt for a send answered with a waiting approval; `msg` is the message it answers. */
 function renderedApprovalPrompt(
   msg: Message,
   approval: {
@@ -967,11 +1031,15 @@ export class ChannelReader {
   private readonly attachmentTransferSlots = new TransferSlots(
     CHANNEL_ATTACHMENT_CONCURRENT_TRANSFERS
   )
-  /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
-  private unresolvedNoticesSent: Map<string, { seenAt: number }> = new Map()
+  /**
+   * Unresolved-sender notice attempts, keyed by cause + sending app + workspace +
+   * user + conversation. An entry holds back the next notice until `expiresAt`;
+   * from then on it counts as absent, and cleanupStaleApprovals removes it.
+   */
+  private unresolvedNoticesSent: Map<string, { expiresAt: number }> = new Map()
   /**
    * Whether the global-cap warning below has already logged for the current
-   * capped episode. Reset to false once cleanupStaleApprovals' TTL sweep drains
+   * capped episode. Reset to false once cleanupStaleApprovals' sweep drains
    * unresolvedNoticesSent back under UNRESOLVED_NOTICE_GLOBAL_CAP, so a later
    * trip into the cap logs again instead of staying silent forever.
    */
@@ -1532,6 +1600,20 @@ export class ChannelReader {
     return this.adapters.get(message.channelType)
   }
 
+  /** The key under which `adapters` holds the adapter that adapterForMessage returns. */
+  private adapterKeyForMessage(message: Message): string | undefined {
+    const target = message.providerIdentity?.providerTarget
+    if (target?.communicationChannelNamespace && target.communicationChannelName) {
+      return this.adapterKeysByCommunicationChannel.get(
+        this.communicationChannelAdapterMapKey(message.channelType, {
+          namespace: target.communicationChannelNamespace,
+          name: target.communicationChannelName,
+        })
+      )
+    }
+    return message.channelType
+  }
+
   private adapterForRuntimeSource(source: ChannelReaderRuntimeSource): ChannelAdapter | undefined {
     const adapterKey = this.adapterKeysByRuntimeChannel.get(
       this.runtimeChannelAdapterMapKey(source.channelType, source.channelId)
@@ -1604,9 +1686,9 @@ export class ChannelReader {
     // - Slack DM (`D...`): ALWAYS undefined (single 1:1 session even with replyInThreads: true)
     // - Slack channel (`C...`/`G...`) with replyInThreads: false: inbound threadTs || undefined
     // - Slack channel (`C...`/`G...`) with replyInThreads: true: inbound threadTs || responseThreadTs || messageTs
-    // Replies: `responseThreadTs` when the producer sent one; otherwise, in a channel with
-    // replyInThreads: false, the inbound thread (the session's thread), so a message sent
-    // in a thread is answered in that thread; otherwise top level.
+    // Replies: `responseThreadTs` when the producer sent one; otherwise, with
+    // replyInThreads: false, the inbound thread, so a message sent in a thread is answered
+    // in that thread, in a DM too; otherwise top level.
     const sessionThreadId = isDm
       ? undefined
       : replyInThreads
@@ -1622,7 +1704,7 @@ export class ChannelReader {
       timestamp: Number.isFinite(timestampMs) ? new Date(timestampMs) : new Date(),
       messageId: messageTs,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
-      replyToMessageId: responseThreadTs ?? (!isDm && !replyInThreads ? inboundThreadTs : null),
+      replyToMessageId: responseThreadTs ?? (replyInThreads ? null : inboundThreadTs),
       slackEventKind,
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
@@ -1750,9 +1832,13 @@ export class ChannelReader {
     }
     const result = await this.rpcClient.downloadWorkflowResultByRun(message, workflowRunId)
     if (!result.success) {
+      logHostRefusal('warn', 'workflow_result_download_failed', result.error, {
+        channelType: message.channelType,
+        workflowRunId,
+      })
       await adapter.sendMessage(
         message.channelId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
         replyTarget
       )
       return
@@ -2143,9 +2229,13 @@ export class ChannelReader {
     )
     const attachment = result.attachments?.[0]
     if (!result.success || !attachment) {
+      logHostRefusal('warn', 'workflow_result_download_failed', result.error, {
+        channelType: message.channelType,
+        workflowRunId: handoff.workflowRunId,
+      })
       await adapter.sendMessage(
         handoff.providerConversationId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
         handoff.providerReplyToMessageId || undefined
       )
       return { ok: true }
@@ -2586,7 +2676,7 @@ export class ChannelReader {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
-              await this.sendUnresolvedSenderNotice(msg)
+              await this.sendUnresolvedSenderNotice(msg, authorization.noticeReason ?? 'no_match')
               console.warn(
                 `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
               )
@@ -2894,55 +2984,9 @@ export class ChannelReader {
               suppressPermanentDedupe = true
             }
           } catch (err) {
+            // mcp-host may already run this message, so it is not sent again: a
+            // second submit is answered as a duplicate or starts a second run.
             logCaughtError('error', 'progress_flow_failed', err)
-            // Fall back to synchronous
-            const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
-            if (response.success && response.status === 'waiting_approval' && response.approval) {
-              const { taskId, requestId, userId } = response.approval
-              console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-              const actionToken = newToolApprovalActionToken()
-              const entry: PendingApprovalState = {
-                taskId,
-                requestId,
-                userId,
-                channelType: msg.channelType,
-                channelId: msg.channelId,
-                originalMessage: msg,
-                createdAt: new Date(),
-                actionToken,
-                ...lastingGrantState(response.approval),
-              }
-              this.storePendingApproval(msg, entry)
-              const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
-              const promptMessageId = await this.sendReply(
-                msg,
-                prompt.notification,
-                undefined,
-                prompt.options
-              )
-              if (promptMessageId) entry.promptMessageId = promptMessageId
-            } else if (response.success && response.response) {
-              console.log('[Main] mcp-host response:')
-              console.log(`[Main]   Model: ${response.model}`)
-              console.log(
-                `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
-              )
-              if (response.usage) {
-                console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)
-              }
-              await this.sendReply(msg, response.response, response.attachments)
-            } else {
-              console.error(
-                `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-              )
-              if (response.error?.retryable) {
-                suppressPermanentDedupe = true
-                await this.sendReply(
-                  msg,
-                  `Unable to reach the assistant right now (${response.error.message || 'temporary error'}). Please try again shortly.`
-                )
-              }
-            }
           }
         } else {
           // Email (or adapterless unit test): synchronous flow
@@ -2976,9 +3020,9 @@ export class ChannelReader {
             }
             await this.sendReply(msg, response.response, response.attachments)
           } else {
-            console.error(
-              `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-            )
+            logHostRefusal('error', 'create_refused', response.error, {
+              channelType: msg.channelType,
+            })
             if (response.error?.retryable) {
               suppressPermanentDedupe = true
             }
@@ -3068,11 +3112,10 @@ export class ChannelReader {
 
   /**
    * Make one attempt to send a notice to the sender of `msg`, and contain its
-   * failure. `attempted` means the adapter call returned, not that the provider
-   * took the notice: SlackAdapter swallows its own failures, so a failed Slack
-   * notice shows only in the adapter's own log line, and Telegram returns
-   * without sending when it has no bot. `send_failed` can occur on Teams and
-   * Telegram only.
+   * failure. `send_failed` means the adapter call threw, as the Slack one does
+   * when Slack refuses the notice or there is no client. `attempted` means the
+   * call returned, not that the provider took the notice: Telegram returns
+   * without sending when it has no bot.
    */
   private async deliverSenderNotice(
     msg: Message,
@@ -3104,10 +3147,9 @@ export class ChannelReader {
       }
       return 'attempted'
     } catch (error) {
-      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
-      // the ChannelAdapter interface promises nothing, and this runs inside the
-      // per-message loop in handleMessages: an adapter that ever throws would
-      // abort the rest of the batch over a notice that is best-effort by design.
+      // Contain the failure HERE: this runs inside the per-message loop in
+      // handleMessages, so an adapter that throws would abort the rest of the
+      // batch over a notice that is best-effort by design.
       console.warn(
         `[Main] Could not send ${noticeName} notice to ${userId} in ${channelId}: ${
           error instanceof Error ? error.message : String(error)
@@ -3119,38 +3161,21 @@ export class ChannelReader {
 
   /**
    * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
-   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
-   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   * them: at most once per UNRESOLVED_NOTICE_TTL_MS for each cause, app, user and
+   * conversation, and never past UNRESOLVED_NOTICE_GLOBAL_CAP live records in
+   * total. A notice that could not be sent is tried again on the sender's next
+   * message once UNRESOLVED_NOTICE_RETRY_MS have passed.
    */
-  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+  private async sendUnresolvedSenderNotice(
+    msg: Message,
+    cause: UnresolvedNoticeReason
+  ): Promise<void> {
     const target = this.senderNoticeTarget(msg)
     if (!target) return
 
-    // Scope the limiter by provider identity: workspace, user and provider
-    // conversation. The key leaves out the receiving bot and its
-    // CommunicationChannel on purpose (pendingApprovalChannelScope keeps the bot
-    // for Telegram and the channel otherwise): the limiter only throttles this
-    // notice, so two bots in one conversation send one notice per user per TTL.
-    const key = `${target.scope}:${target.userId}:${target.conversationId}`
-    if (this.unresolvedNoticesSent.has(key)) return
-    if (this.unresolvedNoticesSent.size >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
-      // Log only on the transition into the capped state, not on every blocked
-      // send: at the cap, every inbound message from every unresolved sender
-      // across every provider would otherwise emit its own warning, which is
-      // loudest in exactly the misconfiguration this cap exists to contain.
-      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' TTL sweep
-      // drains the map back under the cap, so a later trip logs again.
-      if (!this.unresolvedNoticeCapLogged) {
-        this.unresolvedNoticeCapLogged = true
-        console.warn(
-          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
-            `suppressing further notices until the TTL sweep frees a slot.`
-        )
-      }
-      return
-    }
     const adapter = this.adapterForMessage(msg)
-    if (!adapter) {
+    const adapterKey = this.adapterKeyForMessage(msg)
+    if (!adapter || !adapterKey) {
       const target = msg.providerIdentity?.providerTarget
       logCaughtError(
         'warn',
@@ -3165,14 +3190,45 @@ export class ChannelReader {
       )
       return
     }
-    // Record on ATTEMPT, not on success: a conversation Slack keeps rejecting
-    // must not produce one outbound call per inbound message. A turn with no
-    // adapter is not an attempt, so it records nothing and the notice goes out
-    // once the CommunicationChannel has its adapter again.
-    this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
+
+    // The cause is in the key because the two causes ask for different steps: a
+    // sender who links the account and still lacks the grant is told so. The
+    // adapter key is in it because each app in a conversation has its own grants
+    // and answers for itself.
+    const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
+    const now = Date.now()
+    const prior = this.unresolvedNoticesSent.get(key)
+    if (prior && prior.expiresAt > now) return
+    let liveNotices = 0
+    for (const notice of this.unresolvedNoticesSent.values()) {
+      if (notice.expiresAt > now) liveNotices += 1
+    }
+    if (liveNotices >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
+      // Log only on the transition into the capped state, not on every blocked
+      // send: at the cap, every inbound message from every unresolved sender
+      // across every provider would otherwise emit its own warning, which is
+      // loudest in exactly the misconfiguration this cap exists to contain.
+      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' sweep
+      // drains the map back under the cap, so a later trip logs again.
+      if (!this.unresolvedNoticeCapLogged) {
+        this.unresolvedNoticeCapLogged = true
+        console.warn(
+          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
+            `suppressing further notices until a record expires.`
+        )
+      }
+      return
+    }
+    // Recorded before the send, so a second message that arrives while the notice
+    // is being sent gets none. A turn with no adapter is not an attempt: it
+    // returned above without a record, and the notice goes out once the
+    // CommunicationChannel has its adapter again.
+    this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
 
     let content: string
-    if (msg.channelType === 'telegram') {
+    if (cause === 'missing_channel_grant') {
+      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
+    } else if (msg.channelType === 'telegram') {
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
     } else {
       const profileUrl = config.profileUiUrl?.trim()
@@ -3182,7 +3238,13 @@ export class ChannelReader {
         ? `${baseCopy} ${profileSocialChannelUrl(profileUrl, msg.channelType)}`
         : baseCopy
     }
-    await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+    const outcome = await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+    if (outcome === 'send_failed') {
+      // The sender saw nothing. The record stays, for a minute only: a
+      // conversation the provider keeps rejecting must not produce one outbound
+      // call per inbound message.
+      this.unresolvedNoticesSent.set(key, { expiresAt: Date.now() + UNRESOLVED_NOTICE_RETRY_MS })
+    }
   }
 
   /**
@@ -3225,7 +3287,7 @@ export class ChannelReader {
     ) {
       return 'suppressed_cap'
     }
-    // Recorded on attempt, like the unresolved notice: a conversation the provider
+    // Recorded on attempt, whatever the send returns: a conversation the provider
     // keeps rejecting must not get one outbound call per inbound message.
     this.authorizationUnavailableNoticesSent.set(key, { seenAt: now })
     return this.deliverSenderNotice(
@@ -3456,7 +3518,7 @@ export class ChannelReader {
     const response = await this.rpcClient.sendMessage(msg, { async: true, traceContext })
 
     if (!response.taskId) {
-      console.log('[Main] No taskId returned from async send, falling back to sync')
+      console.log('[Main] No taskId returned from async send, using its answer')
       if (response.success && response.status === 'waiting_approval' && response.approval) {
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
@@ -3482,15 +3544,19 @@ export class ChannelReader {
         )
         if (promptMessageId) entry.promptMessageId = promptMessageId
       } else if (response.success && response.response) {
-        await this.sendReply(msg, response.response, response.attachments)
+        if (msg.channelType === 'slack') {
+          await this.sendSlackAnswerReply(msg, adapter, response.response, response.attachments)
+        } else {
+          await this.sendReply(msg, response.response, response.attachments)
+        }
       } else if (response.error) {
-        console.error(
-          `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
+        logHostRefusal('error', 'create_refused', response.error, {
+          channelType: msg.channelType,
+        })
+        await this.sendReply(
+          msg,
+          response.error.retryable ? CREATE_UNCONFIRMED_TEXT : CREATE_REFUSED_TEXT
         )
-        const replyText = response.error.retryable
-          ? `Unable to process your request right now (${response.error.message || 'temporary error'}). Please try again shortly.`
-          : `Error: ${response.error.message || 'Unable to process your request.'}`
-        await this.sendReply(msg, replyText)
         if (response.error.retryable) {
           return 'retryable_error'
         }
@@ -3503,14 +3569,28 @@ export class ChannelReader {
     const responseChannelId = this.replyChannelId(msg)
 
     // 2. Send initial processing message and capture messageId for editing.
-    const statusMessageId = await adapter.sendMessage(
-      responseChannelId,
-      '\u23f3 Processing your request...',
-      this.replyTargetMessageId(msg)
-    )
+    // Without it the run goes on unseen: every later text edits this message.
+    let statusMessageId: string | undefined
+    try {
+      statusMessageId = await adapter.sendMessage(
+        responseChannelId,
+        '\u23f3 Processing your request...',
+        this.replyTargetMessageId(msg),
+        undefined,
+        { runId: taskId }
+      )
+    } catch (err) {
+      logCaughtError('error', 'run_start_failed', err, { taskId, channelType: msg.channelType })
+      return 'ok'
+    }
 
     if (!statusMessageId) {
-      console.log('[Main] No messageId returned from initial status message; cannot edit-in-place')
+      logCaughtError(
+        'error',
+        'run_start_failed',
+        new Error('the status message was posted without a message id'),
+        { taskId, channelType: msg.channelType }
+      )
       return 'ok'
     }
 
@@ -3577,13 +3657,36 @@ export class ChannelReader {
         )
 
       // A terminal text goes to the status message, or as a new message when
-      // that edit fails. A failed send rejects; Telegram may already have sent some chunks.
+      // that edit fails; on Teams and Telegram the status message then points to
+      // it. A failed send rejects; Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
         try {
           await editStatus(text, 'final')
         } catch {
           // editStatus already logged status_edit_failed; post the text instead.
           await sendForRun(text)
+          if (msg.channelType === 'slack') return
+          try {
+            await editStatus(ANSWER_BELOW_TEXT, 'final')
+          } catch {
+            // Logged by editStatus as status_edit_failed. The text was posted,
+            // so the run still ends as delivered.
+          }
+        }
+      }
+
+      // The attachments of a delivered answer. Never rejects: the answer stays
+      // delivered, and the user is told once that the attachments are missing.
+      const deliverAttachments = async (attachments: Attachment[]): Promise<void> => {
+        try {
+          await sendForRun('', attachments)
+        } catch (err) {
+          logCaughtError('error', 'attachment_delivery_failed', err, { taskId })
+          try {
+            await sendForRun(ATTACHMENTS_FAILED_TEXT)
+          } catch (noticeErr) {
+            logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, { taskId })
+          }
         }
       }
 
@@ -3729,35 +3832,22 @@ export class ChannelReader {
 
           try {
             if (result.success && result.response) {
-              const finalText = formatFinalMessage(
-                stream?.steps ?? [],
-                result.response,
-                msg.channelType === 'slack' ? { truncateAt: null } : undefined
-              )
+              const finalText = formatFinalMessage(msg.channelType, streamSteps(), result.response)
               if (msg.channelType === 'slack') {
                 const outcome = await deliverSlackAnswer(
                   {
+                    ...this.slackAnswerPosts({
+                      adapter,
+                      channelId: responseChannelId,
+                      replyToMessageId: this.replyTargetMessageId(msg),
+                      runId: taskId,
+                      logFields: { taskId },
+                    }),
                     taskId,
-                    edit: text => editStatus(text, 'final'),
-                    post: async text => {
-                      const messageTs = await sendForRun(text)
-                      if (!messageTs) throw new Error('slack_post_failed')
-                    },
-                    uploadSnippet: async (filename, text) => {
-                      if (!(adapter instanceof SlackAdapter)) {
-                        throw new Error('slack_adapter_required')
-                      }
-                      await adapter.uploadTextSnippet(
-                        responseChannelId,
-                        text,
-                        filename,
-                        this.replyTargetMessageId(msg),
-                        taskId
-                      )
-                    },
-                    onApiError: (err, op) => {
-                      logCaughtError('error', 'slack_api_error', err, { taskId, op })
-                    },
+                    edit: (content, fallbackText) =>
+                      fallbackText === undefined
+                        ? editStatus(content, 'final')
+                        : editStatus(fallbackText, 'final', { slackMarkdown: content }),
                   },
                   finalText
                 )
@@ -3781,19 +3871,16 @@ export class ChannelReader {
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
-                await sendForRun('', result.attachments)
+                await deliverAttachments(result.attachments)
               }
             } else if (result.error) {
-              const errorText =
-                msg.channelType === 'slack'
-                  ? channelRunErrorText(result.error.message ?? 'unknown error')
-                  : `Error: ${result.error.message ?? 'Unknown error'}`
-              await writeTerminalText(errorText)
+              logHostRefusal('error', 'run_failed', result.error, { taskId })
+              await writeTerminalText(runErrorText(result.error.retryable))
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
-              const finalText = formatFinalMessage(streamSteps(), 'Done.')
+              const finalText = formatFinalMessage(msg.channelType, streamSteps(), 'Done.')
               await writeTerminalText(finalText)
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
@@ -4004,10 +4091,9 @@ export class ChannelReader {
             acceptProgressUpdates = false
             terminalDeliveryStarted = true
             try {
+              // A run that ran out of time can work on another try.
               await writeTerminalText(
-                terminal.status === 'timeout'
-                  ? channelRunErrorText('timed out')
-                  : 'Request cancelled.'
+                terminal.status === 'timeout' ? runErrorText(true) : 'Request cancelled.'
               )
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
@@ -4018,12 +4104,9 @@ export class ChannelReader {
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
             terminalDeliveryStarted = true
+            logHostRefusal('error', 'run_failed', terminal.error, { taskId })
             try {
-              await writeTerminalText(
-                msg.channelType === 'slack'
-                  ? channelRunErrorText(terminal.error.message)
-                  : `Error: ${terminal.error.message}`
-              )
+              await writeTerminalText(runErrorText(terminal.error.retryable))
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
             } catch (err) {
@@ -4037,7 +4120,11 @@ export class ChannelReader {
               if (!delivered) {
                 startResultPollingFallback()
                 await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                  formatFinalMessage(
+                    msg.channelType,
+                    streamSteps(),
+                    'Final response is still syncing.'
+                  ),
                   'status'
                 )
               }
@@ -4047,11 +4134,13 @@ export class ChannelReader {
                 return
               }
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
-              // After the answer the status edit is refused by editStatus and the
-              // loop exits at once.
               startResultPollingFallback()
               await editStatus(
-                formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                formatFinalMessage(
+                  msg.channelType,
+                  streamSteps(),
+                  'Final response is still syncing.'
+                ),
                 'status'
               )
             }
@@ -4091,13 +4180,6 @@ export class ChannelReader {
                 return
               }
               logCaughtError('error', 'task_reconcile_failed', err, { taskId })
-            }
-            // A throw after the answer was posted (the attachment send)
-            // leaves the answer on screen: close as the delivered path does.
-            if (finalDelivered) {
-              closeStream()
-              resolveOnce()
-              return
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.
@@ -4200,14 +4282,15 @@ export class ChannelReader {
         await pending.updateStatusAfterDecision?.(denial)
         await this.sendReply(msg, denial)
       } else {
+        logApprovalDecisionRefused(result, requestId)
         if (result.code === APPROVAL_NOT_PENDING_CODE) {
           this.deletePendingApprovalIfHolds(approvalKey, requestId)
-          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+          await this.sendReply(msg, toolDecisionFailureText(result.code))
         } else if (result.outcomeUnknown && unknownOutcomeCopy === 'neutral') {
           // The pending approval stays stored, so the user can choose again.
           await this.sendReply(msg, TOOL_APPROVAL_UNCONFIRMED_COPY)
         } else {
-          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+          await this.sendReply(msg, toolDecisionFailureText(result.code))
         }
       }
       return
@@ -4234,11 +4317,12 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
+      logApprovalDecisionRefused(result, requestId)
       // mcp-host will never decide this request: forget it, so the next
       // command reaches the live request of the slot.
       if (result.code === APPROVAL_NOT_PENDING_CODE) {
         this.deletePendingApprovalIfHolds(approvalKey, requestId)
-        await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        await this.sendReply(msg, toolDecisionFailureText(result.code))
         return
       }
       // A call that threw keeps the pending approval stored, so the user can
@@ -4247,7 +4331,7 @@ export class ChannelReader {
         msg,
         result.outcomeUnknown && unknownOutcomeCopy === 'neutral'
           ? TOOL_APPROVAL_UNCONFIRMED_COPY
-          : `Failed to send approval: ${result.error ?? 'unknown error'}`
+          : toolDecisionFailureText(result.code)
       )
       return
     }
@@ -4264,7 +4348,7 @@ export class ChannelReader {
 
     // A progress run on Slack, Teams or Telegram starts the result loop when it
     // starts. A loop that stopped at its deadline restarts here; a running loop
-    // keeps reading. Entries from the synchronous paths have no loop.
+    // keeps reading. An entry from a send answered without a task id has no loop.
     pending.startResultPollingFallback?.()
   }
 
@@ -4301,12 +4385,34 @@ export class ChannelReader {
         console.log(
           `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
         )
-        await adapter.sendMessage(
-          result.origin.channelId,
-          result.response,
-          undefined,
-          result.attachments
-        )
+        if (result.origin.channelType === 'slack') {
+          const outcome = await deliverSlackAnswerOutcome(
+            {
+              ...this.slackAnswerPosts({
+                adapter,
+                channelId: result.origin.channelId,
+                logFields: { cronResultId: result.id },
+              }),
+              taskId: result.id,
+            },
+            result.response
+          )
+          // Nothing reached the channel: the result stays unacknowledged and the
+          // next poll tries it again, as after any other send that throws.
+          if (outcome.result !== 'delivered' && !outcome.posted) {
+            throw new Error('slack_cron_result_unposted')
+          }
+          if (outcome.result === 'delivered' && result.attachments?.length) {
+            await adapter.sendMessage(result.origin.channelId, '', undefined, result.attachments)
+          }
+        } else {
+          await adapter.sendMessage(
+            result.origin.channelId,
+            result.response,
+            undefined,
+            result.attachments
+          )
+        }
         await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
         console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
       }
@@ -4333,7 +4439,7 @@ export class ChannelReader {
       }
     }
     for (const [key, notice] of this.unresolvedNoticesSent) {
-      if (now - notice.seenAt > UNRESOLVED_NOTICE_TTL_MS) {
+      if (notice.expiresAt <= now) {
         this.unresolvedNoticesSent.delete(key)
       }
     }
@@ -4380,6 +4486,71 @@ export class ChannelReader {
     } catch (err) {
       logCaughtError('error', 'reply_send_failed', err)
       return undefined
+    }
+  }
+
+  /**
+   * The Slack calls that write an answer as messages and snippet files. A post
+   * that returns no message id rejects: Slack did not take it.
+   */
+  private slackAnswerPosts(target: {
+    adapter: ChannelAdapter
+    channelId: string
+    replyToMessageId?: string
+    runId?: string
+    /** Names the answer in the log line of a failed call. */
+    logFields: Record<string, string>
+  }): Pick<SlackAnswerDelivery, 'post' | 'uploadSnippet' | 'onApiError'> {
+    const { adapter, channelId, replyToMessageId, runId, logFields } = target
+    return {
+      post: async (content, fallbackText) => {
+        const messageTs = await adapter.sendMessage(
+          channelId,
+          fallbackText ?? content,
+          replyToMessageId,
+          undefined,
+          {
+            ...(runId ? { runId } : {}),
+            ...(fallbackText === undefined ? {} : { slackMarkdown: content }),
+          }
+        )
+        if (!messageTs) throw new Error('slack_post_failed')
+      },
+      uploadSnippet: async (filename, text) => {
+        if (!(adapter instanceof SlackAdapter)) throw new Error('slack_adapter_required')
+        await adapter.uploadTextSnippet(channelId, text, filename, replyToMessageId, runId)
+      },
+      onApiError: (err, op) => {
+        logCaughtError('error', 'slack_api_error', err, { ...logFields, op })
+      },
+    }
+  }
+
+  /**
+   * Reply on Slack with an answer that has no status message to write over:
+   * every piece is posted or uploaded in order, then the attachments go in one
+   * send. Each failure is logged, and an incomplete answer gets no attachments.
+   */
+  private async sendSlackAnswerReply(
+    msg: Message,
+    adapter: ChannelAdapter,
+    answer: string,
+    attachments?: Attachment[]
+  ): Promise<void> {
+    const result = await deliverSlackAnswer(
+      {
+        ...this.slackAnswerPosts({
+          adapter,
+          channelId: this.replyChannelId(msg),
+          replyToMessageId: this.replyTargetMessageId(msg),
+          logFields: { messageId: msg.messageId },
+        }),
+        taskId: msg.messageId,
+      },
+      answer
+    )
+    if (result === 'delivered' && attachments?.length) {
+      await this.sendReply(msg, '', attachments)
     }
   }
 
