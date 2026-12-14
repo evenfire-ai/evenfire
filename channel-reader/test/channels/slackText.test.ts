@@ -209,24 +209,32 @@ describe('planSlackReply', () => {
   })
 })
 
-// Test-side reference for what Slack receives. Production has no unescape.
+// Test-side references for what Slack receives. Production has no way back from either.
 function escapeForSlack(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
-function sentLengthOf(text: string): number {
-  return escapeForSlack(text).length
+const WORD_JOINER = '⁠'
+/** A mention Slack would resolve, and so notify: a user, a channel, or a group such as `<!here>`. */
+const LIVE_MENTION = /<@|<#[A-Z0-9]|<!(?!doctype\b)[a-z]/
+
+function countMentions(text: string): number {
+  return text.match(new RegExp(LIVE_MENTION, 'g'))?.length ?? 0
 }
 
-// One pass, so a literal `&lt;` in the answer (sent as `&amp;lt;`) comes back as `&lt;`.
-function unescapeSlack(text: string): string {
-  return text.replace(/&(amp|lt|gt);/g, (_match, name: string) =>
-    name === 'amp' ? '&' : name === 'lt' ? '<' : '>'
-  )
+/** The length of raw `text` as Markdown: one word joiner for each mention. */
+function markdownLengthOf(text: string): number {
+  return text.length + countMentions(text)
+}
+
+/** Only for answers that hold no word joiner of their own. */
+function withoutJoiners(markdown: string): string {
+  return markdown.replaceAll(WORD_JOINER, '')
 }
 
 const RAW_CONTROL_CHARACTER = /[<>]|&(?!amp;|lt;|gt;)/
 const CUT_ENTITY_ENDING = /&(a|am|amp|l|lt|g|gt)?$/
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 
 type MessagePiece = Extract<SlackReplyPiece, { kind: 'message' }>
 
@@ -234,16 +242,11 @@ function messagePieces(plan: SlackReplyPiece[]): MessagePiece[] {
   return plan.filter((piece): piece is MessagePiece => piece.kind === 'message')
 }
 
-/** Both strings of every message, as Slack receives them. */
-function messageTexts(plan: SlackReplyPiece[]): string[] {
-  return messagePieces(plan).flatMap(piece => [piece.markdown, piece.text])
-}
-
-/** Each planned piece in plan order, with its kind and its raw text (messages unescaped). */
+/** Each planned piece in plan order, with its kind and its raw text (messages without joiners). */
 function rawPieces(plan: SlackReplyPiece[]): Array<{ kind: 'message' | 'snippet'; raw: string }> {
   return plan.map(piece => ({
     kind: piece.kind,
-    raw: piece.kind === 'message' ? unescapeSlack(piece.markdown) : piece.text,
+    raw: piece.kind === 'message' ? withoutJoiners(piece.markdown) : piece.text,
   }))
 }
 
@@ -253,12 +256,20 @@ function restoredText(plan: SlackReplyPiece[]): string {
     .join('')
 }
 
-describe('planSlackReply escaping', () => {
-  it('escapes &, < and > in the Markdown and in the plain text', () => {
-    const escaped = 'ping &lt;!channel&gt; &amp; &lt;@U123&gt; a&gt;b'
+describe('planSlackReply signs and mentions', () => {
+  it('escapes &, < and > in the plain text and keeps them in the Markdown', () => {
     expect(planSlackReply('ping <!channel> & <@U123> a>b')).toEqual([
-      { kind: 'message', markdown: escaped, text: escaped },
+      {
+        kind: 'message',
+        markdown: 'ping <⁠!channel> & <⁠@U123> a>b',
+        text: 'ping &lt;!channel&gt; &amp; &lt;@U123&gt; a&gt;b',
+      },
     ])
+  })
+
+  it('adds no second word joiner to a mention the answer already made inert', () => {
+    const text = 'ping <⁠@U123>'
+    expect(messagePieces(planSlackReply(text)).map(piece => piece.markdown)).toEqual([text])
   })
 
   it('keeps a run of 11,999 ampersands within both limits as sent and restores it', () => {
@@ -270,12 +281,10 @@ describe('planSlackReply escaping', () => {
     for (const message of messages) {
       expect(message.markdown.length).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
       expect(message.text.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-      for (const sent of [message.markdown, message.text]) {
-        expect(sent).not.toMatch(CUT_ENTITY_ENDING)
-        expect(sent).not.toMatch(RAW_CONTROL_CHARACTER)
-      }
+      expect(message.text).not.toMatch(CUT_ENTITY_ENDING)
+      expect(message.text).not.toMatch(RAW_CONTROL_CHARACTER)
     }
-    expect(restoredText(plan)).toBe(text)
+    expect(messages.map(message => message.markdown).join('')).toBe(text)
   })
 
   it('keeps the snippet of an oversize fence raw', () => {
@@ -288,24 +297,23 @@ describe('planSlackReply escaping', () => {
     expect(snippets[0]?.text).not.toContain('&lt;div&gt;')
   })
 
-  it('does not cut an entity at a hard cut', () => {
-    // Each `&` starts two characters before a limit as sent, so its entity crosses it.
-    const beforeSecond = `${'a'.repeat(3_998)}&${'a'.repeat(7_995)}`
-    expect(sentLengthOf(beforeSecond)).toBe(11_998)
-    const text = `${beforeSecond}&${'b'.repeat(100)}`
-    const plan = planSlackReply(text)
-    const messages = messagePieces(plan)
+  it('does not cut an entity of the plain text at a hard cut', () => {
+    // The `&` starts two characters before the limit, so its entity crosses it.
+    const text = `${'a'.repeat(3_998)}&${'a'.repeat(8_001)}${'b'.repeat(100)}`
+    const messages = messagePieces(planSlackReply(text))
     expect(messages).toHaveLength(2)
-    // The plain text stops before the first `&`, the Markdown before the second.
     expect(messages[0]?.text).toBe('a'.repeat(3_998))
-    expect(messages[0]?.markdown).toBe(escapeForSlack(beforeSecond))
-    for (const message of messageTexts(plan)) {
-      expect(message).not.toMatch(CUT_ENTITY_ENDING)
+    for (const message of messages) {
+      expect(message.text).not.toMatch(CUT_ENTITY_ENDING)
     }
-    expect(restoredText(plan)).toBe(text)
+    // The Markdown holds no entity: it is cut at its own limit, after the `&`.
+    expect(messages.map(message => message.markdown)).toEqual([
+      text.slice(0, 12_000),
+      'b'.repeat(100),
+    ])
   })
 
-  it('keeps every message piece within both limits as sent', () => {
+  it('keeps every message piece within both limits as sent, with no live mention', () => {
     const word = fc.constantFrom(
       'review',
       'plain',
@@ -315,6 +323,9 @@ describe('planSlackReply escaping', () => {
       '&amp;',
       '<!here>',
       '<@U123>',
+      '<#C123|general>',
+      '<!doctype html>',
+      '<!-- note -->',
       '>',
       '&'
     )
@@ -323,14 +334,14 @@ describe('planSlackReply escaping', () => {
       .array(fc.tuple(word, separator), { minLength: 1, maxLength: 800, size: 'max' })
       .map(parts => parts.map(([w, s]) => w + s).join(''))
     const unbrokenRun = fc.string({
-      unit: fc.constantFrom('a', 'b', '&', '<', '>'),
+      unit: fc.constantFrom('a', '😀', '&', '<', '>', '@', '<@', '<#C', '<!h', '<!doctype'),
       minLength: 1,
       maxLength: 14_000,
       size: 'max',
     })
     const fence = fc
       .string({
-        unit: fc.constantFrom('x', ' ', '\n', '&', '<', '>'),
+        unit: fc.constantFrom('x', ' ', '\n', '&', '<', '>', '<@'),
         maxLength: 14_000,
         size: 'max',
       })
@@ -341,14 +352,20 @@ describe('planSlackReply escaping', () => {
       .filter(text => text.trim().length > 0)
 
     let measureMattered = 0
+    let joinersAdded = 0
     fc.assert(
       fc.property(answer, text => {
         const plan = planSlackReply(text)
         for (const message of messagePieces(plan)) {
+          const raw = withoutJoiners(message.markdown)
+          joinersAdded += message.markdown.length - raw.length
           expect(message.markdown.length).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
           expect(message.text.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-          expect(message.markdown).not.toMatch(RAW_CONTROL_CHARACTER)
-          expect(message.markdown.startsWith(message.text)).toBe(true)
+          expect(LIVE_MENTION.test(message.markdown)).toBe(false)
+          // Nothing but the mentions is changed.
+          expect(message.markdown.length - raw.length).toBe(countMentions(raw))
+          expect(RAW_CONTROL_CHARACTER.test(message.text)).toBe(false)
+          expect(escapeForSlack(raw).startsWith(message.text)).toBe(true)
           expect(message.markdown.trim().length).toBeGreaterThan(0)
         }
         const pieces = rawPieces(plan)
@@ -365,7 +382,7 @@ describe('planSlackReply escaping', () => {
             piece.kind === 'message' &&
             index < pieces.length - 1 &&
             piece.raw.length < SLACK_MARKDOWN_TEXT_LIMIT &&
-            sentLengthOf(text.slice(start, start + SLACK_MARKDOWN_TEXT_LIMIT)) >
+            markdownLengthOf(text.slice(start, start + SLACK_MARKDOWN_TEXT_LIMIT)) >
               SLACK_MARKDOWN_TEXT_LIMIT
           ) {
             witnessed = true
@@ -379,29 +396,61 @@ describe('planSlackReply escaping', () => {
       { seed: 1515, numRuns: 100, endOnFailure: true }
     )
     expect(measureMattered).toBeGreaterThan(0)
+    expect(joinersAdded).toBeGreaterThan(0)
   })
 
-  it('uploads a fence that fits raw and not escaped', () => {
-    const body = Array.from({ length: 30 }, () => `${'x'.repeat(397)}<`).join('') + 'xx'
+  it('splits no surrogate pair in an answer of pairs and mentions with no boundary', () => {
+    const unbroken = fc.string({
+      unit: fc.constantFrom('a', '😀', '<@', '&'),
+      minLength: 7_000,
+      maxLength: 14_000,
+      size: 'max',
+    })
+    let cuts = 0
+    fc.assert(
+      fc.property(unbroken, text => {
+        const messages = messagePieces(planSlackReply(text))
+        cuts += messages.length - 1
+        for (const message of messages) {
+          expect(LONE_SURROGATE.test(message.markdown)).toBe(false)
+          expect(LONE_SURROGATE.test(message.text)).toBe(false)
+        }
+        expect(withoutJoiners(messages.map(message => message.markdown).join(''))).toBe(text)
+      }),
+      { seed: 1515, numRuns: 50, endOnFailure: true }
+    )
+    expect(cuts).toBeGreaterThan(0)
+  })
+
+  it('keeps a fence that fits as written but not escaped in a message', () => {
+    const fence = '```\n' + `${'x'.repeat(397)}<`.repeat(30) + '\n```'
+    // Liveness: the fence would pass the limit if its signs were escaped.
+    expect(escapeForSlack(fence).length).toBeGreaterThan(SLACK_MARKDOWN_TEXT_LIMIT)
+    expect(planSlackReply(fence)).toEqual([
+      expect.objectContaining({ kind: 'message', markdown: fence }),
+    ])
+  })
+
+  it('uploads a fence that fits raw and not with its mentions made inert', () => {
+    const body = Array.from({ length: 30 }, () => `${'x'.repeat(396)}<@`).join('') + 'x'.repeat(32)
     const fence = '```\n' + body + '\n```'
-    expect(fence.length).toBe(11_950)
+    expect(fence.length).toBe(11_980)
     // Liveness: the fence fits the limit raw and exceeds it as sent.
-    expect(sentLengthOf(fence)).toBeGreaterThan(SLACK_MARKDOWN_TEXT_LIMIT)
+    expect(markdownLengthOf(fence)).toBeGreaterThan(SLACK_MARKDOWN_TEXT_LIMIT)
 
     const plan = planSlackReply(`Intro\n\n${fence}`)
     expect(plan.filter(part => part.kind === 'snippet')).toEqual([
       { kind: 'snippet', filename: 'reply-part-2.txt', text: fence },
     ])
-    expect(messagePieces(plan)).toHaveLength(1)
-    for (const message of messageTexts(plan)) {
-      expect(unescapeSlack(message)).not.toContain(fence)
-      expect(message).not.toContain('x'.repeat(397))
-    }
+    expect(messagePieces(plan)).toEqual([
+      { kind: 'message', markdown: 'Intro\n\n', text: 'Intro\n\n' },
+    ])
   })
 
-  it('keeps the tail snippet unescaped once follow-up messages pass the cap', () => {
-    const paragraph = `${'a'.repeat(11_960)} <b> & c`
-    expect(sentLengthOf(`\n\n${paragraph}`)).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
+  it('keeps the tail snippet raw once follow-up messages pass the cap', () => {
+    const paragraph = `${'a'.repeat(11_960)} <b> & <@U123>`
+    const inert = `${'a'.repeat(11_960)} <b> & <⁠@U123>`
+    expect(markdownLengthOf(`\n\n${paragraph}`)).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
     const text = Array.from({ length: 12 }, () => paragraph).join('\n\n')
     const plan = planSlackReply(text)
 
@@ -409,10 +458,9 @@ describe('planSlackReply escaping', () => {
     // Liveness: the first message and exactly 8 follow-ups come before the tail snippet.
     expect(kinds).toEqual([...Array.from({ length: 9 }, () => 'message'), 'snippet'])
     const markdown = messagePieces(plan).map(piece => piece.markdown)
-    expect(markdown[0]).toBe(escapeForSlack(paragraph))
+    expect(markdown[0]).toBe(inert)
     for (const followUp of markdown.slice(1)) {
-      expect(followUp).toBe(escapeForSlack(`\n\n${paragraph}`))
-      expect(followUp).not.toMatch(RAW_CONTROL_CHARACTER)
+      expect(followUp).toBe(`\n\n${inert}`)
     }
     const tail = plan[9]!
     expect(tail).toEqual({
@@ -434,7 +482,7 @@ describe('planSlackReply escaping', () => {
 
     const plan = planSlackReply(text)
     const snippets = plan.filter(part => part.kind === 'snippet')
-    const messages = messagePieces(plan).map(piece => piece.markdown)
+    const messages = messagePieces(plan)
     // Liveness: one snippet and three message pieces.
     expect(snippets).toHaveLength(1)
     expect(messages).toHaveLength(3)
@@ -444,23 +492,24 @@ describe('planSlackReply escaping', () => {
     expect.soft(snippets[0]?.text, '(1) raw snippet').toBe(`${fence}\n`)
     // (2) Every message piece fits as sent.
     for (const message of messages) {
-      expect.soft(message.length, '(2) sent length').toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
+      expect
+        .soft(message.markdown.length, '(2) sent length')
+        .toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
     }
-    // (3) No message piece ends inside an entity or carries a raw control character.
-    for (const message of messages) {
-      expect.soft(message, '(3) whole entities').not.toMatch(CUT_ENTITY_ENDING)
-      expect.soft(message, '(3) no raw control character').not.toMatch(RAW_CONTROL_CHARACTER)
+    // (3) No plain text ends inside an entity or carries a raw control character.
+    for (const { text: plain } of messages) {
+      expect.soft(plain, '(3) whole entities').not.toMatch(CUT_ENTITY_ENDING)
+      expect.soft(plain, '(3) no raw control character').not.toMatch(RAW_CONTROL_CHARACTER)
     }
-    // (4) Unescaped messages and the raw snippet, in plan order, restore the answer.
+    // (4) The Markdown of the messages and the raw snippet, in plan order, restore the answer.
     expect.soft(restoredText(plan), '(4) restored answer').toBe(text)
-    // The plan traced from slackText.ts: hard cut before the `&`, fence snippet, closing prose.
-    const second = `&amp;${'b'.repeat(100)}\n\n`
-    const last = '\nx &lt;y&gt; &amp; z'
+    // The plan traced from slackText.ts: hard cut at the limit, fence snippet, closing prose.
+    const second = `${'b'.repeat(99)}\n\n`
     expect(plan).toEqual([
-      { kind: 'message', markdown: 'a'.repeat(11_998), text: 'a'.repeat(4_000) },
+      { kind: 'message', markdown: `${'a'.repeat(11_998)}&b`, text: 'a'.repeat(4_000) },
       { kind: 'message', markdown: second, text: second },
       { kind: 'snippet', filename: 'reply-part-3.txt', text: `${fence}\n` },
-      { kind: 'message', markdown: last, text: last },
+      { kind: 'message', markdown: '\nx <y> & z', text: '\nx &lt;y&gt; &amp; z' },
     ])
   })
 })

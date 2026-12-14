@@ -109,17 +109,22 @@ describe('Slack Markdown payload', () => {
     ])
   })
 
-  it('escapes mentions and labelled links once, in the block and in the plain text', async () => {
+  it('sends signs as written and mentions inert in the block, and escapes the plain text', async () => {
     const { adapter, postMessage, update } = connectedAdapter()
-    const piece = onlyMessage('ping <!channel> <@U123> <https://docs.example.com|docs>')
-    const escaped = 'ping &lt;!channel&gt; &lt;@U123&gt; &lt;https://docs.example.com|docs&gt;'
+    const piece = onlyMessage(
+      'ping <!channel> <@U123> <https://docs.example.com|docs> `a < b && c > d`'
+    )
+    const markdown = 'ping <⁠!channel> <⁠@U123> <https://docs.example.com|docs> `a < b && c > d`'
+    const escaped =
+      'ping &lt;!channel&gt; &lt;@U123&gt; &lt;https://docs.example.com|docs&gt; ' +
+      '`a &lt; b &amp;&amp; c &gt; d`'
 
     await adapter.sendMessage(CHANNEL, piece.text, THREAD, undefined, {
       slackMarkdown: piece.markdown,
     })
     await adapter.editMessage(CHANNEL, MESSAGE, piece.text, { slackMarkdown: piece.markdown })
 
-    const sent = { text: escaped, blocks: [{ type: 'markdown', text: escaped }] }
+    const sent = { text: escaped, blocks: [{ type: 'markdown', text: markdown }] }
     expect(postMessage.mock.calls).toEqual([[{ channel: CHANNEL, thread_ts: THREAD, ...sent }]])
     expect(update.mock.calls).toEqual([[{ channel: CHANNEL, ts: MESSAGE, ...sent }]])
   })
