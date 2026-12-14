@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { TeamsAdapter } from '../channels/teams'
+import type { ResolvedCredentials } from '../credentials'
 import {
   type SlackMessageHandoff,
   type TeamsMessageHandoff,
@@ -16,8 +17,13 @@ import {
 } from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import { createEndedProgressStream } from '../testSupport/endedProgressStream'
-import type { ChannelAdapter, Message } from '../types'
+import type { ChannelAdapter, CommunicationChannelCRD, Message } from '../types'
 
 vi.mock('../progressClient', () => ({
   createProgressStream: vi.fn(),
@@ -61,6 +67,44 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
   }
 }
 
+/** A stub adapter of `channelType` whose calls the tests can read. */
+function stubAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter {
+  return {
+    channelType,
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
+    sendMessage: vi.fn(async () => undefined),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
+
+/**
+ * Resolved credentials for `channels` through the reader's own credentials
+ * resolver, as the production adapter pass resolves them before it calls
+ * `initializeAdapters`.
+ */
+async function resolveThroughReader(
+  reader: ChannelReader,
+  channels: CommunicationChannelCRD[]
+): Promise<Map<string, ResolvedCredentials>> {
+  const prepared = await (
+    reader as unknown as {
+      prepareCredentials: (
+        view: CommunicationChannelCRD[]
+      ) => Promise<{ resolved: Map<string, ResolvedCredentials> }>
+    }
+  ).prepareCredentials(channels)
+  return prepared.resolved
+}
+
+/** Email-only resolved credentials for `channelName`: no other medium gets a token. */
+function emailOnlyCredentials(channelName: string): Map<string, ResolvedCredentials> {
+  return new Map([
+    [channelName, { emailUsername: 'fixture-email-user', emailPassword: 'fixture-email-password' }],
+  ])
+}
+
 function telegramMessage(overrides: Partial<Message> = {}): Message {
   return {
     channelType: 'telegram',
@@ -80,6 +124,39 @@ function telegramMessage(overrides: Partial<Message> = {}): Message {
 }
 
 describe('ChannelReader provider event idempotency', () => {
+  /** The CommunicationChannel the Telegram messages' providerTarget names. */
+  const EVENT_CC = adapterTestChannel('telegram', 'events-telegram')
+
+  /** A reader whose EVENT_CC is bound to a stub adapter, as initializeAdapters binds it. */
+  async function boundReader(rpc: NonNullable<ChannelReaderOptions['rpcClient']>) {
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([[channelAdapterKey('telegram', EVENT_CC), stubAdapter('telegram')]]),
+      channels: [EVENT_CC],
+    })
+    await reader.initializeAdapters(channelCredentials([EVENT_CC]))
+    return reader
+  }
+
+  /** A delivery of the Telegram event `eventId` to EVENT_CC's bot, as TelegramAdapter builds it. */
+  function eventMessage(eventId: string, messageId: string): Message {
+    return telegramMessage({
+      messageId,
+      providerIdentity: {
+        medium: 'telegram',
+        providerUserId: '123456',
+        providerChannelId: '424242',
+        providerEventId: eventId,
+        providerTarget: {
+          hostRef: EVENT_CC.spec.hostRef,
+          communicationChannelNamespace: EVENT_CC.namespace,
+          communicationChannelName: EVENT_CC.name,
+        },
+      },
+    })
+  }
+
   it('does not forward a provider message when current access is denied', async () => {
     const rpc = rpcClient()
     rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: false }))
@@ -101,12 +178,8 @@ describe('ChannelReader provider event idempotency', () => {
       .fn()
       .mockResolvedValueOnce({ authorized: false, reason: 'error' })
       .mockResolvedValueOnce({ authorized: true })
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
-    })
-    const message = telegramMessage()
+    const reader = await boundReader(rpc)
+    const message = eventMessage('telegram:424242:9001', '9001')
 
     await reader.handleMessages([message])
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
@@ -124,31 +197,11 @@ describe('ChannelReader provider event idempotency', () => {
       .fn()
       .mockResolvedValueOnce({ authorized: false, reason: 'unresolved' })
       .mockResolvedValueOnce({ authorized: true })
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
-    })
+    const reader = await boundReader(rpc)
 
-    const denied = telegramMessage()
-    const deniedDuplicate = telegramMessage({
-      messageId: '9001-redelivered',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9001',
-      },
-    })
-    const allowed = telegramMessage({
-      messageId: '9002',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9002',
-      },
-    })
+    const denied = eventMessage('telegram:424242:9001', '9001')
+    const deniedDuplicate = eventMessage('telegram:424242:9001', '9001-redelivered')
+    const allowed = eventMessage('telegram:424242:9002', '9002')
 
     await reader.handleMessages([denied, deniedDuplicate, allowed])
 
@@ -166,22 +219,10 @@ describe('ChannelReader provider event idempotency', () => {
 
   it('forwards a redelivered provider event to mcp-host only once', async () => {
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
-    })
+    const reader = await boundReader(rpc)
 
-    const first = telegramMessage()
-    const duplicate = telegramMessage({
-      messageId: '9001-redelivered',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9001',
-      },
-    })
+    const first = eventMessage('telegram:424242:9001', '9001')
+    const duplicate = eventMessage('telegram:424242:9001', '9001-redelivered')
 
     await reader.handleMessages([first, duplicate])
 
@@ -196,13 +237,24 @@ describe('ChannelReader provider event idempotency', () => {
 
   it('falls back to channel message identity when provider event id is absent', async () => {
     const rpc = rpcClient()
+    // Email is the medium whose adapter sends no provider identity.
+    const emailChannel = adapterTestChannel('email', 'events-email')
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([[channelAdapterKey('email', emailChannel), stubAdapter('email')]]),
+      channels: [emailChannel],
     })
-    const first = telegramMessage({ providerIdentity: undefined })
-    const duplicate = telegramMessage({ providerIdentity: undefined })
+    await reader.initializeAdapters(channelCredentials([emailChannel]))
+    const first: Message = {
+      channelType: 'email',
+      channelId: 'INBOX',
+      sender: 'sender-events-email@example.com',
+      content: 'list workflows',
+      timestamp: new Date('2026-05-28T10:00:00.000Z'),
+      messageId: 'fixture-message-1@example.com',
+    }
+    const duplicate: Message = { ...first }
 
     await reader.handleMessages([first, duplicate])
 
@@ -211,13 +263,24 @@ describe('ChannelReader provider event idempotency', () => {
 })
 
 describe('ChannelReader bot mention normalization', () => {
-  it('strips an addressed Telegram bot mention before forwarding to mcp-host', async () => {
-    const rpc = rpcClient()
+  /** The CommunicationChannel the messages' providerTarget names. */
+  const MENTION_CC = adapterTestChannel('telegram', 'agent-a-telegram', { hostRef: 'agent-a' })
+
+  /** A reader whose MENTION_CC is bound to a stub adapter, as initializeAdapters binds it. */
+  async function boundReader(rpc: NonNullable<ChannelReaderOptions['rpcClient']>) {
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map(),
+      adapters: new Map([[channelAdapterKey('telegram', MENTION_CC), stubAdapter('telegram')]]),
+      channels: [MENTION_CC],
     })
+    await reader.initializeAdapters(channelCredentials([MENTION_CC]))
+    return reader
+  }
+
+  it('strips an addressed Telegram bot mention before forwarding to mcp-host', async () => {
+    const rpc = rpcClient()
+    const reader = await boundReader(rpc)
 
     await reader.handleMessages([
       telegramMessage({
@@ -247,11 +310,7 @@ describe('ChannelReader bot mention normalization', () => {
 
   it('keeps a leading Telegram mention for a different bot', async () => {
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
-    })
+    const reader = await boundReader(rpc)
 
     await reader.handleMessages([
       telegramMessage({
@@ -297,33 +356,35 @@ describe('ChannelReader Telegram polling', () => {
   it('polls duplicate Telegram group rows as one operational conversation', async () => {
     const rpc = rpcClient()
     const adapter = telegramAdapter()
+    const channels: CommunicationChannelCRD[] = [
+      {
+        name: 'agent-a-telegram',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'agent-a',
+          telegramSettings: { replyOnlyWhenMentioned: true },
+          telegram: [
+            {
+              channelId: 'group-777',
+              chatType: 'group',
+              confirmedByUserId: 'user-1',
+            },
+            {
+              channelId: 'group-777',
+              chatType: 'group',
+              userIds: ['telegram-user-2'],
+            },
+          ],
+        },
+      },
+    ]
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter as never]]),
-      channels: [
-        {
-          name: 'agent-a-telegram',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'agent-a',
-            telegramSettings: { replyOnlyWhenMentioned: true },
-            telegram: [
-              {
-                channelId: 'group-777',
-                chatType: 'group',
-                confirmedByUserId: 'user-1',
-              },
-              {
-                channelId: 'group-777',
-                chatType: 'group',
-                userIds: ['telegram-user-2'],
-              },
-            ],
-          },
-        },
-      ],
+      adapters: new Map([[channelAdapterKey('telegram', channels[0]!), adapter as never]]),
+      channels,
     })
+    await reader.initializeAdapters(channelCredentials(channels))
 
     await reader.pollCycle()
 
@@ -362,42 +423,31 @@ describe('ChannelReader Slack polling', () => {
   it('does not poll Slack CRDs because Slack app messages arrive through webhooks', async () => {
     const rpc = rpcClient()
     const adapter = slackAdapter()
-    const emailAdapter = {
-      channelType: 'email' as const,
-      fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
-      sendMessage: vi.fn(async () => undefined),
-    }
+    const emailAdapter = stubAdapter('email')
+    const channel = adapterTestChannel('slack', 'agent-a-slack', {
+      namespace: 'channels',
+      hostRef: 'agent-a',
+      spec: {
+        slackSettings: {
+          workspaceId: 'T123',
+          replyOnlyWhenMentioned: false,
+          replyInThreads: false,
+        },
+        slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U123'] }],
+        // Liveness witness: the same cycle polls the email group of this CRD.
+        email: [{ channelId: 'inbox-1', emails: ['someone@example.com'] }],
+      },
+    })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
       adapters: new Map([
-        ['slack', adapter as never],
-        ['email', emailAdapter as unknown as ChannelAdapter],
+        [channelAdapterKey('slack', channel), adapter],
+        [channelAdapterKey('email', channel), emailAdapter],
       ]),
-      channels: [
-        {
-          name: 'agent-a-slack',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'agent-a',
-            slackSettings: {
-              workspaceId: 'T123',
-              replyOnlyWhenMentioned: false,
-              replyInThreads: false,
-            },
-            slack: [
-              {
-                channelId: 'C123',
-                workspaceId: 'T123',
-                userIds: ['U123'],
-              },
-            ],
-            // Liveness witness: the same cycle polls the email group of this CRD.
-            email: [{ channelId: 'inbox-1', emails: ['someone@example.com'] }],
-          },
-        },
-      ],
+      channels: [channel],
     })
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
 
@@ -599,27 +649,31 @@ describe('ChannelReader Teams handoff', () => {
       sendMessage,
       editMessage: vi.fn(async () => undefined),
     }
+    const channels: CommunicationChannelCRD[] = [
+      {
+        name: 'teams-channel',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'chatllm',
+          // The Teams app identity initializeAdapters needs to bind the channel.
+          teamsSettings: { appId: 'fixture-teams-app', tenantId: 'tenant-1' },
+          teams: [
+            {
+              channelId: '19:channel-1@thread.tacv2',
+              tenantId: 'tenant-1',
+              replyInThreads: false,
+            },
+          ],
+        },
+      },
+    ]
     const reader = new ChannelReader({
       rpcClient: rpcClient(),
       notificationDeliveryClient: null,
-      adapters: new Map([['teams', adapter]]),
-      channels: [
-        {
-          name: 'teams-channel',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'chatllm',
-            teams: [
-              {
-                channelId: '19:channel-1@thread.tacv2',
-                tenantId: 'tenant-1',
-                replyInThreads: false,
-              },
-            ],
-          },
-        },
-      ],
+      adapters: new Map([[channelAdapterKey('teams', channels[0]!), adapter]]),
+      channels,
     })
+    await reader.initializeAdapters(channelCredentials(channels))
     const message: Message = {
       channelType: 'teams',
       channelId: '19:channel-1@thread.tacv2;messageid=post-1',
@@ -671,31 +725,32 @@ describe('ChannelReader Teams handoff', () => {
     const sendMessage = vi.spyOn(TeamsAdapter.prototype, 'sendMessage').mockResolvedValue(undefined)
 
     try {
+      const channels: CommunicationChannelCRD[] = [
+        {
+          name: 'teams-channel',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'chatllm',
+            credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
+            teams: [],
+            teamsSettings: {
+              appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
+              tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+              appName: 'evenfire',
+              replyOnlyWhenMentioned: true,
+            },
+          },
+        },
+      ]
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        channels: [
-          {
-            name: 'teams-channel',
-            namespace: 'channels',
-            spec: {
-              hostRef: 'chatllm',
-              credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
-              teams: [],
-              teamsSettings: {
-                appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
-                tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
-                appName: 'evenfire',
-                replyOnlyWhenMentioned: true,
-              },
-            },
-          },
-        ],
+        channels,
         credentialsResolver: {
           resolve: vi.fn(async () => ({ teamsAppPassword: 'client-secret' })),
         },
       })
-      await reader.initializeAdapters()
+      await reader.initializeAdapters(await resolveThroughReader(reader, channels))
 
       const response = await reader.handleTeamsHandoff({
         kind: 'teams.enrollment',
@@ -749,29 +804,30 @@ describe('ChannelReader Teams handoff', () => {
       .mockRejectedValue(new Error('teams_token_failed:invalid_client:AADSTS7000215'))
 
     try {
+      const channels: CommunicationChannelCRD[] = [
+        {
+          name: 'teams-channel',
+          namespace: 'channels',
+          spec: {
+            hostRef: 'chatllm',
+            credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
+            teams: [],
+            teamsSettings: {
+              appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
+              tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+            },
+          },
+        },
+      ]
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        channels: [
-          {
-            name: 'teams-channel',
-            namespace: 'channels',
-            spec: {
-              hostRef: 'chatllm',
-              credentialsSecretRef: { name: 'cc-teams-channel-credentials' },
-              teams: [],
-              teamsSettings: {
-                appId: '7e9cdb6c-87e8-4b1e-b291-76f7b8bdbe82',
-                tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
-              },
-            },
-          },
-        ],
+        channels,
         credentialsResolver: {
           resolve: vi.fn(async () => ({ teamsAppPassword: 'invalid-client-secret' })),
         },
       })
-      await reader.initializeAdapters()
+      await reader.initializeAdapters(await resolveThroughReader(reader, channels))
 
       await expect(
         reader.handleTeamsHandoff({
@@ -1319,6 +1375,7 @@ describe('ChannelReader pollCycle provider guards', () => {
         },
       ]),
       sendMessage: vi.fn(async () => undefined),
+      connect: vi.fn(async () => undefined),
     }
 
     const reader = new ChannelReader({
@@ -1342,6 +1399,9 @@ describe('ChannelReader pollCycle provider guards', () => {
         },
       },
     ]
+    // Bind the channel's email to the injected adapter. Only email has
+    // credentials, so no Teams adapter is built.
+    await reader.initializeAdapters(emailOnlyCredentials('evenfire-teams-jose'))
 
     const messages = await reader.pollCycle()
 
@@ -1368,6 +1428,7 @@ describe('ChannelReader pollCycle provider guards', () => {
         },
       ]),
       sendMessage: vi.fn(async () => undefined),
+      connect: vi.fn(async () => undefined),
     }
 
     const reader = new ChannelReader({
@@ -1387,6 +1448,9 @@ describe('ChannelReader pollCycle provider guards', () => {
         },
       },
     ]
+    // Bind the channel's email to the injected adapter. Telegram gets no
+    // credentials, so the telegram groups keep no adapter.
+    await reader.initializeAdapters(emailOnlyCredentials('all-channels'))
 
     const messages = await reader.pollCycle()
 
@@ -1720,15 +1784,23 @@ describe('ChannelReader stop with a stuck queue job', () => {
     const authorize = vi.fn(() => new Promise<{ authorized: boolean }>(() => undefined))
     rpc.authorizeProviderMessage = authorize as NonNullable<typeof rpc.authorizeProviderMessage>
     const teamsAdapter = {
+      connect: vi.fn(async () => undefined),
       sendMessage: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
       canDeliver: () => true,
     }
+    /** The CommunicationChannel the handoff's providerTarget names. */
+    const teamsChannel = adapterTestChannel('teams', 'teams-channel', { hostRef: 'chatllm' })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['teams', teamsAdapter as unknown as ChannelAdapter]]),
+      adapters: new Map([
+        [channelAdapterKey('teams', teamsChannel), teamsAdapter as unknown as ChannelAdapter],
+      ]),
+      channels: [teamsChannel],
     })
+    // Bind teamsChannel to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(channelCredentials([teamsChannel]))
     const shutdownAdapters = vi.spyOn(reader, 'shutdownAdapters')
 
     const handoff: TeamsMessageHandoff = {
@@ -1863,11 +1935,18 @@ describe('ChannelReader Slack hand-off over HTTP', () => {
       sendMessage: vi.fn(async () => 'status-message'),
       editMessage: vi.fn(async () => undefined),
     }
+    /** The CommunicationChannel the handoffs' providerTarget names. */
+    const channel = adapterTestChannel('slack', 'slack-a', {
+      namespace: 'channels',
+      hostRef: 'test-host',
+    })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
+      adapters: new Map([[channelAdapterKey('slack', channel), adapter]]),
+      channels: [channel],
     })
+    await reader.initializeAdapters(channelCredentials([channel]))
     const bearer = ['fixture', 'handoff', randomUUID()].join('-')
     const server = createChannelReaderHandoffServer(reader, bearer)
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))

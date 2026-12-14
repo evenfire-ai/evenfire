@@ -10,6 +10,11 @@ import {
 } from '../handoffServer'
 import { CONVERSATION_QUEUE_FULL_NOTICE, ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter } from '../types'
 import conversationQueueSaturatedAnswer from './fixtures/slack-handoff-response-conversation-queue-saturated.json'
 import enrollmentAdapterUnavailableAnswer from './fixtures/slack-handoff-response-enrollment-adapter-unavailable.json'
@@ -123,6 +128,19 @@ function slackAdapter(canDeliver: boolean): ChannelAdapter {
   }
 }
 
+/** A reader whose Slack channel `slack-a` is bound to `adapter`. */
+async function readerBoundTo(adapter: ChannelAdapter): Promise<ChannelReader> {
+  const channel = adapterTestChannel('slack', providerTarget.communicationChannelName)
+  const reader = new ChannelReader({
+    rpcClient: new RPCClient(MCP_HOST_BASE_URL),
+    notificationDeliveryClient: null,
+    adapters: new Map([[channelAdapterKey('slack', channel), adapter]]),
+    channels: [channel],
+  })
+  await reader.initializeAdapters(channelCredentials([channel]))
+  return reader
+}
+
 async function withHandoffServer(
   reader: ChannelReader,
   run: (post: (body: unknown) => Promise<HandoffAnswer>) => Promise<void>
@@ -174,11 +192,7 @@ describe('shared Slack hand-off response fixtures', () => {
     // message-adapter-unavailable, producer 2 (X205, R229): the adapter that
     // resolves cannot deliver.
     const undeliverable = slackAdapter(false)
-    const withUndeliverable = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', undeliverable]]),
-    })
+    const withUndeliverable = await readerBoundTo(undeliverable)
     const requestsUndeliverable = await withHandoffServer(withUndeliverable, async post => {
       answers.push(await post(messageHandoff('ev-fixture-undeliverable')))
     })
@@ -211,11 +225,7 @@ describe('shared Slack hand-off response fixtures', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const deliverable = slackAdapter(true)
-    const reader = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', deliverable]]),
-    })
+    const reader = await readerBoundTo(deliverable)
     let answer: HandoffAnswer | undefined
     const requests = await withHandoffServer(reader, async post => {
       answer = await post(messageHandoff('ev-fixture-deliverable'))
@@ -244,11 +254,7 @@ describe('shared Slack hand-off response fixtures', () => {
     vi.mocked(adapter.canDeliver!).mockImplementationOnce(() => {
       throw new Error('fixture adapter failure')
     })
-    const reader = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
+    const reader = await readerBoundTo(adapter)
     const answers: HandoffAnswer[] = []
     const requests = await withHandoffServer(reader, async post => {
       answers.push(await post(messageHandoff('ev-fixture-threw')))
@@ -285,11 +291,7 @@ describe('shared Slack hand-off response fixtures', () => {
     const savedMaxDepth = config.perConversationQueueMaxDepth
     config.perConversationQueueMaxDepth = 2
     const adapter = slackAdapter(true)
-    const reader = new ChannelReader({
-      rpcClient: new RPCClient(MCP_HOST_BASE_URL),
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
+    const reader = await readerBoundTo(adapter)
     const answers: HandoffAnswer[] = []
     try {
       const requests = await withHandoffServer(reader, async post => {
