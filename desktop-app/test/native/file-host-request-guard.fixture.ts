@@ -5,7 +5,10 @@
  * (CSS `url()`, `<img>`, a UNC path, `localhost`) and lazily imports a local
  * module chunk. Every host request must be cancelled before it leaves the
  * process (`net::ERR_BLOCKED_BY_CLIENT`), while the page, its stylesheet, its
- * module and the lazy chunk load. Run with
+ * module and the lazy chunk load. The page lives under a `100%Joe` directory:
+ * `loadFile` leaves that bare `%` in the URL, as it does for an install path
+ * such as `C:\Users\Ann%Lee\…`, and the guard must still let the app's own
+ * files load (spec 140 r4 D3, R16). Run with
  * `npm run test:native:file-host-request-guard`.
  */
 import { BrowserWindow, app, session } from 'electron'
@@ -73,7 +76,9 @@ function writePage(dir: string): { index: string; hostUrls: string[] } {
 async function run(): Promise<void> {
   await app.whenReady()
   const cancelled: string[] = []
-  installFileHostRequestGuard(session.defaultSession, details => cancelled.push(details.url))
+  installFileHostRequestGuard(session.defaultSession, app.getAppPath(), details =>
+    cancelled.push(details.url)
+  )
   const completed: string[] = []
   const errors: Array<{ url: string; error: string }> = []
   session.defaultSession.webRequest.onCompleted({ urls: ['file://*/*'] }, details => {
@@ -83,14 +88,21 @@ async function run(): Promise<void> {
     errors.push({ url: details.url, error: details.error })
   })
 
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-file-host-guard-'))
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-file-host-guard-'))
+  // R16: a bare `%` in the directory the app files are loaded from.
+  const dir = path.join(tempRoot, '100%Joe', 'ui-dist')
+  fs.mkdirSync(dir, { recursive: true })
   const window = new BrowserWindow({
     show: false,
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
   })
   try {
     const { index, hostUrls } = writePage(dir)
-    await window.loadFile(index)
+    let loadError: unknown
+    await window.loadFile(index).catch(error => {
+      loadError = error
+    })
+    assert.equal(loadError, undefined, 'the page under the 100%Joe directory loads')
     // Index 2 is the `file:////host/…` form; see the invariant below.
     const definiteHostUrls = [hostUrls[0]!, hostUrls[1]!, hostUrls[3]!]
     const started = Date.now()
@@ -138,10 +150,15 @@ async function run(): Promise<void> {
       )
     }
     assert.equal(window.webContents.getTitle(), 'lazy-chunk-loaded', 'the lazy chunk ran')
+    // The URLs really carried the bare `%` the guard must tolerate.
+    assert.ok(
+      completed.some(url => url.includes('/100%Joe/ui-dist/chunk.js')),
+      'the lazy chunk loaded from the 100%Joe directory with a bare %'
+    )
     console.log('FILE_HOST_GUARD_OK')
   } finally {
     window.destroy()
-    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(tempRoot, { recursive: true, force: true })
   }
 }
 

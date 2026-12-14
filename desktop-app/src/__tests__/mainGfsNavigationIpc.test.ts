@@ -79,6 +79,7 @@ vi.mock('electron', () => ({
     }
   },
   app: {
+    getAppPath: () => '/Applications/Evenfire.app/Contents/Resources/app.asar',
     dock: undefined,
     isPackaged: false,
     isReady: () => true,

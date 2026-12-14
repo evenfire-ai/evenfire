@@ -716,8 +716,10 @@ if (gotSingleInstanceLock) {
     .then(async () => {
       // Before anything loads into the default session (every app window's
       // renderer): a `file:` request that names a host is UNC/SMB on Windows,
-      // and CSP 'self' under file:// does not stop it (spec 140 R15).
-      installFileHostRequestGuard(session.defaultSession, () => {
+      // and CSP 'self' under file:// does not stop it (spec 140 R15). The app
+      // root keeps the app's own bundle loadable when Windows runs it from a
+      // network share (`file://server/share/…`, spec 140 r4 D6).
+      installFileHostRequestGuard(session.defaultSession, app.getAppPath(), () => {
         console.warn('[Desktop] Blocked a renderer request to a file: URL with a host')
       })
       // Before any service initializes: an isolated run that cannot prove its
