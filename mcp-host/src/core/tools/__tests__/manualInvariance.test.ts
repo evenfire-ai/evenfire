@@ -58,8 +58,15 @@ const JSON_TRANSFORM_BEFORE = {
   },
 }
 
-/** sha256 of every other native definition, in registry order, before PR 1. */
-const OTHERS_BEFORE_SHA256 = '39ba39310f7c1c73f0fec493d88f5546dd72aa031620483dc382c6ffab3a76ea'
+/**
+ * sha256 of every other native definition, in registry order, before PR 1.
+ * It carries the file_write description that tells the model to write long
+ * content in parts with append, one call per response. Captured after
+ * checking that, with the previous file_write description, the same
+ * computation reproduced the previous hash; every other definition and the
+ * order are unchanged.
+ */
+const OTHERS_BEFORE_SHA256 = 'a5d46d2c2850dd993d96a14662b286d448dc58d4866cbde147ac959bb1b01f7e'
 
 function normalizedDefinitions(): Array<{ name: string; description: string }> {
   const node = JSON.stringify(process.execPath)
