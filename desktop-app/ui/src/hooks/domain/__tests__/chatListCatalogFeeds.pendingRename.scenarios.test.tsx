@@ -8,7 +8,9 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, waitFor } from '@testing-library/react'
+import { CATALOG_PAGE_LIMIT } from '@constants/sessionCatalog'
 import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
+import { openConversationTitle } from '@lib/conversationEntry'
 import { serverSessionMessages } from './__fixtures__/catalogFixtures'
 import { renderController } from './__fixtures__/controllerHarness'
 import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
@@ -16,6 +18,7 @@ import { type MockClerum, installMockClerum, uninstallMockClerum } from './__fix
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
 const A = 'agent-a'
+const B = 'agent-b'
 const T = Date.parse('2026-11-20T10:00:00.000Z')
 
 let clerum: MockClerum
@@ -85,5 +88,40 @@ describe('a pending rename on rows a feed adds (T-R1)', () => {
     await waitFor(async () =>
       expect((await clerum.readIndex(A)).chats.find(chat => chat.id === 'k')?.title).toBe('Pending')
     )
+  })
+
+  it('S-16-3d: a tail of the All sessions table that brings the renamed chat for the first time shows the new title there, in Latest and in the header', async () => {
+    // `all` gets a full page of b first; k of a lies beyond it.
+    clerum.catalogServer.setRows([
+      ...Array.from({ length: CATALOG_PAGE_LIMIT + 10 }, (_, i) =>
+        dbRow(B, `b-${String(i).padStart(3, '0')}`, T - i * 1000)
+      ),
+      dbRow(A, 'k', T - 3_600_000, { title: 'Old' }),
+    ])
+    const view = renderController({ selectedAgent: A, agentNames: [A, B] })
+    await waitFor(() => expect(listTitle(view, 'k')).toBe('Old'))
+    act(() => {
+      view.result.current.mountSessionsTableFeed(null)
+    })
+    await waitFor(() => expect(view.result.current.sessionsTableFeed?.loading).toBe(false))
+    // Liveness witness: neither the table nor Latest holds k before the tail.
+    expect(view.result.current.sessionsTableFeed?.key).toBe('all')
+    expect(latestTitle(view, 'k')).toBeUndefined()
+
+    await renamePending(view, 'k', 'Pending')
+    await waitFor(() => expect(listTitle(view, 'k')).toBe('Pending'))
+    const tails = () => clerum.catalogServer.calls.filter(call => call.query.cursor).length
+    act(() => {
+      view.result.current.sessionsTableFeed?.loadMore()
+    })
+    await waitFor(() => expect(tails()).toBe(1))
+    await waitFor(() => expect(latestTitle(view, 'k')).toBeDefined())
+    await settle()
+
+    const current = view.result.current
+    expect(titleOf(current.sessionsTableFeed?.rows ?? [], 'k')).toBe('Pending')
+    expect(latestTitle(view, 'k')).toBe('Pending')
+    // The union takes the row of `all`: the header names k from it.
+    expect(openConversationTitle(current.sessionUnion, A, 'k')).toBe('Pending')
   })
 })
