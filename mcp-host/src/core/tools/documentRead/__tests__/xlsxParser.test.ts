@@ -918,6 +918,10 @@ describe('XLSX allocation failures from a part stream', () => {
         .listeners('message')
         .find(listener => !listenersBefore.has(listener)) as (job: XlsxJob) => Promise<void>
       expect(handler).toBeDefined()
+      // Vitest's fork pool talks to this process over the same 'message' event.
+      // Left attached, the worker takes the next pool message for a job.
+      process.removeListener('message', handler)
+      expect(process.listeners('message')).not.toContain(handler)
       process.send = ((message: unknown) => {
         sends.push(message)
         return true

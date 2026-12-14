@@ -3,6 +3,12 @@ import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  type BindableMedium,
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -49,6 +55,45 @@ function target(name: string): ProviderTargetIdentity {
     communicationChannelNamespace: 'channels',
     communicationChannelName: name,
   }
+}
+
+/** A stub adapter; these tests read the RPC calls and the logs, not the replies. */
+function stubAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter {
+  return {
+    channelType,
+    connect: vi.fn(async () => undefined),
+    disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
+    fetchMessages: vi.fn(async () => []),
+    sendMessage: vi.fn(async () => 'sent-1'),
+    editMessage: vi.fn(async () => undefined),
+  }
+}
+
+/**
+ * A reader serving one CommunicationChannel of `medium` per entry of
+ * `adaptersByChannelName`, each bound to its own injected adapter by
+ * initializeAdapters, as the production adapter pass binds them.
+ */
+async function readerBoundTo(
+  rpc: NonNullable<ChannelReaderOptions['rpcClient']>,
+  medium: BindableMedium,
+  adaptersByChannelName: Record<string, ChannelAdapter>
+): Promise<ChannelReader> {
+  const channels = Object.keys(adaptersByChannelName).map(name => adapterTestChannel(medium, name))
+  const reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters: new Map(
+      channels.map(channel => [
+        channelAdapterKey(medium, channel),
+        adaptersByChannelName[channel.name]!,
+      ])
+    ),
+    channels,
+  })
+  await reader.initializeAdapters(channelCredentials(channels))
+  return reader
 }
 
 const SLACK_EVENT_ID = 'slack:T0FIXTURE:C0FIXTURE:client-msg-fixture-1'
@@ -108,20 +153,9 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    // X205: a Slack hand-off is accepted only when a deliverable adapter resolves.
-    const adapter: ChannelAdapter = {
-      channelType: 'slack',
-      connect: vi.fn(async () => undefined),
-      disconnect: vi.fn(async () => undefined),
-      canDeliver: () => true,
-      fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async () => 'sent'),
-      editMessage: vi.fn(async () => undefined),
-    }
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
+    const reader = await readerBoundTo(rpc, 'slack', {
+      'slack-a': stubAdapter('slack'),
+      'slack-b': stubAdapter('slack'),
     })
     awaitQueuedHandoffs(reader)
 
@@ -152,10 +186,9 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
+    const reader = await readerBoundTo(rpc, 'telegram', {
+      'telegram-a': stubAdapter('telegram'),
+      'telegram-b': stubAdapter('telegram'),
     })
     awaitQueuedHandoffs(reader)
 
@@ -195,11 +228,7 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
       }),
       editMessage: vi.fn(async () => undefined),
     }
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
+    const reader = await readerBoundTo(rpc, 'slack', { 'slack-a': adapter })
     awaitQueuedHandoffs(reader)
     // C0FIXTURE is a channel, not a 1:1 DM: a command that does not mention the
     // bot decides nothing and is answered with the mention notice.
@@ -220,26 +249,26 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the target-free key for a provider message without a target', async () => {
+  it('keys an email, which has no provider identity, by its message identity', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map(),
-    })
-    awaitQueuedHandoffs(reader)
-    const message = telegramGroupMessage('unused', '1001')
-    const { providerTarget: _omitted, ...identityWithoutTarget } = message.providerIdentity!
-    const untargeted: Message = { ...message, providerIdentity: identityWithoutTarget }
+    const reader = await readerBoundTo(rpc, 'email', { 'email-a': stubAdapter('email') })
+    const message: Message = {
+      channelType: 'email',
+      channelId: 'INBOX',
+      sender: 'sender-email-a@example.com',
+      content: 'hello host',
+      timestamp: new Date('2026-11-30T10:00:00.000Z'),
+      messageId: 'fixture-message-77@example.com',
+    }
 
-    await reader.handleMessages([untargeted, untargeted])
+    await reader.handleMessages([message, message])
 
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(duplicateWarnings(warn)).toEqual([
-      '[Main] Duplicate provider message ignored: provider:telegram:-1009000:77',
+      '[Main] Duplicate provider message ignored: message:email:INBOX:sender-email-a@example.com:fixture-message-77@example.com',
     ])
-    expect(providerEventLines(log)).toHaveLength(2)
+    expect(providerEventLines(log)).toEqual([])
   })
 })

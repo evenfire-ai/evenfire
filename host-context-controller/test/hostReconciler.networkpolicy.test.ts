@@ -114,6 +114,8 @@ function createReconciler(customApi?: { getNamespacedCustomObject: ReturnType<ty
     coreApi: asCoreApi(coreApi),
     networkingApi: asNetworkingApi(networkingApi),
     rbacApi: asRbacApi(rbacApi),
+    // A fully initialized CommunicationChannel watcher, as in hostReconciler.test.ts.
+    isCommunicationChannelCacheSynced: () => true,
     ...(customApi ? { customApi: customApi as unknown as k8s.CustomObjectsApi } : {}),
   })
 

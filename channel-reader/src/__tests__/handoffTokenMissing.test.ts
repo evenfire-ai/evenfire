@@ -14,6 +14,7 @@ import { config } from '../config'
 import type { ResolvedCredentials } from '../credentials'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import { initializeFromResolver } from '../testSupport/channelAdapterBinding'
 import type { CommunicationChannelCRD } from '../types'
 
 vi.hoisted(() => {
@@ -111,9 +112,9 @@ describe('X2 · handoff_token_missing', () => {
   it('(i) a Slack channel without the token logs one line', async () => {
     config.channelReaderHandoffToken = ''
     const connect = vi.spyOn(SlackAdapter.prototype, 'connect').mockResolvedValue(undefined)
-    await reader([slackChannel('slack-a')], {
-      slackBotToken: 'xoxb-fixture-token-missing',
-    }).initializeAdapters()
+    await initializeFromResolver(
+      reader([slackChannel('slack-a')], { slackBotToken: 'xoxb-fixture-token-missing' })
+    )
     expect(tokenMissingLines()).toEqual([
       { level: 'error', msg: 'handoff_token_missing', slackChannels: 1, teamsChannels: 0 },
     ])
@@ -124,7 +125,7 @@ describe('X2 · handoff_token_missing', () => {
 
   it('(ii) a Teams channel without the token logs one line', async () => {
     config.channelReaderHandoffToken = ''
-    await reader([teamsChannel('teams-a')]).initializeAdapters()
+    await initializeFromResolver(reader([teamsChannel('teams-a')]))
     expect(tokenMissingLines()).toEqual([
       { level: 'error', msg: 'handoff_token_missing', slackChannels: 0, teamsChannels: 1 },
     ])
@@ -133,7 +134,7 @@ describe('X2 · handoff_token_missing', () => {
 
   it('(iii) a Telegram-only pod without the token logs nothing', async () => {
     config.channelReaderHandoffToken = ''
-    await reader([telegramChannel('telegram-a')]).initializeAdapters()
+    await initializeFromResolver(reader([telegramChannel('telegram-a')]))
     expect(tokenMissingLines()).toEqual([])
     // Liveness witness: the same call read the Telegram channel.
     expect(logged('[Main] needsTelegram: true')).toBe(1)
@@ -142,21 +143,21 @@ describe('X2 · handoff_token_missing', () => {
 
   it('(iv) a Slack channel with the token logs nothing', async () => {
     config.channelReaderHandoffToken = 'handoff-fixture-token'
-    await reader([slackChannel('slack-b')]).initializeAdapters()
+    await initializeFromResolver(reader([slackChannel('slack-b')]))
     expect(tokenMissingLines()).toEqual([])
     expect(logged('[Main] needsSlack: true')).toBe(1)
   })
 
   it('(v) a Slack channel added to a Telegram-only pod is reported on the next run', async () => {
     config.channelReaderHandoffToken = ''
-    const channels = [telegramChannel('telegram-b')]
-    const channelReader = reader(channels)
-    await channelReader.initializeAdapters()
+    const channelReader = reader([telegramChannel('telegram-b')])
+    await initializeFromResolver(channelReader)
     expect(tokenMissingLines()).toEqual([])
     expect(logged('[Main] needsTelegram: true')).toBe(1)
-    // The reader holds the array it was given, as it holds the watcher's list on restart.
-    channels.push(slackChannel('slack-c'))
-    await channelReader.initializeAdapters()
+    // A restart replaces the reader's channel set before it initializes the adapters.
+    const internals = channelReader as unknown as { channels: CommunicationChannelCRD[] }
+    internals.channels = [...internals.channels, slackChannel('slack-c')]
+    await initializeFromResolver(channelReader)
     expect(tokenMissingLines()).toEqual([
       { level: 'error', msg: 'handoff_token_missing', slackChannels: 1, teamsChannels: 0 },
     ])
@@ -165,7 +166,7 @@ describe('X2 · handoff_token_missing', () => {
 
   it('(vi) the line comes before the early return when no adapter connects', async () => {
     config.channelReaderHandoffToken = ''
-    await reader([slackChannel('slack-d')]).initializeAdapters()
+    await initializeFromResolver(reader([slackChannel('slack-d')]))
     expect(tokenMissingLines()).toEqual([
       { level: 'error', msg: 'handoff_token_missing', slackChannels: 1, teamsChannels: 0 },
     ])

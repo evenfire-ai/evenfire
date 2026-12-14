@@ -6,7 +6,18 @@ import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { type MessageResponse, RPCClient } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
-import type { ChannelAdapter, Message, ProviderTargetIdentity } from '../types'
+import {
+  type BindableMedium,
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type {
+  ChannelAdapter,
+  CommunicationChannelCRD,
+  Message,
+  ProviderTargetIdentity,
+} from '../types'
 
 vi.hoisted(() => {
   process.env.CLERUM_HOST_REF = process.env.CLERUM_HOST_REF ?? 'test-host'
@@ -93,13 +104,34 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']) {
   return { adapter, sent }
 }
 
-function slackReader(rpc = rpcClient()) {
-  const { adapter, sent } = fakeAdapter('slack')
+/** The Slack CommunicationChannel SLACK_TARGET names, in the hand-offs' workspace. */
+const SLACK_CHANNEL = adapterTestChannel('slack', 'slack-a', {
+  spec: { slackSettings: { workspaceId: 'T0FIXTURE' } },
+})
+
+/**
+ * A reader with `channel` in its channels and `adapter` bound to it the way
+ * the production adapter pass binds it.
+ */
+async function boundReader(
+  rpc: NonNullable<ChannelReaderOptions['rpcClient']>,
+  medium: BindableMedium,
+  channel: CommunicationChannelCRD,
+  adapter: ChannelAdapter
+): Promise<ChannelReader> {
   const reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map([['slack', adapter]]),
+    adapters: new Map([[channelAdapterKey(medium, channel), adapter]]),
+    channels: [channel],
   })
+  await reader.initializeAdapters(channelCredentials([channel]))
+  return reader
+}
+
+async function slackReader(rpc = rpcClient(), channel = SLACK_CHANNEL) {
+  const { adapter, sent } = fakeAdapter('slack')
+  const reader = await boundReader(rpc, 'slack', channel, adapter)
   awaitQueuedHandoffs(reader)
   return { reader, rpc, sent }
 }
@@ -173,7 +205,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   it('a bare command gets the notice and no approval call', async () => {
     let casesRun = 0
     for (const [index, { content, decision }] of toolCommands.entries()) {
-      const { reader, rpc, sent } = slackReader()
+      const { reader, rpc, sent } = await slackReader()
       await primePendingToolApproval(reader, rpc, `prime-${index}`)
 
       await reader.handleSlackHandoff(slackHandoff(`bare-${index}`, content, false))
@@ -208,7 +240,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
     ] as const
     let casesRun = 0
     for (const [index, { content, decision }] of workflowCommands.entries()) {
-      const { reader, rpc, sent } = slackReader()
+      const { reader, rpc, sent } = await slackReader()
 
       await reader.handleSlackHandoff(slackHandoff(`bare-wf-${index}`, content, false))
 
@@ -235,7 +267,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   })
 
   it('a button hand-off acts whatever the field says', async () => {
-    const { reader, rpc, sent } = slackReader()
+    const { reader, rpc, sent } = await slackReader()
 
     await primePendingToolApproval(reader, rpc, 'prime-false')
     const approveFalse = buttonValues(sent.at(-1)?.options).find(value =>
@@ -268,7 +300,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
       authorized: false,
       reason: 'unresolved' as const,
     }))
-    const { reader, sent } = slackReader(rpc)
+    const { reader, sent } = await slackReader(rpc)
 
     await reader.handleSlackHandoff(slackHandoff('unauthorized', '/approve', false))
 
@@ -291,11 +323,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
     const { adapter, sent } = fakeAdapter('slack')
     const sendEphemeral = vi.fn(async () => undefined)
     adapter.sendEphemeral = sendEphemeral
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-    })
+    const reader = await boundReader(rpc, 'slack', SLACK_CHANNEL, adapter)
     awaitQueuedHandoffs(reader)
 
     await reader.handleSlackHandoff(slackHandoff('unresolved', '/approve', false))
@@ -312,7 +340,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   })
 
   it('a hand-off without the field counts as unmentioned', async () => {
-    const { reader, rpc, sent } = slackReader()
+    const { reader, rpc, sent } = await slackReader()
     await primePendingToolApproval(reader, rpc, 'prime-old-reader')
     // A reader that predates the field posts the body without it.
     const { mentionedTargetBot: _omitted, ...oldReaderBody } = slackHandoff(
@@ -329,7 +357,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
   })
 
   it('the mention field stays off the provider identity', async () => {
-    const { reader, rpc, sent } = slackReader()
+    const { reader, rpc, sent } = await slackReader()
 
     await reader.handleSlackHandoff(slackHandoff('chat', 'hello bot', true))
 
@@ -369,7 +397,7 @@ describe('Slack text approval commands need a mention of the receiving bot', () 
     const commands = ['\\approve@other_bot', '\\approve@other_bot always', '\\deny@other_bot']
     let casesRun = 0
     for (const [index, content] of commands.entries()) {
-      const { reader, rpc, sent } = slackReader()
+      const { reader, rpc, sent } = await slackReader()
       await primePendingToolApproval(reader, rpc, `ch-other-prime-${index}`)
 
       await reader.handleSlackHandoff(slackHandoff(`ch-other-${index}`, content, true))
@@ -409,7 +437,7 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
   it('a bare command in a 1:1 DM decides without a mention', async () => {
     let casesRun = 0
     for (const [index, { content, decision }] of toolCommands.entries()) {
-      const { reader, rpc, sent } = slackReader()
+      const { reader, rpc, sent } = await slackReader()
       await primePendingToolApproval(reader, rpc, `dm-prime-${index}`, DM_CHANNEL)
 
       await reader.handleSlackHandoff(slackHandoff(`dm-bare-${index}`, content, false, DM_CHANNEL))
@@ -437,7 +465,7 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
     ] as const
     let casesRun = 0
     for (const [index, { content, decision }] of workflowCommands.entries()) {
-      const { reader, rpc, sent } = slackReader()
+      const { reader, rpc, sent } = await slackReader()
 
       await reader.handleSlackHandoff(
         slackHandoff(`dm-bare-wf-${index}`, content, false, DM_CHANNEL)
@@ -459,7 +487,7 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
   })
 
   it('a group DM still needs the mention', async () => {
-    const { reader, rpc, sent } = slackReader()
+    const { reader, rpc, sent } = await slackReader()
     await primePendingToolApproval(reader, rpc, 'group-dm-prime', GROUP_DM_CHANNEL)
 
     await reader.handleSlackHandoff(
@@ -481,7 +509,7 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
   })
 
   it("an old reader's DM hand-off without the field decides", async () => {
-    const { reader, rpc, sent } = slackReader()
+    const { reader, rpc, sent } = await slackReader()
     await primePendingToolApproval(reader, rpc, 'dm-prime-old-reader', DM_CHANNEL)
     // A reader that predates the field posts the body without it.
     const { mentionedTargetBot: _omitted, ...oldReaderBody } = slackHandoff(
@@ -503,7 +531,7 @@ describe('Slack text approval commands in a 1:1 DM need no mention', () => {
     const commands = ['\\approve@other_bot', '\\approve@other_bot always', '\\deny@other_bot']
     let casesRun = 0
     for (const [index, content] of commands.entries()) {
-      const { reader, rpc, sent } = slackReader()
+      const { reader, rpc, sent } = await slackReader()
       await primePendingToolApproval(reader, rpc, `dm-other-prime-${index}`, DM_CHANNEL)
 
       await reader.handleSlackHandoff(slackHandoff(`dm-other-${index}`, content, false, DM_CHANNEL))
@@ -622,11 +650,13 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
     for (const { channelType, deliver } of cases) {
       const rpc = rpcClient()
       const { adapter, sent } = fakeAdapter(channelType)
-      const reader = new ChannelReader({
-        rpcClient: rpc,
-        notificationDeliveryClient: null,
-        adapters: new Map([[channelType, adapter]]),
-      })
+      // The channel the delivered message names: telegram-a or teams-a.
+      const reader = await boundReader(
+        rpc,
+        channelType,
+        adapterTestChannel(channelType, `${channelType}-a`),
+        adapter
+      )
       awaitQueuedHandoffs(reader)
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
       await deliver(reader, 101, 'run the tool')
@@ -648,11 +678,12 @@ describe('Teams and Telegram text approval commands outside the group gate', () 
     for (const command of commands) {
       const rpc = rpcClient()
       const { adapter, sent } = fakeAdapter('teams')
-      const reader = new ChannelReader({
-        rpcClient: rpc,
-        notificationDeliveryClient: null,
-        adapters: new Map([['teams', adapter]]),
-      })
+      const reader = await boundReader(
+        rpc,
+        'teams',
+        adapterTestChannel('teams', 'teams-a'),
+        adapter
+      )
       awaitQueuedHandoffs(reader)
       // Distinct activity ids: the dedupe key embeds the provider event id.
       vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
@@ -691,7 +722,15 @@ describe('the hand-off body the approval reader produces', () => {
       readFileSync(READER_SLACK_MESSAGE_HANDOFF_BODY, 'utf8')
     ) as SlackMessageHandoff
     expect(body.mentionedTargetBot).toBe(true)
-    const { reader, rpc, sent } = slackReader()
+    // The channel the reader's body names.
+    const { reader, rpc, sent } = await slackReader(
+      rpcClient(),
+      adapterTestChannel('slack', body.providerTarget.communicationChannelName, {
+        namespace: body.providerTarget.communicationChannelNamespace,
+        hostRef: body.providerTarget.hostRef,
+        spec: { slackSettings: { workspaceId: body.providerWorkspaceId } },
+      })
+    )
     vi.mocked(rpc.sendMessage).mockResolvedValueOnce(waitingApproval)
     await expect(
       reader.handleSlackHandoff({

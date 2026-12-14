@@ -1,13 +1,13 @@
-import { Router } from 'express'
+import { type Response, Router } from 'express'
 import { config } from '../../config.js'
 import { asyncHandler } from '../../http/asyncHandler.js'
 import { enforceNamespace } from '../../http/namespaceAudit.js'
 import type { K8sGateway } from '../../k8s.js'
 import { secretKeyNames } from '../../services/secretKeyNames.js'
-
-function ccCredentialsSecretName(ccName: string): string {
-  return `cc-${ccName}-credentials`
-}
+import {
+  ccCredentialsSecretName,
+  communicationChannelCredentialsSecretRefError,
+} from './communicationChannelSpecHelpers.js'
 
 const ALLOWED_CREDENTIAL_KEYS = new Set([
   'telegram-bot-token',
@@ -45,6 +45,11 @@ export function validateCommunicationChannelCredentials(
   return { ok: true, values: cleaned }
 }
 
+/** The request is valid; the ref stored on the channel blocks it. */
+function sendForeignSecretRefError(res: Response, error: string): void {
+  res.status(409).json({ code: 'communication_channel_credentials_secret_ref_foreign', error })
+}
+
 export function registerCommunicationChannelCredentialsRoutes(
   router: Router,
   gateway: K8sGateway
@@ -71,10 +76,11 @@ export function registerCommunicationChannelCredentialsRoutes(
       const cc = (await gateway.getResource('communicationchannels', name, ns)) as {
         spec?: { credentialsSecretRef?: { name?: string } }
       }
-      // Same resolution as the PUT: an operator-supplied ref wins, otherwise the
-      // conventional name the PUT would create. Reading the ref matters — a
-      // channel pointing at a custom Secret would otherwise report the keys of a
-      // `cc-<name>-credentials` that does not exist, reintroducing the lie.
+      // The stored ref wins, whatever Secret it names, otherwise the conventional
+      // name the PUT would create. Reading the ref matters — a channel pointing at
+      // another Secret would otherwise report the keys of a `cc-<name>-credentials`
+      // that may not exist, reintroducing the lie. The PUT and the key DELETE act
+      // only on the channel's own Secret and refuse a ref that names another one.
       const secretName = cc.spec?.credentialsSecretRef?.name || ccCredentialsSecretName(name)
 
       const keys = await secretKeyNames(gateway, secretName, ns)
@@ -102,8 +108,14 @@ export function registerCommunicationChannelCredentialsRoutes(
           credentialsSecretRef?: { name?: string }
         }
       }
-      const existingSecretName = cc.spec?.credentialsSecretRef?.name
+      const storedSpec = cc.spec
+      const existingSecretName = storedSpec?.credentialsSecretRef?.name
       if (existingSecretName) {
+        const secretRefError = communicationChannelCredentialsSecretRefError(name, storedSpec)
+        if (secretRefError) {
+          sendForeignSecretRefError(res, secretRefError)
+          return
+        }
         await gateway.mergeSecret({
           name: existingSecretName,
           namespace: ns,
@@ -162,12 +174,21 @@ export function registerCommunicationChannelCredentialsRoutes(
         res.status(400).json({ error: 'unsupported_credential_key' })
         return
       }
-      const cc = (await gateway.getResource('communicationchannels', name, ns)) as {
+      const { spec: storedSpec } = (await gateway.getResource(
+        'communicationchannels',
+        name,
+        ns
+      )) as {
         spec?: { credentialsSecretRef?: { name?: string } }
       }
-      const secretName = cc.spec?.credentialsSecretRef?.name
+      const secretName = storedSpec?.credentialsSecretRef?.name
       if (!secretName) {
         res.status(404).json({ error: 'credentials_secret_not_found' })
+        return
+      }
+      const secretRefError = communicationChannelCredentialsSecretRefError(name, storedSpec)
+      if (secretRefError) {
+        sendForeignSecretRefError(res, secretRefError)
         return
       }
       await gateway.removeSecretKey({
