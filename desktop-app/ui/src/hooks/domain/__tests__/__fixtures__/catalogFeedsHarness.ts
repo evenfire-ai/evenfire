@@ -36,6 +36,8 @@ export interface FeedsHarnessOptions {
   readGate?: (agent: string) => Promise<void>
   /** Main's answer to a mark; the real store writes it unless it rejects first. */
   markFails?: () => boolean
+  /** The dependency throws before returning a promise (a broken bridge). */
+  markThrowsAtOnce?: boolean
   /** The controller's pending renames, as the merge asks for them. */
   renameState?: CatalogFeedsDeps['renameState']
   renameTitle?: CatalogFeedsDeps['renameTitle']
@@ -111,6 +113,7 @@ export async function createFeedsHarness(options: FeedsHarnessOptions) {
     listCatalogSessions: listCatalogSessionsPage,
     markServerAcknowledged: (scope, batch) => {
       marks.push({ scope, marks: batch })
+      if (options.markThrowsAtOnce) throw new Error('bridge is broken')
       if (options.markFails?.()) return Promise.reject(new Error('IPC failed'))
       return track(store.markServerAcknowledged(scope, batch))
     },

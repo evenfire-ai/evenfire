@@ -317,3 +317,24 @@ describe('rows inserted from the index count the marks of the scope', () => {
     expect(h.visibleKeys('agent:a')).not.toContain('a:k')
   })
 })
+
+describe('a page is applied whole, whatever the mark dependency does', () => {
+  it('a dependency that throws at once leaves the head published and its chain open', async () => {
+    h = await createFeedsHarness({
+      agents: ['a'],
+      local: answeredAtOnce(['k']),
+      markThrowsAtOnce: true,
+    })
+    h.server.setRows([dbRow('a', 'k', T0), ...sessionsOf('a', 60, T0 - 60_000)])
+    await h.start(['all'])
+
+    // Liveness witness: the engine did call the dependency.
+    expect(markedKeys()).toEqual(['a:k'])
+    expect(h.publications.map(p => `${p.key}:${p.kind}`)).toEqual(['all:head'])
+    expect(h.feeds.catalogFeed('all')).toMatchObject({ headState: 'loaded', hasMore: true })
+    h.feeds.loadMore('all')
+    await h.settle()
+    expect(h.requests()).toEqual(['head', 'tail'])
+    expect(h.visibleKeys('all')).toContain('a:a-055')
+  })
+})
