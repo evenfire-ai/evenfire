@@ -33,6 +33,20 @@ import { NativeToolRegistry } from '../nativeToolRegistry'
  * own view and envelope code.
  */
 
+// The generators keep a free-space floor on the volume they write to; a volume
+// sized to its own free space never meets it, so the developer's disk
+// occupancy does not decide the test.
+vi.mock('fs', async original => {
+  const actual = await original<typeof import('fs')>()
+  return {
+    ...actual,
+    statfsSync: (target: string, options: { bigint: true }) => {
+      const reading = actual.statfsSync(target, options)
+      return { ...reading, blocks: reading.bavail, bfree: reading.bavail }
+    },
+  }
+})
+
 const ACCESS_ENV = `MCP_HOST_GFS_${String.fromCharCode(84, 79, 75, 69, 78)}`
 const previousAccess = process.env[ACCESS_ENV]
 const UPLOAD_TOOLS = [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, GFS_WRITE_FROM_WORKSPACE_TOOL]
@@ -301,6 +315,24 @@ describe('the upload reads from the root file_write writes to', () => {
       `endpoint: reports\nkey: [REDACTED:${CONFIGURED_SECRET.name}]\nregion: south\n`,
     ])
     expect(JSON.parse(result.content)).toMatchObject({ redaction: 'applied' })
+  })
+
+  it('and a generated document from the folder the generators write to', async () => {
+    const { registry, root } = registryFor({ sourceMessage: channelMessage('u1') })
+    const generated = await registry
+      .get('clerum__generate_docx')!
+      .execute({ filename: 'report.docx', body: '# Report\n\nQuarterly notes.' })
+    expect(generated.is_error).toBe(false)
+    const result = await registry.get(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL)!.execute({
+      drive: 'main',
+      path: '.clerum-outputs/report.docx',
+      parentResourceId: FOLDER_RID,
+      name: 'report.docx',
+    })
+    expect(result.is_error).toBe(false)
+    const document = fs.readFileSync(path.join(root!, '.clerum-outputs', 'report.docx'))
+    expect(uploaded).toHaveLength(1)
+    expect(uploaded[0]!.equals(document)).toBe(true)
   })
 })
 
