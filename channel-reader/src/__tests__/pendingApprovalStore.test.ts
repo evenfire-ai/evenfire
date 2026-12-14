@@ -13,7 +13,9 @@ import {
 } from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
+  CommunicationChannelCRD,
   Message,
+  ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
 } from '../types'
@@ -458,7 +460,10 @@ type ReaderInternals = {
  * boundaries; replies are recorded through a call-through wrapper of
  * sendReply.
  */
-async function harness(options: { telegramUnderMediumKey?: boolean } = {}) {
+async function harness(
+  options: { telegramUnderMediumKey?: boolean; extraChannels?: CommunicationChannelCRD[] } = {}
+) {
+  const extraChannels = options.extraChannels ?? []
   const rpc = rpcClient()
   const adapters = {
     telegram: fakeAdapter('telegram'),
@@ -478,19 +483,31 @@ async function harness(options: { telegramUnderMediumKey?: boolean } = {}) {
       // Email messages carry no provider target: they get the adapter stored
       // under the medium key.
       ['email', adapters.email],
-      // A message without a provider target gets the adapter stored under its
-      // medium key; only the hand-built messages of the session vectors lack one.
+      // Each extra channel has its own token, and its replies go to the fake
+      // adapter of its medium.
+      ...extraChannels.map((channel): [string, ChannelAdapter] => {
+        const medium = channel.spec.slackSettings ? 'slack' : 'telegram'
+        return [channelAdapterKey(medium, channel), adapters[medium]]
+      }),
+      // A message whose provider target is absent or names no channel gets the
+      // adapter stored under its medium key; only hand-built messages are so.
       ...(options.telegramUnderMediumKey
         ? [['telegram', adapters.telegram] as [string, ChannelAdapter]]
         : []),
     ]),
-    channels: [TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL, SLACK_A_CHANNEL, TEAMS_A_CHANNEL],
+    channels: [
+      TELEGRAM_A_CHANNEL,
+      TELEGRAM_B_CHANNEL,
+      SLACK_A_CHANNEL,
+      TEAMS_A_CHANNEL,
+      ...extraChannels,
+    ],
   })
   // Bind the channels to the injected adapters, as the production adapter pass does.
   await reader.initializeAdapters(
     new Map([
       ...channelCredentials([TELEGRAM_A_CHANNEL, TELEGRAM_B_CHANNEL], { sharedToken: true }),
-      ...channelCredentials([SLACK_A_CHANNEL, TEAMS_A_CHANNEL]),
+      ...channelCredentials([SLACK_A_CHANNEL, TEAMS_A_CHANNEL, ...extraChannels]),
     ])
   )
   awaitQueuedHandoffs(reader)
@@ -768,13 +785,8 @@ const SESSION_CASES: SessionCase[] = [
     { first: BOT_A, second: BOT_A },
     '/approve@bot_a'
   ),
-  telegramSessionCase(
-    'two bots in one Telegram group, no thread',
-    BASIC_GROUP,
-    {},
-    { first: BOT_A, second: BOT_B },
-    '/approve@bot_b'
-  ),
+  // Two bots in one Telegram group are two CommunicationChannels and so two
+  // mcp-host sessions; the storePendingApproval describe below pins that B's prompt keeps A's entry.
   {
     name: 'Slack thread',
     trigger: (h, n) =>
@@ -1872,12 +1884,17 @@ describe('S19: a typed command in a group slot that holds the prompts of two ses
 
 // ── The mcp-host session grouping, against the shared vectors ────────────────
 
-/** The four Message fields channel-reader sends to mcp-host for one message. */
+/**
+ * The Message fields that place one message in an mcp-host session: sender,
+ * channel type, channel id, thread id and, for slack, teams and telegram, the
+ * receiving CommunicationChannel's providerTarget.
+ */
 type SessionFields = {
   sender: string
   channelType: Message['channelType']
   channelId: string
   threadId?: string
+  providerTarget?: ProviderTargetIdentity
 }
 
 type SessionKeyVectors = {
@@ -1901,10 +1918,27 @@ const SESSION_KEY_VECTORS = JSON.parse(
 /**
  * A message built by hand from the vector's fields. The thread id is set
  * exactly as the vector gives it (an omitted key stays absent), which no
- * adapter does for an empty string; that row is contract-only.
+ * adapter does for an empty string; that row is contract-only. A vector's
+ * providerTarget is carried where the adapters put it, in providerIdentity.
  */
 function vectorMessage(fields: SessionFields, content: string, messageId: string): Message {
+  const target = fields.providerTarget
+  let providerIdentity: Message['providerIdentity']
+  if (target) {
+    const medium = fields.channelType
+    if (medium !== 'slack' && medium !== 'teams' && medium !== 'telegram') {
+      throw new Error(`a vector with a providerTarget has channel type ${medium}`)
+    }
+    providerIdentity = {
+      medium,
+      providerUserId: fields.sender,
+      providerChannelId: fields.channelId,
+      providerEventId: messageId,
+      providerTarget: target,
+    }
+  }
   return {
+    ...(providerIdentity ? { providerIdentity } : {}),
     channelType: fields.channelType,
     channelId: fields.channelId,
     sender: fields.sender,
@@ -1914,6 +1948,20 @@ function vectorMessage(fields: SessionFields, content: string, messageId: string
     ...('threadId' in fields ? { threadId: fields.threadId } : {}),
     rawData: {},
   }
+}
+
+/** The CommunicationChannels the two messages of a vector pair name, each once. */
+function vectorChannels(pair: SessionKeyVectors['pairs'][number]): CommunicationChannelCRD[] {
+  const channels = new Map<string, CommunicationChannelCRD>()
+  for (const fields of [pair.a, pair.b]) {
+    const name = fields.providerTarget?.communicationChannelName
+    if (!name) continue
+    if (fields.channelType !== 'slack' && fields.channelType !== 'telegram') {
+      throw new Error(`no fake channel for a vector of type ${fields.channelType}`)
+    }
+    channels.set(name, adapterTestChannel(fields.channelType, name))
+  }
+  return [...channels.values()]
 }
 
 describe('a new prompt retires the entries of its mcp-host session, as the shared vectors group them', () => {
@@ -1926,7 +1974,10 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
   it.each(SESSION_KEY_VECTORS.pairs.map(pair => [pair.label, pair] as const))(
     '%s: the first button is refused as not found exactly when the two share a session',
     async (_label, pair) => {
-      const h = await harness({ telegramUnderMediumKey: true })
+      const h = await harness({
+        telegramUnderMediumKey: true,
+        extraChannels: vectorChannels(pair),
+      })
       const promptA = await triggerWaiting(
         h,
         () => h.reader.handleMessages([vectorMessage(pair.a, 'run tool 1', 'vector-trigger-a')]),
@@ -1964,6 +2015,144 @@ describe('a new prompt retires the entries of its mcp-host session, as the share
               ['approve', 'approval-2'],
             ]
       )
+    }
+  )
+})
+
+// ── One mcp-host session per CommunicationChannel ──────────
+
+/** A Telegram trigger through `bot` whose providerTarget name is replaced by `name`. */
+async function triggerTelegramWithTargetName(
+  h: Harness,
+  bot: TelegramBot,
+  message: TelegramUpdateMessage,
+  name: string,
+  taskId: string,
+  requestId: string
+): Promise<Prompt> {
+  const built = buildThrough(bot, message)
+  const identity = built?.providerIdentity
+  if (!built || !identity?.providerTarget) throw new Error('the producer set no target')
+  const msg: Message = {
+    ...built,
+    providerIdentity: {
+      ...identity,
+      providerTarget: { ...identity.providerTarget, communicationChannelName: name },
+    },
+  }
+  return triggerWaiting(h, () => h.reader.handleMessages([msg]), taskId, requestId, msg.sender)
+}
+
+describe('storePendingApproval retires only the entries of the same CommunicationChannel', () => {
+  it("bot B's prompt keeps bot A's entry; A's second prompt retires only A's first", async () => {
+    const h = await harness()
+    const triggerA1 = update(BASIC_GROUP, 'run tool 1')
+    const promptA1 = await triggerTelegram(h, BOT_A, triggerA1, 'task-a1', 'approval-a1')
+    expect(storedEntries(h)).toBe(1)
+
+    const triggerB1 = update(BASIC_GROUP, 'run tool 2')
+    const promptB1 = await triggerTelegram(h, BOT_B, triggerB1, 'task-b1', 'approval-b1')
+    // Same sender, chat and thread, another CommunicationChannel: A's entry stays.
+    expect(storedEntries(h)).toBe(2)
+
+    const triggerA2 = update(BASIC_GROUP, 'run tool 3')
+    const promptA2 = await triggerTelegram(h, BOT_A, triggerA2, 'task-a2', 'approval-a2')
+    expect(storedEntries(h)).toBe(2)
+
+    // A's first entry is gone: its button reaches the handler and gets the miss reply.
+    const pressA1 = await telegramPress(h, BOT_A, triggerA1, approveButton(promptA1))
+    expect(pressA1.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+    expect(decisions(h)).toEqual([])
+
+    // B's entry was kept, and A's second is present.
+    await telegramPress(h, BOT_B, triggerB1, approveButton(promptB1))
+    expect(decisions(h)).toEqual([['approve', 'approval-b1']])
+    await telegramPress(h, BOT_A, triggerA2, approveButton(promptA2))
+    expect(decisions(h)).toEqual([
+      ['approve', 'approval-b1'],
+      ['approve', 'approval-a2'],
+    ])
+  })
+
+  it.each([
+    ['one CommunicationChannel twice', 'telegram-a', 'telegram-a', true],
+    ['two CommunicationChannels', 'telegram-a', 'telegram-b', false],
+    ['two targets with a blank name (no CommunicationChannel part)', ' ', '', true],
+  ] as const)(
+    '%s: the second prompt retires the first exactly when both share a session',
+    async (_label, firstName, secondName, sameSession) => {
+      const h = await harness({
+        telegramUnderMediumKey: true,
+        extraChannels: [adapterTestChannel('telegram', ' ')],
+      })
+      const trigger1 = update(BASIC_GROUP, 'run tool 1')
+      const prompt1 = await triggerTelegramWithTargetName(
+        h,
+        BOT_A,
+        trigger1,
+        firstName,
+        'task-1',
+        'approval-1'
+      )
+      await triggerTelegramWithTargetName(
+        h,
+        BOT_A,
+        update(BASIC_GROUP, 'run tool 2'),
+        secondName,
+        'task-2',
+        'approval-2'
+      )
+      expect(storedEntries(h)).toBe(sameSession ? 1 : 2)
+
+      const press = await telegramPress(h, BOT_A, trigger1, approveButton(prompt1))
+      if (sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(press.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
+    }
+  )
+
+  it.each([
+    ['one Slack CommunicationChannel twice', 'slack-a', true],
+    ['two Slack CommunicationChannels', 'slack-b', false],
+  ] as const)(
+    '%s in one thread: the second prompt retires the first exactly when both share a session',
+    async (_label, secondName, sameSession) => {
+      const h = await harness({ extraChannels: [adapterTestChannel('slack', 'slack-b')] })
+      const prompt1 = await triggerWaiting(
+        h,
+        () => h.reader.handleSlackHandoff(slackThreadHandoff('trigger-1', 'run tool 1', true)),
+        'task-1',
+        'approval-1',
+        'U0FIXTUREUSER'
+      )
+      const second = slackThreadHandoff('trigger-2', 'run tool 2', true)
+      await triggerWaiting(
+        h,
+        () =>
+          h.reader.handleSlackHandoff({
+            ...second,
+            providerTarget: { ...second.providerTarget, communicationChannelName: secondName },
+          }),
+        'task-2',
+        'approval-2',
+        'U0FIXTUREUSER'
+      )
+      expect(storedEntries(h)).toBe(sameSession ? 1 : 2)
+
+      const press = await deliverAndCollect(h, () =>
+        h.reader.handleSlackHandoff(slackThreadHandoff('press-1', approveButton(prompt1), false))
+      )
+      if (sameSession) {
+        // Liveness witness: the press reached the handler, which answered it.
+        expect(press.map(reply => reply.content)).toEqual([NO_PENDING_REPLY])
+        expect(decisions(h)).toEqual([])
+      } else {
+        expect(decisions(h)).toEqual([['approve', 'approval-1']])
+      }
     }
   )
 })
