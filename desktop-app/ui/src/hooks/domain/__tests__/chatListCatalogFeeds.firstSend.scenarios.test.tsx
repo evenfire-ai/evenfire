@@ -241,8 +241,12 @@ describe('a chat the server took a turn of (S-F1)', () => {
   })
 })
 
+/** The identity the controller harness signs in with, as main's store is bound to it. */
+const HOOK_SCOPE = { environmentKey: 'env-test', userId: 'unknown-user', teamId: 'team-1' }
+
 describe('a chat answered at once, without a task, that the catalog listed (A3-214)', () => {
   it('S-16-2i: hidden on another device after a restart, it leaves the lists', async () => {
+    clerum.bindAuthority(HOOK_SCOPE)
     const first = await mounted()
     const k = await newChatFirstSend(first, 'answered')
     // Liveness witness: no stored message says the server took k.
@@ -251,6 +255,8 @@ describe('a chat answered at once, without a task, that the catalog listed (A3-2
     await headsAfter(MIN)
     expect(latestIds(first)).toContain(k)
     await waitFor(async () => expect((await indexEntry(k))?.serverAcknowledged).toBe(true))
+    // The mark carries the identity the controller works under.
+    expect(clerum.chat.markServerAcknowledged.mock.calls[0]?.[0]).toEqual(HOOK_SCOPE)
     first.unmount()
     const headsBeforeRestart = headsOf(undefined)
 
@@ -265,6 +271,7 @@ describe('a chat answered at once, without a task, that the catalog listed (A3-2
   })
 
   it('S-16-2i (facade): without the mark on disk, reading the index again does not bring it back as a draft', async () => {
+    clerum.bindAuthority(HOOK_SCOPE)
     // Main could not write the mark (it does not reject a failed write).
     clerum.chat.markServerAcknowledged.mockResolvedValue(undefined)
     const view = await mounted()
