@@ -24,6 +24,8 @@
  *   and the store, to read the FSM at rest.
  *
  * Invariants of this phase (spec 38 `05`, A4, reparto r16g):
+ * - T-R1 at rest: a rename the host holds (`RenamePending`) shows on every row
+ *   of its chat in either list, also rows a feed added after the rename;
  * - L1 after `FinalHead`, which includes L-F1: a chat created here whose first
  *   send failed or was withdrawn stays listed past the grace (the model knows
  *   which chats the server took from its own commands, not from the index);
@@ -309,16 +311,21 @@ type Real = {
   /** Unsent local chats this engine announced (E10). */
   known: Set<string>
   /**
-   * Chats created here that the server never took a turn of, by the model's own
-   * commands: a new chat joins, an accepted first send leaves, a failed or
-   * withdrawn one stays. Not read from the field under test.
-   */
-  unacknowledged: Set<string>
-  /**
-   * Accepted first sends: the disk marks them at once, a live row only from
-   * the next index read or a page that lists them (A4 Fuera). Either way.
+   * Chats whose first send the host accepted (`SendFirst`). Every chat created
+   * here comes from a model command, so the chats the server never took are the
+   * ones created here minus these: never read from the field under test. The
+   * disk marks an accepted chat at once, a live row only from the next index
+   * read or a page that lists it (A4 Fuera), so its row is accepted either way.
    */
   acceptedHere: Set<string>
+  /** Renames whose PATCH the host never answers (E12 pending): key → title. */
+  pendingTitles: Map<string, string>
+  /** Titles whose PATCH the fake host holds. */
+  retainedTitles: Set<string>
+  /** Hydrations of each chat counted at the last rest. */
+  loadsSeen: Map<string, number>
+  /** The rest (command number) at which a hydration of the chat was last seen landed. */
+  hydratedAtRest: Map<string, number>
   nextId: number
   // Faults for the next request of a kind.
   failNextHead: boolean
@@ -753,7 +760,7 @@ async function syncLocalIndex(real: Real) {
         agent,
         chatId: chat.id,
         at: Date.parse(chat.updatedAt),
-        unsent: real.unacknowledged.has(`${agent}:${chat.id}`),
+        unsent: chat.origin === 'local' && !real.acceptedHere.has(`${agent}:${chat.id}`),
         origin: chat.origin,
         fromServer: chat.updatedAtFromServer === true,
       })
@@ -827,6 +834,49 @@ function checkAtRest(real: Real) {
   // K1: lists never use the host RPC listing.
   if (real.clerum.rpc.listSessions.mock.calls.length > 0) {
     violation(real, 'K1', 'rpc:listSessions was called')
+  }
+  checkTR1(real)
+}
+
+/** Hydrations of one chat so far (an open reads its transcript). */
+function loadsOf(real: Real, key: string): number {
+  return real.clerum.rpc.loadSessionMessages.mock.calls.filter(
+    call => `${call[1] as string}:${call[2] as string}` === key
+  ).length
+}
+
+/**
+ * T-R1: while a rename waits for the server, every row of the chat in either
+ * list shows its title. Out of scope: the row a hydration of the chat writes,
+ * until the feed's next head after that hydration landed (A4 Fuera).
+ */
+function checkTR1(real: Real) {
+  const v = view(real)
+  for (const key of real.pendingTitles.keys()) {
+    const loads = loadsOf(real, key)
+    if (loads > (real.loadsSeen.get(key) ?? 0)) real.hydratedAtRest.set(key, real.command)
+    real.loadsSeen.set(key, loads)
+  }
+  const headSince = (feed: string, command: number) =>
+    real.headsPublished.some(h => h.key === feed && h.command > command)
+  for (const [key, title] of real.pendingTitles) {
+    const [agent, chatId] = key.split(':') as [string, string]
+    const hydrated = real.hydratedAtRest.get(key)
+    const covered = (feed: string) => hydrated === undefined || headSince(feed, hydrated)
+    const rows = [
+      ...(covered('all')
+        ? v.latestChatSessions.filter(s => s.agentRef === agent && s.id === chatId)
+        : []),
+      ...(v.selectedAgent === agent && covered(`agent:${agent}`)
+        ? v.chatList.filter(s => s.id === chatId)
+        : []),
+    ]
+    for (const row of rows) {
+      witness('T-R1 rows checked')
+      if (row.title !== title) {
+        violation(real, 'T-R1', `${key} shows "${row.title}" while "${title}" is pending`)
+      }
+    }
   }
 }
 
@@ -1056,6 +1106,8 @@ class Hold extends Step {
   }
   async apply(real: Real) {
     real.clerum.rpc.renameSession.mockRejectedValueOnce(real.failures.revoked)
+    // The held rename replaces a pending rename of the same chat, if any.
+    real.pendingTitles.delete(`${this.agent}:held`)
     // A millisecond on each side, so a page's issue time says on which side of the hold it left.
     real.clock.offset += 1
     const wasHeld = view(real).isHostAccessBlocked(this.agent)
@@ -1085,7 +1137,50 @@ class Rename extends Step {
     real.nextId += 1
     const chatId = ids[this.pick % ids.length]!
     const title = `renamed ${real.nextId}`
+    // A later rename of the chat replaces the pending one, and this one settles.
+    real.pendingTitles.delete(`${this.agent}:${chatId}`)
     await gesture(real, () => view(real).handleRenameChatForAgent(this.agent, chatId, title))
+  }
+}
+
+/** E12 left pending: the host never answers the PATCH. */
+class RenamePending extends Step {
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `renamePending(${this.agent}#${this.pick})`
+  }
+  async apply(real: Real) {
+    const ids = visibleChats(real, this.agent)
+    if (ids.length === 0) return
+    real.nextId += 1
+    const chatId = ids[this.pick % ids.length]!
+    const key = `${this.agent}:${chatId}`
+    const title = `pending ${real.nextId}`
+    real.retainedTitles.add(title)
+    const { renameSession } = real.clerum.rpc
+    const sentBefore = renameSession.mock.calls.length
+    act(() => {
+      void view(real)
+        .handleRenameChatForAgent(this.agent, chatId, title)
+        .catch(() => undefined)
+    })
+    await until(real, () =>
+      renameSession.mock.calls.slice(sentBefore).some(call => call[3] === title)
+    )
+    if (renameSession.mock.calls.slice(sentBefore).some(call => call[3] === title)) {
+      real.pendingTitles.set(key, title)
+      // A hydration of the chat may still be landing: its row is judged from
+      // the feed's next head after this rest on.
+      if (loadsOf(real, key) > 0) real.hydratedAtRest.set(key, real.command)
+      real.loadsSeen.set(key, loadsOf(real, key))
+      witness('renamePending')
+    }
   }
 }
 
@@ -1100,17 +1195,16 @@ class CreateChat extends Step {
     const agent = view(real).selectedAgent
     if (!agent) return
     real.clock.offset += 1_000
-    await createLocalChat(real, agent)
+    await gesture(real, () => view(real).handleCreateChat())
   }
 }
 
-/** A chat created here: it joins `unacknowledged` once it is the open chat. */
+/** A chat created here and opened, or null when the gesture did not open one. */
 async function createLocalChat(real: Real, agent: string): Promise<string | null> {
   const before = view(real).activeChatId
   const done = await gesture(real, () => view(real).handleCreateChat())
   const chatId = view(real).activeChatId
   if (!done || !chatId || chatId === before || view(real).selectedAgent !== agent) return null
-  real.unacknowledged.add(`${agent}:${chatId}`)
   return chatId
 }
 
@@ -1172,6 +1266,7 @@ class SendFirst extends Step {
       )
     }
     witness(`sendFirst ${this.outcome}`)
+    const sentBefore = invokeHostMessage.mock.calls.length
     let sending: Promise<void> = Promise.resolve()
     act(() => {
       sending = view(real)
@@ -1179,10 +1274,11 @@ class SendFirst extends Step {
         .catch(() => undefined)
     })
     if (this.outcome === 'accepted') {
+      // The host took the turn once it got the send: the store keeps its task id.
+      await until(real, () => invokeHostMessage.mock.calls.length > sentBefore)
+      if (invokeHostMessage.mock.calls.length > sentBefore) real.acceptedHere.add(key)
       await until(real, () => real.clerum.hasProgressHandler(taskId))
       if (real.clerum.hasProgressHandler(taskId)) {
-        real.unacknowledged.delete(key)
-        real.acceptedHere.add(key)
         await act(async () => {
           real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
           real.clerum.emitTaskProgress(taskId, {
@@ -1490,6 +1586,8 @@ class Restart extends Step {
     real.known.clear()
     real.unloadedActivity.clear()
     real.holdAt.clear()
+    // The rename queue lives in the renderer: a new one starts empty.
+    real.pendingTitles.clear()
     // The rate-limit window is renderer state: a new renderer does not know it.
     real.retryUntil = 0
     real.completions = []
@@ -1612,6 +1710,11 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   fc
     .tuple(agentArb, pickArb, settleArb)
     .map(([agent, pick, after]) => new Rename(agent, pick, after)),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(agentArb, pickArb, settleArb)
+      .map(([agent, pick, after]) => new RenamePending(agent, pick, after))
+  ),
   settleArb.map(after => new CreateChat(after)),
   ...[1, 2].map(() =>
     fc
@@ -1807,6 +1910,14 @@ async function setup(
   servers['team-1'].setRows(catalogRowsFor('team-1', counts.team1, Date.now()))
   servers['team-2'].setRows(catalogRowsFor('team-2', counts.team2, Date.now()))
   clerum.chat.getIndex.mockImplementation((agentRef: string) => clerum.readIndex(agentRef))
+  // A rename the model keeps pending is never answered by the host.
+  const retainedTitles = new Set<string>()
+  clerum.rpc.renameSession.mockImplementation(
+    async (_hostRef: string, _agent: string, _chatId: string, title: string) => {
+      if (retainedTitles.has(title)) await new Promise(() => undefined)
+      return { title }
+    }
+  )
   trackStoreIo(clerum)
   const bridge = clerum as unknown as {
     notifications: { isSupported: ReturnType<typeof vi.fn> }
@@ -1832,8 +1943,11 @@ async function setup(
     headOrder: new Map(),
     bumpOrder: new Map(),
     known: new Set(),
-    unacknowledged: new Set(),
     acceptedHere: new Set(),
+    pendingTitles: new Map(),
+    retainedTitles,
+    loadsSeen: new Map(),
+    hydratedAtRest: new Map(),
     unloadedActivity: new Set(),
     nextId: 0,
     failNextHead: false,
@@ -2188,6 +2302,8 @@ describe('session lists — reference model (F4d2)', () => {
         expect(witnessed.get(`sendFirst ${outcome}`) ?? 0, outcome).toBeGreaterThan(0)
       }
       expect(witnessed.get('L-F1 past grace') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('renamePending') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('T-R1 rows checked') ?? 0).toBeGreaterThan(0)
     }
   }, 600_000)
 
