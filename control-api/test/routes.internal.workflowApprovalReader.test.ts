@@ -931,6 +931,102 @@ describe('Teams send-message route', () => {
     })
   })
 
+  describe.each([
+    { threads: 'on', replyInThreads: true },
+    { threads: 'off', replyInThreads: false },
+  ])('with reply-in-threads $threads', ({ replyInThreads }) => {
+    const settingUrl = replyInThreads ? threadedUrl : topLevelUrl
+
+    it.each([
+      {
+        name: 'a pressed card inside a thread',
+        source: { sourceMessageId: '1700000005555' },
+        url: threadedUrl,
+      },
+      {
+        name: 'a pressed card that is the root of the thread',
+        source: { sourceMessageId: REPLY_TO_ID },
+        url: settingUrl,
+      },
+      {
+        name: 'a root id that arrives percent-encoded',
+        source: {
+          sourceMessageId: '17000:1',
+          threadConversationId: `${CONVERSATION_ID};messageid=17000%3A1`,
+        },
+        url: replyInThreads
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_CONVERSATION_ID}%3Bmessageid%3D17000%253A1/activities/${REPLY_TO_ID}`
+          : topLevelUrl,
+      },
+      {
+        name: 'a conversation without a thread root',
+        source: { sourceMessageId: '1700000005555', threadConversationId: CONVERSATION_ID },
+        url: replyInThreads
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_CONVERSATION_ID}/activities/${REPLY_TO_ID}`
+          : topLevelUrl,
+      },
+      { name: 'a request without the source id', source: {}, url: settingUrl },
+      { name: 'an empty source id', source: { sourceMessageId: '' }, url: settingUrl },
+      { name: 'a blank source id', source: { sourceMessageId: '  ' }, url: settingUrl },
+      {
+        name: 'a number as the source id',
+        source: { sourceMessageId: 1700000005555 },
+        url: settingUrl,
+      },
+      {
+        name: 'an object as the source id',
+        source: { sourceMessageId: { id: '1' } },
+        url: settingUrl,
+      },
+      { name: 'null as the source id', source: { sourceMessageId: null }, url: settingUrl },
+    ])('places the notice for $name', async ({ source, url }) => {
+      const fetchMock = stubSuccessfulSend()
+      const { app, targetId } = await teamsTargetApp({
+        teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
+      })
+
+      const res = await authedPost(app, sendPath(targetId), { ...sendBody, ...source })
+
+      expect(res.status).toBe(200)
+      expect(sentActivity(fetchMock)).toEqual({
+        url,
+        method: 'POST',
+        authorization: 'Bearer teams-access-token',
+        body:
+          url === topLevelUrl
+            ? { type: 'message', text: TEXT }
+            : { type: 'message', text: TEXT, replyToId: REPLY_TO_ID },
+      })
+    })
+
+    // A typed decision is answered under itself, so its id is also the reply id.
+    it.each([
+      { name: 'inside a thread', typedId: '1700000007777', threaded: true },
+      { name: 'at the top level', typedId: REPLY_TO_ID, threaded: replyInThreads },
+    ])('places the notice for a decision typed $name', async ({ typedId, threaded }) => {
+      const fetchMock = stubSuccessfulSend()
+      const { app, targetId } = await teamsTargetApp({
+        teams: [{ channelId: CONVERSATION_ID, tenantId: 'tenant-1', replyInThreads }],
+      })
+
+      const res = await authedPost(app, sendPath(targetId), {
+        ...sendBody,
+        replyToId: typedId,
+        sourceMessageId: typedId,
+      })
+
+      expect(res.status).toBe(200)
+      expect(sentActivity(fetchMock)).toMatchObject({
+        url: threaded
+          ? `https://smba.trafficmanager.net/amer/v3/conversations/${ENCODED_THREAD_CONVERSATION_ID}/activities/${typedId}`
+          : topLevelUrl,
+        body: threaded
+          ? { type: 'message', text: TEXT, replyToId: typedId }
+          : { type: 'message', text: TEXT },
+      })
+    })
+  })
+
   it('posts at the top level when no card id is given', async () => {
     const fetchMock = stubSuccessfulSend()
     const { app, targetId } = await teamsTargetApp()
