@@ -455,7 +455,7 @@ describe('HostApprovalsTab', () => {
       expect(readRow('Highest mode'), "foo's ceiling while b loads").toBeNull()
       expect(
         screen.getByRole('status', { name: 'Loading approval settings' }),
-        'the read views load'
+        'the card loads'
       ).toBeInTheDocument()
       expect(perToolSection(), 'the section stays mounted (C10)').not.toBeNull()
       expect(driver.readView(), "foo's tools while b loads").toEqual({})

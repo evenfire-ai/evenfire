@@ -93,7 +93,8 @@ function LoadErrorBanner({ message, pending, onRetry }: LoadErrorBannerProps) {
   )
 }
 
-function ReadViewsSkeleton() {
+/** The Modes and channels card's place while the tab loads an agent with nothing to show yet. */
+function ModesCardSkeleton() {
   return (
     <div aria-label={LOADING_LABEL} className="cu-host-approvals-tab__skeleton" role="status">
       <div className="cu-skeleton cu-skeleton--text" />
@@ -465,7 +466,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           onSettled={() => undefined}
         />
       ) : view.loadPending ? (
-        <ReadViewsSkeleton />
+        <ModesCardSkeleton />
       ) : null}
       {showSection ? (
         <div id={PER_TOOL_SECTION_ID}>
