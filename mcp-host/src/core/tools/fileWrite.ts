@@ -6,8 +6,9 @@ import {
 } from '../../workspace/protectedPaths'
 import { adminManagedIdentityFileMessage, isLockedPath } from '../../workspace/service'
 import { Tool } from '../interfaces'
-import { ToolOutput } from '../types'
+import { ToolOutput, ValidationResult } from '../types'
 import { validatePath } from './pathValidation'
+import { requiredArgumentsValidator } from './requiredArguments'
 
 const MAX_WRITE_SIZE = 5 * 1024 * 1024 // 5MB
 
@@ -20,7 +21,8 @@ export class FileWriteTool implements Tool {
   description() {
     return (
       'Write content to a file within the workspace directory. ' +
-      "Creates the file if it doesn't exist. Creates parent directories if needed."
+      "Creates the file if it doesn't exist. Creates parent directories if needed. " +
+      'For long content, write it in parts with append: true, one call per response.'
     )
   }
   parametersSchema() {
@@ -45,6 +47,10 @@ export class FileWriteTool implements Tool {
   }
   requiresSanitization() {
     return true
+  }
+  private readonly checkParams = requiredArgumentsValidator(this.parametersSchema())
+  validateParams(params: Record<string, unknown>): ValidationResult {
+    return this.checkParams(params)
   }
   requiresApproval() {
     return false

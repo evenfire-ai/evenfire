@@ -47,6 +47,10 @@ import {
 } from '../../../agent/gfsExecutionCapability'
 import { validateIncomingAttachments } from '../../../agent/incomingAttachments'
 import { generatedOutputsRoot } from '../../../agent/taskExecutor'
+import {
+  GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+  GFS_WRITE_FROM_WORKSPACE_TOOL,
+} from '../../../internalTools/gfs'
 import { GfsDownloadStore } from '../../../internalTools/gfsDownloadStore'
 import { logger } from '../../../logger'
 import { MessageQueue } from '../../../queue/messageQueue'
@@ -173,9 +177,9 @@ const TOOL_APPROVAL_NOTES = [
   'Held in every context: the message carries one PDF file attachment (clerum__attachment_read, clerum__document_read and, with gfs.write, clerum__gfs_save_attachment), one context-files mount is configured (clerum__context_files_*), native tool discovery is on (clerum__tool_search, clerum__tool_describe, clerum__tool_call), a workspace, spillover storage and session search are wired, and the git probe found a safe git (main.ts sets nativeTool.gitRead from probeGitRead, which TaskExecutor passes to the registry).',
   'git_read is registered where the probe passed and the shell and file tools share one root: every recorded context. Without the probe it is the only tool missing (checked); without a caller root it goes with the file tools.',
   'workflowTools: the workflow gateway and runtime credentials are configured. On telegram, slack and teams the sender also has a resolved provider identity; an rpc message carries its chat id.',
-  'gfsDownloadStore: the Host GFS download store is available and the task has its caller root, wired as a running Host wires them; a running Host always has a store. Contexts with false have no store, and their values equal those with an unavailable store (checked in every context).',
-  'The store contexts vary the channel and the GFS scopes, the inputs its wiring reads. The store changes the same tools in all 320 contexts without one (checked): it adds clerum__gfs_download, which needs gfs.read.',
-  'With a store, clerum__gfs_download is also missing when tools.shell_exec is false, and file_read and file_write are missing when the caller root cannot be resolved (checked, not recorded).',
+  'gfsDownloadStore: the Host GFS download store is available and the task has its caller root, wired as a running Host wires them; a running Host always has a store. Contexts with false have no store, and their values equal those with an unavailable store, except that an unavailable store still registers clerum__gfs_create_file_from_workspace and clerum__gfs_write_from_workspace with gfs.write: they read the caller root the store binds, not the store (checked in every context).',
+  'The store contexts vary the channel and the GFS scopes, the inputs its wiring reads. The store changes the same tools in all 320 contexts without one (checked): it adds clerum__gfs_download, which needs gfs.read, and clerum__gfs_create_file_from_workspace and clerum__gfs_write_from_workspace, which need gfs.write.',
+  'With a store, clerum__gfs_download is also missing when the store is unavailable or tools.shell_exec is false, while the two uploads stay. Without a caller root file_read, file_write and git_read are missing, and so are clerum__gfs_download and the two uploads (checked, not recorded).',
 ]
 
 const APPROVAL_ASKS_NOTES = [
@@ -247,6 +251,14 @@ const NO_GRANTS = {
   autoShell: { wholeTool: false, commands: new Set<string>() },
 }
 const LIVE_GFS_DOWNLOAD: ReadonlySet<string> = new Set(['clerum__gfs_download'])
+/**
+ * The workspace uploads read the caller root a store binds, not the store:
+ * an unavailable store still registers them, with gfs.write.
+ */
+const GFS_UPLOAD_TOOLS: readonly string[] = [
+  GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+  GFS_WRITE_FROM_WORKSPACE_TOOL,
+].sort()
 
 /**
  * A probe that passed, as main.ts stores it in nativeTool.gitRead: the real
@@ -553,7 +565,14 @@ async function buildChatRegistry(
     new WorkspaceService(WORKSPACE_PATH),
     () => ({}),
     workflowCallerContext(task.inputs.channelType),
-    { maxBytes: 52_428_800, ledger: new AttachmentReadLedger(), contextWindowTokens: 100_000 },
+    {
+      maxBytes: 52_428_800,
+      // main.ts always sets one (configStore?.listSecretEntries() ?? []), and
+      // the workspace upload registers only with it.
+      secretEntriesProvider: () => [],
+      ledger: new AttachmentReadLedger(),
+      contextWindowTokens: 100_000,
+    },
     new SpilloverStorage({
       workspacePath: WORKSPACE_PATH,
       thresholdBytes: 8192,
@@ -611,7 +630,8 @@ function sameForScopes(
 
 /**
  * The store contexts vary what the store wiring reads: the channel and sender
- * that name the caller, and the GFS scopes that gate clerum__gfs_download.
+ * that name the caller, and the GFS scopes that gate clerum__gfs_download and
+ * the workspace uploads.
  * Every other field keeps its first value; `sameForScopes` checks that the
  * store does the same in every other context.
  */
@@ -675,7 +695,11 @@ async function buildToolApproval(
                 const available = await approvalWith('available')
                 const unavailable = await approvalWith('storeUnavailable')
                 const unlike = toolDelta(none, unavailable)
-                if (unlike.added.length + unlike.removed.length + unlike.changed.length > 0) {
+                const uploads = none.has('clerum__gfs_write') ? GFS_UPLOAD_TOOLS : []
+                if (
+                  JSON.stringify(unlike) !==
+                  JSON.stringify({ added: uploads, removed: [], changed: [] })
+                ) {
                   throw new Error(
                     `an unavailable store differs from no store at ${JSON.stringify(inputs)}: ${JSON.stringify(unlike)}`
                   )

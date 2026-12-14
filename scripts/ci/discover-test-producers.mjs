@@ -5,6 +5,11 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 // Test source owns these references. Several references can select the same
 // producer, which is installed once in the established order.
 const references = [
+  // Tests that execute channel-reader source resolve its package imports from its own install.
+  ['channel-reader/src/', 'channel-reader'],
+  // A test that runs channel-reader source resolves that source's package imports
+  // (for example `@slack/web-api`) from channel-reader/node_modules.
+  ['channel-reader/src/', 'channel-reader'],
   ['control-api/test/fixtures/', 'control-api'],
   // External REST executes Control API source. Other consumers may read or mock it.
   ['control-api/src/', 'control-api', 'external-rest-api'],
@@ -15,6 +20,7 @@ const references = [
   ['gfs-controller/src/', 'gfs-controller'],
 ]
 const producerOrder = [
+  'channel-reader',
   'control-api',
   'external-rest-api',
   'profile-ui',

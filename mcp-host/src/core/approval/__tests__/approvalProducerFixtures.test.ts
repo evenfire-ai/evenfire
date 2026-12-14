@@ -199,6 +199,22 @@ describe('approval producer fixtures for Control UI', () => {
       )
     )
 
+    // The workspace uploads: gfs.write and the store's caller root, as TaskExecutor
+    // wires them with its secret entries provider.
+    for (const upload of [
+      'clerum__gfs_create_file_from_workspace',
+      'clerum__gfs_write_from_workspace',
+    ]) {
+      expect(tools[upload], upload).toEqual(
+        contexts.map(context =>
+          context.gfsDownloadStore &&
+          (context.gfsScopes === 'write' || context.gfsScopes === 'read-write')
+            ? false
+            : null
+        )
+      )
+    }
+
     expect(tools.cron_manage).toEqual(
       contexts.map(context => !(context.statelessLifecycle && !context.allowStatelessCronManage))
     )
@@ -226,10 +242,15 @@ describe('approval producer fixtures for Control UI', () => {
     expect(tools.git_read).toEqual(contexts.map(() => true))
   })
 
-  it('records that the git probe adds git_read alone, and whom git_read follows', () => {
+  it('records that the git probe adds git_read alone, and whom git_read and the uploads follow', () => {
     expect(fixtures.gitProbeEffect).toEqual({ added: ['git_read'], removed: [], changed: [] })
-    // approvalAlso: a Required shell_exec or file_read makes git_read ask (checked in the build).
-    expect(fixtures.approvalAsks.follows).toEqual({ git_read: ['file_read', 'shell_exec'] })
+    // approvalAlso: a Required shell_exec or file_read makes git_read ask, and a
+    // Required file_read or inline write makes its upload ask (checked in the build).
+    expect(fixtures.approvalAsks.follows).toEqual({
+      clerum__gfs_create_file_from_workspace: ['clerum__gfs_create_file', 'file_read'],
+      clerum__gfs_write_from_workspace: ['clerum__gfs_write', 'file_read'],
+      git_read: ['file_read', 'shell_exec'],
+    })
   })
 
   it('records what the GFS download store changes, and what turns its delivery off', () => {
@@ -240,14 +261,18 @@ describe('approval producer fixtures for Control UI', () => {
       ...change,
     })
     const download = ['clerum__gfs_download']
+    const uploads = ['clerum__gfs_create_file_from_workspace', 'clerum__gfs_write_from_workspace']
     const fileTools = ['file_read', 'file_write']
-    // The store adds the download tool with gfs.read, and changes nothing else.
+    // The store adds the download tool with gfs.read and the two uploads with
+    // gfs.write, and changes nothing else.
     expect(fixtures.storeEffect.store).toEqual({
       none: delta(),
       read: delta({ added: download }),
-      write: delta(),
-      'read-write': delta({ added: download }),
+      write: delta({ added: uploads }),
+      'read-write': delta({ added: [...download, ...uploads].sort() }),
     })
+    // Delivery off takes the download tool only: the uploads read the caller
+    // root, not the store, and do not depend on shell_exec.
     const loseDownload = {
       none: delta(),
       read: delta({ removed: download }),
@@ -257,13 +282,15 @@ describe('approval producer fixtures for Control UI', () => {
     expect(fixtures.storeEffect.flips).toEqual({
       storeUnavailable: loseDownload,
       shellExecSkipped: loseDownload,
-      // Without a caller root the file tools are not registered either.
-      // git_read reads the file tools' root, so it goes with them.
+      // Without a caller root the file tools and the uploads are not registered
+      // either. git_read reads the file tools' root, so it goes with them.
       noCallerRoot: {
         none: delta({ removed: [...fileTools, 'git_read'] }),
         read: delta({ removed: [...download, ...fileTools, 'git_read'] }),
-        write: delta({ removed: [...fileTools, 'git_read'] }),
-        'read-write': delta({ removed: [...download, ...fileTools, 'git_read'] }),
+        write: delta({ removed: [...uploads, ...fileTools, 'git_read'].sort() }),
+        'read-write': delta({
+          removed: [...download, ...uploads, ...fileTools, 'git_read'].sort(),
+        }),
       },
     })
   })
@@ -292,6 +319,15 @@ describe('approval producer fixtures for Control UI', () => {
     // The registered download tool, not an unregistered `__` name, which would always ask.
     expect(asksAt('clerum__gfs_download')).toBe(false)
     expect(asksAt('clerum__gfs_download', { override: 'true' })).toBe(true)
+    // The uploads ask only when Required, as the inline write does.
+    for (const upload of [
+      'clerum__gfs_create_file_from_workspace',
+      'clerum__gfs_write_from_workspace',
+    ]) {
+      expect(asksAt(upload), upload).toBe(false)
+      expect(asksAt(upload, { override: 'true' }), upload).toBe(true)
+      expect(asksAt(upload, { override: 'true', effectiveMode: 'allow_all' }), upload).toBe(false)
+    }
 
     // Shell: manual asks, allow_all runs, auto asks only when no judge can classify it.
     expect(asksAt('shell_exec')).toBe(true)
