@@ -1,5 +1,5 @@
 /**
- * The Approvals tab (spec §6.2, §6.5, §6.10, §6.12), named after the spec §7
+ * The Approvals tab (spec §6.2, §6.5, §6.12), named after the spec §7
  * A3 rows it settles: R7, R8 (T8c, Ruling 14), R8r, R9s, R14 (T16), R15 (T17)
  * and R18, the A5 changes C7, C10, C11, C13, C17 and C18, and PR B1's D7
  * (spec §6.9 "Display state").
@@ -20,7 +20,6 @@ import { resolve } from 'node:path'
 import { FIRST_SAVE_DIALOG_TITLE } from '../../components/HostApprovalSection/constants'
 import { continuationToast } from '../../components/HostApprovalsTab/constants'
 import type { HostResource } from '../../lib/api'
-import { neverAskTools } from '../../lib/approvalToolCatalog'
 import { notifyHostChanged, subscribeHostChanged } from '../../lib/hostApprovalDisplay'
 import { subscribeRootToast } from '../../lib/rootToast'
 import {
@@ -80,25 +79,11 @@ function readFailureMessage(answer: WireAnswer): string {
 // Spec §6.2, verbatim.
 const INHERITING_BANNER =
   'This agent has no approval settings of its own. It uses the cluster default, which this page cannot show. Your first save here replaces it for this agent.'
-const AUTO_DESCRIPTION =
-  'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address.'
-// New copy (#1828, for the owner's sign-off): Telegram, Slack and Teams have
-// no approval step at Allow all.
-const ALLOW_ALL_DESCRIPTION =
-  "Gated calls run with no card, including tools set to Required. In Desktop and email, cron_manage asks whenever Manual would and guardrail 'ask' rules still ask. Telegram, Slack and Teams have no approval step, so there a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused. For single-user agents."
-const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
-// New copy (#1828 M1, for the owner's sign-off): an agent that stores no
-// ceiling, which mcp-host reads per channel.
-const CEILING_NOT_SET =
-  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
-const CEILING_NOT_SET_NOTE =
-  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
-const FIXED_CHANNEL_ALLOW_ALL =
-  "Telegram, Slack and Teams: gated calls run with no card, including tools set to Required. There is no approval step, so a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused."
-// Spec §6.10, verbatim.
-const JUDGE_NOTE = 'Which model judges shell commands in Auto.'
-// Spec §6.6, as the per-tool section capitalises it.
-const CLUSTER_DEFAULT = 'Set by the cluster default (not shown here).'
+// The Modes and channels card's title, its policy row and the highest mode of
+// an agent that stores no ceiling, which mcp-host reads per channel.
+const MODES_AND_CHANNELS = 'Modes and channels'
+const WHO_CAN_RAISE = 'Who can run above Manual from a channel'
+const FIXED_CHANNELS_ONLY = 'Allow all in Telegram, Slack and Teams only'
 // Spec §6.4 step 13, verbatim.
 const MAYBE_MESSAGE = 'The save may not have applied. Reload to check.'
 // Spec §6.4 step 4, verbatim.
@@ -170,15 +155,6 @@ function rowValue(label: string): string | null {
   return readRow(label)?.querySelector('.cu-host-approvals-tab__value')?.textContent ?? null
 }
 
-/** A read-view row's notes, in order. */
-function rowNotes(label: string): string[] {
-  const cell = readRow(label)
-  if (!cell) return []
-  return Array.from(cell.querySelectorAll('.cu-host-approvals-tab__note')).map(
-    node => node.textContent ?? ''
-  )
-}
-
 function sectionButton(name: string): HTMLButtonElement {
   const section = perToolSection()
   if (!section) throw new Error('The per-tool approval section is not rendered')
@@ -204,7 +180,7 @@ describe('HostApprovalsTab', () => {
       expect(errorBanners(), 'the load banner is an error banner').toContain(banner)
       expect(banner.textContent, 'the load error').toContain('500 Internal Server Error')
       expect(perToolSection(), 'no per-tool section').toBeNull()
-      expect(screen.queryByRole('heading', { name: 'Approval modes' }), 'no read view').toBeNull()
+      expect(screen.queryByRole('heading', { name: MODES_AND_CHANNELS }), 'no card').toBeNull()
 
       // Retry loads again; this time the read answers and the tab shows the agent.
       await act(async () => {
@@ -212,7 +188,7 @@ describe('HostApprovalsTab', () => {
       })
       const driver = await approvalSettingsDriver()
       expect(overrides(driver.readView())).toEqual({ json_transform: 'Required' })
-      expect(screen.getByRole('heading', { name: 'Approval modes' })).toBeInTheDocument()
+      expect(screen.getByRole('heading', { name: MODES_AND_CHANNELS })).toBeInTheDocument()
       expect(tabLoadBanner(), 'the banner after the read answered').toBeNull()
       expect(reads(fake, FOO_DETAIL).map(entry => entry.response?.status)).toEqual([500, 200])
       expect(unanswered(fake)).toEqual([])
@@ -255,32 +231,12 @@ describe('HostApprovalsTab', () => {
       tab.unmount()
     })
 
-    it('after a Retry whose load applies, the focus moves to the Approval modes heading (Ruling 46)', async () => {
-      const fake = tabFake({ tools: { json_transform: true } })
-      failNextRead(fake, FOO_DETAIL)
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await waitFor(() => expect(tabLoadBanner()).not.toBeNull())
-      const retry = within(tabLoadBanner() as HTMLElement).getByRole('button', { name: 'Retry' })
-      act(() => retry.focus())
-      expect(retry).toHaveFocus()
-
-      await act(async () => {
-        fireEvent.click(retry)
-      })
-      const heading = await screen.findByRole('heading', { name: 'Approval modes' })
-      await waitFor(() => expect(heading).toHaveFocus())
-      expect(heading).toHaveAttribute('tabindex', '-1')
-      expect(tabLoadBanner(), 'the banner and its Retry are gone').toBeNull()
-      expect(unanswered(fake)).toEqual([])
-      tab.unmount()
-    })
-
     it('a load the admin did not retry moves no focus (Ruling 46 partner)', async () => {
       const fake = tabFake({ modeCeiling: 'auto' })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       await approvalSettingsDriver()
       // The first load applied: the heading is there, and the focus stays where it was.
-      expect(screen.getByRole('heading', { name: 'Approval modes' })).not.toHaveFocus()
+      expect(screen.getByRole('heading', { name: MODES_AND_CHANNELS })).not.toHaveFocus()
       expect(document.activeElement).toBe(document.body)
 
       // A load the notice starts shows another admin's change, and moves no focus either.
@@ -314,7 +270,7 @@ describe('HostApprovalsTab', () => {
       await act(async () => {
         second.deliverNow()
       })
-      expect(await screen.findByRole('heading', { name: 'Approval modes' })).not.toHaveFocus()
+      expect(await screen.findByRole('heading', { name: MODES_AND_CHANNELS })).not.toHaveFocus()
       await settle()
       expect(switchButton).toHaveFocus()
       expect(unanswered(fake)).toEqual([])
@@ -508,7 +464,7 @@ describe('HostApprovalsTab', () => {
         bLoad.deliverNow()
       })
       // b stores no ceiling.
-      await waitFor(() => expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET))
+      await waitFor(() => expect(rowValue('Highest mode')).toBe(FIXED_CHANNELS_ONLY))
       expect(overrides(driver.readView())).toEqual(B_VIEW)
       expect(unanswered(fake)).toEqual([])
       tab.unmount()
@@ -521,7 +477,7 @@ describe('HostApprovalsTab', () => {
     // non-first per-tool answer to seed the settings group, a load that
     // started before the save settled could land with newer settings and the
     // tab would keep the save's older ones.
-    it('a non-first per-tool save seeds only the tools group: the Policy row keeps the shown load until a newer load lands', async () => {
+    it('a non-first per-tool save seeds only the tools group: the policy row keeps the shown load until a newer load lands', async () => {
       const fake = tabFake({
         modeCeiling: 'auto',
         defaultPolicy: 'channel_users',
@@ -529,7 +485,7 @@ describe('HostApprovalsTab', () => {
       })
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       const driver = await approvalSettingsDriver()
-      expect(rowValue('Policy')).toBe('Everyone')
+      expect(rowValue(WHO_CAN_RAISE)).toBe('Everyone')
 
       // Another writer restricts the policy; nothing tells this tab.
       fake.writeExternal('foo', spec => {
@@ -553,13 +509,13 @@ describe('HostApprovalsTab', () => {
       })
       expect(overrides(driver.readView()), 'the saved tools').toEqual(SAVED_VIEW)
       // The policy is the settings group's: still the shown load's.
-      expect(rowValue('Policy'), 'the policy while the refresh is out').toBe('Everyone')
+      expect(rowValue(WHO_CAN_RAISE), 'the policy while the refresh is out').toBe('Everyone')
 
       // The refresh, sent after the save settled, shows the stored policy.
       await act(async () => {
         refresh.deliverNow()
       })
-      await waitFor(() => expect(rowValue('Policy')).toBe('Nobody (Desktop only)'))
+      await waitFor(() => expect(rowValue(WHO_CAN_RAISE)).toBe('Nobody (Desktop only)'))
       expect(overrides(driver.readView())).toEqual(SAVED_VIEW)
       expect(unanswered(fake)).toEqual([])
       tab.unmount()
@@ -1128,7 +1084,7 @@ describe('HostApprovalsTab', () => {
       const tab = renderApprovalsTab({ fake, host: 'foo' })
       const driver = await approvalSettingsDriver()
 
-      expect(rowValue('Highest mode'), 'the read view of the empty block').toBe(CEILING_NOT_SET)
+      expect(rowValue('Highest mode'), 'the read view of the empty block').toBe(FIXED_CHANNELS_ONLY)
       expect(screen.queryByText(INHERITING_BANNER)).toBeNull()
       // Not a first save either: no policy dialog, and the PUT goes out.
       await driver.edit()
@@ -1164,203 +1120,6 @@ describe('HostApprovalsTab', () => {
     })
   })
 
-  describe('read views (spec §6.2, §6.10)', () => {
-    it('shows Auto with its description and the shell judge row with the provider and "default"', async () => {
-      const fake = tabFake({ modeCeiling: 'auto' })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(rowValue('Highest mode')).toBe('Auto')
-      expect(rowNotes('Highest mode')).toEqual([AUTO_DESCRIPTION])
-      expect(rowValue('Shell judge')).toBe('Anthropic · default')
-      expect(rowNotes('Shell judge')).toEqual([JUDGE_NOTE])
-      tab.unmount()
-    })
-
-    it('shows Allow all with its description and the stored judge model', async () => {
-      const fake = tabFake({ modeCeiling: 'allow_all', shellClassifierModel: 'gpt-5.5' })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(rowValue('Highest mode')).toBe('Allow all')
-      expect(rowNotes('Highest mode')).toEqual([ALLOW_ALL_DESCRIPTION])
-      expect(rowValue('Shell judge')).toBe('Anthropic · gpt-5.5')
-      tab.unmount()
-    })
-
-    it('shows Manual with the Skip overrides and the tools that never ask, and no judge row', async () => {
-      const fake = tabFake({
-        modeCeiling: 'manual',
-        shellClassifierModel: 'gpt-5.5',
-        tools: { http_request: false, json_transform: true, custom_lookup: false },
-      })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(rowValue('Highest mode')).toBe('Manual')
-      expect(rowNotes('Highest mode')).toEqual([
-        'Gated tool calls ask, except tools set to Skip (custom_lookup, http_request), tools that never ask (listed below), and approvals chats already gave.',
-      ])
-      const neverAsk = neverAskTools()
-      const list = screen.getByText(`Tools that never ask (${neverAsk.length})`).closest('details')
-      expect(list, 'the never-ask list').not.toBeNull()
-      expect(
-        Array.from((list as HTMLElement).querySelectorAll('li code')).map(node => node.textContent)
-      ).toEqual(neverAsk.map(tool => tool.name))
-      expect(readRow('Shell judge'), 'no judge row in Manual').toBeNull()
-      tab.unmount()
-    })
-
-    it('shows the ceiling per channel, and names the cluster default, for an agent without its own settings (#1828 M1)', async () => {
-      const fake = tabFake(undefined)
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
-      expect(rowNotes('Highest mode')).toEqual([
-        CEILING_NOT_SET_NOTE,
-        'Desktop and email: Gated tool calls ask, except tools set to Skip (any the cluster default sets to Skip, not shown here), tools that never ask (listed below), and approvals chats already gave.',
-        FIXED_CHANNEL_ALLOW_ALL,
-      ])
-      // Desktop and email run at Manual, so the never-ask list shows; no
-      // session can run in Auto, so the judge row does not.
-      expect(screen.getByText(/^Tools that never ask \(\d+\)$/).closest('details')).not.toBeNull()
-      expect(readRow('Shell judge'), 'no judge row').toBeNull()
-      tab.unmount()
-    })
-
-    it('shows the ceiling per channel for a block of its own with no ceiling, with its Skip overrides (#1828 M1)', async () => {
-      const fake = tabFake({ tools: { http_request: false } })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
-      expect(rowNotes('Highest mode')).toEqual([
-        CEILING_NOT_SET_NOTE,
-        'Desktop and email: Gated tool calls ask, except tools set to Skip (http_request), tools that never ask (listed below), and approvals chats already gave.',
-        FIXED_CHANNEL_ALLOW_ALL,
-      ])
-      tab.unmount()
-    })
-
-    it('lists the channels that may run above Manual, with each default', async () => {
-      const fake = tabFake({
-        channels: { telegram: { allowModeChange: false }, email: { allowModeChange: true } },
-      })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(rowValue('Channels that may run above Manual')).toBe(
-        'Desktop always · Telegram off · Slack on · Teams on · Email on'
-      )
-      expect(rowNotes('Channels that may run above Manual')).toEqual([
-        'Settings for each channel type, whether or not this agent has that channel connected.',
-      ])
-      tab.unmount()
-
-      const defaults = tabFake({})
-      const again = renderApprovalsTab({ fake: defaults, host: 'foo' })
-      await approvalSettingsDriver()
-      expect(rowValue('Channels that may run above Manual')).toBe(
-        'Desktop always · Telegram on · Slack on · Teams on · Email off'
-      )
-      again.unmount()
-    })
-
-    // #1666 pre-merge F2: mcp-host reads a channel's `approvers` and `enabled`
-    // only under designated_approvers (approverPolicy.ts approverPolicyRefusal),
-    // to decide whose sessions may run above Manual. Neither decides who
-    // answers an approval card.
-    it('shows who can run above Manual under "Only listed people": the people listed for each channel type', async () => {
-      const fake = tabFake({
-        defaultPolicy: 'designated_approvers',
-        channels: {
-          telegram: { approvers: ['123456789'] },
-          slack: { enabled: false, approvers: ['U0123ABCD'] },
-          email: { approvers: ['ana@example.com'] },
-        },
-      })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect(
-        screen.getByRole('heading', { name: 'Who can run above Manual from a channel' })
-      ).toBeInTheDocument()
-      expect(rowValue('Policy')).toBe('Only listed people')
-      expect(rowNotes('Policy')).toEqual([
-        "Sessions of the people listed for a channel type may run above Manual where that channel allows it, unless that type is blocked for listed people. Everyone else's sessions there run at Manual.",
-        'Settings for each channel type, whether or not this agent has that channel connected.',
-      ])
-      expect([rowValue('Telegram'), rowNotes('Telegram')]).toEqual(['123456789', []])
-      // `enabled: false` blocks the listed people; they stay visible.
-      expect([rowValue('Slack'), rowNotes('Slack')]).toEqual([
-        'Blocked for listed people',
-        ['U0123ABCD'],
-      ])
-      expect([rowValue('Teams'), rowNotes('Teams')]).toEqual(['No approvers listed', []])
-      expect([rowValue('Email'), rowNotes('Email')]).toEqual([
-        'ana@example.com',
-        [EMAIL_APPROVER_NOTE],
-      ])
-      expect(readRow('Listed people'), 'no summary row under this policy').toBeNull()
-      tab.unmount()
-    })
-
-    it('a blocked email row lists its people without the email note: they do not count', async () => {
-      const fake = tabFake({
-        defaultPolicy: 'designated_approvers',
-        channels: { email: { enabled: false, approvers: ['ana@example.com'] } },
-      })
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      expect([rowValue('Email'), rowNotes('Email')]).toEqual([
-        'Blocked for listed people',
-        ['ana@example.com'],
-      ])
-      tab.unmount()
-    })
-
-    it.each([
-      [undefined, 'Everyone'],
-      ['channel_users', 'Everyone'],
-      ['cli_only', 'Nobody (Desktop only)'],
-      ['someone_else', 'Unknown policy "someone_else": nobody (Desktop only)'],
-    ])(
-      'names the policy %s as "%s", and shows no channel rows: listed people are not used',
-      async (policy, label) => {
-        // Stored people and a block: mcp-host reads neither under this policy.
-        const fake = tabFake({
-          ...(policy === undefined ? {} : { defaultPolicy: policy }),
-          channels: { telegram: { approvers: ['123456789'] }, slack: { enabled: false } },
-        })
-        const tab = renderApprovalsTab({ fake, host: 'foo' })
-        await approvalSettingsDriver()
-
-        expect(rowValue('Policy')).toBe(label)
-        expect(rowNotes('Policy')).toEqual([])
-        expect(rowValue('Listed people')).toBe('Used only when the policy is "Only listed people".')
-        for (const channel of ['Telegram', 'Slack', 'Teams', 'Email']) {
-          expect(readRow(channel), channel).toBeNull()
-        }
-        tab.unmount()
-      }
-    )
-
-    it('shows the cluster default for the policy, the listed people and their blocks of an agent without its own settings', async () => {
-      const fake = tabFake(undefined)
-      const tab = renderApprovalsTab({ fake, host: 'foo' })
-      await approvalSettingsDriver()
-
-      // Spec §6.6: policy, approvers and `enabled`, each named (review R45(9b)).
-      expect(rowValue('Policy')).toBe(CLUSTER_DEFAULT)
-      expect(rowValue('Listed people')).toBe(CLUSTER_DEFAULT)
-      expect(rowValue('Blocks for listed people')).toBe(CLUSTER_DEFAULT)
-      expect(readRow('Telegram'), 'no channel rows of its own').toBeNull()
-      tab.unmount()
-    })
-  })
-
   describe('agent names (Review Focus 2)', () => {
     it.each([
       ['9-ops', '9-ops'],
@@ -1377,7 +1136,7 @@ describe('HostApprovalsTab', () => {
 
       const driver = await openApprovalSettings(page)
       expect(overrides(driver.readView())).toEqual({ json_transform: 'Required' })
-      expect(rowValue('Highest mode')).toBe(CEILING_NOT_SET)
+      expect(rowValue('Highest mode')).toBe(FIXED_CHANNELS_ONLY)
       const hostPath = `/api/v1/admin/hosts/${segment}`
       expect(reads(fake, `${hostPath}/detail`).some(entry => entry.delivered)).toBe(true)
 

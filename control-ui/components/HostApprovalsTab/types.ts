@@ -8,6 +8,7 @@ import type {
   OffSwitchOutcome,
   SettingsBase,
   SettingsDraft,
+  SettingsSaveOutcome,
 } from '@lib/hostApprovalSave'
 
 export interface HostApprovalsTabProps {
@@ -97,16 +98,6 @@ export interface FailedResultProps {
   outcome: FailedOffSwitch
 }
 
-export interface ReadViewProps {
-  /** The Host the tab shows. */
-  host: HostResource
-}
-
-export interface ApprovalModesViewProps extends ReadViewProps {
-  /** The view's heading, which the tab focuses after a Retry that loads. */
-  headingRef?: Ref<HTMLHeadingElement>
-}
-
 export interface ReadRowProps {
   label: string
   /** The row's value, shown first. */
@@ -188,4 +179,46 @@ export type ModesCard = {
   applyOwnToolsWrite(readGeneration: number | undefined, generation: number | undefined): void
   /** A raise-guard stop (§6.9 step 6): the stop's read generation becomes the base's. */
   applyGuardStop(generation: number): void
+}
+
+/** A "Set to Manual now" run of this tab that stored Manual or found it (spec section 6.3 B1). */
+export type ModesCardSwitchEvent = {
+  /** Grows with each run, so the card tells one run from the next. */
+  seq: number
+  stored: HostResource
+  kind: 'saved' | 'already'
+  /** The run's own write created the agent's approval block. */
+  created: boolean
+}
+
+/** A per-tool save of this tab answered by its PUT (spec section 6.9, card state, D3g). */
+export type ModesCardToolsWrite = {
+  /** Grows with each save, so the card tells one save from the next. */
+  seq: number
+  /** The generation of the fresh read whose PUT answered; undefined when unknown. */
+  readGeneration: number | undefined
+  /** The answer's generation; undefined when unknown. */
+  generation: number | undefined
+}
+
+/** What the tab passes the Modes and channels card. */
+export type ModesCardProps = {
+  /** The agent the tab shows. */
+  host: string
+  /** `view().host` of the tab's display state. */
+  stored: HostResource | null
+  /** `view().settingsSource`, from the same `view()` call as `stored`. */
+  source: ApprovalDisplayView['settingsSource']
+  /** The tab's newest load has not settled: the Save release. */
+  loadPending: boolean
+  /** Block-creating writes of this tab instance so far (the switch, a per-tool first save). */
+  ownBlockCreations: number
+  /** The card's heading, which the tab focuses after a Retry that loads. */
+  headingRef?: Ref<HTMLHeadingElement>
+  /** The last switch run of this tab that stored Manual or found it; null before one. */
+  switchEvent: ModesCardSwitchEvent | null
+  /** The last per-tool save of this tab answered by its PUT; null before one. */
+  ownToolsWrite: ModesCardToolsWrite | null
+  /** Every card save that ends, with whether it was a first save. */
+  onSettled: (outcome: SettingsSaveOutcome, info: { firstSave: boolean }) => void
 }

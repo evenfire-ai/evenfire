@@ -5546,9 +5546,9 @@ td.cu-registry-description {
   margin-top: var(--cu-space-4);
 }
 
-/* The Approvals tab (HostApprovalsTab): the read views of the approval
-   settings above the per-tool section. The whole tab scrolls in the agent
-   page's scroll area. */
+/* The Approvals tab (HostApprovalsTab): the Modes and channels card above
+   the per-tool section. The whole tab scrolls in the agent page's scroll
+   area. */
 .cu-host-approvals-tab {
   display: grid;
   gap: var(--cu-space-5);
@@ -5600,11 +5600,26 @@ td.cu-registry-description {
   line-height: var(--cu-line-height-tight);
 }
 
-/* The Approval modes heading takes the focus after a Retry that loads, so keyboard users
-   are not dropped to the page body. */
+/* The Modes and channels heading takes the focus after a Retry that loads, so keyboard
+   users are not dropped to the page body. */
 .cu-host-approvals-tab__title:focus-visible {
   outline: 2px solid var(--cu-focus);
   outline-offset: 2px;
+}
+
+/* The Modes and channels card: its title with Edit beside it. */
+.cu-host-approvals-tab__card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--cu-space-3);
+}
+
+/* The card's Result lines, one per chat type, inside the Result row. */
+.cu-host-approvals-tab__card-result .cu-host-approvals-tab__row {
+  grid-template-columns: minmax(5rem, 7rem) minmax(0, 1fr);
+  padding: var(--cu-space-1) 0;
+  border-bottom: none;
 }
 
 .cu-host-approvals-tab__rows {

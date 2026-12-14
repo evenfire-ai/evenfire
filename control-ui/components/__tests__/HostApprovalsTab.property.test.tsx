@@ -266,9 +266,10 @@ const MODE_BY_LABEL: Readonly<Record<string, 'manual' | 'auto' | 'allow_all'>> =
   Auto: 'auto',
   'Allow all': 'allow_all',
 }
-/** The Highest mode value of an agent that stores no ceiling (#1828 M1). */
-const CEILING_NOT_SET_LABEL =
-  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
+/** The Highest mode value of an agent that stores no ceiling (#1828 M1, spec §6.2). */
+const FIXED_CHANNELS_ONLY_LABEL = 'Allow all in Telegram, Slack and Teams only'
+/** The label of the Modes and channels card's policy row (spec §6.2). */
+const POLICY_ROW_LABEL = 'Who can run above Manual from a channel'
 const POLICY_TEXT: Readonly<Record<'open' | 'cli_only' | 'designated_approvers', string>> = {
   open: 'Everyone',
   cli_only: 'Nobody (Desktop only)',
@@ -588,7 +589,7 @@ function manualEverywhere(host: unknown): boolean {
 function shownCeilingKey(label: string): string {
   const mode = MODE_BY_LABEL[label]
   if (mode !== undefined) return ceilingKeyOfBlock({ modeCeiling: mode })
-  if (label === CEILING_NOT_SET_LABEL) return ceilingKeyOfBlock({})
+  if (label === FIXED_CHANNELS_ONLY_LABEL) return ceilingKeyOfBlock({})
   return label
 }
 
@@ -1765,7 +1766,7 @@ type GroupValues =
   | { tools: Tools | null }
   | { block: boolean }
 
-/** The Policy row's value for a Host: the cluster default when it has no block. */
+/** The policy row's value for a Host: the cluster default when it has no block. */
 function policyKeyOf(host: unknown): string {
   const block = blockOf(host)
   if (block === undefined) return CLUSTER_DEFAULT_TEXT
@@ -1781,7 +1782,7 @@ function shownGroup(group: GroupName): GroupValues | null {
   if (mode === null) return null
   if (group === 'block') return { block: !inheritingShown(root) }
   if (group === 'settings') {
-    const policyValue = rowValue(root, 'Policy') ?? ''
+    const policyValue = rowValue(root, POLICY_ROW_LABEL) ?? ''
     return {
       ceiling: shownCeilingKey(mode),
       policy: policyValue.startsWith('Unknown policy') ? 'unknown' : policyValue,

@@ -105,7 +105,9 @@ export async function workflowJourney(page: Page, testInfo: TestInfo) {
   await test.step('Require approval for the real native workflow trigger on the Approvals tab', async () => {
     await page.getByRole('tab', { name: 'Approvals', exact: true }).click()
     await expect(page).toHaveURL(new RegExp(`/agents/${scenario.agentName}/approval-settings$`))
-    await page.getByRole('button', { name: 'Edit', exact: true }).click()
+    // The Modes and channels card has its own Edit: scope to the per-tool section.
+    const perTool = page.locator('#approval-per-tool-overrides')
+    await perTool.getByRole('button', { name: 'Edit', exact: true }).click()
     // `workflow_trigger` is a known tool with a conditional default, so it has its
     // own row; no custom row is added.
     await page.locator('#approval-workflow_trigger').selectOption('required')
@@ -145,7 +147,7 @@ export async function workflowJourney(page: Page, testInfo: TestInfo) {
     // Saving Required to a tool that already asks never loosens approval, so no
     // confirmation dialog is expected. The tab leaves edit view and shows the toast.
     await expect(page.getByText('Per-tool overrides saved.')).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
+    await expect(perTool.getByRole('button', { name: 'Edit', exact: true })).toBeVisible()
     await expect(page.locator('[data-tool-row="workflow_trigger"]')).toHaveAttribute(
       'data-tool-state',
       'required'

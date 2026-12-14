@@ -23,8 +23,8 @@ import {
 } from '@lib/hostApprovalSave'
 import { emitRootToast } from '@lib/rootToast'
 import { messageOf } from '@lib/unknownValue'
+import { ModesCard } from './ModesCard'
 import { OffSwitch } from './OffSwitch'
-import { ApprovalModesView, WhoCanRaiseView } from './ReadViews'
 import { InheritingBanner, ManifestBanner, manifestSignal, switchManifestWarning } from './banners'
 import {
   LOADING_LABEL,
@@ -106,8 +106,8 @@ function ReadViewsSkeleton() {
 /**
  * The Approvals tab of one agent. It owns its
  * loads, its error and loading state and its mounted flag, and reads nothing
- * of the page's. It shows "Set to Manual now", the read views of the approval
- * settings and the per-tool section.
+ * of the page's. It shows "Set to Manual now", the Modes and channels card and
+ * the per-tool section.
  *
  * **Loads.** Each load reads `/detail` with its own signal, so it never joins an
  * older read that could predate a write, and takes a new epoch in the agent's
@@ -194,8 +194,9 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
 
   // A Retry whose load applies removes the banner, and with it the
   // Retry that had the focus. The focus then moves to the tab's first
-  // heading, unless the admin has put it somewhere else since. `retriedRef`
-  // holds the display state whose Retry started the newest load.
+  // heading, the Modes and channels card's, unless the admin has put it
+  // somewhere else since. `retriedRef` holds the display state whose Retry
+  // started the newest load.
   const retriedRef = useRef<ApprovalTabState | null>(null)
   const headingRef = useRef<HTMLHeadingElement | null>(null)
   useEffect(() => {
@@ -448,11 +449,21 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
       {/* In every state of the tab, and always in this place, so a
           load that lands keeps its result and its focus. */}
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
-      {view.snapshot !== null ? (
-        <>
-          <ApprovalModesView headingRef={headingRef} host={view.snapshot} />
-          <WhoCanRaiseView host={view.snapshot} />
-        </>
+      {view.snapshot !== null && view.settingsSource !== null ? (
+        // The card shows its read view only, which is never dirty: this tab's
+        // own writes reach it as new data (`stored`, `source`), it starts no
+        // save, and so nothing calls its `onSettled`.
+        <ModesCard
+          headingRef={headingRef}
+          host={view.host}
+          loadPending={view.loadPending}
+          ownBlockCreations={0}
+          ownToolsWrite={null}
+          source={view.settingsSource}
+          stored={view.snapshot}
+          switchEvent={null}
+          onSettled={() => undefined}
+        />
       ) : view.loadPending ? (
         <ReadViewsSkeleton />
       ) : null}

@@ -3,7 +3,11 @@ import {
   RECONFIRM_NOT_SENT_MESSAGE,
 } from '@components/HostApprovalSection/constants'
 import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
-import type { EffectiveApproval, MessagingChannel } from '@lib/approvalEffective'
+import type {
+  EffectiveApproval,
+  MessagingChannel,
+  SessionChannelType,
+} from '@lib/approvalEffective'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
   IN_FLIGHT_RAISE_MESSAGE,
@@ -50,9 +54,11 @@ export function loadErrorText(message: string): string {
 /** A load whose answer holds no Host of the agent asked for: shown like a failed load. */
 export const NOT_THIS_AGENT_MESSAGE = "the answer did not hold this agent's settings."
 
-// ── Approval modes ─────────────────────────────────────────────────────────
+// ── Modes and channels ─────────────────────────────────────────────────────
 
-export const APPROVAL_MODES_TITLE = 'Approval modes'
+/** The card that shows and edits the approval settings (spec section 6.2). */
+export const MODES_CARD_TITLE = 'Modes and channels'
+export const EDIT_LABEL = 'Edit'
 export const HIGHEST_MODE_LABEL = 'Highest mode'
 
 export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
@@ -62,15 +68,15 @@ export const MODE_LABELS: Readonly<Record<ApprovalCeiling, string>> = {
 }
 
 /**
- * The Highest mode row of an agent that stores no `modeCeiling` (or no
- * approval settings): mcp-host reads it per channel.
+ * The highest mode of an agent that stores no `modeCeiling` (or no approval
+ * settings): mcp-host reads the ceiling per channel, Allow all for Telegram,
+ * Slack and Teams and Manual for Desktop and email.
  */
-export const CEILING_NOT_SET_TEXT =
-  "Not set: Manual for Desktop and email, Allow all for Telegram, Slack and Teams up to each channel's cap"
+export const FIXED_CHANNELS_ONLY_LABEL = 'Allow all in Telegram, Slack and Teams only'
 
-/** The first note under `CEILING_NOT_SET_TEXT`. */
-export const CEILING_NOT_SET_NOTE =
-  "This agent stores no highest mode, so Desktop and email sessions run at Manual and Telegram, Slack and Teams sessions at Allow all, up to each channel's cap."
+/** The first note under `FIXED_CHANNELS_ONLY_LABEL` in the read view. */
+export const FIXED_CHANNELS_ONLY_NOTE =
+  "Up to each channel's cap. Desktop and email stay at Manual."
 
 /**
  * What Allow all lets run in a Telegram, Slack or Teams session, where there
@@ -79,12 +85,12 @@ export const CEILING_NOT_SET_NOTE =
 export const FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION =
   "Telegram, Slack and Teams: gated calls run with no card, including tools set to Required. There is no approval step, so a guardrail 'ask' rule and creating or enabling a schedule on a stateless agent are refused."
 
-/** Auto's description in the Approval modes view. */
+/** Auto's full description, in the card's read view. */
 export const AUTO_DESCRIPTION =
-  'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address.'
+  'Read-only shell runs after a model check. http_request runs with no card; unless your platform team set an HTTP allowlist, it can reach any public address. git_read runs with no card when it returns only names and metadata.'
 
 /**
- * Allow all's description in the Approval modes view. Telegram, Slack and
+ * Allow all's full description, in the card's read view. Telegram, Slack and
  * Teams have no approval step at Allow all; Desktop and email keep the cards
  * of cron_manage and guardrail 'ask' rules.
  */
@@ -103,12 +109,6 @@ export function manualDescription(skip: string): string {
 /** The Skip list of an agent with approval settings and no Skip override. */
 export const NO_SKIP_TEXT = 'none'
 
-/**
- * The Skip list of an agent with no approval settings of its own: mcp-host
- * then reads the tools from the cluster default.
- */
-export const CLUSTER_DEFAULT_SKIP_TEXT = 'any the cluster default sets to Skip, not shown here'
-
 export function neverAskSummary(count: number): string {
   return `Tools that never ask (${count})`
 }
@@ -118,15 +118,6 @@ export const JUDGE_LABEL = 'Shell judge'
 export const JUDGE_NOTE = 'Which model judges shell commands in Auto.'
 /** The judge row's model when `shellClassifierModel` is absent. */
 export const JUDGE_DEFAULT_MODEL = 'default'
-
-/**
- * `allowModeChange` per channel. Telegram, Slack and Teams sessions do not
- * change modes: on, they run at Allow all up to the highest mode; off caps
- * them at Manual. On email it lets a session store a mode above Manual.
- */
-export const CHANNEL_SWITCHES_LABEL = 'Channels that may run above Manual'
-/** Desktop chats may run above Manual in any case, up to the highest mode. */
-export const DESKTOP_SWITCH_TEXT = 'Desktop always'
 
 /** The channel order of the tab's layout. */
 export const CHANNEL_ORDER = ['telegram', 'slack', 'teams', 'email'] as const
@@ -138,17 +129,19 @@ export const CHANNEL_LABELS: Readonly<Record<(typeof CHANNEL_ORDER)[number], str
   email: 'Email',
 }
 
+/** Each Result line's chat type: Desktop is every session over the RPC channel. */
+export const RESULT_CHANNEL_LABELS: Readonly<Record<SessionChannelType, string>> = {
+  rpc: 'Desktop',
+  ...CHANNEL_LABELS,
+}
+
 /**
- * The channel rows read the agent's approval settings for each channel type,
- * not the channels connected to it: a type with no entry still takes its
- * default, as mcp-host reads it.
+ * The card's settings are the agent's approval settings for each channel
+ * type, not the channels connected to it: a type with no entry still takes
+ * its default, as mcp-host reads it.
  */
 export const CHANNEL_SETTINGS_NOTE =
   'Settings for each channel type, whether or not this agent has that channel connected.'
-
-export function onOff(value: boolean): string {
-  return value ? 'on' : 'off'
-}
 
 // ── Who can run above Manual from a channel ──────────────────────────────
 
@@ -157,29 +150,27 @@ export function onOff(value: boolean): string {
  * and `enabled`, decide whose channel sessions may run above Manual: a
  * Telegram, Slack or Teams session at Allow all, or an email session that
  * stored a higher mode (mcp-host approverPolicy.ts). mcp-host reads
- * `approvers` and `enabled` under no other policy. Neither decides who answers
- * an approval card.
+ * `approvers` and `enabled` under no other policy.
  */
-export const WHO_CAN_RAISE_TITLE = 'Who can run above Manual from a channel'
-export const POLICY_LABEL = 'Policy'
+export const WHO_CAN_RAISE_LABEL = 'Who can run above Manual from a channel'
 export const DESIGNATED_APPROVERS_LABEL = 'Only listed people'
-/**
- * The row that stands for every channel's `approvers`: on an inheriting
- * agent, and under any policy but `designated_approvers`.
- */
-export const LISTED_PEOPLE_LABEL = 'Listed people'
-/** Under any policy but `designated_approvers`, which alone reads the listed people. */
-export const LISTED_PEOPLE_UNUSED_TEXT = `Used only when the policy is "${DESIGNATED_APPROVERS_LABEL}".`
-/** On an inheriting agent, the row that stands for every channel's `enabled`. */
-export const LISTED_PEOPLE_BLOCKS_LABEL = 'Blocks for listed people'
-/** Under `designated_approvers`: what the channel rows list, and for whom. */
-export const LISTED_PEOPLE_NOTE =
-  "Sessions of the people listed for a channel type may run above Manual where that channel allows it, unless that type is blocked for listed people. Everyone else's sessions there run at Manual."
 /** A channel's `enabled: false` under `designated_approvers`: its listed people run at Manual too. */
 export const BLOCKED_FOR_LISTED_TEXT = 'Blocked for listed people'
-export const NO_APPROVERS_TEXT = 'No approvers listed'
-/** An email approver is matched on the From address. */
+/** A listed email address is matched on the From address. */
 export const EMAIL_APPROVER_NOTE = 'Anyone who can send mail as this address counts.'
+
+/** The Result section of the card: one line per chat type. */
+export const RESULT_LABEL = 'Result'
+
+/**
+ * The line under a channel's Result line, in the read view, under "Only
+ * listed people": the people listed for that channel type, and for email who
+ * counts as one of them.
+ */
+export function listedPeopleNote(people: readonly string[], email: boolean): string {
+  const listed = `Listed: ${people.join(', ')}`
+  return email ? `${listed}. ${EMAIL_APPROVER_NOTE}` : listed
+}
 
 function firstSavePolicyLabel(value: FirstSavePolicy): string {
   // Both policies have an option. Were one dropped, the raw value shows: a

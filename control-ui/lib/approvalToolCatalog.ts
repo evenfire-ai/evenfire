@@ -24,7 +24,7 @@ export interface ApprovalToolCatalogEntry {
 }
 
 // The conditions texts describe the tool's default behaviour with no override.
-// What each approval mode does is stated by the Approval modes view, not here.
+// What each approval mode does is stated by the Modes and channels card, not here.
 // cron_manage's last sentence is mcp-host's forced gate for create and enable
 // on a stateless Host that allows cron management, which also runs in tasks
 // fired by a schedule (mcpApprovalGateController.ts, cronManageGateOnly); it
