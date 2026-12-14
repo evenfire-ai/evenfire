@@ -73,13 +73,16 @@ vi.mock('@slack/web-api', () => ({
 
 let ChannelReader: typeof import('../src/main').ChannelReader
 let SlackAdapter: typeof import('../src/channels/slack').SlackAdapter
-let channelRunErrorText: typeof import('../src/channels/slackText').channelRunErrorText
+let planSlackReply: typeof import('../src/channels/slackText').planSlackReply
+let runErrorText: typeof import('../src/channels/slackText').runErrorText
+let deliverSlackAnswerOutcome: typeof import('../src/channels/slackDelivery').deliverSlackAnswerOutcome
 
 beforeAll(async () => {
   process.env.CLERUM_DEV_MODE = 'true'
   ;({ ChannelReader } = await import('../src/main'))
   ;({ SlackAdapter } = await import('../src/channels/slack'))
-  ;({ channelRunErrorText } = await import('../src/channels/slackText'))
+  ;({ planSlackReply, runErrorText } = await import('../src/channels/slackText'))
+  ;({ deliverSlackAnswerOutcome } = await import('../src/channels/slackDelivery'))
 })
 
 function slackMessage(content: string): Message {
@@ -229,10 +232,10 @@ describe('Slack long replies', () => {
 
   it('edits the acknowledgement with the first chunk and posts the rest', async () => {
     vi.useFakeTimers()
-    const prose = `${'review '.repeat(520)}\n`
+    const prose = `${'review '.repeat(1_650)}\n`
     const fence = '```\n' + 'const alpha = 1\n'.repeat(40) + '```\n'
     const text = `${prose}${fence}${'tail '.repeat(200)}`
-    expect(text.slice(0, 4_000).includes(fence)).toBe(false)
+    expect(text.slice(0, 12_000).includes(fence)).toBe(false)
     const { instance, editMessage, sendMessage, adapter } = reader({ response: text })
     const handle = progressHandle(instance)
 
@@ -246,8 +249,8 @@ describe('Slack long replies', () => {
     }
     const lastEdit = String(editMessage.mock.calls.at(-1)?.[2])
     const posted = sendMessage.mock.calls.slice(1).map(call => String(call[1]))
-    expect(lastEdit.length).toBeLessThanOrEqual(4_000)
-    expect(lastEdit).not.toBe(text.slice(0, 4_000))
+    expect(lastEdit.length).toBeLessThanOrEqual(12_000)
+    expect(lastEdit).not.toBe(text.slice(0, 12_000))
     expect([lastEdit, ...posted].join('')).toBe(text)
     expect([lastEdit, ...posted].some(part => part.includes(fence))).toBe(true)
     expect(posted.length).toBeGreaterThan(0)
@@ -275,9 +278,8 @@ describe('Slack long replies', () => {
       await handle.handleMessageWithProgress(slackMessage('hello'), adapter)
       await vi.advanceTimersByTimeAsync(2_000)
 
-      expect(editMessage.mock.calls.map(call => String(call[2])).at(-1)).toContain(
-        "couldn't finish this request (Slack msg_too_long)"
-      )
+      // The reason is in the log and not in the chat.
+      expect(editMessage.mock.calls.map(call => String(call[2])).at(-1)).toBe(runErrorText(true))
       const logged = consoleError.mock.calls.map(call => String(call[0])).join('\n')
       expect(logged).toContain('task-long')
       expect(logged).toContain('msg_too_long')
@@ -288,7 +290,7 @@ describe('Slack long replies', () => {
 
   it('keeps a long Slack answer intact when tool steps are present', async () => {
     vi.useFakeTimers()
-    const response = `${'word '.repeat(1_200)}TAIL`
+    const response = `${'word '.repeat(3_000)}TAIL`
     deliveredSteps.push({ displayName: 'Read', state: 'success' })
     const { instance, editMessage, sendMessage, adapter } = reader({ response })
     const handle = progressHandle(instance)
@@ -526,7 +528,7 @@ describe('Slack long replies', () => {
 
   it('shows an error when a follow-up post returns no ts and keeps the first chunk', async () => {
     vi.useFakeTimers()
-    const text = `${'review '.repeat(900)}end`
+    const text = `${'review '.repeat(2_000)}end`
     const sendMessage = vi.fn(async (_channelId: string, content: string) => {
       if (content.includes('Processing') || content.includes("couldn't finish")) return 'status-1'
       return undefined
@@ -544,13 +546,316 @@ describe('Slack long replies', () => {
     const edits = editMessage.mock.calls
       .filter(call => call[1] === processingId)
       .map(call => String(call[2]))
-    expect(edits.at(-1)?.length).toBeLessThanOrEqual(4_000)
+    expect(edits.at(-1)?.length).toBeLessThanOrEqual(12_000)
     expect(edits.at(-1)).not.toContain("couldn't finish")
     expect(
       sendMessage.mock.calls
         .map(call => String(call[1]))
         .some(value => value.includes("couldn't finish"))
     ).toBe(true)
+  })
+})
+
+/** What Slack receives for raw `text`. Production has no unescape, so the tests compare this way. */
+function asSent(text: string): string {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+
+const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+
+describe('Slack answer pieces', () => {
+  it.each([
+    { sent: 3_999, markdown: [3_999], plain: [3_999] },
+    { sent: 4_000, markdown: [4_000], plain: [4_000] },
+    { sent: 4_001, markdown: [4_001], plain: [4_000] },
+    { sent: 11_999, markdown: [11_999], plain: [4_000] },
+    { sent: 12_000, markdown: [12_000], plain: [4_000] },
+    { sent: 12_001, markdown: [12_000, 1], plain: [4_000, 1] },
+  ])(
+    'cuts an answer of $sent characters as sent to the block and text limits',
+    ({ sent, markdown, plain }) => {
+      // `&` is sent as five characters, so the raw answer is four shorter.
+      const answer = `&${'a'.repeat(sent - 5)}`
+      expect(asSent(answer)).toHaveLength(sent)
+
+      const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+
+      expect(messages.map(piece => piece.markdown.length)).toEqual(markdown)
+      expect(messages.map(piece => piece.text.length)).toEqual(plain)
+      expect(messages.map(piece => piece.markdown).join('')).toBe(asSent(answer))
+    }
+  )
+
+  it('splits no surrogate pair at either limit', () => {
+    // One pair across character 4,000 and one across character 12,000.
+    const answer = `${'a'.repeat(3_999)}😀${'a'.repeat(7_998)}😀${'b'.repeat(20)}`
+    const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+
+    expect(messages.map(piece => piece.markdown.length)).toEqual([11_999, 22])
+    expect(messages[0]?.text).toHaveLength(3_999)
+    for (const piece of messages) {
+      expect(piece.markdown).not.toMatch(LONE_SURROGATE)
+      expect(piece.text).not.toMatch(LONE_SURROGATE)
+    }
+    expect(messages.map(piece => piece.markdown).join('')).toBe(answer)
+  })
+
+  it('splits no escaped character at either limit', () => {
+    // Every `<` is sent as four characters, after one that shifts them off the limits.
+    const answer = `a${'<'.repeat(4_000)}`
+    const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+
+    expect(messages.map(piece => piece.markdown.length)).toEqual([11_997, 4_004])
+    expect(messages.map(piece => piece.text.length)).toEqual([3_997, 4_000])
+    for (const piece of messages) {
+      expect(piece.markdown).toMatch(/^a?(&lt;)+$/)
+      expect(piece.text).toMatch(/^a?(&lt;)+$/)
+    }
+    expect(messages.map(piece => piece.markdown).join('')).toBe(asSent(answer))
+  })
+
+  it('keeps a code block of 12,000 characters as a message and uploads a longer one', () => {
+    const fence = (length: number) => '```\n' + 'x'.repeat(length - 8) + '\n```'
+    expect(fence(12_000)).toHaveLength(12_000)
+
+    expect(planSlackReply(fence(12_000))).toEqual([
+      { kind: 'message', markdown: fence(12_000), text: fence(12_000).slice(0, 4_000) },
+    ])
+    expect(planSlackReply(fence(12_001))).toEqual([
+      { kind: 'snippet', filename: 'reply-part-1.txt', text: fence(12_001) },
+    ])
+  })
+
+  it('drops the blank space that does not fit beside a full piece', () => {
+    const full = 'a'.repeat(12_000)
+    expect(planSlackReply(`${full}\n\n\n`)).toEqual([
+      { kind: 'message', markdown: full, text: full.slice(0, 4_000) },
+    ])
+  })
+
+  it('sends at most eight follow-up messages and uploads the rest', () => {
+    const paragraph = (index: number) => `${index} ${'a'.repeat(11_900)}`
+    const answer = Array.from({ length: 12 }, (_, index) => paragraph(index)).join('\n\n')
+    const pieces = planSlackReply(answer)
+
+    expect(pieces.map(piece => piece.kind)).toEqual([
+      ...Array.from({ length: 9 }, () => 'message'),
+      'snippet',
+    ])
+    expect(pieces.at(-1)).toEqual(expect.objectContaining({ filename: 'reply-rest.txt' }))
+    expect(
+      pieces.map(piece => (piece.kind === 'message' ? piece.markdown : piece.text)).join('')
+    ).toBe(answer)
+  })
+})
+
+/** The shape @slack/web-api throws for a platform error. */
+function slackRefusal(code: string): Error {
+  return Object.assign(new Error(`An API error occurred: ${code}`), {
+    code: 'slack_webapi_platform_error',
+    data: { ok: false, error: code },
+  })
+}
+
+describe('Slack answer delivery without edit', () => {
+  const THREE_PIECES = `${'review '.repeat(4_500)}end`
+  const FENCE = '```\n' + 'x'.repeat(13_000) + '\n```'
+  const INTRO = 'Here is the module.\n\n'
+
+  type PostOutcome = 'posted' | 'no id' | Error
+
+  /** Delivers through a real SlackAdapter whose client answers each post in turn. */
+  async function deliver(answer: string, postOutcomes: PostOutcome[], uploadError?: Error) {
+    const slack = new SlackAdapter()
+    const clientIndex = slackClients.length
+    await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
+    const client = slackClients[clientIndex]!
+    for (const [index, outcome] of postOutcomes.entries()) {
+      client.chat.postMessage.mockImplementationOnce(async () => {
+        if (outcome instanceof Error) throw outcome
+        return outcome === 'posted' ? { ok: true, ts: `1710000001.00000${index}` } : { ok: true }
+      })
+    }
+    if (uploadError) client.files.uploadV2.mockRejectedValueOnce(uploadError)
+    const onApiError = vi.fn((_err: unknown, _op: string) => undefined)
+
+    const outcome = await deliverSlackAnswerOutcome(
+      {
+        taskId: 'task-thread',
+        post: async (content, fallbackText) => {
+          const ts = await slack.sendMessage(
+            'D123',
+            fallbackText ?? content,
+            '1710000000.000001',
+            undefined,
+            {
+              runId: 'task-thread',
+              ...(fallbackText === undefined ? {} : { slackMarkdown: content }),
+            }
+          )
+          if (!ts) throw new Error('slack_post_failed')
+        },
+        uploadSnippet: (filename, text) =>
+          slack.uploadTextSnippet('D123', text, filename, '1710000000.000001', 'task-thread'),
+        onApiError,
+      },
+      answer
+    )
+
+    const posts = client.chat.postMessage.mock.calls.map(
+      call => call[0] as { text: string; blocks?: Array<{ type: string; text: string }> }
+    )
+    return {
+      outcome,
+      /** The Markdown of each post, or its plain text when it carried no block. */
+      posts: posts.map(post => post.blocks?.[0]?.text ?? post.text),
+      blockCounts: posts.map(post => post.blocks?.length ?? 0),
+      uploads: client.files.uploadV2.mock.calls.length,
+      updates: client.chat.update.mock.calls.length,
+      failedOps: onApiError.mock.calls.map(call => call[1]),
+    }
+  }
+
+  function markdownOf(answer: string): string[] {
+    return planSlackReply(answer).flatMap(piece =>
+      piece.kind === 'message' ? [piece.markdown] : []
+    )
+  }
+
+  it('posts every piece in order, one block in each, and edits nothing', async () => {
+    const pieces = markdownOf(THREE_PIECES)
+    expect(pieces).toHaveLength(3)
+
+    const run = await deliver(THREE_PIECES, ['posted', 'posted', 'posted'])
+
+    expect(run).toEqual({
+      outcome: { result: 'delivered', posted: true },
+      posts: pieces,
+      blockCounts: [1, 1, 1],
+      uploads: 0,
+      updates: 0,
+      failedOps: [],
+    })
+    expect(run.posts.join('')).toBe(THREE_PIECES)
+  })
+
+  it('posts the error text after the pieces already posted when a later piece fails', async () => {
+    const [first, second] = markdownOf(THREE_PIECES)
+
+    const run = await deliver(THREE_PIECES, ['posted', slackRefusal('internal_error'), 'posted'])
+
+    expect(run).toEqual({
+      outcome: { result: 'error', posted: true },
+      posts: [first, second, runErrorText(true)],
+      blockCounts: [1, 1, 0],
+      uploads: 0,
+      updates: 0,
+      failedOps: ['chat.postMessage'],
+    })
+  })
+
+  it('posts the error text when a snippet upload fails after a posted piece', async () => {
+    const run = await deliver(
+      `${INTRO}${FENCE}`,
+      ['posted', 'posted'],
+      slackRefusal('missing_scope')
+    )
+
+    expect(run).toEqual({
+      outcome: { result: 'error', posted: true },
+      posts: [INTRO, runErrorText(false)],
+      blockCounts: [1, 0],
+      uploads: 1,
+      updates: 0,
+      failedOps: ['files.upload'],
+    })
+  })
+
+  it('uploads an answer that is one oversize code block and posts no message', async () => {
+    const run = await deliver(FENCE, [])
+
+    expect(run).toEqual({
+      outcome: { result: 'delivered', posted: true },
+      posts: [],
+      blockCounts: [],
+      uploads: 1,
+      updates: 0,
+      failedOps: [],
+    })
+  })
+
+  // Every case starts with a first piece that Slack did not take, so no piece is written.
+  it.each([
+    {
+      name: 'a refused block: the error text goes out with no block',
+      first: slackRefusal('invalid_blocks'),
+      last: 'posted' as const,
+      retryable: true,
+      outcome: { result: 'error', posted: true },
+    },
+    {
+      name: 'a post that returned no message id',
+      first: 'no id' as const,
+      last: 'posted' as const,
+      retryable: true,
+      outcome: { result: 'error', posted: true },
+    },
+    {
+      name: 'a permanent refusal, and the error text is posted',
+      first: slackRefusal('channel_not_found'),
+      last: 'posted' as const,
+      retryable: false,
+      outcome: { result: 'error', posted: true },
+    },
+    {
+      name: 'a permanent refusal of both posts',
+      first: slackRefusal('channel_not_found'),
+      last: slackRefusal('is_archived'),
+      retryable: false,
+      outcome: { result: 'error', posted: false },
+    },
+    {
+      name: 'a permanent refusal, and only the last post can be tried again',
+      first: slackRefusal('channel_not_found'),
+      last: slackRefusal('internal_error'),
+      retryable: false,
+      outcome: { result: 'unposted', posted: false },
+    },
+    {
+      name: 'a temporary refusal, and the last post returned no message id',
+      first: slackRefusal('internal_error'),
+      last: 'no id' as const,
+      retryable: true,
+      outcome: { result: 'unposted', posted: false },
+    },
+  ])('tries the error text once after $name', async ({ first, last, retryable, outcome }) => {
+    const run = await deliver('A short answer.', [first, last])
+
+    expect(run).toEqual({
+      outcome,
+      posts: ['A short answer.', runErrorText(retryable)],
+      blockCounts: [1, 0],
+      uploads: 0,
+      updates: 0,
+      failedOps:
+        last === 'posted' ? ['chat.postMessage'] : ['chat.postMessage', 'chat.postMessage'],
+    })
+  })
+
+  it('ends with an error when a piece was posted and the error text was not', async () => {
+    const [first, second] = markdownOf(THREE_PIECES)
+    const refusal = slackRefusal('internal_error')
+
+    const run = await deliver(THREE_PIECES, ['posted', refusal, refusal])
+
+    expect(run).toEqual({
+      outcome: { result: 'error', posted: true },
+      posts: [first, second, runErrorText(true)],
+      blockCounts: [1, 1, 0],
+      uploads: 0,
+      updates: 0,
+      failedOps: ['chat.postMessage', 'chat.postMessage'],
+    })
   })
 })
 
@@ -888,7 +1193,7 @@ describe('Slack runs with an approval or a long reply', () => {
 
   it('a prompt read during a chunked delivery is not shown', async () => {
     vi.useFakeTimers()
-    const answer = `${'review '.repeat(900)}end`
+    const answer = `${'review '.repeat(2_000)}end`
     const heldRead = deferred<unknown>()
     let reads = 0
     const getTaskResult = vi.fn(() => {
@@ -941,7 +1246,7 @@ describe('Slack runs with an approval or a long reply', () => {
 
   it('a cancelled terminal during a chunked delivery adds no edit', async () => {
     vi.useFakeTimers()
-    const answer = `${'review '.repeat(1_500)}end`
+    const answer = `${'review '.repeat(4_500)}end`
     const heldPost = deferred<string>()
     let posts = 0
     const sendMessage = vi.fn(async (_channelId: string, content: string) => {
@@ -984,8 +1289,8 @@ describe('Slack runs with an approval or a long reply', () => {
   it('uploads an oversize fence through a real SlackAdapter and posts no fence', async () => {
     vi.useFakeTimers()
     const paragraph = 'Here is the generated module.'
-    const fence = '```\n' + 'const alpha = 1\n'.repeat(320) + '```'
-    expect(fence.length).toBeGreaterThan(5_000)
+    const fence = '```\n' + 'const alpha = 1\n'.repeat(800) + '```'
+    expect(fence.length).toBeGreaterThan(12_000)
     const answer = `${paragraph}\n\n${fence}`
     const slack = new SlackAdapter()
     const clientsBefore = slackClients.length
@@ -1024,7 +1329,7 @@ describe('Slack runs with an approval or a long reply', () => {
   it('an oversize fence on a non-Slack adapter ends in the error text', async () => {
     vi.useFakeTimers()
     const paragraph = 'Here is the generated module.'
-    const fence = '```\n' + 'const alpha = 1\n'.repeat(320) + '```'
+    const fence = '```\n' + 'const alpha = 1\n'.repeat(800) + '```'
     const answer = `${paragraph}\n\n${fence}`
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
     // A mock adapter: production cannot pair a Slack message with it.
@@ -1047,7 +1352,7 @@ describe('Slack runs with an approval or a long reply', () => {
       expect(jsonLines(errors, 'slack_api_error')).toEqual([
         expect.objectContaining({ taskId: 'task-long', op: 'files.upload' }),
       ])
-      expect([...edits, ...sends]).toContain(channelRunErrorText('Slack slack_adapter_required'))
+      expect([...edits, ...sends]).toContain(runErrorText(true))
     } finally {
       errors.mockRestore()
     }

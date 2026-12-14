@@ -1,114 +1,146 @@
-import { type SlackFollowUp, channelRunErrorText, planSlackReply } from './slackText'
+import { planSlackReply, runErrorText } from './slackText'
 
+const ANSWER_CONTINUES =
+  'The answer is too long for one Slack edit. The rest is in the following message.'
+
+/**
+ * The Slack calls of one answer. A write that Slack did not take must reject:
+ * a `post` that returns no message id is a failed post.
+ *
+ * `edit` and `post` get `fallbackText` for a piece of the answer: `content` is
+ * then the Markdown as sent (`slackMarkdown`) and `fallbackText` the plain text
+ * beside it. Without it `content` is a fixed plain text, to send with no block.
+ */
 export interface SlackAnswerDelivery {
   taskId: string
-  edit: (text: string) => Promise<void>
-  post: (text: string) => Promise<void>
+  /** Writes over the status message. Absent when the run has none. */
+  edit?: (content: string, fallbackText?: string) => Promise<void>
+  post: (content: string, fallbackText?: string) => Promise<void>
   uploadSnippet: (filename: string, text: string) => Promise<void>
+  /** Logs the failure: its reason reaches no chat. */
   onApiError: (err: unknown, op: 'chat.update' | 'chat.postMessage' | 'files.upload') => void
 }
 
 export type SlackAnswerResult = 'delivered' | 'error' | 'unposted'
 
+export interface SlackAnswerOutcome {
+  result: SlackAnswerResult
+  /**
+   * True when the conversation shows something of this delivery: at least one
+   * piece was written, or the error text was. An `'error'` result can have
+   * either value.
+   */
+  posted: boolean
+}
+
+/** `deliverSlackAnswerOutcome` for a caller that needs only the result. */
+export async function deliverSlackAnswer(
+  delivery: SlackAnswerDelivery,
+  text: string
+): Promise<SlackAnswerResult> {
+  return (await deliverSlackAnswerOutcome(delivery, text)).result
+}
+
 /**
- * Edit the acknowledgement with the first chunk and send the rest as
- * follow-up messages or snippet files. When the acknowledgement edit fails,
- * every piece of the answer is posted or uploaded as a new message and the
- * acknowledgement is then edited to point to them; if that pointer edit
- * fails, the failure is reported through `onApiError` and the result is still
- * `'delivered'`, because every piece was written. When a Slack API failure
- * leaves the answer incomplete, the delivery attempts an error edit, or an
- * error post when the acknowledgement was already edited or that edit fails,
- * and the result is `'error'`. When no Slack call succeeded the result is
+ * Write the pieces of an answer in order, as messages or snippet files, and
+ * stop at the first piece that fails.
+ *
+ * With `edit`, the first piece goes over the status message. When that edit
+ * fails, every piece is posted or uploaded and the status message is then
+ * edited to point to them; if that pointer edit fails, the failure is reported
+ * through `onApiError` and the result is still `'delivered'`, because every
+ * piece was written. Without `edit` every piece is posted or uploaded and
+ * nothing is edited.
+ *
+ * When a piece fails, the delivery writes the error text: as an edit while it
+ * has not edited the status message, otherwise, or when that edit fails, as a
+ * post.
+ * The result is then `'error'`. When nothing at all was written it is
  * `'unposted'` and the caller retries, unless the last call (the post of the
  * error text) failed with a permanent Slack error code: then the result is
  * `'error'` with nothing written. An `'unposted'` delivery edits nothing
  * itself: the result loop leaves the status message as it is, and the
  * terminal-event and stream-error callers write their own status text over it.
  */
-export async function deliverSlackAnswer(
+export async function deliverSlackAnswerOutcome(
   delivery: SlackAnswerDelivery,
   text: string
-): Promise<SlackAnswerResult> {
-  const plan = planSlackReply(text)
-  let reason = 'the reply could not be posted'
-  let reasonSet = false
+): Promise<SlackAnswerOutcome> {
+  const { edit } = delivery
+  const pieces = planSlackReply(text)
+  const first = pieces[0]
+  let pending = pieces
+  let posted = false
+  let statusEdited = false
+  // The first failure decides the error text.
+  let failureCode: string | null = null
   const noteFailure = (err: unknown) => {
-    if (reasonSet) return
-    reason = slackFailureReason(err)
-    reasonSet = true
-  }
-  let editedAcknowledgement = false
-
-  try {
-    await delivery.edit(plan.acknowledgement)
-    editedAcknowledgement = true
-  } catch (err) {
-    noteFailure(err)
-    delivery.onApiError(err, 'chat.update')
+    failureCode ??= slackErrorCode(err)
   }
 
-  const pending: SlackFollowUp[] = editedAcknowledgement
-    ? plan.followUps
-    : [
-        plan.acknowledgementIsPlaceholder
-          ? null
-          : ({ kind: 'message', text: plan.acknowledgement } as SlackFollowUp),
-        ...plan.followUps,
-      ].filter((part): part is SlackFollowUp => part !== null)
-
-  let followUpsDelivered = true
-  let followUpsWritten = 0
-  for (const part of pending) {
+  if (edit && first) {
     try {
-      if (part.kind === 'message') await delivery.post(part.text)
-      else await delivery.uploadSnippet(part.filename, part.text)
-      followUpsWritten += 1
+      if (first.kind === 'message') await edit(first.markdown, first.text)
+      else await edit(ANSWER_CONTINUES)
+      statusEdited = true
+      if (first.kind === 'message') {
+        posted = true
+        pending = pieces.slice(1)
+      }
     } catch (err) {
       noteFailure(err)
-      delivery.onApiError(err, part.kind === 'message' ? 'chat.postMessage' : 'files.upload')
-      followUpsDelivered = false
+      delivery.onApiError(err, 'chat.update')
+    }
+  }
+
+  let complete = true
+  for (const piece of pending) {
+    try {
+      if (piece.kind === 'message') await delivery.post(piece.markdown, piece.text)
+      else await delivery.uploadSnippet(piece.filename, piece.text)
+      posted = true
+    } catch (err) {
+      noteFailure(err)
+      delivery.onApiError(err, piece.kind === 'message' ? 'chat.postMessage' : 'files.upload')
+      complete = false
       break
     }
   }
 
-  if (editedAcknowledgement && followUpsDelivered) return 'delivered'
-  if (!editedAcknowledgement && followUpsDelivered && pending.length > 0) {
+  if (complete) {
+    if (edit && first && !statusEdited) {
+      try {
+        await edit('The answer is in the following message.')
+      } catch (err) {
+        // Every piece of the answer is posted or uploaded. Only this pointer on
+        // the status message failed, so the answer is delivered and the status
+        // message keeps its last content.
+        delivery.onApiError(err, 'chat.update')
+      }
+    }
+    return { result: 'delivered', posted }
+  }
+
+  const errorText = runErrorText(!SLACK_PERMANENT_ERROR_CODES.has(failureCode ?? ''))
+  // The status message already shows the first piece, or says that the answer
+  // follows. A second edit would wipe it, so the error is a post of its own and
+  // the run is still terminal.
+  if (edit && !statusEdited) {
     try {
-      await delivery.edit('The answer is in the following message.')
+      await edit(errorText)
+      return { result: 'error', posted: true }
     } catch (err) {
-      // Every piece of the answer is posted or uploaded. Only this pointer on
-      // the status message failed, so the answer is delivered and the status
-      // message keeps its last content.
       delivery.onApiError(err, 'chat.update')
     }
-    return 'delivered'
   }
-
-  const errorText = channelRunErrorText(reason)
-  if (editedAcknowledgement) {
-    // The acknowledgement already shows the first chunk. A second edit would
-    // wipe it, so the error is a follow-up and the run is still terminal.
-    try {
-      await delivery.post(errorText)
-    } catch (err) {
-      delivery.onApiError(err, 'chat.postMessage')
-    }
-    return 'error'
-  }
-
   try {
-    await delivery.edit(errorText)
+    await delivery.post(errorText)
+    return { result: 'error', posted: true }
   } catch (err) {
-    delivery.onApiError(err, 'chat.update')
-    try {
-      await delivery.post(errorText)
-    } catch (postErr) {
-      delivery.onApiError(postErr, 'chat.postMessage')
-      if (followUpsWritten === 0 && !isPermanentSlackError(postErr)) return 'unposted'
-    }
+    delivery.onApiError(err, 'chat.postMessage')
+    const retry = !posted && !statusEdited && !isPermanentSlackError(err)
+    return { result: retry ? 'unposted' : 'error', posted }
   }
-  return 'error'
 }
 
 /**
@@ -128,12 +160,6 @@ const SLACK_PERMANENT_ERROR_CODES: ReadonlySet<string> = new Set([
 
 function isPermanentSlackError(err: unknown): boolean {
   return SLACK_PERMANENT_ERROR_CODES.has(slackErrorCode(err))
-}
-
-export function slackFailureReason(err: unknown): string {
-  const code = slackErrorCode(err)
-  if (!code || code === 'unknown') return 'Slack rejected the reply'
-  return `Slack ${code}`
 }
 
 export function slackErrorCode(err: unknown): string {

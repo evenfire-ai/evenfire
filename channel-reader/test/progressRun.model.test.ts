@@ -46,7 +46,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../src/channels/slackText'
+import { channelRunErrorText, runErrorText } from '../src/channels/slackText'
 import {
   type ChannelReaderClass,
   type ChannelType,
@@ -357,7 +357,6 @@ function failedEventText(channel: ChannelType): string {
 
 const CANCELLED_TEXT = 'Request cancelled.'
 const TIMED_OUT = channelRunErrorText('timed out')
-const ERROR_TEXT_PREFIX = channelRunErrorText('x').split('(')[0] as string
 
 /** The text of a `cancelled`, `timeout` or `failed` terminal event. */
 function isEventText(r: Real, content: string): boolean {
@@ -366,14 +365,12 @@ function isEventText(r: Real, content: string): boolean {
   )
 }
 
-/** The error text `deliverSlackAnswer` writes when the answer could not be posted. */
+/**
+ * The error text `deliverSlackAnswer` writes when the answer could not be
+ * posted. No generated failure is permanent, so it always asks for another try.
+ */
 function isSlackDeliveryErrorText(r: Real, content: string): boolean {
-  return (
-    r.channel === 'slack' &&
-    content.startsWith(ERROR_TEXT_PREFIX) &&
-    !isEventText(r, content) &&
-    content !== hostErrorText(r.channel)
-  )
+  return r.channel === 'slack' && content === runErrorText(true)
 }
 
 /**

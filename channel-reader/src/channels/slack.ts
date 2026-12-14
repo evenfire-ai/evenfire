@@ -584,7 +584,7 @@ export class SlackAdapter implements ChannelAdapter {
 
   /**
    * Upload a reply piece that must stay intact, such as a fenced code block
-   * longer than `chat.update` allows.
+   * longer than a `markdown` block allows.
    */
   async uploadTextSnippet(
     channelId: string,

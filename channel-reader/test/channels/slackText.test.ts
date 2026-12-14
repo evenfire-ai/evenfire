@@ -3,10 +3,12 @@ import fc from 'fast-check'
 import {
   SLACK_CHAT_POST_TEXT_LIMIT,
   SLACK_CHAT_UPDATE_TEXT_LIMIT,
+  SLACK_MARKDOWN_TEXT_LIMIT,
   SLACK_SECTION_TEXT_LIMIT,
-  type SlackReplyPlan,
+  type SlackReplyPiece,
   channelRunErrorText,
   planSlackReply,
+  runErrorText,
   splitSlackText,
 } from '../../src/channels/slackText'
 
@@ -101,59 +103,71 @@ describe('splitSlackText', () => {
 })
 
 describe('planSlackReply', () => {
-  it('edits the first chunk and posts the rest for a long answer', () => {
+  it('plans a long answer as messages, each with the start of its piece as plain text', () => {
     const text = essay(5_000)
     const plan = planSlackReply(text)
-    expect(plan.acknowledgement.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-    expect(plan.acknowledgementIsPlaceholder).toBe(false)
-    const followUps = plan.followUps.map(part => (part.kind === 'message' ? part.text : part.text))
-    expect([plan.acknowledgement, ...followUps].join('')).toBe(text)
-    expect(plan.followUps.every(part => part.kind === 'message' && part.text.length <= 4000)).toBe(
-      true
-    )
+    const messages = messagePieces(plan)
+    expect(messages).toHaveLength(plan.length)
+    expect(plan.length).toBeGreaterThan(1)
+    expect(messages.map(piece => piece.markdown).join('')).toBe(text)
+    for (const piece of messages) {
+      expect(piece.markdown.length).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
+      expect(piece.text).toBe(piece.markdown.slice(0, SLACK_CHAT_UPDATE_TEXT_LIMIT))
+    }
+  })
+
+  it('plans nothing for an empty answer', () => {
+    expect(planSlackReply('')).toEqual([])
   })
 
   it('does not emit a blank piece between two long fences', () => {
-    const fence = (label: string) => '```\n' + label.repeat(5_400) + '\n```'
+    const fence = (label: string) => '```\n' + label.repeat(12_400) + '\n```'
     const text = `${fence('x')}\n\n${fence('y')}`
-    const parts = splitSlackText(text, SLACK_CHAT_UPDATE_TEXT_LIMIT)
+    const parts = splitSlackText(text, SLACK_MARKDOWN_TEXT_LIMIT)
     expect(parts.every(part => part.trim().length > 0)).toBe(true)
     expect(parts.join('')).toBe(text)
     const plan = planSlackReply(text)
-    expect(plan.followUps.every(part => part.text.trim().length > 0)).toBe(true)
-    expect(plan.followUps.filter(part => part.kind === 'message')).toEqual([])
+    expect(plan.map(piece => piece.kind)).toEqual(['snippet', 'snippet'])
+    expect(plan.map(piece => piece.text).join('')).toBe(text)
   })
 
-  it('keeps a trailing blank line on the previous piece', () => {
+  it('puts a blank piece on the previous piece, or on the next one when only that one has room', () => {
+    const blankThenWords = '\n\n\n\nbbbbb bbbbbbb'
+    // Seven characters leave room for three line breaks within the limit of 10.
+    expect(splitSlackText(`aaaaaaa${blankThenWords}`, 10)).toEqual([
+      'aaaaaaa\n\n\n',
+      '\nbbbbb',
+      ' bbbbbbb',
+    ])
+    // Ten characters leave none.
+    expect(splitSlackText(`aaaaaaaaaa${blankThenWords}`, 10)).toEqual([
+      'aaaaaaaaaa',
+      '\n\n\n\nbbbbb',
+      ' bbbbbbb',
+    ])
+  })
+
+  it('drops a blank piece that fits in no neighbour', () => {
     const text = `${'a'.repeat(3_999)}\n\n\n`
-    const parts = splitSlackText(text, SLACK_CHAT_UPDATE_TEXT_LIMIT)
-    expect(parts.some(part => part.trim().length === 0)).toBe(false)
-    expect(parts.join('')).toBe(text)
+    expect(splitSlackText(text, SLACK_CHAT_UPDATE_TEXT_LIMIT)).toEqual(['a'.repeat(3_999)])
   })
 
-  it('uploads a code block that cannot fit in an edit', () => {
-    const fence = '```\n' + 'x'.repeat(5_000) + '\n```'
-    const plan = planSlackReply(`Intro\n\n${fence}`)
-    expect(plan.acknowledgement.startsWith('Intro')).toBe(true)
-    expect(plan.acknowledgement.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-    expect(plan.acknowledgement).not.toContain(fence)
-    expect(plan.acknowledgement).not.toContain('x'.repeat(20))
-    expect(plan.followUps).toEqual([{ kind: 'snippet', filename: 'reply-part-2.txt', text: fence }])
+  it('uploads a code block that cannot fit in a block', () => {
+    const fence = '```\n' + 'x'.repeat(13_000) + '\n```'
+    expect(planSlackReply(`Intro\n\n${fence}`)).toEqual([
+      { kind: 'message', markdown: 'Intro\n\n', text: 'Intro\n\n' },
+      { kind: 'snippet', filename: 'reply-part-2.txt', text: fence },
+    ])
   })
 
-  it('uses a placeholder acknowledgement when the answer opens with an oversize fence', () => {
-    const fence = '```\n' + 'x'.repeat(4_992) + '\n```'
-    expect(fence.length).toBe(5_000)
-    const plan = planSlackReply(`${fence}\n\nAfter the code.`)
-    expect(plan.acknowledgementIsPlaceholder).toBe(true)
-    expect(plan.acknowledgement.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-    expect(plan.acknowledgement).not.toContain('x'.repeat(20))
+  it('opens with the snippet when the answer opens with an oversize fence', () => {
+    const fence = '```\n' + 'x'.repeat(12_992) + '\n```'
+    expect(fence.length).toBe(13_000)
     // The fence span ends after the line break that follows its closing marker.
-    expect(plan.followUps[0]).toEqual({
-      kind: 'snippet',
-      filename: 'reply-part-1.txt',
-      text: `${fence}\n`,
-    })
+    expect(planSlackReply(`${fence}\n\nAfter the code.`)).toEqual([
+      { kind: 'snippet', filename: 'reply-part-1.txt', text: `${fence}\n` },
+      { kind: 'message', markdown: '\nAfter the code.', text: '\nAfter the code.' },
+    ])
   })
 
   it('does not close a fence on an info-string line', () => {
@@ -183,16 +197,16 @@ describe('planSlackReply', () => {
   })
 
   it('uploads the tail once follow-up messages pass the cap', () => {
-    const paragraph = 'a'.repeat(3_990)
+    const paragraph = 'a'.repeat(11_990)
     const text = Array.from({ length: 12 }, () => paragraph).join('\n\n')
     const plan = planSlackReply(text)
-    const messages = plan.followUps.filter(part => part.kind === 'message')
-    expect(messages.length).toBeLessThanOrEqual(8)
-    expect(
-      plan.followUps.some(part => part.kind === 'snippet' && part.filename === 'reply-rest.txt')
-    ).toBe(true)
-    const restored = [plan.acknowledgement, ...plan.followUps.map(part => part.text)].join('')
-    expect(restored).toBe(text)
+    // The first message is not a follow-up: 1 + 8 messages, then the rest.
+    expect(messagePieces(plan)).toHaveLength(9)
+    expect(plan.at(-1)).toEqual(
+      expect.objectContaining({ kind: 'snippet', filename: 'reply-rest.txt' })
+    )
+    expect(plan).toHaveLength(10)
+    expect(restoredText(plan)).toBe(text)
   })
 })
 
@@ -215,58 +229,60 @@ function unescapeSlack(text: string): string {
 const RAW_CONTROL_CHARACTER = /[<>]|&(?!amp;|lt;|gt;)/
 const CUT_ENTITY_ENDING = /&(a|am|amp|l|lt|g|gt)?$/
 
-function messageTexts(plan: SlackReplyPlan): string[] {
-  return [
-    ...(plan.acknowledgementIsPlaceholder ? [] : [plan.acknowledgement]),
-    ...plan.followUps.flatMap(part => (part.kind === 'message' ? [part.text] : [])),
-  ]
+type MessagePiece = Extract<SlackReplyPiece, { kind: 'message' }>
+
+function messagePieces(plan: SlackReplyPiece[]): MessagePiece[] {
+  return plan.filter((piece): piece is MessagePiece => piece.kind === 'message')
+}
+
+/** Both strings of every message, as Slack receives them. */
+function messageTexts(plan: SlackReplyPiece[]): string[] {
+  return messagePieces(plan).flatMap(piece => [piece.markdown, piece.text])
 }
 
 /** Each planned piece in plan order, with its kind and its raw text (messages unescaped). */
-function rawPieces(plan: SlackReplyPlan): Array<{ kind: 'message' | 'snippet'; raw: string }> {
-  return [
-    ...(plan.acknowledgementIsPlaceholder
-      ? []
-      : [{ kind: 'message' as const, raw: unescapeSlack(plan.acknowledgement) }]),
-    ...plan.followUps.map(part => ({
-      kind: part.kind,
-      raw: part.kind === 'message' ? unescapeSlack(part.text) : part.text,
-    })),
-  ]
+function rawPieces(plan: SlackReplyPiece[]): Array<{ kind: 'message' | 'snippet'; raw: string }> {
+  return plan.map(piece => ({
+    kind: piece.kind,
+    raw: piece.kind === 'message' ? unescapeSlack(piece.markdown) : piece.text,
+  }))
 }
 
-function restoredText(plan: SlackReplyPlan): string {
+function restoredText(plan: SlackReplyPiece[]): string {
   return rawPieces(plan)
     .map(piece => piece.raw)
     .join('')
 }
 
 describe('planSlackReply escaping', () => {
-  it('escapes &, < and > in the acknowledgement', () => {
-    const plan = planSlackReply('ping <!channel> & <@U123> a>b')
-    expect(plan.acknowledgement).toBe('ping &lt;!channel&gt; &amp; &lt;@U123&gt; a&gt;b')
-    expect(plan.acknowledgementIsPlaceholder).toBe(false)
-    expect(plan.followUps).toEqual([])
+  it('escapes &, < and > in the Markdown and in the plain text', () => {
+    const escaped = 'ping &lt;!channel&gt; &amp; &lt;@U123&gt; a&gt;b'
+    expect(planSlackReply('ping <!channel> & <@U123> a>b')).toEqual([
+      { kind: 'message', markdown: escaped, text: escaped },
+    ])
   })
 
-  it('keeps a run of 3,999 ampersands within the limit as sent and restores it', () => {
-    const text = `${'&'.repeat(3_999)} and some prose after it.`
+  it('keeps a run of 11,999 ampersands within both limits as sent and restores it', () => {
+    const text = `${'&'.repeat(11_999)} and some prose after it.`
     const plan = planSlackReply(text)
-    expect(plan.followUps.every(part => part.kind === 'message')).toBe(true)
-    const messages = messageTexts(plan)
+    const messages = messagePieces(plan)
+    expect(messages).toHaveLength(plan.length)
     expect(messages.length).toBeGreaterThan(1)
     for (const message of messages) {
-      expect(message.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-      expect(message).not.toMatch(CUT_ENTITY_ENDING)
-      expect(message).not.toMatch(RAW_CONTROL_CHARACTER)
+      expect(message.markdown.length).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
+      expect(message.text.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+      for (const sent of [message.markdown, message.text]) {
+        expect(sent).not.toMatch(CUT_ENTITY_ENDING)
+        expect(sent).not.toMatch(RAW_CONTROL_CHARACTER)
+      }
     }
-    expect(unescapeSlack(messages.join(''))).toBe(text)
+    expect(restoredText(plan)).toBe(text)
   })
 
   it('keeps the snippet of an oversize fence raw', () => {
-    const fence = '```\n<div>\n' + 'x'.repeat(5_000) + '\n```'
+    const fence = '```\n<div>\n' + 'x'.repeat(13_000) + '\n```'
     const plan = planSlackReply(`Intro\n\n${fence}`)
-    const snippets = plan.followUps.filter(part => part.kind === 'snippet')
+    const snippets = plan.filter(part => part.kind === 'snippet')
     expect(snippets).toHaveLength(1)
     expect(snippets[0]?.text).toBe(fence)
     expect(snippets[0]?.text).toContain('<div>')
@@ -274,20 +290,23 @@ describe('planSlackReply escaping', () => {
   })
 
   it('does not cut an entity at a hard cut', () => {
-    const text = `${'a'.repeat(3_998)}&${'b'.repeat(100)}`
+    // Each `&` starts two characters before a limit as sent, so its entity crosses it.
+    const beforeSecond = `${'a'.repeat(3_998)}&${'a'.repeat(7_995)}`
+    expect(sentLengthOf(beforeSecond)).toBe(11_998)
+    const text = `${beforeSecond}&${'b'.repeat(100)}`
     const plan = planSlackReply(text)
-    const messages = messageTexts(plan)
-    // Liveness: the hard cut happened, so there is a piece boundary to check.
-    expect(messages.length).toBeGreaterThanOrEqual(2)
-    expect(messages[0]).toBe('a'.repeat(3_998))
-    expect(messages[1]?.startsWith('&amp;')).toBe(true)
-    for (const message of messages) {
+    const messages = messagePieces(plan)
+    expect(messages).toHaveLength(2)
+    // The plain text stops before the first `&`, the Markdown before the second.
+    expect(messages[0]?.text).toBe('a'.repeat(3_998))
+    expect(messages[0]?.markdown).toBe(escapeForSlack(beforeSecond))
+    for (const message of messageTexts(plan)) {
       expect(message).not.toMatch(CUT_ENTITY_ENDING)
     }
-    expect(messages.map(unescapeSlack).join('')).toBe(text)
+    expect(restoredText(plan)).toBe(text)
   })
 
-  it('keeps every message piece within 4,000 characters as sent', () => {
+  it('keeps every message piece within both limits as sent', () => {
     const word = fc.constantFrom(
       'review',
       'plain',
@@ -307,35 +326,38 @@ describe('planSlackReply escaping', () => {
     const unbrokenRun = fc.string({
       unit: fc.constantFrom('a', 'b', '&', '<', '>'),
       minLength: 1,
-      maxLength: 5_000,
+      maxLength: 14_000,
       size: 'max',
     })
     const fence = fc
       .string({
         unit: fc.constantFrom('x', ' ', '\n', '&', '<', '>'),
-        maxLength: 6_000,
+        maxLength: 14_000,
         size: 'max',
       })
       .map(body => '```\n' + body + '\n```\n')
     const answer = fc
       .array(fc.oneof(prose, unbrokenRun, fence), { minLength: 1, maxLength: 12, size: 'max' })
-      .map(blocks => blocks.join('').slice(0, 30_000))
-      .filter(text => text.length > 0)
+      .map(blocks => blocks.join('').slice(0, 60_000))
+      .filter(text => text.trim().length > 0)
 
     let measureMattered = 0
     fc.assert(
       fc.property(answer, text => {
         const plan = planSlackReply(text)
-        expect(plan.acknowledgement.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-        for (const message of messageTexts(plan)) {
-          expect(message.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-          expect(message).not.toMatch(RAW_CONTROL_CHARACTER)
+        for (const message of messagePieces(plan)) {
+          expect(message.markdown.length).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
+          expect(message.text.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+          expect(message.markdown).not.toMatch(RAW_CONTROL_CHARACTER)
+          expect(message.markdown.startsWith(message.text)).toBe(true)
+          expect(message.markdown.trim().length).toBeGreaterThan(0)
         }
         const pieces = rawPieces(plan)
-        expect(restoredText(plan)).toBe(text)
+        // Only blank space can be missing: a blank piece that fits in no neighbour.
+        expect(restoredText(plan).replace(/\s/g, '')).toBe(text.replace(/\s/g, ''))
 
         // Witness that the sent-length measure decided a cut: a message piece, followed by
-        // more text, shorter than the limit raw, whose raw window of 4,000 characters is over
+        // more text, shorter than the limit raw, whose raw window of 12,000 characters is over
         // the limit as sent. A raw-length measure could have filled that whole window.
         let start = 0
         let witnessed = false
@@ -343,9 +365,9 @@ describe('planSlackReply escaping', () => {
           if (
             piece.kind === 'message' &&
             index < pieces.length - 1 &&
-            piece.raw.length < SLACK_CHAT_UPDATE_TEXT_LIMIT &&
-            sentLengthOf(text.slice(start, start + SLACK_CHAT_UPDATE_TEXT_LIMIT)) >
-              SLACK_CHAT_UPDATE_TEXT_LIMIT
+            piece.raw.length < SLACK_MARKDOWN_TEXT_LIMIT &&
+            sentLengthOf(text.slice(start, start + SLACK_MARKDOWN_TEXT_LIMIT)) >
+              SLACK_MARKDOWN_TEXT_LIMIT
           ) {
             witnessed = true
           }
@@ -354,24 +376,24 @@ describe('planSlackReply escaping', () => {
         if (witnessed) measureMattered += 1
       }),
       // Fixed seed for a reproducible run; endOnFailure reports the first counterexample
-      // without shrinking, which takes minutes on answers of up to 30,000 characters.
+      // without shrinking, which takes minutes on answers of up to 60,000 characters.
       { seed: 1515, numRuns: 100, endOnFailure: true }
     )
     expect(measureMattered).toBeGreaterThan(0)
   })
 
   it('uploads a fence that fits raw and not escaped', () => {
-    const body = Array.from({ length: 10 }, () => `${'x'.repeat(397)}<`).join('') + 'xx'
+    const body = Array.from({ length: 30 }, () => `${'x'.repeat(397)}<`).join('') + 'xx'
     const fence = '```\n' + body + '\n```'
-    expect(fence.length).toBe(3_990)
+    expect(fence.length).toBe(11_950)
     // Liveness: the fence fits the limit raw and exceeds it as sent.
-    expect(fence.length).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
-    expect(sentLengthOf(fence)).toBeGreaterThan(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+    expect(sentLengthOf(fence)).toBeGreaterThan(SLACK_MARKDOWN_TEXT_LIMIT)
 
     const plan = planSlackReply(`Intro\n\n${fence}`)
-    expect(plan.followUps.filter(part => part.kind === 'snippet')).toEqual([
+    expect(plan.filter(part => part.kind === 'snippet')).toEqual([
       { kind: 'snippet', filename: 'reply-part-2.txt', text: fence },
     ])
+    expect(messagePieces(plan)).toHaveLength(1)
     for (const message of messageTexts(plan)) {
       expect(unescapeSlack(message)).not.toContain(fence)
       expect(message).not.toContain('x'.repeat(397))
@@ -379,20 +401,21 @@ describe('planSlackReply escaping', () => {
   })
 
   it('keeps the tail snippet unescaped once follow-up messages pass the cap', () => {
-    const paragraph = `${'a'.repeat(3_960)} <b> & c`
-    expect(sentLengthOf(`\n\n${paragraph}`)).toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+    const paragraph = `${'a'.repeat(11_960)} <b> & c`
+    expect(sentLengthOf(`\n\n${paragraph}`)).toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
     const text = Array.from({ length: 12 }, () => paragraph).join('\n\n')
     const plan = planSlackReply(text)
 
-    const kinds = plan.followUps.map(part => part.kind)
-    // Liveness: exactly 8 follow-up messages come before the tail snippet.
-    expect(kinds).toEqual([...Array.from({ length: 8 }, () => 'message'), 'snippet'])
-    expect(plan.acknowledgement).toBe(escapeForSlack(paragraph))
-    for (const part of plan.followUps.slice(0, 8)) {
-      expect(part.text).toBe(escapeForSlack(`\n\n${paragraph}`))
-      expect(part.text).not.toMatch(RAW_CONTROL_CHARACTER)
+    const kinds = plan.map(part => part.kind)
+    // Liveness: the first message and exactly 8 follow-ups come before the tail snippet.
+    expect(kinds).toEqual([...Array.from({ length: 9 }, () => 'message'), 'snippet'])
+    const markdown = messagePieces(plan).map(piece => piece.markdown)
+    expect(markdown[0]).toBe(escapeForSlack(paragraph))
+    for (const followUp of markdown.slice(1)) {
+      expect(followUp).toBe(escapeForSlack(`\n\n${paragraph}`))
+      expect(followUp).not.toMatch(RAW_CONTROL_CHARACTER)
     }
-    const tail = plan.followUps[8]!
+    const tail = plan[9]!
     expect(tail).toEqual({
       kind: 'snippet',
       filename: 'reply-rest.txt',
@@ -404,27 +427,25 @@ describe('planSlackReply escaping', () => {
   })
 
   it('keeps snippet text raw and message pieces whole and within the limit in one answer', () => {
-    const fence = '```\n' + 'if (a < b && c > d)\n' + 'x'.repeat(4_972) + '\n```'
-    expect(fence.length).toBe(5_000)
-    const text = `${'a'.repeat(3_998)}&${'b'.repeat(100)}\n\n${fence}\n\nx <y> & z`
-    // Liveness: the input has an `&` at raw index 3,998.
-    expect(text[3_998]).toBe('&')
+    const fence = '```\n' + 'if (a < b && c > d)\n' + 'x'.repeat(12_972) + '\n```'
+    expect(fence.length).toBe(13_000)
+    const text = `${'a'.repeat(11_998)}&${'b'.repeat(100)}\n\n${fence}\n\nx <y> & z`
+    // Liveness: the input has an `&` at raw index 11,998.
+    expect(text[11_998]).toBe('&')
 
     const plan = planSlackReply(text)
-    const snippets = plan.followUps.filter(part => part.kind === 'snippet')
-    const messages = messageTexts(plan)
-    // Liveness: one snippet and at least three message pieces, the acknowledgement included.
+    const snippets = plan.filter(part => part.kind === 'snippet')
+    const messages = messagePieces(plan).map(piece => piece.markdown)
+    // Liveness: one snippet and three message pieces.
     expect(snippets).toHaveLength(1)
-    expect(messages.length).toBeGreaterThanOrEqual(3)
+    expect(messages).toHaveLength(3)
 
     // Soft assertions: a failure reports every numbered property that broke, not only the first.
     // (1) The snippet is the raw fence plus the line break after its closing marker.
     expect.soft(snippets[0]?.text, '(1) raw snippet').toBe(`${fence}\n`)
     // (2) Every message piece fits as sent.
     for (const message of messages) {
-      expect
-        .soft(message.length, '(2) sent length')
-        .toBeLessThanOrEqual(SLACK_CHAT_UPDATE_TEXT_LIMIT)
+      expect.soft(message.length, '(2) sent length').toBeLessThanOrEqual(SLACK_MARKDOWN_TEXT_LIMIT)
     }
     // (3) No message piece ends inside an entity or carries a raw control character.
     for (const message of messages) {
@@ -434,12 +455,26 @@ describe('planSlackReply escaping', () => {
     // (4) Unescaped messages and the raw snippet, in plan order, restore the answer.
     expect.soft(restoredText(plan), '(4) restored answer').toBe(text)
     // The plan traced from slackText.ts: hard cut before the `&`, fence snippet, closing prose.
-    expect(plan.acknowledgement).toBe('a'.repeat(3_998))
-    expect(plan.followUps).toEqual([
-      { kind: 'message', text: `&amp;${'b'.repeat(100)}\n\n` },
+    const second = `&amp;${'b'.repeat(100)}\n\n`
+    const last = '\nx &lt;y&gt; &amp; z'
+    expect(plan).toEqual([
+      { kind: 'message', markdown: 'a'.repeat(11_998), text: 'a'.repeat(4_000) },
+      { kind: 'message', markdown: second, text: second },
       { kind: 'snippet', filename: 'reply-part-3.txt', text: `${fence}\n` },
-      { kind: 'message', text: '\nx &lt;y&gt; &amp; z' },
+      { kind: 'message', markdown: last, text: last },
     ])
+  })
+})
+
+describe('runErrorText', () => {
+  it('asks for another try only when the request can work later', () => {
+    const tryAgain =
+      "⚠️ Sorry, I couldn't finish this request because of a temporary problem. Please try again."
+    const askAdmin =
+      "⚠️ Sorry, I couldn't finish this request. If it keeps happening, contact your admin."
+    expect(runErrorText(true)).toBe(tryAgain)
+    expect(runErrorText(false)).toBe(askAdmin)
+    expect(runErrorText(undefined)).toBe(askAdmin)
   })
 })
 
