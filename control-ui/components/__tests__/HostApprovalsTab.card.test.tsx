@@ -2189,6 +2189,42 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(reads(fake), 'the stopped read and the landing one').toHaveLength(2)
         tab.unmount()
       })
+
+      it("Ruling 33: the guard-reopened save keeps the original Save's switch mark, so a switch run that started meanwhile still stops it", async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        // Save: the mark is taken here, with no switch run in this tab.
+        await clickSave()
+        fake.writeExternal('foo', spec => {
+          spec.contextRef = 'ctx-b'
+        })
+        const cardRead = fake.hold({ method: 'GET', path: FOO })
+        await confirmDialog()
+        await act(async () => {
+          await cardRead.arrived
+        })
+        // This tab's switch starts, and fails, while the save waits at its read.
+        const switchRead = fake.hold({ method: 'GET', path: FOO })
+        await clickSetToManual()
+        await act(async () => {
+          await switchRead.arrived
+          switchRead.respondWith(PUT_403.status, PUT_403.body)
+        })
+        await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+        // The read finds the other writer's spec change: the guard asks again.
+        await act(async () => {
+          cardRead.deliverNow()
+        })
+        await waitFor(() => expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible())
+
+        await confirmDialog()
+        await waitFor(() => expect(cardMessage(), 'the switch-ran stop').not.toBeNull())
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(writes(fake), 'no card PUT').toEqual([])
+        expect(reads(fake), "the card's two reads and the switch's").toHaveLength(3)
+        tab.unmount()
+      })
     })
 
     describe('B10 a save no card on screen can show goes to the root toast, naming the agent', () => {

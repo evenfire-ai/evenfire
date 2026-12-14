@@ -309,8 +309,8 @@ function messageBody(
  * - a `reconfirm` in the same edit session asks again with its new lines;
  * - the raise guard's stop (`generation_moved`) in the same edit session
  *   moves the base generation (`applyGuardStop`) and asks again at once, the
- *   guard's line above the table; confirming starts a new save, with a new
- *   switch mark;
+ *   guard's line above the table; confirming starts a new save, on the
+ *   original Save's switch mark (Ruling 33);
  * - every other end goes to the tab (`onSettled`), which seeds a success and
  *   shows its toast, and sends whatever no card on screen can show to the
  *   root toast. The card that ran it, still showing its agent, then shows a
@@ -397,7 +397,6 @@ export function ModesCard({
               before: measuredFrom(input.base),
               after: run.built,
             }),
-            switchMark: switchMarkOf(input.host),
           },
         },
         guard: true,
