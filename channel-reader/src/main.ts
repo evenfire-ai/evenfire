@@ -411,6 +411,19 @@ class TransferSlots {
   }
 }
 
+/** The thread root a Teams channel conversation id names in its `;messageid=` suffix. */
+function teamsConversationRootId(conversationId: string): string | undefined {
+  const match = /[;?&]messageid=([^;?&]+)/i.exec(conversationId)
+  const rawId = match?.[1]?.trim()
+  if (!rawId) return undefined
+  try {
+    return decodeURIComponent(rawId).trim() || undefined
+  } catch {
+    // Not percent-encoded: the id is used as it was sent.
+    return rawId
+  }
+}
+
 /**
  * Whether a handoff attachment is a complete descriptor for `provider` (R1-L7).
  * The adapters read `downloadRef.provider` without a check, so an entry that
@@ -1762,17 +1775,6 @@ export class ChannelReader {
       return null
     }
 
-    const extractConversationMessageId = (conversationId: string): string | undefined => {
-      const match = /[;?&]messageid=([^;?&]+)/i.exec(conversationId)
-      const rawId = match?.[1]?.trim()
-      if (!rawId) return undefined
-      try {
-        return decodeURIComponent(rawId).trim() || undefined
-      } catch {
-        return rawId
-      }
-    }
-
     // Canonical sessionThreadId per C0 / X8:
     // - channel: providerThreadRootId (or legacy `;messageid=` from conversationId, falling back to root-post providerMessageId), NEVER providerReplyToMessageId
     // - personal / groupChat: ALWAYS undefined
@@ -1780,12 +1782,17 @@ export class ChannelReader {
       handoff.providerChannelType === 'channel'
         ? handoff.providerThreadRootId !== undefined
           ? handoff.providerThreadRootId?.trim() || undefined
-          : extractConversationMessageId(handoff.providerConversationId) ||
+          : teamsConversationRootId(handoff.providerConversationId) ||
             handoff.providerMessageId.trim() ||
             undefined
         : undefined
     const replyToMessageId =
       handoff.providerReplyToMessageId?.trim() || handoff.providerMessageId.trim() || null
+    // The hand-off body is parsed JSON, so the declared type is not checked.
+    const sourceMessageId =
+      typeof handoff.providerSourceMessageId === 'string'
+        ? handoff.providerSourceMessageId.trim()
+        : ''
 
     return {
       channelType: 'teams',
@@ -1796,6 +1803,7 @@ export class ChannelReader {
       messageId: handoff.providerMessageId,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId,
+      ...(sourceMessageId ? { sourceMessageId } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
       providerIdentity: {
@@ -1834,10 +1842,11 @@ export class ChannelReader {
   ): Promise<void> {
     const adapter = this.adapterForMessage(message)
     if (!adapter) return
+    const replyChannelId = this.replyChannelId(message)
     const replyTarget = this.replyTargetMessageId(message)
     if (!this.rpcClient.downloadWorkflowResultByRun) {
       await adapter.sendMessage(
-        message.channelId,
+        replyChannelId,
         'Workflow result download is not available from this channel.',
         replyTarget
       )
@@ -1849,11 +1858,7 @@ export class ChannelReader {
         channelType: message.channelType,
         workflowRunId,
       })
-      await adapter.sendMessage(
-        message.channelId,
-        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
-        replyTarget
-      )
+      await adapter.sendMessage(replyChannelId, WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT, replyTarget)
       return
     }
 
@@ -1862,7 +1867,7 @@ export class ChannelReader {
       const attachment = attachments[0]!
       if (message.providerIdentity?.providerChannelType === 'personal') {
         await adapter.sendFileConsent(
-          message.channelId,
+          replyChannelId,
           attachment,
           {
             workflowRunId,
@@ -1874,7 +1879,7 @@ export class ChannelReader {
       }
       if (attachment.mimeType.split(';', 1)[0]?.toLowerCase() !== 'text/plain') {
         await adapter.sendMessage(
-          message.channelId,
+          replyChannelId,
           'Open a direct chat with this bot to download the workflow result file.',
           replyTarget
         )
@@ -1883,7 +1888,7 @@ export class ChannelReader {
     }
 
     await adapter.sendMessage(
-      message.channelId,
+      replyChannelId,
       attachments.length > 0 ? '' : result.response || 'No workflow result file is available.',
       replyTarget,
       attachments
@@ -2154,6 +2159,12 @@ export class ChannelReader {
         request.providerConversationId,
         request.serviceUrl
       )
+      // An answer at the top level goes to the id without `;messageid=`, and the
+      // adapter does not find its service URL under the id with it.
+      const replyChannelId = this.replyChannelId(message)
+      if (replyChannelId !== request.providerConversationId) {
+        this.rememberTeamsConversation(request.providerTarget, replyChannelId, request.serviceUrl)
+      }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
         return { ok: true }
@@ -2440,17 +2451,38 @@ export class ChannelReader {
         namespace: providerTarget.communicationChannelNamespace,
         name: providerTarget.communicationChannelName,
       }) ?? adapter
+    // A code is always typed, so the message itself is compared with the root.
+    const threadRootId = teamsConversationRootId(handoff.providerConversationId)
+    const insideThread =
+      threadRootId !== undefined && threadRootId !== handoff.providerMessageId?.trim()
+    const inChannel = handoff.providerChannelType === 'channel'
+    const repliesInThreads = result.ok
+      ? result.replyInThreads !== false
+      : !inChannel ||
+        this.teamsGroupRepliesInThreads(
+          providerTarget,
+          handoff.providerWorkspaceId,
+          handoff.providerChannelId
+        )
+    // Only a channel has threads: any other chat is answered in its conversation.
+    const replyChannelId =
+      inChannel && !repliesInThreads && !insideThread
+        ? handoff.providerChannelId
+        : handoff.providerConversationId
     if (replyAdapter instanceof TeamsAdapter) {
       replyAdapter.rememberConversation(handoff.providerConversationId, handoff.serviceUrl)
+      if (replyChannelId !== handoff.providerConversationId) {
+        replyAdapter.rememberConversation(replyChannelId, handoff.serviceUrl)
+      }
     }
     await replyAdapter.sendMessage(
-      handoff.providerConversationId,
+      replyChannelId,
       result.ok
         ? 'Teams identity confirmed.'
         : 'Teams verification failed. Check that the code is active and try again.',
-      result.ok && result.replyInThreads === false
-        ? undefined
-        : handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+      repliesInThreads || (inChannel && insideThread)
+        ? handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+        : undefined
     )
     return { ok: true }
   }
@@ -3473,11 +3505,28 @@ export class ChannelReader {
     return msg.messageId
   }
 
+  /**
+   * Whether the replies to a Teams message go under a message. A channel message
+   * or press inside a thread is always answered in that thread; the setting of
+   * the channel decides for a top-level one.
+   */
   private teamsReplyInThreads(msg: Message): boolean {
     if (msg.channelType !== 'teams') return false
-    const target = msg.providerIdentity?.providerTarget
-    const workspaceId = msg.providerIdentity?.providerWorkspaceId
-    const providerChannelId = msg.providerIdentity?.providerChannelId
+    const sourceMessageId = msg.sourceMessageId || msg.messageId.trim()
+    if (msg.threadId && msg.threadId !== sourceMessageId) return true
+    return this.teamsGroupRepliesInThreads(
+      msg.providerIdentity?.providerTarget,
+      msg.providerIdentity?.providerWorkspaceId,
+      msg.providerIdentity?.providerChannelId
+    )
+  }
+
+  /** The stored `replyInThreads` of a Teams conversation. One that is not stored replies in threads. */
+  private teamsGroupRepliesInThreads(
+    target: ProviderTargetIdentity | null | undefined,
+    workspaceId: string | null | undefined,
+    providerChannelId: string | null | undefined
+  ): boolean {
     const channel = this.channels.find(
       item =>
         item.namespace === target?.communicationChannelNamespace &&
