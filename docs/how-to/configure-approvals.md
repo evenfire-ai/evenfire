@@ -78,6 +78,14 @@ content inline and `file_read`:
   `clerum__gfs_write_from_workspace` ask.
 - A `false` on an upload tool runs it with no card only when neither of the
   tools it follows is `true`.
+- A denial does not carry over. Denying a `clerum__gfs_write` or
+  `clerum__gfs_create_file` card makes only that tool ask again. Its upload
+  tool asks only for its own reasons: an override above, a guardrail, or a
+  denial of the upload tool itself.
+- Guardrail rules on the inline tool's exact name do not cover the upload tool,
+  and `file_read` rules apply to the file it sends (see
+  [Configure guardrails](configure-guardrails.md#rules-for-the-gfs-workspace-upload-tools)).
+  Hooks see the call under the upload tool's name.
 
 Pending approvals are kept in mcp-host's conversation store. The default store
 (`CLERUM_SESSION_STORE=memory`) is in memory, so a pod restart loses them.
