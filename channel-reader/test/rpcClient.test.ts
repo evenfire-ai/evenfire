@@ -140,6 +140,7 @@ describe('RPCClient - sendMessage()', () => {
           requestId: 'req-1',
           userId: 'user-1',
           notification: 'Approve tool use?',
+          alwaysApproveAllowed: false,
         },
       })
     )
@@ -149,6 +150,7 @@ describe('RPCClient - sendMessage()', () => {
 
     expect(result.status).toBe('waiting_approval')
     expect(result.approval?.requestId).toBe('req-1')
+    expect(result.approval?.alwaysApproveAllowed).toBe(false)
   })
 
   it('returns error response on HTTP failure', async () => {
