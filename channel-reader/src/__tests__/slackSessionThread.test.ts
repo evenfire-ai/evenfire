@@ -218,7 +218,7 @@ describe('Slack reply thread on the mcp-host payload (X110)', () => {
     expect(body).toHaveProperty('replyThreadId', null)
   })
 
-  it('S113-c: a DM thread message with replyInThreads:false has no session thread and replies at the top level', async () => {
+  it('S113-c: a DM thread message with replyInThreads:false has no session thread and replies in that thread', async () => {
     const body = await sentBody(
       slackMessage(
         readerWith(false),
@@ -226,6 +226,22 @@ describe('Slack reply thread on the mcp-host payload (X110)', () => {
           providerChannelId: 'D123',
           providerEventId: 'slack:T123:D123:1700000000.000200',
           threadTs: '1700000000.000100',
+        })
+      )
+    )
+
+    expect(body.channelId).toBe('D123')
+    expect(body).not.toHaveProperty('threadId')
+    expect(body).toHaveProperty('replyThreadId', '1700000000.000100')
+  })
+
+  it('a top-level DM message with replyInThreads:false replies at the top level', async () => {
+    const body = await sentBody(
+      slackMessage(
+        readerWith(false),
+        handoff({
+          providerChannelId: 'D123',
+          providerEventId: 'slack:T123:D123:1700000000.000200',
         })
       )
     )
