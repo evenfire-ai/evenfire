@@ -1151,6 +1151,46 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(within(card()).queryByText(CHANGED_ELSEWHERE_TEXT)).toBeNull()
         view.unmount()
       })
+
+      it('a dirty card keeps quiet about changes elsewhere, while the same load on a clean card says so', () => {
+        const at5 = fooAt(5, {
+          modeCeiling: 'auto',
+          channels: { slack: { allowModeChange: false } },
+        })
+        // Another writer's load: it turns Teams' switch off.
+        const at6 = fooAt(6, {
+          modeCeiling: 'auto',
+          channels: { slack: { allowModeChange: false }, teams: { allowModeChange: false } },
+        })
+        const cardAt = (stored: HostResource, generation: number) => (
+          <ModesCard
+            {...props}
+            loadPending={false}
+            source={{ blockExists: true, generation }}
+            stored={stored}
+          />
+        )
+
+        // A dirty card: the load moves only `stored`, and the card says nothing.
+        const dirty = render(cardAt(at5, 5))
+        openEdit()
+        fireEvent.click(channelSwitch('telegram'))
+        expect(shownDirty()).toBe(true)
+        dirty.rerender(cardAt(at6, 6))
+        expect(within(card()).queryByText(CHANGED_ELSEWHERE_TEXT)).toBeNull()
+        expect(channelSwitch('telegram').checked, 'the draft stays').toBe(false)
+        expect(channelSwitch('teams').checked, 'the draft is not reseeded').toBe(true)
+        dirty.unmount()
+
+        // Partner: the same load on a clean card in Edit raises the notice.
+        const clean = render(cardAt(at5, 5))
+        openEdit()
+        expect(shownDirty()).toBe(false)
+        clean.rerender(cardAt(at6, 6))
+        expect(within(card()).getByText(CHANGED_ELSEWHERE_TEXT)).toBeVisible()
+        expect(channelSwitch('teams').checked, 'the clean card shows the latest').toBe(false)
+        clean.unmount()
+      })
     })
   })
 })
