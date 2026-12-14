@@ -27,6 +27,8 @@ const FOLDER_RID = FOLDER_ID.replace(/-/g, '')
 const FILE_ID = '11111111-2222-4333-8444-555555555555'
 const FILE_RID = FILE_ID.replace(/-/g, '')
 const SECRET = { name: 'FIXTURE_API_KEY', value: 'fixture-secret-value-9f3a' }
+/** JSON writes this value escaped, so a JSON file never holds it as configured. */
+const ESCAPED_SECRET = { name: 'FIXTURE_ESCAPED', value: 'fixture"pa\\ss-7781' }
 
 let producer: GfscProducer
 let host: string
@@ -245,6 +247,35 @@ describe('what an upload sends to GFS', () => {
     expect(result.sha256).toBe(sha256(result.inGfs))
     expect(result.sha256).toBe(sha256(redacted))
     expect(result.sha256).not.toBe(sha256(Buffer.from(text)))
+  })
+
+  it('a JSON file holding a secret only escaped arrives redacted, and sha256 names the redacted bytes', async () => {
+    const text = JSON.stringify({ key: ESCAPED_SECRET.value })
+    expect(text).not.toContain(ESCAPED_SECRET.value)
+    fs.writeFileSync(join(root, 'settings.json'), text)
+    const result = await createFromWorkspace('settings.json', [ESCAPED_SECRET])
+    expect(result.inGfs.toString()).toBe(`{"key":"[REDACTED:${ESCAPED_SECRET.name}]"}`)
+    expect(result.redaction).toBe('applied')
+    expect(result.sha256).toBe(sha256(result.inGfs))
+    expect(result.bytes).toBe(result.inGfs.length)
+  })
+
+  it('a binary file holding a secret only escaped is refused before anything reaches gfsc', async () => {
+    const metadata = JSON.stringify({ key: ESCAPED_SECRET.value })
+    expect(metadata).not.toContain(ESCAPED_SECRET.value)
+    fs.writeFileSync(
+      join(root, 'escaped.png'),
+      Buffer.concat([Buffer.from(PNG_2X2_BASE64, 'base64'), Buffer.from(metadata)])
+    )
+    const result = await uploadTools([ESCAPED_SECRET])
+      .get(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL)!
+      .execute({ drive: DRIVE, path: 'escaped.png', parentResourceId: FOLDER_RID, name: 'e' }, '')
+    expect(result).toEqual({
+      success: false,
+      error:
+        'Upload refused: the file holds a configured secret and binary files cannot be redacted.',
+    })
+    expect(gfs.requests).toBe(0)
   })
 
   it('a refused path sends nothing', async () => {

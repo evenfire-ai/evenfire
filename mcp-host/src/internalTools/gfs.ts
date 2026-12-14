@@ -1023,7 +1023,7 @@ const UPLOAD_PATH_PARAM = {
 } as const
 
 const UPLOAD_NOTE =
-  'The content never passes through the model. Text is redacted of configured secrets before it is sent; the result reports the bytes and sha256 of what was sent and `redaction` (applied, scanned or skipped:binary). Admin-managed identity files and platform state cannot be uploaded.'
+  'The content never passes through the model. Text is redacted of configured secrets before it is sent, and a binary file that holds one uncompressed is refused; the result reports the bytes and sha256 of what was sent and `redaction` (applied, scanned or skipped:binary). Admin-managed identity files and platform state cannot be uploaded.'
 
 /**
  * Agent gfs WRITE tool (plan P4-S04). clerum__gfs_write replaces a file and
