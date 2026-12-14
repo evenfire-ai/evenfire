@@ -449,6 +449,35 @@ export class TelegramAdapter implements ChannelAdapter {
     }
   }
 
+  /**
+   * True while a bot is connected: set when long polling starts, cleared by
+   * `disconnect` and when polling fails.
+   */
+  canDeliver(): boolean {
+    return this.bot !== null && this.connected
+  }
+
+  /**
+   * Forget chats that no channel of this adapter lists any more: what the last
+   * polls set for them, their buffered messages and their open albums. Any other
+   * chat keeps its state, also one that `/verify` primed and no channel lists yet.
+   */
+  dropChats(chatIds: Iterable<string>): void {
+    const dropped = new Set(chatIds)
+    for (const chatId of dropped) {
+      this.allowedSendersByChat.delete(chatId)
+      this.replyOnlyWhenMentionedByChat.delete(chatId)
+      this.telegramChatTypeByChat.delete(chatId)
+      this.providerTargetByChat.delete(chatId)
+    }
+    this.pendingMessages = this.pendingMessages.filter(msg => !dropped.has(msg.channelId))
+    for (const [key, entry] of this.pendingMediaGroups) {
+      if (!dropped.has(entry.chatId)) continue
+      clearTimeout(entry.timer)
+      this.pendingMediaGroups.delete(key)
+    }
+  }
+
   private resetConnectionState(): void {
     // Album items were already fetched from Telegram, so a dropped buffer is never
     // redelivered. Flush every buffered album first, while botId/botUsernameLower
@@ -718,9 +747,20 @@ export class TelegramAdapter implements ChannelAdapter {
       return
     }
     if (!result.success) {
+      logCaughtError(
+        'warn',
+        'workflow_result_download_failed',
+        new Error(result.error?.message || 'no error message'),
+        {
+          channelType: 'telegram',
+          errorCode: result.error?.code ?? null,
+          retryable: result.error?.retryable ?? null,
+          workflowRunId: workflowRunId ?? null,
+        }
+      )
       await this.sendMessage(
         message.channelId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        'Workflow result could not be downloaded.',
         message.messageId
       )
       return

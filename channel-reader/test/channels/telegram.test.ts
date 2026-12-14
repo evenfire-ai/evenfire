@@ -45,6 +45,7 @@ const mockCfg = vi.hoisted(
 )
 
 const TEST_TOKEN = '123456:AAFtest'
+const WORKFLOW_RUN_ID = '11111111-2222-3333-4444-555555555555'
 const PROVIDER_TARGET = {
   hostRef: 'agent-a',
   communicationChannelNamespace: 'channels',
@@ -1248,6 +1249,63 @@ describe('TelegramAdapter — fetchMessages()', () => {
     })
   })
 
+  it('answers a failed workflow result download with a fixed text and logs the cause', async () => {
+    const hostMessage = 'storage backend refused artifact 42'
+    const downloadWorkflowResultByRun = vi.fn(async () => ({
+      success: false,
+      error: {
+        code: 'WORKFLOW_RESULT_UNAVAILABLE',
+        message: hostMessage,
+        retryable: true,
+        provider: 'unknown',
+      },
+    }))
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter({
+        confirmTelegramChallenge: vi.fn(),
+        downloadWorkflowResultByRun,
+      })
+      await adapter.connect({ telegramBotToken: TEST_TOKEN })
+      const bot = grammy.instances[0]!
+      await adapter.fetchMessages('111222', new Set(['123456']), telegramOptions('group'))
+
+      await getCallbackHandler(bot)(
+        makeCallbackCtx({
+          senderId: '123456',
+          data: telegramWorkflowResultCallbackData(WORKFLOW_RUN_ID)!,
+          chatId: '111222',
+          chatType: 'group',
+          messageId: 80,
+        })
+      )
+
+      await vi.waitFor(() => expect(bot.api.sendMessage).toHaveBeenCalled())
+      expect(bot.api.sendMessage.mock.calls).toEqual([
+        [
+          '111222',
+          'Workflow result could not be downloaded.',
+          expect.objectContaining({ reply_to_message_id: 80 }),
+        ],
+      ])
+      const logged = warn.mock.calls
+        .map(([line]) => String(line))
+        .filter(line => line.includes('workflow_result_download_failed'))
+        .map(line => JSON.parse(line))
+      expect(logged).toEqual([
+        expect.objectContaining({
+          level: 'warn',
+          message: hostMessage,
+          errorCode: 'WORKFLOW_RESULT_UNAVAILABLE',
+          retryable: true,
+          workflowRunId: WORKFLOW_RUN_ID,
+        }),
+      ])
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
   it('does not enqueue legacy workflow result callbacks without a workflow run', async () => {
     const downloadWorkflowResultByRun = vi.fn()
     const adapter = new TelegramAdapter({
@@ -1495,6 +1553,165 @@ describe('TelegramAdapter — sendMessage()', () => {
 })
 
 // ── channelType ──
+
+describe('TelegramAdapter — canDeliver()', () => {
+  it('is true only while a bot is connected', async () => {
+    const adapter = new TelegramAdapter()
+    expect(adapter.canDeliver()).toBe(false)
+
+    await adapter.connect({ telegramBotToken: undefined })
+    expect(adapter.canDeliver()).toBe(false)
+
+    await adapter.connect({ telegramBotToken: TEST_TOKEN })
+    expect(adapter.canDeliver()).toBe(true)
+
+    await adapter.disconnect()
+    expect(adapter.canDeliver()).toBe(false)
+  })
+
+  it('is false before polling starts and after polling fails', async () => {
+    const { Bot } = await import('grammy')
+    let reportStart!: () => void
+    let failPolling!: (err: Error) => void
+    vi.mocked(Bot).mockImplementationOnce(function () {
+      return {
+        on: vi.fn(),
+        catch: vi.fn(),
+        start: vi.fn(
+          (opts: { onStart: (info: { username: string; id: number }) => void }) =>
+            new Promise<void>((_resolve, reject) => {
+              reportStart = () => opts.onStart({ username: 'test_bot', id: 888001 })
+              failPolling = reject
+            })
+        ),
+        stop: vi.fn(),
+        api: {},
+      } as never
+    })
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const adapter = new TelegramAdapter()
+      const connecting = adapter.connect({ telegramBotToken: TEST_TOKEN })
+      expect(adapter.canDeliver()).toBe(false)
+
+      reportStart()
+      await connecting
+      expect(adapter.canDeliver()).toBe(true)
+
+      failPolling(new Error('409: terminated by other getUpdates request'))
+      await vi.waitFor(() => expect(adapter.canDeliver()).toBe(false))
+    } finally {
+      error.mockRestore()
+    }
+  })
+})
+
+describe('TelegramAdapter — dropChats()', () => {
+  const SENDER = '123456'
+  const DROPPED = '-1001'
+  const KEPT = '-1002'
+  const PRIMED = '-1003'
+
+  async function connectedAdapter() {
+    const confirmTelegramChallenge = vi.fn(async () => ({
+      ok: true as const,
+      accountId: 'account-1',
+      userEmail: 'user@example.com',
+    }))
+    const adapter = new TelegramAdapter({ confirmTelegramChallenge } as never)
+    await adapter.connect({ telegramBotToken: TEST_TOKEN, providerTarget: PROVIDER_TARGET })
+    const bot = grammy.instances[0]!
+    const receive = getMessageHandler(bot)
+    const poll = async (chatId: string, overrides: Record<string, unknown> = {}) =>
+      (
+        await adapter.fetchMessages(
+          chatId,
+          new Set([SENDER]),
+          telegramOptions('supergroup', overrides)
+        )
+      ).map(message => message.content)
+    const say = (chatId: string, text: string) =>
+      receive(makeCtx({ senderId: SENDER, chatId, chatType: 'supergroup', text }))
+    const verify = async (chatId: string) => {
+      const repliesBefore = bot.api.sendMessage.mock.calls.length
+      say(chatId, '/verify 123456')
+      await vi.waitFor(() =>
+        expect(bot.api.sendMessage.mock.calls.length).toBeGreaterThan(repliesBefore)
+      )
+      expect(confirmTelegramChallenge).toHaveBeenCalled()
+      // The chat is primed in the continuation of the reply.
+      for (let i = 0; i < 5; i += 1) await Promise.resolve()
+    }
+    return { adapter, receive, poll, say, verify }
+  }
+
+  it('forgets a dropped chat and keeps another chat of the bot and a primed chat', async () => {
+    const { adapter, poll, say, verify } = await connectedAdapter()
+    await poll(DROPPED)
+    await poll(KEPT)
+    await verify(PRIMED)
+    say(DROPPED, 'buffered in the dropped chat')
+    say(KEPT, 'buffered in the kept chat')
+    say(PRIMED, 'buffered in the primed chat')
+
+    adapter.dropChats([DROPPED])
+    say(DROPPED, 'sent after the drop')
+    say(KEPT, 'sent after the drop')
+    say(PRIMED, 'sent after the drop')
+
+    expect(await poll(DROPPED)).toEqual([])
+    expect(await poll(KEPT)).toEqual(['buffered in the kept chat', 'sent after the drop'])
+    expect(await poll(PRIMED)).toEqual(['buffered in the primed chat', 'sent after the drop'])
+  })
+
+  it('cancels the open album of a dropped chat and delivers the album of a kept one', async () => {
+    const { adapter, receive, poll } = await connectedAdapter()
+    await poll(DROPPED)
+    await poll(KEPT)
+    vi.useFakeTimers()
+    try {
+      const albumItem = (chatId: string, caption: string) => {
+        const ctx = makeCtx({ senderId: SENDER, chatId, chatType: 'supergroup' })
+        receive({
+          ...ctx,
+          message: {
+            ...ctx.message,
+            text: undefined,
+            caption,
+            media_group_id: `album-${chatId}`,
+            photo: [{ file_id: `photo-${chatId}`, width: 10, height: 10 }],
+          },
+        })
+      }
+      albumItem(DROPPED, 'album of the dropped chat')
+      albumItem(KEPT, 'album of the kept chat')
+      expect(vi.getTimerCount()).toBe(2)
+
+      adapter.dropChats([DROPPED])
+      expect(vi.getTimerCount()).toBe(1)
+      // The chat is listed again before the album would have been flushed.
+      expect(await poll(DROPPED)).toEqual([])
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(await poll(DROPPED)).toEqual([])
+      expect(await poll(KEPT)).toEqual(['album of the kept chat'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not apply the old mention setting when a dropped chat is verified again', async () => {
+    const { adapter, poll, say, verify } = await connectedAdapter()
+    await poll(DROPPED, { replyOnlyWhenMentioned: true })
+    say(DROPPED, 'no mention before the drop')
+    expect(await poll(DROPPED, { replyOnlyWhenMentioned: true })).toEqual([])
+
+    adapter.dropChats([DROPPED])
+    await verify(DROPPED)
+    say(DROPPED, 'no mention after the verification')
+    expect(await poll(DROPPED)).toEqual(['no mention after the verification'])
+  })
+})
 
 describe('TelegramAdapter — channelType', () => {
   it('reports channelType as telegram', () => {

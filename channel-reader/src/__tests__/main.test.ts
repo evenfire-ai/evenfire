@@ -1252,11 +1252,6 @@ describe('TeamsAdapter authentication', () => {
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
-        json: vi.fn().mockResolvedValue({ id: 'bot-reply-1' }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
         json: vi.fn().mockResolvedValue({ id: 'bot-file-1' }),
       })
     vi.stubGlobal('fetch', fetchMock)
@@ -1270,7 +1265,7 @@ describe('TeamsAdapter authentication', () => {
       })
       adapter.rememberConversation('conversation-1', 'https://smba.trafficmanager.net/amer/')
 
-      await adapter.sendMessage('conversation-1', '', 'root-activity-1', [
+      const messageId = await adapter.sendMessage('conversation-1', '', 'root-activity-1', [
         {
           id: 'result-1',
           kind: 'file',
@@ -1282,12 +1277,15 @@ describe('TeamsAdapter authentication', () => {
         },
       ])
 
-      expect(String(fetchMock.mock.calls[2]?.[0])).toBe(
+      // The token request and the attachment: no blank message goes before it.
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(String(fetchMock.mock.calls[1]?.[0])).toBe(
         'https://smba.trafficmanager.net/amer/v3/conversations/conversation-1/activities/root-activity-1'
       )
-      const body = JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))
+      const body = JSON.parse(String(fetchMock.mock.calls[1]?.[1]?.body))
       expect(body.replyToId).toBe('root-activity-1')
       expect(body.text).toContain('Generated file: result.txt')
+      expect(messageId).toBe('bot-file-1')
     } finally {
       vi.unstubAllGlobals()
     }
