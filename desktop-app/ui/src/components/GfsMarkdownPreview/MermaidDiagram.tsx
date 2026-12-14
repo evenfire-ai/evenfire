@@ -36,6 +36,7 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
   const [fitScale, setFitScale] = useState(1)
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [zoomTooltipVisible, setZoomTooltipVisible] = useState(false)
   const unsupported = usesUnsupportedMermaidSettings(source)
   const viewerTitleId = useId()
   const triggerRef = useRef<HTMLButtonElement | null>(null)
@@ -186,6 +187,12 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
     setDragging(false)
   }
 
+  const sliderValue = Math.min(
+    MAX_DIAGRAM_ZOOM * 100,
+    Math.max(MIN_DIAGRAM_ZOOM * 100, Math.round(zoom * 100))
+  )
+  const zoomTooltipPosition = `${((sliderValue - MIN_DIAGRAM_ZOOM * 100) / (MAX_DIAGRAM_ZOOM * 100 - MIN_DIAGRAM_ZOOM * 100)) * 100}%`
+
   const code = (
     <pre>
       <code className={GFS_MERMAID_LANGUAGE_CLASS}>{source}</code>
@@ -240,16 +247,27 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                   <header className="da-gfs-mermaid-viewer__header">
                     <h3 id={viewerTitleId}>Mermaid diagram</h3>
                     <div className="da-gfs-mermaid-viewer__actions">
-                      <Button onClick={fitDiagram} size="sm" variant="outline">
+                      <Button
+                        className="da-gfs-mermaid-viewer__preset"
+                        onClick={fitDiagram}
+                        size="sm"
+                        variant="outline"
+                      >
                         Fit
                       </Button>
-                      <Button onClick={setActualSize} size="sm" variant="outline">
+                      <Button
+                        className="da-gfs-mermaid-viewer__preset"
+                        onClick={setActualSize}
+                        size="sm"
+                        variant="outline"
+                      >
                         100%
                       </Button>
                       <div className="da-gfs-mermaid-viewer__zoom">
                         <div className="da-gfs-mermaid-viewer__zoom-controls">
                           <IconButton
                             aria-label="Zoom out"
+                            className="da-gfs-mermaid-viewer__zoom-button"
                             disabled={zoom <= MIN_DIAGRAM_ZOOM}
                             label="Zoom out"
                             onClick={() => changeZoom('out')}
@@ -257,11 +275,40 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                           >
                             −
                           </IconButton>
-                          <output aria-label="Diagram zoom" aria-live="polite">
-                            {Math.round(zoom * 100)}%
-                          </output>
+                          <div className="da-gfs-mermaid-viewer__zoom-slider-wrap">
+                            {zoomTooltipVisible ? (
+                              <output
+                                aria-hidden="true"
+                                className="da-gfs-mermaid-viewer__zoom-tooltip"
+                                style={{ left: zoomTooltipPosition }}
+                              >
+                                {sliderValue}%
+                              </output>
+                            ) : null}
+                            <input
+                              aria-label="Diagram zoom level"
+                              aria-valuetext={`${sliderValue}%`}
+                              className="da-gfs-mermaid-viewer__zoom-slider"
+                              max={MAX_DIAGRAM_ZOOM * 100}
+                              min={MIN_DIAGRAM_ZOOM * 100}
+                              onBlur={() => setZoomTooltipVisible(false)}
+                              onChange={event => {
+                                zoomModeRef.current = 'manual'
+                                setZoom(Number(event.currentTarget.value) / 100)
+                              }}
+                              onKeyDown={() => setZoomTooltipVisible(true)}
+                              onKeyUp={() => setZoomTooltipVisible(false)}
+                              onPointerCancel={() => setZoomTooltipVisible(false)}
+                              onPointerDown={() => setZoomTooltipVisible(true)}
+                              onPointerUp={() => setZoomTooltipVisible(false)}
+                              step={1}
+                              type="range"
+                              value={sliderValue}
+                            />
+                          </div>
                           <IconButton
                             aria-label="Zoom in"
+                            className="da-gfs-mermaid-viewer__zoom-button"
                             disabled={zoom >= MAX_DIAGRAM_ZOOM}
                             label="Zoom in"
                             onClick={() => changeZoom('in')}
@@ -270,22 +317,6 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                             +
                           </IconButton>
                         </div>
-                        <input
-                          aria-label="Diagram zoom level"
-                          className="da-gfs-mermaid-viewer__zoom-slider"
-                          max={MAX_DIAGRAM_ZOOM * 100}
-                          min={MIN_DIAGRAM_ZOOM * 100}
-                          onChange={event => {
-                            zoomModeRef.current = 'manual'
-                            setZoom(Number(event.currentTarget.value) / 100)
-                          }}
-                          step={1}
-                          type="range"
-                          value={Math.min(
-                            MAX_DIAGRAM_ZOOM * 100,
-                            Math.max(MIN_DIAGRAM_ZOOM * 100, Math.round(zoom * 100))
-                          )}
-                        />
                       </div>
                       <IconButton
                         aria-label="Close diagram preview"

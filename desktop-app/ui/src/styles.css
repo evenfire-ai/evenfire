@@ -16451,33 +16451,52 @@ pre {
 
 .da-gfs-mermaid-viewer__actions {
   display: flex;
-  flex: 0 0 auto;
+  flex: 1 1 auto;
+  min-width: 0;
   align-items: center;
+  justify-content: flex-end;
+  flex-wrap: nowrap;
   gap: var(--space-2);
+}
+
+.da-gfs-mermaid-viewer__preset.ui-button,
+.da-gfs-mermaid-viewer__zoom-button.ui-icon-button {
+  flex: 0 0 auto;
+  border: 1px solid rgba(var(--edge-rgb), 0.56);
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.da-gfs-mermaid-viewer__preset.ui-button:hover:enabled,
+.da-gfs-mermaid-viewer__zoom-button.ui-icon-button:hover:enabled {
+  border-color: rgba(var(--accent-rgb), 0.68);
+  background: var(--surface-hover);
 }
 
 .da-gfs-mermaid-viewer__zoom {
-  min-width: 9rem;
-  display: grid;
-  justify-items: center;
-  gap: var(--space-1);
+  min-width: 8rem;
+  flex: 1 1 14rem;
 }
 
 .da-gfs-mermaid-viewer__zoom-controls {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
 }
 
-.da-gfs-mermaid-viewer__actions output {
-  min-width: 3.5em;
-  color: var(--text-muted);
-  font-size: var(--font-size-sm);
-  text-align: center;
+.da-gfs-mermaid-viewer__zoom-slider-wrap {
+  position: relative;
+  min-width: 4rem;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  padding-block: var(--space-2);
 }
 
 .da-gfs-mermaid-viewer__zoom-slider {
   width: 100%;
+  min-width: 0;
+  flex: 1 1 auto;
   margin: 0;
   accent-color: var(--accent-strong);
   cursor: pointer;
@@ -16486,6 +16505,36 @@ pre {
 .da-gfs-mermaid-viewer__zoom-slider:focus-visible {
   outline: 2px solid rgba(var(--focus-rgb), 0.85);
   outline-offset: 3px;
+}
+
+.da-gfs-mermaid-viewer__zoom-tooltip {
+  position: absolute;
+  bottom: calc(100% - var(--space-0-5));
+  z-index: 1;
+  padding: var(--space-0-5) var(--space-1-5);
+  transform: translateX(-50%);
+  border: 1px solid rgba(var(--edge-rgb), 0.5);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-soft);
+  color: var(--text);
+  font-size: var(--font-size-xs);
+  line-height: var(--line-height-tight);
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.da-gfs-mermaid-viewer__zoom-tooltip::after {
+  position: absolute;
+  top: 100%;
+  left: 50%;
+  width: var(--space-1-5);
+  height: var(--space-1-5);
+  transform: translate(-50%, -50%) rotate(45deg);
+  border-right: 1px solid rgba(var(--edge-rgb), 0.5);
+  border-bottom: 1px solid rgba(var(--edge-rgb), 0.5);
+  background: var(--bg-elev);
+  content: '';
 }
 
 .da-gfs-mermaid-viewer__viewport {
@@ -17575,21 +17624,23 @@ pre {
   }
 
   .da-gfs-mermaid-viewer__header {
-    align-items: flex-start;
-    flex-direction: column;
-    gap: var(--space-2);
+    gap: var(--space-1);
     padding: var(--space-3);
   }
 
+  .da-gfs-mermaid-viewer__header h3 {
+    max-width: 6rem;
+  }
+
   .da-gfs-mermaid-viewer__actions {
-    width: 100%;
-    justify-content: flex-end;
+    flex: 1 1 0;
+    min-width: 0;
     gap: var(--space-1);
   }
 
   .da-gfs-mermaid-viewer__zoom {
-    min-width: 7rem;
-    flex: 1 1 7rem;
+    min-width: 4rem;
+    flex: 1 1 auto;
   }
 
   .da-gfs-manage-dialog__header {
