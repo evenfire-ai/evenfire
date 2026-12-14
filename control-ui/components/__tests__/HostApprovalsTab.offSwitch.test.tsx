@@ -687,8 +687,11 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       await approvalSettingsDriver()
       await clickAndSettle()
 
+      expect(
+        writes(fake).map(entry => entry.response?.status),
+        'exactly one switch write'
+      ).toEqual([200])
       const [put] = writes(fake)
-      expect(put.response?.status).toBe(200)
       const answered = controlApiWarnings(put)
       expect(answered, "control-api's own message, which names a spec path").toHaveLength(1)
       expect(resultParagraphs()).toEqual([
@@ -709,8 +712,11 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       await approvalSettingsDriver()
       await clickAndSettle()
 
+      expect(
+        writes(fake).map(entry => entry.response?.status),
+        'exactly one switch write'
+      ).toEqual([200])
       const [put] = writes(fake)
-      expect(put.response?.status).toBe(200)
       const answered = controlApiWarnings(put)
       expect(answered, "control-api's own message, which names a spec path").toHaveLength(1)
       expect(resultParagraphs()).toEqual([
