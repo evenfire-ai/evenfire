@@ -73,6 +73,15 @@ function keptByRow5(row: CatalogFeedRow, options: CatalogFeedMergeOptions): bool
   )
 }
 
+/**
+ * A listed session is not proof that the server took a turn: mcp-host also
+ * lists a session created by a model change in a chat whose first send failed.
+ * A listed message is: the server stores the user's message when the turn starts.
+ */
+function serverTookATurn(item: CatalogSessionItem): boolean {
+  return item.messageCount > 0
+}
+
 function confirmedRow(
   prev: CatalogFeedRow,
   item: CatalogSessionItem,
@@ -99,6 +108,7 @@ function confirmedRow(
     chainId,
     serverActivityAt,
     messageCount: item.messageCount,
+    serverAcknowledged: prev.serverAcknowledged || serverTookATurn(item),
     provisional: false,
   }
 }
@@ -126,7 +136,7 @@ function serverRow(
     localActivityAt: null,
     localActivitySeq: null,
     origin: null,
-    serverAcknowledged: false,
+    serverAcknowledged: serverTookATurn(item),
     messageCount: item.messageCount,
     unreadTerminal: false,
     lastTerminalAt: null,

@@ -156,6 +156,7 @@ function withLocalFields(row: CatalogFeedRow, local: CatalogFeedRow): CatalogFee
     unreadTerminal: local.unreadTerminal,
     lastTerminalAt: laterInstant(row.lastTerminalAt, local.lastTerminalAt),
     origin: row.origin ?? local.origin ?? null,
+    serverAcknowledged: row.serverAcknowledged || local.serverAcknowledged,
   }
 }
 

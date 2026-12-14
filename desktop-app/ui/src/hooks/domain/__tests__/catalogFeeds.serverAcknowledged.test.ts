@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { dbRow } from '@lib/__tests__/__fixtures__/catalogFeedPages'
 import type { ChatMessage } from '../../../../../src/types'
 import { type FeedsHarness, createFeedsHarness } from './__fixtures__/catalogFeedsHarness'
 
@@ -79,5 +80,26 @@ describe('serverAcknowledged on feed rows', () => {
     expect(rowOf('agent:a', 'acked')?.serverAcknowledged).toBe(true)
     expect(rowOf('all', 'acked')?.serverAcknowledged).toBe(true)
     expect(rowOf('agent:a', 'draft')?.serverAcknowledged).toBe(false)
+  })
+
+  it('a page row keeps the acknowledgement the index brings after it', async () => {
+    h = await createFeedsHarness({
+      agents: ['a'],
+      local: async store => {
+        await store.createChat('a', 'k', { origin: 'local' })
+        await store.upsertMessages('a', 'k', [turn('k1', { task_id: 'task-1' })])
+      },
+    })
+    // The page predates the turn (the session was created without one) and
+    // lands before the index read.
+    h.server.setRows([dbRow('a', 'k', T0, { messageCount: 0 })])
+    h.holdIndexes(true)
+    await h.start(['agent:a'])
+    expect(rowOf('agent:a', 'k')?.serverAcknowledged).toBe(false)
+
+    h.releaseIndexes()
+    await h.settle()
+
+    expect(rowOf('agent:a', 'k')).toMatchObject({ origin: 'local', serverAcknowledged: true })
   })
 })

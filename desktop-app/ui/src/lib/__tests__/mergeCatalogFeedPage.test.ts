@@ -265,6 +265,42 @@ describe('mergeCatalogFeedPage rows', () => {
     expect(next.rows).toEqual([])
   })
 
+  // A listed session proves a server turn only when it lists messages: a model
+  // change creates the session with none.
+  it('row 1 takes the server acknowledgement from a page that lists messages, and never drops it', () => {
+    const draft = (chatId: string, serverAcknowledged = false) =>
+      localRow({ agent: 'agent-a', chatId, messageCount: 1, origin: 'local', serverAcknowledged })
+    const { rows } = head(
+      [draft('listed'), draft('empty'), draft('known', true)],
+      pageOf([
+        dbRow('agent-a', 'listed', NOW, { messageCount: 2 }),
+        dbRow('agent-a', 'empty', NOW - MIN, { messageCount: 0 }),
+        dbRow('agent-a', 'known', NOW - 2 * MIN, { messageCount: 0 }),
+      ])
+    )
+
+    expect(rows.map(row => [row.chatId, row.serverAcknowledged])).toEqual([
+      ['listed', true],
+      ['empty', false],
+      ['known', true],
+    ])
+  })
+
+  it('row 2 is acknowledged only when the page lists messages', () => {
+    const { rows } = head(
+      [],
+      pageOf([
+        dbRow('agent-a', 'listed', NOW, { messageCount: 2 }),
+        dbRow('agent-a', 'empty', NOW - MIN, { messageCount: 0 }),
+      ])
+    )
+
+    expect(rows.map(row => [row.chatId, row.serverAcknowledged])).toEqual([
+      ['listed', true],
+      ['empty', false],
+    ])
+  })
+
   it('stops keeping local activity once the outbox grace has fully elapsed', () => {
     const at = (age: number) =>
       localRow({ agent: 'agent-a', chatId: `age-${age}`, localActivityAt: NOW - age })
