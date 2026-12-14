@@ -25,6 +25,10 @@
 # without the preload that sees a lane channel (the one the run replaces, or one
 # that starts while the trap deletes the channels) can call slack.com with the
 # tokens generated for the run; the verdict reads only the pod that replaced it.
+# The preload redirects every slack.com call of the pod, not only those of the
+# lane's two apps. Another Slack channel bound to the same Host sends its bot
+# token to the fake pod, which refuses it without logging it, and that channel
+# has no connected adapter until cleanup. The preconditions do not look for one.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity

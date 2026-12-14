@@ -33,9 +33,9 @@ fail() { failed=$((failed + 1)); echo "FAIL: $*" >&2; }
 
 # SLACK_LANE_TEST_CASES, when set, limits the stub cases to the named ones
 # (S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47 S49
-# S50); the other checks always run. An unknown name is refused, so a mistyped
+# S50 S53); the other checks always run. An unknown name is refused, so a mistyped
 # selection cannot pass with no case.
-known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47 S49 S50 '
+known_cases=' S20a S20 S21 S23 S38 S39a S39b S39c S39d S39e S40 S41 S43 S44 S45 S46 S47 S49 S50 S53 '
 for selected in ${SLACK_LANE_TEST_CASES:-}; do
   case "$known_cases" in
     *" $selected "*) ;;
@@ -1175,6 +1175,24 @@ for shell in $shells; do
       check "S50 $step: the stub modelled every call" no_unknown_calls
       case_end
     done
+  fi
+
+  # S53: the fake provider never becomes Ready. The lane stops there, before the
+  # preload and the channels, and cleanup undoes what setup had done.
+  if want_case S53; then
+    stub_case "$shell" S53 B "$EMPTY_STATE" \
+      'fail=1 1 rollout status deployment/fake-slack-provider'
+    check 'S53 exit 2' exit_is 2
+    check 'S53 die message' has "$CASE/out.txt" 'FAIL: fake-slack-provider did not become Ready'
+    check 'S53 witness: the failed wait ran' count_is 1 "$CALLS" \
+      'fail -n channels rollout status deployment/fake-slack-provider --timeout=120s'
+    check 'S53 witness: setup set the env' setup_set_done
+    check 'S53 no channel was created' state_is createdKinds '["secret"]'
+    check 'S53 RESTORED' restored no
+    check 'S53 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
+    check 'S53 witness: cleanup ran' has "$CLEANUP_LOG" "$RESTORING"
+    check 'S53 the stub modelled every call' no_unknown_calls
+    case_end
   fi
 done
 
