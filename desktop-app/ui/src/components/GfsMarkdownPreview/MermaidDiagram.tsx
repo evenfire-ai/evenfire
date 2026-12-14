@@ -1,4 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react'
+import { createPortal } from 'react-dom'
+import { Button, IconButton } from '@components/Common'
+import { IconClose } from '@components/SidebarNav/icons'
 import { GFS_MERMAID_LANGUAGE_CLASS } from '@constants/gfsMermaid'
 import {
   GfsMermaidStageError,
@@ -9,6 +13,8 @@ import type { GfsMermaidDiagramProps, GfsMermaidDiagramResult } from './types'
 
 const RENDER_FAILED_NOTE = 'Diagram could not be rendered.'
 const UNSUPPORTED_SETTINGS_NOTE = 'Diagram uses settings the preview does not support.'
+const MIN_DIAGRAM_ZOOM = 0.01
+const MAX_DIAGRAM_ZOOM = 4
 
 /**
  * One `mermaid` fence of the GFS Markdown preview (spec 140). Until a diagram
@@ -24,7 +30,19 @@ const UNSUPPORTED_SETTINGS_NOTE = 'Diagram uses settings the preview does not su
  */
 export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
   const [result, setResult] = useState<GfsMermaidDiagramResult | null>(null)
+  const [viewerOpen, setViewerOpen] = useState(false)
+  const [zoom, setZoom] = useState(1)
+  const [fitScale, setFitScale] = useState(1)
+  const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
+  const [dragging, setDragging] = useState(false)
   const unsupported = usesUnsupportedMermaidSettings(source)
+  const viewerTitleId = useId()
+  const triggerRef = useRef<HTMLButtonElement | null>(null)
+  const closeRef = useRef<HTMLButtonElement | null>(null)
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const viewerImageRef = useRef<HTMLImageElement | null>(null)
+  const zoomModeRef = useRef<'fit' | 'manual'>('fit')
+  const dragRef = useRef<{ x: number; y: number; left: number; top: number } | null>(null)
 
   useEffect(() => {
     if (unsupported) return
@@ -56,6 +74,122 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
     }
   }, [source, unsupported])
 
+  const updateFitScale = useCallback(() => {
+    const viewport = viewportRef.current
+    const image = viewerImageRef.current
+    if (!viewport || !image?.naturalWidth || !image.naturalHeight) return
+    const scale = Math.min(
+      MAX_DIAGRAM_ZOOM,
+      viewport.clientWidth / image.naturalWidth,
+      viewport.clientHeight / image.naturalHeight
+    )
+    if (!Number.isFinite(scale) || scale <= 0) return
+    setFitScale(scale)
+    if (zoomModeRef.current === 'fit') setZoom(scale)
+  }, [])
+
+  useEffect(() => {
+    if (!viewerOpen) return
+    closeRef.current?.focus()
+    const viewport = viewportRef.current
+    if (!viewport) return
+    const observer = new ResizeObserver(updateFitScale)
+    observer.observe(viewport)
+    updateFitScale()
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setViewerOpen(false)
+        window.requestAnimationFrame(() => triggerRef.current?.focus())
+      } else if (event.key === '+' || event.key === '=') {
+        event.preventDefault()
+        zoomModeRef.current = 'manual'
+        setZoom(current => Math.min(MAX_DIAGRAM_ZOOM, current * 1.25))
+      } else if (event.key === '-') {
+        event.preventDefault()
+        zoomModeRef.current = 'manual'
+        setZoom(current => Math.max(MIN_DIAGRAM_ZOOM, current / 1.25))
+      } else if (event.key === '0') {
+        event.preventDefault()
+        zoomModeRef.current = 'fit'
+        setZoom(fitScale)
+        if (viewportRef.current) {
+          viewportRef.current.scrollLeft = 0
+          viewportRef.current.scrollTop = 0
+        }
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      observer.disconnect()
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [fitScale, updateFitScale, viewerOpen])
+
+  const closeViewer = () => {
+    setViewerOpen(false)
+    window.requestAnimationFrame(() => triggerRef.current?.focus())
+  }
+
+  const fitDiagram = () => {
+    zoomModeRef.current = 'fit'
+    setZoom(fitScale)
+    if (viewportRef.current) {
+      viewportRef.current.scrollLeft = 0
+      viewportRef.current.scrollTop = 0
+    }
+  }
+
+  const setActualSize = () => {
+    zoomModeRef.current = 'manual'
+    setZoom(1)
+    if (viewportRef.current) {
+      viewportRef.current.scrollLeft = 0
+      viewportRef.current.scrollTop = 0
+    }
+  }
+
+  const changeZoom = (direction: 'in' | 'out') => {
+    zoomModeRef.current = 'manual'
+    setZoom(current =>
+      direction === 'in'
+        ? Math.min(MAX_DIAGRAM_ZOOM, current * 1.25)
+        : Math.max(MIN_DIAGRAM_ZOOM, current / 1.25)
+    )
+  }
+
+  const handlePanStart = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || zoom <= fitScale) return
+    const viewport = viewportRef.current
+    if (!viewport) return
+    dragRef.current = {
+      x: event.clientX,
+      y: event.clientY,
+      left: viewport.scrollLeft,
+      top: viewport.scrollTop,
+    }
+    setDragging(true)
+    viewport.setPointerCapture(event.pointerId)
+    event.preventDefault()
+  }
+
+  const handlePanMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const drag = dragRef.current
+    const viewport = viewportRef.current
+    if (!drag || !viewport) return
+    viewport.scrollLeft = drag.left - (event.clientX - drag.x)
+    viewport.scrollTop = drag.top - (event.clientY - drag.y)
+  }
+
+  const handlePanEnd = () => {
+    dragRef.current = null
+    setDragging(false)
+  }
+
+  const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+    event.preventDefault()
+    changeZoom(event.deltaY < 0 ? 'in' : 'out')
+  }
+
   const code = (
     <pre>
       <code className={GFS_MERMAID_LANGUAGE_CLASS}>{source}</code>
@@ -76,7 +210,112 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
   if (current?.status === 'ready') {
     return (
       <div className="da-gfs-markdown-mermaid">
-        <img alt="Mermaid diagram" src={current.src} />
+        <button
+          aria-label="Open Mermaid diagram fullscreen"
+          className="da-gfs-markdown-mermaid__open"
+          onClick={() => {
+            zoomModeRef.current = 'fit'
+            setZoom(1)
+            setViewerOpen(true)
+          }}
+          ref={triggerRef}
+          type="button"
+        >
+          <img alt="Mermaid diagram" src={current.src} />
+        </button>
+        {viewerOpen
+          ? createPortal(
+              <div
+                className="da-gfs-mermaid-viewer"
+                onMouseDown={event => {
+                  if (event.target === event.currentTarget) closeViewer()
+                }}
+              >
+                <section
+                  aria-labelledby={viewerTitleId}
+                  aria-modal="true"
+                  className="da-gfs-mermaid-viewer__dialog"
+                  role="dialog"
+                >
+                  <header className="da-gfs-mermaid-viewer__header">
+                    <h3 id={viewerTitleId}>Mermaid diagram</h3>
+                    <div className="da-gfs-mermaid-viewer__actions">
+                      <Button onClick={fitDiagram} size="sm" variant="outline">
+                        Fit
+                      </Button>
+                      <Button onClick={setActualSize} size="sm" variant="outline">
+                        100%
+                      </Button>
+                      <IconButton
+                        aria-label="Zoom out"
+                        disabled={zoom <= MIN_DIAGRAM_ZOOM}
+                        label="Zoom out"
+                        onClick={() => changeZoom('out')}
+                        size="sm"
+                      >
+                        −
+                      </IconButton>
+                      <output aria-label="Diagram zoom" aria-live="polite">
+                        {Math.round(zoom * 100)}%
+                      </output>
+                      <IconButton
+                        aria-label="Zoom in"
+                        disabled={zoom >= MAX_DIAGRAM_ZOOM}
+                        label="Zoom in"
+                        onClick={() => changeZoom('in')}
+                        size="sm"
+                      >
+                        +
+                      </IconButton>
+                      <IconButton
+                        aria-label="Close diagram preview"
+                        label="Close diagram preview"
+                        onClick={closeViewer}
+                        ref={closeRef}
+                        size="sm"
+                      >
+                        <IconClose width={18} height={18} />
+                      </IconButton>
+                    </div>
+                  </header>
+                  <div
+                    aria-label="Diagram canvas. Use the mouse wheel to zoom and drag to pan."
+                    className={`da-gfs-mermaid-viewer__viewport${dragging ? ' is-dragging' : ''}`}
+                    onDoubleClick={fitDiagram}
+                    onPointerCancel={handlePanEnd}
+                    onPointerDown={handlePanStart}
+                    onPointerMove={handlePanMove}
+                    onPointerUp={handlePanEnd}
+                    onWheel={handleWheel}
+                    ref={viewportRef}
+                    role="region"
+                    tabIndex={0}
+                  >
+                    <img
+                      alt={`Mermaid diagram at ${Math.round(zoom * 100)}% zoom`}
+                      draggable={false}
+                      height={
+                        naturalSize ? Math.max(1, Math.round(naturalSize.height * zoom)) : undefined
+                      }
+                      onLoad={event => {
+                        setNaturalSize({
+                          width: event.currentTarget.naturalWidth,
+                          height: event.currentTarget.naturalHeight,
+                        })
+                        updateFitScale()
+                      }}
+                      ref={viewerImageRef}
+                      src={current.src}
+                      width={
+                        naturalSize ? Math.max(1, Math.round(naturalSize.width * zoom)) : undefined
+                      }
+                    />
+                  </div>
+                </section>
+              </div>,
+              document.body
+            )
+          : null}
       </div>
     )
   }
