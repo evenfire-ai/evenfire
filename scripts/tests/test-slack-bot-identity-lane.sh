@@ -362,7 +362,7 @@ done
 # ---------------------------------------------------------------------------
 # Cleanup cases with the stateful stub (S20, S21, S23, S38, S39, S40), the
 # settle wait's bound (S41), the log wait and the verdict (S43, S44), a failed
-# setup step (S45), and channel-reader's redirect to the fake provider (S46 a
+# setup step (S45, S53), and channel-reader's redirect to the fake provider (S46 a
 # leftover key, S47 the setup and cleanup order, S49 an adapter that does not
 # connect, S50 a key that cannot be removed).
 # ---------------------------------------------------------------------------
