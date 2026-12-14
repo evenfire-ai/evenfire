@@ -469,6 +469,8 @@ export function useChatListController({
   const feeds = useMountedCatalogFeeds({
     listCatalogSessions: listCatalogSessionsPage,
     listTombstones: () => window.clerum.chat.listTombstones(),
+    markServerAcknowledged: (scope, marks) =>
+      window.clerum.chat.markServerAcknowledged(scope, marks),
     readLocalIndex: agentRef =>
       getIndexRef.current(agentRef).then(index => toLocalIndex(index, authorityScopeRef.current)),
     getAgentNames: () => agentNamesRef.current,
@@ -478,6 +480,8 @@ export function useChatListController({
       deletedChatIdsByAgentRef.current.get(agentRef)?.has(chatId) ?? false,
     getActiveChatKey: () => host.current?.getActiveChatKey() ?? null,
     renameState: catalogTitleRenameState,
+    renameTitle: (agentRef, chatId) =>
+      pendingRenamesRef.current.get(pendingRenameKey(agentRef, chatId))?.title ?? null,
     placeholderFor: agentChatPlaceholder,
     raiseSnapshotFloor: () => fsmRef.current.raiseCatalogSequenceFloor(currentCatalogSequence()),
     onPublish: (publication: CatalogPublication) => {
@@ -651,6 +655,7 @@ export function useChatListController({
         generation: authorityScopeGenerationRef.current,
         scope: currentAuthorityScopeRef.current,
         sameUser,
+        authorityScope: authorityScopeRef.current,
       })
       hideSyncRef.current?.enterScope({
         generation: authorityScopeGenerationRef.current,

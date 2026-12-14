@@ -53,6 +53,7 @@ import {
   type CatalogSessionsQuery,
   type ChatAuthorityScope,
   type ChatDeleteFence,
+  type ChatServerAcknowledgement,
   type ChatTombstoneAck,
   type DeepLinkAcknowledgmentAuthority,
   DesktopRuntimeConfig,
@@ -359,6 +360,31 @@ function sanitizeTombstoneAcks(input: unknown): ChatTombstoneAck[] {
     return rejectedCode === undefined
       ? { agent, chatId }
       : { agent, chatId, rejectedCode: rejectedCode as CatalogHideRejectionCode }
+  })
+}
+
+/** The same bounds as tombstone acknowledgements: keys the renderer read from main. */
+function sanitizeServerAcknowledgements(input: unknown): ChatServerAcknowledgement[] {
+  if (!Array.isArray(input) || input.length > CATALOG_HIDE_BATCH_MAX) {
+    throw new Error('Invalid server acknowledgements')
+  }
+  return input.map(item => {
+    const value =
+      item && typeof item === 'object' && !Array.isArray(item)
+        ? (item as Record<string, unknown>)
+        : {}
+    const { agent, chatId } = value
+    if (
+      typeof agent !== 'string' ||
+      agent.length === 0 ||
+      agent.length > MAX_HOST_REF ||
+      typeof chatId !== 'string' ||
+      chatId.length === 0 ||
+      codePointLength(chatId) > MAX_CHAT_ID
+    ) {
+      throw new Error('Invalid server acknowledgements')
+    }
+    return { agent, chatId }
   })
 }
 
@@ -2433,6 +2459,18 @@ export function registerIpcHandlers(service: AppService, logout: () => Promise<n
       assertTrustedSender(event)
       const scope = sanitizeChatAuthorityScope(payload?.scope)
       await requireChatStore().ackTombstones(scope, sanitizeTombstoneAcks(payload?.acks))
+    }
+  )
+
+  ipcMain.handle(
+    'chat:markServerAcknowledged',
+    async (event, payload: { scope?: unknown; marks?: unknown }) => {
+      assertTrustedSender(event)
+      const scope = sanitizeChatAuthorityScope(payload?.scope)
+      await requireChatStore().markServerAcknowledged(
+        scope,
+        sanitizeServerAcknowledgements(payload?.marks)
+      )
     }
   )
 

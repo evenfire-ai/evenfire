@@ -25,6 +25,7 @@ function options(overrides: Partial<CatalogFeedMergeOptions> = {}): CatalogFeedM
     now: NOW,
     nextChainId: () => next++,
     renameState: () => 'none',
+    renameTitle: () => null,
     placeholderFor: chatId => `Chat ${chatId}`,
     ...overrides,
   }
@@ -265,6 +266,42 @@ describe('mergeCatalogFeedPage rows', () => {
     expect(next.rows).toEqual([])
   })
 
+  // A listed session proves a server turn only when it lists messages: a model
+  // change creates the session with none.
+  it('row 1 takes the server acknowledgement from a page that lists messages, and never drops it', () => {
+    const draft = (chatId: string, serverAcknowledged = false) =>
+      localRow({ agent: 'agent-a', chatId, messageCount: 1, origin: 'local', serverAcknowledged })
+    const { rows } = head(
+      [draft('listed'), draft('empty'), draft('known', true)],
+      pageOf([
+        dbRow('agent-a', 'listed', NOW, { messageCount: 2 }),
+        dbRow('agent-a', 'empty', NOW - MIN, { messageCount: 0 }),
+        dbRow('agent-a', 'known', NOW - 2 * MIN, { messageCount: 0 }),
+      ])
+    )
+
+    expect(rows.map(row => [row.chatId, row.serverAcknowledged])).toEqual([
+      ['listed', true],
+      ['empty', false],
+      ['known', true],
+    ])
+  })
+
+  it('row 2 is acknowledged only when the page lists messages', () => {
+    const { rows } = head(
+      [],
+      pageOf([
+        dbRow('agent-a', 'listed', NOW, { messageCount: 2 }),
+        dbRow('agent-a', 'empty', NOW - MIN, { messageCount: 0 }),
+      ])
+    )
+
+    expect(rows.map(row => [row.chatId, row.serverAcknowledged])).toEqual([
+      ['listed', true],
+      ['empty', false],
+    ])
+  })
+
   it('stops keeping local activity once the outbox grace has fully elapsed', () => {
     const at = (age: number) =>
       localRow({ agent: 'agent-a', chatId: `age-${age}`, localActivityAt: NOW - age })
@@ -272,6 +309,37 @@ describe('mergeCatalogFeedPage rows', () => {
     const { rows } = head([at(CATALOG_LAG_GRACE_MS - 1), at(CATALOG_LAG_GRACE_MS)], pageOf([]))
 
     expect(keys(rows)).toEqual([`agent-a:age-${CATALOG_LAG_GRACE_MS - 1}`])
+  })
+
+  // A rename made from another feed is still waiting for the server.
+  it('row 2 titles a new row with a rename still in flight, over the server title', () => {
+    const renamed = options({
+      renameState: () => 'in-flight',
+      renameTitle: (_agent, chatId) => (chatId === 'k' ? 'Pending' : null),
+    })
+    const { rows } = head(
+      [],
+      pageOf([dbRow('agent-a', 'k', NOW, { title: 'Old' }), dbRow('agent-a', 'x', NOW - MIN)]),
+      renamed
+    )
+
+    expect(rows.map(row => [row.chatId, row.title])).toEqual([
+      ['k', 'Pending'],
+      ['x', 'agent-a x'],
+    ])
+  })
+
+  // A row whose own title was written by a path that did not know of the rename.
+  it('row 1 keeps a rename still in flight over the row’s own older title', () => {
+    const k = localRow({ agent: 'agent-a', chatId: 'k', title: 'Old', chainId: 5 })
+    const renamed = options({
+      renameState: () => 'in-flight',
+      renameTitle: () => 'Pending',
+    })
+
+    const { rows } = head([k], pageOf([dbRow('agent-a', 'k', NOW, { title: 'Old' })]), renamed)
+
+    expect(rows[0]!.title).toBe('Pending')
   })
 
   it('asks for the rename state as of the page issue sequence', () => {

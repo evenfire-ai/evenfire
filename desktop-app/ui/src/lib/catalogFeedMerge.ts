@@ -37,8 +37,8 @@ import type { CatalogSessionItem } from '../../../src/types'
  * chain fall to row 5 and are dropped like any other, and come back with the
  * head the caller forces when the agent is released.
  *
- * Row 5 keeps a local candidate (an unsent draft born here, or local activity
- * younger than the outbox grace), a row with local activity issued after the
+ * Row 5 keeps a local candidate (a chat born here that the server never took a
+ * turn of, or local activity younger than the outbox grace), a row with local activity issued after the
  * page (`localActivitySeq > issueSeq`) and the active chat in its own agent's
  * feed.
  */
@@ -48,9 +48,15 @@ export function catalogFeedRowKey(row: { agent: string; chatId: string }): strin
   return `${row.agent}:${row.chatId}`
 }
 
+/**
+ * A chat born here stays a draft until the server takes a turn of it, not until
+ * it has a message: a first send that failed keeps its turn, and one the server
+ * refused is withdrawn without lowering the count. Either way the catalog has
+ * nothing to list, and this row is the only place to send it again from.
+ */
 export function isLocalOnlyCandidate(row: CatalogFeedRow, now: number): boolean {
   return (
-    (row.messageCount === 0 && row.origin === 'local') ||
+    (row.origin === 'local' && !row.serverAcknowledged) ||
     (row.localActivityAt !== null && now - row.localActivityAt < CATALOG_LAG_GRACE_MS)
   )
 }
@@ -73,6 +79,15 @@ function keptByRow5(row: CatalogFeedRow, options: CatalogFeedMergeOptions): bool
   )
 }
 
+/**
+ * A listed session is not proof that the server took a turn: mcp-host also
+ * lists a session created by a model change in a chat whose first send failed.
+ * A listed message is: the server stores the user's message when the turn starts.
+ */
+function serverTookATurn(item: CatalogSessionItem): boolean {
+  return item.messageCount > 0
+}
+
 function confirmedRow(
   prev: CatalogFeedRow,
   item: CatalogSessionItem,
@@ -82,7 +97,9 @@ function confirmedRow(
   const serverActivityAt = Date.parse(item.lastActivityAt)
   const { title } = resolveSessionTitle({
     inCache: true,
-    localTitle: prev.title,
+    // The row's own title may predate a rename still in flight (written by a
+    // path that does not know about it), so the pending title is asked for.
+    localTitle: options.renameTitle(item.agent, item.chatId) ?? prev.title,
     serverTitle: item.title,
     pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
     placeholder: options.placeholderFor(item.chatId),
@@ -99,6 +116,7 @@ function confirmedRow(
     chainId,
     serverActivityAt,
     messageCount: item.messageCount,
+    serverAcknowledged: prev.serverAcknowledged || serverTookATurn(item),
     provisional: false,
   }
 }
@@ -109,11 +127,14 @@ function serverRow(
   options: CatalogFeedMergeOptions
 ): CatalogFeedRow {
   const serverActivityAt = Date.parse(item.lastActivityAt)
-  // A row the feed does not have carries no local title for a rename to keep.
+  // A row the feed does not have yet has no title of its own; a rename still in
+  // flight (made from another feed) is the only local title that can win.
+  const pendingTitle = options.renameTitle(item.agent, item.chatId)
   const { title } = resolveSessionTitle({
-    inCache: false,
+    inCache: pendingTitle !== null,
+    ...(pendingTitle !== null ? { localTitle: pendingTitle } : {}),
     serverTitle: item.title,
-    pendingRename: 'none',
+    pendingRename: options.renameState(item.agent, item.chatId, options.issueSeq),
     placeholder: options.placeholderFor(item.chatId),
   })
   return {
@@ -126,6 +147,7 @@ function serverRow(
     localActivityAt: null,
     localActivitySeq: null,
     origin: null,
+    serverAcknowledged: serverTookATurn(item),
     messageCount: item.messageCount,
     unreadTerminal: false,
     lastTerminalAt: null,

@@ -3546,7 +3546,14 @@ export class AppService {
    * a valid Host reference included) are dropped from the page, not the page.
    */
   async listCatalogSessions(query: CatalogSessionsQuery): Promise<CatalogSessionsPage> {
-    const raw = await this.authClient.listMySessions(this.requireSessionToken(), query)
+    // The read waits for the team hops already queued: during a hop the session
+    // token is another team's, and control-api filters the page by the token's
+    // team, so the page would list that team's sessions without any change the
+    // renderer could see. No team is named: a deliberate team switch that lands
+    // while the read waits must not turn it into a hop back to the old team.
+    const raw = await this.runWithTeamContext(null, token =>
+      this.authClient.listMySessions(token, query)
+    )
     const parsed = parseSessionCatalogPage(raw)
     if (!parsed.ok) throw new Error(`Invalid session catalog page (${parsed.reason})`)
     return parsed.nextCursor === undefined

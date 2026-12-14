@@ -276,7 +276,12 @@ class Scope implements fc.AsyncCommand<Model, World> {
     world.rejectedInFlight.clear()
     h.feeds.leaveScope()
     world.generation += 1
-    h.feeds.enterScope({ generation: world.generation, scope: 'scope-a', sameUser: true })
+    h.feeds.enterScope({
+      generation: world.generation,
+      scope: 'scope-a',
+      sameUser: true,
+      authorityScope: SCOPE,
+    })
     world.triggeredReads += h.authority.agentNames.length
   }
   toString = () => 'scope'

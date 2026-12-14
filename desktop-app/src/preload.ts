@@ -879,6 +879,10 @@ const clerum = Object.freeze({
       scope: import('./types.js').ChatAuthorityScope,
       acks: import('./types.js').ChatTombstoneAck[]
     ) => ipcRenderer.invoke('chat:ackTombstones', { scope, acks }),
+    markServerAcknowledged: (
+      scope: import('./types.js').ChatAuthorityScope,
+      marks: import('./types.js').ChatServerAcknowledgement[]
+    ) => ipcRenderer.invoke('chat:markServerAcknowledged', { scope, marks }),
   },
   catalog: {
     listSessions: (query?: import('./types.js').CatalogSessionsQuery) =>

@@ -14,6 +14,7 @@ import type {
   ChatIndex,
   ChatMessage,
   ChatMetadata,
+  ChatServerAcknowledgement,
   ChatTombstoneAck,
   ChatTombstoneKey,
   ChatTombstoneListing,
@@ -175,6 +176,13 @@ function visibleMessageCount(messages: ChatMessage[]): number {
   )
 }
 
+/** The same sign of a server answer that `removeMessages` refuses to drop a turn for. */
+function hasServerAcknowledgedTurn(messages: ChatMessage[]): boolean {
+  return messages.some(
+    message => Boolean(message.task_id) || messageServerTurnNumber(message) !== undefined
+  )
+}
+
 function pageEntry(file: string, messages: ChatMessage[]): ChatPageEntry {
   const serverTurns = messages
     .map(messageServerTurnNumber)
@@ -250,6 +258,9 @@ function parseChatIndex(raw: string): ParsedChatIndex {
     if (metadata.origin !== undefined && metadata.origin !== 'local') delete metadata.origin
     if (metadata.updatedAtFromServer !== undefined && metadata.updatedAtFromServer !== true) {
       delete metadata.updatedAtFromServer
+    }
+    if (metadata.serverAcknowledged !== undefined && metadata.serverAcknowledged !== true) {
+      delete metadata.serverAcknowledged
     }
   }
   // One malformed tombstone must not condemn the whole catalog (and with it every
@@ -1937,6 +1948,51 @@ export class ChatStore {
     }
   }
 
+  /**
+   * Records that the server took a turn of chats the catalog listed with
+   * messages, when no stored message says so (a first send answered at once,
+   * with no task). Marks only entries that exist and were not deleted here, and
+   * never clears the mark. A mark of another env or user is dropped; one of
+   * another team of the same user applies, since the index is not per team.
+   */
+  async markServerAcknowledged(
+    scope: ChatAuthorityScope,
+    marks: readonly ChatServerAcknowledgement[]
+  ): Promise<void> {
+    const byAgent = new Map<string, Set<string>>()
+    for (const mark of marks) {
+      const chats = byAgent.get(mark.agent) ?? new Set<string>()
+      chats.add(mark.chatId)
+      byAgent.set(mark.agent, chats)
+    }
+    const localAgents = new Set(await this.listAgentRefs())
+    for (const [agent, chatIds] of byAgent) {
+      if (!localAgents.has(agent)) continue
+      try {
+        await this.serializeIndex(agent, async () => {
+          const current = this.authorityScope
+          if (!current || !sameChatDeletionIdentity(current, scope)) return
+          const index = await this.getIndex(agent)
+          let changed = false
+          for (const chat of index.chats) {
+            if (!chatIds.has(chat.id) || chat.serverAcknowledged === true) continue
+            if (this.isDeletedInScope(index, chat.id)) continue
+            chat.serverAcknowledged = true
+            changed = true
+          }
+          if (changed) await this.saveIndex(agent, index)
+        })
+      } catch (error) {
+        // The renderer does not resend a mark: the chat stays a local draft
+        // until a later head lists it again in another scope or session.
+        console.warn(
+          `[chatStore] Server acknowledgements of "${agent}" could not be recorded`,
+          error
+        )
+      }
+    }
+  }
+
   private async saveIndex(agentRef: string, index: ChatIndex): Promise<void> {
     if (index.version !== INDEX_VERSION) {
       throw new Error(`Refusing to overwrite unsupported chat index version ${index.version}`)
@@ -2314,6 +2370,7 @@ export class ChatStore {
         chat.messageCount = displayMessageCount
         Object.assign(chat, aggregate)
       }
+      if (hasServerAcknowledgedTurn(messages)) chat.serverAcknowledged = true
       if (options.touchUpdatedAt !== false) {
         chat.updatedAt = new Date().toISOString()
         delete chat.updatedAtFromServer
@@ -2432,6 +2489,7 @@ export class ChatStore {
           chat.messageCount = (chat.messageCount ?? 0) + visibleMessageCount(newMessages)
           chat.errorCount = (chat.errorCount ?? 0) + (delta.errorCount ?? 0)
           chat.toolCallCount = (chat.toolCallCount ?? 0) + (delta.toolCallCount ?? 0)
+          if (hasServerAcknowledgedTurn(newMessages)) chat.serverAcknowledged = true
           chat.updatedAt = new Date().toISOString()
           delete chat.updatedAtFromServer
           await this.saveIndex(agentRef, index)

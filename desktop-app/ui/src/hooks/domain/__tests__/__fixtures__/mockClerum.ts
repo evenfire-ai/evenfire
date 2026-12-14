@@ -64,6 +64,7 @@ interface ChatMock {
   listTombstones: Fn
   listUnackedTombstones: Fn
   ackTombstones: Fn
+  markServerAcknowledged: Fn
 }
 
 interface CatalogMock {
@@ -118,6 +119,8 @@ export interface MockClerum {
   readIndex: (agentRef: string) => Promise<ChatIndex>
   /** Persist selection through the same producer used by chat:setLastActive. */
   persistLastActive: (agentRef: string, chatId: string) => Promise<void>
+  /** Binds the store to an identity, as main binds it at sign-in. */
+  bindAuthority: (scope: ChatAuthorityScope) => void
   /**
    * The real store's replaceMessages. The bridge's own `chat.replaceMessages`
    * is a no-op; a test that needs a reconcile's write points it here.
@@ -214,6 +217,13 @@ export function installMockClerum(): MockClerum {
     ackTombstones: vi.fn((scope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
       store.ackTombstones(scope, acks)
     ),
+    // The store applies a mark only for the identity it is bound to: a test
+    // that needs marks on disk binds it first (`bindAuthority`), as main is
+    // bound at sign-in.
+    markServerAcknowledged: vi.fn(
+      (scope: ChatAuthorityScope, marks: Array<{ agent: string; chatId: string }>) =>
+        store.markServerAcknowledged(scope, marks)
+    ),
   }
 
   const catalogServer = createFakeCatalogServer()
@@ -291,6 +301,7 @@ export function installMockClerum(): MockClerum {
     readIndex: (agentRef: string) => store.getIndex(agentRef),
     persistLastActive: (agentRef: string, chatId: string) =>
       store.setLastActiveChatId(agentRef, chatId),
+    bindAuthority: (scope: ChatAuthorityScope) => store.setAuthorityScope(scope),
     replaceStoredMessages: (
       agentRef: string,
       chatId: string,
@@ -340,6 +351,10 @@ export function catalogBridgeFor(scope: ChatAuthorityScope) {
     ),
     ackTombstones: vi.fn((batchScope: ChatAuthorityScope, acks: ChatTombstoneAck[]) =>
       store.ackTombstones(batchScope, acks)
+    ),
+    markServerAcknowledged: vi.fn(
+      (marksScope: ChatAuthorityScope, marks: Array<{ agent: string; chatId: string }>) =>
+        store.markServerAcknowledged(marksScope, marks)
     ),
   }
 }

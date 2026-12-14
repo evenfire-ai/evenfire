@@ -1,6 +1,11 @@
 import type { CatalogFeedChain, CatalogFeedRow } from '@lib/catalogFeedMerge.types'
 import type { PendingRename } from '@lib/resolveSessionTitle'
-import type { CatalogSessionItem, ChatTombstoneListing } from '../../../../src/types'
+import type {
+  CatalogSessionItem,
+  ChatAuthorityScope,
+  ChatServerAcknowledgement,
+  ChatTombstoneListing,
+} from '../../../../src/types'
 import type { IssuedCatalogSessionsPage } from '../useChatStore'
 
 export type CatalogFeedKey = 'all' | `agent:${string}`
@@ -76,6 +81,12 @@ export interface CatalogLocalMask {
   failedAgents: Set<string>
   /** The unread flag this device set on a chat, by key; kept as long as the mask. */
   unreadWrites: Map<string, CatalogUnreadWrite>
+  /**
+   * Chats born here that a page proved the server took (listed with messages)
+   * while the index did not say so, by key. Their mark was sent to main once;
+   * rows read from the index count them as acknowledged.
+   */
+  acknowledged: Set<string>
 }
 
 /**
@@ -119,6 +130,8 @@ export interface CatalogLocalEntry {
   origin?: 'local'
   /** `updatedAt` is the server's activity (the entry was opened, not used, here). */
   updatedAtFromServer?: true
+  /** The server took a turn of this chat (main writes it into the index). */
+  serverAcknowledged?: true
 }
 
 export interface CatalogLocalIndex {
@@ -152,7 +165,14 @@ export interface CatalogFeedsDeps {
   isDeletedLocally: (agentRef: string, chatId: string) => boolean
   getActiveChatKey: () => string | null
   renameState: (agent: string, chatId: string, issueSeq: number) => PendingRename
+  /** The title of a rename of the chat still waiting for the server, or null. */
+  renameTitle: (agent: string, chatId: string) => string | null
   placeholderFor: (chatId: string) => string
+  /** Records in the local index that the server took a turn of these chats. */
+  markServerAcknowledged: (
+    scope: ChatAuthorityScope,
+    marks: ChatServerAcknowledgement[]
+  ) => Promise<void>
   /**
    * Called on every change of authority scope, before any request of the new
    * scope leaves: a catalog page requested under the old scope must not seed

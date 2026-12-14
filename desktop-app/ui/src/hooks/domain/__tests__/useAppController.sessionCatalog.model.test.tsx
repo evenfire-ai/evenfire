@@ -24,7 +24,12 @@
  *   and the store, to read the FSM at rest.
  *
  * Invariants of this phase (spec 38 `05`, A4, reparto r16g):
- * - L1 after `FinalHead`; S1 and S3 (scope) at rest after every settled
+ * - T-R1 at rest: a rename the host holds (`RenamePending`) shows on every row
+ *   of its chat in either list, also rows a feed added after the rename;
+ * - L1 after `FinalHead`, which includes L-F1: a chat created here whose first
+ *   send failed or was withdrawn stays listed past the grace (the model knows
+ *   which chats the server took from its own commands, not from the index);
+ *   S1 and S3 (scope) at rest after every settled
  *   command; S3 (no head published under a lower `issueSeq`) per publication;
  * - S4 and L7 per catalog dispatch, against the rule as A4 states it;
  *   S11 at rest; S7 (no OS notification) always;
@@ -126,7 +131,8 @@ import {
   rateLimited,
   serverError,
 } from './__fixtures__/fakeCatalogServer'
-import { ipcHostAccessRevoked, wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
+import { hostAdmissionAck } from './__fixtures__/hostAdmissionAck'
+import { ipcHostAccessRevoked, ipcHttpError, wrapLikeElectronIpc } from './__fixtures__/ipcErrors'
 import { type MockClerum, uninstallMockClerum } from './__fixtures__/mockClerum'
 
 ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -378,6 +384,12 @@ const tally = new Map<string, number>()
 function count(what: string, n = 1) {
   tally.set(what, (tally.get(what) ?? 0) + n)
 }
+/** Always counted: what the liveness witnesses of the model test read. */
+const witnessed = new Map<string, number>()
+function witness(what: string, n = 1) {
+  witnessed.set(what, (witnessed.get(what) ?? 0) + n)
+  count(what, n)
+}
 /**
  * The run's trace travels with its failure: a replayed path need not
  * reproduce it, since the real chat store's disk I/O is not scheduled.
@@ -480,6 +492,8 @@ type Real = {
       unsent: boolean
       origin: string | undefined
       fromServer: boolean
+      /** A witness only (the model never reads it): the mark is on disk. */
+      markOnDisk: boolean
     }
   >
   /** Local activity (E10) this engine saw; a new engine starts from the index again. */
@@ -507,6 +521,40 @@ type Real = {
   unloadedActivity: Set<string>
   /** Unsent local chats this engine announced (E10). */
   known: Set<string>
+  /**
+   * Chats whose first send the host accepted (`SendFirst`). Every chat created
+   * here comes from a model command, so the chats the server never took are the
+   * ones created here minus these: never read from the field under test. The
+   * disk marks an accepted chat at once, a live row only from the next index
+   * read or a page that lists it (A4 Fuera), so its row is accepted either way.
+   */
+  acceptedHere: Set<string>
+  /** Chats created here whose first send was answered at once, with no task. */
+  answeredHere: Set<string>
+  /**
+   * Chats created here that a published page listed with messages: the
+   * catalog proved the server took them, and the mark reaches the index.
+   */
+  catalogProven: Set<string>
+  /** Chats created here that the fake catalog listed at some point. */
+  listedHere: Set<string>
+  /** The next mark main gets is answered without being written (`MarkLost`). */
+  loseNextMark: boolean
+  /** Chats whose mark was lost in the current scope: only its memory has them. */
+  marksLost: Set<string>
+  /**
+   * Chats whose mark was lost in an earlier scope (or before a restart): the
+   * disk still lacks it, so they may show as drafts again (A4 Fuera).
+   */
+  marksLostEarlier: Set<string>
+  /** Renames whose PATCH the host never answers (E12 pending): key → title. */
+  pendingTitles: Map<string, string>
+  /** Titles whose PATCH the fake host holds. */
+  retainedTitles: Set<string>
+  /** Hydrations of each chat counted at the last rest. */
+  loadsSeen: Map<string, number>
+  /** The rest (command number) at which a hydration of the chat was last seen landed. */
+  hydratedAtRest: Map<string, number>
   nextId: number
   // Faults for the next request of a kind.
   failNextHead: boolean
@@ -541,6 +589,7 @@ type Real = {
     cursor: Error
     longCursor: Error
     revoked: Error
+    sendRefused: Error
     notPending: ApprovalDecisionResult
     hideRateLimit: Error
     hideServer: Error
@@ -680,6 +729,7 @@ function trackStoreIo(clerum: MockClerum) {
     'appendMessages',
     'upsertMessages',
     'removeMessages',
+    'markServerAcknowledged',
   ]) {
     const fn = chat[name]!
     const impl = fn.getMockImplementation() as (...args: unknown[]) => unknown
@@ -805,10 +855,18 @@ function onDispatch(real: Real, d: Dispatch) {
     // cannot; a key only the other team's catalog lists is another scope too,
     // whoever asked (a page answered from the catalog of a team since left).
     const team = currentServerTeam(real)
+    // A chat created here carries no team prefix; the current team's catalog
+    // may list it (`RemoteListLocal`).
+    const [fsmAgent, fsmChatId] = d.key.split('::') as [string, string]
+    const listedHere = real.servers[team]
+      .rows()
+      .some(r => r.hostRef === fsmAgent && r.chatId === fsmChatId)
     const issuedTeam = real.issuedTeamBySeq.get(event.issueSeq)
     const otherScope =
       (issuedTeam !== undefined && issuedTeam !== team) ||
-      (!d.key.includes(`::${teamPrefix(team)}`) && !d.key.includes(`::${sharedPrefix()}`))
+      (!d.key.includes(`::${teamPrefix(team)}`) &&
+        !d.key.includes(`::${sharedPrefix()}`) &&
+        !(listedHere && real.answeredHere.has(`${fsmAgent}:${fsmChatId}`)))
     if (d.after !== d.before && otherScope) {
       violation(real, 'S3', `${d.key}: a page of another scope changed it (now ${team})`)
     }
@@ -970,7 +1028,8 @@ function expectedFeed(real: Real, agent: string | null): Row[] {
     .map(r => ({ ...r, at: at(r, r.at) }))
   const inPage = new Set(page.map(r => `${r.agent}:${r.chatId}`))
   const headOrder = real.headOrder.get(agent === null ? 'all' : `agent:${agent}`) ?? 0
-  // Local candidates (DEC-7): unsent chats created here, or local activity within the grace.
+  // Local candidates: chats created here that the server never took a turn of
+  // (by the model's own commands), or local activity within the grace.
   const keys = new Set([...real.local.keys(), ...real.bumps.keys()])
   const candidates: Row[] = []
   for (const k of keys) {
@@ -1032,6 +1091,8 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
     ...[...real.outboxPending.keys()].filter(
       k => !real.outboxEndsTask.has(k) && now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
     ),
+    ...real.acceptedHere,
+    ...real.marksLostEarlier,
     ...[...real.local.values()]
       .filter(
         l =>
@@ -1040,9 +1101,18 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
       )
       .map(l => key(l)),
   ])
+  // Listed by the catalog and still a candidate (not proven yet, or local
+  // activity within the grace): its row may keep the server activity of a page
+  // that brought it, which the model does not track. Only its place is left
+  // out: whether it is listed is still compared (`sameMembers`).
+  const placeUnknown = new Set(
+    [...real.listedHere].filter(
+      k => !real.catalogProven.has(k) || now() - localActivity(real, k) < CATALOG_LAG_GRACE_MS
+    )
+  )
   const label = (rows: Array<{ agent: string; chatId: string }>) =>
     rows
-      .filter(r => !undetermined.has(key(r)))
+      .filter(r => !undetermined.has(key(r)) && !placeUnknown.has(key(r)))
       .map(key)
       .join(', ')
   // A feed the open table paged holds catalog rows past its head's page too:
@@ -1054,6 +1124,19 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
       real.servers[real.serverTeam].rows().map(r => `${r.hostRef}:${r.chatId}`)
     )
     return (r: { agent: string; chatId: string }) => head.has(key(r)) || !catalog.has(key(r))
+  }
+  const sameMembers = (
+    what: string,
+    actual: Array<{ agent: string; chatId: string }>,
+    expected: Array<{ agent: string; chatId: string }>
+  ) => {
+    const listed = (rows: Array<{ agent: string; chatId: string }>) =>
+      rows
+        .map(key)
+        .filter(k => placeUnknown.has(k) && !undetermined.has(k))
+        .sort()
+        .join(', ')
+    expect(listed(actual), `${what}: listed local chats\n${trail(real)}`).toBe(listed(expected))
   }
   const all = v.latestChatSessions.map(s => ({ agent: s.agentRef, chatId: s.id }))
   if (feeds.all) {
@@ -1069,6 +1152,7 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
       })
       .join(' ')
     expect(label(judged), `L1 all\nmodel: ${model}\n${trail(real)}`).toBe(label(expected))
+    sameMembers('L1 all', judged, expected)
   }
   const selected = v.selectedAgent
   if (selected && feeds.agent) {
@@ -1084,11 +1168,14 @@ function judgeL1(real: Real, feeds: { all: boolean; agent: boolean }, activeAtHe
     expect(label(withoutActive(actual)), `L1 agent:${selected}\n${trail(real)}`).toBe(
       label(withoutActive(expected))
     )
+    sameMembers(`L1 agent:${selected}`, withoutActive(actual), withoutActive(expected))
   }
   // max(local, server) per row: opening a chat is not activity (E20), so it
   // never moves a row past what the catalog and the local index hold.
   for (const s of feeds.all ? v.latestChatSessions : []) {
-    if (undetermined.has(`${s.agentRef}:${s.id}`)) continue
+    if (undetermined.has(`${s.agentRef}:${s.id}`) || placeUnknown.has(`${s.agentRef}:${s.id}`)) {
+      continue
+    }
     const row = real.headRows.get('all')?.find(r => r.hostRef === s.agentRef && r.chatId === s.id)
     if (!row) continue
     const local = localActivity(real, `${s.agentRef}:${s.id}`)
@@ -1110,13 +1197,21 @@ async function syncLocalIndex(real: Real) {
   for (const agent of [A, B, C]) {
     const index = await real.clerum.readIndex(agent)
     for (const chat of index.chats) {
+      // A witness only: the model's own judgement never reads the mark.
+      if (real.catalogProven.has(`${agent}:${chat.id}`) && chat.serverAcknowledged === true) {
+        witness('proven mark on disk')
+      }
       local.set(`${agent}:${chat.id}`, {
         agent,
         chatId: chat.id,
         at: Date.parse(chat.updatedAt),
-        unsent: chat.origin === 'local' && chat.messageCount === 0,
+        unsent:
+          chat.origin === 'local' &&
+          !real.acceptedHere.has(`${agent}:${chat.id}`) &&
+          !real.catalogProven.has(`${agent}:${chat.id}`),
         origin: chat.origin,
         fromServer: chat.updatedAtFromServer === true,
+        markOnDisk: chat.serverAcknowledged === true,
       })
     }
   }
@@ -1195,6 +1290,7 @@ function checkAtRest(real: Real) {
     violation(real, 'K1', 'rpc:listSessions was called')
   }
   checkTableAtRest(real)
+  checkTR1(real)
 }
 
 /**
@@ -1328,6 +1424,48 @@ function checkL5(real: Real) {
   const known = (key: string) => real.local.has(key) || real.everActive.has(key)
   const hole = expected.slice(firstMissing).find(key => shown.has(key) && !known(key))
   if (hole) violation(real, 'L5', `${feed.key}: ${expected[firstMissing]} missing above ${hole}`)
+}
+
+/** Hydrations of one chat so far (an open reads its transcript). */
+function loadsOf(real: Real, key: string): number {
+  return real.clerum.rpc.loadSessionMessages.mock.calls.filter(
+    call => `${call[1] as string}:${call[2] as string}` === key
+  ).length
+}
+
+/**
+ * T-R1: while a rename waits for the server, every row of the chat in either
+ * list shows its title. Out of scope: the row a hydration of the chat writes,
+ * until the feed's next head after that hydration landed (A4 Fuera).
+ */
+function checkTR1(real: Real) {
+  const v = view(real)
+  for (const key of real.pendingTitles.keys()) {
+    const loads = loadsOf(real, key)
+    if (loads > (real.loadsSeen.get(key) ?? 0)) real.hydratedAtRest.set(key, real.command)
+    real.loadsSeen.set(key, loads)
+  }
+  const headSince = (feed: string, command: number) =>
+    real.headsPublished.some(h => h.key === feed && h.command > command)
+  for (const [key, title] of real.pendingTitles) {
+    const [agent, chatId] = key.split(':') as [string, string]
+    const hydrated = real.hydratedAtRest.get(key)
+    const covered = (feed: string) => hydrated === undefined || headSince(feed, hydrated)
+    const rows = [
+      ...(covered('all')
+        ? v.latestChatSessions.filter(s => s.agentRef === agent && s.id === chatId)
+        : []),
+      ...(v.selectedAgent === agent && covered(`agent:${agent}`)
+        ? v.chatList.filter(s => s.id === chatId)
+        : []),
+    ]
+    for (const row of rows) {
+      witness('T-R1 rows checked')
+      if (row.title !== title) {
+        violation(real, 'T-R1', `${key} shows "${row.title}" while "${title}" is pending`)
+      }
+    }
+  }
 }
 
 function trail(real: Real) {
@@ -1579,6 +1717,7 @@ async function switchTeam(real: Real) {
   real.bumps.clear()
   real.bumpOrder.clear()
   real.known.clear()
+  forgetLostMarksOfScope(real)
   real.unloadedActivity.clear()
   // A new scope drops every hold: that release (E9) forces its own heads.
   if ([A, B, C].some(agent => view(real).isHostAccessBlocked(agent))) grantForcedHead(real)
@@ -1614,6 +1753,8 @@ async function holdHost(
   run: (real: Real, start: () => Promise<unknown>) => Promise<boolean>
 ) {
   real.clerum.rpc.renameSession.mockRejectedValueOnce(real.failures.revoked)
+  // The held rename replaces a pending rename of the same chat, if any.
+  real.pendingTitles.delete(`${agent}:held`)
   // A millisecond on each side, so a page's issue time says on which side of the hold it left.
   real.clock.offset += 1
   const wasHeld = view(real).isHostAccessBlocked(agent)
@@ -1640,7 +1781,50 @@ class Rename extends Step {
     real.nextId += 1
     const chatId = ids[this.pick % ids.length]!
     const title = `renamed ${real.nextId}`
+    // A later rename of the chat replaces the pending one, and this one settles.
+    real.pendingTitles.delete(`${this.agent}:${chatId}`)
     await gesture(real, () => view(real).handleRenameChatForAgent(this.agent, chatId, title))
+  }
+}
+
+/** E12 left pending: the host never answers the PATCH. */
+class RenamePending extends Step {
+  constructor(
+    readonly agent: Agent,
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `renamePending(${this.agent}#${this.pick})`
+  }
+  async apply(real: Real) {
+    const ids = visibleChats(real, this.agent)
+    if (ids.length === 0) return
+    real.nextId += 1
+    const chatId = ids[this.pick % ids.length]!
+    const key = `${this.agent}:${chatId}`
+    const title = `pending ${real.nextId}`
+    real.retainedTitles.add(title)
+    const { renameSession } = real.clerum.rpc
+    const sentBefore = renameSession.mock.calls.length
+    act(() => {
+      void view(real)
+        .handleRenameChatForAgent(this.agent, chatId, title)
+        .catch(() => undefined)
+    })
+    await until(real, () =>
+      renameSession.mock.calls.slice(sentBefore).some(call => call[3] === title)
+    )
+    if (renameSession.mock.calls.slice(sentBefore).some(call => call[3] === title)) {
+      real.pendingTitles.set(key, title)
+      // A hydration of the chat may still be landing: its row is judged from
+      // the feed's next head after this rest on.
+      if (loadsOf(real, key) > 0) real.hydratedAtRest.set(key, real.command)
+      real.loadsSeen.set(key, loadsOf(real, key))
+      witness('renamePending')
+    }
   }
 }
 
@@ -1656,6 +1840,120 @@ class CreateChat extends Step {
     if (!agent) return
     real.clock.offset += 1_000
     await gesture(real, () => view(real).handleCreateChat())
+  }
+}
+
+/** A chat created here and opened, or null when the gesture did not open one. */
+async function createLocalChat(real: Real, agent: string): Promise<string | null> {
+  const before = view(real).activeChatId
+  const done = await gesture(real, () => view(real).handleCreateChat())
+  const chatId = view(real).activeChatId
+  if (!done || !chatId || chatId === before || view(real).selectedAgent !== agent) return null
+  return chatId
+}
+
+/** Runs scheduled work until `ready` holds (or gives up after the gesture budget). */
+async function until(real: Real, ready: () => boolean | Promise<boolean>) {
+  for (let round = 0; round < 60 && !(await ready()); round += 1) {
+    await settle()
+    await storeIdle()
+    if (real.scheduler.count() > 0) {
+      await act(async () => {
+        await real.scheduler.waitOne()
+      })
+    }
+  }
+}
+
+/**
+ * E10 with its first send: a new chat, then a send the Host accepts (and ends),
+ * a send that fails on the way (the turn is kept), one the server refuses
+ * (the turn is withdrawn), or one answered at once without a task. The acks
+ * come from mcp-host's own admission.
+ */
+class SendFirst extends Step {
+  selects = true
+  wakes = true
+  constructor(
+    readonly outcome: 'accepted' | 'failed' | 'rejected' | 'answered',
+    after: Settle
+  ) {
+    super(after)
+    // The terminal of an own task forces a head (E18).
+    this.forces = outcome === 'accepted'
+  }
+  label() {
+    return `sendFirst(${this.outcome})`
+  }
+  async apply(real: Real) {
+    const agent = view(real).selectedAgent
+    if (!agent) return
+    real.clock.offset += 1_000
+    const chatId = await createLocalChat(real, agent)
+    if (!chatId) return
+    const key = `${agent}:${chatId}`
+    real.nextId += 1
+    const taskId = `task-local-${real.nextId}`
+    const { invokeHostMessage } = real.clerum.rpc
+    if (this.outcome === 'failed')
+      invokeHostMessage.mockRejectedValueOnce(new Error('network down'))
+    else if (this.outcome === 'rejected') {
+      invokeHostMessage.mockRejectedValueOnce(real.failures.sendRefused)
+    } else if (this.outcome === 'answered') {
+      // Answered at once, with no task: nothing stored says the server took
+      // it, and this fake catalog never lists a chat created here.
+      invokeHostMessage.mockImplementationOnce(
+        async (_host: string, request: Record<string, unknown>) =>
+          hostAdmissionAck(
+            request,
+            [],
+            { success: true, response: 'An answer without a task' },
+            { async: false }
+          )
+      )
+    } else {
+      invokeHostMessage.mockImplementationOnce(
+        async (_host: string, request: Record<string, unknown>) =>
+          hostAdmissionAck(
+            request,
+            [],
+            { success: true, taskId, status: 'pending' },
+            { async: true }
+          )
+      )
+    }
+    witness(`sendFirst ${this.outcome}`)
+    const sentBefore = invokeHostMessage.mock.calls.length
+    let sending: Promise<void> = Promise.resolve()
+    act(() => {
+      sending = view(real)
+        .handleSendAgentMessage('hello')
+        .catch(() => undefined)
+    })
+    if (this.outcome === 'answered') {
+      await until(real, () => invokeHostMessage.mock.calls.length > sentBefore)
+      if (invokeHostMessage.mock.calls.length > sentBefore) real.answeredHere.add(key)
+    }
+    if (this.outcome === 'accepted') {
+      // The host took the turn once it got the send: the store keeps its task id.
+      await until(real, () => invokeHostMessage.mock.calls.length > sentBefore)
+      if (invokeHostMessage.mock.calls.length > sentBefore) real.acceptedHere.add(key)
+      await until(real, () => real.clerum.hasProgressHandler(taskId))
+      if (real.clerum.hasProgressHandler(taskId)) {
+        await act(async () => {
+          real.clerum.emitTaskProgress(taskId, { type: 'open', taskId, hostRef: agent })
+          real.clerum.emitTaskProgress(taskId, {
+            type: 'terminal',
+            data: { taskId, status: 'completed' },
+          })
+        })
+      }
+    }
+    let settled = false
+    void sending.finally(() => {
+      settled = true
+    })
+    await until(real, () => settled)
   }
 }
 
@@ -1739,6 +2037,134 @@ class RemoteNewSession extends Step {
     real.clock.offset += 1_000
     const at = this.old ? now() - 30 * 24 * 60 * MINUTE - real.nextId : now()
     real.servers[team].addRows([dbRow(this.agent, `${teamPrefix(team)}n${real.nextId}`, at)])
+  }
+}
+
+/**
+ * The catalog of the current team lists, with messages, a chat created here
+ * whose first send was answered at once: the server took it.
+ */
+class RemoteListLocal extends Step {
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `remoteListLocal(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const server = real.servers[currentServerTeam(real)]
+    const listed = new Set(server.rows().map(r => `${r.hostRef}:${r.chatId}`))
+    const keys = [...real.answeredHere].filter(k => !listed.has(k))
+    if (keys.length === 0) return
+    const [agent, chatId] = keys[this.pick % keys.length]!.split(':') as [string, string]
+    real.clock.offset += 1_000
+    server.addRows([dbRow(agent, chatId, now(), { messageCount: 2 })])
+    real.listedHere.add(`${agent}:${chatId}`)
+    witness('remoteListLocal')
+  }
+}
+
+/** A scope change or a restart leaves only the disk: a lost mark is gone with the memory. */
+function forgetLostMarksOfScope(real: Real) {
+  for (const key of real.marksLost) real.marksLostEarlier.add(key)
+  real.marksLost.clear()
+}
+
+/** Main answers the next acknowledgement mark without writing it. */
+class MarkLost extends Step {
+  label() {
+    return 'markLost'
+  }
+  async apply(real: Real) {
+    real.loseNextMark = true
+  }
+}
+
+/**
+ * One step of the sequence V36 exists for: a chat answered at once, its mark
+ * lost by main, the catalog listing it with messages and a head that proves
+ * it. What follows (hiding, the grace, facades, restarts) is left to the run.
+ */
+class ProveWithLostMark extends Step {
+  selects = true
+  wakes = true
+  label() {
+    return 'proveWithLostMark'
+  }
+  async apply(real: Real) {
+    const before = new Set(real.answeredHere)
+    await new SendFirst('answered', 'rest').apply(real)
+    // The send's writes land before the clock moves, as `run` does at rest.
+    await drain(real)
+    const key = [...real.answeredHere].find(k => !before.has(k))
+    if (!key) return
+    const [agent, chatId] = key.split(':') as [string, string]
+    // Away from k first: reconciling the open chat once the catalog lists it
+    // would hydrate its server turn, and the disk would hold the mark anyway.
+    real.clock.offset += 1_000
+    await gesture(real, () => view(real).handleCreateChat())
+    real.loseNextMark = true
+    real.clock.offset += 1_000
+    real.servers[currentServerTeam(real)].addRows([
+      dbRow(agent, chatId, now(), { messageCount: 2 }),
+    ])
+    real.listedHere.add(key)
+    await new SettledHead('rest').apply(real)
+    // A mark that never left (the head did not prove it) is not lost.
+    real.loseNextMark = false
+  }
+}
+
+/**
+ * The rest of that sequence: the newest proven chat hidden elsewhere, the
+ * clock past the grace, a head without it, then its agent selected again so
+ * its facade reads the index (which lacks the lost mark).
+ */
+class HideAndRevisit extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  label() {
+    return 'hideAndRevisit'
+  }
+  async apply(real: Real) {
+    const key = [...real.catalogProven].pop()
+    if (!key) return
+    const [agent] = key.split(':') as [Agent, string]
+    for (const team of ['team-1', 'team-2'] as const) {
+      real.servers[team].hideWhere(r => `${r.hostRef}:${r.chatId}` === key)
+    }
+    real.clock.offset += CATALOG_LAG_GRACE_MS + 1_000
+    await new SettledHead('rest').apply(real)
+    const other: Agent = agent === A ? B : A
+    await new SelectAgent(other, 'rest').apply(real)
+    await drain(real)
+    await new SelectAgent(agent, 'rest').apply(real)
+    await drain(real)
+  }
+}
+
+/** One of those chats is hidden on another device: no catalog lists it any more. */
+class RemoteHideLocal extends Step {
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `remoteHideLocal(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const keys = [...real.answeredHere]
+    if (keys.length === 0) return
+    const key = keys[this.pick % keys.length]!
+    for (const team of ['team-1', 'team-2'] as const) {
+      real.servers[team].hideWhere(r => `${r.hostRef}:${r.chatId}` === key)
+    }
   }
 }
 
@@ -2575,8 +3001,11 @@ class Restart extends Step {
     real.bumps.clear()
     real.bumpOrder.clear()
     real.known.clear()
+    forgetLostMarksOfScope(real)
     real.unloadedActivity.clear()
     real.holdAt.clear()
+    // The rename queue lives in the renderer: a new one starts empty.
+    real.pendingTitles.clear()
     // The rate-limit window is renderer state: a new renderer does not know it.
     real.retryUntil = 0
     real.hideRetryUntil = 0
@@ -2698,6 +3127,20 @@ async function finalHead(real: Real) {
   count('heads', real.calls.filter(c => c.cursor === undefined).length)
   count('approves', real.approves.length)
   count('created', [...real.local.values()].filter(l => l.unsent).length)
+  for (const key of real.catalogProven) {
+    const entry = real.local.get(key)
+    if (entry && !entry.unsent) witness('catalog-proven chats judged')
+    if (entry && !entry.unsent && real.marksLost.has(key) && !entry.markOnDisk) {
+      witness('catalog-proven chats judged with the mark lost')
+    }
+  }
+  witness(
+    'L-F1 past grace',
+    [...real.local.entries()].filter(
+      ([k, l]) =>
+        l.unsent && real.known.has(k) && now() - localActivity(real, k) >= CATALOG_LAG_GRACE_MS
+    ).length
+  )
   count('fsm entries', Object.keys(probe.fsm?.getSnapshot() ?? {}).length)
   count(
     'catalogConnect entries',
@@ -2783,7 +3226,26 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   fc
     .tuple(agentArb, pickArb, settleArb)
     .map(([agent, pick, after]) => new Rename(agent, pick, after)),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(agentArb, pickArb, settleArb)
+      .map(([agent, pick, after]) => new RenamePending(agent, pick, after))
+  ),
   settleArb.map(after => new CreateChat(after)),
+  ...[1, 2].map(() =>
+    fc
+      .tuple(
+        fc.constantFrom<'accepted' | 'failed' | 'rejected' | 'answered'>(
+          'accepted',
+          'failed',
+          'rejected',
+          'answered',
+          'answered'
+        ),
+        settleArb
+      )
+      .map(([outcome, after]) => new SendFirst(outcome, after))
+  ),
   ...[1, 2].map(() => settleArb.map(after => new Focus(after))),
   settleArb.map(after => new AgentsChange(after)),
   settleArb.map(after => new RetryWake(after)),
@@ -2791,6 +3253,10 @@ const commandArbs: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>> = [
   fc
     .tuple(agentArb, fc.boolean(), settleArb)
     .map(([agent, old, after]) => new RemoteNewSession(agent, old, after)),
+  ...[1, 2, 3].map(() =>
+    fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteListLocal(pick, after))
+  ),
+  fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteHideLocal(pick, after)),
   ...[1, 2, 3].map(() =>
     fc
       .tuple(
@@ -3070,6 +3536,41 @@ async function setup(
     server.addRows(sharedRowsFor(counts.shared ?? 0, Date.now()))
   }
   clerum.chat.getIndex.mockImplementation((agentRef: string) => clerum.readIndex(agentRef))
+  // Main's store is bound to the signed-in identity (env + user decide).
+  clerum.bindAuthority({
+    environmentKey: 'harness-environment',
+    userId: 'user-1',
+    teamId: 'team-1',
+  })
+  // A rename the model keeps pending is never answered by the host.
+  const retainedTitles = new Set<string>()
+  clerum.rpc.renameSession.mockImplementation(
+    async (_hostRef: string, _agent: string, _chatId: string, title: string) => {
+      if (retainedTitles.has(title)) await new Promise(() => undefined)
+      return { title }
+    }
+  )
+  // `MarkLost`: main answers the next mark without writing it (a failed write
+  // it does not report). The model learns which chats that mark named.
+  const markToDisk = clerum.chat.markServerAcknowledged.getMockImplementation() as (
+    scope: unknown,
+    marks: Array<{ agent: string; chatId: string }>
+  ) => Promise<void>
+  clerum.chat.markServerAcknowledged.mockImplementation(
+    async (scope: unknown, marks: Array<{ agent: string; chatId: string }>) => {
+      const keys = marks.map(mark => `${mark.agent}:${mark.chatId}`)
+      if (real.loseNextMark) {
+        real.loseNextMark = false
+        for (const key of keys) real.marksLost.add(key)
+        return
+      }
+      await markToDisk(scope, marks)
+      for (const key of keys) {
+        real.marksLost.delete(key)
+        real.marksLostEarlier.delete(key)
+      }
+    }
+  )
   trackStoreIo(clerum)
   const bridge = clerum as unknown as {
     notifications: { isSupported: ReturnType<typeof vi.fn> }
@@ -3095,6 +3596,17 @@ async function setup(
     headOrder: new Map(),
     bumpOrder: new Map(),
     known: new Set(),
+    acceptedHere: new Set(),
+    answeredHere: new Set(),
+    catalogProven: new Set(),
+    listedHere: new Set(),
+    loseNextMark: false,
+    marksLost: new Set(),
+    marksLostEarlier: new Set(),
+    pendingTitles: new Map(),
+    retainedTitles,
+    loadsSeen: new Map(),
+    hydratedAtRest: new Map(),
     unloadedActivity: new Set(),
     nextId: 0,
     failNextHead: false,
@@ -3148,6 +3660,10 @@ async function setup(
         'S3',
         `${publication.key}: page ${publication.issueSeq} of ${issuedTeam} published under ${currentServerTeam(real)}`
       )
+    }
+    for (const item of publication.items) {
+      const key = `${item.agent}:${item.chatId}`
+      if (item.messageCount > 0 && real.answeredHere.has(key)) real.catalogProven.add(key)
     }
     // S1: a page that left before a hold brings no row of that host, even once released.
     for (const item of publication.items) {
@@ -3574,6 +4090,9 @@ async function producedFailures(): Promise<Real['failures']> {
     hideRateLimit: await hideRateLimited(String(RETRY_AFTER_S)),
     hideServer: await hideServerError(),
     hideBadRequest: await hideBadRequest(),
+    sendRefused: await ipcHttpError('rpc:invokeHostMessage', 401, 'Unauthorized', {
+      error: 'expired',
+    }),
     notPending: await hostApproveAnswer(
       new Response(JSON.stringify({ success: false, error: 'No pending approval for request' }), {
         status: 200,
@@ -3605,8 +4124,9 @@ async function runModel(options: {
   numRuns: number
   path?: string
   races?: boolean
+  commands?: Array<fc.Arbitrary<fc.AsyncCommand<Model, Real>>>
 }) {
-  const { races = false, ...params } = options
+  const { races = false, commands: arbs, ...params } = options
   tally.clear()
   const failures = await producedFailures()
   const counts = races
@@ -3621,7 +4141,10 @@ async function runModel(options: {
     fc.asyncProperty(
       fc.scheduler(),
       counts,
-      fc.commands(races ? raceCommandArbs : commandArbs, { maxCommands: 18, size: 'max' }),
+      fc.commands(arbs ?? (races ? raceCommandArbs : commandArbs), {
+        maxCommands: 18,
+        size: 'max',
+      }),
       async (scheduler, counts, commands) => {
         const real = await setup(scheduler, counts, failures)
         try {
@@ -3660,6 +4183,60 @@ describe('session lists — reference model (F4d2)', () => {
   it('agree with the catalog model for scheduled sequences', async () => {
     await runModel({ seed: SEED, numRuns: RUNS, path: process.env.LIST_MODEL_PATH })
     debug(JSON.stringify(Object.fromEntries(tally)))
+    // Liveness witnesses: first sends of every outcome ran, and some chat whose
+    // first send the server never took was judged past the grace.
+    if (!process.env.LIST_MODEL_PATH) {
+      for (const outcome of ['accepted', 'failed', 'rejected', 'answered']) {
+        expect(witnessed.get(`sendFirst ${outcome}`) ?? 0, outcome).toBeGreaterThan(0)
+      }
+      expect(witnessed.get('L-F1 past grace') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('renamePending') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('remoteListLocal') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('catalog-proven chats judged') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('proven mark on disk') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('T-R1 rows checked') ?? 0).toBeGreaterThan(0)
+    }
+  }, 600_000)
+
+  // The same model with the commands around a chat the catalog proves (V36):
+  // answered at once, listed with messages, hidden elsewhere, restarts and the
+  // clock past the grace. In the full mix that sequence is too rare to judge.
+  it('keeps a chat the catalog proved out of the lists once hidden, across restarts', async () => {
+    witnessed.clear()
+    await runModel({
+      seed: SEED + 1,
+      numRuns: Math.max(20, Math.round(RUNS / 2)),
+      path: process.env.LIST_MODEL_PROVEN_PATH,
+      commands: [
+        fc.constant(new SelectAgent(A, 'rest')),
+        ...[1, 2, 3].map(() => settleArb.map(after => new SendFirst('answered', after))),
+        settleArb.map(after => new SendFirst('failed', after)),
+        ...[1, 2, 3].map(() =>
+          fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteListLocal(pick, after))
+        ),
+        ...[1, 2].map(() =>
+          fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteHideLocal(pick, after))
+        ),
+        fc.constant(new SettledHead('rest')),
+        fc.constant(new SettledHead('rest')),
+        ...[1, 2].map(() => settleArb.map(after => new MarkLost(after))),
+        ...[1, 2, 3].map(() => fc.constant(new ProveWithLostMark('rest'))),
+        ...[1, 2].map(() => fc.constant(new HideAndRevisit('rest'))),
+        settleArb.map(after => new SelectAgent(B, after)),
+        settleArb.map(after => new SelectAgent(A, after)),
+        settleArb.map(after => new AdvanceClock(CATALOG_LAG_GRACE_MS + 1_000, after)),
+        settleArb.map(after => new Focus(after)),
+        fc.constant(new Restart('rest')),
+        settleArb.map(after => new TeamSwitch(after)),
+      ],
+    })
+    if (!process.env.LIST_MODEL_PROVEN_PATH) {
+      expect(witnessed.get('catalog-proven chats judged') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('proven mark on disk') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('catalog-proven chats judged with the mark lost') ?? 0).toBeGreaterThan(
+        0
+      )
+    }
   }, 600_000)
 
   // Same model and invariants; the commands add the race holes and shared
