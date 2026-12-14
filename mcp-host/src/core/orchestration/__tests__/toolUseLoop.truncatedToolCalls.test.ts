@@ -207,6 +207,37 @@ describe('runToolUseLoop — tool calls cut at the output limit', () => {
     expect(toolMessage.content).toContain('was NOT executed; nothing was written.')
   })
 
+  it('replays the visible text and reasoning_content of a cut response in the next request', async () => {
+    const h = run([
+      openAiFamilyLengthResponse(
+        [
+          {
+            id: 'call_cut',
+            name: 'file_write',
+            arguments: '{"path": "report.md", "content": "par',
+          },
+        ],
+        {
+          content: 'Writing the report now.',
+          reasoningContent: 'The report fits in a single write.',
+        }
+      ),
+      text('I will write it in parts.'),
+    ])
+
+    const result = await h.result
+
+    expect(result).toMatchObject({ type: 'response', content: 'I will write it in parts.' })
+    expect(h.completeWithTools).toHaveBeenCalledTimes(2)
+    const assistant = h.sentMessages(1).find(m => m.role === 'assistant' && m.tool_calls?.length)
+    expect(assistant).toEqual({
+      role: 'assistant',
+      content: 'Writing the report now.',
+      reasoning_content: 'The report fits in a single write.',
+      tool_calls: [{ id: 'call_cut', name: 'file_write', arguments: {} }],
+    })
+  })
+
   it('ends the turn with LLM_OUTPUT_TRUNCATED after two consecutive cut responses', async () => {
     const h = run([cut([call('clerum__gfs_write')]), cut([call('clerum__gfs_write')]), text()])
 
