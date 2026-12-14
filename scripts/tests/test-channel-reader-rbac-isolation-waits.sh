@@ -23,7 +23,13 @@
 #      any `auth can-i`;
 #   5. the channel of Host A that names Host B's Secret reports
 #      True/SecretFound (TIMEOUT=1): exit 1, naming that channel and the wanted
-#      condition.
+#      condition;
+#   6. HCC never deletes the Deployments of the deleted Hosts (TIMEOUT=1): every
+#      verdict passes and the gate still exits 1, naming the leftovers;
+#   7. the Deployments cannot be read after the Hosts are deleted: exit 1 after
+#      one read per namespace.
+# Case 1 also checks that the cleanup polls both namespaces until the
+# Deployments are gone.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
@@ -97,6 +103,26 @@ replicas_of() {
   esac
 }
 
+# Answers `get deployment <a> <b> --ignore-not-found -o name`: HCC deletes the
+# Deployments some time after `delete host` returned. Absent names print
+# nothing with exit 0, as kubectl does.
+leftover_deployments() {
+  local n
+  if [ ! -f "$state/hosts-deleted" ]; then
+    unexpected "Deployments read before delete host"
+  fi
+  n="$(advance "gone-$1")"
+  case "$STUB_MODE" in
+    stuck) ;;
+    unreadable)
+      echo 'The connection to the server was refused' >&2
+      exit 1
+      ;;
+    *) [ "$n" -le 2 ] || return 0 ;;
+  esac
+  printf 'deployment.apps/%s\n' "$2" "$3"
+}
+
 # A rbac.authorization.k8s.io/v1 Role as HCC writes it.
 role_json() {
   local reader="$1" names joined rules
@@ -123,8 +149,13 @@ case "$ns|${1:-}" in
     echo 'context1'
     ;;
   'mcp-host|get')
-    [ "$*" = 'get secret chatllm-api-keys' ] || unexpected "$@"
-    echo 'chatllm-api-keys'
+    case "$*" in
+      'get secret chatllm-api-keys') echo 'chatllm-api-keys' ;;
+      'get deployment e2e-crrbac-a-'*' e2e-crrbac-b-'*' --ignore-not-found -o name')
+        leftover_deployments mcp-host "$3" "$4"
+        ;;
+      *) unexpected "$@" ;;
+    esac
     ;;
   '|apply')
     [ "$*" = 'apply -f -' ] || unexpected "$@"
@@ -138,6 +169,7 @@ case "$ns|${1:-}" in
     for arg in "$@"; do
       case "$arg" in cc-e2e-crrbac-a-*-credentials) rm -f "$state/secret-a" ;; esac
     done
+    [ "$ns|${2:-}" != 'mcp-host|host' ] || : >"$state/hosts-deleted"
     ;;
   'channels|get')
     kind="${2:-}"
@@ -156,6 +188,9 @@ case "$ns|${1:-}" in
         ;;
       role\|'-o yaml') echo "role/$name: $(granted_names "$name" "$(counter "role-$name")" | tr '\n' ' ')" ;;
       deployment\|'-o jsonpath={.spec.replicas}') replicas_of "$name" "$(advance "deploy-$name")" ;;
+      deployment\|channel-reader-e2e-crrbac-b-*' --ignore-not-found -o name')
+        leftover_deployments channels "$name" "${rest%% *}"
+        ;;
       deployment\|'-o wide') echo "$name replicas=$(replicas_of "$name" "$(counter "deploy-$name")")" ;;
       roles\|*)
         [ "$name" = -l ] && [ "$rest" = 'clerum.io/component=channel-reader -o json' ] || unexpected "$@"
@@ -273,6 +308,8 @@ run_gate() {
 
 role_read() { printf -- '--context %s -n channels get role %s -o json' "$CONTEXT" "$1"; }
 replicas_read() { printf -- '--context %s -n channels get deployment %s -o jsonpath={.spec.replicas}' "$CONTEXT" "$1"; }
+# gone_read <namespace> <Deployment a> <Deployment b>
+gone_read() { printf -- '--context %s -n %s get deployment %s %s --ignore-not-found -o name' "$CONTEXT" "$1" "$2" "$3"; }
 # can_i_read <reader> <secret>
 can_i_read() { printf -- '--context %s auth can-i get secret/%s -n channels --as=system:serviceaccount:channels:%s' "$CONTEXT" "$2" "$1"; }
 # Fragment of every status read of CommunicationChannel <name>.
@@ -319,6 +356,56 @@ case_late_convergence() {
   else
     fail "[$shell late] want a second can-i of ${reader_a} on ${secret_b} after the condition of ${foreign}: can-i line $denied, condition line $converged"
   fi
+  expect_gone_reads "$shell" late 3
+}
+
+# expect_gone_reads <shell> <mode> <reads>: reads of the Deployments per
+# namespace; an empty <reads> means at least one.
+expect_gone_reads() {
+  local shell="$1" mode="$2" want="$3" host_n reader_n
+  host_n="$(count_equal "$log" "$(gone_read mcp-host "${reader_a#channel-reader-}" "${reader_b#channel-reader-}")")"
+  reader_n="$(count_equal "$log" "$(gone_read channels "$reader_a" "$reader_b")")"
+  if [ "$host_n" -ge 1 ] && [ "$reader_n" -ge 1 ] \
+    && { [ -z "$want" ] || { [ "$host_n" -eq "$want" ] && [ "$reader_n" -eq "$want" ]; }; }; then
+    pass "[$shell $mode] the cleanup read the Deployments: mcp-host ${host_n}, channels ${reader_n}"
+  else
+    fail "[$shell $mode] want ${want:-at least 1} Deployment reads per namespace in the cleanup, got mcp-host ${host_n}, channels ${reader_n}"
+  fi
+}
+
+# expect_cleanup_failure <shell> <mode>: the verdicts pass, the gate exits 1.
+expect_cleanup_failure() {
+  local shell="$1" mode="$2"
+  if [ "$rc" -eq 1 ] && grep -q 'channel-reader RBAC isolation: PASS' "$out"; then
+    pass "[$shell $mode] every verdict passes and the gate exits 1"
+  else
+    fail "[$shell $mode] want PASS verdicts and exit 1, got rc=$rc: $(tail -n 8 "$out" "$err" | tr '\n' '|')"
+  fi
+  if grep -q 'FAIL - cleanup of run .* fixtures failed; delete them by hand' "$err"; then
+    pass "[$shell $mode] stderr reports the failed cleanup"
+  else
+    fail "[$shell $mode] stderr lacks the cleanup verdict: $(tr '\n' '|' <"$err")"
+  fi
+}
+
+case_deployments_never_deleted() {
+  local shell="$1"
+  run_gate "$shell" stuck 1 || return 0
+  expect_cleanup_failure "$shell" stuck
+  if grep -Fq "HCC did not delete in mcp-host within 1s: deployment.apps/${reader_a#channel-reader-} deployment.apps/${reader_b#channel-reader-}" "$err" \
+    && grep -Fq "HCC did not delete in channels within 1s: deployment.apps/${reader_a} deployment.apps/${reader_b}" "$err"; then
+    pass "[$shell stuck] stderr names the leftover Deployments of both namespaces"
+  else
+    fail "[$shell stuck] stderr lacks the leftover Deployments: $(tr '\n' '|' <"$err")"
+  fi
+  expect_gone_reads "$shell" stuck ''
+}
+
+case_deployments_unreadable() {
+  local shell="$1"
+  run_gate "$shell" unreadable 30 || return 0
+  expect_cleanup_failure "$shell" unreadable
+  expect_gone_reads "$shell" unreadable 1
 }
 
 # expect_role_timeout <shell> <mode> <observed set>
@@ -411,11 +498,13 @@ for shell in $shells; do
   case_deployment_stays_at_zero "$shell"
   case_wrong_grant "$shell"
   case_foreign_ref_reported_found "$shell"
+  case_deployments_never_deleted "$shell"
+  case_deployments_unreadable "$shell"
 done
 
 expected_cases=0
 for shell in $shells; do
-  expected_cases=$((expected_cases + 5))
+  expected_cases=$((expected_cases + 7))
 done
 echo "cases=${cases} passed=${passed} failed=${failed} shells: ${shells}"
 if [ "$cases" -ne "$expected_cases" ] || [ "$passed" -eq 0 ]; then

@@ -34,7 +34,8 @@
 #
 # Fixtures it needs from the minikube overlay: Context `context1` in
 # mcp-server and Secret `chatllm-api-keys` in mcp-host. Everything it creates
-# carries a per-run suffix and is deleted on exit.
+# carries a per-run suffix and is deleted on exit; the script ends only after
+# HCC has deleted the Deployments of its two Hosts, or fails after TIMEOUT.
 # ═══════════════════════════════════════════════════════════════════════
 
 set -euo pipefail
@@ -90,15 +91,42 @@ die() {
   exit 1
 }
 
+# Waits until HCC has deleted the named Deployments of <namespace>. A failed
+# read or an expired TIMEOUT returns 1.
+wait_deployments_gone() {
+  local ns="$1" deadline=$((SECONDS + TIMEOUT)) left
+  shift
+  while :; do
+    if ! left="$(kc -n "$ns" get deployment "$@" --ignore-not-found -o name)"; then
+      echo "  FAIL - cannot read Deployments of run ${RUN_ID} in ${ns}" >&2
+      return 1
+    fi
+    [ -n "$left" ] || return 0
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      echo "  FAIL - HCC did not delete in ${ns} within ${TIMEOUT}s: $(printf '%s' "$left" | tr '\n' ' ')" >&2
+      return 1
+    fi
+    sleep 3
+  done
+}
+
 # Every created object is deleted on exit. A failed delete is reported and
 # turns a green run red, so a leftover fixture never goes unnoticed.
+# `delete host` returns before HCC deletes the Host's Deployments, and the T2
+# readiness check that follows this gate fails on any Deployment that is not
+# Ready, so the cleanup ends only when they are gone.
 cleanup() {
   local status=$? cleanup_failed=0
   set +e
   log "cleanup: deleting run ${RUN_ID} fixtures"
   kc -n "$CHANNELS_NS" delete communicationchannel "$CC_A" "$CC_A_MISSING" "$CC_A_FOREIGN" "$CC_B" --ignore-not-found || cleanup_failed=1
   kc -n "$CHANNELS_NS" delete secret "$SECRET_A" "$SECRET_B" --ignore-not-found || cleanup_failed=1
-  kc -n "$HOST_NS" delete host "$HOST_A" "$HOST_B" --ignore-not-found || cleanup_failed=1
+  if kc -n "$HOST_NS" delete host "$HOST_A" "$HOST_B" --ignore-not-found; then
+    wait_deployments_gone "$HOST_NS" "$HOST_A" "$HOST_B" || cleanup_failed=1
+    wait_deployments_gone "$CHANNELS_NS" "$READER_A" "$READER_B" || cleanup_failed=1
+  else
+    cleanup_failed=1
+  fi
   if [ "$cleanup_failed" -ne 0 ]; then
     echo "  FAIL - cleanup of run ${RUN_ID} fixtures failed; delete them by hand" >&2
     [ "$status" -ne 0 ] || status=1
