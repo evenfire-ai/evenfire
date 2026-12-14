@@ -1250,26 +1250,22 @@ type OffSwitchRun = {
   lastReadNoBlock: boolean
   /** The run's latest PUT was built on a read with no `spec.approval` (`created`). */
   lastPutNoBlock: boolean
-  /**
-   * Whether the run's first read that answered a Host had no `spec.approval`;
-   * undefined until one did. A run that started on a block never checks for
-   * an empty one (`checkEmptyBlock`).
-   */
-  firstReadNoBlock?: boolean
+  /** How many reads of this run answered a Host: each such read's number. */
+  reads: number
   /**
    * The read under the run's last PUT that was built on a read with no
    * `spec.approval` and was answered 2xx or may have landed (no answer, a
-   * timeout, a 5xx): its generation is the empty-block check's base. undefined
-   * while the run has no such PUT, so a run whose PUTs were all refused runs
-   * no check.
+   * timeout, a 5xx): its generation is the empty-block check's base, and
+   * `read` its number. undefined while the run has no such PUT, so a run whose
+   * PUTs were all refused runs no check. What the run's first read showed
+   * does not matter: a run that started on a block another writer then
+   * removed has such a PUT too.
    */
-  noBlockPutRead?: { generation: number | undefined }
-  /**
-   * Something showed that the Host CRD prunes the ceiling: a 2xx answer
-   * without Manual, the older-CRD 422, or a read that found `spec.approval`
-   * empty. Only then does a check that cannot tell report empty settings.
-   */
-  sawPruning: boolean
+  noBlockPutRead?: { generation: number | undefined; read: number }
+  /** The number of the run's latest read that found `spec.approval` empty (`sawPruning`). */
+  lastEmptyRead?: number
+  /** A PUT answer showed that the Host CRD prunes the ceiling: a 2xx without Manual, or the older-CRD 422. */
+  prunedAnswer: boolean
   /** Step 4's budget: no attempt starts after this time on `clock`. */
   deadline: number
 }
@@ -1363,14 +1359,15 @@ async function runOffSwitch(
     mayHaveWritten: false,
     lastReadNoBlock: false,
     lastPutNoBlock: false,
-    sawPruning: false,
+    reads: 0,
+    prunedAnswer: false,
     deadline: clock.now() + OFF_SWITCH_BUDGET_MS,
   }
   const outcome = await offSwitchAttempts(run, random)
-  // Spec §6.3 B1 ("An empty block is removed again", D6c): only a run that
-  // started on no block, and has a PUT built on a no-block read that was
-  // answered 2xx or may have landed, can have left an empty block behind.
-  if (outcome.kind !== 'failed' || !run.firstReadNoBlock || !run.noBlockPutRead) return outcome
+  // Spec §6.3 B1 ("An empty block is removed again", D6c): only a run with a
+  // PUT built on a no-block read that was answered 2xx or may have landed can
+  // have left an empty block behind, whatever its first read showed.
+  if (outcome.kind !== 'failed' || !run.noBlockPutRead) return outcome
   return checkEmptyBlock(run, random, outcome, run.noBlockPutRead)
 }
 
@@ -1441,8 +1438,8 @@ async function offSwitchAttempt(
   run.namespace = namespaceOf(fresh) ?? run.namespace
   const block = approvalBlockOf(fresh)
   run.lastReadNoBlock = block === undefined
-  run.firstReadNoBlock ??= block === undefined
-  if (isEmptyBlock(fresh.spec.approval)) run.sawPruning = true
+  run.reads += 1
+  if (isEmptyBlock(fresh.spec.approval)) run.lastEmptyRead = run.reads
   // Before any write of this attempt: the signal the write itself may remove.
   const signal = manifestSignal(fresh)
   if (signal.managed && !run.manifestBefore) run.manifestBefore = signal
@@ -1476,7 +1473,8 @@ async function offSwitchAttempt(
   const spec = isPlainObject(fresh.spec) ? fresh.spec : {}
   run.lastPutNoBlock = block === undefined
   // The empty-block check's base, should this PUT be answered 2xx or land unanswered.
-  const noBlockRead = block === undefined ? { generation: generationOf(fresh) } : undefined
+  const noBlockRead =
+    block === undefined ? { generation: generationOf(fresh), read: run.reads } : undefined
   const put = await timed(clock, OFF_SWITCH_REQUEST_TIMEOUT_MS, signal =>
     apiSend(
       'PUT',
@@ -1517,7 +1515,7 @@ async function offSwitchAttempt(
     // 409. If it left the object as it was, something rewrites the ceiling the
     // switch sends, and it would rewrite an earlier PUT's the same way. So
     // Manual was not saved, even after a PUT whose answer was lost.
-    run.sawPruning = true
+    run.prunedAnswer = true
     return offSwitchFailed(run, notStoredMessage(['modeCeiling']), { mayHaveSaved: false })
   }
 
@@ -1537,7 +1535,7 @@ async function offSwitchAttempt(
     // after a PUT whose answer was lost. It shows no command: on that cluster
     // the command stores nothing either.
     if (fields) {
-      run.sawPruning = true
+      run.prunedAnswer = true
       return offSwitchFailed(run, fieldsUnsupportedMessage(fields), {
         mayHaveSaved: false,
         command: 'none',
@@ -1587,7 +1585,8 @@ async function checkEmptyBlock(
   base: { generation: number | undefined }
 ): Promise<OffSwitchOutcome> {
   const { clock, host } = run
-  const cannotTell = (error: string) => (run.sawPruning ? emptySettingsFailed(run, error) : failure)
+  const cannotTell = (error: string) =>
+    sawPruning(run) ? emptySettingsFailed(run, error) : failure
   for (let retry = 1; ; ) {
     // Inside the run's budget: no request of the check starts later than 20 s after the press.
     if (clock.now() > run.deadline) return cannotTell(EMPTY_BLOCK_NO_TIME_ERROR)
@@ -1600,12 +1599,13 @@ async function checkEmptyBlock(
     const fresh = read.value
     if (!isHostObject(fresh)) return cannotTell(NO_HOST_MESSAGE)
     run.namespace = namespaceOf(fresh) ?? run.namespace
+    run.reads += 1
     const approval = fresh.spec.approval
     if (approval === undefined || approval === null) {
-      return run.sawPruning ? olderCrdFailed(run) : failure
+      return sawPruning(run) ? olderCrdFailed(run) : failure
     }
     if (!isEmptyBlock(approval)) return failure
-    run.sawPruning = true
+    run.lastEmptyRead = run.reads
     const generation = generationOf(fresh)
     if (
       base.generation === undefined ||
@@ -1650,6 +1650,21 @@ async function checkEmptyBlock(
     await sleep(clock, Math.min(backoffMs(retry, random), run.deadline - now))
     retry += 1
   }
+}
+
+/**
+ * Whether something showed that the Host CRD prunes the ceiling (spec §6.3 B1,
+ * "Only with evidence of pruning"): a 2xx answer without Manual or the
+ * older-CRD 422, whenever they came in the run, or a read that found
+ * `spec.approval` empty at or after the base read. An earlier `{}` was
+ * someone else's, and says nothing about the run's own write.
+ */
+function sawPruning(run: OffSwitchRun): boolean {
+  const base = run.noBlockPutRead
+  return (
+    run.prunedAnswer ||
+    (base !== undefined && run.lastEmptyRead !== undefined && run.lastEmptyRead >= base.read)
+  )
 }
 
 /** A raw `spec.approval` that is a block with no key: what a pruned ceiling leaves of the switch's. */

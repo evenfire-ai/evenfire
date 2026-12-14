@@ -1138,6 +1138,40 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(outcome).toEqual(OLDER_CRD_FAILED)
     })
 
+    it('U38l: the run started on a block that another writer removed; its no-block PUT is pruned: the removal is sent and the block ends undefined', async () => {
+      const fake = strictlessFake({ tools: { http_request: false } })
+      const first = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await first.arrived
+      // Another writer removes the block: the first PUT, built on the block, meets 409.
+      fake.writeExternal('foo', spec => {
+        delete spec.approval
+      })
+      first.deliverNow()
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 409],
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      const [firstRead, noBlockRead, check] = reads(fake)
+      expect(approvalRead(firstRead), 'the run started on a block').toEqual({
+        tools: { http_request: false },
+      })
+      expect(approvalRead(noBlockRead)).toBeUndefined()
+      expect(approvalRead(check), 'the pruned PUT left {}').toEqual({})
+      expect(generationRead(check)).toBe((generationRead(noBlockRead) ?? NaN) + 1)
+      const removal = writes(fake)[2]
+      expect(Object.hasOwn(sentSpec(removal), 'approval')).toBe(false)
+      expect(removal.versionSent).toBe(versionRead(check))
+      expect(storedApproval(fake), 'no block at the end').toBeUndefined()
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
+
     it("U38s: a status bump makes the removal answer 409; the re-read shows {} at the same generation and the second removal lands; the PUT answer's version is never used", async () => {
       let fake: FakeControlApi
       const afterPut = onPut(
@@ -1436,6 +1470,51 @@ describe('Set to Manual now (spec §6.3)', () => {
           /^Manual may have been saved\. Reload to check\. /
         )
       })
+    })
+
+    it('U38n, third partner: a {} read before the base read is not evidence: a base PUT with no answer and reads that all fail keep Manual may have been saved', async () => {
+      // The current CRD: the run starts on an empty block of its own, which
+      // another writer then removes; the PUT built on the no-block read gets
+      // no answer (here it stored Manual), and every later read, the check's
+      // too, gets control-api's 403.
+      const fake = createFake({})
+      const first = fake.hold({ method: 'PUT', path: FOO })
+      const base = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const reread = fake.hold({ method: 'GET', path: FOO, nth: 3 })
+      const check = fake.hold({ method: 'GET', path: FOO, nth: 4 })
+      for (const hold of [reread, check]) {
+        void hold.arrived.then(() => hold.respondWith(HOST_PUT_403.status, HOST_PUT_403.body))
+      }
+      void base.arrived.then(() => base.dropResponse())
+      const switching = setManualNow('foo')
+      await first.arrived
+      fake.writeExternal('foo', spec => {
+        delete spec.approval
+      })
+      first.deliverNow()
+      const outcome = await drive(switching)
+      const message = await readMessage(fake, HOST_PUT_403)
+
+      expect(hostLog(fake).slice(0, 6), 'the check read ran, and failed').toEqual([
+        ['GET', 200],
+        ['PUT', 409],
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 403],
+        ['GET', 403],
+      ])
+      expect(approvalRead(reads(fake)[0]), 'the {} before the base read').toEqual({})
+      expect(approvalRead(reads(fake)[1]), 'the base read').toBeUndefined()
+      expect(writes(fake), 'no removal').toHaveLength(2)
+      expect(outcome).toEqual({
+        kind: 'failed',
+        message,
+        fallback: NO_BLOCK_FALLBACK,
+        mayHaveSaved: true,
+      })
+      expect(offSwitchFailedText(outcome as FailedOffSwitch)).toMatch(
+        /^Manual may have been saved\. Reload to check\. /
+      )
     })
 
     it('a 422 from a strict replica after a PUT another replica may have stored: the check removes the {} it left', async () => {
