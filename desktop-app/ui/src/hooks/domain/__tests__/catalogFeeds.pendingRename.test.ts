@@ -76,4 +76,33 @@ describe('a rename in flight on rows a feed adds (T-R1)', () => {
     expect(titleIn('agent:a', 'k')).toBe('Pending')
     expect(titleIn('all', 'k')).toBe('Pending')
   })
+
+  it('S-16-3b: a feed mounted after a rename made elsewhere inserts the local chat with the new title, before and after its head', async () => {
+    h = await harness({
+      agents: ['a'],
+      local: async store => {
+        await store.createChat('a', 'k', { title: 'Old' })
+      },
+    })
+    h.server.setRows([dbRow('a', 'k', T0, { title: 'Old' })])
+    await h.start(['all'])
+    expect(titleIn('all', 'k')).toBe('Old')
+
+    // The disk is not read again: the agent feed inserts k from the index read
+    // before the rename.
+    renamePending('a', 'k', 'Pending')
+    h.server.holdCalls(true)
+    h.feeds.mountFeed('agent:a')
+    await h.settle()
+    const beforeHead = titleIn('agent:a', 'k')
+    h.server.holdCalls(false)
+    for (const call of h.server.pending()) call.release()
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+
+    // Liveness witness: the agent feed's head answered.
+    expect(h.requests('a')).toContain('head')
+    expect(beforeHead).toBe('Pending')
+    expect(titleIn('agent:a', 'k')).toBe('Pending')
+  })
 })

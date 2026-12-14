@@ -658,8 +658,11 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       const existing = byKey.get(key)
       if (existing) byKey.set(key, overlayLocal(existing))
       // After a head only a local candidate joins; before it, the index is the
-      // provisional view.
-      else if (!published || isLocalOnlyCandidate(local, now)) byKey.set(key, overlayLocal(local))
+      // provisional view. The index read may predate a rename still in flight.
+      else if (!published || isLocalOnlyCandidate(local, now)) {
+        const title = deps.renameTitle(local.agent, local.chatId) ?? local.title
+        byKey.set(key, overlayLocal({ ...local, title }))
+      }
     }
     feed.rows = [...byKey.values()].sort(compareCatalogFeedRows)
   }
