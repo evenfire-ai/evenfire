@@ -723,13 +723,6 @@ function checkL1(
     ...real.unloadedActivity,
     ...real.acceptedHere,
     ...real.marksLostEarlier,
-    // Listed by the catalog and still a candidate (not proven yet, or local
-    // activity within the grace): its row may keep the server activity of a
-    // page that brought it, which the model does not track. Past the grace a
-    // proven chat is judged.
-    ...[...real.listedHere].filter(
-      k => !real.catalogProven.has(k) || now() - localActivity(real, k) < CATALOG_LAG_GRACE_MS
-    ),
     ...[...real.local.values()]
       .filter(
         l =>
@@ -738,11 +731,33 @@ function checkL1(
       )
       .map(l => key(l)),
   ])
+  // Listed by the catalog and still a candidate (not proven yet, or local
+  // activity within the grace): its row may keep the server activity of a page
+  // that brought it, which the model does not track. Only its place is left
+  // out: whether it is listed is still compared (`sameMembers`).
+  const placeUnknown = new Set(
+    [...real.listedHere].filter(
+      k => !real.catalogProven.has(k) || now() - localActivity(real, k) < CATALOG_LAG_GRACE_MS
+    )
+  )
   const label = (rows: Array<{ agent: string; chatId: string }>) =>
     rows
-      .filter(r => !undetermined.has(key(r)))
+      .filter(r => !undetermined.has(key(r)) && !placeUnknown.has(key(r)))
       .map(key)
       .join(', ')
+  const sameMembers = (
+    what: string,
+    actual: Array<{ agent: string; chatId: string }>,
+    expected: Array<{ agent: string; chatId: string }>
+  ) => {
+    const listed = (rows: Array<{ agent: string; chatId: string }>) =>
+      rows
+        .map(key)
+        .filter(k => placeUnknown.has(k) && !undetermined.has(k))
+        .sort()
+        .join(', ')
+    expect(listed(actual), `${what}: listed local chats\n${trail(real)}`).toBe(listed(expected))
+  }
   const all = v.latestChatSessions.map(s => ({ agent: s.agentRef, chatId: s.id }))
   if (feeds.all) {
     const expected = expectedFeed(real, null)
@@ -756,6 +771,7 @@ function checkL1(
       })
       .join(' ')
     expect(label(all), `L1 all\nmodel: ${model}\n${trail(real)}`).toBe(label(expected))
+    sameMembers('L1 all', all, expected)
   }
   const selected = v.selectedAgent
   if (selected && feeds.agent) {
@@ -769,11 +785,14 @@ function checkL1(
     expect(label(withoutActive(actual)), `L1 agent:${selected}\n${trail(real)}`).toBe(
       label(withoutActive(expected))
     )
+    sameMembers(`L1 agent:${selected}`, withoutActive(actual), withoutActive(expected))
   }
   // max(local, server) per row: opening a chat is not activity (E20), so it
   // never moves a row past what the catalog and the local index hold.
   for (const s of feeds.all ? v.latestChatSessions : []) {
-    if (undetermined.has(`${s.agentRef}:${s.id}`)) continue
+    if (undetermined.has(`${s.agentRef}:${s.id}`) || placeUnknown.has(`${s.agentRef}:${s.id}`)) {
+      continue
+    }
     const row = real.headRows.get('all')?.find(r => r.hostRef === s.agentRef && r.chatId === s.id)
     if (!row) continue
     const local = localActivity(real, `${s.agentRef}:${s.id}`)
@@ -2575,10 +2594,8 @@ describe('session lists — reference model (F4d2)', () => {
       path: process.env.LIST_MODEL_PROVEN_PATH,
       commands: [
         fc.constant(new SelectAgent(A, 'rest')),
-        // Sends at rest: overlapping sends move activity stamps in ways this
-        // run does not look at; the full mix covers them.
-        ...[1, 2, 3].map(() => fc.constant(new SendFirst('answered', 'rest'))),
-        fc.constant(new SendFirst('failed', 'rest')),
+        ...[1, 2, 3].map(() => settleArb.map(after => new SendFirst('answered', after))),
+        settleArb.map(after => new SendFirst('failed', after)),
         ...[1, 2, 3].map(() =>
           fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteListLocal(pick, after))
         ),
