@@ -159,7 +159,7 @@ describe('routes/notifications', () => {
     )
   })
 
-  it('forwards partial preference PUT validation errors from control-api', async () => {
+  it('forwards preference PUT validation errors from control-api', async () => {
     authTokenMock.verifyToken.mockReturnValueOnce(claims)
     controlApiClientMock.controlApiRequest.mockRejectedValueOnce(
       new controlApiClientMock.ControlApiError('invalid_channel_fallback_enabled', 400, {
@@ -171,7 +171,7 @@ describe('routes/notifications', () => {
       .put('/me/notification-preferences')
       .set('authorization', 'Bearer user-session-token')
       .set('x-correlation-id', 'notifications_ID-42')
-      .send({ preferredMedium: 'telegram' })
+      .send({ preferredMedium: 'telegram', channelFallbackEnabled: 'yes' })
       .expect(400)
 
     expect(response.body).toEqual({ error: 'invalid_channel_fallback_enabled' })
@@ -180,7 +180,7 @@ describe('routes/notifications', () => {
       '/external/me/notification-preferences',
       expect.objectContaining({
         userSessionToken: 'user-session-token',
-        body: { preferredMedium: 'telegram' },
+        body: { preferredMedium: 'telegram', channelFallbackEnabled: 'yes' },
       })
     )
   })
