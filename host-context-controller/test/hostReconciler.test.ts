@@ -2400,10 +2400,8 @@ describe('reconcileChannelReaderDeployment', () => {
     // The reader snapshot names the Secret the revision hashes.
     await (reconciler as any).reconcileChannelReaderDeployment(makeHost({ name: 'a' }), {
       ccCount: 1,
-      secretNames: ['channel-reader-a-credentials'],
-      channels: [
-        { name: 'cc-a', namespace: 'channels', secretName: 'channel-reader-a-credentials' },
-      ],
+      secretNames: ['cc-cc-a-credentials'],
+      channels: [{ name: 'cc-a', namespace: 'channels', secretName: 'cc-cc-a-credentials' }],
     })
 
     const call = appsApi.createNamespacedDeployment.mock.calls[0][0]

@@ -249,28 +249,26 @@ describe('ChannelReader provider event dedupe across CommunicationChannels', () 
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
   })
 
-  it('keeps the target-free key for a provider message without a target', async () => {
+  it('keys an email, which has no provider identity, by its message identity', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      // A message without a provider target gets the adapter stored under its
-      // medium key.
-      adapters: new Map([['telegram', stubAdapter('telegram')]]),
-    })
-    awaitQueuedHandoffs(reader)
-    const message = telegramGroupMessage('unused', '1001')
-    const { providerTarget: _omitted, ...identityWithoutTarget } = message.providerIdentity!
-    const untargeted: Message = { ...message, providerIdentity: identityWithoutTarget }
+    const reader = await readerBoundTo(rpc, 'email', { 'email-a': stubAdapter('email') })
+    const message: Message = {
+      channelType: 'email',
+      channelId: 'INBOX',
+      sender: 'sender-email-a@example.com',
+      content: 'hello host',
+      timestamp: new Date('2026-11-30T10:00:00.000Z'),
+      messageId: 'fixture-message-77@example.com',
+    }
 
-    await reader.handleMessages([untargeted, untargeted])
+    await reader.handleMessages([message, message])
 
-    expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(1)
+    expect(rpc.sendMessage).toHaveBeenCalledTimes(1)
     expect(duplicateWarnings(warn)).toEqual([
-      '[Main] Duplicate provider message ignored: provider:telegram:-1009000:77',
+      '[Main] Duplicate provider message ignored: message:email:INBOX:sender-email-a@example.com:fixture-message-77@example.com',
     ])
-    expect(providerEventLines(log)).toHaveLength(2)
+    expect(providerEventLines(log)).toEqual([])
   })
 })

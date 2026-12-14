@@ -124,6 +124,39 @@ function telegramMessage(overrides: Partial<Message> = {}): Message {
 }
 
 describe('ChannelReader provider event idempotency', () => {
+  /** The CommunicationChannel the Telegram messages' providerTarget names. */
+  const EVENT_CC = adapterTestChannel('telegram', 'events-telegram')
+
+  /** A reader whose EVENT_CC is bound to a stub adapter, as initializeAdapters binds it. */
+  async function boundReader(rpc: NonNullable<ChannelReaderOptions['rpcClient']>) {
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([[channelAdapterKey('telegram', EVENT_CC), stubAdapter('telegram')]]),
+      channels: [EVENT_CC],
+    })
+    await reader.initializeAdapters(channelCredentials([EVENT_CC]))
+    return reader
+  }
+
+  /** A delivery of the Telegram event `eventId` to EVENT_CC's bot, as TelegramAdapter builds it. */
+  function eventMessage(eventId: string, messageId: string): Message {
+    return telegramMessage({
+      messageId,
+      providerIdentity: {
+        medium: 'telegram',
+        providerUserId: '123456',
+        providerChannelId: '424242',
+        providerEventId: eventId,
+        providerTarget: {
+          hostRef: EVENT_CC.spec.hostRef,
+          communicationChannelNamespace: EVENT_CC.namespace,
+          communicationChannelName: EVENT_CC.name,
+        },
+      },
+    })
+  }
+
   it('does not forward a provider message when current access is denied', async () => {
     const rpc = rpcClient()
     rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: false }))
@@ -145,13 +178,8 @@ describe('ChannelReader provider event idempotency', () => {
       .fn()
       .mockResolvedValueOnce({ authorized: false, reason: 'error' })
       .mockResolvedValueOnce({ authorized: true })
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      // The message names no CommunicationChannel, so its medium key serves it.
-      adapters: new Map([['telegram', stubAdapter('telegram')]]),
-    })
-    const message = telegramMessage()
+    const reader = await boundReader(rpc)
+    const message = eventMessage('telegram:424242:9001', '9001')
 
     await reader.handleMessages([message])
     expect(rpc.authorizeProviderMessage).toHaveBeenCalledOnce()
@@ -169,32 +197,11 @@ describe('ChannelReader provider event idempotency', () => {
       .fn()
       .mockResolvedValueOnce({ authorized: false, reason: 'unresolved' })
       .mockResolvedValueOnce({ authorized: true })
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      // The messages name no CommunicationChannel, so their medium key serves them.
-      adapters: new Map([['telegram', stubAdapter('telegram')]]),
-    })
+    const reader = await boundReader(rpc)
 
-    const denied = telegramMessage()
-    const deniedDuplicate = telegramMessage({
-      messageId: '9001-redelivered',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9001',
-      },
-    })
-    const allowed = telegramMessage({
-      messageId: '9002',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9002',
-      },
-    })
+    const denied = eventMessage('telegram:424242:9001', '9001')
+    const deniedDuplicate = eventMessage('telegram:424242:9001', '9001-redelivered')
+    const allowed = eventMessage('telegram:424242:9002', '9002')
 
     await reader.handleMessages([denied, deniedDuplicate, allowed])
 
@@ -212,23 +219,10 @@ describe('ChannelReader provider event idempotency', () => {
 
   it('forwards a redelivered provider event to mcp-host only once', async () => {
     const rpc = rpcClient()
-    const reader = new ChannelReader({
-      rpcClient: rpc,
-      notificationDeliveryClient: null,
-      // The messages name no CommunicationChannel, so their medium key serves them.
-      adapters: new Map([['telegram', stubAdapter('telegram')]]),
-    })
+    const reader = await boundReader(rpc)
 
-    const first = telegramMessage()
-    const duplicate = telegramMessage({
-      messageId: '9001-redelivered',
-      providerIdentity: {
-        medium: 'telegram',
-        providerUserId: '123456',
-        providerChannelId: '424242',
-        providerEventId: 'telegram:424242:9001',
-      },
-    })
+    const first = eventMessage('telegram:424242:9001', '9001')
+    const duplicate = eventMessage('telegram:424242:9001', '9001-redelivered')
 
     await reader.handleMessages([first, duplicate])
 
@@ -243,14 +237,24 @@ describe('ChannelReader provider event idempotency', () => {
 
   it('falls back to channel message identity when provider event id is absent', async () => {
     const rpc = rpcClient()
+    // Email is the medium whose adapter sends no provider identity.
+    const emailChannel = adapterTestChannel('email', 'events-email')
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      // The messages name no CommunicationChannel, so their medium key serves them.
-      adapters: new Map([['telegram', stubAdapter('telegram')]]),
+      adapters: new Map([[channelAdapterKey('email', emailChannel), stubAdapter('email')]]),
+      channels: [emailChannel],
     })
-    const first = telegramMessage({ providerIdentity: undefined })
-    const duplicate = telegramMessage({ providerIdentity: undefined })
+    await reader.initializeAdapters(channelCredentials([emailChannel]))
+    const first: Message = {
+      channelType: 'email',
+      channelId: 'INBOX',
+      sender: 'sender-events-email@example.com',
+      content: 'list workflows',
+      timestamp: new Date('2026-05-28T10:00:00.000Z'),
+      messageId: 'fixture-message-1@example.com',
+    }
+    const duplicate: Message = { ...first }
 
     await reader.handleMessages([first, duplicate])
 
