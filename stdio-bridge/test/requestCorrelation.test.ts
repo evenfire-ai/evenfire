@@ -1,15 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import path from 'node:path'
 import { StdioBridge } from '../src/bridge'
 import { BridgeConfig } from '../src/types'
 import { freePort } from './freePort'
 
 const MOCK_SERVER = path.resolve(__dirname, 'mock-correlation-server.js')
+const SDK_SERVER = path.resolve(__dirname, 'sdk-stdio-server.js')
 
-function makeConfig(port: number): BridgeConfig {
+function makeConfig(port: number, server: string): BridgeConfig {
   return {
     command: 'node',
-    args: [MOCK_SERVER],
+    args: [server],
     port,
     healthPath: '/health',
     restartMax: 0,
@@ -57,8 +60,8 @@ describe('StdioBridge request correlation', () => {
     }
   })
 
-  async function start(): Promise<number> {
-    bridge = new StdioBridge(makeConfig(await freePort()))
+  async function start(server = MOCK_SERVER): Promise<number> {
+    bridge = new StdioBridge(makeConfig(await freePort(), server))
     await bridge.start()
     return bridge.getPort()
   }
@@ -82,6 +85,38 @@ describe('StdioBridge request correlation', () => {
     const reply = await post(port, call(id, 'delayed_echo', { text: 'ok', delayMs: 1 }))
     expect(reply.body.id).toBe(id)
     expect(textOf(reply)).toBe('ok')
+  })
+
+  it('serves two MCP SDK clients over Streamable HTTP at the same time', async () => {
+    const port = await start(SDK_SERVER)
+    const connect = async (name: string): Promise<Client> => {
+      const client = new Client({ name, version: '1.0.0' })
+      await client.connect(
+        new StreamableHTTPClientTransport(new URL(`http://127.0.0.1:${port}/mcp`))
+      )
+      return client
+    }
+    const first = await connect('first')
+    const second = await connect('second')
+    try {
+      for (const client of [first, second]) {
+        expect(client.getServerVersion()?.name).toBe('sdk-stdio-server')
+        expect((await client.listTools()).tools.map(tool => tool.name)).toEqual(['echo_in_pairs'])
+      }
+      // The server answers neither call before it has received both.
+      const expectOwnAnswer = async (client: Client, text: string): Promise<void> => {
+        const params = { name: 'echo_in_pairs', arguments: { text } }
+        const result = await client.callTool(params, undefined, { timeout: 3000 })
+        expect(result.content).toEqual([{ type: 'text', text }])
+      }
+      await Promise.all([
+        expectOwnAnswer(first, 'from-first'),
+        expectOwnAnswer(second, 'from-second'),
+      ])
+    } finally {
+      await first.close()
+      await second.close()
+    }
   })
 
   it('drops an answer that arrives after its request timed out', async () => {
