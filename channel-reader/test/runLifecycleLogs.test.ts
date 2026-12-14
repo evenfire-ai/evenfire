@@ -11,8 +11,8 @@
  * - A completed terminal with reason approval_timeout delivers the Host's
  *   answer and clears the approval entry.
  * - Once the answer is on the status message, an attachment send that throws
- *   leaves it there: no progress edit, also after a later decision, and no
- *   status line from onTerminal or onError.
+ *   leaves it there: the run ends as delivered, the stream is closed, and no
+ *   progress edit, decision or status line from onTerminal or onError follows.
  * - While the answer is being written or after it, no status write reaches the
  *   status message: a decision is acknowledged only by its reply, and a stream
  *   failure shows no "Lost connection" notice. Before any answer the
@@ -430,32 +430,36 @@ describe('run lifecycle logs', () => {
     expect(run.stream.close).toHaveBeenCalled()
   })
 
-  it('a progress event after a failed attachment send does not replace the answer', async () => {
+  it('a progress event while the attachment send is in flight does not replace the answer', async () => {
     // Telegram, the stream open and no terminal event: the loop delivers.
     const run = await startRun(ChannelReader, { channelType: 'telegram' })
-    const attachmentSends = failAttachmentSends(run)
+    const upload = deferred<string>()
+    vi.mocked(run.fake.adapter.sendMessage).mockImplementationOnce(() => upload.promise)
     run.host.answer = () => answerWithAttachment()
 
     await vi.advanceTimersByTimeAsync(POLL)
 
     expect(run.host.reads).toBe(1)
     expect(run.fake.lastEdit()?.content).toBe(ANSWER)
-    expect(attachmentSends()).toBe(1)
-    expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
+    expect(vi.mocked(run.fake.adapter.sendMessage).mock.calls.at(-1)?.[3]).toEqual([ATTACHMENT])
     expect(run.stream.closed).toBe(false)
     const edits = run.fake.edits.length
     const onProgress = vi.spyOn(run.stream.options, 'onProgress')
 
     run.stream.emitProgress([STEP_DONE])
+    await settle()
+    upload.reject(new Error('attachment upload failed'))
     await vi.advanceTimersByTimeAsync(5 * POLL)
 
+    expect(jsonLines(errors, 'attachment_delivery_failed')).toHaveLength(1)
+    expect(run.stream.closed).toBe(true)
     expect(onProgress).toHaveBeenCalledTimes(1)
     expect(run.fake.edits).toHaveLength(edits)
     expect(run.fake.lastEdit()?.content).toBe(ANSWER)
   })
 
   describe('a decision acknowledged after the answer does not turn progress back on', () => {
-    it('the loop delivers the answer, its attachment send throws, then the decision and a terminal flush', async () => {
+    it('the loop delivers the answer, then the decision and a terminal flush come before its attachment send throws', async () => {
       const approval = deferred<{ success: boolean }>()
       const run = await startRun(ChannelReader, {
         channelType: 'telegram',
@@ -467,14 +471,15 @@ describe('run lifecycle logs', () => {
       const deciding = run.decide('/approve')
       await settle()
       expect(run.rpc.sendApproval).toHaveBeenCalledTimes(1)
-      const attachmentSends = failAttachmentSends(run)
+      const upload = deferred<string>()
+      vi.mocked(run.fake.adapter.sendMessage).mockImplementationOnce(() => upload.promise)
       run.host.answer = () => answerWithAttachment()
 
       await vi.advanceTimersByTimeAsync(POLL)
 
       expect(run.fake.lastEdit()?.content).toBe(ANSWER)
-      expect(attachmentSends()).toBe(1)
-      // The throw kept the loop from closing the stream.
+      expect(vi.mocked(run.fake.adapter.sendMessage).mock.calls.at(-1)?.[3]).toEqual([ATTACHMENT])
+      // The loop closes the stream after the attachment send.
       expect(run.stream.closed).toBe(false)
       const answerAt = run.fake.edits.length - 1
 
@@ -484,8 +489,10 @@ describe('run lifecycle logs', () => {
       // The real stream flushes pending tool progress right before the terminal event.
       run.stream.emitProgress([STEP_DONE])
       await run.stream.emitTerminal({ taskId: TASK_ID, status: 'completed' })
+      upload.reject(new Error('attachment upload failed'))
       await settle()
 
+      expect(jsonLines(errors, 'attachment_delivery_failed')).toHaveLength(1)
       expect(onProgress).toHaveBeenCalledTimes(1)
       // The decision was acknowledged by its reply, not by a status edit.
       expect(sendCalls(run, APPROVED)).toBe(1)
@@ -560,7 +567,8 @@ describe('run lifecycle logs', () => {
 
       expect(run.host.reads).toBe(1)
       expect(attachmentSends()).toBe(1)
-      expect(jsonLines(errors, 'terminal_result_fetch_failed')).toHaveLength(1)
+      expect(jsonLines(errors, 'attachment_delivery_failed')).toHaveLength(1)
+      expect(jsonLines(errors, 'terminal_result_fetch_failed')).toHaveLength(0)
       const answerAt = run.fake.editTexts().indexOf(ANSWER)
       expect(answerAt).toBeGreaterThanOrEqual(0)
       expect(run.fake.editTexts().slice(answerAt + 1)).toEqual([])
@@ -579,9 +587,9 @@ describe('run lifecycle logs', () => {
 
       expect(run.host.reads).toBe(1)
       expect(attachmentSends()).toBe(1)
-      expect(jsonLines(errors, 'task_reconcile_failed')).toHaveLength(1)
-      // Soft, so a run without the guard reports the missing close as well as the edit.
-      expect.soft(run.stream.close).toHaveBeenCalled()
+      expect(jsonLines(errors, 'attachment_delivery_failed')).toHaveLength(1)
+      expect(jsonLines(errors, 'task_reconcile_failed')).toHaveLength(0)
+      expect(run.stream.close).toHaveBeenCalled()
       const answerAt = run.fake.editTexts().indexOf(ANSWER)
       expect(answerAt).toBeGreaterThanOrEqual(0)
       expect(run.fake.editTexts().slice(answerAt + 1)).toEqual([])
@@ -709,21 +717,24 @@ describe('run lifecycle logs', () => {
       expect(run.fake.lastApplied()?.content).toBe(ANSWER)
     })
 
-    it('a transport error after the answer whose attachment send rejected', async () => {
+    it('a transport error after the answer, before its attachment send rejects', async () => {
       const run = await startRun(ChannelReader, { channelType: 'telegram' })
-      const attachmentSends = failAttachmentSends(run)
+      const upload = deferred<string>()
+      vi.mocked(run.fake.adapter.sendMessage).mockImplementationOnce(() => upload.promise)
       run.host.answer = () => answerWithAttachment()
 
       await vi.advanceTimersByTimeAsync(POLL)
 
       expect(run.fake.lastEdit()?.content).toBe(ANSWER)
-      expect(attachmentSends()).toBe(1)
-      expect(jsonLines(errors, 'result_poll_failed')).toHaveLength(1)
-      // The throw kept the loop from closing the stream.
+      expect(vi.mocked(run.fake.adapter.sendMessage).mock.calls.at(-1)?.[3]).toEqual([ATTACHMENT])
+      // The loop closes the stream after the attachment send.
       expect(run.stream.closed).toBe(false)
 
       await run.stream.emitError('socket hang up')
+      upload.reject(new Error('attachment upload failed'))
       await vi.advanceTimersByTimeAsync(2 * POLL)
+
+      expect(jsonLines(errors, 'attachment_delivery_failed')).toHaveLength(1)
 
       expect(jsonLines(errors, 'progress_stream_failed')).toHaveLength(1)
       expect(run.fake.editTexts()).not.toContain(LOST_CONNECTION)
@@ -769,8 +780,8 @@ describe('run lifecycle logs', () => {
       await run.terminal('cancelled')
       await settle()
 
-      // The edit was attempted and failed.
-      expect(run.fake.editTexts()).toEqual([CANCELLED])
+      // The edit was attempted and failed; after the post the status points to it.
+      expect(run.fake.editTexts()).toEqual([CANCELLED, 'The answer is in the following message.'])
       expect(jsonLines(errors, 'status_edit_failed')).toHaveLength(1)
       expect(sendCalls(run, CANCELLED)).toBe(1)
       expect(run.fake.sent.some(sent => sent.content === CANCELLED)).toBe(true)

@@ -103,7 +103,7 @@ const ACK_TEXTS = [
 ]
 const SYNCING = 'Final response is still syncing.'
 const STILL = 'Still processing — taking longer than usual…'
-const SLACK_RECOVERY = 'The answer is in the following message.'
+const ANSWER_BELOW = 'The answer is in the following message.'
 const ATTACHMENT = {
   id: 'att-model-1',
   kind: 'file',
@@ -163,7 +163,8 @@ const witness = {
   restartsAfterStop: 0,
   progressAfterAnswerOpen: 0,
   attachmentFailuresAfterAnswer: 0,
-  terminalCatchAfterAnswer: 0,
+  /** Teams and Telegram: the status message pointed to a text posted below it. */
+  pointerEdits: 0,
   sweptEntries: 0,
   /** S-a: status edits checked after a confirmed terminal write. */
   editsAfterTerminalChecked: 0,
@@ -278,6 +279,10 @@ interface Real {
   disconnected: boolean
   /** The reader marked the run delivered (its own log lines; S-g). */
   readerDelivered: boolean
+  /** Where the last confirmed terminal text was written. */
+  lastConfirmedWhere: 'status' | 'post' | undefined
+  /** The status message was pointed to a posted text. */
+  pointerEdited: boolean
   write: OpenWrite | undefined
   /** A terminal-text channel call was made in the current write (K3 groups). */
   attemptOpen: boolean
@@ -437,6 +442,7 @@ function noteTerminalCall(r: Real, content: string): void {
 /** A channel write of a terminal text resolved (a confirmed write, C0). */
 function markConfirmed(r: Real, content: string, where: 'status' | 'post'): void {
   r.m.confirmedWrites += 1
+  r.lastConfirmedWhere = where
   if (r.firstConfirmedSeq === undefined) r.firstConfirmedSeq = ++r.seq
   if (isEventText(r, content)) {
     // The run ended once an event text is confirmed (`src/main.ts:2448`, `:2463`).
@@ -567,10 +573,11 @@ function markAnswer(r: Real, where: 'status' | 'post'): void {
 
 /**
  * S-a and S8 (b): a status edit issued after the first confirmed write of a
- * terminal text. Only a later edit of the same Slack delivery is allowed (R28:
- * the answer was posted because the first edit failed; the status then says so,
- * or shows the delivery error). The acknowledgement (R45, R88) and "Lost
- * connection" (R46, R65) are failures.
+ * terminal text. Only a later edit of the same delivery is allowed (R28: the
+ * text was posted because the first edit failed). On Slack the status then says
+ * so, or shows the delivery error; on Teams and Telegram it points to the
+ * posted text, once. The acknowledgement (R45, R88) and "Lost connection" (R46,
+ * R65) are failures.
  */
 function checkEditAfterTerminal(r: Real, content: string): void {
   witness.editsAfterTerminalChecked += 1
@@ -578,8 +585,18 @@ function checkEditAfterTerminal(r: Real, content: string): void {
     r.channel === 'slack' &&
     r.write?.source === 'read' &&
     !r.readerDelivered &&
-    (content === SLACK_RECOVERY || isSlackDeliveryErrorText(r, content))
+    (content === ANSWER_BELOW || isSlackDeliveryErrorText(r, content))
   ) {
+    return
+  }
+  if (
+    r.channel !== 'slack' &&
+    content === ANSWER_BELOW &&
+    r.lastConfirmedWhere === 'post' &&
+    !r.pointerEdited
+  ) {
+    r.pointerEdited = true
+    witness.pointerEdits += 1
     return
   }
   violation(
@@ -624,7 +641,9 @@ function onLog(r: Real, line: unknown): void {
     case 'result_poll_failed':
     case 'terminal_result_fetch_failed':
     case 'task_reconcile_failed': {
-      if (r.answerShown && msg !== 'result_poll_failed') witness.terminalCatchAfterAnswer += 1
+      // A failed attachment send after the answer does not fail the delivery
+      // (`attachmentFailuresAfterAnswer` counts the runs that reached it).
+      if (r.answerShown) violation(r, `a delivery failed after the answer was shown: ${msg}`)
       let failure: TickFailure = { kind: 'read', terminalDuring: false }
       if (r.write?.source === 'read' && !r.readerDelivered) {
         // The delivery threw before the run was delivered: the run cleared the latch.
@@ -704,6 +723,8 @@ function newReal(s: fc.Scheduler, channel: ChannelType, m: Model): Real {
     stuck: { edit: false, post: false, upload: false },
     disconnected: false,
     readerDelivered: false,
+    lastConfirmedWhere: undefined,
+    pointerEdited: false,
     write: undefined,
     attemptOpen: false,
     attemptGroups: 0,
@@ -1405,18 +1426,20 @@ class Drain implements Cmd {
  */
 const PREFIXES: Record<string, () => Cmd[]> = {
   none: () => [],
-  // R50 (X27): onTerminal delivers the answer, then the attachment send throws.
+  // R50 (X27): onTerminal delivers the answer; its attachment send then throws.
   terminalAttachmentFails: () => [
     new FailNext('attachment'),
     new Terminal('completed', 'completedAttachment'),
     new Drain(),
   ],
-  // R42 (X15): the loop delivers, the attachment send throws, then progress.
+  // R42 (X15): the loop delivers; progress arrives while the attachment send,
+  // which then throws, is in flight (the stream closes after it).
   loopAttachmentFails: () => [
     new FailNext('attachment'),
     new HostStores('completedAttachment'),
     new Advance('2s'),
-    new Drain(),
+    new Release(),
+    new Release(),
     new Progress('tool_complete'),
     new Drain(),
   ],
@@ -1458,7 +1481,8 @@ const PREFIXES: Record<string, () => Cmd[]> = {
     new HostStores('completedAttachment'),
     new Decide('/approve', 'accepts'),
     new Advance('2s'),
-    new Drain(),
+    new Release(),
+    new Release(),
     new Progress('tool_complete'),
     new Drain(),
   ],

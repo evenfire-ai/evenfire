@@ -997,13 +997,15 @@ describe('ChannelReader Teams final delivery', () => {
       )
 
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(editMessage).toHaveBeenCalledTimes(1)
-      expect(editMessage).toHaveBeenLastCalledWith(
-        'conversation-1',
-        'teams-status-message',
-        'Final answer',
-        { runId: 'teams-task-1' }
-      )
+      expect(editMessage.mock.calls).toEqual([
+        ['conversation-1', 'teams-status-message', 'Final answer', { runId: 'teams-task-1' }],
+        [
+          'conversation-1',
+          'teams-status-message',
+          'The answer is in the following message.',
+          { runId: 'teams-task-1' },
+        ],
+      ])
       expect(sendMessage).toHaveBeenLastCalledWith(
         'conversation-1',
         'Final answer',

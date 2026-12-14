@@ -224,6 +224,8 @@ const CREATE_UNCONFIRMED_TEXT =
   "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
 const CREATE_REFUSED_TEXT =
   "I couldn't process this message. If it keeps happening, contact your admin."
+const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
+const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -3607,13 +3609,36 @@ export class ChannelReader {
         )
 
       // A terminal text goes to the status message, or as a new message when
-      // that edit fails. A failed send rejects; Telegram may already have sent some chunks.
+      // that edit fails; on Teams and Telegram the status message then points to
+      // it. A failed send rejects; Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
         try {
           await editStatus(text, 'final')
         } catch {
           // editStatus already logged status_edit_failed; post the text instead.
           await sendForRun(text)
+          if (msg.channelType === 'slack') return
+          try {
+            await editStatus(ANSWER_BELOW_TEXT, 'final')
+          } catch {
+            // Logged by editStatus as status_edit_failed. The text was posted,
+            // so the run still ends as delivered.
+          }
+        }
+      }
+
+      // The attachments of a delivered answer. Never rejects: the answer stays
+      // delivered, and the user is told once that the attachments are missing.
+      const deliverAttachments = async (attachments: Attachment[]): Promise<void> => {
+        try {
+          await sendForRun('', attachments)
+        } catch (err) {
+          logCaughtError('error', 'attachment_delivery_failed', err, { taskId })
+          try {
+            await sendForRun(ATTACHMENTS_FAILED_TEXT)
+          } catch (noticeErr) {
+            logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, { taskId })
+          }
         }
       }
 
@@ -3798,7 +3823,7 @@ export class ChannelReader {
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final result delivered for task ${taskId} via ${msg.channelType}`)
               if (result.attachments && result.attachments.length > 0) {
-                await sendForRun('', result.attachments)
+                await deliverAttachments(result.attachments)
               }
             } else if (result.error) {
               logHostRefusal('error', 'run_failed', result.error, { taskId })
@@ -4061,8 +4086,6 @@ export class ChannelReader {
                 return
               }
               logCaughtError('error', 'terminal_result_fetch_failed', err, { taskId })
-              // After the answer the status edit is refused by editStatus and the
-              // loop exits at once.
               startResultPollingFallback()
               await editStatus(
                 formatFinalMessage(
@@ -4109,13 +4132,6 @@ export class ChannelReader {
                 return
               }
               logCaughtError('error', 'task_reconcile_failed', err, { taskId })
-            }
-            // A throw after the answer was posted (the attachment send)
-            // leaves the answer on screen: close as the delivered path does.
-            if (finalDelivered) {
-              closeStream()
-              resolveOnce()
-              return
             }
             // Path A: still queued/processing \u2192 keep polling for the result,
             // don't mislabel it as a connection loss.

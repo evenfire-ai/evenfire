@@ -5,7 +5,8 @@
  * `bot.api`; the Host client and the progress stream factory are mocked.
  * With `editMessageText` rejecting, every terminal text that the run must show
  * (the final answer, the error text, "Done.") is sent once as a new message
- * (S54); a failed progress edit is logged and the run goes on (S55). With the
+ * (S54), and the status message then points to it, on Teams too; a failed
+ * progress edit is logged and the run goes on (S55). With the
  * adapter disconnected no terminal text (the answer, the error text, "Done.")
  * is marked delivered: the edit and the send both throw telegram_not_connected,
  * result_poll_failed is logged, and the next poll reads the result again. The
@@ -22,6 +23,7 @@ import type { ChannelAdapter } from '../src/types'
 import {
   type ChannelReaderClass,
   type HostAnswer,
+  type Run,
   buildReader,
   channelMessage,
   completedAnswer,
@@ -92,6 +94,7 @@ const B = 'approval-B'
 const NOW = new Date('2026-12-01T10:00:00.000Z').getTime()
 const TASK_ID = 'task-pause'
 const ANSWER = 'The report is ready'
+const ANSWER_BELOW = 'The answer is in the following message.'
 const TOOL_ERROR = 'the tool failed'
 const DELIVERED_LOG = `Final result delivered for task ${TASK_ID} via telegram`
 const STEP = {
@@ -246,6 +249,86 @@ describe('telegram runs whose status edits fail', () => {
       expect(textLines(logs, DELIVERED_LOG)).toBe(1)
       await vi.advanceTimersByTimeAsync(10 * POLL)
       expect(sentContaining(run, 'Done.')).toBe(1)
+    })
+  })
+
+  it('after the fallback post the Telegram status message points to it', async () => {
+    const run = await telegramRun()
+    run.bot.api.editMessageText.mockRejectedValueOnce(rateLimited())
+    run.ctx.host.answer = () => completedAnswer(ANSWER)
+
+    await vi.advanceTimersByTimeAsync(POLL)
+
+    expect(sentContaining(run, ANSWER)).toBe(1)
+    expect(run.bot.api.editMessageText.mock.calls.map(call => String(call[2]))).toEqual([
+      expect.stringContaining(ANSWER),
+      ANSWER_BELOW,
+    ])
+    expect(textLines(logs, DELIVERED_LOG)).toBe(1)
+  })
+
+  describe.each(['teams', 'telegram'] as const)('the status message on %s', channelType => {
+    const deliveredLog = `Final result delivered for task ${TASK_ID} via ${channelType}`
+
+    function answerPosts(run: Run): number {
+      return run.fake.sent.filter(sent => sent.content === ANSWER).length
+    }
+
+    it('points to the answer posted after the failed edit', async () => {
+      const run = await startRun(ChannelReader, { channelType })
+      run.host.answer = () => completedAnswer(ANSWER)
+      run.fake.failNextEdit(new Error('edit refused'))
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(answerPosts(run)).toBe(1)
+      expect(run.fake.editTexts()).toEqual([ANSWER, ANSWER_BELOW])
+      expect(run.fake.lastApplied()?.content).toBe(ANSWER_BELOW)
+      expect(textLines(logs, deliveredLog)).toBe(1)
+      await vi.advanceTimersByTimeAsync(5 * POLL)
+      expect(run.fake.edits).toHaveLength(2)
+      expect(run.host.reads).toBe(1)
+    })
+
+    it('keeps its text when the pointer edit fails too, and the run ends as delivered', async () => {
+      const run = await startRun(ChannelReader, { channelType })
+      run.host.answer = () => completedAnswer(ANSWER)
+      run.fake.failNextEdit(new Error('edit refused'))
+      run.fake.failNextEdit(new Error('pointer refused'))
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(answerPosts(run)).toBe(1)
+      expect(run.fake.editTexts()).toEqual([ANSWER, ANSWER_BELOW])
+      expect(run.fake.applied).toEqual([])
+      expect(jsonLines(errors, 'status_edit_failed').map(line => line.message)).toEqual([
+        'edit refused',
+        'pointer refused',
+      ])
+      expect(jsonLines(errors, 'result_poll_failed')).toEqual([])
+      expect(textLines(logs, deliveredLog)).toBe(1)
+      await vi.advanceTimersByTimeAsync(5 * POLL)
+      expect(answerPosts(run)).toBe(1)
+      expect(run.host.reads).toBe(1)
+    })
+
+    it('gets no pointer when the fallback post fails too; the next poll delivers', async () => {
+      const run = await startRun(ChannelReader, { channelType })
+      run.host.answer = () => completedAnswer(ANSWER)
+      run.fake.failNextEdit(new Error('edit refused'))
+      vi.mocked(run.fake.adapter.sendMessage).mockRejectedValueOnce(new Error('post refused'))
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(jsonLines(errors, 'result_poll_failed')).toEqual([
+        expect.objectContaining({ message: 'post refused' }),
+      ])
+      expect(run.fake.editTexts()).toEqual([ANSWER])
+
+      await vi.advanceTimersByTimeAsync(POLL)
+
+      expect(run.fake.editTexts()).toEqual([ANSWER, ANSWER])
+      expect(run.fake.lastApplied()?.content).toBe(ANSWER)
     })
   })
 
