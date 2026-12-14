@@ -27,7 +27,7 @@ const SLACK_FOLLOWUP_MESSAGE_CAP = 8
  * reads the upper-case `<!HERE>` as plain text.
  */
 const MENTION_START = /<(?=@|#[A-Z0-9]|!(?!doctype\b)[a-z])/g
-const WORD_JOINER = '⁠'
+const WORD_JOINER = '\u2060'
 
 /**
  * One piece of an answer. `markdown` is the piece as written with its mentions

@@ -400,8 +400,8 @@ export interface SendMessageOptions {
   telegramInlineKeyboard?: TelegramInlineKeyboardButton[][]
   slackBlocks?: SlackBlock[]
   /**
-   * Slack only: the Markdown to show, exactly as it is sent (already escaped and
-   * within the block limit, see `planSlackReply`). It goes out as one `markdown`
+   * Slack only: the Markdown to show, exactly as it is sent (its mentions made
+   * inert, within the block limit, see `planSlackReply`). It goes out as one `markdown`
    * block, and `content` is then the plain text Slack shows where it renders no
    * blocks, such as a notification. Never used together with `slackBlocks`.
    */
