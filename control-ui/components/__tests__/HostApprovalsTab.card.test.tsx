@@ -14,30 +14,47 @@
  * Every read is scoped to the card, so a tab without it fails here for that
  * reason. The card's new strings are pinned once as literals; the other tests
  * import them. The edit view's tests assert the form: what is checked and
- * shown, and whether Save is enabled. The save itself is asserted with the
- * dialog and the save wiring.
+ * shown, and whether Save is enabled; those of spec rows B19, B22 and S10
+ * (U22, U33, D10) also assert what the PUT then sends. The dialog and the
+ * save (spec §6.6, §6.9 steps 6–11) are asserted on screen, on the fake's
+ * stored Host and on its log: the protocol's own rows are
+ * hostApprovalSave.settings.test.ts's, and this file maps each outcome to
+ * its message once.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { readFileSync } from 'node:fs'
+import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import {
   CLUSTER_DEFAULT_TEXT,
+  LOOSENING_CANCEL_LABEL,
+  LOOSENING_CONFIRM_LABEL,
+  LOOSENING_DIALOG_TITLE,
+  RECONFIRM_NOT_SENT_MESSAGE,
   UNSAVED_CHANGES_TEXT,
 } from '../../components/HostApprovalSection/constants'
 import { ModesCard } from '../../components/HostApprovalsTab/ModesCard'
 import {
+  AFTER_SAVE_COLUMN_LABEL,
   ALLOW_ALL_DESCRIPTION,
   AUTO_DESCRIPTION,
   BLOCKED_ROW_TEXT,
   CANCEL_LABEL,
+  CARD_CONFLICT_MESSAGE,
+  CARD_FIRST_SAVE_DESCRIPTION,
+  CARD_LOOSENING_DESCRIPTION,
   CHANGED_ELSEWHERE_TEXT,
   CHANNEL_COLUMN_LABEL,
   CHANNEL_SETTINGS_NOTE,
   CHANNEL_SWITCH_NOTE,
+  CLUSTER_DEFAULT_NOW_TEXT,
+  CLUSTER_DEFAULT_REPLACED_NOTE,
   CLUSTER_DEFAULT_SKIP_TEXT,
   DETAILS_LABEL,
   EMAIL_APPROVER_NOTE,
+  EMAIL_EVERYONE_RAISE_NOTE,
+  EMAIL_LISTED_RAISE_NOTE,
   FIXED_CHANNELS_ONLY_LABEL,
   FIXED_CHANNELS_ONLY_NOTE,
   FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION,
@@ -47,47 +64,87 @@ import {
   HOW_TO_FIND_IDS_URL,
   INHERITED_POLICY_TEXT,
   JUDGE_NOTE,
+  LEFT_ALLOW_ALL_SENTENCE,
   LISTED_ID_HINTS,
   LISTED_ID_REPEAT_ERROR,
   LISTED_ID_SPACES_ERROR,
   LISTED_PEOPLE_HINTS,
   LISTED_PEOPLE_LABEL,
+  LOWERED_TO_MANUAL_SENTENCE,
   MAY_RUN_ABOVE_MANUAL_LABEL,
   MODES_CARD_TITLE,
+  MODES_SAVED_TOAST,
+  NOW_COLUMN_LABEL,
   POLICY_CHOICES,
   RESULT_LABEL,
   RESULT_LISTED_BLOCKED,
   RESULT_NONE_LISTED,
   RESULT_POLICY_UNKNOWN,
   RESULT_SWITCH_OFF,
+  RETRY_LABEL,
   SAVE_LABEL,
+  SAVE_REFUSED_TEXT,
+  SWITCH_RAN_CONTINUATION_TEXT,
   UNBLOCKED_TEXT,
   UNBLOCK_LABEL,
   WHO_CAN_RAISE_LABEL,
+  addedPeopleText,
+  cardContinuationToast,
+  earlierRaisesNote,
   listedPeopleNote,
+  manifestBannerText,
   manualDescription,
+  storedNowText,
   unknownPolicyChoiceText,
 } from '../../components/HostApprovalsTab/constants'
 import { RESULT_CHANNELS, resultLineOf } from '../../components/HostApprovalsTab/resultLines'
-import type { HostResource } from '../../lib/api'
+import { type HostResource, formatApiError, setControlUIReadPrincipal } from '../../lib/api'
 import type { MessagingChannel } from '../../lib/approvalEffective'
 import { neverAskTools } from '../../lib/approvalToolCatalog'
 import {
   type ApprovalDisplayView,
   type ApprovalTabState,
   createApprovalTabState,
+  notifyHostChanged,
+  subscribeHostChanged,
 } from '../../lib/hostApprovalDisplay'
 import {
+  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  APPROVAL_LOWERED_SENTENCE,
+  APPROVAL_UNCHECKED_SENTENCE,
+  RAISE_GUARD_LINE,
+  RAISE_GUARD_TOAST,
+  SWITCH_RAN_MESSAGE,
+  type SettingsSaveOutcome,
+  TOOLS_CHANGED_MESSAGE,
+  fieldsUnsupportedMessage,
+  notStoredMessage,
+} from '../../lib/hostApprovalSave'
+import { subscribeRootToast } from '../../lib/rootToast'
+import {
   approvalSettingsDriver,
+  clickSetToManual,
+  offSwitchResult,
+  perToolSection,
+  reads,
   renderApprovalsTab,
+  renderSecondApprovalsTab,
   resetApprovalTestState,
+  settle,
   tabLoadBanner,
   unanswered,
+  writes,
 } from '../../test/fixtures/approvalPageHarness'
 import { seedHost } from '../../test/fixtures/approvalSection'
 import { materializeHostResource } from '../../test/fixtures/contextResource'
-import { type FakeControlApi, createFakeControlApi } from '../../test/fixtures/fakeControlApi'
+import {
+  type FakeControlApi,
+  type FakeLogEntry,
+  type HostObject,
+  createFakeControlApi,
+} from '../../test/fixtures/fakeControlApi'
 
+const FOO = '/api/v1/admin/hosts/foo'
 const FOO_DETAIL = '/api/v1/admin/hosts/foo/detail'
 
 type Block = Record<string, unknown>
@@ -122,18 +179,70 @@ const DETAIL_500 = JSON.parse(
   )
 ) as { status: number; body: unknown }
 
-/** The fake as control-api runs since spec §6.8, holding foo with `approval` (none when undefined). */
-function tabFake(approval: Block | undefined): FakeControlApi {
+type WireAnswer = { status: number; body: unknown }
+
+/** control-api's recorded 403 of a Host PUT (control-api/test/routes.hostPut.fakeContract.test.ts). */
+const PUT_403 = JSON.parse(
+  readFileSync(
+    resolve(__dirname, '../../../control-api/test/fixtures/wire/host-put-403.wire.json'),
+    'utf8'
+  )
+) as WireAnswer
+
+/** The message the real client gives a request answered with `answer` (formatApiError). */
+function clientMessage(answer: WireAnswer): string {
+  const text = JSON.stringify(answer.body)
+  const response = new Response(text, {
+    status: answer.status,
+    statusText: STATUS_CODES[answer.status],
+  })
+  return formatApiError(response, text).message
+}
+
+type Wire = HostObject & { _source?: unknown }
+
+/** A recorded Host (test/fixtures/wire), named foo: a manifest applied it, or the Control UI edited it. */
+function fooFrom(name: string): HostObject {
+  const { _source, ...host } = JSON.parse(
+    readFileSync(resolve(__dirname, `../../test/fixtures/wire/${name}.wire.json`), 'utf8')
+  ) as Wire
+  void _source
+  return { ...host, metadata: { ...host.metadata, name: 'foo' } }
+}
+
+type FakeChoices = {
+  crd?: 'current' | 'v0.12.1'
+  ignoresStrictFieldValidation?: boolean
+  activeFixedModeChannels?: string[]
+  failedChannelLists?: string[]
+  /** Other spec keys of foo, beside `approval`. */
+  spec?: Record<string, unknown>
+  /** foo as a recorded Host, in place of the seed. */
+  foo?: HostObject
+  others?: Record<string, HostObject>
+}
+
+/**
+ * The fake as control-api runs since spec §6.8, holding foo with `approval`
+ * (none when undefined), on the current Host CRD unless `choices` say
+ * otherwise. `activeFixedModeChannels` and `failedChannelLists` are its
+ * capping warnings (spec B0).
+ */
+function tabFake(approval: Block | undefined, choices: FakeChoices = {}): FakeControlApi {
+  const spec = { ...choices.spec, ...(approval === undefined ? {} : { approval }) }
   return createFakeControlApi({
-    hosts: { foo: seedHost('foo', approval === undefined ? {} : { approval }) },
-    crd: 'current',
+    hosts: { ...choices.others, foo: choices.foo ?? seedHost('foo', spec) },
+    crd: choices.crd ?? 'current',
     versionRule: true,
+    ignoresStrictFieldValidation: choices.ignoresStrictFieldValidation,
+    activeFixedModeChannels: choices.activeFixedModeChannels,
+    failedChannelLists: choices.failedChannelLists,
   })
 }
 
 /** Renders the tab for foo over `approval` and waits for its first load. */
-async function showTab(approval: Block | undefined) {
-  const fake = tabFake(approval)
+async function showTab(approval: Block | undefined, choices: FakeChoices = {}) {
+  const fake = tabFake(approval, choices)
   const tab = renderApprovalsTab({ fake, host: 'foo' })
   await approvalSettingsDriver()
   return { fake, tab }
@@ -280,6 +389,111 @@ function resultText(label: string): string | undefined {
 /** The option row of a radio: its one line and, for the first three modes, its Details. */
 function optionOf(name: string): HTMLElement {
   return radio(name).closest('.cu-host-approvals-tab__card-option') as HTMLElement
+}
+
+// ── The dialog and the save ────────────────────────────────────────────────
+
+function cancelButton(): HTMLButtonElement {
+  return within(card()).getByRole('button', { name: CANCEL_LABEL }) as HTMLButtonElement
+}
+
+/** The read view's Edit, or null in the edit view. */
+function editButton(): HTMLElement | null {
+  return within(card()).queryByRole('button', { name: 'Edit' })
+}
+
+/** The card's confirmation dialog (it renders outside the card), or null. */
+function cardDialog(): HTMLElement | null {
+  return screen.queryByRole('alertdialog', { name: LOOSENING_DIALOG_TITLE })
+}
+
+function shownDialog(): HTMLElement {
+  const dialog = cardDialog()
+  if (!dialog) throw new Error('The card shows no confirmation dialog')
+  return dialog
+}
+
+/** Each row of the dialog's table: the chat type, its Now and After save lines, and "Added:". */
+function dialogRows(): Array<{
+  channel: string
+  now: string
+  after: string
+  added: string | null
+}> {
+  return Array.from(shownDialog().querySelectorAll('tbody tr')).map(row => {
+    const lines = row.querySelectorAll('.cu-host-approvals-tab__dialog-line')
+    return {
+      channel: row.querySelector('th')?.textContent ?? '',
+      now: lines[0]?.textContent ?? '',
+      after: lines[1]?.textContent ?? '',
+      added: row.querySelector('.cu-host-approvals-tab__dialog-added')?.textContent ?? null,
+    }
+  })
+}
+
+/** The notes under the dialog's table, in order. */
+function dialogNotes(): string[] {
+  return Array.from(shownDialog().querySelectorAll('.cu-host-approvals-tab__dialog-note')).map(
+    node => node.textContent ?? ''
+  )
+}
+
+async function clickSave(): Promise<void> {
+  await act(async () => {
+    fireEvent.click(saveButton())
+  })
+}
+
+async function confirmDialog(): Promise<void> {
+  const confirm = within(shownDialog()).getByRole('button', { name: LOOSENING_CONFIRM_LABEL })
+  await act(async () => {
+    fireEvent.click(confirm)
+  })
+}
+
+function backToEditing(): void {
+  fireEvent.click(within(shownDialog()).getByRole('button', { name: LOOSENING_CANCEL_LABEL }))
+}
+
+/** Save, then "Save these changes" when the dialog shows, then the read view and the loads it starts. */
+async function saveThrough(): Promise<void> {
+  await clickSave()
+  if (cardDialog()) await confirmDialog()
+  await waitFor(() => expect(editButton(), 'the read view').not.toBeNull())
+  await settle()
+}
+
+/** The card's error banner, or null. */
+function cardMessage(): HTMLElement | null {
+  return card().querySelector<HTMLElement>('.cu-host-approvals-tab__card-message')
+}
+
+/** The sentences of the notice under the card's title, in order; none while it shows none. */
+function noticeSentences(): string[] {
+  return Array.from(card().querySelectorAll('.cu-host-approvals-tab__card-notice p')).map(
+    node => node.textContent ?? ''
+  )
+}
+
+/** The `spec.approval` a logged PUT sent. */
+function sent(entry: FakeLogEntry): Block {
+  return (entry.body as { spec: { approval: Block } }).spec.approval
+}
+
+function storedApproval(fake: FakeControlApi): unknown {
+  return fake.stored('foo').spec.approval
+}
+
+/** The tab's loads of foo, in the fake's log. */
+function detailLoads(fake: FakeControlApi): FakeLogEntry[] {
+  return fake.log.filter(entry => entry.path === FOO_DETAIL)
+}
+
+/** The three messaging switches Allow all lifts, off: the ceiling alone then moves only Desktop. */
+const FIXED_CHANNELS_OFF = {
+  telegram: { allowModeChange: false },
+  slack: { allowModeChange: false },
+  teams: { allowModeChange: false },
 }
 
 describe('HostApprovalsTab — the Modes and channels card', () => {
@@ -759,7 +973,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
     })
 
     it('U22 (B19, D8) on an inheriting agent no policy is checked, the group says so, and Save waits for a choice', async () => {
-      const { tab } = await showTab(undefined)
+      const { fake, tab } = await showTab(undefined)
       openEdit()
 
       expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual([])
@@ -774,6 +988,10 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       )
       expect(shownDirty()).toBe(false)
       expect(saveButton()).toBeDisabled()
+      // A press on the disabled Save sends nothing and opens no dialog.
+      await clickSave()
+      expect(cardDialog()).toBeNull()
+      expect(writes(fake), 'no PUT while Save is disabled').toEqual([])
 
       fireEvent.click(radio('Everyone'))
       expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
@@ -782,6 +1000,12 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       expect(saveButton()).toBeEnabled()
       // The chosen policy now decides the lines.
       expect(resultText('Telegram')).toBe('Allow all for everyone')
+
+      // The PUT half: a first save always shows the dialog, then sends one PUT.
+      await saveThrough()
+      expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+        [true, { defaultPolicy: 'channel_users' }],
+      ])
       tab.unmount()
     })
 
@@ -854,7 +1078,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
     describe('U33 (B22, D14) the listed people', () => {
       it('U33 a spaced entry, an invisible character and a repeat each show their error and disable Save; blank lines are dropped', async () => {
-        const { tab } = await showTab(SKETCH_BLOCK)
+        const { fake, tab } = await showTab(SKETCH_BLOCK)
         openEdit()
 
         // Blank and whitespace-only lines are dropped: no message, and they list no one.
@@ -878,11 +1102,20 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(listedMessages('telegram')).toEqual({ errors: [], hints: [] })
         expect(listedArea('telegram')).not.toHaveAttribute('aria-invalid')
         expect(saveButton()).toBeEnabled()
+
+        // The PUT half: blank and whitespace-only lines are not sent.
+        typeListed('telegram', '\n123456789\n\n   \n555\n')
+        await saveThrough()
+        expect(writes(fake)).toHaveLength(1)
+        expect(sent(writes(fake)[0]).channels).toEqual({
+          ...(SKETCH_BLOCK.channels as Block),
+          telegram: { approvers: ['123456789', '555'] },
+        })
         tab.unmount()
       })
 
       it('U33 a list hidden by a change of policy keeps its draft, and its errors block Save only while it shows', async () => {
-        const { tab } = await showTab(SKETCH_BLOCK)
+        const { fake, tab } = await showTab(SKETCH_BLOCK)
         openEdit()
         typeListed('telegram', '12 34')
         expect(listedMessages('telegram').errors).toEqual([LISTED_ID_SPACES_ERROR])
@@ -897,15 +1130,24 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(listedArea('telegram')?.value).toBe('12 34')
         expect(listedMessages('telegram').errors).toEqual([LISTED_ID_SPACES_ERROR])
         expect(saveButton()).toBeDisabled()
+
+        // The PUT half: hidden again, the list is saved as it is.
+        fireEvent.click(radio('Everyone'))
+        await saveThrough()
+        expect(writes(fake)).toHaveLength(1)
+        const put = sent(writes(fake)[0])
+        expect(put.defaultPolicy).toBe('channel_users')
+        expect((put.channels as Record<string, Block>).telegram).toEqual({ approvers: ['12 34'] })
         tab.unmount()
       })
 
       it('U33 a stored ["123","123"] the admin did not change shows no error, and Save stays enabled for another change', async () => {
-        const { tab } = await showTab({
+        const approval = {
           modeCeiling: 'auto',
           defaultPolicy: 'designated_approvers',
           channels: { telegram: { approvers: ['123', '123'] } },
-        })
+        }
+        const { fake, tab } = await showTab(approval)
         openEdit()
         expect(listedArea('telegram')?.value).toBe('123\n123')
         expect(listedMessages('telegram')).toEqual({ errors: [], hints: [] })
@@ -914,12 +1156,24 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(shownDirty()).toBe(true)
         expect(saveButton()).toBeEnabled()
         expect(listedMessages('telegram')).toEqual({ errors: [], hints: [] })
+
+        // The PUT half: the unchanged list is sent as read.
+        await saveThrough()
+        expect(writes(fake).map(sent)).toEqual([
+          {
+            ...approval,
+            channels: {
+              telegram: { approvers: ['123', '123'] },
+              slack: { allowModeChange: false },
+            },
+          },
+        ])
         tab.unmount()
       })
     })
 
-    it('D10 (form half) after Unblock the row reads "Unblocked. Save to apply." and the card is dirty', async () => {
-      const { tab } = await showTab({
+    it('D10 after Unblock the row reads "Unblocked. Save to apply.", the card is dirty, and the PUT sends no enabled key', async () => {
+      const { fake, tab } = await showTab({
         modeCeiling: 'auto',
         defaultPolicy: 'designated_approvers',
         channels: { slack: { enabled: false, approvers: ['U0123ABCD'] } },
@@ -946,6 +1200,35 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       expect(resultText('Slack')).toBe('Auto for 1 listed person, Manual for everyone else')
       expect(shownDirty()).toBe(true)
       expect(saveButton()).toBeEnabled()
+
+      // The PUT half (S10): Unblock removes `enabled`; nothing writes true.
+      await saveThrough()
+      expect(writes(fake)).toHaveLength(1)
+      const slack = (sent(writes(fake)[0]).channels as Record<string, Block>).slack
+      expect(slack).toEqual({ approvers: ['U0123ABCD'] })
+      expect(Object.hasOwn(slack, 'enabled')).toBe(false)
+      tab.unmount()
+    })
+
+    it('D10 partner: a save without Unblock keeps a stored enabled: false', async () => {
+      const { fake, tab } = await showTab({
+        modeCeiling: 'auto',
+        defaultPolicy: 'designated_approvers',
+        channels: { slack: { enabled: false, approvers: ['U0123ABCD'] } },
+      })
+      openEdit()
+      fireEvent.click(channelSwitch('telegram'))
+      await saveThrough()
+
+      expect(writes(fake)).toHaveLength(1)
+      expect(sent(writes(fake)[0]).channels).toEqual({
+        slack: { enabled: false, approvers: ['U0123ABCD'] },
+        telegram: { allowModeChange: false },
+      })
+      expect(
+        (fake.stored('foo').spec.approval as { channels: Record<string, Block> }).channels.slack
+          .enabled
+      ).toBe(false)
       tab.unmount()
     })
 
@@ -1190,6 +1473,1136 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(within(card()).getByText(CHANGED_ELSEWHERE_TEXT)).toBeVisible()
         expect(channelSwitch('teams').checked, 'the clean card shows the latest').toBe(false)
         clean.unmount()
+      })
+    })
+  })
+
+  describe('the dialog and the save (§6.6, §6.9)', () => {
+    it("the dialog's and the save's strings are spec §6.6's and §6.9's", () => {
+      expect(CARD_LOOSENING_DESCRIPTION).toBe(
+        'This save lets these chats run at a higher mode. Check each line before you save.'
+      )
+      expect(CARD_FIRST_SAVE_DESCRIPTION).toBe(
+        'This save gives this agent its own approval settings, in place of the cluster default.'
+      )
+      expect([NOW_COLUMN_LABEL, AFTER_SAVE_COLUMN_LABEL]).toEqual(['Now', 'After save'])
+      expect(CLUSTER_DEFAULT_NOW_TEXT).toBe('Depends on the cluster default (not shown here)')
+      expect(addedPeopleText(['W0NEW', 'W0TWO'])).toBe('Added: W0NEW, W0TWO')
+      expect(earlierRaisesNote('Auto')).toBe(
+        'Chats that chose a higher mode earlier go back to it at once, up to Auto.'
+      )
+      expect(EMAIL_LISTED_RAISE_NOTE).toBe('Anyone who can send mail as a listed address counts.')
+      expect(EMAIL_EVERYONE_RAISE_NOTE).toBe(
+        'Anyone who can send mail as an address this agent accepts can raise their own chat.'
+      )
+      expect(CLUSTER_DEFAULT_REPLACED_NOTE).toBe(
+        'This replaces the cluster default for this agent. The cluster rules may have been stricter than the values shown. Per-tool overrides the cluster default set no longer apply, so a tool it set to Required may now run without a card.'
+      )
+      expect(MODES_SAVED_TOAST).toBe('Modes and channels saved.')
+      expect(CARD_CONFLICT_MESSAGE).toBe(
+        'These settings were changed elsewhere since you opened them. Nothing was saved. Press Cancel to see the latest; your draft stays here until you do.'
+      )
+      expect(LOWERED_TO_MANUAL_SENTENCE).toBe(
+        'Approvals that chats already gave apply again at Manual.'
+      )
+      expect(LEFT_ALLOW_ALL_SENTENCE).toBe(
+        'In Telegram, Slack and Teams, calls that Allow all refused now ask in the chat.'
+      )
+    })
+
+    describe('dialog gating (D4, S7)', () => {
+      it('a raising draft shows the dialog, and nothing is sent until "Save these changes"', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+
+        const dialog = shownDialog()
+        expect(dialog).toHaveAccessibleDescription(CARD_LOOSENING_DESCRIPTION)
+        expect(
+          within(dialog)
+            .getAllByRole('columnheader')
+            .map(node => node.textContent)
+        ).toEqual([CHANNEL_COLUMN_LABEL, NOW_COLUMN_LABEL, AFTER_SAVE_COLUMN_LABEL])
+        const base = { modeCeiling: 'auto' }
+        const after = { modeCeiling: 'allow_all' }
+        expect(dialogRows()).toEqual(
+          (['rpc', 'telegram', 'slack', 'teams'] as const).map((channel, index) => ({
+            channel: ['Desktop', 'Telegram', 'Slack', 'Teams'][index],
+            now: resultLineOf(base, channel).text,
+            after: resultLineOf(after, channel).text,
+            added: null,
+          }))
+        )
+        expect(dialogRows()[1]).toEqual({
+          channel: 'Telegram',
+          now: 'Auto for everyone',
+          after: 'Allow all for everyone',
+          added: null,
+        })
+        expect(dialogNotes()).toEqual([ALLOW_ALL_DESCRIPTION, earlierRaisesNote('Allow all')])
+        expect(writes(fake), 'no PUT while the dialog asks').toEqual([])
+
+        await confirmDialog()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(cardDialog()).toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { modeCeiling: 'allow_all' }],
+        ])
+        tab.unmount()
+      })
+
+      it('"Back to editing" keeps the draft and sends nothing', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+        expect(cardDialog()).not.toBeNull()
+
+        backToEditing()
+        await settle()
+        expect(cardDialog()).toBeNull()
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Allow all'])
+        expect(shownDirty()).toBe(true)
+        expect(writes(fake)).toEqual([])
+        expect(reads(fake), 'no save started').toEqual([])
+        tab.unmount()
+      })
+
+      it('partner: a draft that raises nothing saves with no dialog', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        await clickSave()
+
+        expect(cardDialog()).toBeNull()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }],
+        ])
+        tab.unmount()
+      })
+    })
+
+    it('U30 (D4f) a first save with "Nobody (Desktop only)" and Manual shows the dialog with no table, and writes only once confirmed', async () => {
+      const { fake, tab } = await showTab(undefined)
+      openEdit()
+      fireEvent.click(radio('Manual'))
+      fireEvent.click(radio('Nobody (Desktop only)'))
+      await clickSave()
+
+      const dialog = shownDialog()
+      expect(dialog).toHaveAccessibleDescription(CARD_FIRST_SAVE_DESCRIPTION)
+      expect(within(dialog).queryByRole('table'), 'no row qualifies').toBeNull()
+      expect(dialogNotes()).toEqual([CLUSTER_DEFAULT_REPLACED_NOTE])
+      expect(writes(fake)).toEqual([])
+
+      await confirmDialog()
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+        [true, { defaultPolicy: 'cli_only', modeCeiling: 'manual' }],
+      ])
+      tab.unmount()
+    })
+
+    it('U31 (D4f) a first save with "Everyone" lists Telegram, Slack and Teams over the cluster default, with its note', async () => {
+      const { fake, tab } = await showTab(undefined)
+      openEdit()
+      expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual([FIXED_CHANNELS_ONLY_LABEL])
+      fireEvent.click(radio('Everyone'))
+      await clickSave()
+
+      expect(shownDialog()).toHaveAccessibleDescription(CARD_LOOSENING_DESCRIPTION)
+      expect(dialogRows()).toEqual(
+        ['Telegram', 'Slack', 'Teams'].map(channel => ({
+          channel,
+          now: CLUSTER_DEFAULT_NOW_TEXT,
+          after: 'Allow all for everyone',
+          added: null,
+        }))
+      )
+      expect(dialogNotes()).toEqual([ALLOW_ALL_DESCRIPTION, CLUSTER_DEFAULT_REPLACED_NOTE])
+      expect(writes(fake)).toEqual([])
+
+      await confirmDialog()
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      expect(writes(fake).map(sent)).toEqual([{ defaultPolicy: 'channel_users' }])
+      tab.unmount()
+    })
+
+    it('U34 (B23) a swap of one listed person for another shows the row with equal lines and "Added:"', async () => {
+      const { fake, tab } = await showTab({
+        modeCeiling: 'auto',
+        defaultPolicy: 'designated_approvers',
+        channels: { slack: { approvers: ['U0OLD'] } },
+      })
+      openEdit()
+      typeListed('slack', 'W0NEW')
+      await clickSave()
+
+      const line = 'Auto for 1 listed person, Manual for everyone else'
+      expect(dialogRows()).toEqual([
+        { channel: 'Slack', now: line, after: line, added: addedPeopleText(['W0NEW']) },
+      ])
+      expect(dialogNotes()).toEqual([AUTO_DESCRIPTION])
+      await confirmDialog()
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      expect((sent(writes(fake)[0]).channels as Record<string, Block>).slack).toEqual({
+        approvers: ['W0NEW'],
+      })
+      tab.unmount()
+    })
+
+    describe("the dialog's notes (§6.6)", () => {
+      it('email reaching Auto under "Only listed people": Auto\'s description, the earlier-raise line and the listed-address note', async () => {
+        const { tab } = await showTab({
+          modeCeiling: 'auto',
+          defaultPolicy: 'designated_approvers',
+          channels: { email: { approvers: ['ana@example.com'] } },
+        })
+        openEdit()
+        fireEvent.click(channelSwitch('email'))
+        await clickSave()
+
+        expect(dialogRows().map(row => row.channel)).toEqual(['Email'])
+        expect(dialogNotes()).toEqual([
+          AUTO_DESCRIPTION,
+          earlierRaisesNote('Auto'),
+          EMAIL_LISTED_RAISE_NOTE,
+        ])
+        tab.unmount()
+      })
+
+      it('under "Everyone" the email note is the accepted-address sentence', async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(channelSwitch('email'))
+        await clickSave()
+
+        expect(dialogRows().map(row => row.channel)).toEqual(['Email'])
+        expect(dialogNotes()).toEqual([
+          AUTO_DESCRIPTION,
+          earlierRaisesNote('Auto'),
+          EMAIL_EVERYONE_RAISE_NOTE,
+        ])
+        tab.unmount()
+      })
+
+      it('a Desktop-only rise shows the earlier-raise line and no email note', async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto', channels: FIXED_CHANNELS_OFF })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+
+        expect(dialogRows().map(row => row.channel)).toEqual(['Desktop'])
+        expect(dialogNotes()).toEqual([ALLOW_ALL_DESCRIPTION, earlierRaisesNote('Allow all')])
+        tab.unmount()
+      })
+
+      it('partner: a Telegram-only rise shows neither line', async () => {
+        const { tab } = await showTab({
+          modeCeiling: 'auto',
+          channels: { telegram: { allowModeChange: false } },
+        })
+        openEdit()
+        fireEvent.click(channelSwitch('telegram'))
+        await clickSave()
+
+        expect(dialogRows().map(row => row.channel)).toEqual(['Telegram'])
+        expect(dialogNotes()).toEqual([AUTO_DESCRIPTION])
+        tab.unmount()
+      })
+    })
+
+    it('U17 (B14) while saving every control is disabled; two Save presses or two confirms in one tick send one PUT', async () => {
+      const { fake, tab } = await showTab(SKETCH_BLOCK)
+      openEdit()
+      fireEvent.click(channelSwitch('slack'))
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const save = saveButton()
+      await act(async () => {
+        save.click()
+        save.click()
+      })
+      await act(async () => {
+        await put.arrived
+      })
+
+      expect(saveButton()).toBeDisabled()
+      expect(cancelButton()).toBeDisabled()
+      const controls = [
+        ...within(card()).getAllByRole('radio'),
+        ...within(card()).getAllByRole('checkbox'),
+        ...within(card()).getAllByRole('textbox'),
+      ]
+      expect(controls.length).toBeGreaterThan(10)
+      for (const control of controls) expect(control).toBeDisabled()
+      await act(async () => {
+        put.deliverNow()
+      })
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      await settle()
+      expect(writes(fake), 'two presses, one PUT').toHaveLength(1)
+
+      // Through the dialog: two presses of its confirm in one tick.
+      openEdit()
+      fireEvent.click(radio('Allow all'))
+      await clickSave()
+      const confirm = within(shownDialog()).getByRole('button', { name: LOOSENING_CONFIRM_LABEL })
+      await act(async () => {
+        confirm.click()
+        confirm.click()
+      })
+      await waitFor(() => expect(editButton()).not.toBeNull())
+      await settle()
+      expect(
+        writes(fake).map(entry => entry.applied),
+        'two confirms, one PUT'
+      ).toEqual([true, true])
+      tab.unmount()
+    })
+
+    it("conflict then Cancel: the read view shows the other writer's value with no reload", async () => {
+      const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+      openEdit()
+      fireEvent.click(channelSwitch('telegram'))
+      fake.writeExternal('foo', spec => {
+        spec.approval = { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }
+      })
+      // The positive partner: a load brings the other writer's value before Save.
+      await act(async () => {
+        notifyHostChanged('foo')
+      })
+      await waitFor(() => expect(saveButton()).toBeEnabled())
+      expect(detailLoads(fake), 'the first load and the notice load').toHaveLength(2)
+      expect(channelSwitch('slack').checked, 'a load never moves a dirty draft').toBe(true)
+
+      await clickSave()
+      await waitFor(() => expect(cardMessage(), 'the conflict stop').not.toBeNull())
+      expect(cardMessage()?.textContent).toBe(CARD_CONFLICT_MESSAGE)
+      await settle()
+      expect(writes(fake)).toEqual([])
+      expect(reads(fake), "the save's fresh read").toHaveLength(1)
+      const loadsAtCancel = detailLoads(fake).length
+
+      fireEvent.click(cancelButton())
+      expect(resultText('Slack')).toBe(RESULT_SWITCH_OFF)
+      expect(resultText('Telegram')).toBe('Auto for everyone')
+      expect(cardMessage(), 'Cancel ends the stop').toBeNull()
+      expect(detailLoads(fake), 'no load between Cancel and the read view').toHaveLength(
+        loadsAtCancel
+      )
+      tab.unmount()
+    })
+
+    describe('the notice under the title (§6.9 step 10)', () => {
+      it('lowering notes: Auto to Manual says approvals apply again at Manual', async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Manual'))
+        await saveThrough()
+        expect(noticeSentences()).toEqual([LOWERED_TO_MANUAL_SENTENCE])
+        tab.unmount()
+      })
+
+      it('lowering notes: no stored ceiling to Auto says Allow all calls now ask in the chat', async () => {
+        const { tab } = await showTab({ defaultPolicy: 'channel_users' })
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        await clickSave()
+        // Desktop rises from Manual to Auto, so the dialog asks first.
+        expect(dialogRows().map(row => row.channel)).toEqual(['Desktop'])
+        await confirmDialog()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        await settle()
+        expect(noticeSentences()).toEqual([LEFT_ALLOW_ALL_SENTENCE])
+        tab.unmount()
+      })
+
+      it('lowering notes partner: a raise shows neither', async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await saveThrough()
+        const notice = card().querySelector('.cu-host-approvals-tab__card-notice [role="status"]')
+        expect(notice, 'the notice region is mounted').not.toBeNull()
+        expect(notice).toBeEmptyDOMElement()
+        tab.unmount()
+      })
+
+      describe('U18 (B15, D11) each approval warning code alone shows its sentence, through the loads, until the next Edit', () => {
+        it.each([
+          {
+            code: 'approval_ceiling_lowered',
+            approval: { modeCeiling: 'allow_all', channels: FIXED_CHANNELS_OFF },
+            change: () => fireEvent.click(radio('Auto')),
+            choices: { activeFixedModeChannels: ['foo'] },
+            sentence: () => APPROVAL_LOWERED_SENTENCE,
+          },
+          {
+            code: 'approval_policy_restricted',
+            approval: { modeCeiling: 'auto', channels: FIXED_CHANNELS_OFF },
+            change: () => fireEvent.click(radio('Nobody (Desktop only)')),
+            choices: { activeFixedModeChannels: ['foo'] },
+            sentence: () => APPROVAL_LOWERED_SENTENCE,
+          },
+          {
+            // Slack already runs at Manual under "Nobody", so the switch
+            // lowers no outcome: the warning's sentence is the notice's only.
+            code: 'approval_channel_capped',
+            approval: { modeCeiling: 'auto', defaultPolicy: 'cli_only' },
+            change: () => fireEvent.click(channelSwitch('slack')),
+            choices: { activeFixedModeChannels: ['foo'] },
+            sentence: () => APPROVAL_LOWERED_SENTENCE,
+          },
+          {
+            code: 'approval_channels_unchecked',
+            approval: { modeCeiling: 'allow_all', channels: FIXED_CHANNELS_OFF },
+            change: () => fireEvent.click(radio('Auto')),
+            choices: { failedChannelLists: ['foo'] },
+            sentence: () => APPROVAL_UNCHECKED_SENTENCE,
+          },
+        ])('$code', async ({ code, approval, change, choices, sentence }) => {
+          const { fake, tab } = await showTab(approval, choices)
+          openEdit()
+          change()
+          await saveThrough()
+
+          const answer = writes(fake)[0].response?.body as { warnings?: Array<{ code: string }> }
+          expect(answer.warnings?.map(warning => warning.code)).toEqual([code])
+          expect(noticeSentences()).toEqual([sentence()])
+          // The save's own refresh ran; a further Host-changed load keeps it.
+          const loads = detailLoads(fake).length
+          expect(loads, 'the first load and the save’s refresh').toBe(2)
+          await act(async () => {
+            notifyHostChanged('foo')
+          })
+          await settle()
+          expect(detailLoads(fake)).toHaveLength(loads + 1)
+          expect(noticeSentences()).toEqual([sentence()])
+
+          openEdit()
+          expect(noticeSentences(), 'the next Edit clears it').toEqual([])
+          tab.unmount()
+        })
+
+        it('partner: a save whose answer carries no warning shows no notice', async () => {
+          const { fake, tab } = await showTab(
+            { modeCeiling: 'auto' },
+            { activeFixedModeChannels: ['foo'] }
+          )
+          openEdit()
+          fireEvent.click(radio('Allow all'))
+          await saveThrough()
+          expect(writes(fake).map(entry => entry.response?.status)).toEqual([200])
+          expect(
+            (writes(fake)[0].response?.body as { warnings?: unknown }).warnings
+          ).toBeUndefined()
+          expect(noticeSentences()).toEqual([])
+          tab.unmount()
+        })
+      })
+
+      it.each([
+        [
+          'host-kubectl-applied',
+          [
+            APPROVAL_LOWERED_SENTENCE,
+            LEFT_ALLOW_ALL_SENTENCE,
+            manifestBannerText('Highest mode: Allow all; Policy: Everyone'),
+          ],
+        ],
+        ['host-control-ui-edited', [APPROVAL_LOWERED_SENTENCE, LEFT_ALLOW_ALL_SENTENCE]],
+      ])(
+        'manifest notice: on %s a save with a warning shows the sentences, and the manifest warning only where a manifest sets them',
+        async (fixture, expected) => {
+          const { tab } = await showTab(undefined, {
+            foo: fooFrom(fixture),
+            activeFixedModeChannels: ['foo'],
+          })
+          openEdit()
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Allow all'])
+          fireEvent.click(radio('Auto'))
+          await saveThrough()
+          expect(noticeSentences()).toEqual(expected)
+          tab.unmount()
+        }
+      )
+
+      it('manifest notice partner: a save with no sentence of its own adds no manifest warning', async () => {
+        const { fake, tab } = await showTab(undefined, {
+          foo: fooFrom('host-kubectl-applied'),
+          activeFixedModeChannels: ['foo'],
+        })
+        openEdit()
+        // Email on: a rise, with no warning and no lowering.
+        fireEvent.click(channelSwitch('email'))
+        await saveThrough()
+        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+        expect(noticeSentences()).toEqual([])
+        tab.unmount()
+      })
+    })
+
+    describe('each stop shows its message with focus on the banner, draft kept', () => {
+      /** Edit, change, Save (and confirm when asked); then the card's banner. */
+      async function stopWith(change: () => void): Promise<HTMLElement> {
+        openEdit()
+        change()
+        await clickSave()
+        if (cardDialog()) await confirmDialog()
+        await waitFor(() => expect(cardMessage()).not.toBeNull())
+        await settle()
+        return cardMessage() as HTMLElement
+      }
+
+      function expectEditKept(): void {
+        expect(editButton(), 'still in Edit').toBeNull()
+        expect(shownDirty(), 'the draft is kept').toBe(true)
+      }
+
+      it('conflict', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        const banner = await stopWith(() => {
+          fireEvent.click(channelSwitch('telegram'))
+          fake.writeExternal('foo', spec => {
+            spec.approval = { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }
+          })
+        })
+        expect(banner.textContent).toBe(CARD_CONFLICT_MESSAGE)
+        expect(banner).toHaveFocus()
+        expect(channelSwitch('telegram').checked).toBe(false)
+        expectEditKept()
+        expect(writes(fake)).toEqual([])
+        tab.unmount()
+      })
+
+      it('created_elsewhere', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        const banner = await stopWith(() => {
+          fireEvent.click(channelSwitch('telegram'))
+          fake.writeExternal('foo', spec => {
+            delete spec.approval
+          })
+        })
+        expect(banner.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        expect(writes(fake)).toEqual([])
+        tab.unmount()
+      })
+
+      it('switch_ran: "Set to Manual now" running at Save stops a raise, claiming no outcome of the run', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        // The switch's read is the next GET of foo; the card's own read follows it.
+        const switchRead = fake.hold({ method: 'GET', path: FOO })
+        await clickSetToManual()
+        await act(async () => {
+          await switchRead.arrived
+        })
+        const banner = await stopWith(() => fireEvent.click(radio('Allow all')))
+
+        expect(banner.textContent).toBe(SWITCH_RAN_MESSAGE)
+        expect(banner).toHaveFocus()
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Allow all'])
+        expectEditKept()
+        expect(writes(fake), 'no card PUT').toEqual([])
+        expect(reads(fake), "the switch's read and the card's").toHaveLength(2)
+        // The run then fails; the card still claims nothing of it.
+        await act(async () => {
+          switchRead.respondWith(PUT_403.status, PUT_403.body)
+        })
+        await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+        expect(cardMessage()?.textContent).toBe(SWITCH_RAN_MESSAGE)
+        tab.unmount()
+      })
+
+      it('not_stored, with what is stored now', async () => {
+        const { fake, tab } = await showTab(
+          { defaultPolicy: 'cli_only' },
+          { crd: 'v0.12.1', ignoresStrictFieldValidation: true }
+        )
+        const banner = await stopWith(() => fireEvent.click(channelSwitch('teams')))
+        expect(Array.from(banner.querySelectorAll('p')).map(node => node.textContent)).toEqual([
+          notStoredMessage(['channels.teams.allowModeChange']),
+          storedNowText(['channels.teams.allowModeChange'], {
+            'channels.teams.allowModeChange': true,
+          }),
+        ])
+        expect(storedNowText(['modeCeiling'], { modeCeiling: null })).toBe(
+          'Stored now: modeCeiling: not set'
+        )
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+        tab.unmount()
+      })
+
+      it('unsupported: the older-CRD message', async () => {
+        const { fake, tab } = await showTab({ defaultPolicy: 'cli_only' }, { crd: 'v0.12.1' })
+        const banner = await stopWith(() => {
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(radio('Everyone'))
+        })
+        expect(banner.textContent).toBe(fieldsUnsupportedMessage(['spec.approval.modeCeiling']))
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        expect(writes(fake).map(entry => [entry.applied, entry.response?.status])).toEqual([
+          [false, 422],
+        ])
+        tab.unmount()
+      })
+
+      it('refused: each field with its message', async () => {
+        const { fake, tab } = await showTab(
+          { modeCeiling: 'auto' },
+          { spec: { model: { name: 'claude-sonnet-4-6' } } }
+        )
+        const banner = await stopWith(() => fireEvent.click(radio('Manual')))
+        const errors = (
+          writes(fake)[0].response?.body as {
+            errors: Array<{ field: string; message: string }>
+          }
+        ).errors
+        expect(errors.map(error => error.field)).toEqual(['spec.model.provider'])
+        expect(banner.querySelector('p')?.textContent).toBe(SAVE_REFUSED_TEXT)
+        expect(Array.from(banner.querySelectorAll('li')).map(node => node.textContent)).toEqual(
+          errors.map(({ field, message }) => `${field}: ${message}`)
+        )
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        tab.unmount()
+      })
+
+      it('error, with Retry, which saves the draft again', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        void put.arrived.then(() => put.respondWith(PUT_403.status, PUT_403.body))
+        const banner = await stopWith(() => fireEvent.click(radio('Manual')))
+
+        expect(banner.querySelector('p')?.textContent).toBe(clientMessage(PUT_403))
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        const retry = within(banner).getByRole('button', { name: RETRY_LABEL })
+        await waitFor(() => expect(retry).toBeEnabled())
+        await act(async () => {
+          fireEvent.click(retry)
+        })
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => entry.response?.status)).toEqual([403, 200])
+        expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual' })
+        tab.unmount()
+      })
+
+      it('maybe: the save may not have applied', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        void put.arrived.then(() => put.respondWith(DETAIL_500.status, DETAIL_500.body))
+        const banner = await stopWith(() => fireEvent.click(radio('Manual')))
+
+        expect(banner.textContent).toBe('The save may not have applied. Reload to check.')
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        expect(reads(fake), 'the fresh read and the re-read').toHaveLength(2)
+        tab.unmount()
+      })
+
+      it('gave_up: the agent kept changing', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        for (const nth of [1, 2, 3]) {
+          const put = fake.hold({ method: 'PUT', path: FOO, nth })
+          void put.arrived.then(() => {
+            fake.bumpVersion('foo', 'status')
+            put.deliverNow()
+          })
+        }
+        const banner = await stopWith(() => fireEvent.click(radio('Manual')))
+
+        expect(banner.textContent).toBe('The agent kept changing while saving. Try again.')
+        expect(banner).toHaveFocus()
+        expectEditKept()
+        expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 409, 409])
+        tab.unmount()
+      })
+
+      it('generation_moved shows no banner and asks again at once, with the raise guard line above the table', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+        expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+        // A spec change outside the card's settings, which no load brought.
+        fake.writeExternal('foo', spec => {
+          spec.contextRef = 'ctx-b'
+        })
+        await confirmDialog()
+        await waitFor(() => expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible())
+
+        expect(cardMessage(), 'no banner').toBeNull()
+        expect(writes(fake), 'nothing written').toEqual([])
+        const guard = within(shownDialog()).getByText(RAISE_GUARD_LINE)
+        const table = within(shownDialog()).getByRole('table')
+        expect(guard.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(dialogRows().map(row => row.channel)).toEqual([
+          'Desktop',
+          'Telegram',
+          'Slack',
+          'Teams',
+        ])
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Allow all'])
+
+        // Confirming starts a new save, at the read's generation.
+        await confirmDialog()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+        expect((storedApproval(fake) as Block).modeCeiling).toBe('allow_all')
+        tab.unmount()
+      })
+
+      it('after a raise-guard stop, "Back to editing" keeps the draft and gives Save the focus; the next Save lands at the new base generation', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+        fake.writeExternal('foo', spec => {
+          spec.contextRef = 'ctx-b'
+        })
+        await confirmDialog()
+        await waitFor(() => expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible())
+
+        // The guard reopened the dialog after a save the admin confirmed, so
+        // no opener holds the focus to hand back: the card gives it to Save.
+        backToEditing()
+        await settle()
+        expect(cardDialog()).toBeNull()
+        expect(saveButton()).toHaveFocus()
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Allow all'])
+        expect(writes(fake)).toEqual([])
+
+        // The stop moved the card's base generation (applyGuardStop): this
+        // Save asks once, with no guard line, and lands.
+        await clickSave()
+        expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+        await confirmDialog()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+        expect(reads(fake), 'the stopped read and the landing one').toHaveLength(2)
+        tab.unmount()
+      })
+    })
+
+    describe('B10 a save no card on screen can show goes to the root toast, naming the agent', () => {
+      /** Root toasts emitted while `run` runs, with their options. */
+      async function rootToastsDuring(run: () => Promise<void>): Promise<unknown[][]> {
+        const emitted: unknown[][] = []
+        const unsubscribe = subscribeRootToast((message, options) => {
+          emitted.push([message, options])
+        })
+        try {
+          await run()
+        } finally {
+          unsubscribe()
+        }
+        return emitted
+      }
+
+      it('U14 a card save that settles after the tab was left: root toast, nothing in the tab, the notice fired', async () => {
+        // A change that moves no outcome: no dialog, no warning and no lowering.
+        const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+        const notices = vi.fn()
+        subscribeHostChanged('foo', notices)
+
+        const emitted = await rootToastsDuring(async () => {
+          tab.leave()
+          await act(async () => {
+            put.deliverNow()
+          })
+          await waitFor(() => expect(writes(fake)[0].delivered).toBe(true))
+          await settle()
+        })
+
+        const saved = 'Modes and channels saved for agent foo.'
+        expect(emitted).toEqual([[saved, { tone: 'success' }]])
+        expect(tab.toasts(), 'no toast of the tab').toEqual([saved])
+        expect(tab.toasts()).not.toContain(MODES_SAVED_TOAST)
+        expect(notices, 'the Host-changed notice').toHaveBeenCalledTimes(1)
+        expect(storedApproval(fake)).toEqual({
+          modeCeiling: 'manual',
+          channels: { slack: { allowModeChange: false } },
+        })
+        tab.unmount()
+      })
+
+      it('U14 (L6) a capping save that settles after the tab was left carries its warning and lowering sentences', async () => {
+        const { fake, tab } = await showTab(
+          { modeCeiling: 'auto' },
+          { activeFixedModeChannels: ['foo'] }
+        )
+        openEdit()
+        fireEvent.click(radio('Manual'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+
+        const emitted = await rootToastsDuring(async () => {
+          tab.leave()
+          await act(async () => {
+            put.deliverNow()
+          })
+          await waitFor(() => expect(writes(fake)[0].delivered).toBe(true))
+          await settle()
+        })
+
+        const message = `Modes and channels saved for agent foo. ${APPROVAL_LOWERED_SENTENCE} ${LOWERED_TO_MANUAL_SENTENCE}`
+        expect(emitted).toEqual([[message, { tone: 'warning', durationMs: 8000 }]])
+        expect(tab.toasts('warning')).toEqual([message])
+        tab.unmount()
+      })
+
+      it('generation_moved after the tab was left goes to the root toast as the raise guard toast', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+        fake.writeExternal('foo', spec => {
+          spec.contextRef = 'ctx-b'
+        })
+        const read = fake.hold({ method: 'GET', path: FOO })
+        await confirmDialog()
+        await act(async () => {
+          await read.arrived
+        })
+
+        const emitted = await rootToastsDuring(async () => {
+          tab.leave()
+          await act(async () => {
+            read.deliverNow()
+          })
+          await settle()
+        })
+
+        expect(emitted.map(([message]) => message)).toEqual([
+          `Modes and channels for agent foo: ${RAISE_GUARD_TOAST}`,
+        ])
+        expect(writes(fake)).toEqual([])
+        tab.unmount()
+      })
+
+      it('a save whose card the tab dropped meanwhile (another agent and back) goes to the root toast', async () => {
+        const { fake, tab } = await showTab(
+          { modeCeiling: 'manual' },
+          { others: { bar: seedHost('bar') } }
+        )
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+        tab.rerenderKept('bar')
+        await settle()
+        tab.rerenderKept('foo')
+        await waitFor(() => expect(editButton()).not.toBeNull())
+
+        const emitted = await rootToastsDuring(async () => {
+          await act(async () => {
+            put.deliverNow()
+          })
+          await waitFor(() => expect(writes(fake)[0].delivered).toBe(true))
+          await settle()
+        })
+
+        const saved = 'Modes and channels saved for agent foo.'
+        expect(emitted.map(([message]) => message)).toEqual([saved])
+        expect(tab.toasts()).toEqual([saved])
+        tab.unmount()
+      })
+
+      it('cardContinuationToast words each outcome kind, naming the agent', () => {
+        const host = 'foo'
+        const cases: Array<[SettingsSaveOutcome, readonly string[], string, string]> = [
+          [
+            { kind: 'saved', stored: {} as HostResource, via: 'response', warnings: [] },
+            [],
+            'Modes and channels saved for agent foo.',
+            'success',
+          ],
+          [
+            { kind: 'saved', stored: {} as HostResource, via: 'response', warnings: [] },
+            [APPROVAL_LOWERED_SENTENCE],
+            `Modes and channels saved for agent foo. ${APPROVAL_LOWERED_SENTENCE}`,
+            'warning',
+          ],
+          [
+            { kind: 'generation_moved', generation: 7 },
+            [],
+            `Modes and channels for agent foo: ${RAISE_GUARD_TOAST}`,
+            'error',
+          ],
+          [
+            { kind: 'reconfirm', lines: [] },
+            [],
+            `Modes and channels for agent foo: ${RECONFIRM_NOT_SENT_MESSAGE}`,
+            'error',
+          ],
+          [
+            { kind: 'maybe', message: 'The save may not have applied. Reload to check.' },
+            [],
+            'Modes and channels for agent foo: The save may not have applied. Reload to check.',
+            'warning',
+          ],
+          [
+            { kind: 'not_stored', fields: ['modeCeiling'], live: { modeCeiling: null } },
+            [],
+            `Modes and channels for agent foo: ${notStoredMessage(['modeCeiling'])} Stored now: modeCeiling: not set`,
+            'error',
+          ],
+          [
+            { kind: 'conflict' },
+            [],
+            `Modes and channels for agent foo were not saved. ${TOOLS_CHANGED_MESSAGE}`,
+            'error',
+          ],
+          [
+            { kind: 'created_elsewhere' },
+            [],
+            `Modes and channels for agent foo were not saved. ${APPROVAL_CREATED_ELSEWHERE_MESSAGE}`,
+            'error',
+          ],
+          [
+            { kind: 'switch_ran' },
+            [],
+            `Modes and channels for agent foo were not saved. ${SWITCH_RAN_CONTINUATION_TEXT}`,
+            'error',
+          ],
+          [
+            { kind: 'unsupported', fields: ['spec.approval.modeCeiling'] },
+            [],
+            `Modes and channels for agent foo were not saved. ${fieldsUnsupportedMessage(['spec.approval.modeCeiling'])}`,
+            'error',
+          ],
+          [
+            { kind: 'refused', errors: [{ field: 'spec.model.provider', message: 'is required' }] },
+            [],
+            'Modes and channels for agent foo were not saved. The save was refused: spec.model.provider: is required',
+            'error',
+          ],
+          [
+            { kind: 'error', message: 'Request timed out' },
+            [],
+            'Modes and channels for agent foo were not saved. Request timed out',
+            'error',
+          ],
+          [
+            { kind: 'gave_up', message: 'The agent kept changing while saving. Try again.' },
+            [],
+            'Modes and channels for agent foo were not saved. The agent kept changing while saving. Try again.',
+            'error',
+          ],
+        ]
+        for (const [outcome, notice, message, tone] of cases) {
+          const toast = cardContinuationToast(host, outcome, notice)
+          expect(toast.message, outcome.kind).toBe(message)
+          expect(toast.options.tone, outcome.kind).toBe(tone)
+        }
+        expect(SWITCH_RAN_CONTINUATION_TEXT).toBe(
+          '"Set to Manual now" was pressed while this save ran.'
+        )
+      })
+    })
+
+    it('U6 (B3) a per-tool save in a second instance lands while this card save is held: both land with the fresh values', async () => {
+      const fake = tabFake({ modeCeiling: 'auto', tools: { json_transform: true } })
+      const first = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const second = renderSecondApprovalsTab(fake, 'foo')
+      const secondSection = await waitFor(() => {
+        const node = second.container.querySelector<HTMLElement>('.cu-host-approval-section')
+        expect(node).not.toBeNull()
+        return node as HTMLElement
+      })
+      await settle()
+      const firstCard = within(first.container).getByRole('region', { name: MODES_CARD_TITLE })
+
+      // This instance's card: Slack off, a change that raises nothing.
+      fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+      fireEvent.click(
+        within(firstCard).getByRole('checkbox', { name: `Slack ${MAY_RUN_ABOVE_MANUAL_LABEL}` })
+      )
+      const cardPut = fake.hold({ method: 'PUT', path: FOO })
+      await act(async () => {
+        fireEvent.click(within(firstCard).getByRole('button', { name: SAVE_LABEL }))
+      })
+      await act(async () => {
+        await cardPut.arrived
+      })
+
+      // The second instance's per-tool save writes `tools` meanwhile.
+      fireEvent.click(within(secondSection).getByRole('button', { name: 'Edit' }))
+      fireEvent.change(within(secondSection).getByLabelText('http_request'), {
+        target: { value: 'required' },
+      })
+      await act(async () => {
+        fireEvent.click(within(secondSection).getByRole('button', { name: 'Save' }))
+      })
+      await waitFor(() => expect(writes(fake)[1]?.delivered).toBe(true))
+      expect(writes(fake)[1].applied, 'the per-tool PUT landed first').toBe(true)
+
+      await act(async () => {
+        cardPut.deliverNow()
+      })
+      await waitFor(() =>
+        expect(within(firstCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+      )
+      await settle()
+
+      const [held, perTool, retried] = writes(fake)
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 200, 200])
+      expect(held.applied).toBe(false)
+      const freshTools = { json_transform: true, http_request: true }
+      expect(sent(perTool), 'the per-tool PUT: the settings of its fresh read').toEqual({
+        modeCeiling: 'auto',
+        tools: freshTools,
+      })
+      expect(sent(retried), "the card's PUT: the fresh tools").toEqual({
+        modeCeiling: 'auto',
+        tools: freshTools,
+        channels: { slack: { allowModeChange: false } },
+      })
+      expect(storedApproval(fake)).toEqual(sent(retried))
+      first.unmount()
+      second.unmount()
+    })
+
+    describe('success and the focus (Ruling 32)', () => {
+      it('success shows the toast and the read view of the saved answer, with the focus on Edit', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        act(() => saveButton().focus())
+        // The refresh the save starts is held: the read view comes from the
+        // answer the tab seeds, not from a load.
+        const refresh = fake.hold({ method: 'GET', path: FOO_DETAIL })
+        await clickSave()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        await act(async () => {
+          await refresh.arrived
+        })
+
+        expect(tab.toasts('success')).toEqual([MODES_SAVED_TOAST])
+        expect(resultText('Slack')).toBe(RESULT_SWITCH_OFF)
+        expect(editButton()).toHaveFocus()
+        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+        expect(detailLoads(fake).map(entry => entry.delivered)).toEqual([true, false])
+        await act(async () => {
+          refresh.deliverNow()
+        })
+        await settle()
+        expect(resultText('Slack')).toBe(RESULT_SWITCH_OFF)
+        tab.unmount()
+      })
+
+      it('partner: a success leaves the focus where the admin put it while the save ran', async () => {
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        act(() => saveButton().focus())
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+        // Meanwhile the admin moves on to the per-tool section.
+        const elsewhere = within(perToolSection() as HTMLElement).getByRole('button', {
+          name: 'Edit',
+        })
+        act(() => elsewhere.focus())
+        await act(async () => {
+          put.deliverNow()
+        })
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        await settle()
+
+        expect(tab.toasts('success')).toEqual([MODES_SAVED_TOAST])
+        expect(elsewhere).toHaveFocus()
+        tab.unmount()
+      })
+
+      it('after Cancel the focus is on Edit', async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        const cancel = cancelButton()
+        act(() => cancel.focus())
+        fireEvent.click(cancel)
+        expect(editButton()).toHaveFocus()
+        tab.unmount()
+      })
+
+      it('"Back to editing" returns the focus to Save', async () => {
+        const { tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        act(() => saveButton().focus())
+        await clickSave()
+        expect(shownDialog()).toContainElement(document.activeElement as HTMLElement)
+        backToEditing()
+        await settle()
+        expect(saveButton()).toHaveFocus()
+        tab.unmount()
+      })
+
+      it('a save closes only its own edit session (rendered as the tab renders it)', async () => {
+        const fake = tabFake({ modeCeiling: 'manual' }, { others: { bar: seedHost('bar') } })
+        vi.stubGlobal('fetch', fake.fetch)
+        setControlUIReadPrincipal('unit-test-admin', 'admin')
+        const onSettled = vi.fn()
+        const propsOf = (name: 'foo' | 'bar') => {
+          const stored = fake.stored(name) as HostResource
+          return {
+            host: name,
+            stored,
+            source: { blockExists: name === 'foo', generation: stored.metadata?.generation },
+            loadPending: false,
+            ownBlockCreations: 0,
+            ownToolsWrite: null,
+            switchEvent: null,
+            onSettled,
+          }
+        }
+        const view = render(<ModesCard {...propsOf('foo')} />)
+        openEdit()
+        fireEvent.click(channelSwitch('slack'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+        // Another agent's data ends the edit session; back on foo, Edit starts a new one.
+        view.rerender(<ModesCard {...propsOf('bar')} />)
+        view.rerender(<ModesCard {...propsOf('foo')} />)
+        openEdit()
+        expect(editButton(), 'a new edit session').toBeNull()
+
+        await act(async () => {
+          put.deliverNow()
+        })
+        await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
+        expect(onSettled.mock.calls[0][0].kind).toBe('saved')
+        expect(onSettled.mock.calls[0][1]).toEqual({ firstSave: false, shown: true, notice: [] })
+        expect(editButton(), 'the newer edit session stays open').toBeNull()
+        expect(within(card()).getAllByRole('radio').length).toBeGreaterThan(0)
+        view.unmount()
       })
     })
   })

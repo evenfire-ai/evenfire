@@ -2,12 +2,14 @@ import type { ReactNode, Ref } from 'react'
 import type { ToastOptions } from '@components/Toast/types'
 import type { HostResource } from '@lib/api'
 import type { HighestMode, MessagingChannel, SessionChannelType } from '@lib/approvalEffective'
+import type { CardLooseningLine } from '@lib/approvalLoosening'
 import type { ApprovalDisplayView, ApprovalTabState } from '@lib/hostApprovalDisplay'
 import type {
   CardPolicyChoice,
   OffSwitchOutcome,
   SettingsBase,
   SettingsDraft,
+  SettingsSaveInput,
   SettingsSaveOutcome,
 } from '@lib/hostApprovalSave'
 
@@ -164,7 +166,7 @@ export type ModesCardInput = {
   stored: HostResource | null
   /** `view().settingsSource`, from the same `view()` call as `stored`. */
   source: ApprovalDisplayView['settingsSource']
-  /** Block-creating writes of this tab instance so far (the switch, a per-tool first save). */
+  /** Block-creating writes of this tab instance so far: the card's own first saves. */
   ownBlockCreations: number
 }
 
@@ -243,6 +245,65 @@ export type ModesCardEditProps = {
   /** A save of this card runs: Save, Cancel and every control are disabled. */
   saving: boolean
   onSave: () => void
+  onCancel: () => void
+}
+
+/** What a card save reports when it ends (`ModesCardProps.onSettled`). */
+export type ModesCardSettleInfo = {
+  /** The save's base had no `spec.approval`: a saved one created the block. */
+  firstSave: boolean
+  /**
+   * The card that ran the save still shows its agent, and shows the outcome
+   * itself. False when that card is gone (the tab dropped it, or shows
+   * another agent), or for a raise-guard stop its dialog can no longer ask
+   * again: no card on screen shows it, so the tab's root toast does.
+   */
+  shown: boolean
+  /**
+   * A saved outcome's notice (spec section 6.9 step 10): the sentences of its
+   * answer's approval warnings, then the lowering sentences, then the manifest
+   * warning when the notice has any. [] for every other outcome.
+   */
+  notice: readonly string[]
+}
+
+/** One card save, as captured when Save was pressed (spec section 6.9 step 1). */
+export type ModesCardSaveRun = {
+  input: SettingsSaveInput
+  /** The block Save builds from the base and the draft (`ModesCard.draftBlock`). */
+  built: Record<string, unknown>
+  /** The edit session the save started in. */
+  editSession: number
+  /** The `onSettled` of the render where Save was pressed. */
+  report: ModesCardProps['onSettled']
+}
+
+/** The card's confirmation dialog, for one save; `guard` after a raise-guard stop. */
+export type ModesCardDialogState = { run: ModesCardSaveRun; guard: boolean }
+
+/**
+ * An outcome the card's error banner shows: every one that is not a success
+ * or a raise-guard stop (which asks again, or goes to the root toast).
+ */
+export type ModesCardMessage = {
+  outcome: Exclude<SettingsSaveOutcome, { kind: 'saved' | 'generation_moved' }>
+  /** An `error` raised in the edit session still open: offer Retry, which is Save. */
+  retry: boolean
+}
+
+export type ModesCardDialogProps = {
+  /** The lines to confirm (spec section 6.6). */
+  lines: readonly CardLooseningLine[]
+  /** The base's block; undefined on a first save, whose Telegram, Slack and Teams read "Depends on…". */
+  before: Record<string, unknown> | undefined
+  /** The block the save sends: `ModesCard.draftBlock` as captured at Save. */
+  after: Record<string, unknown>
+  /** The base had no `spec.approval`: the dialog always shows, with the cluster-default note. */
+  firstSave: boolean
+  /** The raise guard stopped the save: its line shows above the table. */
+  guard: boolean
+  onCancel: () => void
+  onConfirm: () => void
 }
 
 /** What the tab passes the Modes and channels card. */
@@ -255,7 +316,7 @@ export type ModesCardProps = {
   source: ApprovalDisplayView['settingsSource']
   /** The tab's newest load has not settled: the Save release. */
   loadPending: boolean
-  /** Block-creating writes of this tab instance so far (the switch, a per-tool first save). */
+  /** Block-creating writes of this tab instance so far: the card's own first saves. */
   ownBlockCreations: number
   /** The card's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>
@@ -263,6 +324,9 @@ export type ModesCardProps = {
   switchEvent: ModesCardSwitchEvent | null
   /** The last per-tool save of this tab answered by its PUT; null before one. */
   ownToolsWrite: ModesCardToolsWrite | null
-  /** Every card save that ends, with whether it was a first save. */
-  onSettled: (outcome: SettingsSaveOutcome, info: { firstSave: boolean }) => void
+  /**
+   * Every card save that ends: not a stop whose dialog asks again in the same
+   * edit session (`reconfirm`, and the raise guard's `generation_moved`).
+   */
+  onSettled: (outcome: SettingsSaveOutcome, info: ModesCardSettleInfo) => void
 }

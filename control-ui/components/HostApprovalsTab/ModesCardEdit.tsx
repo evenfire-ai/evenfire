@@ -349,9 +349,11 @@ function ChannelTable({ card, saving }: { card: ModesCard; saving: boolean }) {
  *
  * Save is enabled only while the card is open in Edit and dirty, the draft can
  * be saved (`saveInput`: a policy is chosen, and no shown list has an error),
- * the tab's newest load has settled, and no save runs.
+ * the tab's newest load has settled, and no save runs. The card runs the save
+ * (`onSave`) and Cancel (`onCancel`), and finds Save by `data-card-action` to
+ * give it the focus back.
  */
-export function ModesCardEdit({ card, loadPending, saving, onSave }: ModesCardEditProps) {
+export function ModesCardEdit({ card, loadPending, saving, onSave, onCancel }: ModesCardEditProps) {
   const { state, isDirty, saveInput, draftBlock } = card
   const { base, draft } = state
   const saveDisabled = !state.editing || !isDirty || saveInput === null || loadPending || saving
@@ -382,10 +384,16 @@ export function ModesCardEdit({ card, loadPending, saving, onSave }: ModesCardEd
             {UNSAVED_CHANGES_TEXT}
           </span>
         ) : null}
-        <Button disabled={saving} size="sm" variant="ghost" onClick={card.cancel}>
+        <Button disabled={saving} size="sm" variant="ghost" onClick={onCancel}>
           {CANCEL_LABEL}
         </Button>
-        <Button disabled={saveDisabled} loading={saving} variant="primary" onClick={onSave}>
+        <Button
+          data-card-action="save"
+          disabled={saveDisabled}
+          loading={saving}
+          variant="primary"
+          onClick={onSave}
+        >
           {SAVE_LABEL}
         </Button>
       </div>

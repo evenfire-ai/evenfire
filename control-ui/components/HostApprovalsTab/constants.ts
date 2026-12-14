@@ -15,6 +15,8 @@ import {
   type CardPolicyChoice,
   IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
+  RAISE_GUARD_TOAST,
+  type SettingsSaveOutcome,
   TOOLS_CHANGED_MESSAGE,
   type ToolsSaveOutcome,
   approvalWarningSentences,
@@ -291,6 +293,97 @@ export const UNBLOCKED_TEXT = 'Unblocked. Save to apply.'
 export const CANCEL_LABEL = 'Cancel'
 export const SAVE_LABEL = 'Save'
 
+// ── Modes and channels: the dialog and the save ────────────────────────────
+
+/**
+ * The card's confirmation dialog (spec section 6.6, "Card changes"). It takes
+ * the per-tool dialog's title and buttons; this is its own description.
+ */
+export const CARD_LOOSENING_DESCRIPTION =
+  'This save lets these chats run at a higher mode. Check each line before you save.'
+
+/**
+ * The description of a first save's dialog when no row qualifies (spec
+ * section 6.6, "First save on an inheriting Host"): the highest mode is
+ * Manual, or the policy is "Nobody (Desktop only)" and Desktop does not rise.
+ */
+export const CARD_FIRST_SAVE_DESCRIPTION =
+  'This save gives this agent its own approval settings, in place of the cluster default.'
+
+/** The dialog table's columns after `CHANNEL_COLUMN_LABEL`; each cell is a Result line. */
+export const NOW_COLUMN_LABEL = 'Now'
+export const AFTER_SAVE_COLUMN_LABEL = 'After save'
+
+/**
+ * A first save's "Now" for Telegram, Slack and Teams: it depends on the
+ * cluster default's policy, which the page cannot read.
+ */
+export const CLUSTER_DEFAULT_NOW_TEXT = 'Depends on the cluster default (not shown here)'
+
+/**
+ * Under a dialog row whose listed people gained entries: the new IDs, so a
+ * swap of one person for another, which leaves the line unchanged, still shows.
+ */
+export function addedPeopleText(people: readonly string[]): string {
+  return `Added: ${people.join(', ')}`
+}
+
+/**
+ * When the Desktop or the email row rises: a session keeps the mode it chose
+ * across changes of settings, so earlier raises return at once.
+ */
+export function earlierRaisesNote(mode: string): string {
+  return `Chats that chose a higher mode earlier go back to it at once, up to ${mode}.`
+}
+
+/** When the email row rises under "Only listed people". */
+export const EMAIL_LISTED_RAISE_NOTE = 'Anyone who can send mail as a listed address counts.'
+/** When the email row rises under "Everyone". */
+export const EMAIL_EVERYONE_RAISE_NOTE =
+  'Anyone who can send mail as an address this agent accepts can raise their own chat.'
+
+/** Every first save's dialog: the cluster default it replaces cannot be read. */
+export const CLUSTER_DEFAULT_REPLACED_NOTE =
+  'This replaces the cluster default for this agent. The cluster rules may have been stricter than the values shown. Per-tool overrides the cluster default set no longer apply, so a tool it set to Required may now run without a card.'
+
+/** The success toast of a card save in the tab that ran it (spec section 6.9 step 10). */
+export const MODES_SAVED_TOAST = 'Modes and channels saved.'
+
+/**
+ * Spec section 6.9 step 4, for `{ kind: 'conflict' }`: the card already holds
+ * the latest values as `stored`, so Cancel shows them with no reload.
+ */
+export const CARD_CONFLICT_MESSAGE =
+  'These settings were changed elsewhere since you opened them. Nothing was saved. Press Cancel to see the latest; your draft stays here until you do.'
+
+/** Spec section 6.9 step 10: a saved change lowers a channel's outcome to Manual. */
+export const LOWERED_TO_MANUAL_SENTENCE = 'Approvals that chats already gave apply again at Manual.'
+/** Spec section 6.9 step 10: Telegram, Slack or Teams leave Allow all. */
+export const LEFT_ALLOW_ALL_SENTENCE =
+  'In Telegram, Slack and Teams, calls that Allow all refused now ask in the chat.'
+
+/** The lead of a 422 shown field by field (spec section 6.9 step 11), as the per-tool section words it. */
+export const SAVE_REFUSED_TEXT = 'The save was refused:'
+
+/** One field of a refused save: `field: message`, or the message alone without a field. */
+export function refusedFieldText({ field, message }: { field: string; message: string }): string {
+  return field ? `${field}: ${message}` : message
+}
+
+/** A `not_stored` setting's stored value as the message names it; an absent ceiling is "not set". */
+function storedNowValue(value: unknown): string {
+  if (value === null || value === undefined) return 'not set'
+  return typeof value === 'string' ? value : JSON.stringify(value)
+}
+
+/** Spec section 6.9 step 9: what is live for each setting the cluster did not store. */
+export function storedNowText(fields: readonly string[], live: Record<string, unknown>): string {
+  return `Stored now: ${fields.map(field => `${field}: ${storedNowValue(live[field])}`).join('; ')}`
+}
+
+/** The card's error banner offers it after an `error`, while its edit session is open. */
+export const RETRY_LABEL = 'Retry'
+
 // ── Set to Manual now ──────────────────────────────────────────────────────
 
 export const SET_MANUAL_LABEL = 'Set to Manual now'
@@ -526,6 +619,97 @@ export function continuationToast(host: string, outcome: ToolsSaveOutcome): Cont
       return problem(`Per-tool overrides for agent ${host}: ${notStoredMessage(outcome.fields)}`)
     default:
       return problem(`Per-tool overrides for agent ${host} were not saved. ${stopReason(outcome)}`)
+  }
+}
+
+/**
+ * A card save stopped by a switch run of this page, in a root toast: the
+ * card's `SWITCH_RAN_MESSAGE` without what points at the card on screen
+ * (the kept draft, the result above), which no tab shows then.
+ */
+export const SWITCH_RAN_CONTINUATION_TEXT = '"Set to Manual now" was pressed while this save ran.'
+
+/**
+ * Why a card save that stopped wrote nothing, in a root toast: the card's own
+ * words, except where they point at the card on screen. A conflict says what
+ * PR A's continuation says, since no Cancel shows the latest then.
+ */
+function cardStopReason(
+  outcome: Extract<
+    SettingsSaveOutcome,
+    {
+      kind:
+        | 'conflict'
+        | 'created_elsewhere'
+        | 'switch_ran'
+        | 'unsupported'
+        | 'refused'
+        | 'error'
+        | 'gave_up'
+    }
+  >
+): string {
+  switch (outcome.kind) {
+    case 'conflict':
+      return TOOLS_CHANGED_MESSAGE
+    case 'created_elsewhere':
+      return APPROVAL_CREATED_ELSEWHERE_MESSAGE
+    case 'switch_ran':
+      return SWITCH_RAN_CONTINUATION_TEXT
+    case 'unsupported':
+      return fieldsUnsupportedMessage(outcome.fields)
+    case 'refused':
+      return `${SAVE_REFUSED_TEXT} ${outcome.errors.map(refusedFieldText).join('; ')}`
+    case 'error':
+    case 'gave_up':
+      return outcome.message
+  }
+}
+
+/**
+ * The root toast for a card save that no card on screen can show (spec
+ * section 6.9, row B10): the tab unmounted or shows another agent, or the
+ * card that ran it is gone. Every outcome is named after the agent.
+ *
+ * - A save carries `notice`, the sentences the card's notice would have
+ *   shown: the approval warnings of its answer (§7 L6), the lowering
+ *   sentences of step 10 and, on a manifest-managed agent, the manifest
+ *   warning. With any, it is a warning that stays as long as a
+ *   continuation's problem.
+ * - The raise guard's stop (`generation_moved`) is `RAISE_GUARD_TOAST`
+ *   (§6.9 step 6), since no dialog can ask again.
+ */
+export function cardContinuationToast(
+  host: string,
+  outcome: SettingsSaveOutcome,
+  notice: readonly string[]
+): ContinuationToast {
+  switch (outcome.kind) {
+    case 'saved': {
+      const saved = `Modes and channels saved for agent ${host}.`
+      if (notice.length > 0) return problem([saved, ...notice].join(' '), 'warning')
+      return { message: saved, options: { tone: 'success' } }
+    }
+    case 'generation_moved':
+      return problem(`Modes and channels for agent ${host}: ${RAISE_GUARD_TOAST}`)
+    case 'reconfirm':
+      return problem(`Modes and channels for agent ${host}: ${RECONFIRM_NOT_SENT_MESSAGE}`)
+    case 'maybe':
+      return problem(`Modes and channels for agent ${host}: ${outcome.message}`, 'warning')
+    case 'not_stored':
+      return problem(
+        `Modes and channels for agent ${host}: ${notStoredMessage(outcome.fields)} ${storedNowText(outcome.fields, outcome.live)}`
+      )
+    case 'conflict':
+    case 'created_elsewhere':
+    case 'switch_ran':
+    case 'unsupported':
+    case 'refused':
+    case 'error':
+    case 'gave_up':
+      return problem(
+        `Modes and channels for agent ${host} were not saved. ${cardStopReason(outcome)}`
+      )
   }
 }
 

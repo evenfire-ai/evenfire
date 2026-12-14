@@ -1,21 +1,43 @@
 'use client'
 
-import React, { useId } from 'react'
-import { CLUSTER_DEFAULT_TEXT } from '@components/HostApprovalSection/constants'
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
+import {
+  CLUSTER_DEFAULT_TEXT,
+  RECONFIRM_NOT_SENT_MESSAGE,
+} from '@components/HostApprovalSection/constants'
 import { Button } from '@components/ui'
 import type { HostResource } from '@lib/api'
 import {
   type MessagingChannel,
   type SessionChannelType,
+  approvalBlockOf,
   cardSettingsOf,
   effectiveApproval,
 } from '@lib/approvalEffective'
+import { cardLooseningLines, cardLowerings } from '@lib/approvalLoosening'
+import {
+  APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  SWITCH_RAN_MESSAGE,
+  type SettingsBase,
+  type SettingsSaveOutcome,
+  type SwitchMark,
+  approvalWarningSentences,
+  fieldsUnsupportedMessage,
+  isSettingManual,
+  notStoredMessage,
+  saveSettings,
+  switchRunsStarted,
+} from '@lib/hostApprovalSave'
 import { getProviderDisplayLabel } from '@lib/llm'
+import { messageOf } from '@lib/unknownValue'
+import { ModesCardDialog } from './ModesCardDialog'
 import { ModesCardEdit } from './ModesCardEdit'
 import { NeverAskList, ReadRow, ResultRow, manualDescriptionOf } from './ReadViews'
+import { manifestSignal, manifestWarningText } from './banners'
 import {
   ALLOW_ALL_DESCRIPTION,
   AUTO_DESCRIPTION,
+  CARD_CONFLICT_MESSAGE,
   CHANNEL_SETTINGS_NOTE,
   EDIT_LABEL,
   FIXED_CHANNELS_ONLY_LABEL,
@@ -25,13 +47,24 @@ import {
   JUDGE_DEFAULT_MODEL,
   JUDGE_LABEL,
   JUDGE_NOTE,
+  LEFT_ALLOW_ALL_SENTENCE,
+  LOWERED_TO_MANUAL_SENTENCE,
   MODES_CARD_TITLE,
   MODE_LABELS,
+  RETRY_LABEL,
+  SAVE_REFUSED_TEXT,
   WHO_CAN_RAISE_LABEL,
   listedPeopleNote,
   policyText,
+  refusedFieldText,
+  storedNowText,
 } from './constants'
-import type { ModesCardProps } from './types'
+import type {
+  ModesCardDialogState,
+  ModesCardMessage,
+  ModesCardProps,
+  ModesCardSaveRun,
+} from './types'
 import { useModesCard } from './useModesCard'
 
 type Block = Record<string, unknown>
@@ -144,6 +177,110 @@ function ReadView({
 }
 
 /**
+ * The block a save measures its lines and lowerings from: none on a first
+ * save (lib/approvalLoosening). A base whose block exists but held no values
+ * to read (the composed Host had none) is read as the code defaults, as the
+ * build reads it (`buildSettingsBlock`).
+ */
+function measuredFrom(base: SettingsBase): Record<string, unknown> | undefined {
+  return base.blockExists ? (base.block ?? {}) : undefined
+}
+
+/** "Set to Manual now" in this browser tab now: the switch check's mark (spec section 6.3 B1). */
+function switchMarkOf(host: string): SwitchMark {
+  return { runningAtSave: isSettingManual(host), startedAtSave: switchRunsStarted(host) }
+}
+
+/**
+ * A saved outcome's notice (spec section 6.9 step 10): the sentence of each
+ * approval warning of its answer, then, each under its condition, the two
+ * lowering sentences, from the captured base to the stored block. A notice
+ * with any sentence adds, on a manifest-managed agent, the manifest warning
+ * the switch's result shows (section 6.7).
+ */
+function savedNoticeOf(
+  run: ModesCardSaveRun,
+  outcome: Extract<SettingsSaveOutcome, { kind: 'saved' }>
+): string[] {
+  // A saved Host with no block holds the draft only when the draft equals
+  // the code defaults, which `{}` reads as.
+  const after = approvalBlockOf(outcome.stored) ?? {}
+  const lowerings = cardLowerings({ before: measuredFrom(run.input.base), after })
+  const sentences = [
+    ...approvalWarningSentences(outcome.warnings),
+    ...(lowerings.toManual ? [LOWERED_TO_MANUAL_SENTENCE] : []),
+    ...(lowerings.leftAllowAll ? [LEFT_ALLOW_ALL_SENTENCE] : []),
+  ]
+  if (sentences.length === 0) return sentences
+  const manifest = manifestSignal(outcome.stored)
+  return manifest.managed ? [...sentences, manifestWarningText(manifest.values)] : sentences
+}
+
+/** Whether the focus is in `root`, or nowhere (the page body, or an element that is gone). */
+function focusInOrLost(root: HTMLElement | null): boolean {
+  const focused = document.activeElement
+  if (focused === null || focused === document.body || !focused.isConnected) return true
+  return root?.contains(focused) ?? false
+}
+
+/** The error banner's text for each outcome it shows (spec section 6.9 steps 3–14). */
+function messageBody(
+  { outcome, retry }: ModesCardMessage,
+  retryDisabled: boolean,
+  onRetry: () => void
+): React.ReactElement {
+  switch (outcome.kind) {
+    case 'conflict':
+      return <>{CARD_CONFLICT_MESSAGE}</>
+    case 'created_elsewhere':
+      return <>{APPROVAL_CREATED_ELSEWHERE_MESSAGE}</>
+    case 'reconfirm':
+      // Its edit session ended, so its draft is gone and no dialog can ask.
+      return <>{RECONFIRM_NOT_SENT_MESSAGE}</>
+    case 'switch_ran':
+      return <>{SWITCH_RAN_MESSAGE}</>
+    case 'not_stored':
+      return (
+        <>
+          <p className="cu-host-approvals-tab__card-message-text">
+            {notStoredMessage(outcome.fields)}
+          </p>
+          <p className="cu-host-approvals-tab__card-message-text">
+            {storedNowText(outcome.fields, outcome.live)}
+          </p>
+        </>
+      )
+    case 'unsupported':
+      return <>{fieldsUnsupportedMessage(outcome.fields)}</>
+    case 'refused':
+      return (
+        <>
+          <p className="cu-host-approvals-tab__card-message-text">{SAVE_REFUSED_TEXT}</p>
+          <ul className="cu-host-approvals-tab__card-message-list">
+            {outcome.errors.map(error => (
+              <li key={`${error.field} ${error.message}`}>{refusedFieldText(error)}</li>
+            ))}
+          </ul>
+        </>
+      )
+    case 'error':
+      return (
+        <>
+          <p className="cu-host-approvals-tab__card-message-text">{outcome.message}</p>
+          {retry ? (
+            <Button disabled={retryDisabled} size="sm" variant="ghost" onClick={onRetry}>
+              {RETRY_LABEL}
+            </Button>
+          ) : null}
+        </>
+      )
+    case 'maybe':
+    case 'gave_up':
+      return <>{outcome.message}</>
+  }
+}
+
+/**
  * The Modes and channels card (spec section 6.2): the highest mode, the
  * shell judge, who can run above Manual from a channel, and the Result line
  * of each chat type.
@@ -158,45 +295,290 @@ function ReadView({
  * Its heading takes the focus from code only, after a Retry that loads, so
  * keyboard users are not dropped to the page body. Edit opens the edit view
  * (`ModesCardEdit`) on an edit session of the card's state; the heading stays
- * in both views. Save there is not wired to the save protocol yet: it shows
- * whether the draft can be saved, and sends nothing.
+ * in both views. Cancel, and a save that closes the edit view, give the focus
+ * to Edit.
+ *
+ * **Save** (spec section 6.9). Save takes the block the Result lines show
+ * (`draftBlock`, the save's own build) and its lines from the base
+ * (section 6.6). It shows the confirmation dialog when a line rises, and on
+ * every first save; nothing is sent until the admin confirms there ("Back to
+ * editing" gives the focus back to Save). The save runs on the base, draft,
+ * confirmed lines and switch mark captured then, one at a time per card:
+ * Save, Cancel and every control are disabled while it runs, and a raced
+ * second press is refused. When it ends:
+ * - a `reconfirm` in the same edit session asks again with its new lines;
+ * - the raise guard's stop (`generation_moved`) in the same edit session
+ *   moves the base generation (`applyGuardStop`) and asks again at once, the
+ *   guard's line above the table; confirming starts a new save, with a new
+ *   switch mark;
+ * - every other end goes to the tab (`onSettled`), which seeds a success and
+ *   shows its toast, and sends whatever no card on screen can show to the
+ *   root toast. The card that ran it, still showing its agent, then shows a
+ *   success as the read view of that edit session only, with the notice of
+ *   step 10 under the title until the next Edit; and every other outcome in
+ *   its error banner, which takes the focus, with the draft kept.
  */
 export function ModesCard({
+  host,
   stored,
   source,
   loadPending,
   ownBlockCreations,
   headingRef,
+  onSettled,
 }: ModesCardProps) {
   const titleId = useId()
   const card = useModesCard({ stored, source, ownBlockCreations })
-  const { base, stored: shown, editing } = card.state
+  const { state, isDirty, saveInput } = card
+  const { base, stored: shown, editing } = state
+  const [saving, setSaving] = useState(false)
+  const [message, setMessage] = useState<ModesCardMessage | null>(null)
+  const [dialog, setDialog] = useState<ModesCardDialogState | null>(null)
+  // Step 10's notice: in this component, not the card's state, so no load
+  // clears it; the next Edit does.
+  const [notice, setNotice] = useState<readonly string[]>([])
+  const savingRef = useRef(false)
+  const mountedRef = useRef(false)
+  const sectionRef = useRef<HTMLElement | null>(null)
+  const messageRef = useRef<HTMLDivElement | null>(null)
+  // The card action to focus once the render that brings it commits.
+  const focusRef = useRef<'edit' | 'save' | null>(null)
+  // What a save's end checks: the agent and the card state shown now. Written
+  // when a render commits, so a render React never commits does not move them.
+  const hostRef = useRef(host)
+  const stateRef = useRef(state)
+  useLayoutEffect(() => {
+    hostRef.current = host
+    stateRef.current = state
+  }, [host, state])
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  // The error banner takes the focus, so a keyboard or screen reader user meets it first.
+  useEffect(() => {
+    if (message) messageRef.current?.focus()
+  }, [message])
+
+  useEffect(() => {
+    const target = focusRef.current
+    if (target === null) return
+    focusRef.current = null
+    sectionRef.current?.querySelector<HTMLElement>(`[data-card-action="${target}"]`)?.focus()
+  })
+
+  function settle(outcome: SettingsSaveOutcome, run: ModesCardSaveRun): void {
+    // Only this card, still showing the save's agent, shows its outcome.
+    const shownHere = mountedRef.current && hostRef.current === run.input.host
+    const current = stateRef.current
+    const sameSession = shownHere && current.editing && current.editSession === run.editSession
+    // A stop whose dialog can ask again, in the edit session that started the
+    // save, has not ended: nothing was written, and the admin confirms again.
+    if (sameSession && outcome.kind === 'reconfirm') {
+      setDialog({
+        run: { ...run, input: { ...run.input, confirmedLines: outcome.lines } },
+        guard: false,
+      })
+      return
+    }
+    if (sameSession && outcome.kind === 'generation_moved') {
+      card.applyGuardStop(outcome.generation)
+      const input = { ...run.input, base: { ...run.input.base, generation: outcome.generation } }
+      setDialog({
+        run: {
+          ...run,
+          input: {
+            ...input,
+            confirmedLines: cardLooseningLines({
+              before: measuredFrom(input.base),
+              after: run.built,
+            }),
+            switchMark: switchMarkOf(input.host),
+          },
+        },
+        guard: true,
+      })
+      return
+    }
+    const notice = outcome.kind === 'saved' ? savedNoticeOf(run, outcome) : []
+    // The tab hears every save that ends. A raise-guard stop that can no
+    // longer ask again is shown by no card: the tab's root toast carries it.
+    run.report(outcome, {
+      firstSave: !run.input.base.blockExists,
+      shown: shownHere && outcome.kind !== 'generation_moved',
+      notice,
+    })
+    if (!shownHere) return
+    switch (outcome.kind) {
+      case 'saved':
+        // Only the save's own edit session closes; the focus goes to Edit
+        // unless the admin has put it somewhere else since.
+        if (sameSession && focusInOrLost(sectionRef.current)) focusRef.current = 'edit'
+        card.close(run.editSession)
+        setNotice(notice)
+        return
+      case 'generation_moved':
+        return
+      case 'error':
+        // Nothing was written. Retry, offered while this edit session is the
+        // open one, is Save: it saves the draft as it is when pressed.
+        setMessage({ outcome, retry: sameSession })
+        return
+      case 'conflict':
+      case 'created_elsewhere':
+      case 'reconfirm':
+      case 'switch_ran':
+      case 'not_stored':
+      case 'unsupported':
+      case 'refused':
+      case 'maybe':
+      case 'gave_up':
+        setMessage({ outcome, retry: false })
+        return
+    }
+    // Every kind returns above: a new kind fails to compile here.
+    const unhandled: never = outcome
+    void unhandled
+  }
+
+  async function runSave(run: ModesCardSaveRun): Promise<void> {
+    // One save at a time: a raced second activation is refused with no state change.
+    if (savingRef.current) return
+    savingRef.current = true
+    setSaving(true)
+    setMessage(null)
+    let outcome: SettingsSaveOutcome
+    try {
+      outcome = await saveSettings(run.input)
+    } catch (error) {
+      // saveSettings turns every request's failure into an outcome, so a throw
+      // is a bug. It is shown as an error with Retry, not dropped.
+      outcome = { kind: 'error', message: messageOf(error) }
+    } finally {
+      savingRef.current = false
+      if (mountedRef.current) setSaving(false)
+    }
+    settle(outcome, run)
+  }
+
+  function handleSave(): void {
+    if (savingRef.current || !state.editing || !isDirty || saveInput === null || loadPending) {
+      return
+    }
+    // One build: the lines come from the block the Result lines show, which
+    // is the block the save checks its lines against (`draftBlock`).
+    const built = card.draftBlock
+    const lines = cardLooseningLines({ before: measuredFrom(state.base), after: built })
+    const run: ModesCardSaveRun = {
+      input: {
+        host,
+        base: state.base,
+        draft: saveInput,
+        confirmedLines: lines,
+        switchMark: switchMarkOf(host),
+      },
+      built,
+      editSession: state.editSession,
+      // The callback of this render names this save's agent.
+      report: onSettled,
+    }
+    // A first save always asks (D4f): the cluster default it replaces cannot be read.
+    if (lines.length > 0 || !state.base.blockExists) {
+      setDialog({ run, guard: false })
+      return
+    }
+    void runSave(run)
+  }
+
+  function handleEdit(): void {
+    setMessage(null)
+    setNotice([])
+    card.edit()
+  }
+
+  function handleCancel(): void {
+    setMessage(null)
+    setDialog(null)
+    focusRef.current = 'edit'
+    card.cancel()
+  }
+
   // With no Host there is nothing to read: the tab shows its skeleton or its
   // load error instead.
   if (shown === null) return null
 
+  const saveDisabled = !editing || !isDirty || saveInput === null || loadPending
+  const dialogOpen =
+    dialog !== null && editing && state.editSession === dialog.run.editSession && !saving
   return (
-    <section aria-labelledby={titleId} className="cu-host-approvals-tab__group">
+    <section aria-labelledby={titleId} className="cu-host-approvals-tab__group" ref={sectionRef}>
       <div className="cu-host-approvals-tab__card-header">
         <h3 className="cu-host-approvals-tab__title" id={titleId} ref={headingRef} tabIndex={-1}>
           {MODES_CARD_TITLE}
         </h3>
         {editing ? null : (
-          <Button size="sm" variant="ghost" onClick={card.edit}>
+          <Button data-card-action="edit" size="sm" variant="ghost" onClick={handleEdit}>
             {EDIT_LABEL}
           </Button>
         )}
       </div>
+      {/* Mounted with the card and empty until a save has a notice, so the
+          notice is announced when it appears. */}
+      <div
+        className={
+          notice.length > 0
+            ? 'cu-banner cu-banner--warning cu-host-approvals-tab__card-notice'
+            : 'cu-host-approvals-tab__card-notice'
+        }
+      >
+        <div aria-live="polite" role="status">
+          {notice.map(sentence => (
+            <p key={sentence}>{sentence}</p>
+          ))}
+        </div>
+      </div>
+      {message ? (
+        <div
+          className="cu-banner cu-banner--error cu-host-approvals-tab__card-message"
+          ref={messageRef}
+          role="alert"
+          tabIndex={-1}
+        >
+          {messageBody(message, saving || saveDisabled, handleSave)}
+        </div>
+      ) : null}
       {editing ? (
         <ModesCardEdit
           card={card}
           loadPending={loadPending}
-          saving={false}
-          onSave={() => undefined}
+          saving={saving}
+          onCancel={handleCancel}
+          onSave={handleSave}
         />
       ) : (
         <ReadView block={base.block ?? {}} inheriting={!base.blockExists} shown={shown} />
       )}
+      {dialogOpen ? (
+        <ModesCardDialog
+          after={dialog.run.built}
+          before={measuredFrom(dialog.run.input.base)}
+          firstSave={!dialog.run.input.base.blockExists}
+          guard={dialog.guard}
+          lines={dialog.run.input.confirmedLines}
+          onCancel={() => {
+            setDialog(null)
+            focusRef.current = 'save'
+          }}
+          onConfirm={() => {
+            setDialog(null)
+            void runSave(dialog.run)
+          }}
+        />
+      ) : null}
     </section>
   )
 }

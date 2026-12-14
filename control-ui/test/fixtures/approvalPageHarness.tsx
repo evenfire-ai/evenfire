@@ -16,6 +16,8 @@
  * `renderApprovalsTab` renders the Approvals tab alone, under the same
  * ToastProvider, for tests of the tab's own contract; its handle offers the
  * same kept-instance, remount and leave moves for the tab.
+ * `renderSecondApprovalsTab` adds a second instance of the tab to the same
+ * document, in its own container, for tests of two instances of one agent.
  *
  * `renderHostPage` and `renderApprovalsTab` stub the global `fetch` with the
  * fake's, and `resetApprovalTestState` does not restore it. Every test file
@@ -117,6 +119,8 @@ export interface ApprovalsTabHandle {
   toasts(tone?: ToastTone): string[]
   /** The first error banner on screen. */
   banner(): string | null
+  /** The element the tab and its ToastProvider render into. */
+  container: HTMLElement
 }
 
 export interface ApprovalSettingsDriver {
@@ -182,14 +186,14 @@ export function tabLoadBanner(): HTMLElement | null {
   return document.querySelector<HTMLElement>('.cu-host-approvals-tab__error')
 }
 
-function firstErrorBannerText(): string | null {
-  const [first] = errorBanners()
+function firstErrorBannerText(root: ParentNode = document): string | null {
+  const first = root.querySelector<HTMLElement>('.cu-banner--error')
   return first ? (first.textContent ?? '') : null
 }
 
-function toastTexts(tone?: ToastTone): string[] {
+function toastTexts(tone?: ToastTone, root: ParentNode = document): string[] {
   const selector = tone ? `.cu-toast--${tone} .cu-toast__text` : '.cu-toast__text'
-  return Array.from(document.querySelectorAll(selector)).map(node => node.textContent ?? '')
+  return Array.from(root.querySelectorAll(selector)).map(node => node.textContent ?? '')
 }
 
 /** The page under a ToastProvider; a new `pageKey` remounts the page and keeps the provider. */
@@ -240,8 +244,8 @@ export function renderHostPage(options: {
     unmount() {
       result.unmount()
     },
-    toasts: toastTexts,
-    banner: firstErrorBannerText,
+    toasts: tone => toastTexts(tone),
+    banner: () => firstErrorBannerText(),
   }
   return handle
 }
@@ -262,13 +266,44 @@ export function renderApprovalsTab(options: {
 }): ApprovalsTabHandle {
   vi.stubGlobal('fetch', options.fake.fetch)
   api.setControlUIReadPrincipal('unit-test-admin', 'admin')
-  let host: string | null = options.host
-  let shownHost = options.host
+  return tabHandle(options.host, render(tabTree(options.host, 0)), {
+    toasts: tone => toastTexts(tone),
+    banner: () => firstErrorBannerText(),
+  })
+}
+
+/**
+ * A second instance of the Approvals tab for `host` in the same document, as
+ * another instance of one page would show it: one document, so the two hear
+ * each other's `notifyHostChanged` at once. It renders into its own
+ * container, under its own ToastProvider, over the same `fake` as the first.
+ * Its `toasts` and `banner` read only its container. A root toast shows in
+ * every provider mounted (lib/rootToast), and the first handle's `toasts`
+ * read the whole document, so they see this one's toasts too: scope a read
+ * with `container`.
+ */
+export function renderSecondApprovalsTab(fake: FakeControlApi, host: string): ApprovalsTabHandle {
+  vi.stubGlobal('fetch', fake.fetch)
+  const container = document.body.appendChild(document.createElement('div'))
+  return tabHandle(host, render(tabTree(host, 0), { container }), {
+    toasts: tone => toastTexts(tone, container),
+    banner: () => firstErrorBannerText(container),
+  })
+}
+
+function tabHandle(
+  initialHost: string,
+  result: ReturnType<typeof render>,
+  reads: Pick<ApprovalsTabHandle, 'toasts' | 'banner'>
+): ApprovalsTabHandle {
+  let host: string | null = initialHost
+  let shownHost = initialHost
   let tabKey = 0
-  const result = render(tabTree(host, tabKey))
   const show = () => result.rerender(tabTree(host, tabKey))
 
   return {
+    ...reads,
+    container: result.container,
     rerenderKept(next) {
       host = next
       shownHost = next
@@ -287,8 +322,6 @@ export function renderApprovalsTab(options: {
     unmount() {
       result.unmount()
     },
-    toasts: toastTexts,
-    banner: firstErrorBannerText,
   }
 }
 

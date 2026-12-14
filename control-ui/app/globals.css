@@ -5759,6 +5759,86 @@ td.cu-registry-description {
   font-size: var(--cu-font-size-sm);
 }
 
+/* A save's notice under the card's title (warnings, lowerings, the manifest
+   warning), one sentence a paragraph; it takes the warning style only while
+   it shows one. */
+.cu-host-approvals-tab__card-notice p {
+  margin: 0;
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approvals-tab__card-notice [role='status'] {
+  display: grid;
+  gap: var(--cu-space-1);
+}
+
+/* A save that stopped, in the card's error banner, which takes the focus. */
+.cu-host-approvals-tab__card-message {
+  display: grid;
+  gap: var(--cu-space-2);
+  justify-items: start;
+}
+
+.cu-host-approvals-tab__card-message:focus-visible {
+  outline: 2px solid var(--cu-focus);
+  outline-offset: 2px;
+}
+
+.cu-host-approvals-tab__card-message-text {
+  margin: 0;
+}
+
+.cu-host-approvals-tab__card-message-list {
+  margin: 0;
+  padding-left: var(--cu-space-5);
+}
+
+/* The card's confirmation dialog: the raise guard's line, the table of
+   rising chat types, and the notes under it. */
+.cu-host-approvals-tab__dialog {
+  display: grid;
+  gap: var(--cu-space-3);
+}
+
+.cu-host-approvals-tab__dialog-guard {
+  margin: 0;
+  color: var(--cu-warning);
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approvals-tab__dialog-table tbody td,
+.cu-host-approvals-tab__dialog-table tbody th[scope='row'] {
+  vertical-align: top;
+}
+
+.cu-host-approvals-tab__dialog-table tbody th[scope='row'] {
+  padding: var(--cu-space-2) var(--cu-space-3);
+  border-bottom: 1px solid var(--cu-border-subtle);
+  font-weight: var(--cu-font-weight-medium);
+  text-align: left;
+}
+
+.cu-host-approvals-tab__dialog-table tbody tr:last-child th[scope='row'] {
+  border-bottom: 0;
+}
+
+.cu-host-approvals-tab__dialog-line {
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approvals-tab__dialog-added {
+  margin: var(--cu-space-1) 0 0;
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-sm);
+  overflow-wrap: anywhere;
+}
+
+.cu-host-approvals-tab__dialog-note {
+  margin: 0;
+  color: var(--cu-text);
+  line-height: var(--cu-line-height-normal);
+}
+
 .cu-host-approvals-tab__rows {
   display: grid;
   margin: 0;

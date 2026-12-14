@@ -16,6 +16,7 @@ import {
 } from '@lib/hostApprovalDisplay'
 import {
   type OffSwitchOutcome,
+  type SettingsSaveOutcome,
   type ToolsSaveOutcome,
   isSettingManual,
   offSwitchFallback,
@@ -28,9 +29,11 @@ import { OffSwitch } from './OffSwitch'
 import { InheritingBanner, ManifestBanner, manifestSignal, switchManifestWarning } from './banners'
 import {
   LOADING_LABEL,
+  MODES_SAVED_TOAST,
   NOT_THIS_AGENT_MESSAGE,
   PER_TOOL_SECTION_ID,
   TOOLS_SAVED_TOAST,
+  cardContinuationToast,
   continuationToast,
   loadErrorText,
   offSwitchContinuationToast,
@@ -41,6 +44,7 @@ import type {
   HostApprovalsTabProps,
   LoadErrorBannerProps,
   LoadResult,
+  ModesCardSettleInfo,
 } from './types'
 
 /** A new view of `host`: a new display state, loading its first load. */
@@ -135,6 +139,15 @@ function ModesCardSkeleton() {
  * nothing of the save. Every save that ends fires the Host-changed notice,
  * which loads again every Approvals tab of that agent, this one included.
  *
+ * The Modes and channels card reports its saves the same way, through its
+ * own `onSettled`. A saved answer seeds the settings group, a first save
+ * counts as this tab's block-creating write (`ownBlockCreations`), and the
+ * tab shows the success toast; the card shows its notice and every other
+ * outcome. A save no card on screen shows (the tab is gone, shows another
+ * agent, dropped the card, or the card's raise-guard stop can no longer ask
+ * again) writes nothing to the tab and goes to the root toast, naming the
+ * agent, with the notice's sentences.
+ *
  * **Set to Manual now.** The switch shows in every state of the tab, the
  * first load's skeleton and a failed first load included, always in one
  * place. Only the press that starts a run for the agent reports it. While the
@@ -155,6 +168,9 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   // Whether this instance has shown an agent's settings. From then on the
   // per-tool section stays mounted, so a save in flight keeps its section.
   const [shownOnce, setShownOnce] = useState(false)
+  // Block-creating writes of this tab instance: the card's first saves. The
+  // card counts from the value it mounts with, so the count never resets.
+  const [ownBlockCreations, setOwnBlockCreations] = useState(0)
   if (view.host !== host) setView(viewOf(host))
 
   // The tab drops the section while the agent it shows has nothing to show and
@@ -336,6 +352,49 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
     [showToast]
   )
 
+  const settleCard = useCallback(
+    (savedHost: string, outcome: SettingsSaveOutcome, info: ModesCardSettleInfo): void => {
+      try {
+        const current = viewRef.current
+        // A save whose tab is gone, or now shows another agent, writes
+        // nothing to the tab and reports through the root toast, naming the
+        // agent. So does a save no card on screen shows (`info.shown`): its
+        // card is gone, or its raise-guard stop can no longer ask again.
+        if (!mountedRef.current || current.host !== savedHost || !info.shown) {
+          const toast = cardContinuationToast(savedHost, outcome, info.notice)
+          emitRootToast(toast.message, toast.options)
+          return
+        }
+        if (outcome.kind === 'saved') {
+          // The stored Host seeds the settings group of the display state the
+          // tab shows now; an older answer than its source seeds nothing
+          // there (lib/hostApprovalDisplay), and the notice's load shows
+          // what is stored. A first save created the block: the card's next
+          // render takes that as this tab's own write.
+          if (current.state.applyWrite(['settings'], outcome.stored)) {
+            const shownNow = shownOf(current.state)
+            setView(shown => (shown.state === current.state ? { ...shown, ...shownNow } : shown))
+          }
+          if (info.firstSave) setOwnBlockCreations(count => count + 1)
+          showToast(MODES_SAVED_TOAST, { tone: 'success' })
+        }
+        // The card that ran the save shows every other outcome itself, and a
+        // saved answer's notice.
+      } catch (error) {
+        // Showing the outcome threw, a bug (a root-toast listener that throws,
+        // say). It is reported with console.warn, since control-ui has no
+        // client logger, and not rethrown: the card calls this from its own
+        // settle step, which goes on to show the outcome itself.
+        console.warn('Modes and channels save: showing its outcome threw.', error)
+      } finally {
+        // Every card save that ends fires the Host-changed notice, which loads
+        // this tab again too, so the next Save waits for that load.
+        notifyHostChanged(savedHost)
+      }
+    },
+    [showToast]
+  )
+
   const settleSwitch = useCallback(
     (ranHost: string, outcome: OffSwitchOutcome): void => {
       try {
@@ -424,6 +483,11 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
   function handleSettled(outcome: ToolsSaveOutcome, info: { firstSave: boolean }): void {
     settleSave(host, generation, outcome, info.firstSave)
   }
+  // The card calls the `onSettled` of the render where Save was pressed, so
+  // `host` here is the save's agent.
+  function handleCardSettled(outcome: SettingsSaveOutcome, info: ModesCardSettleInfo): void {
+    settleCard(host, outcome, info)
+  }
 
   const block = approvalBlockOf(view.snapshot)
   const manifest =
@@ -451,19 +515,19 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           load that lands keeps its result and its focus. */}
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
       {view.snapshot !== null && view.settingsSource !== null ? (
-        // The card's Save is not wired to the save protocol yet: it starts no
-        // save, so nothing calls its `onSettled`. This tab's own writes reach
-        // it as new data (`stored`, `source`) only.
+        // The card's own first save counts as this tab's block-creating write.
+        // The switch's and the per-tool save's outcomes reach it as new data
+        // (`stored`, `source`) only.
         <ModesCard
           headingRef={headingRef}
           host={view.host}
           loadPending={view.loadPending}
-          ownBlockCreations={0}
+          ownBlockCreations={ownBlockCreations}
           ownToolsWrite={null}
           source={view.settingsSource}
           stored={view.snapshot}
           switchEvent={null}
-          onSettled={() => undefined}
+          onSettled={handleCardSettled}
         />
       ) : view.loadPending ? (
         <ModesCardSkeleton />
