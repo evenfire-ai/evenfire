@@ -339,18 +339,19 @@ class Real {
         if (this.resolvedRequestIds.has(requestId)) {
           return scheduled(
             {
-              success: false,
+              success: false as const,
               error: `No pending approval for request ${requestId}`,
               code: 'approval_not_pending',
+              outcomeUnknown: false,
             },
             `approve ${requestId}`
           )
         }
         this.resolvedRequestIds.add(requestId)
-        return scheduled({ success: true }, `approve ${requestId}`)
+        return scheduled({ success: true as const }, `approve ${requestId}`)
       }),
       sendDenial: vi.fn((_userId: string, requestId: string) =>
-        scheduled({ success: true }, `deny ${requestId}`)
+        scheduled({ success: true as const }, `deny ${requestId}`)
       ),
       sendWorkflowApprovalDecision: vi.fn(() => scheduled({ success: true }, 'workflow decision')),
       resolveWorkflowApproval: vi.fn(() =>
@@ -379,6 +380,7 @@ class Real {
       channelType,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(() => scheduled('sent', `${channelType} sendMessage`)),
       editMessage: vi.fn(async () => undefined),
@@ -710,6 +712,11 @@ class SettleCommand implements fc.AsyncCommand<Model, Real> {
   }
 }
 
+// Fixed, because the volume witnesses below count generated cases: with a random
+// seed the rarest one, a reply to this bot that is no waiting prompt, was
+// generated 3.6 times per run on average and sometimes never.
+const SEED = 1764205
+
 const receiversArbitrary = fc.constantFrom<BotName[]>(['A'], ['B'], ['A', 'B'])
 
 describe('Telegram group approval addressing model', () => {
@@ -823,7 +830,7 @@ describe('Telegram group approval addressing model', () => {
             coverage.noticesForReplyToOutsideBot += model.noticesForReplyTo.outsideBot
           }
         ),
-        { numRuns: 200 }
+        { numRuns: 200, seed: SEED }
       )
     } finally {
       log.mockRestore()

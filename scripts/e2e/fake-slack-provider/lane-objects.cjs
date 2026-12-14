@@ -1,12 +1,16 @@
 'use strict'
 // Prints, as one Kubernetes v1 List on stdout, the per-run objects of the Slack
-// bot identity lane: the fake provider's apps.json Secret, and for each fake
-// app a credentials Secret plus a Slack CommunicationChannel on the given Host
-// with replyOnlyWhenMentioned true. Bot tokens and signing secrets are
-// generated here for each run and only ever written to this stdout, which the
-// lane pipes into `kubectl create -f -`.
+// bot identity lane for one phase:
+//   secrets   the fake provider's apps.json Secret and each fake app's
+//             credentials Secret;
+//   channels  each fake app's Slack CommunicationChannel on the given Host, with
+//             replyOnlyWhenMentioned true. It holds no token.
+// The lane creates the Secrets first and the channels last, once the fake pod
+// answers. Bot tokens and signing secrets are generated here for each run and
+// only ever written to the stdout of `secrets`, which the lane pipes into
+// `kubectl create -f -`.
 //
-//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin>
+//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <secrets|channels>
 
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -79,14 +83,23 @@ function buildLaneObjects(fixture, { namespace, hostRef, readerOrigin }, random 
   return { apiVersion: 'v1', kind: 'List', items }
 }
 
+const PHASE_KINDS = new Map([
+  ['secrets', 'Secret'],
+  ['channels', 'CommunicationChannel'],
+])
+
 function main(argv) {
-  const [fixturePath, namespace, hostRef, readerOrigin] = argv
-  if (!fixturePath) {
-    throw new Error('usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin>')
+  const [fixturePath, namespace, hostRef, readerOrigin, phase] = argv
+  const kind = PHASE_KINDS.get(phase)
+  if (!fixturePath || !kind) {
+    throw new Error(
+      'usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <secrets|channels>'
+    )
   }
   const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
   const list = buildLaneObjects(fixture, { namespace, hostRef, readerOrigin })
-  process.stdout.write(`${JSON.stringify(list)}\n`)
+  const items = list.items.filter(item => item.kind === kind)
+  process.stdout.write(`${JSON.stringify({ ...list, items })}\n`)
 }
 
 if (require.main === module) {

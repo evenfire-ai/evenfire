@@ -1,3 +1,5 @@
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { ReaderConfig } from '../src/config.js'
 import {
@@ -158,6 +160,7 @@ describe('verifySlackTargetSignature', () => {
     timestamp: '1710000000',
     signature: 'v0=fake-signature',
     rawBody: Buffer.from('{"type":"event_callback"}'),
+    waitMs: 1500,
   }
   // The field list of control-api's verify-signature 200 body, plus the bot user id.
   const successBody = {
@@ -351,6 +354,61 @@ describe('verifySlackTargetSignature', () => {
     )
 
     expect(result).toEqual({ ok: false, status: 502, error: 'channel_ref_missing' })
+    expect(fetchMock).toHaveBeenCalledOnce()
+  })
+
+  // PR01 S6 (R9, R10, R21): the wait bounds the whole verification, the body read
+  // included. Before X4 the timer was cleared when the headers arrived.
+  it('verify waits at most waitMs, body read included', async () => {
+    let received = 0
+    let headersSent = false
+    const server = http.createServer((req, res) => {
+      req.resume()
+      req.on('end', () => {
+        received += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.write('{"ok":')
+        headersSent = true
+        // The body never ends.
+      })
+    })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const baseUrl = new URL('http://127.0.0.1')
+    baseUrl.port = String((server.address() as AddressInfo).port)
+    const waitMs = 300
+    try {
+      const startedAt = Date.now()
+      const verification = verifySlackTargetSignature(
+        cfg({ controlApiBaseUrl: baseUrl.toString(), controlApiTimeoutMs: 60_000 }),
+        { ...request, botIdentity: 'required', waitMs }
+      )
+      // Bounded so that an unbounded body read fails this test instead of hanging it.
+      const outcome = await Promise.race([
+        verification,
+        new Promise(resolve => setTimeout(() => resolve('still waiting'), waitMs + 2000)),
+      ])
+      expect(outcome).toEqual({ ok: false, status: 504, error: 'slack_target_verify_error' })
+      expect(Date.now() - startedAt).toBeLessThan(waitMs + 1000)
+      // Liveness witness: control-api received the request and sent its headers.
+      expect(received).toBe(1)
+      expect(headersSent).toBe(true)
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  })
+
+  it('a spent wait sends no request and returns the timeout result', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(
+      verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required', waitMs: 0 })
+    ).resolves.toEqual({ ok: false, status: 504, error: 'slack_target_verify_error' })
+    expect(fetchMock).not.toHaveBeenCalled()
+    // Liveness witness: the same request with time left reaches control-api.
+    fetchMock.mockResolvedValue({ ok: true, status: 200, json: async () => successBody })
+    await verifySlackTargetSignature(cfg(), { ...request, botIdentity: 'required' })
     expect(fetchMock).toHaveBeenCalledOnce()
   })
 

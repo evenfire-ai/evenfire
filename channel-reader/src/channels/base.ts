@@ -15,22 +15,6 @@ export function isAllowedSender(sender: string, allowedSenders: Set<string>): bo
   return normalizedAllowed.has(normalizedSender)
 }
 
-/** Slash commands that must work in channel threads even when replyOnlyWhenMentioned is set. */
-export function isInlineApprovalCommand(content: string): boolean {
-  const t = content.trim().toLowerCase()
-  if (
-    t === '/approve' ||
-    t === '/approve always' ||
-    t === '/deny' ||
-    t === '\\approve' ||
-    t === '\\approve always' ||
-    t === '\\deny'
-  ) {
-    return true
-  }
-  return isWorkflowApprovalDecisionCommand(t)
-}
-
 /** Workflow approval decisions are user-facing commands by workflow recipe name only. */
 export function isWorkflowApprovalDecisionCommand(content: string): boolean {
   const t = content.trim().toLowerCase()

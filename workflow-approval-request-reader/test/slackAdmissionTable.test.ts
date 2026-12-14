@@ -718,10 +718,11 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: null,
   },
   {
-    // Both copies of one post share the client_msg_id, so the first one is handed off
-    // and the other is dropped as a duplicate.
+    // Both copies of one post share the client_msg_id, so both are handed off with one
+    // provider event id; channel-reader's accept mark runs one job (pr01-slack-accept-mark
+    // R11, X5).
     title:
-      'mention required, channel, post with a leading bot mention: app_mention and message copies give one handoff',
+      'mention required, channel, post with a leading bot mention: app_mention and message copies are handed off with one provider event id',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
     posts: () => {
@@ -729,7 +730,7 @@ const ADMISSION_ROWS: AdmissionRow[] = [
       const appMention = { ...nextIds(), ts: message.ts, clientMsgId: message.clientMsgId }
       return [
         post('ok', { shape: 'app_mention', channel: 'C123', text: `<@${BOT}> hola` }, appMention),
-        post('ignored', { shape: 'message', channel: 'C123', text: `<@${BOT}> hola` }, message),
+        post('ok', { shape: 'message', channel: 'C123', text: `<@${BOT}> hola` }, message),
       ]
     },
     admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
@@ -797,12 +798,13 @@ const ADMISSION_ROWS: AdmissionRow[] = [
     admitted: { kind: 'slack.message', content: 'hola edited', attachments: 0 },
   },
   {
-    title: 'mention required, channel, retry of the same envelope: one handoff',
+    // pr01-slack-accept-mark R6 (X5): the reader hands the retry off too.
+    title: 'mention required, channel, retry of the same envelope: handed off again with one provider event id',
     replyOnlyWhenMentioned: M1,
     channel: 'C123',
     posts: () => {
       const first = post('ok', { shape: 'message', channel: 'C123', text: `<@${BOT}> hola` })
-      return [first, { ...first, answer: 'ignored' }]
+      return [first, { ...first }]
     },
     admitted: { kind: 'slack.message', content: 'hola', attachments: 0 },
   },
@@ -820,19 +822,24 @@ describe('admission table: mode × channel × event × subtype × bot id', () =>
       }
 
       if (row.admitted) {
+        // Every admitted copy is one post: one ts, and one hand-off per copy, all with one
+        // provider event id (pr01-slack-accept-mark X5: the reader keeps no Slack dedupe).
         const admittedTs = posts.filter(item => item.answer === 'ok').map(item => item.ts)
-        expect(admittedTs).toHaveLength(1)
-        await waitForCount(received, 1)
-        expect(received).toHaveLength(1)
-        const body = received[0]!.body
-        expect(received[0]!.path).toBe('/internal/slack/handoff')
-        expect(body.kind).toBe(row.admitted.kind)
-        expect(body.content).toBe(row.admitted.content)
-        expect(attachmentCount(body)).toBe(row.admitted.attachments)
-        expect(body.providerMessageTs).toBe(admittedTs[0])
-        expect(body.providerChannelId).toBe(row.channel)
-        expect(body.threadTs).toBe(row.admitted.threadTs ?? null)
-        expect('slackEventType' in body).toBe(false)
+        expect(new Set(admittedTs).size).toBe(1)
+        await waitForCount(received, admittedTs.length)
+        expect(received).toHaveLength(admittedTs.length)
+        expect(new Set(received.map(item => item.body.providerEventId)).size).toBe(1)
+        for (const handoff of received) {
+          const body = handoff.body
+          expect(handoff.path).toBe('/internal/slack/handoff')
+          expect(body.kind).toBe(row.admitted.kind)
+          expect(body.content).toBe(row.admitted.content)
+          expect(attachmentCount(body)).toBe(row.admitted.attachments)
+          expect(body.providerMessageTs).toBe(admittedTs[0])
+          expect(body.providerChannelId).toBe(row.channel)
+          expect(body.threadTs).toBe(row.admitted.threadTs ?? null)
+          expect('slackEventType' in body).toBe(false)
+        }
         return
       }
 
@@ -949,14 +956,14 @@ it('an app_mention is admitted in a mention-gated channel only, and its edit is 
       status: 200,
       body: { ok: true, ignored: true },
     })
-    // The edit carries the original post's client_msg_id: one provider event, one handoff.
-    expect(await postSlack(server, edited)).toEqual({
-      status: 200,
-      body: { ok: true, ignored: true },
-    })
+    // The edit carries the original post's client_msg_id: one provider event. The reader
+    // hands it off again with that id, and channel-reader's accept mark decides it
+    // (pr01-slack-accept-mark R6, X5).
+    expect(await postSlack(server, edited)).toEqual({ status: 200, body: { ok: true } })
 
-    await waitForCount(received, 1)
-    expect(received).toHaveLength(1)
+    await waitForCount(received, 2)
+    expect(received).toHaveLength(2)
+    expect(received[1]!.body.providerEventId).toBe(received[0]!.body.providerEventId)
     const body = received[0]!.body
     expect(body).toMatchObject({
       kind: 'slack.message',
@@ -1027,7 +1034,8 @@ it('thread_broadcast is admitted like a message', async () => {
   await withServer(M1, async ({ server, received }) => {
     const mentionIds = nextIds()
     // Slack delivers the same reply a second time as an app_mention with its own event id
-    // and the same client_msg_id: the first copy is handed off, the second is a duplicate.
+    // and the same client_msg_id: both copies are handed off with one provider event id,
+    // and channel-reader's accept mark decides the second (pr01-slack-accept-mark R11, X5).
     const appMentionCopy = post(
       'ok',
       {
@@ -1045,7 +1053,7 @@ it('thread_broadcast is admitted like a message', async () => {
       threadTs,
     })
     const withMention = post(
-      'ignored',
+      'ok',
       { shape: 'thread_broadcast', channel: 'C123', text: `<@${BOT}> hello channel`, threadTs },
       mentionIds
     )
@@ -1056,16 +1064,20 @@ it('thread_broadcast is admitted like a message', async () => {
       })
     }
 
-    // The mentioned reply arrived once, on the same server that refused the other two.
-    await waitForCount(received, 1)
-    expect(received).toHaveLength(1)
-    expect(received[0]!.body).toMatchObject({
-      kind: 'slack.message',
-      content: 'hello channel',
-      providerChannelId: 'C123',
-      providerMessageTs: mentionIds.ts,
-      threadTs,
-    })
+    // The mentioned reply arrived twice, with one provider event id, on the same server
+    // that refused the reply without a mention.
+    await waitForCount(received, 2)
+    expect(received).toHaveLength(2)
+    for (const handoff of received) {
+      expect(handoff.body).toMatchObject({
+        kind: 'slack.message',
+        content: 'hello channel',
+        providerChannelId: 'C123',
+        providerMessageTs: mentionIds.ts,
+        threadTs,
+      })
+    }
+    expect(received[1]!.body.providerEventId).toBe(received[0]!.body.providerEventId)
     expect('slackEventType' in received[0]!.body).toBe(false)
     expect(received.some(item => item.body.providerMessageTs === withoutMention.ts)).toBe(false)
   })

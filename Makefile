@@ -890,7 +890,9 @@ minikube-t2-hcc-stateless-cache-containment: ## Opt-in branch-owned T2 cache-con
 
 # Two Slack agent apps on one Host: a fake Slack provider replays recorded
 # envelopes to the approval reader and the lane checks which bot each message
-# reaches. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute directory.
+# reaches. For the run, control-api and the Host's channel-reader call the fake
+# provider instead of Slack. Set SLACK_LANE_EVIDENCE_DIR to an existing absolute
+# directory.
 .PHONY: minikube-t2-slack-bot-identity
 minikube-t2-slack-bot-identity: ## Run canonical T2 with the Slack bot identity lane as its health command (fake Slack provider, two bots on one Host)
 	@bash scripts/tests/test-slack-bot-identity-lane.sh
