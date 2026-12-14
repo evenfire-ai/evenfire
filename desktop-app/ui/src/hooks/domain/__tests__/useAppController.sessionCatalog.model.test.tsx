@@ -284,6 +284,8 @@ type Real = {
       unsent: boolean
       origin: string | undefined
       fromServer: boolean
+      /** A witness only (the model never reads it): the mark is on disk. */
+      markOnDisk: boolean
     }
   >
   /** Local activity (E10) this engine saw; a new engine starts from the index again. */
@@ -325,6 +327,17 @@ type Real = {
    * catalog proved the server took them, and the mark reaches the index.
    */
   catalogProven: Set<string>
+  /** Chats created here that the fake catalog listed at some point. */
+  listedHere: Set<string>
+  /** The next mark main gets is answered without being written (`MarkLost`). */
+  loseNextMark: boolean
+  /** Chats whose mark was lost in the current scope: only its memory has them. */
+  marksLost: Set<string>
+  /**
+   * Chats whose mark was lost in an earlier scope (or before a restart): the
+   * disk still lacks it, so they may show as drafts again (A4 Fuera).
+   */
+  marksLostEarlier: Set<string>
   /** Renames whose PATCH the host never answers (E12 pending): key → title. */
   pendingTitles: Map<string, string>
   /** Titles whose PATCH the fake host holds. */
@@ -709,6 +722,14 @@ function checkL1(
   const undetermined = new Set([
     ...real.unloadedActivity,
     ...real.acceptedHere,
+    ...real.marksLostEarlier,
+    // Listed by the catalog and still a candidate (not proven yet, or local
+    // activity within the grace): its row may keep the server activity of a
+    // page that brought it, which the model does not track. Past the grace a
+    // proven chat is judged.
+    ...[...real.listedHere].filter(
+      k => !real.catalogProven.has(k) || now() - localActivity(real, k) < CATALOG_LAG_GRACE_MS
+    ),
     ...[...real.local.values()]
       .filter(
         l =>
@@ -788,6 +809,7 @@ async function syncLocalIndex(real: Real) {
           !real.catalogProven.has(`${agent}:${chat.id}`),
         origin: chat.origin,
         fromServer: chat.updatedAtFromServer === true,
+        markOnDisk: chat.serverAcknowledged === true,
       })
     }
   }
@@ -1109,6 +1131,7 @@ class TeamSwitch extends Step {
     real.bumps.clear()
     real.bumpOrder.clear()
     real.known.clear()
+    forgetLostMarksOfScope(real)
     real.unloadedActivity.clear()
     // A new scope drops every hold: that release (E9) forces its own heads.
     if ([A, B, C].some(agent => view(real).isHostAccessBlocked(agent))) grantForcedHead(real)
@@ -1443,7 +1466,88 @@ class RemoteListLocal extends Step {
     const [agent, chatId] = keys[this.pick % keys.length]!.split(':') as [string, string]
     real.clock.offset += 1_000
     server.addRows([dbRow(agent, chatId, now(), { messageCount: 2 })])
+    real.listedHere.add(`${agent}:${chatId}`)
     witness('remoteListLocal')
+  }
+}
+
+/** A scope change or a restart leaves only the disk: a lost mark is gone with the memory. */
+function forgetLostMarksOfScope(real: Real) {
+  for (const key of real.marksLost) real.marksLostEarlier.add(key)
+  real.marksLost.clear()
+}
+
+/** Main answers the next acknowledgement mark without writing it. */
+class MarkLost extends Step {
+  label() {
+    return 'markLost'
+  }
+  async apply(real: Real) {
+    real.loseNextMark = true
+  }
+}
+
+/**
+ * One step of the sequence V36 exists for: a chat answered at once, its mark
+ * lost by main, the catalog listing it with messages and a head that proves
+ * it. What follows (hiding, the grace, facades, restarts) is left to the run.
+ */
+class ProveWithLostMark extends Step {
+  selects = true
+  wakes = true
+  label() {
+    return 'proveWithLostMark'
+  }
+  async apply(real: Real) {
+    const before = new Set(real.answeredHere)
+    await new SendFirst('answered', 'rest').apply(real)
+    // The send's writes land before the clock moves, as `run` does at rest.
+    await drain(real)
+    const key = [...real.answeredHere].find(k => !before.has(k))
+    if (!key) return
+    const [agent, chatId] = key.split(':') as [string, string]
+    // Away from k first: reconciling the open chat once the catalog lists it
+    // would hydrate its server turn, and the disk would hold the mark anyway.
+    real.clock.offset += 1_000
+    await gesture(real, () => view(real).handleCreateChat())
+    real.loseNextMark = true
+    real.clock.offset += 1_000
+    real.servers[currentServerTeam(real)].addRows([
+      dbRow(agent, chatId, now(), { messageCount: 2 }),
+    ])
+    real.listedHere.add(key)
+    await new SettledHead('rest').apply(real)
+    // A mark that never left (the head did not prove it) is not lost.
+    real.loseNextMark = false
+  }
+}
+
+/**
+ * The rest of that sequence: the newest proven chat hidden elsewhere, the
+ * clock past the grace, a head without it, then its agent selected again so
+ * its facade reads the index (which lacks the lost mark).
+ */
+class HideAndRevisit extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  label() {
+    return 'hideAndRevisit'
+  }
+  async apply(real: Real) {
+    const key = [...real.catalogProven].pop()
+    if (!key) return
+    const [agent] = key.split(':') as [Agent, string]
+    for (const team of ['team-1', 'team-2'] as const) {
+      real.servers[team].hideWhere(r => `${r.hostRef}:${r.chatId}` === key)
+    }
+    real.clock.offset += CATALOG_LAG_GRACE_MS + 1_000
+    await new SettledHead('rest').apply(real)
+    const other: Agent = agent === A ? B : A
+    await new SelectAgent(other, 'rest').apply(real)
+    await drain(real)
+    await new SelectAgent(agent, 'rest').apply(real)
+    await drain(real)
   }
 }
 
@@ -1673,6 +1777,7 @@ class Restart extends Step {
     real.bumps.clear()
     real.bumpOrder.clear()
     real.known.clear()
+    forgetLostMarksOfScope(real)
     real.unloadedActivity.clear()
     real.holdAt.clear()
     // The rename queue lives in the renderer: a new one starts empty.
@@ -1770,6 +1875,9 @@ async function finalHead(real: Real) {
   for (const key of real.catalogProven) {
     const entry = real.local.get(key)
     if (entry && !entry.unsent) witness('catalog-proven chats judged')
+    if (entry && !entry.unsent && real.marksLost.has(key) && !entry.markOnDisk) {
+      witness('catalog-proven chats judged with the mark lost')
+    }
   }
   witness(
     'L-F1 past grace',
@@ -2027,6 +2135,27 @@ async function setup(
       return { title }
     }
   )
+  // `MarkLost`: main answers the next mark without writing it (a failed write
+  // it does not report). The model learns which chats that mark named.
+  const markToDisk = clerum.chat.markServerAcknowledged.getMockImplementation() as (
+    scope: unknown,
+    marks: Array<{ agent: string; chatId: string }>
+  ) => Promise<void>
+  clerum.chat.markServerAcknowledged.mockImplementation(
+    async (scope: unknown, marks: Array<{ agent: string; chatId: string }>) => {
+      const keys = marks.map(mark => `${mark.agent}:${mark.chatId}`)
+      if (real.loseNextMark) {
+        real.loseNextMark = false
+        for (const key of keys) real.marksLost.add(key)
+        return
+      }
+      await markToDisk(scope, marks)
+      for (const key of keys) {
+        real.marksLost.delete(key)
+        real.marksLostEarlier.delete(key)
+      }
+    }
+  )
   trackStoreIo(clerum)
   const bridge = clerum as unknown as {
     notifications: { isSupported: ReturnType<typeof vi.fn> }
@@ -2055,6 +2184,10 @@ async function setup(
     acceptedHere: new Set(),
     answeredHere: new Set(),
     catalogProven: new Set(),
+    listedHere: new Set(),
+    loseNextMark: false,
+    marksLost: new Set(),
+    marksLostEarlier: new Set(),
     pendingTitles: new Map(),
     retainedTitles,
     loadsSeen: new Map(),
@@ -2442,8 +2575,10 @@ describe('session lists — reference model (F4d2)', () => {
       path: process.env.LIST_MODEL_PROVEN_PATH,
       commands: [
         fc.constant(new SelectAgent(A, 'rest')),
-        ...[1, 2, 3].map(() => settleArb.map(after => new SendFirst('answered', after))),
-        settleArb.map(after => new SendFirst('failed', after)),
+        // Sends at rest: overlapping sends move activity stamps in ways this
+        // run does not look at; the full mix covers them.
+        ...[1, 2, 3].map(() => fc.constant(new SendFirst('answered', 'rest'))),
+        fc.constant(new SendFirst('failed', 'rest')),
         ...[1, 2, 3].map(() =>
           fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteListLocal(pick, after))
         ),
@@ -2452,6 +2587,11 @@ describe('session lists — reference model (F4d2)', () => {
         ),
         fc.constant(new SettledHead('rest')),
         fc.constant(new SettledHead('rest')),
+        ...[1, 2].map(() => settleArb.map(after => new MarkLost(after))),
+        ...[1, 2, 3].map(() => fc.constant(new ProveWithLostMark('rest'))),
+        ...[1, 2].map(() => fc.constant(new HideAndRevisit('rest'))),
+        settleArb.map(after => new SelectAgent(B, after)),
+        settleArb.map(after => new SelectAgent(A, after)),
         settleArb.map(after => new AdvanceClock(CATALOG_LAG_GRACE_MS + 1_000, after)),
         settleArb.map(after => new Focus(after)),
         fc.constant(new Restart('rest')),
@@ -2461,6 +2601,9 @@ describe('session lists — reference model (F4d2)', () => {
     if (!process.env.LIST_MODEL_PROVEN_PATH) {
       expect(witnessed.get('catalog-proven chats judged') ?? 0).toBeGreaterThan(0)
       expect(witnessed.get('proven mark on disk') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('catalog-proven chats judged with the mark lost') ?? 0).toBeGreaterThan(
+        0
+      )
     }
   }, 600_000)
 
