@@ -21,7 +21,13 @@ export interface CutFunctionCall {
 
 export async function openAiFamilyLengthResponse(
   calls: CutFunctionCall[],
-  opts: { completionTokens?: number } = {}
+  opts: {
+    completionTokens?: number
+    /** Text the model wrote before the calls; the recording has none. */
+    content?: string
+    /** Extra message field that reasoning endpoints such as Z.AI send. */
+    reasoningContent?: string
+  } = {}
 ): Promise<ToolCompletionResponse> {
   const response = structuredClone(RECORDED_TOOLS_RESPONSE)
   const choice = response.choices[0]
@@ -32,6 +38,10 @@ export async function openAiFamilyLengthResponse(
     id: call.id,
     function: { name: call.name, arguments: call.arguments },
   }))
+  if (opts.content !== undefined) choice.message.content = opts.content
+  if (opts.reasoningContent !== undefined) {
+    choice.message.reasoning_content = opts.reasoningContent
+  }
   if (opts.completionTokens !== undefined) {
     response.usage.completion_tokens = opts.completionTokens
     response.usage.total_tokens = response.usage.prompt_tokens + opts.completionTokens
