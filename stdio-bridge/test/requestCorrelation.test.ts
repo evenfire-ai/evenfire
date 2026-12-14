@@ -2,14 +2,15 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import path from 'node:path'
 import { StdioBridge } from '../src/bridge'
 import { BridgeConfig } from '../src/types'
+import { freePort } from './freePort'
 
 const MOCK_SERVER = path.resolve(__dirname, 'mock-correlation-server.js')
 
-function makeConfig(): BridgeConfig {
+function makeConfig(port: number): BridgeConfig {
   return {
     command: 'node',
     args: [MOCK_SERVER],
-    port: 0,
+    port,
     healthPath: '/health',
     restartMax: 0,
     restartDelay: 100,
@@ -57,7 +58,7 @@ describe('StdioBridge request correlation', () => {
   })
 
   async function start(): Promise<number> {
-    bridge = new StdioBridge(makeConfig())
+    bridge = new StdioBridge(makeConfig(await freePort()))
     await bridge.start()
     return bridge.getPort()
   }

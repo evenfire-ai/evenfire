@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
 import http from 'node:http'
 import { StdioBridge } from '../src/bridge'
+import { freePort } from './freePort'
 
 interface ChildMessage {
   jsonrpc: '2.0'
@@ -63,7 +64,7 @@ const seen = { sameIdOverlap: 0, timeouts: 0, exits: 0, lateAnswers: 0 }
 
 function post(port: number, body: unknown): Promise<Reply> {
   return new Promise((resolve, reject) => {
-    const req = http.request({ host: 'localhost', port, method: 'POST', agent: false }, res => {
+    const req = http.request({ host: '127.0.0.1', port, method: 'POST', agent: false }, res => {
       let text = ''
       res.on('data', chunk => (text += chunk))
       res.on('end', () => resolve(JSON.parse(text) as Reply))
@@ -196,7 +197,7 @@ describe('request correlation model', () => {
           const bridge = new StdioBridge({
             command: 'unused',
             args: [],
-            port: 0,
+            port: await freePort(),
             healthPath: '/health',
             restartMax: 1000,
             restartDelay: 10,
