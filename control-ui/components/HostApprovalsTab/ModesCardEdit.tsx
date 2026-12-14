@@ -134,10 +134,13 @@ function HighestModeGroup({ card, saving }: { card: ModesCard; saving: boolean }
 /**
  * "Who can run above Manual from a channel". No radio is checked on an agent
  * with no approval settings of its own, or for a stored policy that is none of
- * the three; the group then says so, and Save waits for a choice.
+ * the three; the group then says so, and Save waits for a choice. The prompt
+ * also describes the group, so a screen reader that tabs into the radios
+ * reads it.
  */
 function PolicyGroup({ card, saving }: { card: ModesCard; saving: boolean }) {
   const name = useId()
+  const promptId = useId()
   const { base, draft } = card.state
   const stored = cardSettingsOf(base.block).policy
   let prompt: string | null = null
@@ -146,9 +149,16 @@ function PolicyGroup({ card, saving }: { card: ModesCard; saving: boolean }) {
     prompt = unknownPolicyChoiceText(stored.unknown)
   }
   return (
-    <fieldset className="cu-host-approvals-tab__card-group">
+    <fieldset
+      aria-describedby={prompt === null ? undefined : promptId}
+      className="cu-host-approvals-tab__card-group"
+    >
       <legend className="cu-host-approvals-tab__card-legend">{WHO_CAN_RAISE_LABEL}</legend>
-      {prompt === null ? null : <p className="cu-host-approvals-tab__note">{prompt}</p>}
+      {prompt === null ? null : (
+        <p className="cu-host-approvals-tab__note" id={promptId}>
+          {prompt}
+        </p>
+      )}
       {POLICY_CHOICES.map(({ value, label, description }) => (
         <Choice
           checked={draft.policy === value}

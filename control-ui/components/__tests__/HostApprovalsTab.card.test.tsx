@@ -822,6 +822,36 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       tab.unmount()
     })
 
+    it.each([
+      {
+        name: 'an agent with no settings of its own',
+        approval: undefined,
+        prompt: () => INHERITED_POLICY_TEXT,
+      },
+      {
+        name: 'an unknown stored policy',
+        approval: { modeCeiling: 'auto', defaultPolicy: 'someone_else' },
+        prompt: () => unknownPolicyChoiceText('someone_else'),
+      },
+    ])(
+      'the policy group is described by its prompt until a policy is chosen ($name)',
+      async ({ approval, prompt }) => {
+        const { tab } = await showTab(approval)
+        openEdit()
+        // A screen reader that tabs into the radios reads why Save waits.
+        expect(group(WHO_CAN_RAISE_LABEL)).toHaveAccessibleDescription(
+          expect.stringContaining(prompt())
+        )
+
+        fireEvent.click(radio('Everyone'))
+        expect(group(WHO_CAN_RAISE_LABEL)).not.toHaveAccessibleDescription(
+          expect.stringContaining(prompt())
+        )
+        expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
+        tab.unmount()
+      }
+    )
+
     describe('U33 (B22, D14) the listed people', () => {
       it('U33 a spaced entry, an invisible character and a repeat each show their error and disable Save; blank lines are dropped', async () => {
         const { tab } = await showTab(SKETCH_BLOCK)
