@@ -2,7 +2,6 @@
 # Contract tests for the public local Minikube T0/T1/T2 tooling.
 set -euo pipefail
 set +x
-set +u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 MINIKUBE_DIR="$ROOT/scripts/minikube"
@@ -13,9 +12,6 @@ T2="$MINIKUBE_DIR/t2.sh"
 T0="$MINIKUBE_DIR/t0.sh"
 GFS_FILTER="$MINIKUBE_DIR/filter-gfs-resources.py"
 COMMON="$MINIKUBE_DIR/t2-common.sh"
-TMP_ROOT="$TMPDIR"
-if [ -z "$TMP_ROOT" ]; then TMP_ROOT=/tmp; fi
-set -u
 
 for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minikube-profile-readiness.sh" "$COMMON" "$PREFLIGHT" "$T2" "$T1" "$T0" \
   "$ROOT/scripts/e2e/real-postgres-local-preflight.sh" \
@@ -61,7 +57,7 @@ for file in "$MINIKUBE_DIR/profile-readiness.sh" "$ROOT/scripts/tests/test-minik
   bash -n "$file"
 done
 
-tmp="$(mktemp -d "$TMP_ROOT/evenfire-t2-contract.XXXXXX")"
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-t2-contract.XXXXXX")"
 scenarios_pid=
 docker_env_pid=
 auth_build_pid=
@@ -78,6 +74,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Keep child logs and caches under the contract's EXIT cleanup.
+export TMPDIR="$tmp"
 
 # These suites own their temporary repositories and mock cluster/Docker
 # state. Run them while the remaining contracts execute, using the existing
@@ -156,7 +154,7 @@ echo 'PASS: MCP Host unit handoff requires successful tests and matching inputs'
 "$ROOT/scripts/tests/test-minikube-t1-port-forward-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t2-process-owner.sh"
 "$ROOT/scripts/tests/test-minikube-t1-reporter-report.sh"
-CODEX_SCRATCH_ROOT="$TMP_ROOT" node --test "$ROOT/scripts/tests/password-recovery-suite-contract.test.mjs"
+CODEX_SCRATCH_ROOT="$tmp" node --test "$ROOT/scripts/tests/password-recovery-suite-contract.test.mjs"
 "$ROOT/scripts/tests/test-minikube-explicit-context.sh"
 "$ROOT/scripts/tests/test-minikube-t2-evidence.sh"
 "$ROOT/scripts/tests/test-minikube-targeted-health.sh"
@@ -166,7 +164,7 @@ CODEX_SCRATCH_ROOT="$TMP_ROOT" node --test "$ROOT/scripts/tests/password-recover
 "$ROOT/scripts/tests/test-minikube-k8s-api-egress-policy.sh"
 "$ROOT/scripts/tests/test-minikube-writer-recovery-state.sh"
 "$ROOT/scripts/tests/test-minikube-fenced-recovery-render.sh"
-python3 - "$GFS_FILTER" "$TMP_ROOT" <<'PY'
+python3 - "$GFS_FILTER" "$tmp" <<'PY'
 import os
 import py_compile
 import sys
