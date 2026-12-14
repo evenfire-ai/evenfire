@@ -500,11 +500,12 @@ describe('reader adapter binding', () => {
         .filter(({ call }) => call[0] === 'telegram' && call[1].name === 't-b')
       expect(tbPollLookups).toHaveLength(cycle)
       expect(tbPollLookups.every(({ result }) => result === undefined)).toBe(true)
-      // Two lookups name t-b per cycle, the poll's and the workflow
-      // notification poll's; only the first lookup of the test logs the miss.
+      // The poll's lookup is the only one that names t-b: the workflow
+      // notification poll reads targets built when the adapters were bound, and
+      // t-b has none. Only the first lookup of the test logs the miss.
       expect(
         refLookup.mock.calls.filter(([medium, ref]) => medium === 'telegram' && ref.name === 't-b')
-      ).toHaveLength(2 * cycle)
+      ).toHaveLength(cycle)
       expect(warnedEvents('channel_adapter_missing')).toEqual([missingAdapter('telegram', 't-b')])
     }
     expect(state.adapters).toHaveLength(1)

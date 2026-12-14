@@ -4,13 +4,16 @@
 //   secrets   the fake provider's apps.json Secret and each fake app's
 //             credentials Secret;
 //   channels  each fake app's Slack CommunicationChannel on the given Host, with
-//             replyOnlyWhenMentioned true. It holds no token.
+//             replyOnlyWhenMentioned true and an access that names one Evenfire
+//             user. control-api links a Slack sender by email only when the
+//             matched user may use the receiving channel. It holds no token.
 // The lane creates the Secrets first and the channels last, once the fake pod
 // answers. Bot tokens and signing secrets are generated here for each run and
 // only ever written to the stdout of `secrets`, which the lane pipes into
 // `kubectl create -f -`.
 //
-//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <secrets|channels>
+//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId> \
+//     <secrets|channels>
 
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -29,8 +32,12 @@ function credentialsSecretName(channel) {
   return `cc-${channel}-credentials`
 }
 
-function buildLaneObjects(fixture, { namespace, hostRef, readerOrigin }, random = randomHex) {
-  for (const [name, value] of Object.entries({ namespace, hostRef, readerOrigin })) {
+function buildLaneObjects(
+  fixture,
+  { namespace, hostRef, readerOrigin, accessUserId },
+  random = randomHex
+) {
+  for (const [name, value] of Object.entries({ namespace, hostRef, readerOrigin, accessUserId })) {
     if (!value) throw new Error(`${name} is required`)
   }
   const apps = {}
@@ -69,6 +76,7 @@ function buildLaneObjects(fixture, { namespace, hostRef, readerOrigin }, random 
       metadata: { name: channel, namespace, labels: LANE_LABELS },
       spec: {
         hostRef,
+        access: { users: [accessUserId] },
         credentialsSecretRef: { name: credentialsSecretName(channel) },
         slackSettings: {
           botHandle: fixture.apps[key].userName,
@@ -89,15 +97,15 @@ const PHASE_KINDS = new Map([
 ])
 
 function main(argv) {
-  const [fixturePath, namespace, hostRef, readerOrigin, phase] = argv
+  const [fixturePath, namespace, hostRef, readerOrigin, accessUserId, phase] = argv
   const kind = PHASE_KINDS.get(phase)
   if (!fixturePath || !kind) {
     throw new Error(
-      'usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <secrets|channels>'
+      'usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId> <secrets|channels>'
     )
   }
   const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
-  const list = buildLaneObjects(fixture, { namespace, hostRef, readerOrigin })
+  const list = buildLaneObjects(fixture, { namespace, hostRef, readerOrigin, accessUserId })
   const items = list.items.filter(item => item.kind === kind)
   process.stdout.write(`${JSON.stringify({ ...list, items })}\n`)
 }

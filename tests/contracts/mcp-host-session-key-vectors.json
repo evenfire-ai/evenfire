@@ -1,5 +1,5 @@
 {
-  "description": "Pairs of chat messages, each given by the four Message fields that channel-reader sends to mcp-host (sender, channelType, channelId, threadId; an absent threadId is an omitted key). sameSession says whether mcp-host puts the two messages in one session. mcp-host builds its session key from these fields with serializeSessionKey (mcp-host/src/session/types.ts) in MessageHandler (mcp-host/src/messageHandler.ts); channel-reader groups the same messages with mcpHostSessionOf (channel-reader/src/main.ts) to retire the pending approvals of a session. Both packages test their grouping against these pairs: only the grouping is compared, never the key strings.",
+  "description": "Pairs of chat messages, each given by the Message fields that channel-reader sends to mcp-host: sender, channelType, channelId, threadId (an absent threadId is an omitted key) and, for a message delivered through a CommunicationChannel, providerTarget (the message's providerIdentity.providerTarget: hostRef, communicationChannelNamespace, communicationChannelName; an absent providerTarget is an omitted key). sameSession says whether mcp-host puts the two messages in one session. mcp-host builds its session key from these fields with resolveCanonicalSessionKey (mcp-host/src/session/types.ts) in MessageHandler (mcp-host/src/messageHandler.ts); for Slack, Teams and Telegram its channel part ends in |cc=<namespace>/<name> when hostRef, namespace and name are all non-empty, so two CommunicationChannels of one conversation get two sessions; email and other channel types get no suffix, and neither does a message without a complete providerTarget. channel-reader groups the same messages with mcpHostSessionOf (channel-reader/src/main.ts) to retire the pending approvals of a session. Both packages test their grouping against these pairs: only the grouping is compared, never the key strings.",
   "leftOut": [
     "A literal channel id or thread id 'default': serializeSessionKey writes 'default' for an empty id, so mcp-host puts 'default' and an absent id in one session, while mcpHostSessionOf keeps them apart. Telegram never sends that value: its chat and thread ids are numbers.",
     "Ids that contain ':': serializeSessionKey joins the four parts with ':', so two messages whose channel id and thread id split differently around a ':' can get one mcp-host key while mcpHostSessionOf keeps them apart. Telegram ids never contain ':'."
@@ -40,6 +40,24 @@
       "label": "different channel",
       "a": { "sender": "123456", "channelType": "telegram", "channelId": "-1009001", "threadId": "4242" },
       "b": { "sender": "123456", "channelType": "telegram", "channelId": "-1009002", "threadId": "4242" },
+      "sameSession": false
+    },
+    {
+      "label": "same Slack sender and conversation through two CommunicationChannels",
+      "a": { "sender": "U0123ABCD", "channelType": "slack", "channelId": "C0123WXYZ", "providerTarget": { "hostRef": "ns/host-a", "communicationChannelNamespace": "channels", "communicationChannelName": "cc-a" } },
+      "b": { "sender": "U0123ABCD", "channelType": "slack", "channelId": "C0123WXYZ", "providerTarget": { "hostRef": "ns/host-a", "communicationChannelNamespace": "channels", "communicationChannelName": "cc-b" } },
+      "sameSession": false
+    },
+    {
+      "label": "same Slack sender and conversation through one CommunicationChannel",
+      "a": { "sender": "U0123ABCD", "channelType": "slack", "channelId": "C0123WXYZ", "providerTarget": { "hostRef": "ns/host-a", "communicationChannelNamespace": "channels", "communicationChannelName": "cc-a" } },
+      "b": { "sender": "U0123ABCD", "channelType": "slack", "channelId": "C0123WXYZ", "providerTarget": { "hostRef": "ns/host-a", "communicationChannelNamespace": "channels", "communicationChannelName": "cc-a" } },
+      "sameSession": true
+    },
+    {
+      "label": "same Telegram sender, chat and thread through two CommunicationChannels",
+      "a": { "sender": "123456", "channelType": "telegram", "channelId": "-1009001", "threadId": "4242", "providerTarget": { "hostRef": "ns/host-a", "communicationChannelNamespace": "channels", "communicationChannelName": "cc-a" } },
+      "b": { "sender": "123456", "channelType": "telegram", "channelId": "-1009001", "threadId": "4242", "providerTarget": { "hostRef": "ns/host-a", "communicationChannelNamespace": "channels", "communicationChannelName": "cc-b" } },
       "sameSession": false
     }
   ]

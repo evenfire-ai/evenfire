@@ -6,6 +6,14 @@ import type { K8sGateway } from '../src/k8s.js'
 import { adminResourcesLogger, createAdminResourcesRouter } from '../src/routes/admin/resources.js'
 import { K8sNotFoundError } from '../src/services/resourceService.js'
 
+// The channel delete disables the channel's account rows in the database;
+// these route tests have no database, so the service is replaced and its call
+// asserted where the delete succeeds.
+const identityMocks = vi.hoisted(() => ({
+  disableCommunicationChannelAccounts: vi.fn(),
+}))
+vi.mock('../src/services/externalChannelIdentityService.js', () => identityMocks)
+
 const gatewayMock = {
   createResource: vi.fn(),
   deleteResource: vi.fn(),
@@ -81,6 +89,7 @@ function expectChannelRead(): void {
 describe('admin communicationchannels: credentialsSecretRef names the own Secret only', () => {
   beforeEach(() => {
     Object.values(gatewayMock).forEach(fn => fn.mockReset())
+    identityMocks.disableCommunicationChannelAccounts.mockReset().mockResolvedValue(0)
     // Every call succeeds, so a request that a route fails to refuse ends in 200 or 201.
     gatewayMock.getResource.mockResolvedValue(storedChannel(BARE_SPEC))
     gatewayMock.getSecret.mockImplementation(async (name: string) => ({
@@ -373,6 +382,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
         'channels'
       )
       expectNoSecretCall()
+      expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
+        'channels/foo'
+      )
       expect(warn).toHaveBeenCalledTimes(1)
       expect(warn).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -414,6 +426,9 @@ describe('admin communicationchannels: credentialsSecretRef names the own Secret
 
     expect(res.status).toBe(200)
     expect(gatewayMock.deleteSecret).toHaveBeenCalledWith(OWN, 'channels', IDENTITY)
+    expect(identityMocks.disableCommunicationChannelAccounts).toHaveBeenCalledExactlyOnceWith(
+      'channels/foo'
+    )
     expect(warn).not.toHaveBeenCalled()
   })
 

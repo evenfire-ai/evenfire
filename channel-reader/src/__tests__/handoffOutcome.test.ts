@@ -560,9 +560,9 @@ describe('authorization outcomes inside the job', () => {
       },
       replies: () => [...h.sent.map(s => s.content), ...h.ephemeral.map(e => e.content)],
       unresolvedNotice:
-        "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
-        'profile UI, open Social channels > Slack and choose Connect Slack. ' +
-        'If you think you should already have access, contact your admin.',
+        "I can't accept messages from this Slack account. Contact your organization's admin. " +
+        'If you use Evenfire with a different email, link this account from your Evenfire ' +
+        'profile: Social channels > Slack.',
       marks: () => h.entries.size,
       acceptMarks: 1,
       acceptRefusals: () => acceptDuplicateLines().length,
