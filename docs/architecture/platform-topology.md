@@ -1090,7 +1090,7 @@ you to expect:
 1. **WRC source lives in `workflow-recipes/`** — and ships as its own `workflow-recipes` Deployment (port 8082) alongside HCC (port 8081) in `control-plane`, not inside the HCC process.
 2. **MCP Proxy is optional** — controlled by `MCP_PROXY_ENABLED` feature flag (default: false). When disabled, mcp-host connects directly to MCP servers.
 3. **mcp-host excluded from HCC runtime namespaces** — NetworkPolicies for mcp-host are managed manually, not by HCC's automatic NetworkPolicy reconciler. This prevents HCC from blocking its own control plane communications.
-4. **stdio-bridge as init container + HTTP proxy** — the bridge binary is loaded via init container into emptyDir shared volume, not pre-baked into MCP server images. The bridge implements a direct HTTP-to-stdio proxy with JSON-RPC ID correlation (using a `Map<id, PendingRequest>` pattern), not the MCP SDK's `StreamableHTTPServerTransport` (which requires `server.connect(transport)` and is designed for MCP server implementations, not proxy use cases).
+4. **stdio-bridge as init container + HTTP proxy** — the bridge binary is loaded via init container into emptyDir shared volume, not pre-baked into MCP server images. The bridge implements a direct HTTP-to-stdio proxy with JSON-RPC ID correlation (using a `Map<id, PendingRequest>` keyed by an id the bridge issues; the caller's id is put back on the answer), not the MCP SDK's `StreamableHTTPServerTransport` (which requires `server.connect(transport)` and is designed for MCP server implementations, not proxy use cases).
 
 ---
 

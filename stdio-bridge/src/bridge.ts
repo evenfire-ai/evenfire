@@ -7,6 +7,8 @@ import http from 'node:http'
 import { BridgeConfig } from './types'
 
 interface PendingRequest {
+  /** The caller's own JSON-RPC id, put back on whatever answer the caller receives. */
+  clientId: string | number
   resolve: (response: JSONRPCMessage) => void
   timer: ReturnType<typeof setTimeout>
 }
@@ -18,7 +20,10 @@ export class StdioBridge {
   private initialized: boolean = false
   private restartCount: number = 0
   private shuttingDown: boolean = false
-  private pending: Map<string | number, PendingRequest> = new Map()
+  // Keyed by the id this bridge issues for each request it sends to the child. Ids are never
+  // reused, also not after the child restarts.
+  private pending: Map<number, PendingRequest> = new Map()
+  private lastRequestId: number = 0
 
   constructor(config: BridgeConfig) {
     this.config = config
@@ -65,26 +70,26 @@ export class StdioBridge {
 
     // Route stdio responses back to pending HTTP requests
     this.stdioTransport.onmessage = (message: JSONRPCMessage) => {
-      if ('id' in message && message.id != null) {
-        const pending = this.pending.get(message.id)
-        if (pending) {
-          clearTimeout(pending.timer)
-          this.pending.delete(message.id)
-          pending.resolve(message)
-        }
-      }
-      // Notifications (no id) are logged but not routed back
+      // Only a response (an id and no method) answers a pending request. Requests and
+      // notifications from the child are not routed back.
+      if ('method' in message || !('id' in message) || message.id == null) return
+      const requestId = message.id as number
+      const pending = this.pending.get(requestId)
+      if (!pending) return
+      clearTimeout(pending.timer)
+      this.pending.delete(requestId)
+      pending.resolve({ ...message, id: pending.clientId })
     }
 
     this.stdioTransport.onclose = () => {
       console.log('[stdio-bridge] stdio process closed')
       this.initialized = false
       // Reject all pending requests
-      for (const [id, pending] of this.pending) {
+      for (const pending of this.pending.values()) {
         clearTimeout(pending.timer)
         pending.resolve({
           jsonrpc: '2.0',
-          id: id as number,
+          id: pending.clientId,
           error: { code: -32603, message: 'stdio process closed' },
         })
       }
@@ -107,24 +112,41 @@ export class StdioBridge {
 
   private sendAndWait(message: JSONRPCMessage, timeoutMs: number = 30000): Promise<JSONRPCMessage> {
     return new Promise(resolve => {
+      // A cancellation stops here: its requestId is the caller's id, and the child only knows
+      // the ids this bridge issues.
+      const isCancellation = 'method' in message && message.method === 'notifications/cancelled'
+
       if (!('id' in message) || message.id == null) {
         // Notification — send fire-and-forget
-        this.stdioTransport?.send(message)
+        if (!isCancellation) {
+          this.stdioTransport?.send(message)
+        }
         resolve({ jsonrpc: '2.0', id: 0, result: {} })
         return
       }
 
-      const timer = setTimeout(() => {
-        this.pending.delete(message.id as string | number)
+      const clientId = message.id as string | number
+      if (isCancellation) {
         resolve({
           jsonrpc: '2.0',
-          id: message.id as number,
+          id: clientId,
+          error: { code: -32601, message: 'Method not found' },
+        })
+        return
+      }
+      this.lastRequestId += 1
+      const requestId = this.lastRequestId
+      const timer = setTimeout(() => {
+        this.pending.delete(requestId)
+        resolve({
+          jsonrpc: '2.0',
+          id: clientId,
           error: { code: -32603, message: 'Request timeout' },
         })
       }, timeoutMs)
 
-      this.pending.set(message.id as string | number, { resolve, timer })
-      this.stdioTransport?.send(message)
+      this.pending.set(requestId, { clientId, resolve, timer })
+      this.stdioTransport?.send({ ...message, id: requestId })
     })
   }
 
@@ -153,6 +175,18 @@ export class StdioBridge {
         try {
           const body = await this.readBody(req)
           const message: JSONRPCMessage = JSON.parse(body)
+          if (Array.isArray(message)) {
+            // The bridge forwards one message per POST.
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                id: null,
+                error: { code: -32600, message: 'JSON-RPC batches are not supported' },
+              })
+            )
+            return
+          }
           const response = await this.sendAndWait(message)
 
           res.writeHead(200, {
@@ -251,11 +285,11 @@ export class StdioBridge {
     console.log('[stdio-bridge] Stopping...')
 
     // Reject all pending requests
-    for (const [id, pending] of this.pending) {
+    for (const pending of this.pending.values()) {
       clearTimeout(pending.timer)
       pending.resolve({
         jsonrpc: '2.0',
-        id: id as number,
+        id: pending.clientId,
         error: { code: -32603, message: 'Bridge shutting down' },
       })
     }
