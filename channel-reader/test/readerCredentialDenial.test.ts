@@ -386,6 +386,26 @@ describe('reader credential denial', () => {
     expect(secretReads(S2)).toBe(1)
   })
 
+  it('start succeeds and reads no Secret when no channel configures a medium', async () => {
+    const noMedium = telegramChannel('c1', S1)
+    noMedium.spec = {
+      hostRef: noMedium.spec.hostRef,
+      credentialsSecretRef: noMedium.spec.credentialsSecretRef,
+    }
+    state.view = [noMedium]
+    state.secrets.set(S1, 403)
+    const reader = newReader()
+    const loop = loopDriver(reader)
+
+    await loop.start()
+
+    // Liveness witness: start() serves the channel that names the forbidden Secret.
+    expect(channelNames(reader)).toEqual(['c1'])
+    expect(secretReads(S1)).toBe(0)
+    expect(connectCalls()).toBe(0)
+    await loop.end()
+  })
+
   it.each([500, 401] as const)(
     'start rejects on an error that is not a denial (%s)',
     async code => {
