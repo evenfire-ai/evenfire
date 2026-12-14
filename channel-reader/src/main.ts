@@ -3,11 +3,13 @@ import http from 'node:http'
 import {
   type AdapterPlan,
   type PlannedAdapter,
+  adapterPlansEqual,
   channelsByAdapterMedium,
   hasSlackChannelConfig,
   hasTeamsChannelConfig,
   planAdapters,
   providerTargetFromChannel,
+  telegramChatsToDrop,
 } from './adapterPlan'
 import {
   TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
@@ -944,6 +946,11 @@ export class ChannelReader {
    * though the channel set already equals the candidate.
    */
   private adapterSwapComplete: boolean = true
+  /**
+   * What the connected adapters were built from; null while a swap runs, after
+   * one that failed and before the first one ends. Holds credentials: never log it.
+   */
+  private appliedAdapterPlan: AdapterPlan | null = null
   private rpcClient: ChannelReaderRpcClient
   private notificationDeliveryClient: NotificationDeliveryClient | null
   private sleepImpl: (ms: number) => Promise<void>
@@ -1196,14 +1203,12 @@ export class ChannelReader {
    * Initialize channel adapters for the current channel set from credentials
    * that `prepareCredentials` resolved. If no channels are loaded yet (zero
    * CRDs match the hostRef filter), logs a warning and returns. The CRD
-   * watcher will trigger a restart when channels appear.
+   * watcher will trigger a restart when channels appear. Returns the plan the
+   * adapters were built from; it holds credentials.
    */
-  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<void> {
+  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<AdapterPlan> {
     console.log('[Main] Initializing channel adapters...')
-    this.adapterKeysByCommunicationChannel.clear()
-    this.loggedMissingAdapters.clear()
-    this.adapterKeysByRuntimeChannel.clear()
-    this.defaultAdapterKeyByChannelType.clear()
+    this.clearAdapterRoutes()
 
     for (const channel of this.channels) {
       this.validateChannelConfig(channel)
@@ -1221,7 +1226,7 @@ export class ChannelReader {
       console.warn(
         '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
       )
-      return
+      return plan
     }
 
     for (const [channelType, label] of [
@@ -1251,10 +1256,19 @@ export class ChannelReader {
       console.warn(
         '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
       )
-      return
+      return plan
     }
 
     console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
+    return plan
+  }
+
+  /** Empties the route maps of the adapter set and its record of missing adapters. */
+  private clearAdapterRoutes(): void {
+    this.adapterKeysByCommunicationChannel.clear()
+    this.adapterKeysByRuntimeChannel.clear()
+    this.defaultAdapterKeyByChannelType.clear()
+    this.loggedMissingAdapters.clear()
   }
 
   /** What an operator has to fix in the channel set of `plan`, logged on every run. */
@@ -4516,16 +4530,70 @@ export class ChannelReader {
   }
 
   /**
+   * The adapter plan of `channels` when the connected adapters already serve it:
+   * the same connections as the applied plan, every one of them able to send.
+   * Null when the adapters have to be swapped.
+   */
+  private planServedByAdapters(
+    channels: CommunicationChannelCRD[],
+    resolved: Map<string, ResolvedCredentials>
+  ): AdapterPlan | null {
+    if (!this.adapterSwapComplete || !this.appliedAdapterPlan) return null
+    try {
+      for (const channel of channels) this.validateChannelConfig(channel)
+    } catch {
+      // Not lost: the swap that follows validates the same set, and `restart`
+      // fails with this error there.
+      return null
+    }
+    const plan = planAdapters(channels, resolved)
+    if (!adapterPlansEqual(this.appliedAdapterPlan, plan)) return null
+    const usable = plan.adapters.every(({ key }) => this.adapters.get(key)?.canDeliver?.() === true)
+    return usable ? plan : null
+  }
+
+  /**
+   * Runs `channels` on the connected adapters, which `planServedByAdapters` found
+   * to serve them. Synchronous: no hand-off, job or run sees the new channels with
+   * the old routes.
+   */
+  private applyServedPlan(plan: AdapterPlan, channels: CommunicationChannelCRD[]): void {
+    const droppedChats = this.appliedAdapterPlan
+      ? telegramChatsToDrop(this.appliedAdapterPlan, plan)
+      : new Map<string, string[]>()
+    this.channels = channels
+    this.clearAdapterRoutes()
+    for (const planned of plan.adapters) this.routeToPlannedAdapter(plan, planned)
+    for (const [key, chatIds] of droppedChats) {
+      const adapter = this.adapters.get(key)
+      if (adapter instanceof TelegramAdapter) adapter.dropChats(chatIds)
+    }
+    this.appliedAdapterPlan = plan
+    this.logAdapterPlanProblems(plan)
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        msg: 'adapter_set_unchanged',
+        communicationChannels: channels.length,
+        adapters: plan.adapters.length,
+      })
+    )
+  }
+
+  /**
    * Restart the reader with new channel configurations (production mode only).
    *
    * Credentials are prepared before any adapter is touched. A channel whose
    * credentials are denied is left out of the set. The adapters are swapped only
-   * when the effective set differs from the running one or the last swap did
-   * not complete. When no credentialed channel can be read, the running set is
-   * kept unless a running channel left the view or changed its spec. A pass
-   * that leaves a channel denied with a 403 is retried by `scheduleDeniedRetry`;
-   * a channel that names another Secret waits for a channel event. Any other
-   * failure keeps `needsRestart` set so the next cycle retries.
+   * when the last swap did not complete, or when the effective set differs from
+   * the running one and the connected adapters do not serve it
+   * (`planServedByAdapters`). A changed set they do serve is applied without a
+   * drain, a connect or a disconnect. When no credentialed channel can be read,
+   * the running set is kept unless a running channel left the view or changed
+   * its spec. A pass that leaves a channel denied with a 403 is retried by
+   * `scheduleDeniedRetry`; a channel that names another Secret waits for a
+   * channel event. Any other failure keeps `needsRestart` set so the next cycle
+   * retries.
    */
   async restart(): Promise<void> {
     if (config.devMode) return
@@ -4542,10 +4610,15 @@ export class ChannelReader {
         throw new NoReadableChannelCredentialsError(prepared.denied)
       }
 
-      if (
+      const setChanged =
         !this.adapterSwapComplete ||
         channelSetFingerprint(prepared.effective) !== channelSetFingerprint(this.channels)
-      ) {
+      const servedPlan = setChanged
+        ? this.planServedByAdapters(prepared.effective, prepared.resolved)
+        : null
+      if (servedPlan) {
+        this.applyServedPlan(servedPlan, prepared.effective)
+      } else if (setChanged) {
         // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
         // bounded so a stuck job cannot block the restart (R1-M4).
         await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
@@ -4560,6 +4633,7 @@ export class ChannelReader {
         })
         try {
           this.adapterSwapComplete = false
+          this.appliedAdapterPlan = null
           await this.shutdownAdapters()
 
           this.channels = prepared.effective
@@ -4569,7 +4643,7 @@ export class ChannelReader {
             console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
           }
 
-          await this.initializeAdapters(prepared.resolved)
+          this.appliedAdapterPlan = await this.initializeAdapters(prepared.resolved)
           this.adapterSwapComplete = true
         } finally {
           this.adapterRebuild = null
@@ -4658,7 +4732,7 @@ export class ChannelReader {
       throw new NoReadableChannelCredentialsError(prepared.denied)
     }
     this.channels = prepared.effective
-    await this.initializeAdapters(prepared.resolved)
+    this.appliedAdapterPlan = await this.initializeAdapters(prepared.resolved)
     if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 
