@@ -195,7 +195,7 @@ const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 // Microsoft Teams, so its notice says that.
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. Contact your organization's admin. " +
-  'If you use Evenfire with a different email, link this account from your Evenfire ' +
+  'If you have an Evenfire account, link this Slack account from your Evenfire ' +
   'profile: Social channels > Slack.'
 const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
