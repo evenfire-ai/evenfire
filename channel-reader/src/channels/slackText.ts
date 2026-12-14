@@ -23,7 +23,8 @@ const SLACK_FOLLOWUP_MESSAGE_CAP = 8
 
 /**
  * A `<` that starts a user, channel or group mention in Markdown: `<@U…>`,
- * `<#C…>`, `<!here>`. `<!doctype`, `<!-- -->` and `<# ` start none.
+ * `<#C…>`, `<!here>`. `<!doctype`, `<!-- -->` and `<# ` start none. Slack
+ * reads the upper-case `<!HERE>` as plain text.
  */
 const MENTION_START = /<(?=@|#[A-Z0-9]|!(?!doctype\b)[a-z])/g
 const WORD_JOINER = '⁠'
