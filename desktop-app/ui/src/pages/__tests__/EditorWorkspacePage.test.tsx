@@ -1896,7 +1896,7 @@ it.each([
       resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
     }
     const read = vi
-      .fn<(...args: never[]) => Promise<EditorReadResult>>()
+      .fn<() => Promise<EditorReadResult>>()
       .mockResolvedValueOnce(baseline)
       .mockResolvedValueOnce(next as EditorReadResult)
     const admitted = owner.admitReadEntry(
@@ -2232,7 +2232,7 @@ it('R7 readiness: restriction clearing restores accepted input', async () => {
     resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
   }
   const read = vi
-    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .fn<() => Promise<EditorReadResult>>()
     .mockResolvedValueOnce(baseline)
     .mockResolvedValueOnce(next as EditorReadResult)
     .mockResolvedValueOnce({ ...baseline, version: 2 })
@@ -2345,7 +2345,7 @@ it('R7 readiness: source clearing does not bypass a write restriction', async ()
     resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
   }
   const read = vi
-    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .fn<() => Promise<EditorReadResult>>()
     .mockResolvedValueOnce(baseline)
     .mockResolvedValueOnce(next as EditorReadResult)
     .mockResolvedValueOnce({ ...baseline, version: 2 })
@@ -2459,7 +2459,7 @@ it('R7 readiness: combined restriction disables recovery Save and keeps text cop
     resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
   }
   const read = vi
-    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .fn<() => Promise<EditorReadResult>>()
     .mockResolvedValueOnce(baseline)
     .mockResolvedValueOnce(next as EditorReadResult)
     .mockResolvedValueOnce({ ...baseline, version: 2 })
@@ -2574,7 +2574,7 @@ it('R7 readiness: combined restriction retains copyable text', async () => {
     resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
   }
   const read = vi
-    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .fn<() => Promise<EditorReadResult>>()
     .mockResolvedValueOnce(baseline)
     .mockResolvedValueOnce(next as EditorReadResult)
     .mockResolvedValueOnce({ ...baseline, version: 2 })
@@ -2645,7 +2645,7 @@ it('R7 readiness: combined restriction retains copyable text', async () => {
   }
 })
 
-it('R7 readiness: preview retains source restriction status', async () => {
+it('returns from restricted Preview to copyable source with status', async () => {
   const next = { kind: 'failure', reason: 'invalid_utf8' }
   const reason = 'invalid_utf8'
   const message = 'not valid UTF-8'
@@ -2674,7 +2674,7 @@ it('R7 readiness: preview retains source restriction status', async () => {
     resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
   }
   const read = vi
-    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .fn<() => Promise<EditorReadResult>>()
     .mockResolvedValueOnce(baseline)
     .mockResolvedValueOnce(next as EditorReadResult)
     .mockResolvedValueOnce({ ...baseline, version: 2 })
@@ -2813,7 +2813,7 @@ it.each([
       resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
     }
     const read = vi
-      .fn<(...args: never[]) => Promise<EditorReadResult>>()
+      .fn<() => Promise<EditorReadResult>>()
       .mockResolvedValueOnce(baseline)
       .mockResolvedValueOnce(next as EditorReadResult)
     const admitted = owner.admitReadEntry(
