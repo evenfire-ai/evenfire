@@ -44,6 +44,8 @@ function encodedClaims(scopes: string[]): string {
   return `${header}.${payload}.sig`
 }
 
+const CONFIGURED_SECRET = { name: 'FIXTURE_KEY', value: 'fixture-key-7c1d' }
+
 let producer: GfscProducer
 let hostBase: string
 let provider: ScopedWorkspaceProvider
@@ -126,9 +128,7 @@ function registryFor({
     null,
     {
       maxBytes: 52_428_800,
-      ...(secrets
-        ? { secretEntriesProvider: () => [{ name: 'FIXTURE_KEY', value: 'fixture-key-7c1d' }] }
-        : {}),
+      ...(secrets ? { secretEntriesProvider: () => [CONFIGURED_SECRET] } : {}),
     },
     undefined,
     undefined,
@@ -283,6 +283,24 @@ describe('the upload reads from the root file_write writes to', () => {
     expect(system.result.is_error).toBe(false)
     expect(system.root).toBe(path.join(hostBase, 'users', '_system'))
     expect(uploaded.map(bytes => bytes.equals(system.full))).toEqual([true, true])
+  })
+
+  it("without the Host's configured secrets, and with the text around them", async () => {
+    const { registry, root } = registryFor({ sourceMessage: channelMessage('u1') })
+    const text = `endpoint: reports\nkey: ${CONFIGURED_SECRET.value}\nregion: south\n`
+    await registry.get('file_write')!.execute({ path: 'config.yaml', content: text })
+    expect(fs.readFileSync(path.join(root!, 'config.yaml'), 'utf8')).toBe(text)
+    const result = await registry.get(GFS_CREATE_FILE_FROM_WORKSPACE_TOOL)!.execute({
+      drive: 'main',
+      path: 'config.yaml',
+      parentResourceId: FOLDER_RID,
+      name: 'config.yaml',
+    })
+    expect(result.is_error).toBe(false)
+    expect(uploaded.map(String)).toEqual([
+      `endpoint: reports\nkey: [REDACTED:${CONFIGURED_SECRET.name}]\nregion: south\n`,
+    ])
+    expect(JSON.parse(result.content)).toMatchObject({ redaction: 'applied' })
   })
 })
 
