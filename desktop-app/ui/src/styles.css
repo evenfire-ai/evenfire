@@ -16437,6 +16437,12 @@ pre {
   gap: var(--space-2);
 }
 
+.da-gfs-mermaid-viewer__header {
+  box-sizing: border-box;
+  height: calc(var(--space-3) * 2 + var(--control-height-lg) + 1px);
+  min-height: 0;
+}
+
 .da-gfs-mermaid-viewer__preset.ui-button,
 .da-gfs-mermaid-viewer__zoom-button.ui-icon-button {
   flex: 0 0 auto;
