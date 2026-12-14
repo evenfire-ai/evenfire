@@ -119,7 +119,7 @@ export interface MockClerum {
   readIndex: (agentRef: string) => Promise<ChatIndex>
   /** Persist selection through the same producer used by chat:setLastActive. */
   persistLastActive: (agentRef: string, chatId: string) => Promise<void>
-  /** Binds the store to an identity, as main binds it at sign-in. */
+  /** `bindIdentity` under the name the acknowledgement tests use: a sign-in binds both. */
   bindAuthority: (scope: ChatAuthorityScope) => void
   /**
    * The real store's replaceMessages. The bridge's own `chat.replaceMessages`
@@ -301,7 +301,7 @@ export function installMockClerum(): MockClerum {
     readIndex: (agentRef: string) => store.getIndex(agentRef),
     persistLastActive: (agentRef: string, chatId: string) =>
       store.setLastActiveChatId(agentRef, chatId),
-    bindAuthority: (scope: ChatAuthorityScope) => store.setAuthorityScope(scope),
+    bindAuthority: bindIdentity,
     replaceStoredMessages: (
       agentRef: string,
       chatId: string,
