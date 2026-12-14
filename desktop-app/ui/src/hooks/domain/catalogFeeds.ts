@@ -419,13 +419,13 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       mergeOptions(feed, page.issueSeq, filteredAgents)
     )
     feed.rows = overlayPage(merged.rows, kept)
-    recordAcknowledgements([feed])
     feed.chain = merged.chain
     feed.tailInFlight = null
     feed.headState = 'loaded'
     feed.lastHeadPublishedAt = deps.now()
     feed.headFailures = 0
     feed.lastHeadIssueSeq = page.issueSeq
+    recordAcknowledgements([feed])
     deps.onPublish({
       key: feed.key,
       kind: 'head',
@@ -699,8 +699,11 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       }
     }
     for (let start = 0; start < learned.length; start += CATALOG_HIDE_BATCH_MAX) {
-      deps
-        .markServerAcknowledged(identity, learned.slice(start, start + CATALOG_HIDE_BATCH_MAX))
+      const batch = learned.slice(start, start + CATALOG_HIDE_BATCH_MAX)
+      // Sent after the caller's update of the feed: a dependency that throws at
+      // once must not leave a published page half applied.
+      Promise.resolve()
+        .then(() => deps.markServerAcknowledged(identity, batch))
         .catch(() => {
           // Deliberately not retried: at most one mark per chat and scope. The
           // rows of this scope keep the acknowledgement either way.
@@ -923,9 +926,9 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       mergeOptions(feed, page.issueSeq, new Set())
     )
     feed.rows = overlayPage(merged.rows, kept)
-    recordAcknowledgements([feed])
     feed.chain = merged.chain
     feed.brokenStreak = 0
+    recordAcknowledgements([feed])
     deps.onPublish({
       key: feed.key,
       kind: 'tail',
@@ -1105,10 +1108,12 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
 
   const appendNewEntry: CatalogFeeds['appendNewEntry'] = (agent, meta) => {
     const at = parseInstant(meta.updatedAt) ?? deps.now()
-    const fresh: CatalogFeedRow = withUnreadWrite({
-      ...localRowFrom(agent, meta),
-      origin: meta.origin ?? 'local',
-    })
+    const fresh: CatalogFeedRow = withUnreadWrite(
+      withAcknowledgement({
+        ...localRowFrom(agent, meta),
+        origin: meta.origin ?? 'local',
+      })
+    )
     stampActivity(
       agent,
       meta.id,
@@ -1158,9 +1163,12 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
       } else if (feed.key !== 'all') {
         // Opening is not activity: the row joins its agent's feed out of chain
         // and unstamped, and the next head keeps it only if it is listed.
+        // Its index entry may predate a mark this scope sent to main.
         replaceRow(
           feed,
-          withUnreadWrite({ ...localRowFrom(agent, meta), title, localActivityAt: null })
+          withUnreadWrite(
+            withAcknowledgement({ ...localRowFrom(agent, meta), title, localActivityAt: null })
+          )
         )
       }
     }
