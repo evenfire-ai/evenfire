@@ -218,7 +218,8 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
           className="da-gfs-markdown-mermaid__open"
           onClick={() => {
             setViewerPortalContainer(
-              triggerRef.current?.closest<HTMLElement>('.da-gfs-markdown-preview-dialog__body') ??
+              triggerRef.current?.closest<HTMLElement>('.da-gfs-preview-page') ??
+                triggerRef.current?.closest<HTMLElement>('.da-gfs-markdown-preview-dialog__body') ??
                 document.body
             )
             zoomModeRef.current = 'fit'

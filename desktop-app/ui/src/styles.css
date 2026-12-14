@@ -16278,6 +16278,7 @@ pre {
 /* File preview in a workspace tab (spec 18 §3.B.3). Its actions live in the
  * title bar; this frame contains only the preview body, without modal chrome. */
 .da-gfs-preview-page {
+  position: relative;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
@@ -16406,9 +16407,8 @@ pre {
   inset: 0;
   z-index: 1;
   display: grid;
-  padding: var(--space-2);
-  background: rgba(var(--overlay-rgb), 0.72);
-  backdrop-filter: blur(8px);
+  padding: 0;
+  background: transparent;
 }
 
 .da-gfs-markdown-preview-dialog__body:has(.da-gfs-mermaid-viewer) {
@@ -16421,10 +16421,10 @@ pre {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr);
   overflow: hidden;
-  border: 1px solid rgba(var(--edge-rgb), 0.38);
-  border-radius: var(--radius-xl);
-  background: var(--bg-elev);
-  box-shadow: var(--shadow-hard);
+  border: 0;
+  border-radius: 0;
+  background: var(--panel);
+  box-shadow: none;
 }
 
 .da-gfs-mermaid-viewer__header {
@@ -16474,8 +16474,8 @@ pre {
 }
 
 .da-gfs-mermaid-viewer__zoom {
-  min-width: 8rem;
-  flex: 1 1 14rem;
+  min-width: 7rem;
+  flex: 0 1 10rem;
 }
 
 .da-gfs-mermaid-viewer__zoom-controls {
@@ -17620,7 +17620,7 @@ pre {
   }
 
   .da-gfs-mermaid-viewer {
-    padding: var(--space-2);
+    padding: 0;
   }
 
   .da-gfs-mermaid-viewer__header {
@@ -17639,8 +17639,8 @@ pre {
   }
 
   .da-gfs-mermaid-viewer__zoom {
-    min-width: 4rem;
-    flex: 1 1 auto;
+    min-width: 5rem;
+    flex: 0 1 8rem;
   }
 
   .da-gfs-manage-dialog__header {
