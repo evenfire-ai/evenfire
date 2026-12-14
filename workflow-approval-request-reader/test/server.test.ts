@@ -975,6 +975,12 @@ describe('workflow approval request reader server', () => {
       // opens a new window instead of counting against the old one.
       now.mockReturnValue(start + 75_000)
       expect((await postWebhook(cfg, 'telegram', telegramBody('tg-window-3'), telegram)).status).toBe(200)
+      // The new window has its own budget, and that request spent it.
+      now.mockReturnValue(start + 76_000)
+      expect(await postWebhook(cfg, 'telegram', telegramBody('tg-window-4'), telegram)).toEqual({
+        status: 429,
+        body: { error: 'rate_limited' },
+      })
     } finally {
       now.mockRestore()
     }
