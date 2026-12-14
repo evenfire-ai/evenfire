@@ -393,6 +393,15 @@ export async function createEditorProducerComposition(options: {
           bytes: Buffer.byteLength(next),
         }
       },
+      externalRename(name: string, resourceId = options.resourceId) {
+        const current = file(resourceId)
+        current.row = {
+          ...current.row,
+          name,
+          pathCache: `/${name}`,
+          version: current.row.version + 1,
+        }
+      },
       setSaveMode(mode: EditorProducerSaveMode) {
         saveMode = mode
       },

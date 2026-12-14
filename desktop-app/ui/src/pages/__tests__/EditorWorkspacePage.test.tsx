@@ -2943,3 +2943,126 @@ it.each([
     }
   }
 )
+
+it.each([
+  ['invalid UTF-8', 'invalid_utf8', 'not valid UTF-8'],
+  ['mixed newlines', 'unsupported_newlines', 'newline bytes'],
+  ['oversized', 'content_too_large', 'size limit'],
+  ['codec change', 'incompatible_source', 'type or encoding changed'],
+  ['extension change', 'incompatible_source', 'type or encoding changed'],
+] as const)(
+  'projects real producer restriction %s with copy and Save guards',
+  async (scenario, reason, message) => {
+    const resourceId = 'dddddddd-dddd-dddd-dddd-dddddddddddd'
+    const composition = await createEditorProducerComposition({
+      resourceId,
+      name: 'note.md',
+      text: 'base',
+    })
+    const owner = new EditorDocumentOwner()
+    owner.publish((await composition.session()) as never, owner.capture())
+    const workspace = owner.getWorkspace()!
+    const identity = workspace.workspace.identity
+    let entryId = ''
+    const read = vi.fn((budget: { remainingMs: number; wallCutoffMs: number }) =>
+      composition.bridge.editorRead({
+        workspace: identity,
+        entryIncarnation: entryId,
+        requestId: crypto.randomUUID(),
+        drive: 'main',
+        resourceId,
+        uri: composition.uri,
+        ...budget,
+      })
+    )
+    const admitted = owner.admitReadEntry(
+      identity.workspaceIncarnation,
+      workspace.registry.begin()!,
+      { drive: 'main', resourceId },
+      () => true,
+      {
+        read,
+        isCurrent: () => true,
+        canRead: () => true,
+        canExpose: () => true,
+        accepts: () => true,
+        onSessionExpired: () => {},
+      }
+    )
+    if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+    entryId = admitted.entry.id
+    const reader = admitted.entry.value.reader
+    const save = vi.fn()
+    try {
+      await act(async () => {
+        reader.start()
+      })
+      await waitFor(() => expect(reader.view()).toMatchObject({ kind: 'visible', text: 'base' }))
+      render(
+        <EditorWorkspacePage
+          entry={admitted.entry as EditorEntry<DocumentEditorEntry>}
+          name="note.md"
+          isCurrent={() => true}
+          subscribe={owner.subscribe}
+          snapshot={owner.getSnapshot}
+          hasCloseDecisionHold={owner.hasCloseDecisionHold}
+          eligibilityRevision={() => 0}
+          save={save}
+          retry={() => reader.startReload()}
+          resolveConflict={vi.fn()}
+        />
+      )
+      const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+      fireEvent.change(editor, { target: { value: 'accepted draft' } })
+      expect(reader.view()).toMatchObject({ text: 'accepted draft' })
+      fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+      if (scenario === 'invalid UTF-8') {
+        composition.server.externalWrite('next')
+        vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+          const response = await composition.fetcher(input, init)
+          if (String(input).includes('/gfs/resolve')) return response
+          const invalid = new Response(new Uint8Array([0xff]), {
+            status: 200,
+            headers: {
+              'content-length': '1',
+              'x-gfs-version': String(composition.server.current().version),
+            },
+          })
+          Object.defineProperty(invalid, 'url', { value: String(input) })
+          return invalid
+        })
+      } else if (scenario === 'mixed newlines') composition.server.externalWrite('a\r\nb\nc')
+      else if (scenario === 'oversized') composition.server.externalWrite('x'.repeat(2_097_153))
+      else if (scenario === 'codec change') composition.server.externalWrite('\uFEFFremote\nsource')
+      else composition.server.externalRename('note.txt')
+      await act(async () => {
+        reader.start()
+      })
+      await waitFor(() => expect(reader.sourceRestrictionState()).toBe(reason))
+      expect(read).toHaveBeenCalledTimes(2)
+      const restored = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+      expect(restored.value).toBe('accepted draft')
+      expect(restored.readOnly).toBe(true)
+      expect(restored.disabled).toBe(false)
+      restored.setSelectionRange(0, restored.value.length)
+      expect(restored.selectionEnd).toBe(restored.value.length)
+      expect(
+        screen.getAllByRole('status').some(status => status.textContent?.includes(message))
+      ).toBe(true)
+      expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+        true
+      )
+      fireEvent.keyDown(restored, { key: 's', ctrlKey: true })
+      expect(save).not.toHaveBeenCalled()
+      const risk = reader.captureSaveRisk()
+      expect(
+        reader.discardVisibleDraft({ riskRevision: risk.revision, warningAcknowledged: true })
+      ).toBe(true)
+    } finally {
+      cleanup()
+      owner.destroy()
+      await cleanupNativeCommitTestHarness()
+      vi.unstubAllGlobals()
+    }
+  }
+)
