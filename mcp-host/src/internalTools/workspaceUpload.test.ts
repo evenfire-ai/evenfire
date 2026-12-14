@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
@@ -73,6 +73,22 @@ afterAll(() => {
   fs.rmSync(host, { recursive: true, force: true })
 })
 
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+/**
+ * Runs `change` once, between the reader's path validation and its open, which
+ * then runs for real.
+ */
+function beforeNextOpen(change: (file: string) => void) {
+  const open = fs.promises.open
+  return vi.spyOn(fs.promises, 'open').mockImplementationOnce(async (file, ...rest) => {
+    change(String(file))
+    return open(file, ...rest)
+  })
+}
+
 const roots = () => ({ workspaceRoot: root, outputRoot: root })
 
 const RESERVED_BY_VALIDATION = 'Reserved workspace path is not agent-accessible'
@@ -142,36 +158,36 @@ describe('readWorkspaceFileForUpload refusals', () => {
 
   it('refuses a file replaced by a link between validation and open', async () => {
     const swapped = write('swap.txt', 'validated content')
-    const read = await readWorkspaceFileForUpload('swap.txt', roots(), NO_SECRETS, {
-      beforeOpen: realPath => {
-        expect(realPath.endsWith('swap.txt')).toBe(true)
-        fs.rmSync(swapped)
-        fs.symlinkSync(join(host, 'outside.txt'), swapped)
-      },
+    const opened = beforeNextOpen(file => {
+      expect(file.endsWith('swap.txt')).toBe(true)
+      fs.rmSync(swapped)
+      fs.symlinkSync(join(host, 'outside.txt'), swapped)
     })
+    const read = await readWorkspaceFileForUpload('swap.txt', roots(), NO_SECRETS)
+    expect(opened).toHaveBeenCalledTimes(1)
     expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
   })
 
   it('refuses a file whose parent folder became a link between validation and open', async () => {
     write('sub/f.txt', 'validated content')
     write('.clerum-state/f.txt', 'platform state')
-    const read = await readWorkspaceFileForUpload('sub/f.txt', roots(), NO_SECRETS, {
-      beforeOpen: () => {
-        fs.renameSync(join(root, 'sub'), join(root, 'sub-validated'))
-        fs.symlinkSync(join(root, '.clerum-state'), join(root, 'sub'))
-      },
+    const opened = beforeNextOpen(() => {
+      fs.renameSync(join(root, 'sub'), join(root, 'sub-validated'))
+      fs.symlinkSync(join(root, '.clerum-state'), join(root, 'sub'))
     })
+    const read = await readWorkspaceFileForUpload('sub/f.txt', roots(), NO_SECRETS)
+    expect(opened).toHaveBeenCalledTimes(1)
     expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
   })
 
   it('refuses a file whose parent folder became a regular file between validation and open', async () => {
     write('d/f.txt', 'validated content')
-    const read = await readWorkspaceFileForUpload('d/f.txt', roots(), NO_SECRETS, {
-      beforeOpen: () => {
-        fs.renameSync(join(root, 'd'), join(root, 'd-validated'))
-        fs.writeFileSync(join(root, 'd'), 'not a folder')
-      },
+    const opened = beforeNextOpen(() => {
+      fs.renameSync(join(root, 'd'), join(root, 'd-validated'))
+      fs.writeFileSync(join(root, 'd'), 'not a folder')
     })
+    const read = await readWorkspaceFileForUpload('d/f.txt', roots(), NO_SECRETS)
+    expect(opened).toHaveBeenCalledTimes(1)
     expect(read).toEqual({ ok: false, error: 'the file changed while it was being read.' })
   })
 })

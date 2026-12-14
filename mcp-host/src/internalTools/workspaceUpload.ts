@@ -43,11 +43,6 @@ export type WorkspaceUploadRead =
   | { ok: true; bytes: Buffer; sha256: string; redaction: ArtifactRedactionState }
   | { ok: false; error: string }
 
-/** Test seam: runs between path validation and the open. */
-export interface WorkspaceUploadHooks {
-  beforeOpen?(realPath: string): void
-}
-
 const NOT_FOUND = 'file not found in the workspace.'
 const RESERVED = 'this workspace path is reserved and cannot be uploaded.'
 const UNREADABLE = 'the file could not be read.'
@@ -116,8 +111,7 @@ function workspaceTarget(
 export async function readWorkspaceFileForUpload(
   requested: string,
   roots: WorkspaceUploadRoots,
-  secretEntries: ArtifactSecretEntry[],
-  hooks: WorkspaceUploadHooks = {}
+  secretEntries: ArtifactSecretEntry[]
 ): Promise<WorkspaceUploadRead> {
   if (typeof requested !== 'string' || requested.length === 0)
     return refused('path must be a non-empty workspace-relative path.')
@@ -164,8 +158,6 @@ export async function readWorkspaceFileForUpload(
     logger.warn({ tool: 'gfs_upload', code }, 'workspace upload could not stat the file')
     return refused(UNREADABLE)
   }
-
-  hooks.beforeOpen?.(realFile)
 
   const maxBytes = Math.min(GFS_FILE_LIMITS.maxFileBytes, UPLOAD_MAX_BYTES)
   let bytes: Buffer
