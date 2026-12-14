@@ -445,13 +445,36 @@ describe('cardLowerings', () => {
       toManual: false,
       leftAllowAll: true,
     })
-    // A first save is measured from the code defaults, as the dialog measures Desktop and email.
+  })
+
+  it('Ruling 34: a first save claims no Telegram, Slack or Teams lowering, and measures Desktop and email from the code defaults', () => {
+    // Before a first save Telegram, Slack and Teams read the cluster default,
+    // which the page cannot read; Desktop and email ran at Manual.
     expect(
       cardLowerings({
         before: undefined,
         after: { modeCeiling: 'auto', defaultPolicy: 'channel_users' },
       })
+    ).toEqual({ toManual: false, leftAllowAll: false })
+    expect(
+      cardLowerings({
+        before: undefined,
+        after: { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+      })
+    ).toEqual({ toManual: false, leftAllowAll: false })
+    // Partner: the same changes from a block that stored Allow all.
+    expect(
+      cardLowerings({
+        before: { modeCeiling: 'allow_all', defaultPolicy: 'channel_users' },
+        after: { modeCeiling: 'auto', defaultPolicy: 'channel_users' },
+      })
     ).toEqual({ toManual: false, leftAllowAll: true })
+    expect(
+      cardLowerings({
+        before: { modeCeiling: 'allow_all', defaultPolicy: 'channel_users' },
+        after: { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+      })
+    ).toEqual({ toManual: true, leftAllowAll: true })
   })
 
   it('Allow all → no stored ceiling gives toManual for Desktop and not leftAllowAll', () => {

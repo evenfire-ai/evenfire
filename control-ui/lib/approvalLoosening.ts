@@ -394,17 +394,24 @@ export function cardLooseningLines(input: {
  * What a card save lowers, for the two sentences of its success notice
  * (§6.9, step 10): `toManual` when some chat type and owner falls from above
  * Manual to Manual, `leftAllowAll` when some Telegram, Slack or Teams owner
- * falls from Allow all. A first save (`before` undefined) is measured from
- * `{}`, the code defaults, as the dialog measures Desktop and email: the
- * cluster default it replaces cannot be read.
+ * falls from Allow all.
+ *
+ * A first save (`before` undefined) claims only what the page can know
+ * (Ruling 34). Before it Telegram, Slack and Teams read the cluster default,
+ * which the page cannot read, so they are left out, and `leftAllowAll` is
+ * never set. Desktop and email are measured from `{}`, the code defaults, as
+ * the dialog measures them; they run at Manual there, so `toManual` is not set
+ * either.
  */
 export function cardLowerings(input: {
   before: Record<string, unknown> | undefined
   after: Record<string, unknown>
 }): { toManual: boolean; leftAllowAll: boolean } {
+  const firstSave = input.before === undefined
   let toManual = false
   let leftAllowAll = false
   for (const { channel, before, after } of cardOutcomePairs(input.before, input.after)) {
+    if (firstSave && FIXED_MODE_CHANNEL_TYPES.has(channel)) continue
     if (before !== 'manual' && after === 'manual') toManual = true
     if (FIXED_MODE_CHANNEL_TYPES.has(channel) && before === 'allow_all' && after !== 'allow_all') {
       leftAllowAll = true

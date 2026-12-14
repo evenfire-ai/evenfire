@@ -1586,7 +1586,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       })
     })
 
-    it('U30 (D4f) a first save with "Nobody (Desktop only)" and Manual shows the dialog with no table, and writes only once confirmed', async () => {
+    it('D4f a first save that raises nothing ("Nobody (Desktop only)", Manual) shows the dialog with no table, writes only once confirmed, and claims no lowering (Ruling 34)', async () => {
       const { fake, tab } = await showTab(undefined)
       openEdit()
       fireEvent.click(radio('Manual'))
@@ -1601,10 +1601,69 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
 
       await confirmDialog()
       await waitFor(() => expect(editButton()).not.toBeNull())
+      await settle()
       expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
         [true, { defaultPolicy: 'cli_only', modeCeiling: 'manual' }],
       ])
+      // Before a first save Telegram, Slack and Teams read the cluster
+      // default, and Desktop and email already ran at Manual: no sentence.
+      const notice = card().querySelector('.cu-host-approvals-tab__card-notice [role="status"]')
+      expect(notice, 'the notice region is mounted').not.toBeNull()
+      expect(noticeSentences()).toEqual([])
       tab.unmount()
+    })
+
+    describe('U30 (D4f, Ruling 34) a first save', () => {
+      it('with "Everyone" and no stored ceiling shows the dialog with its three lines, and the write log is empty until it is confirmed', async () => {
+        const { fake, tab } = await showTab(undefined)
+        openEdit()
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual([FIXED_CHANNELS_ONLY_LABEL])
+        fireEvent.click(radio('Everyone'))
+        await clickSave()
+
+        expect(dialogRows().map(row => [row.channel, row.now])).toEqual([
+          ['Telegram', CLUSTER_DEFAULT_NOW_TEXT],
+          ['Slack', CLUSTER_DEFAULT_NOW_TEXT],
+          ['Teams', CLUSTER_DEFAULT_NOW_TEXT],
+        ])
+        expect(writes(fake)).toEqual([])
+        await confirmDialog()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(writes(fake).map(entry => entry.applied)).toEqual([true])
+        tab.unmount()
+      })
+
+      it('whose draft keeps Telegram, Slack and Teams below Allow all shows no Allow-all sentence in its notice', async () => {
+        const { fake, tab } = await showTab(undefined)
+        openEdit()
+        fireEvent.click(radio('Everyone'))
+        fireEvent.click(radio('Auto'))
+        await saveThrough()
+
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+        ])
+        expect(noticeSentences()).not.toContain(LEFT_ALLOW_ALL_SENTENCE)
+        expect(noticeSentences()).toEqual([])
+        tab.unmount()
+      })
+
+      it('partner: the same change on an agent that stored Allow all shows it', async () => {
+        const { fake, tab } = await showTab({
+          modeCeiling: 'allow_all',
+          defaultPolicy: 'channel_users',
+        })
+        openEdit()
+        fireEvent.click(radio('Everyone'))
+        fireEvent.click(radio('Auto'))
+        await saveThrough()
+
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'channel_users', modeCeiling: 'auto' }],
+        ])
+        expect(noticeSentences()).toEqual([LEFT_ALLOW_ALL_SENTENCE])
+        tab.unmount()
+      })
     })
 
     it('U31 (D4f) a first save with "Everyone" lists Telegram, Slack and Teams over the cluster default, with its note', async () => {

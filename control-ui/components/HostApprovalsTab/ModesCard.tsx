@@ -194,7 +194,9 @@ function switchMarkOf(host: string): SwitchMark {
 /**
  * A saved outcome's notice (spec section 6.9 step 10): the sentence of each
  * approval warning of its answer, then, each under its condition, the two
- * lowering sentences, from the captured base to the stored block. A notice
+ * lowering sentences, from the captured base to the stored block (on a first
+ * save, no claim for Telegram, Slack and Teams, whose cluster default the
+ * page cannot read: Ruling 34, `cardLowerings`). A notice
  * with any sentence adds, on a manifest-managed agent, the manifest warning
  * the switch's result shows (section 6.7), taken the way the switch takes it
  * (`switchManifestWarning`): the answer's own signal first, since it can show
