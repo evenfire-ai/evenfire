@@ -6,12 +6,25 @@
 # message reaches:
 #   - the reader's HTTP answer to every delivery (recorded by the fake pod);
 #   - channel-reader's `Provider Event:` and `Duplicate provider message
-#     ignored` lines for this run's event ids, read with the literal context.
+#     ignored` lines for this run's event ids, read with the literal context:
+#     each scenario's `accepted:` duplicate lines (a twin hand-off of a message
+#     channel-reader already accepted) match its expectAcceptDuplicates, and a
+#     `provider:` duplicate line is red.
 # The lane sets up no pending approval and asserts nothing about channel-reader's
 # approval-command mention gate: `Provider Event:` is logged before that gate
 # runs. channel-reader/src/__tests__/approvalCommandMention.test.ts covers it.
 # control-api is pointed at the fake pod through WORKFLOW_APPROVAL_SLACK_API_ROOT
-# for the run, so auth.test resolves each app's bot identity.
+# for the run, so auth.test resolves each app's bot identity. channel-reader has
+# no such setting, and it answers 503 to a hand-off whose Slack adapter is not
+# connected, so its Slack Web API calls are pointed at the fake pod with a Node
+# preload (slack-api-redirect.mjs) in NODE_OPTIONS of ConfigMap
+# clerum-channel-reader-config. The key is added before the lane's channels
+# exist and is the first thing the exit trap removes. A channel-reader pod reads
+# that ConfigMap only when it starts; the pod of another Host that started during
+# the run would keep the preload until its next restart. A channel-reader pod
+# without the preload that sees a lane channel (the one the run replaces, or one
+# that starts while the trap deletes the channels) can call slack.com with the
+# tokens generated for the run; the verdict reads only the pod that replaced it.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
@@ -42,12 +55,17 @@ FAKE_PORT=8080
 FAKE_APPS_SECRET=fake-slack-provider-apps
 LANE_CHANNELS="lane-slack-a lane-slack-b"
 SLACK_ROOT_ENV=WORKFLOW_APPROVAL_SLACK_API_ROOT
+READER_CONFIG=clerum-channel-reader-config
+READER_CONFIG_JSONPATH='jsonpath={.data.NODE_OPTIONS}'
+READER_CONFIG_REMOVE='{"data":{"NODE_OPTIONS":null}}'
 ROLLOUT_TIMEOUT=120s
 # The exit trap must finish inside T2's 300-second kill grace. Every kubectl
 # call of cleanup runs through cleanup_step, under a cap that ends it with KILL,
 # and no attempt starts once the 265-second budget is spent. An attempt ends at
 # most 1 s after its limit and the revision wait sleeps at most 3 s past the
 # budget, so cleanup ends at most 270 s after it starts, whatever signals arrive.
+# The channel-reader ConfigMap step runs first, so no other step can use up its
+# time.
 CLEANUP_BUDGET_SECONDS=265
 CLEANUP_ROLLOUT_TIMEOUT=90s
 CLEANUP_DELETE_TIMEOUT=20s
@@ -66,7 +84,8 @@ Environment (all required):
   KUBECONTEXT                        generated branch-scoped context (clerum-<name>-<8hex>)
   MINIKUBE_PROFILE                   must equal KUBECONTEXT
   T2_HEALTHCHECK_KILL_GRACE_SECONDS  must be 300 (the exit trap restores control-api,
-                                     the channels and channel-reader within it)
+                                     the channels, channel-reader and its ConfigMap
+                                     within it)
   SLACK_LANE_EVIDENCE_DIR            existing absolute directory; each run writes a
                                      run-<UTC stamp> subdirectory there
 
@@ -110,13 +129,20 @@ validate_environment() {
   [ -d "$SLACK_LANE_EVIDENCE_DIR" ] || die "SLACK_LANE_EVIDENCE_DIR does not exist: $SLACK_LANE_EVIDENCE_DIR"
   command -v node >/dev/null 2>&1 || die 'node is required on PATH'
   local file
-  for file in server.cjs envelopes.json evaluate.cjs lane-objects.cjs manifests.yaml; do
+  for file in server.cjs envelopes.json evaluate.cjs lane-objects.cjs manifests.yaml \
+    slack-api-redirect.mjs reader-preload.cjs; do
     [ -f "$LANE_DIR/$file" ] || die "missing lane file $LANE_DIR/$file"
   done
 }
 
 expected_provider_events() {
   node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));let n=0;for(const s of f.scenarios)n+=s.expectProviderEvents;if(!(n>0))throw new Error("fixture expects no Provider Event line");console.log(n)' \
+    "$LANE_DIR/envelopes.json"
+}
+
+# The Slack user name of each fixture app, one per line.
+expected_bot_names() {
+  node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));const n=Object.values(f.apps).map(a=>a.userName);if(!n.length||n.some(v=>!/^[a-z0-9_]+$/.test(v)))throw new Error("fixture names no usable app userName");console.log(n.join("\n"))' \
     "$LANE_DIR/envelopes.json"
 }
 
@@ -128,6 +154,7 @@ create in $CHANNELS_NS: ConfigMap and Secret $FAKE*, Deployment and Service $FAK
   CommunicationChannels $LANE_CHANNELS on Host $HOST_REF with their credentials Secrets
 create NetworkPolicies from $LANE_DIR/manifests.yaml ($CHANNELS_NS and $CONTROL_PLANE_NS)
 set $SLACK_ROOT_ENV on deployment/$CONTROL_API in $CONTROL_PLANE_NS; removed on exit
+add NODE_OPTIONS (Slack Web API redirect to $FAKE) to configmap $READER_CONFIG in $CHANNELS_NS; removed on exit
 replay $(node -e 'const f=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(f.scenarios.reduce((n,s)=>n+s.deliveries.length,0)+" deliveries in "+f.scenarios.length+" scenarios")' "$LANE_DIR/envelopes.json")
 expect $(expected_provider_events) Provider Event line(s) in $CHANNEL_READER
 PLAN
@@ -147,12 +174,16 @@ RUN_DIR="$SLACK_LANE_EVIDENCE_DIR/run-$(date -u +%Y%m%dT%H%M%SZ)"
 mkdir "$RUN_DIR" || die "cannot create $RUN_DIR"
 EXPECTED_TOTAL="$(expected_provider_events)" ||
   die 'cannot read the expected Provider Event count from envelopes.json'
+BOT_NAMES="$(expected_bot_names)" || die 'cannot read the app user names from envelopes.json'
 FAKE_ORIGIN="http://${FAKE}.${CHANNELS_NS}.svc.cluster.local:${FAKE_PORT}"
 READER_ORIGIN="http://${READER_SERVICE}.${CHANNELS_NS}.svc.cluster.local:${READER_PORT}"
 
 CREATED_OBJECTS=false
 CREATED_MANIFESTS=false
 CONTROL_API_PATCHED=false
+READER_CONFIG_PATCHED=false
+READER_CONFIG_FIX="kubectl --context $KUBECONTEXT -n $CHANNELS_NS patch configmap $READER_CONFIG --type=merge -p '$READER_CONFIG_REMOVE'"
+READER_PODS_FIX="kubectl --context $KUBECONTEXT -n $CHANNELS_NS delete pod -l app=channel-reader"
 revision_before=''
 cleanup_signal=0
 cleanup_deadline=0
@@ -267,13 +298,26 @@ cleanup_step() {
 # stderr cannot end it.
 # shellcheck disable=SC2329 # Invoked by the EXIT trap.
 cleanup() {
-  local rc=$? failed=0 name root_file revision_file current loop_end
+  local rc=$? failed=0 name config_file root_file revision_file current loop_end
   trap 'cleanup_signal=1' HUP INT QUIT TERM
   trap '' PIPE
   trap - EXIT
   set +e
   cleanup_deadline=$((SECONDS + CLEANUP_BUDGET_SECONDS))
   cleanup_say 'cleanup: restoring the profile'
+  if [ "$READER_CONFIG_PATCHED" = true ]; then
+    # First: deleting the channels makes HCC start a new channel-reader pod, which
+    # must not read the key. As for control-api below, only a read that ends with
+    # status 0 and an empty value confirms the removal.
+    cleanup_step 10 log -n "$CHANNELS_NS" patch configmap "$READER_CONFIG" --type=merge \
+      -p "$READER_CONFIG_REMOVE" || failed=1
+    config_file="$RUN_DIR/cleanup-reader-config-node-options.txt"
+    if ! cleanup_step 10 "$config_file" -n "$CHANNELS_NS" get configmap "$READER_CONFIG" \
+      -o "$READER_CONFIG_JSONPATH" || [ -s "$config_file" ]; then
+      cleanup_say "cleanup: cannot confirm that NODE_OPTIONS was removed from configmap $READER_CONFIG; remove it with: $READER_CONFIG_FIX and restart the pods that read it: $READER_PODS_FIX"
+      failed=1
+    fi
+  fi
   if [ "$CREATED_OBJECTS" = true ]; then
     for name in $LANE_CHANNELS; do
       cleanup_step 25 log -n "$CHANNELS_NS" delete communicationchannel "$name" \
@@ -359,13 +403,23 @@ header 'Preconditions'
 current_root="$(control_api_slack_root)" || die "cannot read deployment/$CONTROL_API"
 [ -z "$current_root" ] ||
   die "$SLACK_ROOT_ENV is already set on $CONTROL_API; the lane owns it for the run"
-# Every leftover check runs before the lane refuses, so one refusal names each
-# object an earlier run left, with the command that deletes it.
+# These checks all run before the lane refuses, so one refusal names every
+# leftover they find, with the command that undoes it: NODE_OPTIONS, the
+# channels, the Secrets and the fake's ConfigMap and Deployment. They do not look
+# for the fake's Service and NetworkPolicies, which setup applies over.
+reader_node_options="$(kctl -n "$CHANNELS_NS" get configmap "$READER_CONFIG" -o "$READER_CONFIG_JSONPATH")" ||
+  die "cannot read configmap $READER_CONFIG"
 leftovers=''
 note_leftover() {
   leftovers="$leftovers
 $1 $2 already exists; a previous run did not clean up. Delete it with: kubectl --context $KUBECONTEXT -n $CHANNELS_NS delete $1 $2"
 }
+# The key goes first: removing the channels while it is set would start a
+# channel-reader pod that reads it.
+if [ -n "$reader_node_options" ]; then
+  leftovers="
+NODE_OPTIONS is already set on configmap $READER_CONFIG; a previous run did not clean up, or another tool set it. Remove it first with: $READER_CONFIG_FIX and restart the pods that read it: $READER_PODS_FIX"
+fi
 for name in $LANE_CHANNELS; do
   kctl -n "$CHANNELS_NS" get communicationchannel "$name" >/dev/null 2>&1 &&
     note_leftover communicationchannel "$name"
@@ -394,11 +448,15 @@ printf '%s\n' "$running_images" | grep -Fx "$fake_image" >/dev/null ||
   die "no pod in the cluster runs $fake_image; the lane does not pull new images"
 ok "preconditions hold on $KUBECONTEXT"
 
+# The channels are created last: they make HCC roll channel-reader, and the new
+# pod calls auth.test once at start-up, so by then the fake pod must answer, the
+# NetworkPolicies must allow the call and the preload must be in the ConfigMap.
+# The Secrets alone roll nothing: HCC hashes only Secrets that a channel names.
 header 'Setup'
 CREATED_OBJECTS=true
-node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" |
+node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" secrets |
   kctl create -f - >/dev/null ||
-  die 'cannot create the lane channels and their Secrets'
+  die 'cannot create the Secrets of the lane channels'
 CREATED_MANIFESTS=true
 kctl -n "$CHANNELS_NS" create configmap "$FAKE" \
   --from-file=server.cjs="$LANE_DIR/server.cjs" \
@@ -414,31 +472,62 @@ kctl -n "$CHANNELS_NS" rollout status "deployment/$FAKE" --timeout="$ROLLOUT_TIM
 kctl -n "$CONTROL_PLANE_NS" rollout status "deployment/$CONTROL_API" --timeout="$ROLLOUT_TIMEOUT" ||
   die "$CONTROL_API did not roll out with $SLACK_ROOT_ENV"
 [ "$(control_api_slack_root)" = "${FAKE_ORIGIN}/api" ] || die "$SLACK_ROOT_ENV was not applied"
-ok "$FAKE is Ready and $CONTROL_API points at it"
+reader_config_patch="$(node "$LANE_DIR/reader-preload.cjs" patch "$FAKE_ORIGIN")" ||
+  die 'cannot render the channel-reader preload'
+READER_CONFIG_PATCHED=true
+kctl -n "$CHANNELS_NS" patch configmap "$READER_CONFIG" --type=merge -p "$reader_config_patch" >/dev/null ||
+  die "cannot add NODE_OPTIONS to configmap $READER_CONFIG"
+node "$LANE_DIR/lane-objects.cjs" "$LANE_DIR/envelopes.json" "$CHANNELS_NS" "$HOST_REF" "$READER_ORIGIN" channels |
+  kctl create -f - >/dev/null ||
+  die 'cannot create the lane channels'
+ok "$FAKE is Ready; $CONTROL_API and $CHANNEL_READER point at it"
 
 # The new channels change channel-reader's credentials revision, so HCC rolls
 # it. Wait until the Deployment carries a new revision and a Ready pod of that
-# revision logs that its hand-off server listens. The deadline is measured with
+# revision logs that its hand-off server listens and that each fixture app
+# connected to the fake pod: a new hand-off for an app without a connected
+# adapter is answered 503 channel_reader_retry. A second roll or channel-reader's own watch
+# can still connect a missing app, so the wait does not fail before its deadline.
+# A log read that fails only fails its pass. The deadline is measured with
 # SECONDS and checked before each pass, so slow passes cannot extend it; a pass
 # that starts before the deadline runs to its end (at most the 10 s rollout
 # timeout, the reads and the 5 s sleep).
+settle_log="$RUN_DIR/channel-reader-settle.log"
+# missing_bots: prints ` <name>` for each fixture app without a connect line in
+# the settle log.
+missing_bots() {
+  local name
+  for name in $BOT_NAMES; do
+    grep -Fx "[Slack] Connected as @$name" "$settle_log" >/dev/null || printf ' %s' "$name"
+  done
+}
 channel_reader_pod=''
+listening_pod=''
+missing=''
 settle_end=$((SECONDS + HANDOFF_READY_SECONDS))
 while [ "$SECONDS" -lt "$settle_end" ]; do
+  listening_pod=''
   if kctl -n "$CHANNELS_NS" rollout status "deployment/$CHANNEL_READER" --timeout=10s >/dev/null 2>&1; then
     pod="$(ready_pod_name "$CHANNELS_NS" "$CHANNEL_READER_SELECTOR" || true)"
     revision="$(kctl -n "$CHANNELS_NS" get deployment "$CHANNEL_READER" -o jsonpath='{.spec.template.metadata.annotations.clerum\.io/credentials-revision}')" ||
       die "cannot read deployment/$CHANNEL_READER"
-    # grep reads the whole log (no -q), so pipefail never sees a SIGPIPE writer.
     if [ -n "$pod" ] && [ -n "$revision" ] && [ "$revision" != "$revision_before" ] &&
       [ "$(kctl -n "$CHANNELS_NS" get pod "$pod" -o jsonpath='{.metadata.annotations.clerum\.io/credentials-revision}')" = "$revision" ] &&
-      kctl -n "$CHANNELS_NS" logs "$pod" | grep 'Channel-reader handoff server listening' >/dev/null; then
-      channel_reader_pod="$pod"
-      break
+      kctl -n "$CHANNELS_NS" logs "$pod" >"$settle_log" &&
+      grep 'Channel-reader handoff server listening' "$settle_log" >/dev/null; then
+      listening_pod="$pod"
+      missing="$(missing_bots)"
+      if [ -z "$missing" ]; then
+        channel_reader_pod="$pod"
+        break
+      fi
     fi
   fi
   sleep 5
 done
+if [ -n "$listening_pod" ] && [ -z "$channel_reader_pod" ]; then
+  die "$CHANNEL_READER settled on $listening_pod but its Slack adapters did not connect to $FAKE: no '[Slack] Connected as' line for$missing; slack_connect_failed lines: $(grep -c slack_connect_failed "$settle_log" || true). New hand-offs for them would be answered 503 channel_reader_retry. Log: $settle_log"
+fi
 [ -n "$channel_reader_pod" ] || die "$CHANNEL_READER did not settle with the lane channels in ${HANDOFF_READY_SECONDS}s"
 restarts_before="$(kctl -n "$CHANNELS_NS" get pod "$channel_reader_pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')" ||
   die "cannot read the restart count of $channel_reader_pod"

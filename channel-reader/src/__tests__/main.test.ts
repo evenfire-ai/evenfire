@@ -1,6 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { TeamsAdapter } from '../channels/teams'
-import type { TeamsMessageHandoff } from '../handoffServer'
+import {
+  type SlackMessageHandoff,
+  type TeamsMessageHandoff,
+  createChannelReaderHandoffServer,
+} from '../handoffServer'
 import {
   ChannelReader,
   type ChannelReaderOptions,
@@ -9,6 +16,7 @@ import {
 } from '../main'
 import { createProgressStream } from '../progressClient'
 import type { MessageResponse } from '../rpcClient'
+import { createEndedProgressStream } from '../testSupport/endedProgressStream'
 import type { ChannelAdapter, Message } from '../types'
 
 vi.mock('../progressClient', () => ({
@@ -36,8 +44,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -278,6 +286,7 @@ describe('ChannelReader Telegram polling', () => {
       channelType: 'telegram' as const,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
       sendMessage: vi.fn(async () => undefined),
       editMessage: vi.fn(async () => undefined),
@@ -342,6 +351,7 @@ describe('ChannelReader Slack polling', () => {
       channelType: 'slack' as const,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
       sendMessage: vi.fn(async () => undefined),
       editMessage: vi.fn(async () => undefined),
@@ -352,10 +362,18 @@ describe('ChannelReader Slack polling', () => {
   it('does not poll Slack CRDs because Slack app messages arrive through webhooks', async () => {
     const rpc = rpcClient()
     const adapter = slackAdapter()
+    const emailAdapter = {
+      channelType: 'email' as const,
+      fetchMessages: vi.fn<ChannelAdapter['fetchMessages']>(async () => []),
+      sendMessage: vi.fn(async () => undefined),
+    }
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter as never]]),
+      adapters: new Map([
+        ['slack', adapter as never],
+        ['email', emailAdapter as unknown as ChannelAdapter],
+      ]),
       channels: [
         {
           name: 'agent-a-slack',
@@ -374,6 +392,8 @@ describe('ChannelReader Slack polling', () => {
                 userIds: ['U123'],
               },
             ],
+            // Liveness witness: the same cycle polls the email group of this CRD.
+            email: [{ channelId: 'inbox-1', emails: ['someone@example.com'] }],
           },
         },
       ],
@@ -381,6 +401,7 @@ describe('ChannelReader Slack polling', () => {
 
     await reader.pollCycle()
 
+    expect(emailAdapter.fetchMessages).toHaveBeenCalledOnce()
     expect(adapter.fetchMessages).not.toHaveBeenCalled()
     expect(rpc.sendMessage).not.toHaveBeenCalled()
   })
@@ -573,6 +594,7 @@ describe('ChannelReader Teams handoff', () => {
       channelType: 'teams',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage,
       editMessage: vi.fn(async () => undefined),
@@ -798,6 +820,7 @@ describe('ChannelReader Teams final delivery', () => {
       channelType: 'teams',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage,
       editMessage: vi.fn(async () => undefined),
@@ -887,6 +910,7 @@ describe('ChannelReader Teams final delivery', () => {
       channelType: 'teams',
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage,
       editMessage,
@@ -1233,6 +1257,7 @@ describe('ChannelReader cron result delivery', () => {
       channelType: 'telegram' as const,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async () => undefined),
     }
@@ -1431,6 +1456,7 @@ describe('ChannelReader shell card choices', () => {
       channelType,
       connect: vi.fn(),
       disconnect: vi.fn(),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
         sent.push({ content, options })
@@ -1537,7 +1563,7 @@ describe('ChannelReader shell card choices', () => {
     rpc.sendMessage = vi.fn(async () =>
       waitingApproval({ channelCommandOffered: true, desktopCommandOffered: false })
     )
-    rpc.sendApproval = vi.fn(async () => ({ success: true }))
+    rpc.sendApproval = vi.fn(async () => ({ success: true as const }))
     const { adapter, sent } = adapterFor('telegram')
     const reader = new ChannelReader({
       rpcClient: rpc,
@@ -1620,6 +1646,7 @@ describe('ChannelReader progress-flow failure after an accepted POST', () => {
       channelType,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: statusSend,
       editMessage: vi.fn(async () => undefined),
@@ -1695,6 +1722,7 @@ describe('ChannelReader stop with a stuck queue job', () => {
     const teamsAdapter = {
       sendMessage: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
     }
     const reader = new ChannelReader({
       rpcClient: rpc,
@@ -1748,5 +1776,141 @@ describe('ChannelReader stop with a stuck queue job', () => {
       )
     ).toBe(true)
     warn.mockRestore()
+  })
+})
+
+describe('ChannelReader Slack hand-off over HTTP', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function postHandoff(
+    port: number,
+    bearer: string,
+    body: unknown
+  ): Promise<{ status: number; body: unknown }> {
+    const payload = JSON.stringify(body)
+    return new Promise((resolve, reject) => {
+      const request = http.request(
+        {
+          host: '127.0.0.1',
+          port,
+          method: 'POST',
+          path: '/internal/slack/handoff',
+          headers: {
+            authorization: `Bearer ${bearer}`,
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(payload),
+          },
+        },
+        response => {
+          const chunks: Buffer[] = []
+          response.on('data', chunk => chunks.push(Buffer.from(chunk)))
+          response.on('end', () =>
+            resolve({
+              status: response.statusCode ?? 0,
+              body: JSON.parse(Buffer.concat(chunks).toString('utf8')),
+            })
+          )
+          response.on('error', reject)
+        }
+      )
+      request.on('error', reject)
+      request.end(payload)
+    })
+  }
+
+  function slackMessageHandoff(eventId: string): SlackMessageHandoff {
+    return {
+      kind: 'slack.message',
+      content: 'hello bot',
+      providerUserId: 'U0FIXTUREUSER',
+      providerWorkspaceId: 'T0FIXTURE',
+      providerChannelId: 'C0FIXTURE',
+      providerEventId: `slack:T0FIXTURE:C0FIXTURE:${eventId}`,
+      providerMessageTs: '1764500000.000100',
+      responseThreadTs: null,
+      providerTarget: {
+        hostRef: 'test-host',
+        communicationChannelNamespace: 'channels',
+        communicationChannelName: 'slack-a',
+      },
+      mentionedTargetBot: true,
+    }
+  }
+
+  it('a slack.message handoff with a field the contract does not name (slackRetryNum) is accepted', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const rpc = rpcClient()
+    rpc.authorizeProviderMessage = vi.fn(async () => ({ authorized: true }))
+    // mcp-host's answer to an async create (mcp-host/src/messageHandler.ts); the
+    // final answer then comes from getTaskResult.
+    let created = 0
+    rpc.sendMessage = vi.fn(async () => {
+      created += 1
+      return { success: true, taskId: `task-fixture-${created}`, status: 'pending' as const }
+    })
+    vi.mocked(createProgressStream).mockImplementation(createEndedProgressStream)
+    // A deliverable Slack adapter: without one the hand-off is refused with
+    // 503 before the enqueue (X205).
+    const adapter: ChannelAdapter = {
+      channelType: 'slack',
+      connect: vi.fn(async () => undefined),
+      disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
+      fetchMessages: vi.fn(async () => []),
+      sendMessage: vi.fn(async () => 'status-message'),
+      editMessage: vi.fn(async () => undefined),
+    }
+    const reader = new ChannelReader({
+      rpcClient: rpc,
+      notificationDeliveryClient: null,
+      adapters: new Map([['slack', adapter]]),
+    })
+    const bearer = ['fixture', 'handoff', randomUUID()].join('-')
+    const server = createChannelReaderHandoffServer(reader, bearer)
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+
+      // The base contract body, without the retry number.
+      const plain = await postHandoff(port, bearer, slackMessageHandoff('ev-plain'))
+      // The same body with a field the contract does not name; channel-reader
+      // ignores it (R32, R77).
+      const retried = await postHandoff(port, bearer, {
+        ...slackMessageHandoff('ev-retried'),
+        slackRetryNum: 2,
+      })
+
+      expect(plain).toEqual({ status: 200, body: { ok: true } })
+      expect(retried).toEqual(plain)
+      // The answer is given at enqueue; the jobs run on the queue.
+      await reader.flushConversationQueues()
+      // Both bodies were authorized and created the same way, apart from the
+      // event id and the run id each message mints.
+      expect(rpc.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
+      const normalize = (value: unknown) =>
+        JSON.parse(
+          JSON.stringify(value)
+            .replaceAll('ev-retried', 'ev-plain')
+            .replace(/"runId":"[^"]*"/g, '"runId":"run"')
+        )
+      const authorizeCalls = vi.mocked(rpc.authorizeProviderMessage!).mock.calls
+      expect(normalize(authorizeCalls[1])).toEqual(normalize(authorizeCalls[0]))
+      const sendCalls = vi.mocked(rpc.sendMessage).mock.calls
+      expect(normalize(sendCalls[1])).toEqual(normalize(sendCalls[0]))
+      // Both runs posted the final answer over their status message.
+      await vi.waitFor(() => expect(adapter.editMessage).toHaveBeenCalledTimes(2))
+      expect(vi.mocked(adapter.editMessage).mock.calls.map(call => call[2])).toEqual([
+        completedResponse.response,
+        completedResponse.response,
+      ])
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        server.close(error => (error ? reject(error) : resolve()))
+      )
+    }
   })
 })

@@ -43,8 +43,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -69,6 +69,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']) {
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
       sent.push({ content, options })
@@ -328,6 +329,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       success: false,
       error: 'No pending approval for request approval-shared',
       code: 'approval_not_pending',
+      outcomeUnknown: false,
     })
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
     expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
@@ -535,6 +537,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
             success: false,
             error: `No pending approval for request ${requestId}`,
             code: 'approval_not_pending',
+            outcomeUnknown: false,
           }
         }
         decided.add(requestId)
