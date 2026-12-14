@@ -401,6 +401,33 @@ describe('App sidebar GFS resource menu', () => {
     await cleanupNativeCommitTestHarness()
   })
 
+  it('presents the admitted editor from an open Apps picker', async () => {
+    const { bridge } = installBridge(undefined, true)
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    let releaseContent!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        releaseContent = resolve
+      })
+    )
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    Object.assign(bridge.gfs, producer.bridge)
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    const menu = await openRowMenu('notes.txt')
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    expect(menu.isConnected).toBe(true)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledOnce())
+    await act(async () => releaseContent())
+    const editor = await screen.findByRole('textbox', { name: /Edit notes.txt/ })
+    expect(editor).toHaveProperty('value', producer.text)
+  })
+
   it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
     const { bridge } = installBridge(undefined, true)
     const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')

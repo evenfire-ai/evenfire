@@ -1525,6 +1525,7 @@ export function App() {
         return
       }
       admittedEntry = result.entry
+      vm.clearAppsPicker()
       const attached = attachEditorTab(vm, editorOwner, result, intent)
       if (attached.kind !== 'attached') vm.pushToast('The editor tab could not be opened.', 'error')
     },
