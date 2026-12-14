@@ -7,6 +7,11 @@ import {
 } from '../channels/telegram'
 import { ChannelReader } from '../main'
 import { RPCClient } from '../rpcClient'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAttachmentIngestMetadataV1, ProviderAttachmentDescriptorV1 } from '../types'
 
 const grammy = vi.hoisted(() => ({
@@ -90,6 +95,22 @@ const PROVIDER_TARGET = {
   hostRef: 'agent-a',
   communicationChannelNamespace: 'channels',
   communicationChannelName: 'agent-a-telegram',
+}
+
+/** The CommunicationChannel PROVIDER_TARGET names. */
+const TELEGRAM_CC = adapterTestChannel('telegram', PROVIDER_TARGET.communicationChannelName, {
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  hostRef: PROVIDER_TARGET.hostRef,
+})
+const TELEGRAM_CC_ADAPTER_KEY = channelAdapterKey('telegram', TELEGRAM_CC)
+
+/**
+ * Binds TELEGRAM_CC to the injected adapter the way production does. The
+ * adapter's `connect` is stubbed so the bind starts no Telegram polling.
+ */
+async function bindTelegramCc(reader: ChannelReader, adapter: { connect(): Promise<void> }) {
+  vi.spyOn(adapter, 'connect').mockResolvedValue(undefined)
+  await reader.initializeAdapters(channelCredentials([TELEGRAM_CC]))
 }
 
 function getMessageHandler(bot: { on: ReturnType<typeof vi.fn> }) {
@@ -364,8 +385,10 @@ describe('Telegram inbound attachments (X6)', () => {
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
 
     await reader.handleMessages(fetched)
 
@@ -475,8 +498,10 @@ describe('Telegram inbound attachments (X6)', () => {
         acknowledgeCronResult: vi.fn(async () => undefined),
       },
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
     vi.spyOn(adapter, 'downloadAttachment').mockResolvedValue({
       ok: true,
       bytes: Buffer.from('%PDF-1.4'),
@@ -594,8 +619,10 @@ describe('Telegram inbound attachments (X6)', () => {
         acknowledgeCronResult: vi.fn(async () => undefined),
       },
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
 
     await reader.handleMessages(fetched)
     expect(dispatched).toEqual([{ content: 'analyze', ids: ['att-mg-1', 'att-mg-2', 'att-mg-3'] }])
@@ -902,8 +929,10 @@ describe('Telegram inbound attachments (X6)', () => {
         acknowledgeCronResult: vi.fn(async () => undefined),
       },
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
+      adapters: new Map([[TELEGRAM_CC_ADAPTER_KEY, adapter]]),
+      channels: [TELEGRAM_CC],
     })
+    await bindTelegramCc(reader, adapter)
 
     await reader.handleMessages(fetched)
 

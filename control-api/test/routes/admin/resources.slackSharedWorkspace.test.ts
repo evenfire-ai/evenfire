@@ -45,8 +45,8 @@ describe('admin CommunicationChannel saves and the shared-workspace mention rule
     const cluster = fakeSlackChannelCluster()
     // Peer p replies to every message and its bot is in T1.
     const peerToken = fixtureBotToken('p')
-    cluster.addSlackSecret('p-credentials', peerToken)
-    cluster.addChannel('p', slackSpec({ flag: false, secret: 'p-credentials' }))
+    cluster.addSlackSecret('cc-p-credentials', peerToken)
+    cluster.addChannel('p', slackSpec({ flag: false, secret: 'cc-p-credentials' }))
     fake.identity(peerToken, T1, 'U0PEERBOT')
     // Peer q has a Secret without a bot token, so its workspace cannot be read.
     cluster.addSlackSecret('q-credentials', null)
@@ -74,12 +74,12 @@ describe('admin CommunicationChannel saves and the shared-workspace mention rule
 
     const peerFlagOff = await request(app)
       .put('/admin/communicationchannels/p')
-      .send({ spec: slackSpec({ flag: false, secret: 'p-credentials', botHandle: 'Peer Bot' }) })
+      .send({ spec: slackSpec({ flag: false, secret: 'cc-p-credentials', botHandle: 'Peer Bot' }) })
     expect(peerFlagOff.status).toBe(200)
 
     const peerFlagOn = await request(app)
       .put('/admin/communicationchannels/p')
-      .send({ spec: slackSpec({ flag: true, secret: 'p-credentials', botHandle: 'Peer Bot' }) })
+      .send({ spec: slackSpec({ flag: true, secret: 'cc-p-credentials', botHandle: 'Peer Bot' }) })
     expect(peerFlagOn.status).toBe(200)
 
     // Witnesses: every save was written.
@@ -94,7 +94,7 @@ describe('admin CommunicationChannel saves and the shared-workspace mention rule
       slackSettings: { replyOnlyWhenMentioned: false },
     })
     expect(cluster.channel('p')!.spec).toMatchObject({
-      credentialsSecretRef: { name: 'p-credentials' },
+      credentialsSecretRef: { name: 'cc-p-credentials' },
       slackSettings: { botHandle: 'Peer Bot', replyOnlyWhenMentioned: true },
     })
     // The saves read nothing for the mention rule.

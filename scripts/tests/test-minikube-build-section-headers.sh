@@ -26,15 +26,20 @@ FAIL=0
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 # shellcheck source=scripts/tests/lib/minikube-fixture-repo.sh
 source "$REPO_ROOT/scripts/tests/lib/minikube-fixture-repo.sh"
+FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/evenfire-build.XXXXXX")" || exit 1
 verify_host_on_exit() {
   local result=$?
   trap - EXIT
+  rm -rf "$FIXTURE_ROOT" || result=1
   if [[ -n "${MINIKUBE_TEST_HOST_ROOT:-}" ]]; then
     minikube_test_assert_host_unchanged || result=1
   fi
   exit "$result"
 }
 trap verify_host_on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+export TMPDIR="$FIXTURE_ROOT"
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1"; FAIL=1; }
@@ -179,7 +184,7 @@ banners_absent() {
 # script when IMAGE_SOURCE=ghcr.
 assert_the_public_only_run_prints_no_build_banner() {
   local d shown
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   shown="$(banners_present "$RUN_OUT")"
@@ -195,7 +200,7 @@ assert_the_public_only_run_prints_no_build_banner() {
 # vacuous: the run that printed nothing about building also built nothing.
 assert_the_public_only_run_really_builds_nothing() {
   local d builds
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   builds="$(docker_build_count "$d")"
@@ -212,7 +217,7 @@ assert_the_public_only_run_really_builds_nothing() {
 # would pass every case above.
 assert_the_public_only_run_still_loads_the_public_images() {
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   if [ "$RUN_RC" -eq 0 ] \
@@ -229,7 +234,7 @@ assert_the_public_only_run_still_loads_the_public_images() {
 # in minikube" was the last thing the ghcr path printed.
 assert_the_public_only_summary_does_not_claim_images_were_built() {
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --public-only
   if [ "$RUN_RC" -eq 0 ] \
@@ -251,7 +256,7 @@ assert_the_public_only_summary_does_not_claim_images_were_built() {
 # inverting the condition) fails here.
 assert_a_real_build_run_prints_every_build_banner() {
   local d missing
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --skip-public
   missing="$(banners_absent "$RUN_OUT")"
@@ -266,7 +271,7 @@ assert_a_real_build_run_prints_every_build_banner() {
 # Same pairing as the ghcr case: the run that announced builds performed them.
 assert_a_real_build_run_really_builds() {
   local d builds
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --skip-public
   builds="$(docker_build_count "$d")"
@@ -280,7 +285,7 @@ assert_a_real_build_run_really_builds() {
 
 assert_a_real_build_run_still_reports_a_build_summary() {
   local d
-  d="$(mktemp -d)"
+  d="$(mktemp -d "$FIXTURE_ROOT/case.XXXXXX")" || exit 1
   prepare_repo "$d"
   run_build "$d" --skip-public
   if [ "$RUN_RC" -eq 0 ] \

@@ -15,7 +15,7 @@ const CONTROL_API_SERVICE = 'control-api'
 const READER_DEPLOYMENT = 'clerum-workflow-approval-request-reader'
 const READER_SECRET = 'workflow-approval-request-reader-credentials'
 const CHANNEL_NAME = 'figure-d-provider-channel'
-const CHANNEL_CREDENTIALS_SECRET = 'figure-d-provider-channel-credentials'
+const CHANNEL_CREDENTIALS_SECRET = 'cc-figure-d-provider-channel-credentials'
 let readerPortForward: ChildProcessWithoutNullStreams | null = null
 
 export const FIGURE_D_TELEGRAM_SECRET = 'figure-d-telegram-webhook-secret'

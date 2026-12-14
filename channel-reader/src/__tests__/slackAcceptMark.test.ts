@@ -4,6 +4,11 @@ import type { SlackMessageHandoff } from '../handoffServer'
 import { CONVERSATION_QUEUE_FULL_NOTICE, ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message } from '../types'
 
 vi.hoisted(() => {
@@ -100,11 +105,25 @@ function internals(reader: ChannelReader): ReaderInternals {
   return reader as unknown as ReaderInternals
 }
 
-function harness() {
+// Two channels that share one bot token, so both are bound to one adapter,
+// stored under the first channel's key.
+const SLACK_CHANNELS = [
+  adapterTestChannel('slack', 'slack-a'),
+  adapterTestChannel('slack', 'slack-b'),
+]
+const SLACK_ADAPTER_KEY = channelAdapterKey('slack', SLACK_CHANNELS[0])
+
+async function harness() {
   const rpc = rpcClient()
   const adapter = slackAdapter()
-  const adapters = new Map<string, ChannelAdapter>([['slack', adapter]])
-  const reader = new ChannelReader({ rpcClient: rpc, notificationDeliveryClient: null, adapters })
+  const adapters = new Map<string, ChannelAdapter>([[SLACK_ADAPTER_KEY, adapter]])
+  const reader = new ChannelReader({
+    rpcClient: rpc,
+    notificationDeliveryClient: null,
+    adapters,
+    channels: SLACK_CHANNELS,
+  })
+  await reader.initializeAdapters(channelCredentials(SLACK_CHANNELS, { sharedToken: true }))
   const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
@@ -191,7 +210,7 @@ function storePendingApproval(reader: ChannelReader): void {
 describe('Slack accept mark (X1-X3)', () => {
   // S1 (R1, R34)
   it('a message is accepted once per channel', async () => {
-    const { rpc, adapter, reader, log, warn } = harness()
+    const { rpc, adapter, reader, log, warn } = await harness()
     awaitQueuedHandoffs(reader)
     const id = eventId('s1')
 
@@ -219,7 +238,7 @@ describe('Slack accept mark (X1-X3)', () => {
 
   // S4 (R14-R16)
   it('a repeated click is delivered once; a new click is a new key', async () => {
-    const { rpc, adapter, reader, warn } = harness()
+    const { rpc, adapter, reader, warn } = await harness()
     const first = resultClick('slack-a', eventId('trigger-1'))
 
     await expect(reader.handleSlackHandoff(first)).resolves.toEqual({ ok: true })
@@ -245,7 +264,7 @@ describe('Slack accept mark (X1-X3)', () => {
 
   // S4, approval click through the enqueue path
   it('a repeated approval click reaches the approve call once; a new click is a new key', async () => {
-    const { rpc, reader, warn } = harness()
+    const { rpc, reader, warn } = await harness()
     awaitQueuedHandoffs(reader)
     storePendingApproval(reader)
     const click = handoff('slack-a', eventId('approve-1'), { content: `tool:a:${CLICK_TOKEN}` })
@@ -270,15 +289,15 @@ describe('Slack accept mark (X1-X3)', () => {
   // MS-7: a click refused for a missing adapter writes no mark, so Slack's
   // retry of that click is delivered once the adapter is back.
   it('a click refused for a missing adapter is delivered on its retry', async () => {
-    const { rpc, adapter, adapters, reader, warn } = harness()
+    const { rpc, adapter, adapters, reader, warn } = await harness()
     const click = resultClick('slack-a', eventId('trigger-retry'))
-    adapters.delete('slack')
+    adapters.delete(SLACK_ADAPTER_KEY)
 
     await expect(reader.handleSlackHandoff(click)).resolves.toEqual(SLACK_UNAVAILABLE)
     expect(acceptMarks(reader)).toEqual([])
     expect(rpc.downloadWorkflowResultByRun).not.toHaveBeenCalled()
 
-    adapters.set('slack', adapter)
+    adapters.set(SLACK_ADAPTER_KEY, adapter)
     await expect(reader.handleSlackHandoff({ ...click })).resolves.toEqual({ ok: true })
     expect(rpc.downloadWorkflowResultByRun).toHaveBeenCalledTimes(1)
     await vi.waitFor(() => expect(adapter.sendMessage).toHaveBeenCalledTimes(1))
@@ -288,7 +307,7 @@ describe('Slack accept mark (X1-X3)', () => {
 
   // D1: the mark check runs before any adapter check.
   it('a repeat of an accepted message is answered ok while the adapter cannot deliver', async () => {
-    const { rpc, adapter, reader, warn } = harness()
+    const { rpc, adapter, reader, warn } = await harness()
     awaitQueuedHandoffs(reader)
     const accepted = handoff('slack-a', eventId('d1-message'))
     await expect(reader.handleSlackHandoff(accepted)).resolves.toEqual({ ok: true })
@@ -307,12 +326,12 @@ describe('Slack accept mark (X1-X3)', () => {
 
   // D1, click branch
   it('a repeat of an accepted click is answered ok while the adapter is missing', async () => {
-    const { rpc, adapter, adapters, reader, warn } = harness()
+    const { rpc, adapter, adapters, reader, warn } = await harness()
     const click = resultClick('slack-a', eventId('d1-click'))
     await expect(reader.handleSlackHandoff(click)).resolves.toEqual({ ok: true })
     await vi.waitFor(() => expect(adapter.sendMessage).toHaveBeenCalledTimes(1))
 
-    adapters.delete('slack')
+    adapters.delete(SLACK_ADAPTER_KEY)
     await expect(reader.handleSlackHandoff({ ...click })).resolves.toEqual({ ok: true })
     expect(duplicateLines(warn)).toEqual([
       `[Main] Duplicate provider message ignored: ${acceptKey('slack-a', click.providerEventId)}`,
@@ -332,7 +351,7 @@ describe('Slack accept mark (X1-X3)', () => {
     config.perConversationQueueMaxDepth = 1
     config.conversationQueueMaxTotal = 256
     try {
-      const { rpc, adapter, reader, log } = harness()
+      const { rpc, adapter, reader, log } = await harness()
       let release: (() => void) | undefined
       const held = eventId('s7-held')
       vi.mocked(rpc.authorizeProviderMessage!).mockImplementation(async identity => {
@@ -377,7 +396,7 @@ describe('Slack accept mark (X1-X3)', () => {
   it("the mark outlives Slack's last retry", async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
     const t0 = new Date('2026-12-01T10:00:00.000Z').getTime()
-    const { rpc, reader, log, warn } = harness()
+    const { rpc, reader, log, warn } = await harness()
     awaitQueuedHandoffs(reader)
     const control = handoff('slack-a', eventId('s13-control'))
     const key = handoff('slack-a', eventId('s13-key'))

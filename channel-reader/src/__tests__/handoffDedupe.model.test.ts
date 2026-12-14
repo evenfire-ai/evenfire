@@ -9,6 +9,7 @@ import type {
 } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import { RPCClient } from '../rpcClient'
+import { initializeFromResolver } from '../testSupport/channelAdapterBinding'
 import type { Message, ProviderIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -111,7 +112,12 @@ const S110_BASE_URL = ['http://mcp-host', 'test'].join('.')
 const S110_CHANNELS = ['slack-a', 'slack-b'] as const
 const S110_SENDERS = ['u1', 'u2'] as const
 const S110_EVENT_IDS = ['e1', 'e2', 'e3'] as const
-const S110_RESTART_OUTCOMES = ['ok', 'connectFails', 'resolverThrows'] as const
+/**
+ * `noToken`: the Secrets were read and hold no token, so the rebuild leaves no
+ * adapter. `resolverThrows`: a Secret read failed, so restart() rejects before
+ * the teardown and the running adapters stay.
+ */
+const S110_RESTART_OUTCOMES = ['ok', 'connectFails', 'noToken', 'resolverThrows'] as const
 const S110_LABELS = ['chat', 'toolClick'] as const
 /** The Teams CommunicationChannel: its adapter is built from the resolver's password. */
 const S110_TEAMS_CHANNEL = 'teams-c'
@@ -213,9 +219,9 @@ type S110Model = {
   rebuilding: boolean
   restartPending: boolean
   restarts: Array<{ outcome: S110RestartOutcome; generation: number; settled: boolean }>
-  /** Per channel, changed only by a restart outcome. */
+  /** Per channel, changed only by the outcome of a restart that rebuilt. */
   adapters: Map<S110Channel, S110AdapterState>
-  /** The Teams adapter: it has no connect call, so only a failed resolve removes it. */
+  /** The Teams adapter: it has no connect call, so only a missing password removes it. */
   teamsAdapter: S110AdapterState
   /** Senders whose next authorize never settles (armed, not yet used). */
   armedHangs: Set<S110Sender>
@@ -270,34 +276,40 @@ function s110MarkKey(channel: S110Channel, eventId: S110EventId): string {
   return `provider:channels/${channel}:slack:T0FIXTURE:${S110_SLACK_CHANNEL_ID[channel]}:${eventId}`
 }
 
-const S110_CRDS = [
-  ...S110_CHANNELS.map(name => ({
-    name,
-    namespace: 'channels',
-    spec: {
-      hostRef: 'test-host',
-      credentialsSecretRef: { name: `cc-${name}-credentials` },
-      slack: [],
-      slackSettings: { workspaceId: 'T0FIXTURE', botHandle: 'bot' },
+/**
+ * The CommunicationChannels after `edit` changes. Each restart sees another
+ * edit: restart() rebuilds the adapters only when the channel set changed.
+ */
+function s110Crds(edit: number) {
+  return [
+    ...S110_CHANNELS.map(name => ({
+      name,
+      namespace: 'channels',
+      spec: {
+        hostRef: 'test-host',
+        credentialsSecretRef: { name: `cc-${name}-credentials` },
+        slack: [],
+        slackSettings: { workspaceId: 'T0FIXTURE', botHandle: `bot${edit}` },
+      },
+    })),
+    {
+      name: S110_TEAMS_CHANNEL,
+      namespace: 'channels',
+      spec: {
+        hostRef: 'test-host',
+        credentialsSecretRef: { name: `cc-${S110_TEAMS_CHANNEL}-credentials` },
+        teams: [
+          {
+            channelId: S110_TEAMS_CONVERSATION_ID,
+            tenantId: 'fixture-teams-tenant',
+            serviceUrl: S110_TEAMS_SERVICE_URL,
+          },
+        ],
+        teamsSettings: { appId: 'fixture-teams-app', tenantId: 'fixture-teams-tenant' },
+      },
     },
-  })),
-  {
-    name: S110_TEAMS_CHANNEL,
-    namespace: 'channels',
-    spec: {
-      hostRef: 'test-host',
-      credentialsSecretRef: { name: `cc-${S110_TEAMS_CHANNEL}-credentials` },
-      teams: [
-        {
-          channelId: S110_TEAMS_CONVERSATION_ID,
-          tenantId: 'fixture-teams-tenant',
-          serviceUrl: S110_TEAMS_SERVICE_URL,
-        },
-      ],
-      teamsSettings: { appId: 'fixture-teams-app', tenantId: 'fixture-teams-tenant' },
-    },
-  },
-] as unknown as NonNullable<ChannelReaderOptions['channels']>
+  ] as unknown as NonNullable<ChannelReaderOptions['channels']>
+}
 
 /** Numbers the generated runs of this file, so that each run has its own task ids. */
 let s110Runs = 0
@@ -349,6 +361,8 @@ class S110Real {
    * down (#1917): the reply checks at rest leave these jobs out.
    */
   readonly runsOpenAtTeardown = new Set<number>()
+  /** Hand-offs accepted on the adapters a failed credentials read kept. */
+  acceptedOnKeptAdapters = 0
   private restartOutcome: S110RestartOutcome = 'ok'
   readonly internals: {
     adapterRebuild: Promise<void> | null
@@ -366,7 +380,7 @@ class S110Real {
     this.reader = new ChannelReader({
       rpcClient: new RPCClient(S110_BASE_URL),
       notificationDeliveryClient: null,
-      channels: S110_CRDS,
+      channels: s110Crds(0),
       credentialsResolver: {
         resolve: cc => {
           const creds =
@@ -379,15 +393,15 @@ class S110Real {
             if (this.restartOutcome === 'resolverThrows') {
               throw new Error('fixture credentials resolver failure')
             }
-            return creds
+            return this.restartOutcome === 'noToken' ? {} : creds
           })
         },
       },
     })
-    // The poll loop owns the watcher in production; restart() reads the same
-    // CRDs back from it (inboundConcurrency.test.ts T-BR26 pattern).
+    // The poll loop owns the watcher in production; restart() reads the edited
+    // CRDs from it (inboundConcurrency.test.ts T-BR26 pattern).
     ;(this.reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
-      getChannels: () => S110_CRDS,
+      getChannels: () => s110Crds(this.model.restarts.length),
     }
     this.internals = this.reader as unknown as S110Real['internals']
 
@@ -407,7 +421,10 @@ class S110Real {
       for (const seq of this.createSeqs) {
         if (!texts.includes(`reply ${seq}`)) this.runsOpenAtTeardown.add(seq)
       }
-      return shutdown()
+      await shutdown()
+      // The provider's side of the disconnects ends at its own time: hand-offs
+      // can land while the old adapters are gone and the new ones not built.
+      await this.scheduler.schedule(Promise.resolve(), 'adapters disconnected')
     }
     const handleMessages = internals.handleMessages.bind(this.reader)
     internals.handleMessages = async messages => {
@@ -441,7 +458,7 @@ class S110Real {
   }
 
   async initialize(): Promise<void> {
-    await this.reader.initializeAdapters()
+    await initializeFromResolver(this.reader)
   }
 
   private schedule<T>(label: string, produce: () => T): Promise<T> {
@@ -648,6 +665,7 @@ class S110Real {
       expectedReason = 'accepted'
     }
     const accepted = expectedReason === 'accepted'
+    if (accepted) this.countAcceptedOnKeptAdapters()
     const handoff: S110Handoff = {
       seq,
       medium: 'teams',
@@ -729,6 +747,11 @@ class S110Real {
     )
   }
 
+  private countAcceptedOnKeptAdapters(): void {
+    const last = this.model.restarts.at(-1)
+    if (last?.settled && last.outcome === 'resolverThrows') this.acceptedOnKeptAdapters += 1
+  }
+
   startRestart(outcome: S110RestartOutcome): void {
     this.restartOutcome = outcome
     this.model.restartPending = true
@@ -750,10 +773,22 @@ class S110Real {
               team_id: 'T0FIXTURE',
             }))
     const settle = (rejected: unknown) => {
-      const next: S110AdapterState =
-        outcome === 'ok' ? 'deliverable' : outcome === 'connectFails' ? 'notDeliverable' : 'absent'
-      for (const channel of S110_CHANNELS) this.model.adapters.set(channel, next)
-      this.model.teamsAdapter = outcome === 'resolverThrows' ? 'absent' : 'deliverable'
+      if (outcome === 'resolverThrows') {
+        // The credentials are read before the teardown: nothing was torn down
+        // and every channel keeps the adapter it had.
+        if (restart.generation !== -1) {
+          this.violations.push('a restart whose credentials read failed tore the adapters down')
+        }
+      } else {
+        const next: S110AdapterState =
+          outcome === 'ok'
+            ? 'deliverable'
+            : outcome === 'connectFails'
+              ? 'notDeliverable'
+              : 'absent'
+        for (const channel of S110_CHANNELS) this.model.adapters.set(channel, next)
+        this.model.teamsAdapter = outcome === 'noToken' ? 'absent' : 'deliverable'
+      }
       if ((outcome === 'resolverThrows') !== (rejected !== null)) {
         this.violations.push(
           `restart ${outcome} ${rejected === null ? 'resolved' : `rejected: ${String(rejected)}`}`
@@ -799,6 +834,7 @@ class S110Real {
       expectedReason = 'accepted'
     }
     const accepted = expectedReason === 'accepted'
+    if (accepted) this.countAcceptedOnKeptAdapters()
     const handoff: S110Handoff = {
       seq,
       medium: 'slack',
@@ -1064,19 +1100,22 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
     const got = real.authorizeCallsByMarkKey.get(markKey) ?? 0
     if (got !== want) violations.push(`authorize calls of ${markKey}: ${got}, expected ${want}`)
   }
+  // A chat job that waited for a rebuild that left no adapter creates no task:
+  // nothing could send its answer.
+  for (const handoff of model.handoffs) {
+    if (s110WaitedForNoAdapter(model, handoff) && real.createSeqs.includes(handoff.seq)) {
+      violations.push(`job ${handoff.seq} created a task with no adapter to answer it`)
+    }
+  }
   // A Teams job that created a task replies once through the Teams adapter,
-  // unless it waited for a rebuild that left no adapter or a teardown cut its
-  // run; a Slack job never does.
+  // unless a teardown cut its run; a Slack job never does.
   for (const handoff of model.handoffs) {
     if (!real.createSeqs.includes(handoff.seq)) continue
     if (real.runsOpenAtTeardown.has(handoff.seq)) continue
     const teamsReplies = real.teamsActivityTexts.filter(
       text => text === `reply ${handoff.seq}`
     ).length
-    const rebuildLeftNoAdapter =
-      handoff.rebuildRestart !== null &&
-      model.restarts[handoff.rebuildRestart]!.outcome === 'resolverThrows'
-    const want = handoff.medium === 'teams' && !rebuildLeftNoAdapter ? 1 : 0
+    const want = handoff.medium === 'teams' ? 1 : 0
     if (teamsReplies !== want) {
       violations.push(
         `job ${handoff.seq} (${handoff.medium}): ${teamsReplies} Teams replies, expected ${want}`
@@ -1148,6 +1187,15 @@ function s110ViolationsAtRest(model: S110Model, real: S110Real): string[] {
   }
   if (total > config.conversationQueueMaxTotal) violations.push(`K-201: queues hold ${total}`)
   return violations
+}
+
+/** A chat hand-off accepted during a rebuild that ended with no adapter. */
+function s110WaitedForNoAdapter(model: S110Model, handoff: S110Handoff): boolean {
+  return (
+    handoff.label === 'chat' &&
+    handoff.rebuildRestart !== null &&
+    model.restarts[handoff.rebuildRestart]!.outcome === 'noToken'
+  )
 }
 
 class S110DeliverCommand implements fc.AsyncCommand<S110Model, S110Real> {
@@ -1318,7 +1366,12 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
       idleKeyAnswersWithPendingAuthorize: 0,
       restartsOk: 0,
       restartsConnectFails: 0,
+      restartsNoToken: 0,
       restartsResolverThrows: 0,
+      // Liveness of "a failed credentials read keeps the adapters", and of "no
+      // task without an adapter": its authorize ran, so the job got that far.
+      acceptedOnKeptAdapters: 0,
+      chatsAuthorizedWithNoAdapter: 0,
       enrollmentEventsDeliveredTwice: 0,
       enrollmentConfirms: 0,
       clicksApproved: 0,
@@ -1352,13 +1405,20 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 .map(
                   args => new S110DeliverCommand(...args) as fc.AsyncCommand<S110Model, S110Real>
                 ),
+              // Drawn as two of the commands: most draws fall while a key is
+              // hung or a hang is armed, where no restart may start.
               fc
                 .constantFrom(...S110_RESTART_OUTCOMES)
                 .map(
                   outcome => new S110RestartCommand(outcome) as fc.AsyncCommand<S110Model, S110Real>
                 ),
-              // ResolveOne and the hand-off are drawn more often than a restart
-              // or a hang, so a restart settles and is followed by hand-offs.
+              fc
+                .constantFrom(...S110_RESTART_OUTCOMES)
+                .map(
+                  outcome => new S110RestartCommand(outcome) as fc.AsyncCommand<S110Model, S110Real>
+                ),
+              // ResolveOne and the hand-off are drawn at least as often as a
+              // restart, so a restart settles and is followed by hand-offs.
               fc.constant(new S110ResolveOneCommand()),
               fc.constant(new S110ResolveOneCommand()),
               fc.constant(new S110ResolveOneCommand()),
@@ -1499,7 +1559,6 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
               h =>
                 h.medium === 'teams' &&
                 h.rebuildRestart !== null &&
-                model.restarts[h.rebuildRestart]!.outcome !== 'resolverThrows' &&
                 !real.runsOpenAtTeardown.has(h.seq) &&
                 real.createSeqs.includes(h.seq)
             ).length
@@ -1516,6 +1575,11 @@ describe('channel-reader accept-on-enqueue model (S110)', () => {
                 h.label === 'toolClick' &&
                 h.acceptedDuringRebuild &&
                 real.approveSeqs.includes(h.seq)
+            ).length
+            coverage.restartsNoToken += model.restarts.filter(r => r.outcome === 'noToken').length
+            coverage.acceptedOnKeptAdapters += real.acceptedOnKeptAdapters
+            coverage.chatsAuthorizedWithNoAdapter += model.handoffs.filter(
+              h => s110WaitedForNoAdapter(model, h) && real.authorizeBySeq.get(h.seq) === 'answered'
             ).length
             coverage.restartsResolverThrows += model.restarts.filter(
               r => r.outcome === 'resolverThrows'

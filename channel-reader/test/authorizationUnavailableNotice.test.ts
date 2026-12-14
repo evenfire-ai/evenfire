@@ -362,7 +362,14 @@ describe('authorization-unavailable notice', () => {
     ).resolves.toBeUndefined()
 
     expect(outcomes()).toEqual(['no_adapter'])
-    expect(h.create.mock.calls.map(call => call[0].messageId)).toEqual([next.messageId])
+    // Witness: the batch reached the second message and authorized it. Its
+    // channel has no adapter to answer with, so it is skipped with a log line
+    // and no task is created.
+    expect(h.authorizeProviderMessage).toHaveBeenCalledTimes(2)
+    const skipped = warnLines().filter(line => line.includes('provider_event_skipped_no_adapter'))
+    expect(skipped).toHaveLength(1)
+    expect(skipped[0]).toContain(next.providerIdentity!.providerEventId!)
+    expect(h.create).not.toHaveBeenCalled()
   })
 
   // T6, second half. Slack is left out: SlackAdapter.sendEphemeral swallows its
