@@ -1,6 +1,15 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import {
+  type AdapterPlan,
+  type PlannedAdapter,
+  channelsByAdapterMedium,
+  hasSlackChannelConfig,
+  hasTeamsChannelConfig,
+  planAdapters,
+  providerTargetFromChannel,
+} from './adapterPlan'
+import {
   TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
   type ToolApprovalDecision,
   parseApprovalTextCommand,
@@ -56,7 +65,6 @@ import {
   type ChannelAttachmentIngestMetadataV1,
   type ChannelAttachmentReceiptV1,
   CommunicationChannelCRD,
-  CommunicationChannelSpec,
   Message,
   ProgressStep,
   type ProviderAttachmentDescriptorV1,
@@ -815,33 +823,6 @@ function supportedTelegramOperationalChatType(value: unknown): TelegramProviderC
   return value === 'private' || value === 'group' || value === 'supergroup' ? value : null
 }
 
-function providerTargetFromChannel(
-  channelCRD: CommunicationChannelCRD
-): ProviderTargetIdentity | null {
-  const hostRef = channelCRD.spec.hostRef?.trim()
-  const communicationChannelName = channelCRD.name?.trim()
-  const communicationChannelNamespace = channelCRD.namespace?.trim()
-  if (!hostRef || !communicationChannelName || !communicationChannelNamespace) return null
-  return { hostRef, communicationChannelNamespace, communicationChannelName }
-}
-
-function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.slack && spec.slack.length > 0) return true
-  const settings = spec.slackSettings
-  return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
-}
-
-function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.teams && spec.teams.length > 0) return true
-  const settings = spec.teamsSettings
-  return !!(
-    settings?.tenantId?.trim() ||
-    settings?.appId?.trim() ||
-    settings?.appName?.trim() ||
-    settings?.replyOnlyWhenMentioned !== undefined
-  )
-}
-
 type ChannelReaderRpcClient = Pick<
   RPCClient,
   | 'healthCheck'
@@ -922,27 +903,6 @@ export class NoReadableChannelCredentialsError extends Error {
     )
     this.name = 'NoReadableChannelCredentialsError'
     this.retryable = hasRetryableDenial(denied)
-  }
-}
-
-/** The channels of a set that need an adapter of each medium. */
-function channelsByAdapterMedium(channels: CommunicationChannelCRD[]): {
-  telegram: CommunicationChannelCRD[]
-  email: CommunicationChannelCRD[]
-  slack: CommunicationChannelCRD[]
-  teams: CommunicationChannelCRD[]
-} {
-  return {
-    telegram: channels.filter(
-      c =>
-        (c.spec.telegram && c.spec.telegram.length > 0) ||
-        (c.spec.telegramSettings &&
-          typeof c.spec.telegramSettings === 'object' &&
-          !Array.isArray(c.spec.telegramSettings))
-    ),
-    email: channels.filter(c => c.spec.email && c.spec.email.length > 0),
-    slack: channels.filter(c => hasSlackChannelConfig(c.spec)),
-    teams: channels.filter(c => hasTeamsChannelConfig(c.spec)),
   }
 }
 
@@ -1249,246 +1209,42 @@ export class ChannelReader {
       this.validateChannelConfig(channel)
     }
 
-    const {
-      telegram: ccsWithTelegram,
-      email: ccsWithEmail,
-      slack: ccsWithSlack,
-      teams: ccsWithTeams,
-    } = channelsByAdapterMedium(this.channels)
+    const plan = planAdapters(this.channels, resolved)
+    const { channelCounts } = plan
+    console.log(`[Main] needsTelegram: ${channelCounts.telegram > 0}`)
+    console.log(`[Main] needsEmail: ${channelCounts.email > 0}`)
+    console.log(`[Main] needsSlack: ${channelCounts.slack > 0}`)
+    console.log(`[Main] needsTeams: ${channelCounts.teams > 0}`)
+    this.logAdapterPlanProblems(plan)
 
-    console.log(`[Main] needsTelegram: ${ccsWithTelegram.length > 0}`)
-    console.log(`[Main] needsEmail: ${ccsWithEmail.length > 0}`)
-    console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
-    console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
-
-    // The hand-off server serves only Slack and Teams hand-offs and does not start without
-    // its token (startHandoffServer). The token is optional for a pod without those
-    // channels, so a missing one is reported here, on every run, rather than at start.
-    if ((ccsWithSlack.length > 0 || ccsWithTeams.length > 0) && !config.channelReaderHandoffToken) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          msg: 'handoff_token_missing',
-          slackChannels: ccsWithSlack.length,
-          teamsChannels: ccsWithTeams.length,
-        })
-      )
-    }
-
-    if (
-      ccsWithTelegram.length === 0 &&
-      ccsWithEmail.length === 0 &&
-      ccsWithSlack.length === 0 &&
-      ccsWithTeams.length === 0
-    ) {
+    if (Object.values(channelCounts).every(count => count === 0)) {
       console.warn(
         '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
       )
       return
     }
 
-    // Build per-channel-type credential winner. Conflict policy: pick the
-    // CC whose name sorts first (localeCompare en) and log a warning.
-    const pickToken = (
-      ccs: CommunicationChannelCRD[],
-      channelType: 'telegram' | 'slack' | 'email',
-      pluck: (r: ResolvedCredentials) => string | undefined
-    ): { creds: ResolvedCredentials | undefined; sourceChannel?: CommunicationChannelCRD } => {
-      const withCreds = ccs
-        .map(cc => ({
-          cc,
-          name: cc.name,
-          token: pluck(resolved.get(cc.name) ?? {}),
-          creds: resolved.get(cc.name),
-        }))
-        .filter(({ token }) => !!token)
-        .sort((a, b) => a.name.localeCompare(b.name, 'en'))
-      if (withCreds.length === 0) return { creds: undefined }
-      const distinctTokens = new Set(withCreds.map(c => c.token))
-      if (distinctTokens.size > 1) {
-        const losers = withCreds
-          .slice(1)
-          .map(c => c.name)
-          .join(', ')
-        console.warn(
-          `[Main] WARN: multiple CCs with different credentialsSecretRef for ${channelType}; using ${withCreds[0].name}'s token (losers: ${losers}). PR2 will lift this.`
-        )
-      }
-      return { creds: withCreds[0].creds, sourceChannel: withCreds[0].cc }
-    }
-
-    if (ccsWithTelegram.length > 0) {
-      const withTelegramCreds = ccsWithTelegram
-        .map(cc => ({
-          cc,
-          token: resolved.get(cc.name)?.telegramBotToken,
-        }))
-        .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-          Boolean(entry.token)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-      for (const entry of withTelegramCreds) {
-        const current = groupsByToken.get(entry.token) ?? []
-        current.push(entry.cc)
-        groupsByToken.set(entry.token, current)
-      }
-      const telegramCredentialGroups = [...groupsByToken.entries()]
-      if (telegramCredentialGroups.length > 1) {
+    for (const [channelType, label] of [
+      ['telegram', 'Telegram'],
+      ['slack', 'Slack'],
+      ['teams', 'Teams'],
+    ] as const) {
+      const count = plan.adapters.filter(planned => planned.channelType === channelType).length
+      if (count > 1) {
         console.log(
-          `[Main] Initializing ${telegramCredentialGroups.length} Telegram adapters from CommunicationChannel credentials`
+          `[Main] Initializing ${count} ${label} adapters from CommunicationChannel credentials`
         )
-      }
-      for (const [telegramBotToken, ccs] of telegramCredentialGroups) {
-        const sourceChannel = ccs[0]!
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const adapterKey = `telegram:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('telegram', cc, adapterKey)
-        }
-        this.defaultAdapterKeyByChannelType.set(
-          'telegram',
-          this.defaultAdapterKeyByChannelType.get('telegram') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new TelegramAdapter(this.rpcClient)
-        await adapter.connect({
-          telegramBotToken,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
       }
     }
 
-    if (ccsWithEmail.length > 0) {
-      const { creds } = pickToken(ccsWithEmail, 'email', r => r.emailUsername)
-      if (creds?.emailUsername && creds?.emailPassword) {
-        const adapter = this.adapters.get('email') ?? new EmailAdapter()
-        await adapter.connect({
-          emailUsername: creds.emailUsername,
-          emailPassword: creds.emailPassword,
-        })
-        this.adapters.set('email', adapter)
-        for (const cc of ccsWithEmail) {
-          this.bindAdapterToCommunicationChannel('email', cc, 'email')
-        }
-        this.defaultAdapterKeyByChannelType.set('email', 'email')
-      }
-    }
-
-    if (ccsWithSlack.length > 0) {
-      const withSlackCreds = ccsWithSlack
-        .map(cc => ({
-          cc,
-          token: resolved.get(cc.name)?.slackBotToken,
-        }))
-        .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-          Boolean(entry.token)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-      for (const entry of withSlackCreds) {
-        const current = groupsByToken.get(entry.token) ?? []
-        current.push(entry.cc)
-        groupsByToken.set(entry.token, current)
-      }
-      const slackCredentialGroups = [...groupsByToken.entries()]
-      if (slackCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${slackCredentialGroups.length} Slack adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const [slackBotToken, ccs] of slackCredentialGroups) {
-        const sourceChannel = ccs[0]!
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const adapterKey = `slack:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('slack', cc, adapterKey)
-        }
-        this.defaultAdapterKeyByChannelType.set(
-          'slack',
-          this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter()
-        await adapter.connect({
-          slackBotToken,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
-      }
-    }
-
-    if (ccsWithTeams.length > 0) {
-      const withTeamsCreds = ccsWithTeams
-        .map(cc => ({
-          cc,
-          appId: cc.spec.teamsSettings?.appId?.trim(),
-          tenantId: cc.spec.teamsSettings?.tenantId?.trim(),
-          password: resolved.get(cc.name)?.teamsAppPassword,
-        }))
-        .filter(
-          (
-            entry
-          ): entry is {
-            cc: CommunicationChannelCRD
-            appId: string
-            tenantId: string
-            password: string
-          } => Boolean(entry.appId && entry.tenantId && entry.password)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByCredential = new Map<string, typeof withTeamsCreds>()
-      for (const entry of withTeamsCreds) {
-        const key = `${entry.tenantId}\0${entry.appId}\0${entry.password}`
-        const current = groupsByCredential.get(key) ?? []
-        current.push(entry)
-        groupsByCredential.set(key, current)
-      }
-      const teamsCredentialGroups = [...groupsByCredential.values()]
-      if (teamsCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${teamsCredentialGroups.length} Teams adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const entries of teamsCredentialGroups) {
-        const source = entries[0]!
-        const ccs = entries.map(entry => entry.cc)
-        const sourceChannel = source.cc
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const serviceUrls = new Map<string, string>()
-        for (const cc of ccs) {
-          for (const group of cc.spec.teams ?? []) {
-            const conversationId = group.channelId?.trim()
-            const serviceUrl = group.serviceUrl?.trim()
-            if (conversationId && serviceUrl) serviceUrls.set(conversationId, serviceUrl)
-          }
-        }
-        const adapterKey = `teams:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('teams', cc, adapterKey)
-        }
-        this.defaultAdapterKeyByChannelType.set(
-          'teams',
-          this.defaultAdapterKeyByChannelType.get('teams') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new TeamsAdapter()
-        await adapter.connect({
-          teamsAppId: source.appId,
-          teamsTenantId: source.tenantId,
-          teamsAppPassword: source.password,
-          teamsServiceUrlsByConversationId: serviceUrls,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
-      }
+    for (const planned of plan.adapters) {
+      // The email channels get their route once the mailbox is connected, the
+      // other media before the connect.
+      if (planned.channelType !== 'email') this.routeToPlannedAdapter(plan, planned)
+      const adapter = this.adapters.get(planned.key) ?? this.newAdapter(planned.channelType)
+      await adapter.connect(planned.connect)
+      this.adapters.set(planned.key, adapter)
+      if (planned.channelType === 'email') this.routeToPlannedAdapter(plan, planned)
     }
 
     if (this.adapters.size === 0) {
@@ -1499,6 +1255,52 @@ export class ChannelReader {
     }
 
     console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
+  }
+
+  /** What an operator has to fix in the channel set of `plan`, logged on every run. */
+  private logAdapterPlanProblems(plan: AdapterPlan): void {
+    const { slack, teams } = plan.channelCounts
+    // The hand-off server serves only Slack and Teams hand-offs and does not start without
+    // its token (startHandoffServer). The token is optional for a pod without those
+    // channels, so a missing one is reported here, on every run, rather than at start.
+    if ((slack > 0 || teams > 0) && !config.channelReaderHandoffToken) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'handoff_token_missing',
+          slackChannels: slack,
+          teamsChannels: teams,
+        })
+      )
+    }
+    if (plan.emailCredentialConflict) {
+      const { used, ignored } = plan.emailCredentialConflict
+      console.warn(
+        `[Main] WARN: multiple CCs with different credentialsSecretRef for email; using ${used}'s token (losers: ${ignored.join(', ')}). PR2 will lift this.`
+      )
+    }
+  }
+
+  private newAdapter(channelType: ChannelType): ChannelAdapter {
+    switch (channelType) {
+      case 'telegram':
+        return new TelegramAdapter(this.rpcClient)
+      case 'email':
+        return new EmailAdapter()
+      case 'slack':
+        return new SlackAdapter()
+      case 'teams':
+        return new TeamsAdapter()
+    }
+  }
+
+  /** Writes the routes of one planned adapter: its channels, their chats and the medium's default. */
+  private routeToPlannedAdapter(plan: AdapterPlan, planned: PlannedAdapter): void {
+    for (const cc of planned.channels) {
+      this.bindAdapterToCommunicationChannel(planned.channelType, cc, planned.key)
+    }
+    const defaultKey = plan.defaultKeys.get(planned.channelType)
+    if (defaultKey) this.defaultAdapterKeyByChannelType.set(planned.channelType, defaultKey)
   }
 
   /**
