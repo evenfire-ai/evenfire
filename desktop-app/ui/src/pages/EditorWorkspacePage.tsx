@@ -3,6 +3,7 @@ import { Button } from '@components/Common/Button'
 import { useDialogFocusBoundary } from '@components/DialogFocus/useDialogFocusBoundary'
 import { EditorMarkdownPreview } from '@components/EditorMarkdownPreview'
 import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
+import type { EditorSourceRestriction } from '@lib/editor/entry'
 import { executeMarkdownCommand } from '@lib/editor/markdownCommandExecution'
 import type { commands } from '@lib/editor/markdownCommandsCatalog'
 import type { EditorEntry } from '@lib/editor/registry.types'
@@ -39,6 +40,21 @@ const MARKDOWN_COMMANDS: readonly { name: MarkdownCommand; label: string }[] = [
   { name: 'orderedListCommand', label: 'Numbered list' },
   { name: 'checkedListCommand', label: 'Task list' },
 ]
+
+function sourceRestrictionMessage(reason: EditorSourceRestriction): string {
+  switch (reason) {
+    case 'content_too_large':
+      return 'The source exceeds the editor size limit. The retained text is read-only; select and copy it, or discard it to close.'
+    case 'invalid_utf8':
+      return 'The source is not valid UTF-8. The retained text is read-only; select and copy it, or discard it to close.'
+    case 'unsupported_newlines':
+      return 'The source uses unsupported newline bytes. The retained text is read-only; select and copy it, or discard it to close.'
+    case 'unsupported_type':
+      return 'The source type is not supported. The retained text is read-only; select and copy it, or discard it to close.'
+    case 'incompatible_source':
+      return 'The source type or encoding changed. The retained text is read-only; select and copy it, or discard it to close.'
+  }
+}
 
 type EditorWorkspacePageProps = {
   entry: EditorEntry<DocumentEditorEntry>
@@ -105,6 +121,7 @@ export function EditorWorkspacePage({
   const view = reader.view()
   const visible = projection.kind === 'visible' && view.kind === 'visible'
   const writeRestriction = reader.writeRestrictionState()
+  const sourceRestriction = reader.sourceRestrictionState()
   const markdown = /\.(?:md|markdown)$/i.test(name)
   const [previewing, setPreviewing] = useState(false)
   const [commandIssue, setCommandIssue] = useState(false)
@@ -361,6 +378,7 @@ export function EditorWorkspacePage({
     Boolean(rejectedComposition.current) ||
     conflictDecisionOpen ||
     writeRestriction.active ||
+    sourceRestriction !== null ||
     !reader.hasUnresolvedText() ||
     saveResult === 'saving' ||
     diagnosis?.kind !== 'valid'
@@ -379,6 +397,7 @@ export function EditorWorkspacePage({
     !isCurrent() ||
     !capabilitiesReady ||
     writeRestriction.active ||
+    sourceRestriction !== null ||
     !input.current ||
     Boolean(composition.current) ||
     compositionOutstanding ||
@@ -678,6 +697,7 @@ export function EditorWorkspacePage({
             ref={textarea}
             aria-label={`Edit ${name}`}
             defaultValue={view.text}
+            readOnly={sourceRestriction !== null}
             disabled={
               !isCurrent() ||
               writeRestriction.active ||
@@ -715,6 +735,7 @@ export function EditorWorkspacePage({
             the file.
           </p>
         )}
+        {sourceRestriction && <p role="status">{sourceRestrictionMessage(sourceRestriction)}</p>}
         {compositionOutstanding && !composition.current && (
           <p role="status">
             An earlier text composition is still being retained. Use Close Editor to abandon it

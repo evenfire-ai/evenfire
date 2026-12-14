@@ -3236,7 +3236,7 @@ it('keeps a successful Save outcome private while its entry is concealed', async
 })
 
 it.each(['content_too_large', 'invalid_utf8', 'unsupported_newlines', 'unsupported_type'] as const)(
-  'keeps dirty text readable but disables input and Save after current %s evidence',
+  'keeps dirty text readable and reports the typed %s source restriction',
   async reason => {
     const read = vi
       .fn()
@@ -3261,6 +3261,7 @@ it.each(['content_too_large', 'invalid_utf8', 'unsupported_newlines', 'unsupport
     owner.start()
     await flush()
     expect(owner.view()).toMatchObject({ kind: 'visible', text: 'dirty' })
+    expect(owner.sourceRestrictionState()).toBe(reason)
     expect(input.accept(1, 'obsolete')).toBe(false)
     expect(
       owner.attachInput(
@@ -3292,6 +3293,41 @@ it.each(['content_too_large', 'invalid_utf8', 'unsupported_newlines', 'unsupport
     owner.dispose()
   }
 )
+
+it('allows only an authorized visible Discard after a current source restriction', async () => {
+  const owner = new EditorEntryReadOwner({
+    read: vi
+      .fn()
+      .mockResolvedValueOnce(content('base', 1))
+      .mockResolvedValueOnce({ kind: 'failure', reason: 'invalid_utf8' }),
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'retained dirty work')
+  ).toBe(true)
+  owner.start()
+  await flush()
+  expect(owner.view()).toMatchObject({ kind: 'visible', text: 'retained dirty work' })
+  expect(owner.sourceRestrictionState()).toBe('invalid_utf8')
+  owner.detach()
+  expect(owner.discardVisibleDraft()).toBe(false)
+  expect(owner.hasUnresolvedText()).toBe(true)
+  owner.attach()
+  expect(owner.discardVisibleDraft()).toBe(true)
+  expect(owner.hasUnresolvedText()).toBe(false)
+  owner.dispose()
+})
 
 it('does not publish an old Save result after the exact attribution owner is replaced', async () => {
   let attribution = 0
@@ -4295,6 +4331,65 @@ it('releases a dispatched Save even when its attribution revision getter keeps t
   expect(report).toHaveBeenCalledWith(error)
   owner.dispose()
   vi.unstubAllGlobals()
+})
+
+it('keeps a byte-equal own-Save observation compatible when saved text has no newline', async () => {
+  const { decodeEditorText } = await import('../../../../src/gfs/editorTextCodec')
+  const fromBytes = (text: string, version: number): EditorReadResult => {
+    const bytes = new TextEncoder().encode(text)
+    return {
+      kind: 'content',
+      ...decodeEditorText(bytes),
+      version,
+      bytes,
+      resource: { resourceId: 'resource', drive: 'main', name: 'note.md' } as never,
+    }
+  }
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce(fromBytes('first\r\nsecond', 1))
+    .mockResolvedValueOnce(fromBytes('one line', 2))
+  const owner = new EditorEntryReadOwner({
+    read,
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'one line')
+  ).toBe(true)
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 300_000,
+      send: async snapshot => ({ kind: 'saved', version: snapshot.ifMatch + 1 }),
+    })
+  ).toBe('started')
+  await flush()
+  expect(owner.saveResult()).toMatchObject({ kind: 'saved', version: 2 })
+  owner.start()
+  await flush()
+  expect(owner.view()).toMatchObject({ kind: 'visible', text: 'one line', verifiedFloor: 2 })
+  expect(owner.sourceRestrictionState()).toBeNull()
+  expect(
+    owner.attachInput(
+      () => true,
+      () => 0
+    )
+  ).not.toBeNull()
+  owner.dispose()
 })
 
 it('does not install LF-default codec over retained CRLF source without Reload', async () => {

@@ -109,6 +109,12 @@ type View =
   | { kind: 'concealed' }
   | { kind: 'visible'; text: string; revision: number; verifiedFloor: number }
 type Status = 'idle' | 'loading' | 'ready' | 'inconclusive' | 'retryable' | 'restricted'
+export type EditorSourceRestriction =
+  | 'content_too_large'
+  | 'invalid_utf8'
+  | 'unsupported_newlines'
+  | 'unsupported_type'
+  | 'incompatible_source'
 const RETRY_MS = [5000, 10000, 20000, 40000, 60000] as const
 
 /**
@@ -179,13 +185,7 @@ export class EditorEntryReadOwner {
   private launchSequence = 0
   private admissionGate: (() => boolean) | null = null
   private readStatus: Status = 'idle'
-  private sourceRestriction:
-    | 'content_too_large'
-    | 'invalid_utf8'
-    | 'unsupported_newlines'
-    | 'unsupported_type'
-    | 'incompatible_source'
-    | null = null
+  private sourceRestriction: EditorSourceRestriction | null = null
   private retryCount = 0
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private deadlineTimer: ReturnType<typeof setTimeout> | null = null
@@ -404,7 +404,6 @@ export class EditorEntryReadOwner {
       !draft ||
       this.view().kind !== 'visible' ||
       this.composition ||
-      this.sourceRestriction ||
       this.disposed ||
       !this.attached ||
       !this.deps.isCurrent() ||
@@ -513,6 +512,10 @@ export class EditorEntryReadOwner {
       active: this.writeRestrictionActive,
       sequence: this.writeRestrictionSequence,
     }
+  }
+
+  sourceRestrictionState(): EditorSourceRestriction | null {
+    return this.sourceRestriction
   }
 
   /** Consume one current applicable denial before any React notification can run. */
@@ -1664,7 +1667,8 @@ export class EditorEntryReadOwner {
         observedAdapter &&
         this.draftAdapter === observedAdapter &&
         this.draft.base.codec.bom === result.codec.bom &&
-        this.draft.base.codec.newline === result.codec.newline
+        (this.draft.base.codec.newline === result.codec.newline ||
+          sameEditorBytes(this.draft.base, observation))
       ) {
         this.sourceRestriction = null
       } else if (this.draftAdapter && observedAdapter) {

@@ -428,6 +428,56 @@ describe('App sidebar GFS resource menu', () => {
     expect(editor).toHaveProperty('value', producer.text)
   })
 
+  it('keeps producer-backed invalid UTF-8 text readable and copyable while blocking Save', async () => {
+    const { bridge } = installBridge(undefined, true)
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    Object.assign(bridge.gfs, producer.bridge)
+    const fetchMock = vi.mocked(globalThis.fetch)
+    const originalFetch = fetchMock.getMockImplementation()
+    if (!originalFetch) throw new Error('producer fixture fetcher is missing')
+    let invalidContent = false
+    fetchMock.mockImplementation(async (input, init) => {
+      const url = String(input)
+      if (invalidContent && !url.includes('/gfs/resolve?')) {
+        const response = new Response(new Uint8Array([0xff]), {
+          status: 200,
+          headers: { 'content-length': '1', 'x-gfs-version': String(producer.version) },
+        })
+        Object.defineProperty(response, 'url', { value: url })
+        return response
+      }
+      return originalFetch(input, init)
+    })
+    renderApp()
+    await waitForShell()
+    openExplorer()
+    const menu = await openRowMenu('notes.txt')
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    const editor = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    expect(editor.value).toBe('accepted draft')
+    invalidContent = true
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(editor.value).toBe('accepted draft'))
+    expect(editor.readOnly).toBe(true)
+    expect(editor.disabled).toBe(false)
+    editor.focus()
+    editor.setSelectionRange(0, editor.value.length)
+    expect(editor.selectionStart).toBe(0)
+    expect(editor.selectionEnd).toBe(editor.value.length)
+    expect(
+      screen.getAllByRole('status').some(status => status.textContent?.includes('not valid UTF-8'))
+    ).toBe(true)
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+  })
+
   it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
     const { bridge } = installBridge(undefined, true)
     const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
