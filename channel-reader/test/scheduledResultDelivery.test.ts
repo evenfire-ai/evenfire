@@ -1,0 +1,606 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Attachment, ChannelAdapter } from '../src/types'
+
+// Provider clients with no network, so the real adapters run under the reader.
+const providers = vi.hoisted(() => ({
+  slack: {
+    postMessage: undefined as unknown as ReturnType<typeof vi.fn>,
+    uploadV2: undefined as unknown as ReturnType<typeof vi.fn>,
+  },
+  telegram: {
+    sendMessage: undefined as unknown as ReturnType<typeof vi.fn>,
+    sendPhoto: undefined as unknown as ReturnType<typeof vi.fn>,
+    sendDocument: undefined as unknown as ReturnType<typeof vi.fn>,
+  },
+}))
+
+vi.mock('@slack/web-api', () => ({
+  WebClient: vi.fn().mockImplementation(function () {
+    return {
+      auth: {
+        test: vi.fn().mockResolvedValue({ user: 'bot', user_id: 'U_BOT', team_id: 'T123' }),
+      },
+      chat: { postMessage: providers.slack.postMessage, update: vi.fn() },
+      files: { uploadV2: providers.slack.uploadV2 },
+    }
+  }),
+}))
+
+vi.mock('grammy', () => ({
+  Bot: vi.fn().mockImplementation(function () {
+    return {
+      on: vi.fn(),
+      catch: vi.fn(),
+      start: vi.fn((options?: { onStart?: (info: { username: string; id: number }) => void }) => {
+        options?.onStart?.({ username: 'test_bot', id: 888001 })
+        return Promise.resolve()
+      }),
+      stop: vi.fn().mockResolvedValue(undefined),
+      api: providers.telegram,
+    }
+  }),
+  InputFile: vi.fn().mockImplementation(function (_data: unknown, name: string) {
+    return { name }
+  }),
+}))
+
+type Medium = 'slack' | 'teams' | 'telegram' | 'email'
+
+const CHANNEL: Record<Medium, string> = {
+  slack: 'D123',
+  teams: '19:general@thread.tacv2',
+  telegram: '424242',
+  email: 'person@example.com',
+}
+const ATTACHMENTS_FAILED = 'Generated document attachments could not be delivered.'
+const SERVICE_URL = 'https://smba.trafficmanager.net/amer/'
+const MINUTE = 60 * 1000
+const POLL = 2 * 1000
+
+const PHOTO: Attachment = {
+  id: 'photo-1',
+  kind: 'image',
+  mimeType: 'image/jpeg',
+  encoding: 'base64',
+  dataBase64: 'AA==',
+  filename: 'one.jpg',
+}
+const DOCUMENT: Attachment = {
+  id: 'document-1',
+  kind: 'file',
+  mimeType: 'text/plain',
+  encoding: 'base64',
+  dataBase64: Buffer.from('file contents').toString('base64'),
+  filename: 'result.txt',
+  sourceTool: 'workflow_result',
+}
+
+let ChannelReader: typeof import('../src/main').ChannelReader
+let SlackAdapter: typeof import('../src/channels/slack').SlackAdapter
+let TeamsAdapter: typeof import('../src/channels/teams').TeamsAdapter
+let TelegramAdapter: typeof import('../src/channels/telegram').TelegramAdapter
+let EmailAdapter: typeof import('../src/channels/email').EmailAdapter
+let runErrorText: typeof import('../src/channels/slackText').runErrorText
+
+beforeAll(async () => {
+  process.env.CLERUM_DEV_MODE = 'true'
+  process.env.CLERUM_TELEGRAM_STARTUP_STABILITY_MS = '0'
+  ;({ ChannelReader } = await import('../src/main'))
+  ;({ SlackAdapter } = await import('../src/channels/slack'))
+  ;({ TeamsAdapter } = await import('../src/channels/teams'))
+  ;({ TelegramAdapter } = await import('../src/channels/telegram'))
+  ;({ EmailAdapter } = await import('../src/channels/email'))
+  ;({ runErrorText } = await import('../src/channels/slackText'))
+})
+
+/** Every text posted to Teams, in order. One that `teamsRefuses` accepts gets an HTTP 500. */
+let teamsPosts: string[]
+let teamsRefuses: (text: string) => boolean
+let errors: ReturnType<typeof vi.spyOn>
+
+beforeEach(() => {
+  let ids = 0
+  providers.slack.postMessage = vi.fn(async () => ({ ok: true, ts: `1710000000.00000${++ids}` }))
+  providers.slack.uploadV2 = vi.fn(async () => ({ ok: true }))
+  providers.telegram.sendMessage = vi.fn(async () => ({ message_id: ++ids }))
+  providers.telegram.sendPhoto = vi.fn(async () => ({ message_id: ++ids }))
+  providers.telegram.sendDocument = vi.fn(async () => ({ message_id: ++ids }))
+  teamsPosts = []
+  teamsRefuses = () => false
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: unknown, init?: { body?: unknown }) => {
+      if (!String(url).startsWith(SERVICE_URL)) {
+        return Response.json({ access_token: 'fake-test-token', expires_in: 3600 })
+      }
+      const { text } = JSON.parse(String(init?.body)) as { text: string }
+      teamsPosts.push(text)
+      return teamsRefuses(text)
+        ? Response.json({ error: { code: 'ServiceError' } }, { status: 500 })
+        : Response.json({ id: `activity-${++ids}` })
+    })
+  )
+  errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  vi.spyOn(console, 'log').mockImplementation(() => undefined)
+})
+
+afterEach(() => {
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+  errors.mockRestore()
+})
+
+async function connectedAdapter(medium: Medium): Promise<ChannelAdapter> {
+  switch (medium) {
+    case 'slack': {
+      const slack = new SlackAdapter()
+      await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
+      return slack
+    }
+    case 'teams': {
+      const teams = new TeamsAdapter()
+      await teams.connect({
+        teamsAppId: 'fixture-app-id',
+        teamsAppPassword: 'fixture-password',
+        teamsTenantId: 'fixture-tenant',
+      })
+      teams.rememberConversation(CHANNEL.teams, SERVICE_URL)
+      return teams
+    }
+    case 'telegram': {
+      const telegram = new TelegramAdapter()
+      await telegram.connect({ telegramBotToken: 'fake-test-token' })
+      return telegram
+    }
+    case 'email':
+      return new EmailAdapter()
+  }
+}
+
+function scheduled(
+  medium: Medium,
+  response: string,
+  options: { id?: string; attachments?: Attachment[] } = {}
+) {
+  return {
+    id: options.id ?? 'result-1',
+    origin: { channelType: medium, channelId: CHANNEL[medium], sender: 'sender-1' },
+    response,
+    ...(options.attachments ? { attachments: options.attachments } : {}),
+    cronJobId: 'job-1',
+    cronJobName: 'Nightly report',
+    timestamp: '2026-11-16T04:43:00.000Z',
+  }
+}
+
+async function setup(results: Array<ReturnType<typeof scheduled>>, only?: ChannelAdapter) {
+  const medium = results[0]!.origin.channelType
+  const adapter = only ?? (await connectedAdapter(medium))
+  const sendMessage = vi.spyOn(adapter, 'sendMessage')
+  const rpc = {
+    getBaseUrl: () => 'http://mcp-host.test',
+    getCronResults: vi.fn(async () => results),
+    acknowledgeCronResult: vi.fn(async (_id: string, _origin: unknown) => undefined),
+  }
+  const reader = new ChannelReader({
+    rpcClient: rpc as never,
+    notificationDeliveryClient: null,
+    adapters: new Map([[medium, adapter]]),
+  })
+  const inside = reader as unknown as {
+    pollCronResults(): Promise<void>
+    cleanupStaleApprovals(): void
+    cronResultAttempts: Map<string, number>
+  }
+  return {
+    rpc,
+    sendMessage,
+    attempts: inside.cronResultAttempts,
+    poll: () => inside.pollCronResults(),
+    sweep: () => inside.cleanupStaleApprovals(),
+    acknowledged: () => rpc.acknowledgeCronResult.mock.calls.map(call => call[0]),
+  }
+}
+
+const logged = (msg: string): Array<Record<string, unknown>> =>
+  errors.mock.calls
+    .map((call: unknown[]) => String(call[0]))
+    .filter((line: string) => line.startsWith('{'))
+    .map((line: string) => JSON.parse(line) as Record<string, unknown>)
+    .filter((line: Record<string, unknown>) => line.msg === msg)
+
+const slackPosts = () =>
+  providers.slack.postMessage.mock.calls.map(call => (call[0] as { text: string }).text)
+const telegramPosts = () => providers.telegram.sendMessage.mock.calls.map(call => String(call[1]))
+
+function slackRefusal(error = 'internal_error'): Error {
+  return Object.assign(new Error(`An API error occurred: ${error}`), {
+    code: 'slack_webapi_platform_error',
+    data: { ok: false, error },
+  })
+}
+
+describe('scheduled results on Slack', () => {
+  it('a short result is one post and is acknowledged', async () => {
+    const h = await setup([scheduled('slack', 'All good.')])
+    await h.poll()
+
+    expect(slackPosts()).toEqual(['All good.'])
+    expect(providers.slack.postMessage.mock.calls[0]![0]).toMatchObject({
+      channel: CHANNEL.slack,
+      blocks: [{ type: 'markdown', text: 'All good.' }],
+    })
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('a long result whose later piece fails ends in the error text and is acknowledged', async () => {
+    const h = await setup([scheduled('slack', `${'review '.repeat(4_500)}end`)])
+    providers.slack.postMessage
+      .mockResolvedValueOnce({ ok: true, ts: '1710000001.000001' })
+      .mockRejectedValueOnce(slackRefusal())
+    await h.poll()
+
+    expect(slackPosts()).toHaveLength(3)
+    expect(slackPosts().at(-1)).toBe(runErrorText(true))
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('a result that Slack took in part is acknowledged even when the error text fails', async () => {
+    const h = await setup([scheduled('slack', `${'review '.repeat(4_500)}end`)])
+    providers.slack.postMessage
+      .mockResolvedValueOnce({ ok: true, ts: '1710000001.000001' })
+      .mockRejectedValue(slackRefusal())
+    await h.poll()
+
+    expect(slackPosts()).toHaveLength(3)
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it.each(['internal_error', 'channel_not_found'])(
+    'a result that cannot be posted (%s) is not acknowledged',
+    async code => {
+      const h = await setup([scheduled('slack', 'All good.')])
+      providers.slack.postMessage.mockRejectedValue(slackRefusal(code))
+      await h.poll()
+
+      expect(slackPosts()[0]).toBe('All good.')
+      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    }
+  )
+
+  it('a result sent while Slack is disconnected is not acknowledged', async () => {
+    const h = await setup([scheduled('slack', 'All good.')], new SlackAdapter())
+    await h.poll()
+
+    expect(h.sendMessage).toHaveBeenCalled()
+    expect(slackPosts()).toEqual([])
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+  })
+
+  it('the attachments go after the pieces, and their failure is logged and acknowledged', async () => {
+    const h = await setup([scheduled('slack', 'All good.', { attachments: [PHOTO] })])
+    h.sendMessage.mockResolvedValueOnce('1710000001.000001').mockRejectedValueOnce(slackRefusal())
+    await h.poll()
+
+    expect(h.sendMessage.mock.calls.map(call => [call[1], call[3]])).toEqual([
+      ['All good.', undefined],
+      ['', [PHOTO]],
+    ])
+    expect(logged('attachment_delivery_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('the attachments also follow a posted error text, and none follow a result not posted', async () => {
+    const h = await setup([
+      scheduled('slack', 'First.', { id: 'told', attachments: [PHOTO] }),
+      scheduled('slack', 'Second.', { id: 'unposted', attachments: [DOCUMENT] }),
+    ])
+    h.sendMessage
+      .mockRejectedValueOnce(slackRefusal())
+      .mockResolvedValueOnce('1710000001.000001')
+      .mockResolvedValueOnce('1710000001.000002')
+      .mockRejectedValue(slackRefusal())
+    await h.poll()
+
+    expect(h.sendMessage.mock.calls.map(call => [call[1], call[3]])).toEqual([
+      ['First.', undefined],
+      [runErrorText(true), undefined],
+      ['', [PHOTO]],
+      ['Second.', undefined],
+      [runErrorText(true), undefined],
+    ])
+    expect(h.acknowledged()).toEqual(['told'])
+  })
+
+  it('a result with no text is acknowledged: nothing of it is missing', async () => {
+    const h = await setup([scheduled('slack', '')])
+    await h.poll()
+
+    expect(h.acknowledged()).toEqual(['result-1'])
+    expect(slackPosts()).toEqual([])
+  })
+
+  describe('that are one code fence over 12,000 characters', () => {
+    const FENCE = `\`\`\`\n${'0123456789\n'.repeat(1_300)}\`\`\``
+
+    it('are one upload with no message, acknowledged', async () => {
+      const h = await setup([scheduled('slack', FENCE)])
+      await h.poll()
+
+      expect(providers.slack.uploadV2).toHaveBeenCalledTimes(1)
+      expect(slackPosts()).toEqual([])
+      expect(h.acknowledged()).toEqual(['result-1'])
+    })
+
+    it('are told as an error when the upload fails, and acknowledged', async () => {
+      const h = await setup([scheduled('slack', FENCE)])
+      providers.slack.uploadV2.mockRejectedValue(slackRefusal())
+      await h.poll()
+
+      expect(slackPosts()).toEqual([runErrorText(true)])
+      expect(h.acknowledged()).toEqual(['result-1'])
+    })
+
+    it('are not acknowledged when the error text fails as well', async () => {
+      const h = await setup([scheduled('slack', FENCE)])
+      providers.slack.uploadV2.mockRejectedValue(slackRefusal())
+      providers.slack.postMessage.mockRejectedValue(slackRefusal())
+      await h.poll()
+
+      expect(providers.slack.uploadV2).toHaveBeenCalledTimes(1)
+      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+    })
+  })
+})
+
+describe('what counts as posted', () => {
+  it.each(['teams', 'telegram'] as const)(
+    'a %s result is acknowledged after a send that returned',
+    async medium => {
+      const h = await setup([scheduled(medium, 'All good.')])
+      await h.poll()
+
+      expect(medium === 'teams' ? teamsPosts : telegramPosts()).toEqual(['All good.'])
+      expect(h.sendMessage).toHaveBeenCalledTimes(1)
+      expect(h.acknowledged()).toEqual(['result-1'])
+    }
+  )
+
+  it.each(['teams', 'telegram'] as const)(
+    'a %s result is not acknowledged after a send that threw',
+    async medium => {
+      const h = await setup([scheduled(medium, 'All good.', { attachments: [PHOTO] })])
+      teamsRefuses = () => true
+      providers.telegram.sendMessage.mockRejectedValue(new Error('telegram refused'))
+      await h.poll()
+
+      // The text was tried, and no attachment goes out without it.
+      expect(medium === 'teams' ? teamsPosts : telegramPosts()).toEqual(['All good.'])
+      expect(h.sendMessage).toHaveBeenCalledTimes(1)
+      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    }
+  )
+
+  it('a Telegram result sent without a running bot is not acknowledged', async () => {
+    const h = await setup([scheduled('telegram', 'All good.')], new TelegramAdapter())
+    await h.poll()
+
+    expect(h.sendMessage).toHaveBeenCalledWith(
+      CHANNEL.telegram,
+      'All good.',
+      undefined,
+      undefined,
+      { runId: 'result-1' }
+    )
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+  })
+
+  it('a long Telegram result with one failed part is not acknowledged', async () => {
+    const h = await setup([scheduled('telegram', 'word '.repeat(1_200))])
+    providers.telegram.sendMessage
+      .mockResolvedValueOnce({ message_id: 1 })
+      .mockRejectedValueOnce(new Error('telegram refused'))
+    await h.poll()
+
+    expect(telegramPosts()).toHaveLength(2)
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+  })
+
+  it('an email result makes its one call, sends nothing and is acknowledged', async () => {
+    const h = await setup([scheduled('email', 'All good.', { attachments: [DOCUMENT] })])
+    await h.poll()
+
+    expect(h.sendMessage.mock.calls).toEqual([[CHANNEL.email, 'All good.', undefined, [DOCUMENT]]])
+    await expect(h.sendMessage.mock.results[0]!.value).resolves.toBeUndefined()
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+})
+
+describe('one failed result', () => {
+  it.each(['slack', 'teams', 'telegram'] as const)(
+    'does not stop the %s results behind it',
+    async medium => {
+      const h = await setup([
+        scheduled(medium, 'first', { id: 'refused' }),
+        scheduled(medium, 'second', { id: 'behind' }),
+      ])
+      teamsRefuses = text => text === 'first'
+      providers.slack.postMessage
+        .mockRejectedValueOnce(slackRefusal())
+        .mockRejectedValueOnce(slackRefusal())
+      providers.telegram.sendMessage.mockRejectedValueOnce(new Error('telegram refused'))
+      await h.poll()
+
+      const posts = { slack: slackPosts(), teams: teamsPosts, telegram: telegramPosts() }[medium]
+      expect(posts[0]).toBe('first')
+      expect(posts.at(-1)).toBe('second')
+      expect(h.acknowledged()).toEqual(['behind'])
+      expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'refused' }])
+    }
+  )
+})
+
+describe('Teams attachments', () => {
+  it('follow the text as messages of their own, with no blank message', async () => {
+    const h = await setup([scheduled('teams', 'All good.', { attachments: [DOCUMENT] })])
+    await h.poll()
+
+    expect(teamsPosts).toEqual(['All good.', expect.stringContaining('result.txt')])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('that fail are told once, and the text is not posted again', async () => {
+    const h = await setup([scheduled('teams', 'All good.', { attachments: [DOCUMENT] })])
+    teamsRefuses = text => text.includes('result.txt')
+    await h.poll()
+
+    expect(teamsPosts).toEqual([
+      'All good.',
+      expect.stringContaining('result.txt'),
+      ATTACHMENTS_FAILED,
+    ])
+    expect(logged('attachment_delivery_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('whose notice fails too are logged, and the result is acknowledged', async () => {
+    const h = await setup([scheduled('teams', 'All good.', { attachments: [DOCUMENT] })])
+    teamsRefuses = text => text !== 'All good.'
+    await h.poll()
+
+    expect(teamsPosts.at(-1)).toBe(ATTACHMENTS_FAILED)
+    expect(logged('attachment_failure_notice_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+})
+
+describe('Telegram attachments', () => {
+  it('follow the text, which is a message of its own and no caption', async () => {
+    const h = await setup([scheduled('telegram', 'All good.', { attachments: [PHOTO] })])
+    await h.poll()
+
+    expect(telegramPosts()).toEqual(['All good.'])
+    expect(providers.telegram.sendPhoto).toHaveBeenCalledTimes(1)
+    expect((providers.telegram.sendPhoto.mock.calls[0]![2] as { caption?: string }).caption).toBe(
+      undefined
+    )
+    expect(providers.telegram.sendMessage.mock.invocationCallOrder[0]!).toBeLessThan(
+      providers.telegram.sendPhoto.mock.invocationCallOrder[0]!
+    )
+    expect(h.sendMessage.mock.calls.map(call => call[4])).toEqual([
+      { runId: 'result-1' },
+      { runId: 'result-1' },
+    ])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('a failed photo is told once and the result is acknowledged', async () => {
+    const second = { ...PHOTO, id: 'photo-2', filename: 'two.jpg' }
+    const h = await setup([scheduled('telegram', 'All good.', { attachments: [PHOTO, second] })])
+    providers.telegram.sendPhoto
+      .mockResolvedValueOnce({ message_id: 7 })
+      .mockRejectedValueOnce(new Error('photo refused'))
+    await h.poll()
+
+    expect(providers.telegram.sendPhoto).toHaveBeenCalledTimes(2)
+    expect(telegramPosts()).toEqual(['All good.', ATTACHMENTS_FAILED])
+    expect(logged('attachment_delivery_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  it('a failed document is told once by the adapter and nothing is added', async () => {
+    const h = await setup([scheduled('telegram', 'All good.', { attachments: [DOCUMENT] })])
+    providers.telegram.sendDocument.mockRejectedValue(new Error('document refused'))
+    await h.poll()
+
+    expect(providers.telegram.sendDocument).toHaveBeenCalledTimes(1)
+    expect(telegramPosts()).toEqual(['All good.', ATTACHMENTS_FAILED])
+    expect(h.sendMessage).toHaveBeenCalledTimes(2)
+    expect(logged('attachment_delivery_failed')).toEqual([])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+})
+
+describe('spacing of the attempts', () => {
+  async function refusedOnce() {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-16T04:43:00.000Z'))
+    const h = await setup([scheduled('teams', 'All good.')])
+    teamsRefuses = () => true
+    await h.poll()
+    expect(teamsPosts).toHaveLength(1)
+    return h
+  }
+
+  it('waits 60 s after the last attempt, and a skipped poll does not move that time', async () => {
+    const h = await refusedOnce()
+    for (let elapsed = POLL; elapsed < MINUTE; elapsed += POLL) {
+      vi.advanceTimersByTime(POLL)
+      await h.poll()
+    }
+    vi.advanceTimersByTime(POLL - 1)
+    await h.poll()
+    expect(h.rpc.getCronResults).toHaveBeenCalledTimes(31)
+    expect(teamsPosts).toHaveLength(1)
+
+    vi.advanceTimersByTime(1)
+    await h.poll()
+    expect(teamsPosts).toHaveLength(2)
+  })
+
+  it('tries a result that cannot be posted once a minute while mcp-host keeps it', async () => {
+    const h = await refusedOnce()
+    for (let elapsed = POLL; elapsed < 30 * MINUTE; elapsed += POLL) {
+      vi.advanceTimersByTime(POLL)
+      await h.poll()
+      h.sweep()
+    }
+    expect(teamsPosts).toHaveLength(30)
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+  })
+
+  it('an empty poll answer keeps the time of the last attempt', async () => {
+    const h = await refusedOnce()
+    h.rpc.getCronResults.mockResolvedValueOnce([])
+    vi.advanceTimersByTime(POLL)
+    await h.poll()
+    h.sweep()
+    vi.advanceTimersByTime(POLL)
+    await h.poll()
+
+    expect(h.rpc.getCronResults).toHaveBeenCalledTimes(3)
+    expect(teamsPosts).toHaveLength(1)
+    expect(h.attempts.has('result-1')).toBe(true)
+  })
+
+  it('a failed acknowledge keeps the entry, and a later one deletes it', async () => {
+    vi.useFakeTimers()
+    const h = await setup([scheduled('teams', 'All good.')])
+    h.rpc.acknowledgeCronResult.mockRejectedValueOnce(new Error('acknowledge failed'))
+    await h.poll()
+    vi.advanceTimersByTime(POLL)
+    await h.poll()
+    expect(teamsPosts).toHaveLength(1)
+    expect(logged('cron_poll_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    expect(h.attempts.has('result-1')).toBe(true)
+
+    vi.advanceTimersByTime(MINUTE)
+    await h.poll()
+    expect(teamsPosts).toHaveLength(2)
+    expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(2)
+    expect(h.attempts.size).toBe(0)
+  })
+
+  it('the sweep deletes an entry older than 30 minutes and no younger one', async () => {
+    const h = await refusedOnce()
+    vi.advanceTimersByTime(30 * MINUTE)
+    h.sweep()
+    expect(h.attempts.has('result-1')).toBe(true)
+    vi.advanceTimersByTime(1)
+    h.sweep()
+    expect(h.attempts.size).toBe(0)
+  })
+})

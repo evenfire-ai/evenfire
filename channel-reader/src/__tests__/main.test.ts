@@ -680,7 +680,7 @@ describe('ChannelReader Teams handoff', () => {
       sender: 'teams-user-1',
       content: 'hello',
       timestamp: new Date(),
-      messageId: 'activity-1',
+      messageId: 'post-1',
       threadId: 'post-1',
       providerIdentity: {
         medium: 'teams',
@@ -912,7 +912,7 @@ describe('ChannelReader Teams final delivery', () => {
         sender: 'teams-user-1',
         content: 'Hello',
         timestamp: new Date('2026-07-10T17:09:33.539Z'),
-        messageId: 'activity-1',
+        messageId: 'post-1',
         threadId: 'post-1',
         providerIdentity: {
           medium: 'teams',
@@ -1336,7 +1336,15 @@ describe('ChannelReader cron result delivery', () => {
     await (reader as unknown as { pollCronResults: () => Promise<void> }).pollCronResults()
 
     expect(adapter.sendMessage).toHaveBeenCalledTimes(1)
-    expect(adapter.sendMessage).toHaveBeenCalledWith('424242', 'cron output', undefined, undefined)
+    expect(adapter.sendMessage).toHaveBeenCalledWith(
+      '424242',
+      'cron output',
+      undefined,
+      undefined,
+      {
+        runId: 'cron-result-1',
+      }
+    )
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
     expect(rpc.acknowledgeCronResult).toHaveBeenCalledWith('cron-result-1', result.origin)
   })

@@ -1,6 +1,17 @@
 import { randomBytes } from 'node:crypto'
 import http from 'node:http'
 import {
+  type AdapterPlan,
+  type PlannedAdapter,
+  adapterPlansEqual,
+  channelsByAdapterMedium,
+  hasSlackChannelConfig,
+  hasTeamsChannelConfig,
+  planAdapters,
+  providerTargetFromChannel,
+  telegramChatsToDrop,
+} from './adapterPlan'
+import {
   TELEGRAM_GROUP_BUTTONS_ONLY_SENTENCE,
   type ToolApprovalDecision,
   parseApprovalTextCommand,
@@ -56,7 +67,6 @@ import {
   type ChannelAttachmentIngestMetadataV1,
   type ChannelAttachmentReceiptV1,
   CommunicationChannelCRD,
-  CommunicationChannelSpec,
   Message,
   ProgressStep,
   type ProviderAttachmentDescriptorV1,
@@ -227,6 +237,10 @@ const CREATE_REFUSED_TEXT =
   "I couldn't process this message. If it keeps happening, contact your admin."
 const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
 const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
+/** Shortest time between two delivery attempts of one scheduled result. */
+const CRON_RESULT_RETRY_MS = 60 * 1000
+/** How long mcp-host keeps a scheduled result that nobody acknowledged. */
+const CRON_RESULT_ATTEMPT_TTL_MS = 30 * 60 * 1000
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -404,6 +418,19 @@ class TransferSlots {
       return
     }
     this.available += 1
+  }
+}
+
+/** The thread root a Teams channel conversation id names in its `;messageid=` suffix. */
+function teamsConversationRootId(conversationId: string): string | undefined {
+  const match = /[;?&]messageid=([^;?&]+)/i.exec(conversationId)
+  const rawId = match?.[1]?.trim()
+  if (!rawId) return undefined
+  try {
+    return decodeURIComponent(rawId).trim() || undefined
+  } catch {
+    // Not percent-encoded: the id is used as it was sent.
+    return rawId
   }
 }
 
@@ -798,33 +825,6 @@ function supportedTelegramOperationalChatType(value: unknown): TelegramProviderC
   return value === 'private' || value === 'group' || value === 'supergroup' ? value : null
 }
 
-function providerTargetFromChannel(
-  channelCRD: CommunicationChannelCRD
-): ProviderTargetIdentity | null {
-  const hostRef = channelCRD.spec.hostRef?.trim()
-  const communicationChannelName = channelCRD.name?.trim()
-  const communicationChannelNamespace = channelCRD.namespace?.trim()
-  if (!hostRef || !communicationChannelName || !communicationChannelNamespace) return null
-  return { hostRef, communicationChannelNamespace, communicationChannelName }
-}
-
-function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.slack && spec.slack.length > 0) return true
-  const settings = spec.slackSettings
-  return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
-}
-
-function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
-  if (spec.teams && spec.teams.length > 0) return true
-  const settings = spec.teamsSettings
-  return !!(
-    settings?.tenantId?.trim() ||
-    settings?.appId?.trim() ||
-    settings?.appName?.trim() ||
-    settings?.replyOnlyWhenMentioned !== undefined
-  )
-}
-
 type ChannelReaderRpcClient = Pick<
   RPCClient,
   | 'healthCheck'
@@ -908,27 +908,6 @@ export class NoReadableChannelCredentialsError extends Error {
   }
 }
 
-/** The channels of a set that need an adapter of each medium. */
-function channelsByAdapterMedium(channels: CommunicationChannelCRD[]): {
-  telegram: CommunicationChannelCRD[]
-  email: CommunicationChannelCRD[]
-  slack: CommunicationChannelCRD[]
-  teams: CommunicationChannelCRD[]
-} {
-  return {
-    telegram: channels.filter(
-      c =>
-        (c.spec.telegram && c.spec.telegram.length > 0) ||
-        (c.spec.telegramSettings &&
-          typeof c.spec.telegramSettings === 'object' &&
-          !Array.isArray(c.spec.telegramSettings))
-    ),
-    email: channels.filter(c => c.spec.email && c.spec.email.length > 0),
-    slack: channels.filter(c => hasSlackChannelConfig(c.spec)),
-    teams: channels.filter(c => hasTeamsChannelConfig(c.spec)),
-  }
-}
-
 function communicationChannelSetKey(channel: CommunicationChannelCRD): string {
   return `${channel.namespace}/${channel.name}`
 }
@@ -944,6 +923,8 @@ function channelSetFingerprint(channels: CommunicationChannelCRD[]): string {
       .sort(([a], [b]) => a.localeCompare(b))
   )
 }
+
+type CronResult = Awaited<ReturnType<RPCClient['getCronResults']>>[number]
 
 export class ChannelReader {
   private watcher?: InstanceType<typeof CommunicationChannelWatcher>
@@ -965,6 +946,11 @@ export class ChannelReader {
    * though the channel set already equals the candidate.
    */
   private adapterSwapComplete: boolean = true
+  /**
+   * What the connected adapters were built from; null while a swap runs, after
+   * one that failed and before the first one ends. Holds credentials: never log it.
+   */
+  private appliedAdapterPlan: AdapterPlan | null = null
   private rpcClient: ChannelReaderRpcClient
   private notificationDeliveryClient: NotificationDeliveryClient | null
   private sleepImpl: (ms: number) => Promise<void>
@@ -1051,6 +1037,13 @@ export class ChannelReader {
    * linked" notice for 24 hours, and the reverse.
    */
   private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
+  /**
+   * Time of the last delivery attempt of each scheduled result, by result id. A
+   * result missing from one poll answer keeps its entry, because a failed poll
+   * answers an empty list. An acknowledge deletes it, and cleanupStaleApprovals
+   * after CRON_RESULT_ATTEMPT_TTL_MS.
+   */
+  private cronResultAttempts: Map<string, number> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
   /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
@@ -1210,269 +1203,118 @@ export class ChannelReader {
    * Initialize channel adapters for the current channel set from credentials
    * that `prepareCredentials` resolved. If no channels are loaded yet (zero
    * CRDs match the hostRef filter), logs a warning and returns. The CRD
-   * watcher will trigger a restart when channels appear.
+   * watcher will trigger a restart when channels appear. Returns the plan the
+   * adapters were built from; it holds credentials.
    */
-  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<void> {
+  async initializeAdapters(resolved: Map<string, ResolvedCredentials>): Promise<AdapterPlan> {
     console.log('[Main] Initializing channel adapters...')
-    this.adapterKeysByCommunicationChannel.clear()
-    this.loggedMissingAdapters.clear()
-    this.adapterKeysByRuntimeChannel.clear()
-    this.defaultAdapterKeyByChannelType.clear()
+    this.clearAdapterRoutes()
 
     for (const channel of this.channels) {
       this.validateChannelConfig(channel)
     }
 
-    const {
-      telegram: ccsWithTelegram,
-      email: ccsWithEmail,
-      slack: ccsWithSlack,
-      teams: ccsWithTeams,
-    } = channelsByAdapterMedium(this.channels)
+    const plan = planAdapters(this.channels, resolved)
+    const { channelCounts } = plan
+    console.log(`[Main] needsTelegram: ${channelCounts.telegram > 0}`)
+    console.log(`[Main] needsEmail: ${channelCounts.email > 0}`)
+    console.log(`[Main] needsSlack: ${channelCounts.slack > 0}`)
+    console.log(`[Main] needsTeams: ${channelCounts.teams > 0}`)
+    this.logAdapterPlanProblems(plan)
 
-    console.log(`[Main] needsTelegram: ${ccsWithTelegram.length > 0}`)
-    console.log(`[Main] needsEmail: ${ccsWithEmail.length > 0}`)
-    console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
-    console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
-
-    // The hand-off server serves only Slack and Teams hand-offs and does not start without
-    // its token (startHandoffServer). The token is optional for a pod without those
-    // channels, so a missing one is reported here, on every run, rather than at start.
-    if ((ccsWithSlack.length > 0 || ccsWithTeams.length > 0) && !config.channelReaderHandoffToken) {
-      console.error(
-        JSON.stringify({
-          level: 'error',
-          msg: 'handoff_token_missing',
-          slackChannels: ccsWithSlack.length,
-          teamsChannels: ccsWithTeams.length,
-        })
-      )
-    }
-
-    if (
-      ccsWithTelegram.length === 0 &&
-      ccsWithEmail.length === 0 &&
-      ccsWithSlack.length === 0 &&
-      ccsWithTeams.length === 0
-    ) {
+    if (Object.values(channelCounts).every(count => count === 0)) {
       console.warn(
         '[Main] No channel adapters to initialize yet. Waiting for CommunicationChannel CRDs to be created.'
       )
-      return
+      return plan
     }
 
-    // Build per-channel-type credential winner. Conflict policy: pick the
-    // CC whose name sorts first (localeCompare en) and log a warning.
-    const pickToken = (
-      ccs: CommunicationChannelCRD[],
-      channelType: 'telegram' | 'slack' | 'email',
-      pluck: (r: ResolvedCredentials) => string | undefined
-    ): { creds: ResolvedCredentials | undefined; sourceChannel?: CommunicationChannelCRD } => {
-      const withCreds = ccs
-        .map(cc => ({
-          cc,
-          name: cc.name,
-          token: pluck(resolved.get(cc.name) ?? {}),
-          creds: resolved.get(cc.name),
-        }))
-        .filter(({ token }) => !!token)
-        .sort((a, b) => a.name.localeCompare(b.name, 'en'))
-      if (withCreds.length === 0) return { creds: undefined }
-      const distinctTokens = new Set(withCreds.map(c => c.token))
-      if (distinctTokens.size > 1) {
-        const losers = withCreds
-          .slice(1)
-          .map(c => c.name)
-          .join(', ')
-        console.warn(
-          `[Main] WARN: multiple CCs with different credentialsSecretRef for ${channelType}; using ${withCreds[0].name}'s token (losers: ${losers}). PR2 will lift this.`
-        )
-      }
-      return { creds: withCreds[0].creds, sourceChannel: withCreds[0].cc }
-    }
-
-    if (ccsWithTelegram.length > 0) {
-      const withTelegramCreds = ccsWithTelegram
-        .map(cc => ({
-          cc,
-          token: resolved.get(cc.name)?.telegramBotToken,
-        }))
-        .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-          Boolean(entry.token)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-      for (const entry of withTelegramCreds) {
-        const current = groupsByToken.get(entry.token) ?? []
-        current.push(entry.cc)
-        groupsByToken.set(entry.token, current)
-      }
-      const telegramCredentialGroups = [...groupsByToken.entries()]
-      if (telegramCredentialGroups.length > 1) {
+    for (const [channelType, label] of [
+      ['telegram', 'Telegram'],
+      ['slack', 'Slack'],
+      ['teams', 'Teams'],
+    ] as const) {
+      const count = plan.adapters.filter(planned => planned.channelType === channelType).length
+      if (count > 1) {
         console.log(
-          `[Main] Initializing ${telegramCredentialGroups.length} Telegram adapters from CommunicationChannel credentials`
+          `[Main] Initializing ${count} ${label} adapters from CommunicationChannel credentials`
         )
-      }
-      for (const [telegramBotToken, ccs] of telegramCredentialGroups) {
-        const sourceChannel = ccs[0]!
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const adapterKey = `telegram:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('telegram', cc, adapterKey)
-        }
-        this.defaultAdapterKeyByChannelType.set(
-          'telegram',
-          this.defaultAdapterKeyByChannelType.get('telegram') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new TelegramAdapter(this.rpcClient)
-        await adapter.connect({
-          telegramBotToken,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
       }
     }
 
-    if (ccsWithEmail.length > 0) {
-      const { creds } = pickToken(ccsWithEmail, 'email', r => r.emailUsername)
-      if (creds?.emailUsername && creds?.emailPassword) {
-        const adapter = this.adapters.get('email') ?? new EmailAdapter()
-        await adapter.connect({
-          emailUsername: creds.emailUsername,
-          emailPassword: creds.emailPassword,
-        })
-        this.adapters.set('email', adapter)
-        for (const cc of ccsWithEmail) {
-          this.bindAdapterToCommunicationChannel('email', cc, 'email')
-        }
-        this.defaultAdapterKeyByChannelType.set('email', 'email')
-      }
-    }
-
-    if (ccsWithSlack.length > 0) {
-      const withSlackCreds = ccsWithSlack
-        .map(cc => ({
-          cc,
-          token: resolved.get(cc.name)?.slackBotToken,
-        }))
-        .filter((entry): entry is { cc: CommunicationChannelCRD; token: string } =>
-          Boolean(entry.token)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByToken = new Map<string, CommunicationChannelCRD[]>()
-      for (const entry of withSlackCreds) {
-        const current = groupsByToken.get(entry.token) ?? []
-        current.push(entry.cc)
-        groupsByToken.set(entry.token, current)
-      }
-      const slackCredentialGroups = [...groupsByToken.entries()]
-      if (slackCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${slackCredentialGroups.length} Slack adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const [slackBotToken, ccs] of slackCredentialGroups) {
-        const sourceChannel = ccs[0]!
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const adapterKey = `slack:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('slack', cc, adapterKey)
-        }
-        this.defaultAdapterKeyByChannelType.set(
-          'slack',
-          this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter()
-        await adapter.connect({
-          slackBotToken,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
-      }
-    }
-
-    if (ccsWithTeams.length > 0) {
-      const withTeamsCreds = ccsWithTeams
-        .map(cc => ({
-          cc,
-          appId: cc.spec.teamsSettings?.appId?.trim(),
-          tenantId: cc.spec.teamsSettings?.tenantId?.trim(),
-          password: resolved.get(cc.name)?.teamsAppPassword,
-        }))
-        .filter(
-          (
-            entry
-          ): entry is {
-            cc: CommunicationChannelCRD
-            appId: string
-            tenantId: string
-            password: string
-          } => Boolean(entry.appId && entry.tenantId && entry.password)
-        )
-        .sort((a, b) => a.cc.name.localeCompare(b.cc.name, 'en'))
-      const groupsByCredential = new Map<string, typeof withTeamsCreds>()
-      for (const entry of withTeamsCreds) {
-        const key = `${entry.tenantId}\0${entry.appId}\0${entry.password}`
-        const current = groupsByCredential.get(key) ?? []
-        current.push(entry)
-        groupsByCredential.set(key, current)
-      }
-      const teamsCredentialGroups = [...groupsByCredential.values()]
-      if (teamsCredentialGroups.length > 1) {
-        console.log(
-          `[Main] Initializing ${teamsCredentialGroups.length} Teams adapters from CommunicationChannel credentials`
-        )
-      }
-      for (const entries of teamsCredentialGroups) {
-        const source = entries[0]!
-        const ccs = entries.map(entry => entry.cc)
-        const sourceChannel = source.cc
-        const providerTargets = ccs
-          .map(cc => providerTargetFromChannel(cc))
-          .filter((target): target is ProviderTargetIdentity => target !== null)
-        const serviceUrls = new Map<string, string>()
-        for (const cc of ccs) {
-          for (const group of cc.spec.teams ?? []) {
-            const conversationId = group.channelId?.trim()
-            const serviceUrl = group.serviceUrl?.trim()
-            if (conversationId && serviceUrl) serviceUrls.set(conversationId, serviceUrl)
-          }
-        }
-        const adapterKey = `teams:${sourceChannel.namespace}/${sourceChannel.name}`
-        for (const cc of ccs) {
-          this.bindAdapterToCommunicationChannel('teams', cc, adapterKey)
-        }
-        this.defaultAdapterKeyByChannelType.set(
-          'teams',
-          this.defaultAdapterKeyByChannelType.get('teams') ?? adapterKey
-        )
-        const adapter = this.adapters.get(adapterKey) ?? new TeamsAdapter()
-        await adapter.connect({
-          teamsAppId: source.appId,
-          teamsTenantId: source.tenantId,
-          teamsAppPassword: source.password,
-          teamsServiceUrlsByConversationId: serviceUrls,
-          providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
-          providerTargets,
-        })
-        this.adapters.set(adapterKey, adapter)
-      }
+    for (const planned of plan.adapters) {
+      // The email channels get their route once the mailbox is connected, the
+      // other media before the connect.
+      if (planned.channelType !== 'email') this.routeToPlannedAdapter(plan, planned)
+      const adapter = this.adapters.get(planned.key) ?? this.newAdapter(planned.channelType)
+      await adapter.connect(planned.connect)
+      this.adapters.set(planned.key, adapter)
+      if (planned.channelType === 'email') this.routeToPlannedAdapter(plan, planned)
     }
 
     if (this.adapters.size === 0) {
       console.warn(
         '[Main] No channel adapters connected — credentials may be missing. Set them via Control UI on the relevant CommunicationChannel.'
       )
-      return
+      return plan
     }
 
     console.log(`[Main] Initialized ${this.adapters.size} channel adapter(s)`)
+    return plan
+  }
+
+  /** Empties the route maps of the adapter set and its record of missing adapters. */
+  private clearAdapterRoutes(): void {
+    this.adapterKeysByCommunicationChannel.clear()
+    this.adapterKeysByRuntimeChannel.clear()
+    this.defaultAdapterKeyByChannelType.clear()
+    this.loggedMissingAdapters.clear()
+  }
+
+  /** What an operator has to fix in the channel set of `plan`, logged on every run. */
+  private logAdapterPlanProblems(plan: AdapterPlan): void {
+    const { slack, teams } = plan.channelCounts
+    // The hand-off server serves only Slack and Teams hand-offs and does not start without
+    // its token (startHandoffServer). The token is optional for a pod without those
+    // channels, so a missing one is reported here, on every run, rather than at start.
+    if ((slack > 0 || teams > 0) && !config.channelReaderHandoffToken) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'handoff_token_missing',
+          slackChannels: slack,
+          teamsChannels: teams,
+        })
+      )
+    }
+    if (plan.emailCredentialConflict) {
+      const { used, ignored } = plan.emailCredentialConflict
+      console.warn(
+        `[Main] WARN: multiple CCs with different credentialsSecretRef for email; using ${used}'s token (losers: ${ignored.join(', ')}). PR2 will lift this.`
+      )
+    }
+  }
+
+  private newAdapter(channelType: ChannelType): ChannelAdapter {
+    switch (channelType) {
+      case 'telegram':
+        return new TelegramAdapter(this.rpcClient)
+      case 'email':
+        return new EmailAdapter()
+      case 'slack':
+        return new SlackAdapter()
+      case 'teams':
+        return new TeamsAdapter()
+    }
+  }
+
+  /** Writes the routes of one planned adapter: its channels, their chats and the medium's default. */
+  private routeToPlannedAdapter(plan: AdapterPlan, planned: PlannedAdapter): void {
+    for (const cc of planned.channels) {
+      this.bindAdapterToCommunicationChannel(planned.channelType, cc, planned.key)
+    }
+    const defaultKey = plan.defaultKeys.get(planned.channelType)
+    if (defaultKey) this.defaultAdapterKeyByChannelType.set(planned.channelType, defaultKey)
   }
 
   /**
@@ -1749,17 +1591,6 @@ export class ChannelReader {
       return null
     }
 
-    const extractConversationMessageId = (conversationId: string): string | undefined => {
-      const match = /[;?&]messageid=([^;?&]+)/i.exec(conversationId)
-      const rawId = match?.[1]?.trim()
-      if (!rawId) return undefined
-      try {
-        return decodeURIComponent(rawId).trim() || undefined
-      } catch {
-        return rawId
-      }
-    }
-
     // Canonical sessionThreadId per C0 / X8:
     // - channel: providerThreadRootId (or legacy `;messageid=` from conversationId, falling back to root-post providerMessageId), NEVER providerReplyToMessageId
     // - personal / groupChat: ALWAYS undefined
@@ -1767,12 +1598,17 @@ export class ChannelReader {
       handoff.providerChannelType === 'channel'
         ? handoff.providerThreadRootId !== undefined
           ? handoff.providerThreadRootId?.trim() || undefined
-          : extractConversationMessageId(handoff.providerConversationId) ||
+          : teamsConversationRootId(handoff.providerConversationId) ||
             handoff.providerMessageId.trim() ||
             undefined
         : undefined
     const replyToMessageId =
       handoff.providerReplyToMessageId?.trim() || handoff.providerMessageId.trim() || null
+    // The hand-off body is parsed JSON, so the declared type is not checked.
+    const sourceMessageId =
+      typeof handoff.providerSourceMessageId === 'string'
+        ? handoff.providerSourceMessageId.trim()
+        : ''
 
     return {
       channelType: 'teams',
@@ -1783,6 +1619,7 @@ export class ChannelReader {
       messageId: handoff.providerMessageId,
       ...(sessionThreadId ? { threadId: sessionThreadId } : {}),
       replyToMessageId,
+      ...(sourceMessageId ? { sourceMessageId } : {}),
       ...(attachments.length > 0 ? { attachments } : {}),
       ...(handoffErrors.length > 0 ? { attachmentIngestErrors: handoffErrors } : {}),
       providerIdentity: {
@@ -1821,10 +1658,11 @@ export class ChannelReader {
   ): Promise<void> {
     const adapter = this.adapterForMessage(message)
     if (!adapter) return
+    const replyChannelId = this.replyChannelId(message)
     const replyTarget = this.replyTargetMessageId(message)
     if (!this.rpcClient.downloadWorkflowResultByRun) {
       await adapter.sendMessage(
-        message.channelId,
+        replyChannelId,
         'Workflow result download is not available from this channel.',
         replyTarget
       )
@@ -1836,11 +1674,7 @@ export class ChannelReader {
         channelType: message.channelType,
         workflowRunId,
       })
-      await adapter.sendMessage(
-        message.channelId,
-        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
-        replyTarget
-      )
+      await adapter.sendMessage(replyChannelId, WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT, replyTarget)
       return
     }
 
@@ -1849,7 +1683,7 @@ export class ChannelReader {
       const attachment = attachments[0]!
       if (message.providerIdentity?.providerChannelType === 'personal') {
         await adapter.sendFileConsent(
-          message.channelId,
+          replyChannelId,
           attachment,
           {
             workflowRunId,
@@ -1861,7 +1695,7 @@ export class ChannelReader {
       }
       if (attachment.mimeType.split(';', 1)[0]?.toLowerCase() !== 'text/plain') {
         await adapter.sendMessage(
-          message.channelId,
+          replyChannelId,
           'Open a direct chat with this bot to download the workflow result file.',
           replyTarget
         )
@@ -1870,7 +1704,7 @@ export class ChannelReader {
     }
 
     await adapter.sendMessage(
-      message.channelId,
+      replyChannelId,
       attachments.length > 0 ? '' : result.response || 'No workflow result file is available.',
       replyTarget,
       attachments
@@ -2141,6 +1975,12 @@ export class ChannelReader {
         request.providerConversationId,
         request.serviceUrl
       )
+      // An answer at the top level goes to the id without `;messageid=`, and the
+      // adapter does not find its service URL under the id with it.
+      const replyChannelId = this.replyChannelId(message)
+      if (replyChannelId !== request.providerConversationId) {
+        this.rememberTeamsConversation(request.providerTarget, replyChannelId, request.serviceUrl)
+      }
       if (request.workflowRunId) {
         await this.deliverProviderWorkflowResult(message, request.workflowRunId)
         return { ok: true }
@@ -2427,17 +2267,38 @@ export class ChannelReader {
         namespace: providerTarget.communicationChannelNamespace,
         name: providerTarget.communicationChannelName,
       }) ?? adapter
+    // A code is always typed, so the message itself is compared with the root.
+    const threadRootId = teamsConversationRootId(handoff.providerConversationId)
+    const insideThread =
+      threadRootId !== undefined && threadRootId !== handoff.providerMessageId?.trim()
+    const inChannel = handoff.providerChannelType === 'channel'
+    const repliesInThreads = result.ok
+      ? result.replyInThreads !== false
+      : !inChannel ||
+        this.teamsGroupRepliesInThreads(
+          providerTarget,
+          handoff.providerWorkspaceId,
+          handoff.providerChannelId
+        )
+    // Only a channel has threads: any other chat is answered in its conversation.
+    const replyChannelId =
+      inChannel && !repliesInThreads && !insideThread
+        ? handoff.providerChannelId
+        : handoff.providerConversationId
     if (replyAdapter instanceof TeamsAdapter) {
       replyAdapter.rememberConversation(handoff.providerConversationId, handoff.serviceUrl)
+      if (replyChannelId !== handoff.providerConversationId) {
+        replyAdapter.rememberConversation(replyChannelId, handoff.serviceUrl)
+      }
     }
     await replyAdapter.sendMessage(
-      handoff.providerConversationId,
+      replyChannelId,
       result.ok
         ? 'Teams identity confirmed.'
         : 'Teams verification failed. Check that the code is active and try again.',
-      result.ok && result.replyInThreads === false
-        ? undefined
-        : handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+      repliesInThreads || (inChannel && insideThread)
+        ? handoff.providerReplyToMessageId || handoff.providerMessageId || undefined
+        : undefined
     )
     return { ok: true }
   }
@@ -3460,11 +3321,28 @@ export class ChannelReader {
     return msg.messageId
   }
 
+  /**
+   * Whether the replies to a Teams message go under a message. A channel message
+   * or press inside a thread is always answered in that thread; the setting of
+   * the channel decides for a top-level one.
+   */
   private teamsReplyInThreads(msg: Message): boolean {
     if (msg.channelType !== 'teams') return false
-    const target = msg.providerIdentity?.providerTarget
-    const workspaceId = msg.providerIdentity?.providerWorkspaceId
-    const providerChannelId = msg.providerIdentity?.providerChannelId
+    const sourceMessageId = msg.sourceMessageId || msg.messageId.trim()
+    if (msg.threadId && msg.threadId !== sourceMessageId) return true
+    return this.teamsGroupRepliesInThreads(
+      msg.providerIdentity?.providerTarget,
+      msg.providerIdentity?.providerWorkspaceId,
+      msg.providerIdentity?.providerChannelId
+    )
+  }
+
+  /** The stored `replyInThreads` of a Teams conversation. One that is not stored replies in threads. */
+  private teamsGroupRepliesInThreads(
+    target: ProviderTargetIdentity | null | undefined,
+    workspaceId: string | null | undefined,
+    providerChannelId: string | null | undefined
+  ): boolean {
     const channel = this.channels.find(
       item =>
         item.namespace === target?.communicationChannelNamespace &&
@@ -4366,64 +4244,138 @@ export class ChannelReader {
 
   /**
    * Poll mcp-host for pending cron task results and deliver them to channels.
-   * Cron tasks bypass the approval gate, so mcp-host only emits completed results.
+   * Cron tasks bypass the approval gate, so mcp-host only emits completed
+   * results. One that fails is logged and tried again by a later poll; the
+   * results behind it are delivered in this one.
    */
   private async pollCronResults(): Promise<void> {
+    let results: CronResult[]
     try {
-      const results = await this.rpcClient.getCronResults()
-      for (const result of results) {
-        const adapter = this.adapterForRuntimeSource(result.origin)
-        if (!adapter) {
-          console.warn(
-            `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
-          )
-          continue
-        }
-
-        // Cron tasks bypass the approval gate, so mcp-host only ever emits completed
-        // cron results (status === 'completed', no approval payload). Deliver and acknowledge.
-        console.log(
-          `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
-        )
-        if (result.origin.channelType === 'slack') {
-          const outcome = await deliverSlackAnswerOutcome(
-            {
-              ...this.slackAnswerPosts({
-                adapter,
-                channelId: result.origin.channelId,
-                logFields: { cronResultId: result.id },
-              }),
-              taskId: result.id,
-            },
-            result.response
-          )
-          // Nothing reached the channel: the result stays unacknowledged and the
-          // next poll tries it again, as after any other send that throws.
-          if (outcome.result !== 'delivered' && !outcome.posted) {
-            throw new Error('slack_cron_result_unposted')
-          }
-          if (outcome.result === 'delivered' && result.attachments?.length) {
-            await adapter.sendMessage(result.origin.channelId, '', undefined, result.attachments)
-          }
-        } else {
-          await adapter.sendMessage(
-            result.origin.channelId,
-            result.response,
-            undefined,
-            result.attachments
-          )
-        }
-        await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
-        console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
-      }
+      results = await this.rpcClient.getCronResults()
     } catch (err) {
-      // Silent — cron results are best-effort, don't break poll loop
+      // The next poll asks again.
       logCaughtError('error', 'cron_poll_failed', err)
+      return
+    }
+    for (const result of results) {
+      try {
+        await this.deliverCronResult(result)
+      } catch (err) {
+        // The result stays unacknowledged, so mcp-host offers it again.
+        logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
+      }
     }
   }
 
   /**
-   * Remove stale pending approval entries.
+   * Deliver one scheduled result and acknowledge it once its conversation shows
+   * something of it. Throws when nothing was posted or the acknowledge failed;
+   * the result is then tried again, CRON_RESULT_RETRY_MS later at the earliest.
+   */
+  private async deliverCronResult(result: CronResult): Promise<void> {
+    const now = Date.now()
+    const lastAttemptAt = this.cronResultAttempts.get(result.id)
+    if (lastAttemptAt !== undefined && now - lastAttemptAt < CRON_RESULT_RETRY_MS) return
+
+    const adapter = this.adapterForRuntimeSource(result.origin)
+    if (!adapter) {
+      console.warn(
+        `[Main] No adapter for ${result.origin.channelType}, cannot deliver cron result ${result.id}`
+      )
+      return
+    }
+
+    this.cronResultAttempts.set(result.id, now)
+    console.log(
+      `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
+    )
+    switch (result.origin.channelType) {
+      case 'slack':
+        await this.postSlackCronResult(adapter, result)
+        break
+      case 'teams':
+      case 'telegram':
+        await this.postCronResultTextFirst(adapter, result)
+        break
+      case 'email':
+        // A scheduled result answers no mail, so the adapter finds no recipient
+        // and sends nothing. It is acknowledged all the same: a later attempt
+        // would find none either.
+        await adapter.sendMessage(
+          result.origin.channelId,
+          result.response,
+          undefined,
+          result.attachments
+        )
+        break
+    }
+    await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
+    this.cronResultAttempts.delete(result.id)
+    console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
+  }
+
+  /**
+   * Post a scheduled result on Slack: its pieces, then the attachments in one
+   * send. Throws when neither a piece nor the error text reached the channel.
+   */
+  private async postSlackCronResult(adapter: ChannelAdapter, result: CronResult): Promise<void> {
+    const { channelId } = result.origin
+    const logFields = { cronResultId: result.id }
+    const outcome = await deliverSlackAnswerOutcome(
+      { ...this.slackAnswerPosts({ adapter, channelId, logFields }), taskId: result.id },
+      result.response
+    )
+    // 'delivered' with nothing posted is an answer with no text: nothing is missing.
+    if (outcome.result !== 'delivered' && !outcome.posted) {
+      throw new Error('slack_cron_result_unposted')
+    }
+    if (!result.attachments?.length) return
+    try {
+      await adapter.sendMessage(channelId, '', undefined, result.attachments)
+    } catch (err) {
+      // The text is in the channel: another attempt would post it a second time.
+      logCaughtError('error', 'attachment_delivery_failed', err, logFields)
+    }
+  }
+
+  /**
+   * Post a scheduled result on Teams or Telegram: the text as a message of its
+   * own, then the attachments. Throws only when the text was not posted. A
+   * failed attachment is told once in the conversation.
+   */
+  private async postCronResultTextFirst(
+    adapter: ChannelAdapter,
+    result: CronResult
+  ): Promise<void> {
+    const { channelId, channelType } = result.origin
+    const logFields = { cronResultId: result.id }
+    // With a run id the Telegram adapter throws when it has no bot, instead of
+    // returning as if the text had been sent.
+    const send = async (text: string, attachments?: Attachment[]): Promise<void> => {
+      if (channelType === 'telegram') {
+        await adapter.sendMessage(channelId, text, undefined, attachments, { runId: result.id })
+      } else {
+        await adapter.sendMessage(channelId, text, undefined, attachments)
+      }
+    }
+
+    await send(result.response)
+    if (!result.attachments?.length) return
+    try {
+      await send('', result.attachments)
+    } catch (err) {
+      logCaughtError('error', 'attachment_delivery_failed', err, logFields)
+      try {
+        await send(ATTACHMENTS_FAILED_TEXT)
+      } catch (noticeErr) {
+        logCaughtError('error', 'attachment_failure_notice_failed', noticeErr, logFields)
+      }
+    }
+  }
+
+  /**
+   * Remove stale pending approvals, dedupe marks, notice records and the
+   * attempt times of scheduled results mcp-host no longer keeps.
    */
   private cleanupStaleApprovals(): void {
     const now = Date.now()
@@ -4446,6 +4398,11 @@ export class ChannelReader {
     for (const [key, notice] of this.authorizationUnavailableNoticesSent) {
       if (now - notice.seenAt > AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
         this.authorizationUnavailableNoticesSent.delete(key)
+      }
+    }
+    for (const [id, attemptedAt] of this.cronResultAttempts) {
+      if (now - attemptedAt > CRON_RESULT_ATTEMPT_TTL_MS) {
+        this.cronResultAttempts.delete(id)
       }
     }
     // A later trip into the cap must warn again, so once eviction above drains
@@ -4573,16 +4530,70 @@ export class ChannelReader {
   }
 
   /**
+   * The adapter plan of `channels` when the connected adapters already serve it:
+   * the same connections as the applied plan, every one of them able to send.
+   * Null when the adapters have to be swapped.
+   */
+  private planServedByAdapters(
+    channels: CommunicationChannelCRD[],
+    resolved: Map<string, ResolvedCredentials>
+  ): AdapterPlan | null {
+    if (!this.adapterSwapComplete || !this.appliedAdapterPlan) return null
+    try {
+      for (const channel of channels) this.validateChannelConfig(channel)
+    } catch {
+      // Not lost: the swap that follows validates the same set, and `restart`
+      // fails with this error there.
+      return null
+    }
+    const plan = planAdapters(channels, resolved)
+    if (!adapterPlansEqual(this.appliedAdapterPlan, plan)) return null
+    const usable = plan.adapters.every(({ key }) => this.adapters.get(key)?.canDeliver?.() === true)
+    return usable ? plan : null
+  }
+
+  /**
+   * Runs `channels` on the connected adapters, which `planServedByAdapters` found
+   * to serve them. Synchronous: no hand-off, job or run sees the new channels with
+   * the old routes.
+   */
+  private applyServedPlan(plan: AdapterPlan, channels: CommunicationChannelCRD[]): void {
+    const droppedChats = this.appliedAdapterPlan
+      ? telegramChatsToDrop(this.appliedAdapterPlan, plan)
+      : new Map<string, string[]>()
+    this.channels = channels
+    this.clearAdapterRoutes()
+    for (const planned of plan.adapters) this.routeToPlannedAdapter(plan, planned)
+    for (const [key, chatIds] of droppedChats) {
+      const adapter = this.adapters.get(key)
+      if (adapter instanceof TelegramAdapter) adapter.dropChats(chatIds)
+    }
+    this.appliedAdapterPlan = plan
+    this.logAdapterPlanProblems(plan)
+    console.log(
+      JSON.stringify({
+        level: 'info',
+        msg: 'adapter_set_unchanged',
+        communicationChannels: channels.length,
+        adapters: plan.adapters.length,
+      })
+    )
+  }
+
+  /**
    * Restart the reader with new channel configurations (production mode only).
    *
    * Credentials are prepared before any adapter is touched. A channel whose
    * credentials are denied is left out of the set. The adapters are swapped only
-   * when the effective set differs from the running one or the last swap did
-   * not complete. When no credentialed channel can be read, the running set is
-   * kept unless a running channel left the view or changed its spec. A pass
-   * that leaves a channel denied with a 403 is retried by `scheduleDeniedRetry`;
-   * a channel that names another Secret waits for a channel event. Any other
-   * failure keeps `needsRestart` set so the next cycle retries.
+   * when the last swap did not complete, or when the effective set differs from
+   * the running one and the connected adapters do not serve it
+   * (`planServedByAdapters`). A changed set they do serve is applied without a
+   * drain, a connect or a disconnect. When no credentialed channel can be read,
+   * the running set is kept unless a running channel left the view or changed
+   * its spec. A pass that leaves a channel denied with a 403 is retried by
+   * `scheduleDeniedRetry`; a channel that names another Secret waits for a
+   * channel event. Any other failure keeps `needsRestart` set so the next cycle
+   * retries.
    */
   async restart(): Promise<void> {
     if (config.devMode) return
@@ -4599,10 +4610,15 @@ export class ChannelReader {
         throw new NoReadableChannelCredentialsError(prepared.denied)
       }
 
-      if (
+      const setChanged =
         !this.adapterSwapComplete ||
         channelSetFingerprint(prepared.effective) !== channelSetFingerprint(this.channels)
-      ) {
+      const servedPlan = setChanged
+        ? this.planServedByAdapters(prepared.effective, prepared.resolved)
+        : null
+      if (servedPlan) {
+        this.applyServedPlan(servedPlan, prepared.effective)
+      } else if (setChanged) {
         // Drain active per-conversation FIFO queues before tearing down adapters (BR-26 / V3),
         // bounded so a stuck job cannot block the restart (R1-M4).
         await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
@@ -4617,6 +4633,7 @@ export class ChannelReader {
         })
         try {
           this.adapterSwapComplete = false
+          this.appliedAdapterPlan = null
           await this.shutdownAdapters()
 
           this.channels = prepared.effective
@@ -4626,7 +4643,7 @@ export class ChannelReader {
             console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
           }
 
-          await this.initializeAdapters(prepared.resolved)
+          this.appliedAdapterPlan = await this.initializeAdapters(prepared.resolved)
           this.adapterSwapComplete = true
         } finally {
           this.adapterRebuild = null
@@ -4715,7 +4732,7 @@ export class ChannelReader {
       throw new NoReadableChannelCredentialsError(prepared.denied)
     }
     this.channels = prepared.effective
-    await this.initializeAdapters(prepared.resolved)
+    this.appliedAdapterPlan = await this.initializeAdapters(prepared.resolved)
     if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()
     await this.startHandoffServer()
 

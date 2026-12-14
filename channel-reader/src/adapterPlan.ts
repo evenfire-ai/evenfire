@@ -55,13 +55,13 @@ export function providerTargetFromChannel(
   return { hostRef, communicationChannelNamespace, communicationChannelName }
 }
 
-function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
+export function hasSlackChannelConfig(spec: CommunicationChannelSpec): boolean {
   if (spec.slack && spec.slack.length > 0) return true
   const settings = spec.slackSettings
   return !!(settings?.workspaceId?.trim() || settings?.botHandle?.trim())
 }
 
-function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
+export function hasTeamsChannelConfig(spec: CommunicationChannelSpec): boolean {
   if (spec.teams && spec.teams.length > 0) return true
   const settings = spec.teamsSettings
   return !!(

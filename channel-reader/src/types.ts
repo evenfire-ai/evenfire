@@ -292,6 +292,13 @@ export interface Message {
    * `RPCClient` sends it to mcp-host as `replyThreadId` (`undefined` as `null`).
    */
   replyToMessageId?: string | null
+  /**
+   * Teams only: the message this one acts on, which is the pressed card for a
+   * press and the message itself for typed text. Compared with `threadId` to tell
+   * a message inside a thread from a top-level one. Absent means `messageId`.
+   * channel-reader-local, never sent to mcp-host.
+   */
+  sourceMessageId?: string
   /** Slack handoff origin (`event_callback` vs `block_actions`). */
   slackEventKind?: 'event_callback' | 'block_actions'
   attachments?: ProviderAttachmentDescriptorV1[]
