@@ -1,6 +1,14 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { addSlackTargetAssociation } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
-import { addTeamsTargetAssociation } from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
+import {
+  type TeamsApprovalTarget,
+  addTeamsTargetAssociation,
+} from '../src/services/workflowApprovalMediumTeamsVerificationService.js'
+import {
+  LINK_CHANNEL_NAME,
+  LINK_CHANNEL_NAMESPACE,
+  channelLinkCluster,
+} from './helpers/channelLinkCluster.js'
 
 function mutationGateway(current: Record<string, unknown>) {
   const state = { next: null as unknown }
@@ -229,5 +237,232 @@ describe('workflow approval provider associations', () => {
         ],
       },
     })
+  })
+})
+
+describe('confirming the same Teams conversation again', () => {
+  const FIRST = '2026-12-01T10:00:00.000Z'
+  const LATER = '2026-12-02T10:00:00.000Z'
+
+  const target: TeamsApprovalTarget = {
+    id: 'target-1',
+    medium: 'teams',
+    agentName: 'agent-a',
+    channelName: LINK_CHANNEL_NAME,
+    channelNamespace: LINK_CHANNEL_NAMESPACE,
+    botLabel: 'Evenfire',
+    botUsername: null,
+    botDeepLink: null,
+    providerWorkspaceId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+    replyOnlyWhenMentioned: true,
+    status: 'ready',
+  }
+  const identity = {
+    userId: 'user-a',
+    providerUserId: '29:user',
+    providerWorkspaceId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+    providerChannelId: '19:channel@thread.tacv2',
+    providerChannelType: 'channel',
+    providerChannelTitle: 'General',
+    providerTeamId: 'team-1',
+    providerTeamsChannelId: '19:channel@thread.tacv2',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+  }
+  const storedGroup = {
+    channelId: '19:channel@thread.tacv2',
+    tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+    serviceUrl: 'https://smba.trafficmanager.net/amer/',
+    conversationType: 'channel',
+    teamId: 'team-1',
+    teamsChannelId: '19:channel@thread.tacv2',
+    title: 'General',
+    userIds: ['29:user'],
+    confirmedByUserId: 'user-a',
+    confirmedAt: FIRST,
+    replyInThreads: true,
+  }
+  const linkedSpec = {
+    hostRef: 'agent-a',
+    teamsSettings: {
+      tenantId: '21e08d37-8d53-4144-87cb-557b8298aed3',
+      replyOnlyWhenMentioned: true,
+    },
+    teams: [storedGroup],
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date(FIRST))
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('writes the first confirmation and nothing for the second', async () => {
+    const cluster = channelLinkCluster({
+      hostRef: 'agent-a',
+      teamsSettings: { replyOnlyWhenMentioned: true },
+      teams: [],
+    })
+
+    const first = await addTeamsTargetAssociation(cluster.gateway, target, identity)
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual(linkedSpec)
+
+    vi.setSystemTime(new Date(LATER))
+    const second = await addTeamsTargetAssociation(cluster.gateway, target, identity)
+
+    // Witness: the second confirmation read the channel and ended as the first.
+    expect(cluster.reads).toHaveBeenCalledTimes(2)
+    expect(second).toEqual(first)
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual(linkedSpec)
+  })
+
+  it('writes nothing for an equal stored group that has no confirmation date', async () => {
+    const { confirmedAt: _confirmedAt, ...undated } = storedGroup
+    const spec = { ...linkedSpec, teams: [undated] }
+    const cluster = channelLinkCluster(spec)
+
+    await addTeamsTargetAssociation(cluster.gateway, target, identity)
+
+    expect(cluster.reads).toHaveBeenCalledTimes(1)
+    expect(cluster.replaces).not.toHaveBeenCalled()
+    expect(cluster.spec()).toEqual(spec)
+  })
+
+  it.each([
+    {
+      name: 'another person confirms',
+      confirmation: { userId: 'user-b' },
+      changed: { confirmedByUserId: 'user-b' },
+    },
+    {
+      name: 'a new user confirms',
+      confirmation: { providerUserId: '29:user-2' },
+      changed: { userIds: ['29:user', '29:user-2'] },
+    },
+    {
+      name: 'the title changed',
+      confirmation: { providerChannelTitle: 'Board' },
+      changed: { title: 'Board' },
+    },
+    {
+      name: 'the reply setting changed',
+      confirmation: { replyInThreads: false },
+      changed: { replyInThreads: false },
+    },
+    {
+      name: 'the service URL changed',
+      confirmation: { serviceUrl: 'https://smba.trafficmanager.net/emea/' },
+      changed: { serviceUrl: 'https://smba.trafficmanager.net/emea/' },
+    },
+  ])('writes once and keeps the first date when $name', async ({ confirmation, changed }) => {
+    vi.setSystemTime(new Date(LATER))
+    const cluster = channelLinkCluster(linkedSpec)
+
+    await addTeamsTargetAssociation(cluster.gateway, target, { ...identity, ...confirmation })
+
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual({
+      ...linkedSpec,
+      teams: [{ ...storedGroup, ...changed, confirmedAt: FIRST }],
+    })
+  })
+
+  it('writes the missing tenant id of the settings and keeps the first date', async () => {
+    vi.setSystemTime(new Date(LATER))
+    const cluster = channelLinkCluster({
+      ...linkedSpec,
+      teamsSettings: { replyOnlyWhenMentioned: true },
+    })
+
+    await addTeamsTargetAssociation(cluster.gateway, target, identity)
+
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual(linkedSpec)
+  })
+
+  it('dates a new conversation with its own confirmation', async () => {
+    vi.setSystemTime(new Date(LATER))
+    const cluster = channelLinkCluster(linkedSpec)
+
+    await addTeamsTargetAssociation(cluster.gateway, target, {
+      ...identity,
+      providerChannelId: '19:other@thread.tacv2',
+    })
+
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    expect(cluster.spec()).toEqual({
+      ...linkedSpec,
+      teams: [
+        storedGroup,
+        { ...storedGroup, channelId: '19:other@thread.tacv2', confirmedAt: LATER },
+      ],
+    })
+  })
+
+  it('keeps the change another writer stored between the read and the write', async () => {
+    vi.setSystemTime(new Date(LATER))
+    const cluster = channelLinkCluster(linkedSpec)
+    cluster.writeBeforeNextReplace(spec => ({
+      ...spec,
+      teams: [{ ...storedGroup, userIds: ['29:user', '29:user-2'] }],
+    }))
+
+    await addTeamsTargetAssociation(cluster.gateway, target, {
+      ...identity,
+      providerUserId: '29:user-3',
+    })
+
+    expect(cluster.reads).toHaveBeenCalledTimes(2)
+    expect(cluster.replaces).toHaveBeenCalledTimes(2)
+    expect(cluster.spec()).toEqual({
+      ...linkedSpec,
+      teams: [{ ...storedGroup, userIds: ['29:user', '29:user-2', '29:user-3'] }],
+    })
+  })
+
+  it('does not write again when the other writer stored the same conversation', async () => {
+    vi.setSystemTime(new Date(LATER))
+    const cluster = channelLinkCluster({ ...linkedSpec, teams: [] })
+    cluster.writeBeforeNextReplace(() => linkedSpec)
+
+    await addTeamsTargetAssociation(cluster.gateway, target, identity)
+
+    // Witness: the only replace was refused, and the channel was read again.
+    expect(cluster.reads).toHaveBeenCalledTimes(2)
+    expect(cluster.replaces).toHaveBeenCalledTimes(1)
+    await expect(cluster.replaces.mock.results[0]?.value).rejects.toMatchObject({ code: 409 })
+    expect(cluster.spec()).toEqual(linkedSpec)
+  })
+
+  it('writes the conversation back when the other writer removed it', async () => {
+    vi.setSystemTime(new Date(LATER))
+    const cluster = channelLinkCluster(linkedSpec)
+    cluster.writeBeforeNextReplace(spec => ({ ...spec, teams: [] }))
+
+    await addTeamsTargetAssociation(cluster.gateway, target, { ...identity, userId: 'user-b' })
+
+    expect(cluster.replaces).toHaveBeenCalledTimes(2)
+    expect(cluster.spec()).toEqual({
+      ...linkedSpec,
+      teams: [{ ...storedGroup, confirmedByUserId: 'user-b', confirmedAt: LATER }],
+    })
+  })
+
+  it('refuses another tenant before it reads the channel', async () => {
+    const cluster = channelLinkCluster(linkedSpec)
+
+    await expect(
+      addTeamsTargetAssociation(cluster.gateway, target, {
+        ...identity,
+        providerWorkspaceId: '31e08d37-8d53-4144-87cb-557b8298aed3',
+      })
+    ).rejects.toThrow('teams_tenant_mismatch')
+
+    expect(cluster.mutateResource).not.toHaveBeenCalled()
+    expect(cluster.reads).not.toHaveBeenCalled()
   })
 })
