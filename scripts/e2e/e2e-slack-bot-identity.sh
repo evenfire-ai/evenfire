@@ -28,7 +28,10 @@
 # The preload redirects every Slack Web API call of the pod, not only those of
 # the lane's two apps; file downloads still go to Slack. Another Slack channel bound to the same Host sends its bot
 # token to the fake pod, which refuses it without logging it, and that channel
-# has no connected adapter until cleanup. The preconditions do not look for one.
+# has no connected adapter until cleanup. While control-api points at the fake,
+# its Slack startup check and its approval notifications can send there the bot
+# token of a Slack channel bound to any Host. The preconditions do not look for
+# other Slack channels.
 #
 # Runs as the T2 user-facing health command of a branch-owned profile:
 #   make minikube-t2-slack-bot-identity
