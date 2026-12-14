@@ -1546,9 +1546,10 @@ describe('Modes and channels save (spec §6.9)', () => {
       // A correct step 5 sends a request whose effective values differ from
       // the draft for two inputs: this seed, and a draft that lowers `enabled`
       // ("the card never writes enabled: false" above). Of the two, only this
-      // one comes from a card control; no control lowers `enabled`. Both tell
-      // step 9's compare with the draft (D9) from a compare with the request.
-      // The message the card shows for this outcome is Task 16's decision.
+      // one is reachable from the card's controls; no control lowers
+      // `enabled`. Both tell step 9's compare with the draft (D9) from a
+      // compare with the request. The message the card shows for this
+      // outcome is Task 16's decision.
       const fake = createSectionFake({ channels: 'x' })
       const base = baseOf(fake)
       const draft = draftFrom(base, d => {
