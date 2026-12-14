@@ -741,7 +741,13 @@ describe('Modes and channels save (spec §6.9)', () => {
       expect(lines, 'the draft raises').not.toEqual([])
       const outcome = await saveSettings(cardSave(base, draft, { confirmedLines: [] }))
 
-      expect(outcome).toEqual({ kind: 'reconfirm', lines })
+      // The pair the lines were computed from, for the dialog's cells.
+      expect(outcome).toEqual({
+        kind: 'reconfirm',
+        lines,
+        before: base.block,
+        after: buildSettingsBlock(base.block, base, draft),
+      })
       expect(reads(fake), "the save's own read").toHaveLength(1)
       expect(writes(fake), 'PUTs').toEqual([])
     })

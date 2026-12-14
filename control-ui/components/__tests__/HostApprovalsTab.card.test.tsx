@@ -99,6 +99,7 @@ import {
 import { RESULT_CHANNELS, resultLineOf } from '../../components/HostApprovalsTab/resultLines'
 import { type HostResource, formatApiError, setControlUIReadPrincipal } from '../../lib/api'
 import type { MessagingChannel } from '../../lib/approvalEffective'
+import { cardLooseningLines } from '../../lib/approvalLoosening'
 import { neverAskTools } from '../../lib/approvalToolCatalog'
 import {
   type ApprovalDisplayView,
@@ -120,6 +121,7 @@ import {
   fieldsUnsupportedMessage,
   notStoredMessage,
 } from '../../lib/hostApprovalSave'
+import * as approvalSave from '../../lib/hostApprovalSave'
 import { subscribeRootToast } from '../../lib/rootToast'
 import {
   approvalSettingsDriver,
@@ -2139,6 +2141,50 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         tab.unmount()
       })
 
+      it("reconfirm (row B5): the dialog asks again with the lines and the cells of the write's own pair", async () => {
+        // No scenario reaches it (step 4 leaves the lines unchanged; spec row
+        // B5, hardening), so the save answers it here. Its pair differs from
+        // the card's base (Auto) and its draft (Allow all).
+        const before = { modeCeiling: 'manual' }
+        const after = { modeCeiling: 'auto', channels: { email: { allowModeChange: true } } }
+        const lines = cardLooseningLines({ before, after })
+        const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+        openEdit()
+        fireEvent.click(radio('Allow all'))
+        await clickSave()
+        expect(dialogRows()[0].after, 'the first dialog: base to draft').toBe(
+          resultLineOf({ modeCeiling: 'allow_all' }, 'rpc').text
+        )
+        const save = vi
+          .spyOn(approvalSave, 'saveSettings')
+          .mockResolvedValueOnce({ kind: 'reconfirm', lines, before, after })
+        try {
+          await confirmDialog()
+          await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+        } finally {
+          save.mockRestore()
+        }
+
+        expect(dialogRows()).toEqual(
+          (['rpc', 'telegram', 'slack', 'teams', 'email'] as const).map((channel, index) => ({
+            channel: ['Desktop', 'Telegram', 'Slack', 'Teams', 'Email'][index],
+            now: resultLineOf(before, channel).text,
+            after: resultLineOf(after, channel).text,
+            added: null,
+          }))
+        )
+        expect(dialogRows()[0]).toEqual({
+          channel: 'Desktop',
+          now: 'Manual: the highest mode is Manual',
+          after: 'Each chat runs at the mode its user chose, up to Auto',
+          added: null,
+        })
+        expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+        expect(cardMessage(), 'no banner').toBeNull()
+        expect(writes(fake)).toEqual([])
+        tab.unmount()
+      })
+
       it('gave_up: the agent kept changing', async () => {
         const { fake, tab } = await showTab({ modeCeiling: 'auto' })
         for (const nth of [1, 2, 3]) {
@@ -2418,7 +2464,7 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
             'error',
           ],
           [
-            { kind: 'reconfirm', lines: [] },
+            { kind: 'reconfirm', lines: [], before: undefined, after: {} },
             [],
             `Modes and channels for agent foo: ${RECONFIRM_NOT_SENT_MESSAGE}`,
             'error',

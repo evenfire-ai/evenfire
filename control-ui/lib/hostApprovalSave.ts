@@ -741,7 +741,9 @@ export type SettingsSaveInput = {
  * - `created_elsewhere`: the block appeared or disappeared since the base
  *   (step 3, `APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
  * - `reconfirm`: the write would loosen beyond the confirmed dialog; `lines`
- *   is the new list to show. Nothing was written.
+ *   is the new list to show, computed from `before` (the fresh block; none on
+ *   a first save) to `after` (the block step 5 built), which the dialog's
+ *   cells read. Nothing was written.
  * - `generation_moved`: the raise guard (step 6) stopped a save that raises,
  *   because the fresh read's `generation` is not the base's. Nothing was
  *   written, and the save did not retry. The caller takes `generation` as
@@ -774,7 +776,12 @@ export type SettingsSaveOutcome =
     }
   | { kind: 'conflict' }
   | { kind: 'created_elsewhere' }
-  | { kind: 'reconfirm'; lines: CardLooseningLine[] }
+  | {
+      kind: 'reconfirm'
+      lines: CardLooseningLine[]
+      before: Record<string, unknown> | undefined
+      after: Record<string, unknown>
+    }
   | { kind: 'generation_moved'; generation: number }
   | { kind: 'switch_ran' }
   | { kind: 'not_stored'; fields: string[]; live: Record<string, unknown> }
@@ -1079,7 +1086,9 @@ export async function saveSettings(input: SettingsSaveInput): Promise<SettingsSa
     // Step 6: the lines from the fresh block to the next one; on a first save
     // (no fresh block) Telegram, Slack and Teams over the cluster default.
     const lines = cardLooseningLines({ before: freshBlock, after: nextBlock })
-    if (!cardLinesConfirmed(input.confirmedLines, lines)) return { kind: 'reconfirm', lines }
+    if (!cardLinesConfirmed(input.confirmedLines, lines)) {
+      return { kind: 'reconfirm', lines, before: freshBlock, after: nextBlock }
+    }
     const raises = lines.length > 0
 
     // Step 6, the raise guard, on every attempt: a save that raises lands only

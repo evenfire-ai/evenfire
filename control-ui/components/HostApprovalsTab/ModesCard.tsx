@@ -383,27 +383,23 @@ export function ModesCard({
     // A stop whose dialog can ask again, in the edit session that started the
     // save, has not ended: nothing was written, and the admin confirms again.
     if (sameSession && outcome.kind === 'reconfirm') {
+      // Its lines run from the fresh read to the block the write built, so its
+      // cells read that pair, not the base and the draft.
       setDialog({
         run: { ...run, input: { ...run.input, confirmedLines: outcome.lines } },
         guard: false,
+        pair: { before: outcome.before, after: outcome.after },
       })
       return
     }
     if (sameSession && outcome.kind === 'generation_moved') {
       card.applyGuardStop(outcome.generation)
       const input = { ...run.input, base: { ...run.input.base, generation: outcome.generation } }
+      const pair = { before: measuredFrom(input.base), after: run.built }
       setDialog({
-        run: {
-          ...run,
-          input: {
-            ...input,
-            confirmedLines: cardLooseningLines({
-              before: measuredFrom(input.base),
-              after: run.built,
-            }),
-          },
-        },
+        run: { ...run, input: { ...input, confirmedLines: cardLooseningLines(pair) } },
         guard: true,
+        pair,
       })
       return
     }
@@ -475,7 +471,8 @@ export function ModesCard({
     // One build: the lines come from the block the Result lines show, which
     // is the block the save checks its lines against (`draftBlock`).
     const built = card.draftBlock
-    const lines = cardLooseningLines({ before: measuredFrom(state.base), after: built })
+    const pair = { before: measuredFrom(state.base), after: built }
+    const lines = cardLooseningLines(pair)
     const run: ModesCardSaveRun = {
       input: {
         host,
@@ -491,7 +488,7 @@ export function ModesCard({
     }
     // A first save always asks (D4f): the cluster default it replaces cannot be read.
     if (lines.length > 0 || !state.base.blockExists) {
-      setDialog({ run, guard: false })
+      setDialog({ run, guard: false, pair })
       return
     }
     void runSave(run)
@@ -567,8 +564,8 @@ export function ModesCard({
       )}
       {dialogOpen ? (
         <ModesCardDialog
-          after={dialog.run.built}
-          before={measuredFrom(dialog.run.input.base)}
+          after={dialog.pair.after}
+          before={dialog.pair.before}
           firstSave={!dialog.run.input.base.blockExists}
           guard={dialog.guard}
           lines={dialog.run.input.confirmedLines}

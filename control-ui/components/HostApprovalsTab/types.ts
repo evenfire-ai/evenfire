@@ -278,8 +278,16 @@ export type ModesCardSaveRun = {
   report: ModesCardProps['onSettled']
 }
 
-/** The card's confirmation dialog, for one save; `guard` after a raise-guard stop. */
-export type ModesCardDialogState = { run: ModesCardSaveRun; guard: boolean }
+/**
+ * The card's confirmation dialog, for one save; `guard` after a raise-guard
+ * stop. `pair` holds the blocks its lines were computed from, which its cells
+ * read: the base and the block Save builds, or a `reconfirm`'s own pair.
+ */
+export type ModesCardDialogState = {
+  run: ModesCardSaveRun
+  guard: boolean
+  pair: { before: Record<string, unknown> | undefined; after: Record<string, unknown> }
+}
 
 /**
  * An outcome the card's error banner shows: every one that is not a success
@@ -294,9 +302,12 @@ export type ModesCardMessage = {
 export type ModesCardDialogProps = {
   /** The lines to confirm (spec section 6.6). */
   lines: readonly CardLooseningLine[]
-  /** The base's block; undefined on a first save, whose Telegram, Slack and Teams read "Depends on…". */
+  /**
+   * The block the lines run from: the base's, or a `reconfirm`'s fresh block;
+   * undefined on a first save, whose Telegram, Slack and Teams read "Depends on…".
+   */
   before: Record<string, unknown> | undefined
-  /** The block the save sends: `ModesCard.draftBlock` as captured at Save. */
+  /** The block the lines run to: `ModesCard.draftBlock` as captured at Save, or a `reconfirm`'s. */
   after: Record<string, unknown>
   /** The base had no `spec.approval`: the dialog always shows, with the cluster-default note. */
   firstSave: boolean
