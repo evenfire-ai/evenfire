@@ -141,7 +141,7 @@ describe('GFS Markdown preview Mermaid diagrams in Chromium (spec 140)', () => {
               viewBoxWidth: viewBox[2],
               viewBoxHeight: viewBox[3],
               renderedWidth: img.getBoundingClientRect().width,
-              surface: getComputedStyle(img.parentElement!).backgroundColor,
+              surface: getComputedStyle(img.parentElement!.parentElement!).backgroundColor,
               markup,
             }
           })

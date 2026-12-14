@@ -76,7 +76,8 @@ describe('MermaidDiagram (spec 140 A3 rows)', () => {
     await flush()
 
     const [img] = diagrams(container)
-    expect(img?.parentElement?.className).toBe('da-gfs-markdown-mermaid')
+    expect(img?.parentElement?.className).toBe('da-gfs-markdown-mermaid__open')
+    expect(img?.parentElement?.parentElement?.className).toBe('da-gfs-markdown-mermaid')
     const shown = readDiagramImage(img!)
     expect(shown.source).toBe(A)
     expect(shown.width).toBe(String(FAKE_DIAGRAM_WIDTH))
