@@ -640,6 +640,34 @@ describe('channel-reader RBAC', () => {
     expect(w.secretRule()?.resourceNames).toEqual([own('c1')])
   })
 
+  it.each([
+    ['ServiceAccount', 'coreApi', 'readNamespacedServiceAccount'],
+    ['Role', 'rbacApi', 'readNamespacedRole'],
+    ['RoleBinding', 'rbacApi', 'readNamespacedRoleBinding'],
+  ] as const)(
+    'a Host deleted while its reader %s is read gets no further reader object',
+    async (kind, api, method) => {
+      const w = createWorld()
+      w.addChannel('c1', own('c1'))
+      w.secrets.set(own('c1'), { token: 'fixture-secret-data' })
+      const read = (w[api] as Obj)[method]
+      const storeRead = read.getMockImplementation()!
+      read.mockImplementation(async (req: Obj) => {
+        if (req.name === READER) w.reconciler.setResolveCurrentHost(() => undefined)
+        return storeRead(req)
+      })
+
+      await expect(w.reconciler.reconcile(w.host)).rejects.toThrow('Host identity changed before')
+
+      // Liveness witness: the pass reached this object and found it missing.
+      const readAt = w.calls.indexOf(`read ${kind}/${READER}`)
+      expect(readAt).toBeGreaterThanOrEqual(0)
+      expect(w.calls.slice(readAt).filter(c => c.startsWith('create '))).toEqual([])
+      expect(w.objects.has(`${kind}/${READER}`)).toBe(false)
+      expect(w.objects.has(`Deployment/${READER}`)).toBe(false)
+    }
+  )
+
   it('cache not authoritative', async () => {
     const w = createWorld()
     w.addChannel('c1', own('c1'))
