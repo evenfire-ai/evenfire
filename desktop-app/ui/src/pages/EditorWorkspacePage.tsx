@@ -632,6 +632,7 @@ export function EditorWorkspacePage({
           )}
         </header>
         <EditorMarkdownPreview preview={preview.current} onChange={() => setPreviewing(false)} />
+        {sourceRestriction && <p role="status">{sourceRestrictionMessage(sourceRestriction)}</p>}
         {writeRestriction.active && (
           <p role="status">
             Editing is paused because write access could not be confirmed. Attempt Save may modify
