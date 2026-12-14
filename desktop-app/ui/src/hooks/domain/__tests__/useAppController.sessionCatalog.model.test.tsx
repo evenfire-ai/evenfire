@@ -53,6 +53,10 @@
  *   probe records them and `FinalHead` fires the ones the clock has passed, in
  *   place of the wall time that would have fired them; `online` comes after L3
  *   is judged, so it never stands in for a timer.
+ * A chat created here that no server turn proved and is then deleted still
+ * sends its hide: the catalog takes a key it never listed, and the chat never
+ * shows again (S2, L3), also when the catalog lists it after the delete. A
+ * property of its own drives those deletes (the full mix reaches them rarely).
  *
  * All sessions table (F6): a table hook renders alongside the controller, as
  * `AllSessionsPage` does, while the sessions tab is the active route: it mounts
@@ -616,6 +620,15 @@ type Real = {
   hideCapMet: boolean
   /** Keys the catalog answered `hidden_limit`: settled by their ack, never sent again (L3). */
   hideLimitedKeys: Set<string>
+  /**
+   * Chats created here whose delete started while no server turn of theirs was
+   * known (A3-235): the delete still sends their hide.
+   */
+  deletedUnacknowledged: Set<string>
+  /** Chats a `SendFirst` created here, whatever its outcome. */
+  sentFirstHere: Set<string>
+  /** Hide POSTs that carried each of those chats. */
+  hideSendsOf: Map<string, number>
   /** `chat:getIndex` answers without the scheduler (a held gesture's own reads). */
   indexUnscheduled: boolean
   /**
@@ -1892,6 +1905,7 @@ class SendFirst extends Step {
     const chatId = await createLocalChat(real, agent)
     if (!chatId) return
     const key = `${agent}:${chatId}`
+    real.sentFirstHere.add(key)
     real.nextId += 1
     const taskId = `task-local-${real.nextId}`
     const { invokeHostMessage } = real.clerum.rpc
@@ -2057,13 +2071,17 @@ class RemoteListLocal extends Step {
   async apply(real: Real) {
     const server = real.servers[currentServerTeam(real)]
     const listed = new Set(server.rows().map(r => `${r.hostRef}:${r.chatId}`))
-    const keys = [...real.answeredHere].filter(k => !listed.has(k))
+    // The catalog never lists a key the user hid (control-api LIST_SQL).
+    const hidden = new Set(Object.values(real.servers).flatMap(other => other.hiddenKeys()))
+    const keys = [...real.answeredHere].filter(k => !listed.has(k) && !hidden.has(k))
     if (keys.length === 0) return
     const [agent, chatId] = keys[this.pick % keys.length]!.split(':') as [string, string]
     real.clock.offset += 1_000
     server.addRows([dbRow(agent, chatId, now(), { messageCount: 2 })])
     real.listedHere.add(`${agent}:${chatId}`)
     witness('remoteListLocal')
+    // Deleted here before its hide landed: S2 keeps it out of every list.
+    if (real.deleted.has(`${agent}:${chatId}`)) witness('deleted chat listed by the catalog')
   }
 }
 
@@ -2370,19 +2388,97 @@ class DeleteChat extends Step {
   async apply(real: Real) {
     const rows = view(real).latestChatSessions
     if (rows.length === 0) return
-    const row = rows[this.pick % rows.length]!
-    const start = async () => {
-      const deletion = await view(real).captureChatDeleteFence(row.agentRef)
-      return view(real).handleDeleteChatForAgent(row.agentRef, row.id, deletion)
-    }
-    if (this.after === 'rest') {
-      await gesture(real, start)
-      return
-    }
-    // Left in flight: the next commands land inside H7, H8 or H9.
-    act(() => {
-      void start().catch(() => undefined)
+    await deleteRow(real, rows[this.pick % rows.length]!, this.after)
+  }
+}
+
+/** Deletes one row through the confirmation's two steps; left in flight unless at rest. */
+async function deleteRow(real: Real, row: { agentRef: string; id: string }, after: Settle) {
+  const start = async () => {
+    const deletion = await view(real).captureChatDeleteFence(row.agentRef)
+    return view(real).handleDeleteChatForAgent(row.agentRef, row.id, deletion)
+  }
+  if (after === 'rest') {
+    await gesture(real, start)
+    return
+  }
+  // Left in flight: the next commands land inside H7, H8 or H9.
+  act(() => {
+    void start().catch(() => undefined)
+  })
+}
+
+/**
+ * E5 on a chat created here that no server turn proved (A3-235): its first
+ * send failed, was withdrawn, or was answered and not listed yet. The delete
+ * still sends its hide; the catalog takes a key it never listed, and the chat
+ * never shows again (S2, L3).
+ */
+class DeleteLocalChat extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  constructor(
+    readonly pick: number,
+    after: Settle
+  ) {
+    super(after)
+  }
+  label() {
+    return `deleteLocal(#${this.pick})`
+  }
+  async apply(real: Real) {
+    const rows = view(real).latestChatSessions.filter(row => {
+      const key = `${row.agentRef}:${row.id}`
+      return (
+        (real.sentFirstHere.has(key) || real.local.get(key)?.origin === 'local') &&
+        !real.acceptedHere.has(key) &&
+        !real.catalogProven.has(key) &&
+        !real.deleted.has(key)
+      )
     })
+    if (rows.length === 0) return
+    const row = rows[this.pick % rows.length]!
+    real.deletedUnacknowledged.add(`${row.agentRef}:${row.id}`)
+    witness('deleteLocal')
+    await deleteRow(real, row, this.after)
+  }
+}
+
+/**
+ * A3-235 with the catalog behind: a chat answered at once (the server has it,
+ * nothing stored says so) is deleted here while the hide POST fails, and only
+ * then the catalog lists it. Its tombstone keeps it out of every list (S2)
+ * until the retried hide lands (L3).
+ */
+class ListAfterLocalDelete extends Step {
+  selects = true
+  wakes = true
+  forces = true
+  label() {
+    return 'listAfterLocalDelete'
+  }
+  async apply(real: Real) {
+    const before = new Set(real.answeredHere)
+    await new SendFirst('answered', 'rest').apply(real)
+    await drain(real)
+    const key = [...real.answeredHere].find(k => !before.has(k))
+    if (!key) return
+    const [agent, chatId] = key.split(':') as [string, string]
+    real.deletedUnacknowledged.add(key)
+    real.hideFault = 'server'
+    await deleteRow(real, { agentRef: agent, id: chatId }, 'rest')
+    await drain(real)
+    if (!real.deleted.has(key)) return
+    // The catalog never lists a key the user hid (control-api LIST_SQL).
+    if (Object.values(real.servers).some(server => server.hiddenKeys().includes(key))) return
+    real.clock.offset += 1_000
+    real.servers[currentServerTeam(real)].addRows([
+      dbRow(agent, chatId, now(), { messageCount: 2 }),
+    ])
+    real.listedHere.add(key)
+    witness('deleted chat listed by the catalog')
+    await new SettledHead('rest').apply(real)
   }
 }
 
@@ -3134,6 +3230,14 @@ async function finalHead(real: Real) {
       witness('catalog-proven chats judged with the mark lost')
     }
   }
+  const hiddenNow = new Set(Object.values(real.servers).flatMap(server => server.hiddenKeys()))
+  for (const key of real.deletedUnacknowledged) {
+    if (!real.deleted.has(key)) continue
+    witness('deleted unacknowledged chats judged')
+    if (hiddenNow.has(key) && !real.answeredHere.has(key)) {
+      witness('hides of chats the server never saw')
+    }
+  }
   witness(
     'L-F1 past grace',
     [...real.local.entries()].filter(
@@ -3636,6 +3740,9 @@ async function setup(
     hideCapFull: false,
     hideCapMet: false,
     hideLimitedKeys: new Set(),
+    deletedUnacknowledged: new Set(),
+    sentFirstHere: new Set(),
+    hideSendsOf: new Map(),
     indexUnscheduled: false,
     outboxPending: new Map(),
     outboxEndsTask: new Map(),
@@ -3885,6 +3992,14 @@ async function setup(
     scope: ChatAuthorityScope,
     items: unknown[]
   ) {
+    for (const item of items) {
+      const { agent, chatId } = item as { agent: string; chatId: string }
+      const key = `${agent}:${chatId}`
+      if (!real.deletedUnacknowledged.has(key)) continue
+      const sends = (real.hideSendsOf.get(key) ?? 0) + 1
+      real.hideSendsOf.set(key, sends)
+      if (sends === 2) witness('unacknowledged hide sent again')
+    }
     const fault = real.hideFault
     real.hideFault = null
     const server = real.servers[real.serverTeam]
@@ -4236,6 +4351,69 @@ describe('session lists — reference model (F4d2)', () => {
       expect(witnessed.get('catalog-proven chats judged with the mark lost') ?? 0).toBeGreaterThan(
         0
       )
+    }
+  }, 600_000)
+
+  // A3-235: a chat the server never took, deleted here. Its hide still goes
+  // out (also again after a failed POST) and the catalog takes the unknown key;
+  // the chat never shows again, across restarts and team switches (S2, L3).
+  it('hides and keeps out a chat deleted here before the server took it', async () => {
+    witnessed.clear()
+    await runModel({
+      seed: SEED + 2,
+      numRuns: Math.max(20, Math.round(RUNS / 2)),
+      path: process.env.LIST_MODEL_DELETED_PATH,
+      commands: [
+        ...[1, 2].map(() => fc.constant(new SelectAgent(A, 'rest'))),
+        // Weighted: a delete needs a first send before it.
+        ...[1, 2, 3, 4].map(() =>
+          fc
+            .tuple(
+              fc.constantFrom<'accepted' | 'failed' | 'rejected' | 'answered'>(
+                'failed',
+                'failed',
+                'rejected',
+                'answered',
+                'accepted'
+              ),
+              settleArb
+            )
+            .map(([outcome, after]) => new SendFirst(outcome, after))
+        ),
+        ...[1, 2].map(() =>
+          fc.tuple(pickArb, settleArb).map(([pick, after]) => new RemoteListLocal(pick, after))
+        ),
+        ...[1, 2, 3].map(() =>
+          fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteLocalChat(pick, after))
+        ),
+        fc.tuple(pickArb, settleArb).map(([pick, after]) => new DeleteChat(pick, after)),
+        fc.constant(new ListAfterLocalDelete('rest')),
+        fc.tuple(pickArb, settleArb).map(([pick, after]) => new HideElsewhere(pick, after)),
+        ...[1, 2].map(() =>
+          fc
+            .tuple(
+              fc.constantFrom<'rateLimit' | 'server' | 'badRequest'>(
+                'server',
+                'server',
+                'rateLimit',
+                'badRequest'
+              ),
+              settleArb
+            )
+            .map(([kind, after]) => new FailNextHide(kind, after))
+        ),
+        fc.constant(new SettledHead('rest')),
+        settleArb.map(after => new AdvanceClock(CATALOG_LAG_GRACE_MS + 1_000, after)),
+        settleArb.map(after => new Focus(after)),
+        fc.constant(new Restart('rest')),
+        settleArb.map(after => new TeamSwitch(after)),
+      ],
+    })
+    if (!process.env.LIST_MODEL_DELETED_PATH) {
+      expect(witnessed.get('deleted unacknowledged chats judged') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('hides of chats the server never saw') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('unacknowledged hide sent again') ?? 0).toBeGreaterThan(0)
+      expect(witnessed.get('deleted chat listed by the catalog') ?? 0).toBeGreaterThan(0)
     }
   }, 600_000)
 
