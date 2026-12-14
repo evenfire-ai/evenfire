@@ -19,6 +19,7 @@ on:
       - 'packages/desktop-app-links/**'
       - 'packages/gfs-interaction-policy/**'
       - '.github/workflows/desktop-scheduler-stall.yml'
+      - 'scripts/ci/use-ubuntu-apt-sources.sh'
   workflow_dispatch:
 
 # The same rule as ci-public.yml: a newer push to the same pull request
@@ -53,6 +54,9 @@ jobs:
       # fixtures resolve mcp-host's and control-api's packages.
       - name: Install producer-backed test dependencies
         run: bash scripts/ci/install-test-producer-dependencies.sh desktop-app
+
+      - name: Use Ubuntu package sources for Desktop and Chromium
+        run: bash scripts/ci/use-ubuntu-apt-sources.sh
 
       - name: Install Desktop native build prerequisite
         if: runner.os == 'Linux'
