@@ -258,7 +258,8 @@ function capFollowUps(followUps: RawPiece[]): RawPiece[] {
   return kept
 }
 
-function codePointCut(text: string, index: number): number {
+/** `index`, or one less where a cut at `index` would split a surrogate pair. */
+export function codePointCut(text: string, index: number): number {
   if (index <= 0) return Math.min(1, text.length)
   if (index >= text.length) return text.length
   const previous = text.charCodeAt(index - 1)

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { statusTextForSteps } from '../src/channels/slackStatusText'
 import {
   describeToolError,
   formatFinalMessage,
@@ -189,5 +190,72 @@ describe('formatFinalMessage', () => {
   it('slack: returns the response alone and whole', () => {
     expect(formatFinalMessage('slack', [step()], 'Here is your data.')).toBe('Here is your data.')
     expect(formatFinalMessage('slack', [step()], 'A'.repeat(5000))).toBe('A'.repeat(5000))
+  })
+})
+
+describe('statusTextForSteps', () => {
+  const running = (overrides: Partial<ProgressStep> = {}) =>
+    step({
+      state: 'running',
+      displayName: 'GitHub',
+      intentSummary: 'Looking for the open issues',
+      ...overrides,
+    })
+
+  it('shows the sentence of the model in a private conversation only', () => {
+    expect(statusTextForSteps([running()], 'private')).toBe('Looking for the open issues')
+    expect(statusTextForSteps([running()], 'shared')).toBe('Using GitHub')
+  })
+
+  it.each(['', ' \n '])('names the tool in a private conversation for the sentence %j', blank => {
+    expect(statusTextForSteps([running({ intentSummary: blank })], 'private')).toBe('Using GitHub')
+  })
+
+  it('puts a sentence and a tool name with line breaks on one line', () => {
+    const steps = [
+      running({ intentSummary: 'First line\nsecond\r\n\r\nthird', displayName: 'Git\nHub' }),
+    ]
+    expect(statusTextForSteps(steps, 'private')).toBe('First line second third')
+    expect(statusTextForSteps(steps, 'shared')).toBe('Using Git Hub')
+  })
+
+  it('cuts both texts to 50 characters and keeps one of exactly 50 whole', () => {
+    const long = [running({ intentSummary: 'a'.repeat(51), displayName: 'b'.repeat(45) })]
+    expect(statusTextForSteps(long, 'private')).toBe('a'.repeat(50))
+    expect(statusTextForSteps(long, 'shared')).toBe(`Using ${'b'.repeat(44)}`)
+    const exact = [running({ intentSummary: 'a'.repeat(50) })]
+    expect(statusTextForSteps(exact, 'private')).toBe('a'.repeat(50))
+  })
+
+  it('does not cut a surrogate pair in two', () => {
+    const across = [running({ intentSummary: `${'a'.repeat(49)}😀 tail` })]
+    expect(statusTextForSteps(across, 'private')).toBe('a'.repeat(49))
+    const before = [running({ intentSummary: `${'a'.repeat(48)}😀 tail` })]
+    expect(statusTextForSteps(before, 'private')).toBe(`${'a'.repeat(48)}😀`)
+  })
+
+  it('takes the newest running step, and gives no text when none runs', () => {
+    const steps = [
+      running({ toolCallId: 'a', displayName: 'First' }),
+      running({ toolCallId: 'b', displayName: 'Second' }),
+      running({ toolCallId: 'c', displayName: 'Third', state: 'completed' }),
+    ]
+    expect(statusTextForSteps(steps, 'shared')).toBe('Using Second')
+    expect(statusTextForSteps(steps.slice(2), 'shared')).toBeNull()
+    expect(statusTextForSteps([], 'private')).toBeNull()
+  })
+
+  it.each(['private', 'shared'] as const)('never reads the tool input preview (%s)', mode => {
+    let reads = 0
+    // The Host sends the preview beside the fields the reader keeps.
+    const withPreview = Object.defineProperty(running({ intentSummary: '' }), 'inputPreview', {
+      enumerable: true,
+      get: () => {
+        reads += 1
+        return 'password=fixture'
+      },
+    })
+    expect(statusTextForSteps([withPreview], mode)).toBe('Using GitHub')
+    expect(reads).toBe(0)
   })
 })
