@@ -246,20 +246,37 @@ describe('useModesCard — "These settings were just changed elsewhere"', () => 
     expect(result.current.state.changedElsewhere).toBe(false)
   })
 
-  it("a clean card's own text that changes no entry is not a change elsewhere", () => {
+  it("a reload with the same values moves stored and base and keeps the admin's list text", () => {
     const tab = tabWith('foo', 4, block)
     const { result, rerender } = renderCard(propsOf(view(tab)))
     act(() => result.current.edit())
-    // A trailing blank line: the entries equal the stored list, so the card is clean.
+    // The admin pressed Enter: a trailing blank line. The entries equal the
+    // stored list, so the card is clean.
     act(() => result.current.setListedText('slack', 'U1\n'))
     expect(result.current.isDirty).toBe(false)
 
-    const same = load(tab, at(4, host('foo', block)))
+    const same = load(tab, at(5, host('foo', block)))
     rerender(propsOf(same))
 
     expect(result.current.state.stored).toBe(same.host)
-    expect(result.current.state.draft.channels.slack.listedText).toBe('U1')
+    expect(result.current.state.base).toEqual({ block, blockExists: true, generation: 5 })
+    expect(result.current.state.draft.channels.slack.listedText).toBe('U1\n')
     expect(result.current.state.changedElsewhere).toBe(false)
+    expect(result.current.isDirty).toBe(false)
+  })
+
+  it("a reload with other values still replaces a clean card's list text", () => {
+    const tab = tabWith('foo', 4, block)
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    act(() => result.current.edit())
+    act(() => result.current.setListedText('slack', 'U1\n'))
+    expect(result.current.isDirty).toBe(false)
+
+    rerender(propsOf(load(tab, at(5, host('foo', other)))))
+
+    expect(result.current.state.base).toEqual({ block: other, blockExists: true, generation: 5 })
+    expect(result.current.state.draft.channels.slack.listedText).toBe('U2')
+    expect(result.current.state.changedElsewhere).toBe(true)
   })
 
   it('Cancel and Edit end it, and a card in the read view never says it', () => {

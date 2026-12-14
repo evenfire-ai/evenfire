@@ -11,8 +11,9 @@
  *   block its source did not have.
  * - `draft` is the edit.
  *
- * A clean card takes new data as stored, base and draft; a dirty one updates
- * `stored` only, so a load never moves its base, its generation included.
+ * A clean card takes new data as stored, base and draft, and keeps its live
+ * draft when the new data seeds the same one; a dirty one updates `stored`
+ * only, so a load never moves its base, its generation included.
  * After Edit the base moves only through this instance's own writes: a switch
  * outcome, a block-creating write, a raise-guard stop, and a per-tool save
  * answered by its PUT. In one render the new data is taken first, then the
@@ -198,12 +199,13 @@ function sameDraft(a: CardDraft, b: CardDraft): boolean {
 
 /**
  * New data. Another agent's data, or none, ends the edit session: a draft
- * never moves from one agent to another. A clean card takes it as stored,
- * base and draft, and says so when it is open and the new data seeds another
- * draft than its base did (a clean draft can differ from that seed only in
- * text that changes no entry), unless the data comes with a write of this
- * instance (`ownWrite`): that change is not from elsewhere (spec section 6.9).
- * A dirty card updates `stored` only.
+ * never moves from one agent to another. A clean card takes it as stored and
+ * base. When the new data seeds the same draft as the old base did, the card
+ * keeps its live draft: a clean draft can differ from that seed only in text
+ * that changes no entry, such as the line the admin just started. Otherwise
+ * it takes the new draft, and says so when it is open, unless the data comes
+ * with a write of this instance (`ownWrite`): that change is not from
+ * elsewhere (spec section 6.9). A dirty card updates `stored` only.
  */
 function takeData(
   held: Held,
@@ -218,9 +220,14 @@ function takeData(
   }
   if (isDirtyState(card)) return { ...held, source, card: { ...card, stored } }
   const next = settledOn(stored, source, card.editing, card.editSession)
-  const changedElsewhere =
-    card.changedElsewhere ||
-    (card.editing && !ownWrite && !sameDraft(draftOf(card.base), next.draft))
+  if (sameDraft(draftOf(card.base), next.draft)) {
+    return {
+      ...held,
+      source,
+      card: { ...next, draft: card.draft, changedElsewhere: card.changedElsewhere },
+    }
+  }
+  const changedElsewhere = card.changedElsewhere || (card.editing && !ownWrite)
   return { ...held, source, card: { ...next, changedElsewhere } }
 }
 
