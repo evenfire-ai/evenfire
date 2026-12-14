@@ -78,10 +78,9 @@ content inline and `file_read`:
   `clerum__gfs_write_from_workspace` ask.
 - A `false` on an upload tool runs it with no card only when neither of the
   tools it follows is `true`.
-- A denial does not carry over. Denying a `clerum__gfs_write` or
-  `clerum__gfs_create_file` card makes only that tool ask again. Its upload
-  tool asks only for its own reasons: an override above, a guardrail, or a
-  denial of the upload tool itself.
+- Denying a `clerum__gfs_write` or `clerum__gfs_create_file` card does not
+  make its upload tool ask. The upload tool asks only for its own reasons: an
+  override above, a guardrail, or a denial of the upload tool itself.
 - In a scheduled (cron) task, these overrides and denials do not stop an
   upload: it runs with no card, and only a guardrail can block it.
 - Guardrail rules on the inline tool's exact name do not cover the upload tool,

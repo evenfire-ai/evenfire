@@ -109,7 +109,9 @@ too.
 
 **Check rules that deny only the exact inline name.** With
 `deny clerum__gfs_write` and `allow clerum__gfs_*`, the inline tool is blocked
-but the upload tool is not denied. What happens to the upload depends on your
+but that `deny` does not reach the upload tool. Unless something stricter
+applies to the upload, such as an `ask` on `file_read` under `secrets` or a
+`preToolUse` hook that denies the upload tool, the result depends on your
 `file_read` rules:
 
 - If no rule matches `file_read` on that path, the upload gets `ask`
