@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { pool, withTransaction } from '../src/db.js'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
+import { ResourceService } from '../src/services/resourceService.js'
 import { createChallengeCodeHash } from '../src/services/workflowApprovalMediumIdentityService.js'
 import {
   confirmTelegramProviderEventChallenge,
@@ -31,6 +32,25 @@ const mockedWithTransaction = vi.mocked(withTransaction)
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
 const mockedListTeams = vi.mocked(listTeams)
+
+type ClerumPlural = Parameters<ResourceService['getResource']>[0]
+
+// The channel read goes through the real ResourceService, so each failure is
+// the error that service raises for that Kubernetes answer (see the Slack twin
+// in services.workflowApprovalMediumSlackVerificationService.test.ts).
+function gatewayOverCustomApi(getNamespacedCustomObject: () => Promise<unknown>) {
+  const customApi = {
+    getNamespacedCustomObject: vi.fn(getNamespacedCustomObject),
+    listNamespacedCustomObject: vi.fn(),
+  }
+  const resources = new ResourceService(customApi as never, 'control-plane', {
+    communicationchannels: 'channels',
+  })
+  const getResource = vi.fn((plural: ClerumPlural, name: string, namespace?: string) =>
+    resources.getResource(plural, name, namespace)
+  )
+  return { gateway: { getResource } as never, getResource, customApi }
+}
 
 function telegramProviderTarget(hostRef = 'agent-a') {
   return {
@@ -207,6 +227,56 @@ describe('Telegram workflow approval medium verification', () => {
 
     mockedGetUserAgents.mockResolvedValueOnce({ userId: 'user-1', agentNames: [] })
     await expect(userCanAccessTelegramCommunicationChannel(input)).resolves.toBe(false)
+  })
+
+  it('only a missing channel means not linked', async () => {
+    const accessInput = (gateway: never, channelNamespace = 'channels') => ({
+      gateway,
+      userId: 'user-1',
+      hostRef: 'agent-a',
+      channelName: 'agent-a-telegram',
+      channelNamespace,
+    })
+    mockedGetUserAgents.mockClear()
+
+    const missing = gatewayOverCustomApi(async () => {
+      throw Object.assign(new Error('HTTP-Code: 404 Message: not found'), { code: 404 })
+    })
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(missing.gateway))
+    ).resolves.toBe(false)
+    expect(missing.getResource).toHaveBeenCalledTimes(1)
+    expect(missing.customApi.getNamespacedCustomObject).toHaveBeenCalledTimes(1)
+
+    const serverError = Object.assign(new Error('HTTP-Code: 503 Message: service unavailable'), {
+      code: 503,
+    })
+    const unavailable = gatewayOverCustomApi(async () => {
+      throw serverError
+    })
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(unavailable.gateway))
+    ).rejects.toBe(serverError)
+    expect(unavailable.getResource).toHaveBeenCalledTimes(1)
+
+    const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+    const timedOut = gatewayOverCustomApi(async () => {
+      throw timeout
+    })
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(timedOut.gateway))
+    ).rejects.toBe(timeout)
+    expect(timedOut.getResource).toHaveBeenCalledTimes(1)
+
+    const outsideNamespace = gatewayOverCustomApi(async () => ({}))
+    await expect(
+      userCanAccessTelegramCommunicationChannel(accessInput(outsideNamespace.gateway, 'other-ns'))
+    ).rejects.toThrow('Namespace not allowed: other-ns')
+    expect(outsideNamespace.getResource).toHaveBeenCalledTimes(1)
+    expect(outsideNamespace.customApi.getNamespacedCustomObject).not.toHaveBeenCalled()
+
+    // No case reached the access lookup: each one ended at the channel read.
+    expect(mockedGetUserAgents).not.toHaveBeenCalled()
   })
 
   it('creates a target-scoped challenge with a provider-event pending marker', async () => {

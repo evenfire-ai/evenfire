@@ -95,7 +95,11 @@ first bullet says where the limits sit among the other checks.
   `WEBHOOK_PROXY_READER_MAX_CONCURRENT_PER_ADDRESS` requests to the provider
   routes in progress per pod. The next one gets 429 `rate_limited` with
   `Retry-After: 1` and logs `concurrency_limited: path=reader` once until that
-  address has none left in progress. Recipe webhooks are not counted.
+  address has none left in progress. Recipe webhooks are not counted. The reader
+  answers a Slack message or click only after it hands it to `channel-reader`,
+  which can take up to 2.5 seconds, and the request counts until then. When many
+  Slack channels deliver from one address, size the limit for that wait: Slack
+  sends a refused event again, but not a refused click.
 - **Namespace pin** — `:recipeNs` must equal `WEBHOOK_PROXY_SANDBOX_NAMESPACE`
   or the request gets a generic 404 `webhook_not_found`.
 - **Segment revalidation** — `:webhookId` is checked against `WEBHOOK_ID_RE`

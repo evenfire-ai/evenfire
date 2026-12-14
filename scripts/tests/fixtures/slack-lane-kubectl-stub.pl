@@ -21,15 +21,17 @@
 #                          when `state.json` sets `windowLateAfterSeconds`
 #                          (written by the test)
 #   SLACK_LANE_STUB_TABLE  the probe table
-#   SLACK_LANE_STUB_MODE   A: `rollout status deployment/fake-slack-provider`
-#                          fails, so cleanup runs with every run flag true
-#                          before the settle wait. B: setup completes and the
+#   SLACK_LANE_STUB_MODE   A: the `create -f -` of the channels, setup's last
+#                          call, creates them and then exits 1, so cleanup runs
+#                          with every run flag true before the settle wait.
+#                          B: setup completes and the
 #                          replay fails, so cleanup runs after the settle wait.
 #                          C: setup completes as in B, the replay prints
 #                          `replay.json` and sets `replayed` in `state.json`.
 #                          channel-reader's pod log is read whole, with no
 #                          time filter: every read prints the
-#                          hand-off server's listening line, and a read after
+#                          hand-off server's listening line and one connect line
+#                          per app in `slackConnected`, and a read after
 #                          the replay (a window read) also prints
 #                          `channel-reader.log` and records its start time in
 #                          `state.json` (`windowReadAt`). When `state.json`
@@ -40,6 +42,16 @@
 #                          missing file ends the call with exit 98. A and B
 #                          never open them.
 #   SLACK_LANE_STUB_IMAGE  the image `get pods -A` reports as running
+#
+# `state.json` fields about channel-reader's redirect to the fake provider:
+#   nodeOptions               NODE_OPTIONS of clerum-channel-reader-config
+#                             (empty: the key is absent)
+#   slackConnected            the Slack user names channel-reader logs as
+#                             connected
+#   createdKinds              (written here) the kinds of each `create -f -`
+#   nodeOptionsAtChannelCreate, nodeOptionsAtChannelDelete
+#                             (written here) nodeOptions when a channel was last
+#                             created or deleted
 #
 # `actions` has one line per action: `<action> <occurrence> <command substring>`.
 # The occurrence counts the calls whose command line (after `--context <name>`)
@@ -75,11 +87,12 @@ if (@argv >= 2 && $argv[0] eq '--context') {
 my $line = join ' ', @argv;
 my $logged = join ' ', @ARGV;
 
-# The probe measured four verb classes. Reads (`get`, `logs`, `exec`) take the
+# The probe measured five verb classes. Reads (`get`, `logs`, `exec`) take the
 # `get` rows and writes (`create`, `apply`) the `set-env` rows.
 sub verb_class {
   return 'rollout-status' if $line =~ /(?:^| )rollout status /;
   return 'delete' if $line =~ /(?:^| )delete /;
+  return 'patch' if $line =~ /(?:^| )patch /;
   return 'set-env' if $line =~ /(?:^| )(?:set env|create|apply) /;
   return 'get' if $line =~ /(?:^| )(?:get|logs|exec) /;
   fatal("no verb class for '$line'");
@@ -257,9 +270,18 @@ my $status = 0;
 my $out = '';
 my $err = '';
 my $root_env = 'WORKFLOW_APPROVAL_SLACK_API_ROOT';
+my $reader_config = 'clerum-channel-reader-config';
 
 if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_env/) {
   $out = $state->{env};
+} elsif ($line eq "-n channels get configmap $reader_config -o jsonpath={.data.NODE_OPTIONS}") {
+  $out = $state->{nodeOptions};
+} elsif ($line =~ /^-n channels patch configmap $reader_config --type=merge -p (\{.+\})$/) {
+  # A merge patch: null removes the key.
+  my $data = JSON::PP->new->decode($1)->{data};
+  fatal("unexpected patch '$line'") unless join(',', sort keys %$data) eq 'NODE_OPTIONS';
+  $state->{nodeOptions} = $data->{NODE_OPTIONS} // '';
+  $out = "configmap/$reader_config patched\n";
 } elsif ($line =~ /^-n channels get (communicationchannel|secret|configmap) (\S+)$/) {
   my ($kind, $name) = ($1, $2);
   if (!$state->{objects}{"$kind/$name"}) {
@@ -277,8 +299,7 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   }
 } elsif ($line =~ m{^-n channels rollout status deployment/(channel-reader-chatllm|fake-slack-provider) --timeout=\d+s$}) {
   my $name = $1;
-  if (($name eq 'channel-reader-chatllm' && $state->{channelReaderNotReady})
-    || ($name eq 'fake-slack-provider' && $mode eq 'A')) {
+  if ($name eq 'channel-reader-chatllm' && $state->{channelReaderNotReady}) {
     $status = 1;
     $err = "error: timed out waiting for the condition\n";
   } else {
@@ -294,6 +315,8 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   # kubectl creates each item it can and reports each one that already exists
   # (its create builder continues on error), then exits 1.
   my $list = JSON::PP->new->decode($stdin);
+  my %kinds = map { lc $_->{kind} => 1 } @{ $list->{items} };
+  push @{ $state->{createdKinds} //= [] }, join(',', sort keys %kinds);
   for my $item (@{ $list->{items} }) {
     my $kind = lc $item->{kind};
     my $name = $item->{metadata}{name};
@@ -303,6 +326,13 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
         resource_of($kind), $name;
     } else {
       $state->{objects}{"$kind/$name"} = JSON::PP::true;
+    }
+  }
+  if ($kinds{communicationchannel}) {
+    $state->{nodeOptionsAtChannelCreate} = $state->{nodeOptions};
+    if ($mode eq 'A') {
+      $status = 1;
+      $err .= "error: the stub's create of the channels fails in mode A\n";
     }
   }
   # HCC derives channel-reader's credentials revision from the Secrets the
@@ -335,7 +365,10 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
 } elsif ($line =~ m{^-n channels get pod channel-reader-pod -o jsonpath=\S*credentials-revision\}$}) {
   $out = $state->{revision};
 } elsif ($line eq '-n channels logs channel-reader-pod') {
-  $out = "Channel-reader handoff server listening\n";
+  # The lines channel-reader prints (channel-reader/src/main.ts and
+  # channel-reader/src/channels/slack.ts).
+  $out = "[Main] Channel-reader handoff server listening on 8099\n";
+  $out .= "[Slack] Connected as \@$_\n" for @{ $state->{slackConnected} };
   if ($mode eq 'C' && $state->{replayed}) {
     my $now = time;
     push @{ $state->{windowReadAt} //= [] }, $now;
@@ -365,7 +398,9 @@ if ($line =~ /^-n control-plane get deployment control-api -o jsonpath=\S*$root_
   # The reader pods' log: empty.
 } elsif ($line =~ /^-n channels delete (communicationchannel) (\S+) --ignore-not-found --timeout=20s$/
   || $line =~ /^-n channels delete (secret|configmap) (\S+) --ignore-not-found$/) {
-  delete $state->{objects}{"$1/$2"};
+  my ($kind, $name) = ($1, $2);
+  $state->{nodeOptionsAtChannelDelete} = $state->{nodeOptions} if $kind eq 'communicationchannel';
+  delete $state->{objects}{"$kind/$name"};
   # HCC derives channel-reader's credentials revision from the Secrets the
   # Host's channels reference: once no lane channel is left, it is the pre-run
   # value again.

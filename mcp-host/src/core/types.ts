@@ -357,6 +357,21 @@ export type RespondResult =
       provider_continuation?: ProviderContinuation
       usage?: TokenUsage
     }
+  | {
+      /**
+       * The provider stopped at its output limit while emitting tool calls, so
+       * at least the last call's arguments may be partial. The loop decides
+       * whether to ask the model to recover or to end the turn.
+       */
+      type: 'truncated_tool_calls'
+      calls: ToolCall[]
+      content?: string
+      reasoning_content?: string | null
+      usage?: TokenUsage
+      usage_reported?: boolean
+      /** Model that produced the response, for diagnostics. */
+      model?: string
+    }
   | { type: 'need_approval'; approval: PendingApproval }
   | { type: 'error'; error: Error }
 

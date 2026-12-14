@@ -40,6 +40,8 @@ export default defineConfig({
       // Keeps every AppService that a test builds from opening a real GFS watch.
       path.resolve(__dirname, 'testSupport/gfsWatch/inertWatchTransport.ts'),
       path.resolve(__dirname, 'testSupport/testingLibraryAsyncTimeout.ts'),
+      // Renderer tests write through a real ChatStore; this drops its disk flush.
+      path.resolve(__dirname, 'testSupport/rendererStoreDurability.ts'),
     ],
     // Owns the temporary root of the renderer chat fixture's real ChatStore
     // directories and removes it once every test file has finished.

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { telegramWorkflowApprovalCallbackData } from '../src/telegramCallbackData'
+import { channelAdapterKey, channelCredentials } from '../src/testSupport/channelAdapterBinding'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
 import {
   ChannelReader,
@@ -113,13 +114,16 @@ describe('CommunicationChannel approval delivery path', () => {
       fail: vi.fn(async () => undefined),
     }
 
+    const channel = makeChannel()
     const reader = new ChannelReader({
       rpcClient,
       notificationDeliveryClient,
-      adapters: new Map([['telegram', adapter]]),
-      channels: [makeChannel()],
+      adapters: new Map([[channelAdapterKey('telegram', channel), adapter]]),
+      channels: [channel],
       sleep: async () => undefined,
     })
+    // Bind the channel to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
 
@@ -225,13 +229,21 @@ describe('CommunicationChannel approval delivery path', () => {
       fail: vi.fn(async () => undefined),
     }
 
+    const channel = makeChannel()
     const reader = new ChannelReader({
       rpcClient,
       notificationDeliveryClient,
-      adapters: new Map([['telegram', adapter]]),
-      channels: [makeChannel()],
+      // The channel's deliveries go through the adapter bound to it; the
+      // command message names no CommunicationChannel, so its medium key
+      // serves its reply.
+      adapters: new Map([
+        [channelAdapterKey('telegram', channel), adapter],
+        ['telegram', adapter],
+      ]),
+      channels: [channel],
       sleep: async () => undefined,
     })
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
