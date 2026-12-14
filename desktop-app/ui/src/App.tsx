@@ -2443,6 +2443,13 @@ export function App() {
     activeEditorEntry.value.reader.presentation().kind === 'visible'
   )
   const editorPresentationHostRef = React.useRef<HTMLDivElement | null>(null)
+  const [editorPresentationHost, setEditorPresentationHost] = React.useState<HTMLDivElement | null>(
+    null
+  )
+  const setEditorPresentationHostRef = React.useCallback((host: HTMLDivElement | null) => {
+    editorPresentationHostRef.current = host
+    setEditorPresentationHost(host)
+  }, [])
   const isEditorTabCurrent = React.useCallback(
     (entry: EditorEntry<DocumentEditorEntry>, binding: { isCurrent(): boolean }) => {
       const live = editorLiveStateRef.current.vm
@@ -2569,6 +2576,17 @@ export function App() {
     isEditorTabCurrent,
     startEditorSave,
     subscribeEditorSignals,
+  ])
+  React.useLayoutEffect(() => {
+    if (!editorPresentationHost || !activeEditorEntry || !activeEditorBinding) return
+    const current = () => isEditorTabCurrent(activeEditorEntry, activeEditorBinding)
+    editorPresentationMount.rehost(editorPresentationHost, current)
+  }, [
+    activeEditorBinding,
+    activeEditorEntry,
+    editorPresentationHost,
+    editorPresentationMount,
+    isEditorTabCurrent,
   ])
 
   const editorCloseDialog = (() => {
@@ -5640,7 +5658,7 @@ export function App() {
                                           activeEditorBinding &&
                                           activeEditorVisible && (
                                             <div
-                                              ref={editorPresentationHostRef}
+                                              ref={setEditorPresentationHostRef}
                                               className="editor-presentation-host"
                                             />
                                           )}

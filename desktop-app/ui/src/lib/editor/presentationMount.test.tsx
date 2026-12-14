@@ -151,6 +151,46 @@ it('rejects a stale mount token and keeps a replacement mount attached', async (
   }
 })
 
+it('rehosts the same editor DOM and preserves its active selection when the route host returns', async () => {
+  const { owner, preview } = await makePreview()
+  const mount = new EditorPresentationMount()
+  const firstHost = document.createElement('div')
+  const returnedHost = document.createElement('div')
+  const staleHost = document.createElement('div')
+  document.body.append(firstHost, staleHost)
+  const current = () => preview.project().kind !== 'concealed'
+  try {
+    act(() => {
+      expect(
+        mount.present(firstHost, <textarea defaultValue="draft text" />, current, owner.subscribe)
+      ).toBe(true)
+    })
+    const textarea = firstHost.querySelector('textarea')!
+    textarea.focus()
+    textarea.setSelectionRange(2, 7)
+    firstHost.remove()
+    document.body.append(returnedHost)
+    act(() => expect(mount.rehost(returnedHost, current)).toBe(true))
+    expect(returnedHost.querySelector('textarea')).toBe(textarea)
+    expect(textarea.value).toBe('draft text')
+    expect(textarea.selectionStart).toBe(2)
+    expect(textarea.selectionEnd).toBe(7)
+    expect(mount.currentToken()).not.toBeNull()
+    expect(mount.rehost(staleHost, () => false)).toBe(false)
+    expect(returnedHost.querySelector('textarea')).toBe(textarea)
+    expect(mount.currentToken()).not.toBeNull()
+    await act(async () => {
+      await Promise.resolve()
+    })
+  } finally {
+    cleanup()
+    firstHost.remove()
+    staleHost.remove()
+    returnedHost.remove()
+    owner.destroy()
+  }
+})
+
 it('rejects an obsolete authority receipt at mount and queued React render', async () => {
   const { owner, preview } = await makePreview()
   const mount = new EditorPresentationMount()

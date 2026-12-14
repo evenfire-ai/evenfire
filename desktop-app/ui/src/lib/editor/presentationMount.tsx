@@ -73,6 +73,30 @@ export class EditorPresentationMount {
     }
   }
 
+  rehost(host: HTMLElement, isCurrent: () => boolean): boolean {
+    const mount = this.current
+    if (!mount || !host.isConnected) return false
+    try {
+      if (!isCurrent()) return false
+      host.append(mount.container)
+      if (
+        this.current !== mount ||
+        !host.isConnected ||
+        !isCurrent() ||
+        !mount.container.isConnected
+      )
+        return false
+      return true
+    } catch (error) {
+      try {
+        this.conceal(mount.token)
+      } catch (cleanupError) {
+        throw new AggregateError([error, cleanupError], 'editor presentation rehost failed')
+      }
+      throw error
+    }
+  }
+
   conceal(token: symbol): boolean {
     const mount = this.current
     if (!mount || mount.token !== token) return false
