@@ -375,7 +375,10 @@ describe("the upload follows file_read's approval override and guardrail rules",
     expect(decide(['clerum__gfs_write'])).toMatchObject({ kind: 'card', scope: 'as_produced' })
   })
 
-  it('a file_read deny rule over the path denies the upload', async () => {
+  it.each([
+    [GFS_CREATE_FILE_FROM_WORKSPACE_TOOL, params],
+    [GFS_WRITE_FROM_WORKSPACE_TOOL, replaceParams],
+  ])('a file_read deny rule over the path denies %s', async (toolName, toolParams) => {
     const { registry } = registryFor({ sourceMessage: channelMessage('u1') })
     const rules: GuardrailRule[] = [
       { id: 'allow-native', action: 'allow', match: { tool: { provenance: 'native', name: '*' } } },
@@ -422,8 +425,8 @@ describe("the upload follows file_read's approval override and guardrail rules",
     } as unknown as LoopConfig
     const call = (file: string, id: string) => ({
       id,
-      name: GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
-      arguments: { ...params, path: file },
+      name: toolName,
+      arguments: { ...toolParams, path: file },
     })
     expect(await admitToolCall(call('secrets/key.txt', 'c1'), loopConfig, 0)).toMatchObject({
       kind: 'result',
