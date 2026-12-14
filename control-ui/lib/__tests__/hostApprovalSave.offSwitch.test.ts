@@ -1324,6 +1324,79 @@ describe('Set to Manual now (spec §6.3)', () => {
       })
     })
 
+    describe('U38e and U38t: after a pruned 2xx, the check cannot tell', () => {
+      it('U38e: the check read is answered with a 5xx: the empty-settings failure with its error, and no removal', async () => {
+        const fake = strictlessFake(undefined)
+        const check = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        void check.arrived.then(() =>
+          check.respondWith(CONTROL_API_500.status, CONTROL_API_500.body)
+        )
+        const outcome = await drive(setManualNow('foo'))
+        const error = await readMessage(fake, CONTROL_API_500)
+
+        expect(hostLog(fake).slice(0, 3), 'the pruned PUT, then the check read').toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 500],
+        ])
+        expect(writes(fake), 'no removal').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(error))
+      })
+
+      it('U38e: the check read times out at 8 s: the empty-settings failure with the timeout, and no removal', async () => {
+        const fake = strictlessFake(undefined)
+        const check = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        void check.arrived.then(() => check.hang())
+        const outcome = await driveSilent(fake, setManualNow('foo'))
+
+        // The fake takes a read's answer as it arrives; this one is never delivered.
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+        ])
+        expect(reads(fake)[1].delivered, 'the check read got no answer').toBe(false)
+        expect(writes(fake), 'no removal').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(REQUEST_TIMED_OUT_MESSAGE))
+      })
+
+      it('U38t: the budget ends between the pruned 2xx and the check read: no read, the empty-settings failure with the time text', async () => {
+        const fake = strictlessFake(undefined)
+        const [read1, read2] = [1, 2].map(nth => fake.hold({ method: 'GET', path: FOO, nth }))
+        const [put1, put2] = [1, 2].map(nth => fake.hold({ method: 'PUT', path: FOO, nth }))
+        const switching = setManualNow('foo')
+        // Each request takes under its 8 s timer. The first PUT meets 409 (a
+        // status bump); the second, sent at about 19 s, is answered past 20 s.
+        await read1.arrived
+        clock.advance(7_000)
+        read1.deliverNow()
+        await put1.arrived
+        fake.bumpVersion('foo', 'status')
+        clock.advance(7_000)
+        put1.deliverNow()
+        await runOnlyTimer('backoff')
+        await read2.arrived
+        clock.advance(5_000)
+        read2.deliverNow()
+        await put2.arrived
+        clock.advance(2_000)
+        put2.deliverNow()
+        const outcome = await switching
+
+        expect(hostLog(fake), 'no check read').toEqual([
+          ['GET', 200],
+          ['PUT', 409],
+          ['GET', 200],
+          ['PUT', 200],
+        ])
+        expect(clock.now()).toBeGreaterThan(BUDGET_MS)
+        expect(storedApproval(fake), 'the pruned PUT left {}').toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_NO_TIME_ERROR))
+      })
+    })
+
     describe('U38g: a further change of spec, and a block that holds anything', () => {
       it('U38g: another writer changes spec after the run PUT: {} two generations above, no removal, the other change intact', async () => {
         let fake: FakeControlApi
