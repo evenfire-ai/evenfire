@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createHash } from 'node:crypto'
 import * as fs from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -62,6 +62,8 @@ interface FakeGfs {
   mutations: number
   requests: number
   maxBodyBytes?: number
+  /** Leaves requests unanswered, as a stalled gfsc does, and reports each one. */
+  stalled?: () => void
 }
 
 let gfs: FakeGfs
@@ -79,6 +81,13 @@ async function gfscFetch(input: string, init?: RequestInit): Promise<Response> {
   const raw = String(init?.body ?? '')
   gfs.requests++
   if (method !== 'GET') gfs.mutations++
+  if (gfs.stalled) {
+    gfs.stalled()
+    // fetch rejects with the signal's reason when it aborts.
+    return new Promise((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(init.signal!.reason))
+    })
+  }
   if (gfs.maxBodyBytes !== undefined && Buffer.byteLength(raw) > gfs.maxBodyBytes) {
     const answer = producer.bodyTooLarge(gfs.maxBodyBytes)
     return json(answer.status, answer.body)
@@ -159,6 +168,10 @@ beforeAll(async () => {
 
 afterAll(() => {
   fs.rmSync(host, { recursive: true, force: true })
+})
+
+afterEach(() => {
+  vi.restoreAllMocks()
 })
 
 beforeEach(() => {
@@ -285,6 +298,38 @@ describe('replacing a GFS file from the workspace', () => {
       error: 'GFS mutation failed (gfsc 412: precondition_failed)',
     })
     expect(gfs.stored.get(FILE_RID)!.toString()).toBe('old')
+  })
+})
+
+describe("an upload is bound by its caller's signal and time", () => {
+  it.each([
+    [
+      GFS_CREATE_FILE_FROM_WORKSPACE_TOOL,
+      'createFileFromBytes',
+      { parentResourceId: FOLDER_RID, name: 'out.md' },
+    ],
+    [GFS_WRITE_FROM_WORKSPACE_TOOL, 'replaceFromBytes', { resourceId: FILE_RID, ifMatch: 4 }],
+  ] as const)('%s ends when the turn is cancelled', async (toolName, method, target) => {
+    fs.writeFileSync(join(root, 'slow.md'), '# slow\n')
+    const T = 1_900_000_000_000
+    vi.spyOn(Date, 'now').mockReturnValue(T)
+    const sent = vi.spyOn(client, method)
+    const requested = new Promise<void>(resolve => {
+      gfs.stalled = resolve
+    })
+    const controller = new AbortController()
+    const pending = uploadTools()
+      .get(toolName)!
+      .execute({ drive: DRIVE, path: 'slow.md', ...target }, '', {
+        signal: controller.signal,
+        timeoutMs: 5000,
+      })
+    await requested
+    expect(sent.mock.calls[0]![1]).toEqual({ signal: controller.signal, deadlineMs: T + 5000 })
+    expect(sent.mock.calls[0]![1]!.signal).toBe(controller.signal)
+    controller.abort()
+    expect(await pending).toMatchObject({ success: false })
+    expect(gfs.requests).toBe(1)
   })
 })
 
