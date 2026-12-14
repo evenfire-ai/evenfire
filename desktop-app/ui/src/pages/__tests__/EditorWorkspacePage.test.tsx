@@ -7,6 +7,7 @@ import { EditorDocumentOwner } from '@lib/editor/documentOwner'
 import type { DocumentEditorEntry } from '@lib/editor/documentOwner'
 import { EditorPresentationMount } from '@lib/editor/presentationMount'
 import type { EditorEntry } from '@lib/editor/registry.types'
+import type { EditorReadResult } from '../../../../src/gfs/editorOutcome.js'
 import { cleanupNativeCommitTestHarness } from '../../../../testSupport/appService.nativeCommitTestHarness.js'
 import { createEditorProducerComposition } from '../../../../testSupport/editorProducerComposition.js'
 import { EditorWorkspacePage } from '../EditorWorkspacePage'
@@ -1826,6 +1827,172 @@ it('conceals the displayed decision and rejects both captured choices after acce
     fixture.dispose()
   }
 })
+
+it.each([
+  ['invalid UTF-8', { kind: 'failure', reason: 'invalid_utf8' }, 'invalid_utf8', 'not valid UTF-8'],
+  [
+    'mixed newline bytes',
+    { kind: 'failure', reason: 'unsupported_newlines' },
+    'unsupported_newlines',
+    'newline bytes',
+  ],
+  [
+    'oversized source',
+    { kind: 'failure', reason: 'content_too_large' },
+    'content_too_large',
+    'size limit',
+  ],
+  [
+    'codec change',
+    {
+      kind: 'content',
+      text: 'remote\nsource',
+      version: 2,
+      bytes: new TextEncoder().encode('remote\nsource'),
+      codec: { bom: true, newline: 'lf' },
+      resource: { drive: 'main', resourceId: 'resource', name: 'note.md' },
+    },
+    'incompatible_source',
+    'type or encoding changed',
+  ],
+  [
+    'extension change',
+    {
+      kind: 'content',
+      text: 'remote source',
+      version: 2,
+      bytes: new TextEncoder().encode('remote source'),
+      codec: { bom: false, newline: 'lf' },
+      resource: { drive: 'main', resourceId: 'resource', name: 'note.txt' },
+    },
+    'incompatible_source',
+    'type or encoding changed',
+  ],
+] as const)(
+  'keeps accepted text selectable and allows only authorized Discard after %s',
+  async (_label, next, reason, message) => {
+    const owner = new EditorDocumentOwner()
+    owner.publish(
+      {
+        authenticated: true,
+        me: { id: 'member' },
+        sessionGeneration: 1,
+        sandboxUiSessionEpoch: 1,
+        editorService: {
+          environmentKey: 'dev',
+          restRouteBase: 'https://service.example.test',
+          configuredRpcOrigin: null,
+        },
+      } as never,
+      owner.capture()
+    )
+    const workspace = owner.getWorkspace()!
+    const baseline = {
+      kind: 'content' as const,
+      text: 'base\nline',
+      version: 1,
+      bytes: new TextEncoder().encode('base\nline'),
+      codec: { bom: false, newline: 'lf' as const },
+      resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
+    }
+    const read = vi
+      .fn<(...args: never[]) => Promise<EditorReadResult>>()
+      .mockResolvedValueOnce(baseline)
+      .mockResolvedValueOnce(next as EditorReadResult)
+    const admitted = owner.admitReadEntry(
+      workspace.workspace.identity.workspaceIncarnation,
+      workspace.registry.begin()!,
+      { drive: 'main', resourceId: 'resource' },
+      () => true,
+      {
+        read,
+        isCurrent: () => true,
+        canRead: () => true,
+        canExpose: () => true,
+        accepts: () => true,
+        onSessionExpired: () => {},
+      }
+    )
+    if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+    const entry = admitted.entry as EditorEntry<DocumentEditorEntry>
+    const reader = entry.value.reader
+    const save = vi.fn()
+    let removeGuard: (() => void) | undefined
+    try {
+      await act(async () => {
+        reader.start()
+        await Promise.resolve()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+      render(
+        <EditorWorkspacePage
+          entry={entry}
+          name="note.md"
+          isCurrent={() => true}
+          subscribe={owner.subscribe}
+          snapshot={owner.getSnapshot}
+          hasCloseDecisionHold={owner.hasCloseDecisionHold}
+          eligibilityRevision={() => 0}
+          save={save}
+          retry={() => reader.startReload()}
+          resolveConflict={vi.fn()}
+        />
+      )
+      const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+      fireEvent.change(editor, { target: { value: 'accepted draft' } })
+      expect(editor.value).toBe('accepted draft')
+      fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+      await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
+      const restriction = reader.sourceRestrictionState()!
+      expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
+      expect(editor.value).toBe('accepted draft')
+      expect(editor.readOnly).toBe(true)
+      expect(editor.disabled).toBe(false)
+      editor.setSelectionRange(0, editor.value.length)
+      expect(editor.selectionEnd).toBe(editor.value.length)
+      expect(
+        screen.getAllByRole('status').some(status => status.textContent?.includes(message))
+      ).toBe(true)
+      expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+        true
+      )
+      expect(
+        reader.attachInput(
+          () => true,
+          () => 0
+        )
+      ).toBeNull()
+      const send = vi.fn()
+      expect(
+        reader.startSave({
+          canSave: () => true,
+          eligibilityRevision: () => 0,
+          canAttribute: () => true,
+          attributionRevision: () => 0,
+          budgetMs: 5000,
+          send,
+        })
+      ).toBe('unavailable')
+      expect(send).not.toHaveBeenCalled()
+      reader.detach()
+      expect(reader.discardVisibleDraft()).toBe(false)
+      expect(reader.hasUnresolvedText()).toBe(true)
+      reader.attach()
+      expect(reader.discardVisibleDraft()).toBe(true)
+      expect(reader.hasUnresolvedText()).toBe(false)
+      removeGuard = installEditorCloseGuard(window, owner)
+      const afterDiscard = new Event('beforeunload', { cancelable: true })
+      window.dispatchEvent(afterDiscard)
+      expect(afterDiscard.defaultPrevented).toBe(false)
+      expect(restriction).toBe(reason)
+    } finally {
+      removeGuard?.()
+      cleanup()
+      owner.destroy()
+    }
+  }
+)
 
 it('keeps a clean conflict decision in the document close guard until it is dismissed', async () => {
   const owner = new EditorDocumentOwner()
