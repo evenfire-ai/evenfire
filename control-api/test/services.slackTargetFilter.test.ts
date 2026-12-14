@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiException } from '@kubernetes/client-node'
 import { getTeamAgents, getUserAgents, listTeams } from '../src/services/directory/index.js'
 import { secretKeyNames } from '../src/services/secretKeyNames.js'
 import { listSlackApprovalTargets } from '../src/services/workflowApprovalMediumSlackVerificationService.js'
@@ -13,6 +14,27 @@ vi.mock('../src/services/directory/index.js', () => ({
 vi.mock('../src/services/secretKeyNames.js', () => ({
   secretKeyNames: vi.fn(),
 }))
+
+const slackLog = vi.hoisted(() => ({
+  debug: vi.fn(),
+  info: vi.fn(),
+  warn: vi.fn(),
+  error: vi.fn(),
+}))
+
+vi.mock('../src/observability/logger.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/observability/logger.js')>()
+  const rootLogger = new Proxy(actual.rootLogger, {
+    get(target, prop, receiver) {
+      if (prop !== 'child') return Reflect.get(target, prop, receiver)
+      return (bindings: Record<string, unknown>, options?: object) =>
+        bindings?.service === 'workflow_approval_medium_slack'
+          ? slackLog
+          : target.child(bindings, options)
+    },
+  })
+  return { ...actual, rootLogger }
+})
 
 const mockedGetUserAgents = vi.mocked(getUserAgents)
 const mockedGetTeamAgents = vi.mocked(getTeamAgents)
@@ -193,18 +215,51 @@ describe('listSlackApprovalTargets Secret filtering', () => {
     // Failing open is right here, but silence is not: RBAC drift is a real
     // condition on these clusters, and without this line a target disappears
     // from the picker with nothing anywhere to say why.
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    slackLog.warn.mockClear()
     const gateway = new MockGateway('channels')
     await seedSlackChannel(gateway, { name: 'agent-a-unreadable' })
 
     const targets = await listSlackApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
 
     expect(targets.items).toEqual([])
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn.mock.calls[0][0]).toBe(
-      '[WorkflowApprovalMedium] Slack target hidden: cannot read Secret ' +
-        '"channels/agent-a-unreadable-credentials": secrets "agent-a-unreadable-credentials" unreadable'
+    expect(slackLog.warn).toHaveBeenCalledTimes(1)
+    expect(slackLog.warn).toHaveBeenCalledWith(
+      {
+        event: 'slack_target_secret_unreadable',
+        secret: 'channels/agent-a-unreadable-credentials',
+        err: 'secrets "agent-a-unreadable-credentials" unreadable',
+      },
+      'Slack target hidden: cannot read its Secret'
     )
-    warn.mockRestore()
+  })
+
+  it('keeps the apiserver response headers and body out of that warning', async () => {
+    // What gateway.getSecret throws in production: the message of a
+    // @kubernetes/client-node ApiException embeds the Status body and every
+    // response header, and secretKeyNames rethrows it unchanged.
+    const statusMessage = 'secrets "agent-a-unreadable-credentials" is forbidden'
+    const error = new ApiException(
+      403,
+      'Forbidden',
+      JSON.stringify({ kind: 'Status', message: statusMessage, details: { uid: 'body-detail' } }),
+      { 'audit-id': 'header-detail' }
+    )
+    expect(error.message).toContain('header-detail')
+    expect(error.message).toContain('body-detail')
+    mockedSecretKeyNames.mockRejectedValue(error)
+    const gateway = new MockGateway('channels')
+    await seedSlackChannel(gateway, { name: 'agent-a-unreadable' })
+
+    await listSlackApprovalTargets({ gateway: gateway as never, userId: 'user-1' })
+
+    expect(slackLog.warn).toHaveBeenCalledTimes(1)
+    expect(slackLog.warn).toHaveBeenCalledWith(
+      {
+        event: 'slack_target_secret_unreadable',
+        secret: 'channels/agent-a-unreadable-credentials',
+        err: statusMessage,
+      },
+      'Slack target hidden: cannot read its Secret'
+    )
   })
 })

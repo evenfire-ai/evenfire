@@ -32,6 +32,24 @@ function message(content: string): Message {
   }
 }
 
+/**
+ * A bound-adapter lookup that returns `adapter` only for `medium` on `channel`,
+ * the way the reader returns only the adapter initializeAdapters bound to a
+ * CommunicationChannel.
+ */
+function boundAdapterFor(
+  medium: 'telegram' | 'slack',
+  channel: CommunicationChannelCRD,
+  adapter: ChannelAdapter
+) {
+  return (requestedMedium: string, channelRef: { namespace: string; name: string }) =>
+    requestedMedium === medium &&
+    channelRef.namespace === channel.namespace &&
+    channelRef.name === channel.name
+      ? adapter
+      : undefined
+}
+
 function adapter(channelType: 'telegram' | 'slack'): ChannelAdapter {
   return {
     channelType,
@@ -82,7 +100,7 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient,
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getBoundAdapterForChannel: boundAdapterFor('telegram', telegramChannel(), telegram),
       getChannels: () => [telegramChannel()],
       sendReply,
     })
@@ -161,20 +179,19 @@ describe('workflow.run.completed notification delivery', () => {
       acknowledge: vi.fn(async () => undefined),
       fail: vi.fn(async () => undefined),
     }
+    const slackChannel: CommunicationChannelCRD = {
+      name: 'slack',
+      namespace: 'channels',
+      spec: {
+        hostRef: 'chatllm',
+        slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U123'] }],
+      },
+    }
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['slack', slack]]),
-      getChannels: () => [
-        {
-          name: 'slack',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'chatllm',
-            slack: [{ channelId: 'C123', workspaceId: 'T123', userIds: ['U123'] }],
-          },
-        },
-      ],
+      getBoundAdapterForChannel: boundAdapterFor('slack', slackChannel, slack),
+      getChannels: () => [slackChannel],
       sendReply: vi.fn(),
     })
 
@@ -230,7 +247,7 @@ describe('workflow.run.completed notification delivery', () => {
     const coordinator = new WorkflowApprovalCoordinator({
       rpcClient: { sendWorkflowApprovalDecision: vi.fn() },
       notificationDeliveryClient,
-      getAdapters: () => new Map([['telegram', telegram]]),
+      getBoundAdapterForChannel: boundAdapterFor('telegram', telegramChannel(), telegram),
       getChannels: () => [telegramChannel()],
       sendReply: vi.fn(),
     })

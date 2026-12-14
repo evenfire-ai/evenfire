@@ -1,9 +1,12 @@
 'use strict'
 // Fake Slack provider for the minikube Slack bot identity lane (MINIKUBE ONLY).
 //
-// `node server.cjs` (or `node server.cjs serve`) answers Slack Web API
-// `auth.test` for the two fake apps, so control-api can resolve each app's bot
-// identity when WORKFLOW_APPROVAL_SLACK_API_ROOT points here.
+// `node server.cjs` (or `node server.cjs serve`) answers the Slack Web API calls
+// of the two fake apps. `auth.test` lets control-api resolve each app's bot
+// identity (WORKFLOW_APPROVAL_SLACK_API_ROOT points here) and lets
+// channel-reader connect its Slack adapters (slack-api-redirect.mjs sends their
+// calls here). `chat.postMessage` and `chat.update` accept channel-reader's
+// status messages and replies. Any other method is an unknown_method answer.
 //
 // `node server.cjs replay <runEpochSeconds>` is run inside the pod with
 // `kubectl exec`. It POSTs every envelope of envelopes.json, in order, to the
@@ -251,12 +254,43 @@ async function replay(fixture, appsConfig, runEpoch, post = postSigned) {
     scenarios: fixture.scenarios.map(scenario => ({
       name: scenario.name,
       expectProviderEvents: scenario.expectProviderEvents,
+      expectAcceptDuplicates: scenario.expectAcceptDuplicates,
     })),
     deliveries,
   }
 }
 
+// The `channel` and `ts` arguments of a Web API call, from a form or a JSON body.
+function messageTarget(headers, rawBody) {
+  const type = String(headers['content-type'] || '').toLowerCase()
+  const text = rawBody.toString('utf8')
+  const fields = type.startsWith('application/json')
+    ? JSON.parse(text)
+    : Object.fromEntries(new URLSearchParams(text))
+  return { channel: fields.channel, ts: fields.ts }
+}
+
+// chat.postMessage and chat.update, as Slack answers an app it knows; any other
+// caller gets invalid_auth. channel-reader needs both to work: when its status
+// message fails, it sends the message to the Host a second time and waits for
+// the model's answer (channel-reader/src/main.ts, the progress_flow_failed
+// branch). The messages of one channel and user are handled in order, so that
+// wait would hold back the `Provider Event:` lines the lane counts.
+function chatAnswer(fixture, appsConfig, method, headers, rawBody, nextTs) {
+  const { app, body } = authTestAnswer(fixture, appsConfig, tokenFromRequest(headers, rawBody))
+  if (!app) return { app, body }
+  const { channel = fixture.workspace.channelId, ts } = messageTarget(headers, rawBody)
+  return { app, body: { ok: true, channel, ts: method === 'chat.update' ? ts : nextTs() } }
+}
+
+const CHAT_METHODS = new Set(['chat.postMessage', 'chat.update'])
+
 function serve(fixture, appsConfig, port) {
+  let messages = 0
+  const nextTs = () => {
+    messages += 1
+    return `${Math.floor(Date.now() / 1000)}.${String(messages).padStart(6, '0')}`
+  }
   const server = http.createServer((req, res) => {
     const chunks = []
     req.on('data', chunk => chunks.push(chunk))
@@ -276,8 +310,21 @@ function serve(fixture, appsConfig, port) {
         const answer = authTestAnswer(fixture, appsConfig, token)
         console.log(JSON.stringify({ event: 'auth.test', app: answer.app, ok: answer.body.ok }))
         body = answer.body
+      } else if (path.startsWith('/api/') && CHAT_METHODS.has(path.slice('/api/'.length))) {
+        const event = path.slice('/api/'.length)
+        let answer = { app: null, body: { ok: false, error: 'invalid_auth' } }
+        try {
+          answer = chatAnswer(fixture, appsConfig, event, req.headers, Buffer.concat(chunks), nextTs)
+        } catch (err) {
+          console.log(JSON.stringify({ event, error: err.name }))
+        }
+        console.log(JSON.stringify({ event, app: answer.app, ok: answer.body.ok }))
+        body = answer.body
       } else {
-        status = 404
+        // Slack answers an unknown method with HTTP 200 and ok:false. The SDK in
+        // channel-reader retries any other status, which would hold back the
+        // messages behind it.
+        status = path.startsWith('/api/') ? 200 : 404
         body = { ok: false, error: 'unknown_method' }
         console.log(JSON.stringify({ event: 'unknown_method', method: req.method, path }))
       }

@@ -122,12 +122,9 @@ export interface CommunicationChannelCRD {
 /** Optional flags for polling / draining messages from an adapter. */
 export interface FetchMessagesOptions {
   replyOnlyWhenMentioned?: boolean
-  providerWorkspaceId?: string
   telegramChatType?: TelegramProviderChatType
   allowUnlistedSender?: boolean
   providerTarget?: ProviderTargetIdentity
-  scanSlackConversations?: boolean
-  slackVerificationOnly?: boolean
 }
 
 export interface ProviderTargetIdentity {
@@ -459,6 +456,14 @@ export interface ChannelAdapter {
     descriptor: ProviderAttachmentDescriptorV1,
     options?: DownloadAttachmentOptions
   ): Promise<ChannelAttachmentDownloadResult>
+
+  /**
+   * Whether the adapter can send: a synchronous read of its own connection
+   * state, with no network call. Read by the Slack and Teams message
+   * hand-offs before they enqueue; an adapter without it counts as unable to
+   * deliver there.
+   */
+  canDeliver?(): boolean
 }
 
 export interface AdapterCredentials {
