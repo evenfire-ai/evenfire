@@ -1,0 +1,64 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+
+// Spec 140 r4 R18: the packaging wiring itself. Forge calls
+// `hooks.packageAfterPrune(forgeConfig, buildPath, electronVersion, platform,
+// arch)` on the staged app before writing the asar; if the hook is removed or
+// renamed, mermaid (~180 MB) ships silently, so this loads the real config.
+const require = createRequire(import.meta.url)
+type ForgeConfig = {
+  hooks: Record<string, unknown> & {
+    packageAfterPrune?: (
+      forgeConfig: unknown,
+      buildPath: string,
+      electronVersion: string,
+      platform: string,
+      arch: string
+    ) => Promise<void>
+  }
+}
+const forgeConfig = require('../forge.config.js') as ForgeConfig
+
+function stage(buildPath: string, names: string[]) {
+  fs.writeFileSync(
+    path.join(buildPath, 'package.json'),
+    '{"name":"evenfire","main":"dist/main.js"}'
+  )
+  for (const name of names) {
+    const dir = path.join(buildPath, 'node_modules', name)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version: '0.0.0' }))
+  }
+}
+
+describe('forge.config.js packageAfterPrune (spec 140 R18)', () => {
+  const temporary: string[] = []
+  afterEach(() => {
+    vi.restoreAllMocks()
+    for (const dir of temporary.splice(0)) fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('drops mermaid and its exclusive dependencies from the staged app and keeps react', async () => {
+    const buildPath = fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-forge-stage-'))
+    temporary.push(buildPath)
+    stage(buildPath, ['mermaid', 'dompurify', 'react'])
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+
+    expect(typeof forgeConfig.hooks.packageAfterPrune).toBe('function')
+    await forgeConfig.hooks.packageAfterPrune!(
+      forgeConfig,
+      buildPath,
+      '44.11.4',
+      process.platform,
+      process.arch
+    )
+
+    expect(fs.readdirSync(path.join(buildPath, 'node_modules'))).toEqual(['react'])
+    expect(log).toHaveBeenCalledWith(
+      expect.stringMatching(/^Dropped 2 renderer-bundled packages \(mermaid /)
+    )
+  })
+})
