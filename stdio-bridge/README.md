@@ -64,7 +64,7 @@ stdio-bridge is not deployed as a standalone service. It runs as a **sidecar con
 
 - HCC adds stdio-bridge as a container in the pod spec
 - An `emptyDir` volume is shared between the MCP server init container and stdio-bridge
-- MCP Proxy routes HTTP requests to `stdio-bridge:3000` transparently
+- Hosts connect to the server's Service, `http://<name>.mcp-server.svc.cluster.local:3000/mcp`. When a Host has MCP Proxy enabled (`MCP_PROXY_ENABLED`, off by default), the proxy forwards its requests to the same address
 
 ## Testing
 

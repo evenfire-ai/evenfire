@@ -1023,10 +1023,14 @@ order:
 
 If both change at once, HCC reports a stdio server to Hosts before it has
 replaced that server's Pod, so for a time Hosts connect to the bridge of the
-previous release. Do not set the previous stdio-bridge image again while the new
-HCC image runs. With the two steps above, a rollback of HCC to the revision of
-step 1 keeps the new bridge; when both changed in one step, it also brings back
-the previous bridge.
+previous release. That bridge does not support several Hosts using one server at
+the same time. After such a one-step change, run the Pod check of step 1 and do
+not let Hosts use the stdio servers until all their Pods run the new image.
+
+Do not set the previous stdio-bridge image again while the new HCC image runs.
+With the two steps above, a rollback of HCC to the revision of step 1 keeps the
+new bridge; when both changed in one step, it also brings back the previous
+bridge.
 
 The new bridge acknowledges `notifications/cancelled` and does not forward it to
 the server process, and it refuses a JSON-RPC batch with HTTP 400 and error
