@@ -1,12 +1,11 @@
 import { describe, expect, it, vi } from 'vitest'
+import { channelAdapterKey, channelCredentials } from '../src/testSupport/channelAdapterBinding'
 import type { ChannelAdapter } from '../src/types'
 import {
   ChannelReader,
-  adapterKeyFor,
   makeChannel,
   makeMessage,
   makeRpcClient,
-  readerWithCredentials,
 } from './communicationChannelApprovalHarness'
 
 function telegramAdapter(replies: string[]): ChannelAdapter {
@@ -103,16 +102,23 @@ describe('CommunicationChannel approval resolution path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = readerWithCredentials(
-      {
-        rpcClient,
-        notificationDeliveryClient,
-        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), telegramAdapter(replies)]]),
-        channels: [makeChannel()],
-      },
-      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
-    )
-    await reader.initializeAdapters()
+    // The approval deliveries are fetched only through the adapter bound to
+    // the channel, so the channel is bound the way production binds it. The
+    // command carries no channel reference, so its reply is looked up under
+    // the medium key, where the same stub stays injected.
+    const channel = makeChannel()
+    const adapter = telegramAdapter(replies)
+    const reader = new ChannelReader({
+      rpcClient,
+      notificationDeliveryClient,
+      adapters: new Map([
+        ['telegram', adapter],
+        [channelAdapterKey('telegram', channel), adapter],
+      ]),
+      channels: [channel],
+      sleep: async () => undefined,
+    })
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
@@ -231,20 +237,27 @@ describe('CommunicationChannel approval resolution path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    // The poll targets are built by initializeAdapters; without it the poll
-    // fetches nothing and the ambiguity branch is never reached.
-    const reader = readerWithCredentials(
-      {
-        rpcClient,
-        notificationDeliveryClient,
-        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), telegramAdapter(replies)]]),
-        channels: [makeChannel()],
-      },
-      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
-    )
-    await reader.initializeAdapters()
+    // Bound like the sibling test above: without the channel binding the
+    // deliveries are never fetched and the command takes the empty-cache path.
+    const channel = makeChannel()
+    const adapter = telegramAdapter(replies)
+    const reader = new ChannelReader({
+      rpcClient,
+      notificationDeliveryClient,
+      adapters: new Map([
+        ['telegram', adapter],
+        [channelAdapterKey('telegram', channel), adapter],
+      ]),
+      channels: [channel],
+      sleep: async () => undefined,
+    })
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
+    // Both prompts were delivered, so the local cache holds two approvals for
+    // the recipe and the command reaches the ambiguous-cache branch.
+    expect(notificationDeliveryClient.fetchDeliveries).toHaveBeenCalled()
+    expect(notificationDeliveryClient.acknowledge).toHaveBeenCalledTimes(2)
     await reader.handleMessages([makeMessage('/approve due-diligence')])
 
     // Both deliveries were sent and acked, and no send failure diverted a

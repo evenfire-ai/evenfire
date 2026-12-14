@@ -20,7 +20,17 @@ import {
 } from '../main'
 import { createProgressStream } from '../progressClient'
 import { RPCClient } from '../rpcClient'
-import type { ChannelAdapter, Message, ProviderAttachmentDescriptorV1 } from '../types'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
+import type {
+  ChannelAdapter,
+  CommunicationChannelCRD,
+  Message,
+  ProviderAttachmentDescriptorV1,
+} from '../types'
 
 const streamControl = vi.hoisted(() => ({
   calls: [] as Array<{
@@ -92,6 +102,20 @@ const PROVIDER_TARGET = {
   communicationChannelName: 'slack-cc',
 }
 
+/** The CommunicationChannel PROVIDER_TARGET names, with a Slack workspace. */
+const SLACK_CC: CommunicationChannelCRD = {
+  name: PROVIDER_TARGET.communicationChannelName,
+  namespace: PROVIDER_TARGET.communicationChannelNamespace,
+  spec: { hostRef: PROVIDER_TARGET.hostRef, slackSettings: { workspaceId: 'T1' } },
+}
+/** The per-channel adapter key initializeAdapters binds SLACK_CC to. */
+const SLACK_CC_ADAPTER_KEY = `slack:${SLACK_CC.namespace}/${SLACK_CC.name}`
+const SLACK_CC_CREDENTIALS = { slackBotToken: 'fixture-slack-bot-token' }
+/** Resolved credentials for SLACK_CC, as prepareCredentials returns them. */
+function slackCcResolved() {
+  return new Map([[SLACK_CC.name, SLACK_CC_CREDENTIALS]])
+}
+
 function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient']>> = {}) {
   return {
     healthCheck: vi.fn(async () => true),
@@ -106,8 +130,8 @@ function makeRpc(overrides: Partial<NonNullable<ChannelReaderOptions['rpcClient'
       status: 'completed' as const,
       response: 'ok',
     })),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -135,6 +159,7 @@ function makeStubAdapter(
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'status-msg-1'),
     editMessage: vi.fn(async () => undefined),
@@ -184,7 +209,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     const baseMsg = (sender: string, eventId: string): Message => ({
       channelType: 'slack',
@@ -235,7 +259,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     const msg: Message = {
       channelType: 'slack',
@@ -305,9 +328,11 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
+      adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+      channels: [SLACK_CC],
     })
-    bindChannelsToMediumAdapters(reader)
+    // Bind SLACK_CC to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(slackCcResolved())
 
     // Handoff 1 (slow PDF download) returns HTTP 200 immediately once enqueued
     const h1: SlackMessageHandoff = {
@@ -346,7 +371,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
   })
 
   it('S20 · survives_crd_restart_during_inflight_download', async () => {
-    const adapter = new SlackAdapter(null)
+    const adapter = new SlackAdapter()
     await adapter.connect({ slackBotToken: 'xoxb-initial-token' })
 
     let releaseFetch!: () => void
@@ -569,7 +594,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([slackAttachmentMessage('U1', 'F1')])
 
@@ -636,7 +660,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     // Three conversations, as three queue workers would run them.
     const runs = [
@@ -713,7 +736,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     // Download failure: per-file error, the caption is still dispatched.
     await reader.handleMessages([slackAttachmentMessage('UX', 'FX')])
@@ -763,8 +785,25 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
           providerUserId: sender,
           providerChannelId: chatId,
           providerEventId: `telegram:${chatId}:${messageId}`,
+          // The Telegram adapter stamps the polled channel's target on each message.
+          providerTarget: {
+            hostRef: telegramCc.spec.hostRef,
+            communicationChannelNamespace: telegramCc.namespace,
+            communicationChannelName: telegramCc.name,
+          },
         },
       }
+    }
+    const telegramCc: CommunicationChannelCRD = {
+      name: 'telegram-cc',
+      namespace: 'channels',
+      spec: {
+        hostRef: 'test-host',
+        telegram: [
+          { channelId: 'chat-A', chatType: 'private', userIds: ['111'] },
+          { channelId: 'chat-B', chatType: 'private', userIds: ['222'] },
+        ],
+      },
     }
     const albumDescriptor: ProviderAttachmentDescriptorV1 = {
       providerAttachmentId: 'TG-FILE-A',
@@ -800,22 +839,11 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['telegram', adapter]]),
-      channels: [
-        {
-          name: 'telegram-cc',
-          namespace: 'channels',
-          spec: {
-            hostRef: 'test-host',
-            telegram: [
-              { channelId: 'chat-A', chatType: 'private', userIds: ['111'] },
-              { channelId: 'chat-B', chatType: 'private', userIds: ['222'] },
-            ],
-          },
-        },
-      ],
+      adapters: new Map([[channelAdapterKey('telegram', telegramCc), adapter]]),
+      channels: [telegramCc],
     })
-    bindChannelsToMediumAdapters(reader)
+    // Bind telegram-cc to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(channelCredentials([telegramCc]))
 
     let unboundedTimer: ReturnType<typeof setTimeout> | undefined
     const outcome = await Promise.race([
@@ -872,7 +900,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     // Case A: > 10 attachments rejected explicitly with too_many_attachments (never silently truncated)
     const elevenDescriptors = Array.from({ length: 11 }, (_, i) => sampleDescriptor(`F${i + 1}`))
@@ -1005,7 +1032,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([msg])
     expect(adapter.sendMessage).toHaveBeenCalledWith(
@@ -1044,7 +1070,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     await reader.handleMessages([
       {
@@ -1122,7 +1147,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       notificationDeliveryClient: null,
       adapters: new Map([['slack', adapter]]),
     })
-    bindChannelsToMediumAdapters(reader)
 
     const msg: Message = {
       channelType: 'slack',
@@ -1176,7 +1200,6 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
         notificationDeliveryClient: null,
         adapters: new Map([['telegram', adapter]]),
       })
-      bindChannelsToMediumAdapters(reader)
 
       await reader.handleMessages([
         {
@@ -1358,12 +1381,15 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        adapters: new Map([['slack', adapter]]),
+        adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+        channels: [SLACK_CC],
+        credentialsResolver: { resolve: vi.fn(async () => SLACK_CC_CREDENTIALS) },
       })
-      bindChannelsToMediumAdapters(reader)
       ;(reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
         getChannels: vi.fn(() => []),
       }
+      // Bind SLACK_CC to the injected adapter, as the production adapter pass does.
+      await reader.initializeAdapters(slackCcResolved())
 
       const handoff: SlackMessageHandoff = {
         kind: 'slack.message',
@@ -1403,12 +1429,14 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       const wedgedReader = new ChannelReader({
         rpcClient: wedgedRpc,
         notificationDeliveryClient: null,
-        adapters: new Map([['slack', wedgedAdapter]]),
+        adapters: new Map([[SLACK_CC_ADAPTER_KEY, wedgedAdapter]]),
+        channels: [SLACK_CC],
+        credentialsResolver: { resolve: vi.fn(async () => SLACK_CC_CREDENTIALS) },
       })
-      bindChannelsToMediumAdapters(wedgedReader)
       ;(wedgedReader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
         getChannels: vi.fn(() => []),
       }
+      await wedgedReader.initializeAdapters(slackCcResolved())
 
       await wedgedReader.handleSlackHandoff({
         ...handoff,
@@ -1446,12 +1474,14 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       const reader = new ChannelReader({
         rpcClient: makeRpc({ authorizeProviderMessage: authorize }),
         notificationDeliveryClient: null,
-        adapters: new Map([['slack', adapter]]),
+        adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+        channels: [SLACK_CC],
+        credentialsResolver: { resolve: vi.fn(async () => SLACK_CC_CREDENTIALS) },
       })
-      bindChannelsToMediumAdapters(reader)
       ;(reader as unknown as { watcher: { getChannels: () => unknown[] } }).watcher = {
         getChannels: vi.fn(() => []),
       }
+      await reader.initializeAdapters(slackCcResolved())
       expect(
         await reader.handleSlackHandoff({
           kind: 'slack.message',
@@ -1559,9 +1589,10 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        adapters: new Map([['slack', adapter]]),
+        adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+        channels: [SLACK_CC],
       })
-      bindChannelsToMediumAdapters(reader)
+      await reader.initializeAdapters(slackCcResolved())
       const makeHandoff = (idx: number): SlackMessageHandoff => ({
         kind: 'slack.message',
         mentionedTargetBot: false,
@@ -1598,15 +1629,17 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     const slackAdapter = makeStubAdapter('slack')
     const teamsAdapter = makeStubAdapter('teams')
     const rpc = makeRpc()
+    const teamsCc = adapterTestChannel('teams', 'teams-cc')
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([
-        ['slack', slackAdapter],
-        ['teams', teamsAdapter],
+      adapters: new Map<string, ChannelAdapter>([
+        [SLACK_CC_ADAPTER_KEY, slackAdapter],
+        [channelAdapterKey('teams', teamsCc), teamsAdapter],
       ]),
+      channels: [SLACK_CC, teamsCc],
     })
-    bindChannelsToMediumAdapters(reader)
+    await reader.initializeAdapters(channelCredentials([SLACK_CC, teamsCc]))
     const server = createChannelReaderHandoffServer(reader, 'handoff-secret-token')
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
@@ -1816,17 +1849,17 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
     }
   }
 
-  function slackHarness(channels?: ChannelReaderOptions['channels']) {
+  async function slackHarness(channels: CommunicationChannelCRD[] = [SLACK_CC]) {
     const gate = gatedAuthorization()
     const adapter = makeStubAdapter('slack')
     const rpc = makeRpc({ authorizeProviderMessage: gate.authorizeProviderMessage })
     const reader = new ChannelReader({
       rpcClient: rpc,
       notificationDeliveryClient: null,
-      adapters: new Map([['slack', adapter]]),
-      ...(channels ? { channels } : {}),
+      adapters: new Map([[SLACK_CC_ADAPTER_KEY, adapter]]),
+      channels,
     })
-    bindChannelsToMediumAdapters(reader)
+    await reader.initializeAdapters(slackCcResolved())
     /** Enqueue a Slack handoff whose job is held at authorizeProviderMessage. */
     async function enqueueHeld(handoff: SlackMessageHandoff) {
       gate.hold(handoff.providerEventId)
@@ -1854,7 +1887,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A2-a · a Slack message refused by a full conversation queue gets the notice in the channel', async () => {
     await withQueueBounds(1, 256, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       const first = slackHandoff('C1')
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
       await h.gate.waitEntered(first.providerEventId)
@@ -1871,13 +1904,16 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A2-a · a Slack thread message refused by a full queue gets the notice in the thread', async () => {
     await withQueueBounds(1, 256, async () => {
-      const h = slackHarness([
+      const h = await slackHarness([
         {
           name: PROVIDER_TARGET.communicationChannelName,
           namespace: PROVIDER_TARGET.communicationChannelNamespace,
-          spec: { hostRef: 'test-host', slackSettings: { replyInThreads: true } },
+          spec: {
+            hostRef: 'test-host',
+            slackSettings: { workspaceId: 'T1', replyInThreads: true },
+          },
         },
-      ] as unknown as ChannelReaderOptions['channels'])
+      ])
       const thread = { threadTs: '1700.500', responseThreadTs: '1700.500' }
       const first = slackHandoff('C1', thread)
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
@@ -1893,7 +1929,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A2-a · a Slack button click (block_actions) refused by a full queue gets the same notice', async () => {
     await withQueueBounds(1, 256, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       const first = slackHandoff('C1')
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
       await h.gate.waitEntered(first.providerEventId)
@@ -1939,12 +1975,14 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
         const gate = gatedAuthorization()
         const adapter = makeStubAdapter('teams')
         const rpc = makeRpc({ authorizeProviderMessage: gate.authorizeProviderMessage })
+        const teamsCc = adapterTestChannel('teams', 'teams-cc')
         const reader = new ChannelReader({
           rpcClient: rpc,
           notificationDeliveryClient: null,
-          adapters: new Map([['teams', adapter]]),
+          adapters: new Map([[channelAdapterKey('teams', teamsCc), adapter]]),
+          channels: [teamsCc],
         })
-        bindChannelsToMediumAdapters(reader)
+        await reader.initializeAdapters(channelCredentials([teamsCc]))
         const first = teamsHandoff('activity-1', 'first message')
         gate.hold(first.providerEventId)
         expect(await reader.handleTeamsHandoff(first)).toEqual({ ok: true })
@@ -1963,7 +2001,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A2-c · a message accepted below both bounds gets no notice', async () => {
     await withQueueBounds(2, 256, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual({ ok: true })
       await h.reader.flushConversationQueues()
       // Witness: the job ran to mcp-host and replied.
@@ -1987,6 +2025,12 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
           providerUserId: '111',
           providerChannelId: 'chat-A',
           providerEventId: `telegram:chat-A:${messageId}`,
+          // The Telegram adapter stamps the provider target pollCycle passes it.
+          providerTarget: {
+            hostRef: 'test-host',
+            communicationChannelNamespace: 'channels',
+            communicationChannelName: 'telegram-cc',
+          },
         },
       })
       const first = telegramMessage('601')
@@ -1999,22 +2043,21 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
         ),
       })
       const rpc = makeRpc({ authorizeProviderMessage: gate.authorizeProviderMessage })
+      const telegramCc: CommunicationChannelCRD = {
+        name: 'telegram-cc',
+        namespace: 'channels',
+        spec: {
+          hostRef: 'test-host',
+          telegram: [{ channelId: 'chat-A', chatType: 'private', userIds: ['111'] }],
+        },
+      }
       const reader = new ChannelReader({
         rpcClient: rpc,
         notificationDeliveryClient: null,
-        adapters: new Map([['telegram', adapter]]),
-        channels: [
-          {
-            name: 'telegram-cc',
-            namespace: 'channels',
-            spec: {
-              hostRef: 'test-host',
-              telegram: [{ channelId: 'chat-A', chatType: 'private', userIds: ['111'] }],
-            },
-          },
-        ],
+        adapters: new Map([[channelAdapterKey('telegram', telegramCc), adapter]]),
+        channels: [telegramCc],
       })
-      bindChannelsToMediumAdapters(reader)
+      await reader.initializeAdapters(channelCredentials([telegramCc]))
 
       await reader.pollCycle()
       await gate.waitEntered('telegram:chat-A:601')
@@ -2033,7 +2076,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A4-a · one notice per conversation per episode; a new episode notifies again', async () => {
     await withQueueBounds(1, 256, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       const first = slackHandoff('C1')
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
       await h.gate.waitEntered(first.providerEventId)
@@ -2061,7 +2104,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   /** b1 setup: depth 1, total 2; A and B each hold a first job (sum 2). */
   async function totalSaturatedByAandB() {
-    const h = slackHarness()
+    const h = await slackHarness()
     const a = slackHandoff('CA')
     const b = slackHandoff('CB')
     expect(await h.enqueueHeld(a)).toEqual({ ok: true })
@@ -2135,7 +2178,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A4-b b4 · a depth-notified key refused by the total in the same per-key episode gets no notice', async () => {
     await withQueueBounds(2, 2, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       const a1 = slackHandoff('CA')
       const a2 = slackHandoff('CA')
       expect(await h.enqueueHeld(a1)).toEqual({ ok: true })
@@ -2179,7 +2222,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A4-b b6 · a key notified by the total while it had a state gets no depth notice in that episode', async () => {
     await withQueueBounds(2, 2, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       const a1 = slackHandoff('CA')
       const b = slackHandoff('CB')
       expect(await h.enqueueHeld(a1)).toEqual({ ok: true })
@@ -2207,7 +2250,7 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
 
   it('T-A4-e · the refused twin of an accepted Slack post gets the notice and the post runs once', async () => {
     await withQueueBounds(2, 256, async () => {
-      const h = slackHarness()
+      const h = await slackHarness()
       const first = slackHandoff('C1')
       expect(await h.enqueueHeld(first)).toEqual({ ok: true })
       await h.gate.waitEntered(first.providerEventId)
@@ -2230,23 +2273,45 @@ describe('ChannelReader conversation queue saturation: notice, total bound, one 
       expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
     })
   })
-})
 
-/**
- * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
- * readers in this file are built without initialize(), so this binds every CommunicationChannel
- * the tests use to its medium's adapter, the adapter the removed default fallback returned.
- */
-function bindChannelsToMediumAdapters(reader: unknown): void {
-  const internals = reader as {
-    adapters: Map<string, unknown>
-    adapterKeysByCommunicationChannel: Map<string, string>
-  }
-  const names = ['slack-cc', 'teams-cc', 'telegram-cc']
-  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
-    if (!internals.adapters.has(medium)) continue
-    for (const name of names) {
-      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
-    }
-  }
-}
+  // S14 (R13): production twins share the Key (Slack redelivers the same
+  // event id), so the accept mark answers the twin before the queue.
+  it('T-A4-e (same Key) · the twin of an accepted Slack post is answered ok with no notice and no queue slot', async () => {
+    await withQueueBounds(2, 256, async () => {
+      const h = await slackHarness()
+      const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+      const first = slackHandoff('C1')
+      expect(await h.enqueueHeld(first)).toEqual({ ok: true })
+      await h.gate.waitEntered(first.providerEventId)
+      const post = slackHandoff('C1', { content: 'post P' })
+      const twin = slackHandoff('C1', {
+        content: 'post P',
+        providerEventId: post.providerEventId,
+        providerMessageTs: post.providerMessageTs,
+      })
+      expect(await h.reader.handleSlackHandoff(post)).toEqual({ ok: true })
+      expect(await h.reader.handleSlackHandoff(twin)).toEqual({ ok: true })
+      expect(noticeCalls(h.adapter)).toHaveLength(0)
+      const queued = [...queueInternals(h.reader).conversationQueues.values()].reduce(
+        (sum, state) => sum + state.queue.length,
+        0
+      )
+      expect(queued).toBe(1)
+      // Witness: the queue was full when the twin came; a fresh Key is refused
+      // with the notice.
+      expect(await h.reader.handleSlackHandoff(slackHandoff('C1'))).toEqual(SATURATED)
+      expect(noticeCalls(h.adapter)).toHaveLength(1)
+
+      h.gate.release(first.providerEventId)
+      await h.reader.flushConversationQueues()
+      expect(h.gate.entered.filter(id => id === post.providerEventId)).toHaveLength(1)
+      expect(h.rpc.sendMessage).toHaveBeenCalledTimes(2)
+      // Witness: the accepted post ran its job once.
+      expect(
+        log.mock.calls
+          .map(call => String(call[0]))
+          .filter(line => line.includes('Provider Event:') && line.includes(post.providerEventId))
+      ).toHaveLength(1)
+    })
+  })
+})

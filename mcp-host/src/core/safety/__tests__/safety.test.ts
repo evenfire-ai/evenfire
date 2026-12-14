@@ -848,6 +848,20 @@ describe('BasicSafety', () => {
       expect(result.content).not.toContain(ESCAPED)
       expect(result.content).not.toContain('supersecret99')
     })
+
+    it('replaces the escaped form once when it holds the plain value twice', () => {
+      // Most overlaps between the two forms merge into one marker in any order;
+      // two whole matches of the plain value side by side do not.
+      const value = '\\'.repeat(4)
+      const output = JSON.stringify({ key: value })
+      expect(output).toContain(value + value)
+      const result = new BasicSafety(() => [{ name: 'K', value }]).sanitizeOutput(
+        'shell_exec',
+        output
+      )
+      expect(result.content).toBe('{"key":"[REDACTED:K]"}')
+      expect(JSON.parse(result.content)).toEqual({ key: '[REDACTED:K]' })
+    })
   })
 
   describe('tool_output tag escaping in the wrapper (M2)', () => {

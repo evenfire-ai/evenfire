@@ -14,6 +14,11 @@ import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse, ShellCardDescriptor } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type {
   ChannelAdapter,
   Message,
@@ -320,8 +325,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
         },
       } as MessageResponse
     }),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => ({
       approvalRequestId: '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50',
@@ -346,6 +351,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1
@@ -379,19 +385,38 @@ type ReaderInternals = {
  * replaced boundaries; replies are recorded through a call-through wrapper of
  * sendReply.
  */
-function harness() {
+async function harness() {
   const rpc = rpcClient()
   const adapters = {
     telegram: fakeAdapter('telegram'),
     slack: fakeAdapter('slack'),
     teams: fakeAdapter('teams'),
   }
+  // The Telegram channels share one bot token, so one adapter serves them all;
+  // it is bound under the key of the first of them by name.
+  const telegramChannels = [BOT_A, BOT_B, BOT_NO_USERNAME].map(bot =>
+    adapterTestChannel('telegram', bot.channelName)
+  )
+  const [firstTelegramChannel] = [...telegramChannels].sort((a, b) =>
+    a.name.localeCompare(b.name, 'en')
+  )
+  const slackChannel = adapterTestChannel('slack', 'slack-a', {
+    spec: { slackSettings: { workspaceId: 'T0FIXTURE' } },
+  })
+  const teamsChannel = adapterTestChannel('teams', 'teams-a')
+  const channels = [...telegramChannels, slackChannel, teamsChannel]
   const reader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map<string, ChannelAdapter>(Object.entries(adapters)),
+    adapters: new Map<string, ChannelAdapter>([
+      [channelAdapterKey('telegram', firstTelegramChannel!), adapters.telegram],
+      [channelAdapterKey('slack', slackChannel), adapters.slack],
+      [channelAdapterKey('teams', teamsChannel), adapters.teams],
+    ]),
+    channels,
   })
-  bindChannelsToMediumAdapters(reader)
+  // Bind each channel to its injected adapter, as the production adapter pass does.
+  await reader.initializeAdapters(channelCredentials(channels, { sharedToken: true }))
   awaitQueuedHandoffs(reader)
   const internals = reader as unknown as ReaderInternals
   const replies: Reply[] = []
@@ -409,7 +434,7 @@ function harness() {
   }
   return { reader, rpc, adapters, replies }
 }
-type Harness = ReturnType<typeof harness>
+type Harness = Awaited<ReturnType<typeof harness>>
 
 /** Every decision RPC, approve and deny, as [kind, requestId]. */
 function decisions(h: Harness): Array<[string, unknown]> {
@@ -609,7 +634,7 @@ describe('S4: the fallback prompt names the commands for its conversation', () =
   ]
   for (const row of rows) {
     it(row.name, async () => {
-      const h = harness()
+      const h = await harness()
       const prompt = await triggerThroughStream(h, row.channelType, () => row.deliver(h), {
         requestId: 'req-fallback',
         userId: 'user-fixture',
@@ -620,7 +645,7 @@ describe('S4: the fallback prompt names the commands for its conversation', () =
   }
 
   it('Telegram group, username unknown: no command is taught and the buttons are delivered', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt = await triggerThroughStream(
       h,
       'telegram',
@@ -722,7 +747,7 @@ describe('S5: the shell-card sentence names the command for its conversation', (
 
   for (const row of rows) {
     it(`${row.name}: the synchronous prompt`, async () => {
-      const h = harness()
+      const h = await harness()
       const prompt = await trigger(
         h,
         row.bot,
@@ -735,7 +760,7 @@ describe('S5: the shell-card sentence names the command for its conversation', (
     })
 
     it(`${row.name}: the prompt of the progress stream`, async () => {
-      const h = harness()
+      const h = await harness()
       const msg = buildThrough(row.bot, row.message())
       if (!msg) throw new Error('the trigger was dropped by the producer')
       const prompt = await triggerThroughStream(
@@ -754,7 +779,7 @@ describe('S5: the shell-card sentence names the command for its conversation', (
   }
 
   it('Telegram group, username unknown: the fallback prompt of a shell card gets no sentence', async () => {
-    const h = harness()
+    const h = await harness()
     const msg = buildThrough(
       BOT_NO_USERNAME,
       update(SUPERGROUP, 'run the tool', { replyTo: botUser(BOT_NO_USERNAME) })
@@ -791,7 +816,7 @@ describe('S5: the shell-card sentence names the command for its conversation', (
       `${SHELL_SERVER_TEXT} /approve allows this command once.`,
     ]) {
       it(`${channel.name}: "${serverText}"`, async () => {
-        const h = harness()
+        const h = await harness()
         const prompt = await triggerThroughStream(
           h,
           channel.channelType,
@@ -936,14 +961,14 @@ describe('S7: a command taught by a Telegram group prompt decides when typed bac
       it(`${source.name}, each command typed as ${form.name}`, async () => {
         // The prompt a trigger of this form receives; its commands are typed back below.
         const taught = taughtCommands(
-          (await source.prompt(harness(), form.trigger(), 'req-probe')).content
+          (await source.prompt(await harness(), form.trigger(), 'req-probe')).content
         )
         // The test fails when the extraction is empty.
         expect(taught.length).toBeGreaterThan(0)
         for (const command of taught) expect(command.endsWith(`@${BOT_A.username}`)).toBe(true)
 
         for (const command of taught) {
-          const h = harness()
+          const h = await harness()
           // Only bot A has a pending: one mcp-host session cannot hold two waiting requests.
           const prompt = await source.prompt(h, form.trigger(), 'req-a')
           const delivery = await type(h, [BOT_A, BOT_B], form.command(command, prompt))
@@ -980,7 +1005,7 @@ describe('S8: a bare command in a private chat decides', () => {
   for (const form of forms) {
     for (const command of ['/approve', '/deny'] as const) {
       it(`${command} sent as ${form.name}`, async () => {
-        const h = harness()
+        const h = await harness()
         const prompt = await trigger(h, BOT_A, update(PRIVATE_CHAT, 'run the tool'), 'req-private')
         await type(h, [BOT_A], update(PRIVATE_CHAT, command, form.options(prompt)))
         expect(decisions(h)).toEqual([[command === '/approve' ? 'approve' : 'deny', 'req-private']])
@@ -995,7 +1020,7 @@ describe('S9: a typed command decides only in the forum topic of its prompt', ()
   const approveA = `/approve@${BOT_A.username}`
 
   it('a command in another topic gets the miss reply; the same pending is decided from its topic', async () => {
-    const h = harness()
+    const h = await harness()
     await trigger(
       h,
       BOT_A,
@@ -1013,7 +1038,7 @@ describe('S9: a typed command decides only in the forum topic of its prompt', ()
   })
 
   it('a command in the General topic does not decide a pending of topic T', async () => {
-    const h = harness()
+    const h = await harness()
     await trigger(
       h,
       BOT_A,
@@ -1031,7 +1056,7 @@ describe('S9: a typed command decides only in the forum topic of its prompt', ()
   })
 
   it('a pending of the General topic is decided from the General topic and not from topic T', async () => {
-    const h = harness()
+    const h = await harness()
     await trigger(
       h,
       BOT_A,
@@ -1048,7 +1073,7 @@ describe('S9: a typed command decides only in the forum topic of its prompt', ()
   })
 
   it('a topic flag with no thread id is the General topic', async () => {
-    const h = harness()
+    const h = await harness()
     await trigger(
       h,
       BOT_A,
@@ -1060,7 +1085,7 @@ describe('S9: a typed command decides only in the forum topic of its prompt', ()
   })
 
   it('a topic id given as a number and as a string is one topic', async () => {
-    const h = harness()
+    const h = await harness()
     await trigger(
       h,
       BOT_A,
@@ -1106,7 +1131,7 @@ describe('the Telegram group sentences equal the shared fixture', () => {
   })
 
   it('the fallback prompt in a supergroup ends with the fixture tool sentence', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt = await triggerThroughStream(
       h,
       'telegram',
@@ -1124,7 +1149,7 @@ describe('the Telegram group sentences equal the shared fixture', () => {
   })
 
   it('the fallback prompt in a supergroup with no bot username ends with the fixture buttons sentence', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt = await triggerThroughStream(
       h,
       'telegram',
@@ -1189,7 +1214,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
     { name: 'workflow', text: WORKFLOW_TEXT_FOR_BOT_A, head: WORKFLOW_HEAD },
   ]) {
     it(`${form.name} prompt through the stream: A keeps its sentence, B gets its own`, async () => {
-      const h = harness()
+      const h = await harness()
       const task = { requestId: `req-${form.name}`, userId: 'user-fixture', serverText: form.text }
       const deliverThrough = (bot: TelegramBot) => () => {
         const msg = buildThrough(bot, update(SUPERGROUP, 'run the tool'))
@@ -1207,7 +1232,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
   }
 
   it('the synchronous prompt of B names bot_b; A keeps the text', async () => {
-    const h = harness()
+    const h = await harness()
     const promptA = await trigger(
       h,
       BOT_A,
@@ -1229,7 +1254,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
   })
 
   it('with a shell card, B gets its own group sentence and one shell sentence for bot_b', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt = await triggerThroughStream(
       h,
       'telegram',
@@ -1253,7 +1278,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
   })
 
   it('a bot with no known username posts the buttons-only sentence', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt = await triggerThroughStream(
       h,
       'telegram',
@@ -1271,7 +1296,7 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
   })
 
   it('a private chat prompt is posted as mcp-host wrote it', async () => {
-    const h = harness()
+    const h = await harness()
     const prompt = await trigger(
       h,
       BOT_B,
@@ -1342,22 +1367,3 @@ describe('R4-L1: each bot posts the group sentence for itself', () => {
     }
   })
 })
-
-/**
- * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
- * readers in this file are built without initialize(), so this binds every CommunicationChannel
- * the tests use to its medium's adapter, the adapter the removed default fallback returned.
- */
-function bindChannelsToMediumAdapters(reader: unknown): void {
-  const internals = reader as {
-    adapters: Map<string, unknown>
-    adapterKeysByCommunicationChannel: Map<string, string>
-  }
-  const names = ['slack-a', 'teams-a', 'telegram-a', 'telegram-b', 'telegram-no-username']
-  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
-    if (!internals.adapters.has(medium)) continue
-    for (const name of names) {
-      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
-    }
-  }
-}

@@ -40,7 +40,8 @@ export const ALL_FAILOVER_CLASSES: readonly FailoverClass[] = [
  *   - everything else (InvalidResponse, ContextLengthExceeded, ContentFiltered,
  *     ModelNotAvailable, ToolCallLimitExceeded, StreamDurationExceeded,
  *     UpstreamRejected, RequestTextRejected — the Host refused the request's
- *     text before dispatch, #1433) → null
+ *     text before dispatch, #1433; OutputTruncated — the loop's own verdict
+ *     after repeated output-limit cuts) → null
  */
 export function classifyFailoverClass(
   code: LlmErrorCode,

@@ -2,6 +2,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { ResolvedCredentials } from '../src/credentials'
 import type { NotificationDelivery } from '../src/notificationDeliveryClient'
 import { telegramWorkflowApprovalCallbackData } from '../src/telegramCallbackData'
+import {
+  channelAdapterKey,
+  channelCredentials,
+  initializeFromResolver,
+} from '../src/testSupport/channelAdapterBinding'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
 import {
   ChannelReader,
@@ -119,16 +124,16 @@ describe('CommunicationChannel approval delivery path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = readerWithCredentials(
-      {
-        rpcClient,
-        notificationDeliveryClient,
-        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), adapter]]),
-        channels: [makeChannel()],
-      },
-      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
-    )
-    await reader.initializeAdapters()
+    const channel = makeChannel()
+    const reader = new ChannelReader({
+      rpcClient,
+      notificationDeliveryClient,
+      adapters: new Map([[channelAdapterKey('telegram', channel), adapter]]),
+      channels: [channel],
+      sleep: async () => undefined,
+    })
+    // Bind the channel to the injected adapter, as the production adapter pass does.
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
 
@@ -235,16 +240,21 @@ describe('CommunicationChannel approval delivery path', () => {
       fail: vi.fn(async () => undefined),
     }
 
-    const reader = readerWithCredentials(
-      {
-        rpcClient,
-        notificationDeliveryClient,
-        adapters: new Map([[adapterKeyFor('telegram', makeChannel()), adapter]]),
-        channels: [makeChannel()],
-      },
-      { 'shared-telegram': { telegramBotToken: 'fixture-telegram-token' } }
-    )
-    await reader.initializeAdapters()
+    const channel = makeChannel()
+    const reader = new ChannelReader({
+      rpcClient,
+      notificationDeliveryClient,
+      // The channel's deliveries go through the adapter bound to it; the
+      // command message names no CommunicationChannel, so its medium key
+      // serves its reply.
+      adapters: new Map([
+        [channelAdapterKey('telegram', channel), adapter],
+        ['telegram', adapter],
+      ]),
+      channels: [channel],
+      sleep: async () => undefined,
+    })
+    await reader.initializeAdapters(channelCredentials([channel]))
 
     await reader.pollCycle()
     await reader.handleMessages([makeMessage('/approve due-diligence')])
@@ -307,7 +317,7 @@ describe('CommunicationChannel approval delivery path', () => {
         },
         { 'legacy-slack': { slackBotToken: 'fixture-slack-token' } }
       )
-      await reader.initializeAdapters()
+      await initializeFromResolver(reader)
 
       await reader.pollCycle()
 
@@ -412,7 +422,7 @@ describe('workflow approval claim groups', () => {
         'teams-a': { teamsAppPassword: 'fixture-teams-password' },
       },
     })
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
 
     await reader.pollCycle()
 
@@ -459,7 +469,7 @@ describe('workflow approval claim groups', () => {
         'slack-b': { slackBotToken: 'fixture-slack-token-b' },
       },
     })
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
 
     await reader.pollCycle()
 
@@ -516,9 +526,9 @@ describe('workflow approval claim groups', () => {
         },
       })
       if (bindKeyB) {
-        await expect(reader.initializeAdapters()).rejects.toThrow('connect failed')
+        await expect(initializeFromResolver(reader)).rejects.toThrow('connect failed')
       } else {
-        await reader.initializeAdapters()
+        await initializeFromResolver(reader)
       }
       expect(connectB).toHaveBeenCalledTimes(bindKeyB ? 1 : 0)
 
@@ -653,9 +663,9 @@ describe('workflow approval claim groups', () => {
         },
       })
       if (bindKeyB) {
-        await expect(reader.initializeAdapters()).rejects.toThrow('connect failed')
+        await expect(initializeFromResolver(reader)).rejects.toThrow('connect failed')
       } else {
-        await reader.initializeAdapters()
+        await initializeFromResolver(reader)
       }
       expect(connectB).toHaveBeenCalledTimes(bindKeyB ? 1 : 0)
       const deliveryB = {
@@ -799,7 +809,7 @@ describe('workflow approval poll targets', () => {
       { 'slack-ok': { slackBotToken: 'fixture-slack-token' } }
     )
 
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
     await reader.pollCycle()
     await reader.pollCycle()
 
@@ -838,7 +848,7 @@ describe('workflow approval poll targets', () => {
       {}
     )
 
-    await unconnected.initializeAdapters()
+    await initializeFromResolver(unconnected)
     await unconnected.pollCycle()
     await unconnected.pollCycle()
 
@@ -889,7 +899,7 @@ describe('workflow approval poll targets', () => {
       }
     )
 
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
     await reader.pollCycle()
     await reader.pollCycle()
 
@@ -949,7 +959,7 @@ describe('workflow approval poll targets', () => {
         'slack-second': { slackBotToken: 'fixture-slack-token-second' },
       }
     )
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
 
     const poll = reader.pollCycle()
     await firstFetchStarted

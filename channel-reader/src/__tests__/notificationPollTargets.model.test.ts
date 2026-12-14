@@ -5,6 +5,7 @@ import { TelegramAdapter } from '../channels/telegram'
 import type { ResolvedCredentials } from '../credentials'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import { initializeFromResolver } from '../testSupport/channelAdapterBinding'
 import type { AdapterCredentials, ChannelAdapter, CommunicationChannelCRD } from '../types'
 import type { NotificationPollTarget } from '../workflowApprovalProviderChannels'
 
@@ -33,7 +34,7 @@ vi.hoisted(() => {
  * line was written outside a build.
  *
  * A stop that overlaps a restart before the restart's adapter initialization
- * starts (its drain or its own shutdown) is excluded: that window is accepted
+ * starts (its credential reads, its drain or its own shutdown) is excluded: that window is accepted
  * as is and described at the reader's generation field.
  */
 
@@ -53,20 +54,21 @@ const POOL: Array<{ name: string; medium: 'telegram' | 'slack' }> = [
   { name: 'sl-1', medium: 'slack' },
 ]
 
-function channelCrd(entry: (typeof POOL)[number]): CommunicationChannelCRD {
+/** `revision` changes the spec without changing the channel's claim, so a restart swaps the adapters. */
+function channelCrd(entry: (typeof POOL)[number], revision: number): CommunicationChannelCRD {
   return entry.medium === 'telegram'
     ? {
         name: entry.name,
         namespace: 'channels',
         spec: {
           hostRef: 'chatllm',
-          telegram: [{ channelId: `chat-${entry.name}`, userIds: ['123456'] }],
+          telegram: [{ channelId: `chat-${entry.name}`, userIds: [`${123456 + revision}`] }],
         },
       }
     : {
         name: entry.name,
         namespace: 'channels',
-        spec: { hostRef: 'chatllm', slackSettings: { botHandle: `bot-${entry.name}` } },
+        spec: { hostRef: 'chatllm', slackSettings: { botHandle: `bot-${entry.name}-${revision}` } },
       }
 }
 
@@ -115,8 +117,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     sendMessage: vi.fn(async () => completedResponse),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => completedResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -146,6 +148,8 @@ class World {
   stopStarted = false
   rejectNextDisconnect = false
   pendingThrowAt: number | null = null
+  /** Raised by a restart whose CommunicationChannels changed. */
+  revision = 0
   claims = 0
   rejectedDisconnects = 0
   expectedSkipLines = 0
@@ -158,7 +162,7 @@ class World {
     readonly params: Params
   ) {
     this.present = POOL.filter((_, index) => params.channels[index]!.present)
-    const channels = this.present.map(channelCrd)
+    const channels = () => this.present.map(entry => channelCrd(entry, this.revision))
     const credentials: Record<string, ResolvedCredentials> = {}
     this.present.forEach(entry => {
       const index = POOL.indexOf(entry)
@@ -170,7 +174,7 @@ class World {
     })
     this.reader = new ChannelReader({
       rpcClient: rpcClient(),
-      channels,
+      channels: channels(),
       credentialsResolver: {
         resolve: async (channel: CommunicationChannelCRD) => credentials[channel.name] ?? {},
       },
@@ -181,7 +185,7 @@ class World {
       },
     })
     ;(this.reader as unknown as { watcher: unknown }).watcher = {
-      getChannels: () => channels,
+      getChannels: channels,
       stopWatch: () => undefined,
     }
     this.instrumentReader()
@@ -190,7 +194,7 @@ class World {
   private instrumentReader(): void {
     const reader = this.reader as unknown as {
       notificationPollTargets: readonly NotificationPollTarget[]
-      initializeAdapters: () => Promise<void>
+      initializeAdapters: (resolved: Map<string, ResolvedCredentials>) => Promise<void>
       shutdownAdapters: () => Promise<void>
     }
     this.targets = reader.notificationPollTargets
@@ -211,7 +215,7 @@ class World {
     })
 
     const initialize = reader.initializeAdapters.bind(reader)
-    reader.initializeAdapters = () => {
+    reader.initializeAdapters = resolved => {
       const run: Run = {
         id: this.runs.length,
         throwAt: this.pendingThrowAt,
@@ -228,7 +232,7 @@ class World {
       this.initSyncSets = 0
       let promise: Promise<void>
       try {
-        promise = initialize()
+        promise = initialize(resolved)
       } finally {
         this.inSync = null
       }
@@ -367,6 +371,7 @@ type Model = Record<string, never>
 
 class RestartCommand implements fc.AsyncCommand<Model, World> {
   constructor(
+    readonly changed: boolean,
     readonly throwAt: number | null,
     readonly rejectDisconnect: boolean
   ) {}
@@ -377,8 +382,13 @@ class RestartCommand implements fc.AsyncCommand<Model, World> {
     if (world.loopBusy || world.stopStarted) return
     world.loopBusy = true
     world.restartBeforeInit = true
-    world.pendingThrowAt = this.throwAt
-    if (this.rejectDisconnect) world.rejectNextDisconnect = true
+    // An unchanged set is swapped only after a swap that did not complete; that
+    // rebuild gets no injected failure.
+    if (this.changed) {
+      world.revision += 1
+      world.pendingThrowAt = this.throwAt
+      if (this.rejectDisconnect) world.rejectNextDisconnect = true
+    }
     world.track(
       world.reader.restart().finally(() => {
         world.loopBusy = false
@@ -387,7 +397,7 @@ class RestartCommand implements fc.AsyncCommand<Model, World> {
     )
   }
   toString(): string {
-    return `restart(throwAt=${this.throwAt}, rejectDisconnect=${this.rejectDisconnect})`
+    return `restart(changed=${this.changed}, throwAt=${this.throwAt}, rejectDisconnect=${this.rejectDisconnect})`
   }
 }
 
@@ -443,7 +453,9 @@ class StepCommand implements fc.AsyncCommand<Model, World> {
 const throwAtArb = fc.option(fc.integer({ min: 0, max: 3 }), { nil: null })
 const commandArb = fc.oneof(
   {
-    arbitrary: fc.tuple(throwAtArb, fc.boolean()).map(([t, r]) => new RestartCommand(t, r)),
+    arbitrary: fc
+      .tuple(fc.boolean(), throwAtArb, fc.boolean())
+      .map(([c, t, r]) => new RestartCommand(c, t, r)),
     weight: 2,
   },
   { arbitrary: fc.constant(new PollCommand()), weight: 3 },
@@ -498,7 +510,14 @@ describe('notification poll targets model', () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined)
     vi.spyOn(console, 'error').mockImplementation(() => undefined)
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
-    const witnesses = { runs: 0, installs: 0, claims: 0, superseded: 0, rejectedDisconnects: 0 }
+    const witnesses = {
+      runs: 0,
+      installs: 0,
+      claims: 0,
+      superseded: 0,
+      rejectedDisconnects: 0,
+      rebuilds: 0,
+    }
 
     await fc.assert(
       fc.asyncProperty(
@@ -513,7 +532,7 @@ describe('notification poll targets model', () => {
           world.loopBusy = true
           world.pendingThrowAt = params.startThrowAt
           world.track(
-            world.reader.initializeAdapters().finally(() => {
+            initializeFromResolver(world.reader).finally(() => {
               world.loopBusy = false
             })
           )
@@ -534,17 +553,19 @@ describe('notification poll targets model', () => {
           witnesses.claims += world.claims
           witnesses.superseded += world.runs.filter(run => run.ended && run.installs === 0).length
           witnesses.rejectedDisconnects += world.rejectedDisconnects
+          witnesses.rebuilds += Math.max(0, world.runs.length - 1)
         }
       ),
       { numRuns: 300 }
     )
 
-    // Witnesses: the property exercised builds, claims, superseded runs and
-    // rejected disconnects.
+    // Witnesses: the property exercised builds, claims, superseded runs,
+    // rejected disconnects and rebuilds by a restart.
     expect(witnesses.runs).toBe(300)
     expect(witnesses.installs).toBeGreaterThan(0)
     expect(witnesses.claims).toBeGreaterThan(0)
     expect(witnesses.superseded).toBeGreaterThan(0)
     expect(witnesses.rejectedDisconnects).toBeGreaterThan(0)
+    expect(witnesses.rebuilds).toBeGreaterThan(0)
   })
 })

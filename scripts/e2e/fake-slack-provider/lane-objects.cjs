@@ -1,14 +1,19 @@
 'use strict'
 // Prints, as one Kubernetes v1 List on stdout, the per-run objects of the Slack
-// bot identity lane: the fake provider's apps.json Secret, and for each fake
-// app a credentials Secret plus a Slack CommunicationChannel on the given Host
-// with replyOnlyWhenMentioned true, whose access names one Evenfire user.
-// control-api links a Slack sender by email only when the matched user may use
-// the receiving channel. Bot tokens and signing secrets are generated here for
-// each run and only ever written to this stdout, which the lane pipes into
+// bot identity lane for one phase:
+//   secrets   the fake provider's apps.json Secret and each fake app's
+//             credentials Secret;
+//   channels  each fake app's Slack CommunicationChannel on the given Host, with
+//             replyOnlyWhenMentioned true and an access that names one Evenfire
+//             user. control-api links a Slack sender by email only when the
+//             matched user may use the receiving channel. It holds no token.
+// The lane creates the Secrets first and the channels last, once the fake pod
+// answers. Bot tokens and signing secrets are generated here for each run and
+// only ever written to the stdout of `secrets`, which the lane pipes into
 // `kubectl create -f -`.
 //
-//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId>
+//   node lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId> \
+//     <secrets|channels>
 
 const crypto = require('node:crypto')
 const fs = require('node:fs')
@@ -86,16 +91,23 @@ function buildLaneObjects(
   return { apiVersion: 'v1', kind: 'List', items }
 }
 
+const PHASE_KINDS = new Map([
+  ['secrets', 'Secret'],
+  ['channels', 'CommunicationChannel'],
+])
+
 function main(argv) {
-  const [fixturePath, namespace, hostRef, readerOrigin, accessUserId] = argv
-  if (!fixturePath) {
+  const [fixturePath, namespace, hostRef, readerOrigin, accessUserId, phase] = argv
+  const kind = PHASE_KINDS.get(phase)
+  if (!fixturePath || !kind) {
     throw new Error(
-      'usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId>'
+      'usage: lane-objects.cjs <envelopes.json> <namespace> <hostRef> <readerOrigin> <accessUserId> <secrets|channels>'
     )
   }
   const fixture = JSON.parse(fs.readFileSync(fixturePath, 'utf8'))
   const list = buildLaneObjects(fixture, { namespace, hostRef, readerOrigin, accessUserId })
-  process.stdout.write(`${JSON.stringify(list)}\n`)
+  const items = list.items.filter(item => item.kind === kind)
+  process.stdout.write(`${JSON.stringify({ ...list, items })}\n`)
 }
 
 if (require.main === module) {

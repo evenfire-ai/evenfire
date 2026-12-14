@@ -15,7 +15,7 @@ import { readFileSync } from 'node:fs'
 import * as http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { resolve } from 'node:path'
-import { ChannelReader, type ChannelReaderOptions } from '../main'
+import { AUTHORIZATION_UNAVAILABLE_NOTICE, ChannelReader, type ChannelReaderOptions } from '../main'
 import { RPCClient } from '../rpcClient'
 import type { ChannelAdapter, Message } from '../types'
 
@@ -161,7 +161,7 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
     ['bot token without the email lookup scope', 403],
     ['slack lookup provider failure', 502],
   ] as const)(
-    'a %s answer sends no notice, caches nothing, and the redelivered event is authorized again',
+    'a %s answer sends only the authorization-unavailable notice, caches nothing, and the redelivered event is authorized again',
     async (caseName, recordedStatus) => {
       expect(recordedAnswer(caseName).status).toBe(recordedStatus)
       // mcp-host's authorize answer for this recorded resolve answer.
@@ -171,13 +171,17 @@ describe('unresolved-sender notice over the authorize answers of the recorded re
       await reader.handleMessages([message('evt-error')])
 
       expectOneAuthorizeRequest('evt-error')
-      expect(sendEphemeral).not.toHaveBeenCalled()
+      // Not the unresolved-sender notice: the authorization was not decided.
+      expect(sendEphemeral.mock.calls).toEqual([
+        ['C_ROUND_TRIP', 'U_ROUND_TRIP', AUTHORIZATION_UNAVAILABLE_NOTICE],
+      ])
       expect(processedProviderEvents.size).toBe(0)
 
       // Nothing cached: the same provider event reaches authorization again.
       await reader.handleMessages([message('evt-error')])
       expect(authorizeRequests).toHaveLength(2)
-      expect(sendEphemeral).not.toHaveBeenCalled()
+      // One notice per sender and conversation per minute.
+      expect(sendEphemeral).toHaveBeenCalledTimes(1)
     }
   )
 

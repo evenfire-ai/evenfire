@@ -5,6 +5,7 @@ import { SlackAdapter } from '../channels/slack'
 import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
+import { initializeFromResolver } from '../testSupport/channelAdapterBinding'
 import type {
   AdapterCredentials,
   CommunicationChannelCRD,
@@ -249,8 +250,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
     }),
     getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
     getTaskResult: vi.fn(async () => ({ success: true, status: 'pending' }) as MessageResponse),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => null),
     fetchDeliveries: vi.fn(async () => []),
@@ -286,7 +287,7 @@ async function syncedReader(medium: Medium) {
       ),
     },
   })
-  await reader.initializeAdapters()
+  await initializeFromResolver(reader)
   return { reader, rpc }
 }
 

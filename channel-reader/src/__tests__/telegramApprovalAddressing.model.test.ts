@@ -5,6 +5,11 @@ import type { SlackMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+  channelCredentials,
+} from '../testSupport/channelAdapterBinding'
 import type { ChannelAdapter, Message, ProviderIdentity } from '../types'
 
 vi.hoisted(() => {
@@ -52,6 +57,20 @@ type BotName = keyof typeof BOTS
 const TAGS_FOR_A = ['telegram-a', 'telegram-a2'] as const
 type TagForA = (typeof TAGS_FOR_A)[number]
 const TAG_FOR_B = 'telegram-b'
+/** The channels of bot A hold one token, so they share the adapter of the first of them by name. */
+const CHANNELS_OF_A = TAGS_FOR_A.map(tag => adapterTestChannel('telegram', tag))
+const CHANNEL_OF_B = adapterTestChannel('telegram', TAG_FOR_B)
+const SLACK_CHANNEL = adapterTestChannel('slack', 'slack-a', {
+  spec: { slackSettings: { workspaceId: 'T0FIXTURE' } },
+})
+const [FIRST_CHANNEL_OF_A] = [...CHANNELS_OF_A].sort((a, b) => a.name.localeCompare(b.name, 'en'))
+/** Resolved credentials: one token for bot A's channels, its own for bot B and for Slack. */
+function modelCredentials() {
+  return new Map([
+    ...channelCredentials(CHANNELS_OF_A, { sharedToken: true }),
+    ...channelCredentials([CHANNEL_OF_B, SLACK_CHANNEL]),
+  ])
+}
 const PERSON_USER: TelegramUser = { id: 777001, is_bot: false, first_name: 'Someone' }
 /** A bot outside the platform that shares the group. */
 const THIRD_PARTY_BOT_USER: TelegramUser = {
@@ -356,18 +375,19 @@ class Real {
         if (this.resolvedRequestIds.has(requestId)) {
           return scheduled(
             {
-              success: false,
+              success: false as const,
               error: `No pending approval for request ${requestId}`,
               code: 'approval_not_pending',
+              outcomeUnknown: false,
             },
             `approve ${requestId}`
           )
         }
         this.resolvedRequestIds.add(requestId)
-        return scheduled({ success: true }, `approve ${requestId}`)
+        return scheduled({ success: true as const }, `approve ${requestId}`)
       }),
       sendDenial: vi.fn((_userId: string, requestId: string) =>
-        scheduled({ success: true }, `deny ${requestId}`)
+        scheduled({ success: true as const }, `deny ${requestId}`)
       ),
       sendWorkflowApprovalDecision: vi.fn(() => scheduled({ success: true }, 'workflow decision')),
       resolveWorkflowApproval: vi.fn(() =>
@@ -396,6 +416,7 @@ class Real {
       channelType,
       connect: vi.fn(async () => undefined),
       disconnect: vi.fn(async () => undefined),
+      canDeliver: () => true,
       fetchMessages: vi.fn(async () => []),
       sendMessage: vi.fn(() => scheduled('sent', `${channelType} sendMessage`)),
       editMessage: vi.fn(async () => undefined),
@@ -404,11 +425,12 @@ class Real {
       rpcClient: rpc,
       notificationDeliveryClient: null,
       adapters: new Map([
-        ['telegram', adapter('telegram')],
-        ['slack', adapter('slack')],
+        [channelAdapterKey('telegram', FIRST_CHANNEL_OF_A!), adapter('telegram')],
+        [channelAdapterKey('telegram', CHANNEL_OF_B), adapter('telegram')],
+        [channelAdapterKey('slack', SLACK_CHANNEL), adapter('slack')],
       ]),
+      channels: [...CHANNELS_OF_A, CHANNEL_OF_B, SLACK_CHANNEL],
     })
-    bindChannelsToMediumAdapters(this.reader)
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
@@ -770,6 +792,8 @@ async function runFixedSequence(commands: Array<fc.AsyncCommand<Model, Real>>): 
       fc.asyncProperty(fc.scheduler(), async s => {
         const model = newModel()
         const real = new Real(s)
+        // Bind each channel to its injected adapter, as the production adapter pass does.
+        await real.reader.initializeAdapters(modelCredentials())
         await fc.asyncModelRun(() => ({ model, real }), commands)
         await settle(real)
         expect(violationsAtRest(model, real)).toEqual([])
@@ -861,6 +885,8 @@ describe('Telegram group approval addressing model', () => {
           async (s, commands) => {
             const model = newModel()
             const real = new Real(s)
+            // Bind each channel to its injected adapter, as the production adapter pass does.
+            await real.reader.initializeAdapters(modelCredentials())
             await fc.asyncModelRun(() => ({ model, real }), commands)
             await settle(real)
             expect(violationsAtRest(model, real)).toEqual([])
@@ -969,22 +995,3 @@ describe('Telegram group approval addressing model', () => {
     expect(model.decided).toEqual(['approval-102', 'approval-106'])
   })
 })
-
-/**
- * A ChannelReader resolves a CommunicationChannel only to the adapter bound to it. The
- * readers in this file are built without initialize(), so this binds every CommunicationChannel
- * the tests use to its medium's adapter, the adapter the removed default fallback returned.
- */
-function bindChannelsToMediumAdapters(reader: unknown): void {
-  const internals = reader as {
-    adapters: Map<string, unknown>
-    adapterKeysByCommunicationChannel: Map<string, string>
-  }
-  const names = ['slack-a', 'telegram-a', 'telegram-a2', 'telegram-b']
-  for (const medium of ['telegram', 'slack', 'teams', 'email']) {
-    if (!internals.adapters.has(medium)) continue
-    for (const name of names) {
-      internals.adapterKeysByCommunicationChannel.set(`${medium}:channels/${name}`, medium)
-    }
-  }
-}

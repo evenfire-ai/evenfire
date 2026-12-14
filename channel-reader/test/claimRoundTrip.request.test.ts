@@ -10,6 +10,7 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { initializeFromResolver } from '../src/testSupport/channelAdapterBinding'
 import type { ChannelAdapter, CommunicationChannelCRD } from '../src/types'
 import {
   adapterKeyFor,
@@ -191,7 +192,7 @@ describe('Slack delivery claim round trip: channel-reader request', () => {
       }
     )
 
-    await reader.initializeAdapters()
+    await initializeFromResolver(reader)
     await reader.pollCycle()
 
     const claims = (fetchMock.mock.calls as unknown as Array<[string, RequestInit]>)
