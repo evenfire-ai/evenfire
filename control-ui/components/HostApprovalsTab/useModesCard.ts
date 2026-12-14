@@ -227,7 +227,12 @@ function takeData(
 /**
  * A write of this instance created the block (spec section 6.9, "When a write
  * of this instance creates the block"; owner decision O-1). The render that
- * brings the counter brings the write's stored Host as `stored` and `source`.
+ * brings the counter usually brings the write's stored Host as `stored` and
+ * `source`. In the display state's late-answer window it brings a newer load
+ * instead: the write's answer was older than the load already shown, which
+ * found no block. A dirty card then still takes existence from this write
+ * while its source has no block, so its next Save stops at the inheritance
+ * check and writes nothing (spec section 6.9 step 3).
  * A card that is still dirty after taking that data moves three things in its
  * base: existence, the generation, and `defaultPolicy` (the stored one, or
  * none). Every other base setting stays. The draft keeps every value, except

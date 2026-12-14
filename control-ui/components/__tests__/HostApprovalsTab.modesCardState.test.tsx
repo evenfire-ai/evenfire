@@ -675,6 +675,27 @@ describe("useModesCard — the display state's late-answer window (Task 8 carry)
     expect(result.current.saveInput).toBeNull()
   })
 
+  it("a dirty card takes existence from this tab's own late write while the source has no block", () => {
+    // The render that brings the counter brings the newer load, not the
+    // write's own Host. The card's base says the block exists while its source
+    // says none, so the next Save stops at the inheritance check and writes
+    // nothing (spec §6.9 step 3 and "When a write of this instance creates the
+    // block").
+    const tab = tabWith('foo', 3)
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    act(() => result.current.edit())
+    act(() => result.current.setHighestMode('auto'))
+    expect(result.current.isDirty).toBe(true)
+
+    const shown = lateAnswer(tab)
+    rerender(propsOf(shown, 1))
+
+    expect(shown.settingsSource.blockExists).toBe(false)
+    expect(result.current.state.base).toEqual({ block: {}, blockExists: true, generation: 5 })
+    expect(result.current.state.draft.highestMode).toBe('auto')
+    expect(result.current.state.draft.policy).toBe('channel_users')
+  })
+
   it("a clean card stays inheriting when the late answer is this tab's own block-creating write", () => {
     // The data and the counter arrive in one render. The card reseeds from the
     // settings source first, so the own-tab block rule finds it clean.
