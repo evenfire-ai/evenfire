@@ -318,6 +318,50 @@ describe('rows inserted from the index count the marks of the scope', () => {
   })
 })
 
+describe('rows the index overlays count the marks of the scope', () => {
+  it('a chat opened with a title after a tail proved it, then its agent index read, does not stay as a draft', async () => {
+    h = await createFeedsHarness({
+      agents: ['a'],
+      local: answeredAtOnce(['k']),
+      markFails: () => true,
+    })
+    h.server.setRows([...sessionsOf('a', 60, T0), dbRow('a', 'k', T0 - 3_600_000)])
+    await h.start(['all'])
+    for (let i = 0; i < 3 && markedKeys().length === 0; i += 1) {
+      h.feeds.loadMore('all')
+      await h.settle()
+    }
+    // Liveness witness: the tail proved k, and main could not record it.
+    expect(markedKeys()).toEqual(['a:k'])
+    vi.setSystemTime(T0 + 10 * 60_000)
+    h.feeds.mountFeed('agent:a')
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+    expect(h.visibleKeys('agent:a')).not.toContain('a:k')
+
+    // Opened from a notification with a title: a provisional row, with no origin.
+    h.feeds.upsertProvisionalEntry('a', 'k', 'K')
+    // The agent's facade reads the index, which lacks the mark, and lays it
+    // over that row; then the hydration updates the existing row.
+    const index = await h.store.getIndex('a')
+    h.feeds.facadeMerged(
+      'a',
+      { entries: index.chats, deletedChatIds: [] },
+      h.feeds.beginLocalRead()
+    )
+    await h.settle()
+    const entry = index.chats.find(chat => chat.id === 'k')!
+    h.feeds.upsertHydratedEntry('a', entry, entry.title)
+    expect(h.visibleKeys('agent:a')).toContain('a:k')
+
+    vi.setSystemTime(T0 + 11 * 60_000)
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+
+    expect(h.visibleKeys('agent:a')).not.toContain('a:k')
+  })
+})
+
 describe('a page is applied whole, whatever the mark dependency does', () => {
   it('a dependency that throws at once leaves the head published and its chain open', async () => {
     h = await createFeedsHarness({
