@@ -416,6 +416,14 @@ describe('App sidebar GFS resource menu', () => {
       producer.runtimeConfig.getDesktopRuntimeConfigState()
     )
     Object.assign(bridge.gfs, producer.bridge)
+    bridge.window = {
+      showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+      cancelEditorClosePrompt: vi.fn(async () => undefined),
+      getControlsState: vi.fn(async () => ({ platform: 'linux', visible: true })),
+      onControlsStateChange: vi.fn(() => vi.fn()),
+      getVisibility: vi.fn(async () => ({ visible: true, focused: true })),
+      onVisibilityChange: vi.fn(() => vi.fn()),
+    }
     renderApp()
     await waitForShell()
     openExplorer()
@@ -466,6 +474,26 @@ describe('App sidebar GFS resource menu', () => {
     await waitFor(() => expect(editor.isConnected).toBe(true))
     expect(editor.value).toBe('accepted editor draft')
     expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    const prompt = bridge.window.showEditorClosePrompt
+    act(() =>
+      window.dispatchEvent(
+        new CustomEvent('editor:close-resolution-requested', {
+          detail: {
+            target: {
+              workspaceId: workspace.workspace.identity.workspaceIncarnation,
+              entryId: admitted!.id,
+            },
+          },
+        })
+      )
+    )
+    await waitFor(() => expect(prompt).toHaveBeenCalledOnce())
+    await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reveal' }))
+    await waitFor(() => expect(editor.isConnected).toBe(true))
+    expect(screen.getByRole('textbox', { name: /Edit notes.txt/ })).toBe(editor)
+    expect(editor.value).toBe('accepted editor draft')
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
     fireEvent.click(screen.getByTestId('nav-files'))
     await waitFor(() => expect(editor.isConnected).toBe(false))
     expect(document.body.textContent).not.toContain('accepted editor draft')
