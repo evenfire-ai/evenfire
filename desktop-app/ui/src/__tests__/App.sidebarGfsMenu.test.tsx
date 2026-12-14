@@ -594,10 +594,13 @@ describe('App sidebar GFS resource menu', () => {
     await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
     fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
     await waitFor(() => expect(returned.isConnected).toBe(false))
+    expect(admitted!.value.reader.status()).toBe('loading')
     await act(async () => {
       finishReload()
       await Promise.resolve()
     })
+    await waitFor(() => expect(admitted!.value.reader.status()).toBe('ready'))
+    expect(returned.isConnected).toBe(false)
     const prompt = bridge.window.showEditorClosePrompt
     act(() =>
       window.dispatchEvent(
@@ -622,66 +625,92 @@ describe('App sidebar GFS resource menu', () => {
     expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
   })
 
-  it('keeps producer-backed invalid UTF-8 text readable and copyable while blocking Save', async () => {
-    const { bridge } = installBridge(undefined, true)
-    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
-    bridge.auth.getSessionState = vi.fn(async () => producer.session)
-    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
-      producer.runtimeConfig.getDesktopRuntimeConfigState()
-    )
-    Object.assign(bridge.gfs, producer.bridge)
-    const fetchMock = vi.mocked(globalThis.fetch)
-    const originalFetch = fetchMock.getMockImplementation()
-    if (!originalFetch) throw new Error('producer fixture fetcher is missing')
-    let invalidContent = false
-    fetchMock.mockImplementation(async (input, init) => {
-      const url = String(input)
-      if (invalidContent && !url.includes('/gfs/resolve?')) {
-        const response = new Response(new Uint8Array([0xff]), {
-          status: 200,
-          headers: { 'content-length': '1', 'x-gfs-version': String(producer.version) },
+  it.each([false, true])(
+    'keeps producer-backed invalid UTF-8 copyable and blocks dialog Save (write restriction=%s)',
+    async writeRestricted => {
+      const { bridge } = installBridge(undefined, true)
+      const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+      bridge.auth.getSessionState = vi.fn(async () => producer.session)
+      bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+        producer.runtimeConfig.getDesktopRuntimeConfigState()
+      )
+      Object.assign(bridge.gfs, producer.bridge)
+      const fetchMock = vi.mocked(globalThis.fetch)
+      const originalFetch = fetchMock.getMockImplementation()
+      if (!originalFetch) throw new Error('producer fixture fetcher is missing')
+      let invalidContent = false
+      fetchMock.mockImplementation(async (input, init) => {
+        const url = String(input)
+        if (invalidContent && !url.includes('/gfs/resolve?')) {
+          const response = new Response(new Uint8Array([0xff]), {
+            status: 200,
+            headers: { 'content-length': '1', 'x-gfs-version': String(producer.version) },
+          })
+          Object.defineProperty(response, 'url', { value: url })
+          return response
+        }
+        return originalFetch(input, init)
+      })
+      renderApp()
+      await waitForShell()
+      openExplorer()
+      const menu = await openRowMenu('notes.txt')
+      fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+      const editor = (await screen.findByRole('textbox', {
+        name: /Edit notes.txt/,
+      })) as HTMLTextAreaElement
+      fireEvent.change(editor, { target: { value: 'accepted draft' } })
+      expect(editor.value).toBe('accepted draft')
+      invalidContent = true
+      fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+      await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
+      await waitFor(() => expect(editor.value).toBe('accepted draft'))
+      expect(editor.readOnly).toBe(true)
+      expect(editor.disabled).toBe(false)
+      editor.focus()
+      editor.setSelectionRange(0, editor.value.length)
+      expect(editor.selectionStart).toBe(0)
+      expect(editor.selectionEnd).toBe(editor.value.length)
+      expect(
+        screen
+          .getAllByRole('status')
+          .some(status => status.textContent?.includes('not valid UTF-8'))
+      ).toBe(true)
+      expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+        true
+      )
+      fireEvent.keyDown(editor, { key: 's', ctrlKey: true })
+      if (writeRestricted) {
+        const owner = editorDocumentOwner(document)
+        const workspace = owner.getWorkspace()!
+        const request = producer.bridge.editorRead.mock.calls[0]![0]
+        act(() => {
+          expect(
+            owner.restrictWriteResource(workspace.workspace.identity.workspaceIncarnation, {
+              drive: request.drive,
+              resourceId: request.resourceId,
+            })
+          ).toBe(true)
         })
-        Object.defineProperty(response, 'url', { value: url })
-        return response
+        await screen.findByRole('button', { name: 'Attempt Save (may modify file)' })
       }
-      return originalFetch(input, init)
-    })
-    renderApp()
-    await waitForShell()
-    openExplorer()
-    const menu = await openRowMenu('notes.txt')
-    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
-    const editor = (await screen.findByRole('textbox', {
-      name: /Edit notes.txt/,
-    })) as HTMLTextAreaElement
-    fireEvent.change(editor, { target: { value: 'accepted draft' } })
-    expect(editor.value).toBe('accepted draft')
-    invalidContent = true
-    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
-    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
-    await waitFor(() => expect(editor.value).toBe('accepted draft'))
-    expect(editor.readOnly).toBe(true)
-    expect(editor.disabled).toBe(false)
-    editor.focus()
-    editor.setSelectionRange(0, editor.value.length)
-    expect(editor.selectionStart).toBe(0)
-    expect(editor.selectionEnd).toBe(editor.value.length)
-    expect(
-      screen.getAllByRole('status').some(status => status.textContent?.includes('not valid UTF-8'))
-    ).toBe(true)
-    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
-    fireEvent.click(screen.getByRole('button', { name: 'Close Editor' }))
-    await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
-    expect(editor.value).toBe('accepted draft')
-    const dialogSave = screen.getByRole('button', { name: 'Save draft' }) as HTMLButtonElement
-    expect(dialogSave.disabled).toBe(true)
-    fireEvent.click(dialogSave)
-    fireEvent.click(screen.getByRole('button', { name: 'Discard and close tab' }))
-    await waitFor(() =>
-      expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()
-    )
-    expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
-  })
+      fireEvent.click(screen.getByRole('button', { name: 'Close Editor' }))
+      const closeDialog = await screen.findByRole('dialog', {
+        name: 'Resolve editor work before closing',
+      })
+      expect(editor.value).toBe('accepted draft')
+      const dialogSave = within(closeDialog).getByRole('button', {
+        name: writeRestricted ? 'Attempt Save (may modify file)' : 'Save draft',
+      }) as HTMLButtonElement
+      expect(dialogSave.disabled).toBe(true)
+      fireEvent.click(dialogSave)
+      fireEvent.click(screen.getByRole('button', { name: 'Discard and close tab' }))
+      await waitFor(() =>
+        expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()
+      )
+      expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
+    }
+  )
 
   it('opens an editor from the sidebar menu and preserves its draft on reopening', async () => {
     const { bridge } = installBridge(undefined, true)

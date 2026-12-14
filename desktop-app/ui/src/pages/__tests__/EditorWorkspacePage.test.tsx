@@ -1939,11 +1939,30 @@ it.each([
           resolveConflict={vi.fn()}
         />
       )
-      const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+      let editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
       fireEvent.change(editor, { target: { value: 'accepted draft' } })
       expect(editor.value).toBe('accepted draft')
-      fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+      expect(screen.getAllByRole('button', { name: 'Edit' }).length).toBeGreaterThan(0)
+      await act(async () => {
+        reader.start()
+        await Promise.resolve()
+        await Promise.resolve()
+      })
       await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
+      expect(
+        screen.getAllByRole('status').some(status => status.textContent?.includes(message))
+      ).toBe(true)
+      expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
+        true
+      )
+      fireEvent.keyDown(screen.getByRole('region', { name: 'note.md editor' }), {
+        key: 's',
+        ctrlKey: true,
+      })
+      expect(save).not.toHaveBeenCalled()
+      fireEvent.click(screen.getAllByRole('button', { name: 'Edit' })[0]!)
+      editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
       const restriction = reader.sourceRestrictionState()!
       expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
       expect(editor.value).toBe('accepted draft')
@@ -1957,6 +1976,18 @@ it.each([
       expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(
         true
       )
+      fireEvent.keyDown(editor, { key: 's', ctrlKey: true })
+      expect(save).not.toHaveBeenCalled()
+      act(() => {
+        expect(reader.restrictWrite()).toBe(true)
+      })
+      const recovery = (await screen.findByRole('button', {
+        name: 'Attempt Save (may modify file)',
+      })) as HTMLButtonElement
+      expect(recovery.disabled).toBe(true)
+      expect(
+        (screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement).disabled
+      ).toBe(false)
       expect(
         reader.attachInput(
           () => true,
@@ -1964,6 +1995,7 @@ it.each([
         )
       ).toBeNull()
       const send = vi.fn()
+      const risk = reader.captureSaveRisk()
       expect(
         reader.startSave({
           canSave: () => true,
@@ -1979,7 +2011,9 @@ it.each([
       expect(reader.discardVisibleDraft()).toBe(false)
       expect(reader.hasUnresolvedText()).toBe(true)
       reader.attach()
-      expect(reader.discardVisibleDraft()).toBe(true)
+      expect(
+        reader.discardVisibleDraft({ riskRevision: risk.revision, warningAcknowledged: true })
+      ).toBe(true)
       expect(reader.hasUnresolvedText()).toBe(false)
       removeGuard = installEditorCloseGuard(window, owner)
       const afterDiscard = new Event('beforeunload', { cancelable: true })
@@ -2526,6 +2560,17 @@ it('R7 readiness: combined restriction disables recovery Save and keeps text cop
     editor.setSelectionRange(0, editor.value.length)
     expect(editor.selectionEnd).toBe('accepted draft'.length)
     fireEvent.keyDown(editor, { key: 's', ctrlKey: true })
+    expect(save).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    const previewSave = screen.getByRole('button', {
+      name: 'Attempt Save (may modify file)',
+    }) as HTMLButtonElement
+    expect(previewSave.disabled).toBe(true)
+    fireEvent.click(previewSave)
+    fireEvent.keyDown(screen.getByRole('region', { name: 'note.md editor' }), {
+      key: 's',
+      ctrlKey: true,
+    })
     expect(save).not.toHaveBeenCalled()
   } finally {
     removeGuard?.()
