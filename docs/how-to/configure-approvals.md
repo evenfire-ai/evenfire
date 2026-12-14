@@ -654,8 +654,11 @@ with the command. Upgrade the CRD again, then set the ceiling.
   uses the cluster default, which the page cannot show. mcp-host reads the
   ceiling and the channel switches from the Host's own block only, so such an
   agent runs Desktop and email sessions at Manual and Telegram, Slack and
-  Teams sessions at Allow all, and **Set to Manual now** shows the command
-  above instead of writing. Its first per-tool save asks you to pick who can
+  Teams sessions at Allow all. **Set to Manual now** writes
+  `{ modeCeiling: manual }` as the agent's own block, which replaces the
+  cluster default. It shows the merge patch above only when that write
+  fails, and no command when an older Host CRD refuses it (see the known
+  limit above). Its first per-tool save asks you to pick who can
   run above Manual from a channel ("Any channel user" or "Nobody (Desktop
   only)") and writes that `defaultPolicy` with the tools. With an active
   Telegram, Slack or Teams channel, choosing "Nobody (Desktop only)" saves,
