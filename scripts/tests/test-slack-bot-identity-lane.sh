@@ -1187,6 +1187,8 @@ for shell in $shells; do
     check 'S53 witness: the failed wait ran' count_is 1 "$CALLS" \
       'fail -n channels rollout status deployment/fake-slack-provider --timeout=120s'
     check 'S53 witness: setup set the env' setup_set_done
+    check 'S53 the preload was never added' prefix_count_is 0 "$CALLS" \
+      "start $L_READER_PATCH_PREFIX"
     check 'S53 no channel was created' state_is createdKinds '["secret"]'
     check 'S53 RESTORED' restored no
     check 'S53 no FAIL line' lacks "$CLEANUP_LOG" "$FAIL_LINE"
