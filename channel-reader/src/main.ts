@@ -11,7 +11,11 @@ import {
 } from './approvalTextCommand'
 import { validateCommunicationChannelConfig } from './channelConfigValidation'
 import { EmailAdapter, SlackAdapter, TeamsAdapter, TelegramAdapter } from './channels'
-import { deliverSlackAnswer } from './channels/slackDelivery'
+import {
+  type SlackAnswerDelivery,
+  deliverSlackAnswer,
+  deliverSlackAnswerOutcome,
+} from './channels/slackDelivery'
 import { channelRunErrorText } from './channels/slackText'
 import { config } from './config'
 import {
@@ -3482,7 +3486,11 @@ export class ChannelReader {
         )
         if (promptMessageId) entry.promptMessageId = promptMessageId
       } else if (response.success && response.response) {
-        await this.sendReply(msg, response.response, response.attachments)
+        if (msg.channelType === 'slack') {
+          await this.sendSlackAnswerReply(msg, adapter, response.response, response.attachments)
+        } else {
+          await this.sendReply(msg, response.response, response.attachments)
+        }
       } else if (response.error) {
         console.error(
           `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
@@ -3729,35 +3737,22 @@ export class ChannelReader {
 
           try {
             if (result.success && result.response) {
-              const finalText = formatFinalMessage(
-                stream?.steps ?? [],
-                result.response,
-                msg.channelType === 'slack' ? { truncateAt: null } : undefined
-              )
+              const finalText = formatFinalMessage(msg.channelType, streamSteps(), result.response)
               if (msg.channelType === 'slack') {
                 const outcome = await deliverSlackAnswer(
                   {
+                    ...this.slackAnswerPosts({
+                      adapter,
+                      channelId: responseChannelId,
+                      replyToMessageId: this.replyTargetMessageId(msg),
+                      runId: taskId,
+                      logFields: { taskId },
+                    }),
                     taskId,
-                    edit: text => editStatus(text, 'final'),
-                    post: async text => {
-                      const messageTs = await sendForRun(text)
-                      if (!messageTs) throw new Error('slack_post_failed')
-                    },
-                    uploadSnippet: async (filename, text) => {
-                      if (!(adapter instanceof SlackAdapter)) {
-                        throw new Error('slack_adapter_required')
-                      }
-                      await adapter.uploadTextSnippet(
-                        responseChannelId,
-                        text,
-                        filename,
-                        this.replyTargetMessageId(msg),
-                        taskId
-                      )
-                    },
-                    onApiError: (err, op) => {
-                      logCaughtError('error', 'slack_api_error', err, { taskId, op })
-                    },
+                    edit: (content, fallbackText) =>
+                      fallbackText === undefined
+                        ? editStatus(content, 'final')
+                        : editStatus(fallbackText, 'final', { slackMarkdown: content }),
                   },
                   finalText
                 )
@@ -3793,7 +3788,7 @@ export class ChannelReader {
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
             } else {
-              const finalText = formatFinalMessage(streamSteps(), 'Done.')
+              const finalText = formatFinalMessage(msg.channelType, streamSteps(), 'Done.')
               await writeTerminalText(finalText)
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
@@ -4037,7 +4032,11 @@ export class ChannelReader {
               if (!delivered) {
                 startResultPollingFallback()
                 await editStatus(
-                  formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                  formatFinalMessage(
+                    msg.channelType,
+                    streamSteps(),
+                    'Final response is still syncing.'
+                  ),
                   'status'
                 )
               }
@@ -4051,7 +4050,11 @@ export class ChannelReader {
               // loop exits at once.
               startResultPollingFallback()
               await editStatus(
-                formatFinalMessage(streamSteps(), 'Final response is still syncing.'),
+                formatFinalMessage(
+                  msg.channelType,
+                  streamSteps(),
+                  'Final response is still syncing.'
+                ),
                 'status'
               )
             }
@@ -4301,12 +4304,34 @@ export class ChannelReader {
         console.log(
           `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
         )
-        await adapter.sendMessage(
-          result.origin.channelId,
-          result.response,
-          undefined,
-          result.attachments
-        )
+        if (result.origin.channelType === 'slack') {
+          const outcome = await deliverSlackAnswerOutcome(
+            {
+              ...this.slackAnswerPosts({
+                adapter,
+                channelId: result.origin.channelId,
+                logFields: { cronResultId: result.id },
+              }),
+              taskId: result.id,
+            },
+            result.response
+          )
+          // Nothing reached the channel: the result stays unacknowledged and the
+          // next poll tries it again, as after any other send that throws.
+          if (outcome.result !== 'delivered' && !outcome.posted) {
+            throw new Error('slack_cron_result_unposted')
+          }
+          if (outcome.result === 'delivered' && result.attachments?.length) {
+            await adapter.sendMessage(result.origin.channelId, '', undefined, result.attachments)
+          }
+        } else {
+          await adapter.sendMessage(
+            result.origin.channelId,
+            result.response,
+            undefined,
+            result.attachments
+          )
+        }
         await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
         console.log(`[Main] Cron result delivered and acknowledged: ${result.id}`)
       }
@@ -4380,6 +4405,71 @@ export class ChannelReader {
     } catch (err) {
       logCaughtError('error', 'reply_send_failed', err)
       return undefined
+    }
+  }
+
+  /**
+   * The Slack calls that write an answer as messages and snippet files. A post
+   * that returns no message id rejects: Slack did not take it.
+   */
+  private slackAnswerPosts(target: {
+    adapter: ChannelAdapter
+    channelId: string
+    replyToMessageId?: string
+    runId?: string
+    /** Names the answer in the log line of a failed call. */
+    logFields: Record<string, string>
+  }): Pick<SlackAnswerDelivery, 'post' | 'uploadSnippet' | 'onApiError'> {
+    const { adapter, channelId, replyToMessageId, runId, logFields } = target
+    return {
+      post: async (content, fallbackText) => {
+        const messageTs = await adapter.sendMessage(
+          channelId,
+          fallbackText ?? content,
+          replyToMessageId,
+          undefined,
+          {
+            ...(runId ? { runId } : {}),
+            ...(fallbackText === undefined ? {} : { slackMarkdown: content }),
+          }
+        )
+        if (!messageTs) throw new Error('slack_post_failed')
+      },
+      uploadSnippet: async (filename, text) => {
+        if (!(adapter instanceof SlackAdapter)) throw new Error('slack_adapter_required')
+        await adapter.uploadTextSnippet(channelId, text, filename, replyToMessageId, runId)
+      },
+      onApiError: (err, op) => {
+        logCaughtError('error', 'slack_api_error', err, { ...logFields, op })
+      },
+    }
+  }
+
+  /**
+   * Reply on Slack with an answer that has no status message to write over:
+   * every piece is posted or uploaded in order, then the attachments go in one
+   * send. Each failure is logged, and an incomplete answer gets no attachments.
+   */
+  private async sendSlackAnswerReply(
+    msg: Message,
+    adapter: ChannelAdapter,
+    answer: string,
+    attachments?: Attachment[]
+  ): Promise<void> {
+    const result = await deliverSlackAnswer(
+      {
+        ...this.slackAnswerPosts({
+          adapter,
+          channelId: this.replyChannelId(msg),
+          replyToMessageId: this.replyTargetMessageId(msg),
+          logFields: { messageId: msg.messageId },
+        }),
+        taskId: msg.messageId,
+      },
+      answer
+    )
+    if (result === 'delivered' && attachments?.length) {
+      await this.sendReply(msg, '', attachments)
     }
   }
 

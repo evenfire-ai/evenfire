@@ -485,11 +485,22 @@ class Real {
     awaitQueuedHandoffs(this.reader)
     const internals = this.reader as unknown as {
       sendReply: (msg: Message, content: string, ...rest: unknown[]) => Promise<void>
+      sendSlackAnswerReply: (
+        msg: Message,
+        adapter: ChannelAdapter,
+        answer: string,
+        ...rest: unknown[]
+      ) => Promise<void>
     }
     const sendReply = internals.sendReply.bind(this.reader)
     internals.sendReply = async (msg, content, ...rest) => {
       this.replies.push({ label: labelOf(msg), content })
       return sendReply(msg, content, ...rest)
+    }
+    const sendSlackAnswerReply = internals.sendSlackAnswerReply.bind(this.reader)
+    internals.sendSlackAnswerReply = async (msg, adapter, answer, ...rest) => {
+      this.replies.push({ label: labelOf(msg), content: answer })
+      return sendSlackAnswerReply(msg, adapter, answer, ...rest)
     }
     vi.stubGlobal(
       'fetch',

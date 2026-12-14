@@ -1045,13 +1045,9 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     // Replay of the exact same event succeeds because retryable failure was not cached in processedProviderEvents
     await reader.handleMessages([msg])
     expect(rpc.sendMessage).toHaveBeenCalledTimes(2)
-    expect(adapter.sendMessage).toHaveBeenCalledWith(
-      'C1',
-      'recovered!',
-      undefined,
-      undefined,
-      undefined
-    )
+    expect(adapter.sendMessage).toHaveBeenCalledWith('C1', 'recovered!', undefined, undefined, {
+      slackMarkdown: 'recovered!',
+    })
   })
 
   it('S69 · fails_closed_on_404_ingest_during_rolling_upgrade', async () => {

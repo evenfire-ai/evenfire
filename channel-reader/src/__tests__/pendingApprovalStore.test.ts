@@ -450,13 +450,19 @@ type ReaderInternals = {
     attachments?: unknown,
     options?: SendMessageOptions
   ) => Promise<string | undefined>
+  sendSlackAnswerReply: (
+    msg: Message,
+    adapter: ChannelAdapter,
+    answer: string,
+    attachments?: unknown
+  ) => Promise<void>
 }
 
 /**
  * One channel-reader serving both Telegram bots, a Slack, a Teams and an
  * email channel. The RPC client and the adapters are the only replaced
- * boundaries; replies are recorded through a call-through wrapper of
- * sendReply.
+ * boundaries; replies are recorded through call-through wrappers of
+ * sendReply and sendSlackAnswerReply.
  */
 async function harness(options: { telegramUnderMediumKey?: boolean } = {}) {
   const rpc = rpcClient()
@@ -507,6 +513,14 @@ async function harness(options: { telegramUnderMediumKey?: boolean } = {}) {
     const messageId = await sendReply(msg, content, attachments, options)
     if (messageId) reply.messageId = messageId
     return messageId
+  }
+  const sendSlackAnswerReply = internals.sendSlackAnswerReply.bind(reader)
+  internals.sendSlackAnswerReply = async (msg, adapter, answer, attachments) => {
+    replies.push({
+      bot: msg.providerIdentity?.providerTarget?.communicationChannelName ?? msg.channelType,
+      content: answer,
+    })
+    return sendSlackAnswerReply(msg, adapter, answer, attachments)
   }
   return { reader, rpc, adapters, replies }
 }

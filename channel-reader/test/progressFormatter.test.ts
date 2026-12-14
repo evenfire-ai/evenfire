@@ -153,7 +153,7 @@ describe('formatProgressUpdate', () => {
 })
 
 describe('formatFinalMessage', () => {
-  it('prefixes response with compact summary', () => {
+  it.each(['teams', 'telegram'] as const)('%s: prefixes response with compact summary', medium => {
     const steps = [
       step(),
       step({
@@ -163,24 +163,31 @@ describe('formatFinalMessage', () => {
         totalSteps: 2,
       }),
     ]
-    const result = formatFinalMessage(steps, 'Here is your data.')
+    const result = formatFinalMessage(medium, steps, 'Here is your data.')
     expect(result).toContain('✓ 2 tools used')
-    expect(result).toContain('Here is your data.')
+    expect(result).toMatch(/\n\nHere is your data\.$/)
   })
 
   it('returns just the response for zero-tool tasks', () => {
-    const result = formatFinalMessage([], 'Just a text response.')
+    const result = formatFinalMessage('teams', [], 'Just a text response.')
     expect(result).toBe('Just a text response.')
   })
 
   it('shows warning icon when errors occurred', () => {
-    const result = formatFinalMessage([step({ state: 'error' })], 'Partial response.')
+    const result = formatFinalMessage('teams', [step({ state: 'error' })], 'Partial response.')
     expect(result).toContain('⚠')
   })
 
-  it('truncates summary if total exceeds 4096 chars', () => {
-    const longResponse = 'A'.repeat(4090)
-    const result = formatFinalMessage([step()], longResponse)
-    expect(result.length).toBeLessThanOrEqual(4096)
+  it.each(['teams', 'telegram'] as const)(
+    '%s: drops the summary, then cuts the response, to fit 4096 chars',
+    medium => {
+      expect(formatFinalMessage(medium, [step()], 'A'.repeat(4090))).toBe('A'.repeat(4090))
+      expect(formatFinalMessage(medium, [step()], 'A'.repeat(5000))).toBe(`${'A'.repeat(4093)}...`)
+    }
+  )
+
+  it('slack: returns the response alone and whole', () => {
+    expect(formatFinalMessage('slack', [step()], 'Here is your data.')).toBe('Here is your data.')
+    expect(formatFinalMessage('slack', [step()], 'A'.repeat(5000))).toBe('A'.repeat(5000))
   })
 })
