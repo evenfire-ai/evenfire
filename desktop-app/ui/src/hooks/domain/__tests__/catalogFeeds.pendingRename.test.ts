@@ -105,4 +105,28 @@ describe('a rename in flight on rows a feed adds (T-R1)', () => {
     expect(beforeHead).toBe('Pending')
     expect(titleIn('agent:a', 'k')).toBe('Pending')
   })
+
+  it('S-16-3e: a title written outside the merge (navigation, auto-title, provisional row) keeps the rename in flight', async () => {
+    h = await harness({ agents: ['a'] })
+    h.server.setRows([dbRow('a', 'k', T0, { title: 'Old' })])
+    await h.start(['all', 'agent:a'])
+    renamePending('a', 'k', 'Pending')
+    renamePending('a', 'm', 'Pending m')
+
+    // Opening k from a notification names it with the title the notification carried.
+    h.feeds.applyTitle('a', 'k', 'From a notification')
+    h.feeds.upsertProvisionalEntry('a', 'k', 'From a deep link')
+    // m is in no feed yet: the provisional row is inserted.
+    h.feeds.upsertProvisionalEntry('a', 'm', 'From a deep link')
+
+    expect(titleIn('all', 'k')).toBe('Pending')
+    expect(titleIn('agent:a', 'k')).toBe('Pending')
+    expect(titleIn('agent:a', 'm')).toBe('Pending m')
+
+    // The rollback of a refused rename: the queue lets go first, then the
+    // previous title is written, and it is shown.
+    pending.delete('a:k')
+    h.feeds.applyTitle('a', 'k', 'Old')
+    expect(titleIn('agent:a', 'k')).toBe('Old')
+  })
 })

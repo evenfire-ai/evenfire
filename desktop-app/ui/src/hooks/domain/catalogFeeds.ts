@@ -1095,16 +1095,17 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     if (!mayWrite(agent, chatId)) return
     const feed = feeds.get(`agent:${agent}`)
     if (!feed) return
+    const shown = deps.renameTitle(agent, chatId) ?? title
     const existing = findRow(feed, agent, chatId)
     if (existing) {
-      if (title) replaceRow(feed, { ...existing, title })
+      if (title) replaceRow(feed, { ...existing, title: shown })
     } else {
       replaceRow(
         feed,
         withUnreadWrite({
           agent,
           chatId,
-          title,
+          title: shown,
           lastActivityAt: null,
           chainId: null,
           serverActivityAt: null,
@@ -1122,12 +1123,17 @@ export function createCatalogFeeds(deps: CatalogFeedsDeps): CatalogFeeds {
     deps.onChange()
   }
 
-  /** A title written as today (auto-titles): no precedence, never an insert. */
+  /**
+   * A title written as today (auto-titles, the title a navigation carries):
+   * never an insert. A rename still waiting for the server wins over it; the
+   * rename's own write and its rollback reach here after the queue changed.
+   */
   const applyTitle: CatalogFeeds['applyTitle'] = (agent, chatId, title) => {
     if (!title || !mayWrite(agent, chatId)) return
+    const shown = deps.renameTitle(agent, chatId) ?? title
     for (const feed of feedsOf(agent)) {
       const existing = findRow(feed, agent, chatId)
-      if (existing) replaceRow(feed, { ...existing, title })
+      if (existing) replaceRow(feed, { ...existing, title: shown })
     }
     deps.onChange()
   }
