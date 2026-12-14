@@ -16427,28 +16427,6 @@ pre {
   box-shadow: none;
 }
 
-.da-gfs-mermaid-viewer__header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
-  padding: var(--space-3) var(--space-4);
-  border-bottom: 1px solid rgba(var(--edge-rgb), 0.24);
-  background: rgba(var(--panel-rgb), 0.48);
-}
-
-.da-gfs-mermaid-viewer__header h3 {
-  min-width: 0;
-  overflow: hidden;
-  margin: 0;
-  color: var(--text);
-  font-size: var(--font-size-lg);
-  font-weight: var(--font-weight-semibold);
-  line-height: var(--line-height-tight);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .da-gfs-mermaid-viewer__actions {
   display: flex;
   flex: 1 1 auto;
@@ -17621,15 +17599,6 @@ pre {
 
   .da-gfs-mermaid-viewer {
     padding: 0;
-  }
-
-  .da-gfs-mermaid-viewer__header {
-    gap: var(--space-1);
-    padding: var(--space-3);
-  }
-
-  .da-gfs-mermaid-viewer__header h3 {
-    max-width: 6rem;
   }
 
   .da-gfs-mermaid-viewer__actions {

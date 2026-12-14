@@ -245,8 +245,10 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                   className="da-gfs-mermaid-viewer__dialog"
                   role="dialog"
                 >
-                  <header className="da-gfs-mermaid-viewer__header">
-                    <h3 id={viewerTitleId}>Mermaid diagram</h3>
+                  <header className="da-gfs-markdown-preview-dialog__header da-gfs-mermaid-viewer__header">
+                    <h3 className="da-gfs-preview-title" id={viewerTitleId}>
+                      Mermaid diagram
+                    </h3>
                     <div className="da-gfs-mermaid-viewer__actions">
                       <Button
                         className="da-gfs-mermaid-viewer__preset"
