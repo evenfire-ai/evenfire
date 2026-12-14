@@ -602,74 +602,6 @@ describe('async progress flow — SSE-driven approval', () => {
     streamCalls[0].fireTerminal({ taskId: 'task-teams-reask-1', status: 'cancelled' })
   })
 
-  it('omits Always approve on the sync fallback when the Host cannot store a grant', async () => {
-    streamCalls.length = 0
-    const sent: Array<{ content: string; options?: { telegramInlineKeyboard?: unknown } }> = []
-    const adapter: ChannelAdapter = {
-      channelType: 'telegram',
-      connect: vi.fn(),
-      disconnect: vi.fn(),
-      fetchMessages: vi.fn(async () => []),
-      sendMessage: vi.fn(async (_channelId, content, _replyTo, _attachments, options) => {
-        sent.push({ content, options })
-        return `bot-msg-${sent.length}`
-      }),
-      editMessage: vi.fn(async () => undefined),
-    }
-    const rpcClient = {
-      healthCheck: vi.fn(async () => true),
-      sendMessage: vi
-        .fn()
-        .mockRejectedValueOnce(new Error('progress unavailable'))
-        .mockResolvedValueOnce({
-          success: true,
-          status: 'waiting_approval' as const,
-          approval: {
-            taskId: 'task-sync-reask-1',
-            requestId: 'approval-sync-reask-1',
-            userId: '516801777',
-            notification: 'Tool `shell_exec` was denied and must be approved again.',
-            alwaysApproveAllowed: false as const,
-          },
-        }),
-      getBaseUrl: vi.fn(() => 'http://mcp-host.test'),
-      getTaskResult: vi.fn(),
-      sendApproval: vi.fn(async () => ({ success: true })),
-      sendDenial: vi.fn(),
-      sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
-      getCronResults: vi.fn(async () => []),
-      acknowledgeCronResult: vi.fn(),
-    }
-    const reader = new ChannelReader({
-      rpcClient,
-      adapters: new Map([['telegram', adapter]]),
-      channels: [makeChannel()],
-      sleep: async () => undefined,
-    })
-
-    await reader.handleMessages([makeMessage('run the denied tool', 'msg-sync-reask')])
-
-    const approval = sent.find(call => call.content.includes('must be approved again'))
-    const labels = (
-      approval?.options?.telegramInlineKeyboard as Array<Array<{ text: string }>> | undefined
-    )?.flatMap(row => row.map(button => button.text))
-    expect(labels).toEqual(['Approve', 'Deny'])
-    expect(rpcClient.sendMessage).toHaveBeenCalledTimes(2)
-
-    await reader.handleMessages([makeMessage('/approve always', 'msg-sync-reask-always')])
-    expect(rpcClient.sendApproval).toHaveBeenCalledWith(
-      '516801777',
-      'approval-sync-reask-1',
-      true,
-      'telegram',
-      'tg-chat-1'
-    )
-    expect(sent.map(call => call.content)).toContain('Approved. Processing...')
-    expect(sent.map(call => call.content)).not.toContain(
-      'Approved (always for this tool). Processing...'
-    )
-  })
-
   it('omits Always approve when the async send returns no task id', async () => {
     streamCalls.length = 0
     const sent: Array<{ content: string; options?: { telegramInlineKeyboard?: unknown } }> = []
@@ -714,7 +646,7 @@ describe('async progress flow — SSE-driven approval', () => {
 
     await reader.handleMessages([makeMessage('run the denied tool', 'msg-no-id-reask')])
 
-    // No taskId means no progress stream: the card comes from the sync branch.
+    // No taskId means no progress stream: the card comes from the send's own answer.
     expect(streamCalls).toHaveLength(0)
     const approval = sent.find(call => call.content.includes('must be approved again'))
     const labels = (

@@ -3,7 +3,6 @@ import { buildTelegramOperationalMessage } from '../channels/telegramOperational
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
 import type { MessageResponse } from '../rpcClient'
-import { caughtErrorSummary } from '../safeLog'
 import { awaitQueuedHandoffs } from '../testSupport/awaitQueuedHandoffs'
 import {
   type BindableMedium,
@@ -315,18 +314,6 @@ function suspendedProgressFrames(taskId: string, requestId: string): string[] {
       reason: 'approval_required',
     }),
   ]
-}
-
-/**
- * The error @slack/web-api raises when chat.postMessage fails
- * (`platformErrorFromResult`), which SlackAdapter.sendMessage logs and
- * rethrows (channels/slack.ts:717-720).
- */
-function slackPlatformError(error: string): Error {
-  return Object.assign(new Error(`An API error occurred: ${error}`), {
-    code: 'slack_webapi_platform_error',
-    data: { ok: false, error },
-  })
 }
 
 type EditCall = Parameters<ChannelAdapter['editMessage']>
@@ -673,25 +660,18 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       ])
     })
 
-    it('Slack entries written by the synchronous fallback are scoped to the receiving bot', async () => {
-      const { reader, rpc, adapter, sent } = await readerFor('slack')
+    it('Slack entries written from an answer without a task id are scoped to the receiving bot', async () => {
+      const { reader, rpc, sent } = await readerFor('slack')
       answerAsMcpHost(rpc)
-      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined)
-      const statusPostErrors: Error[] = []
 
       // One chat message seen by both bots: mcp-host answers the second
       // delivery with the task of the first (mcp-host/src/messageHandler.ts:414-421).
       for (const bot of [SLACK_BOT_A, SLACK_BOT_B]) {
         const requestId = 'approval-shared'
-        const taskId = `task-${requestId}`
-        // mcp-host accepts the async send, the status post fails, and
-        // channel-reader resends synchronously (main.ts handleMessages fallback).
-        vi.mocked(rpc.sendMessage)
-          .mockResolvedValueOnce({ success: true, taskId, status: 'pending' })
-          .mockResolvedValueOnce(waitingApproval(requestId, taskId))
-        const statusPostError = slackPlatformError('channel_not_found')
-        statusPostErrors.push(statusPostError)
-        vi.mocked(adapter.sendMessage).mockRejectedValueOnce(statusPostError)
+        // mcp-host answers the async send with the waiting approval itself.
+        vi.mocked(rpc.sendMessage).mockResolvedValueOnce(
+          waitingApproval(requestId, `task-${requestId}`)
+        )
         await expect(
           reader.handleSlackHandoff(slackHandoff(bot, `prime-${requestId}`, 'run the tool', true))
         ).resolves.toEqual({ ok: true })
@@ -707,23 +687,10 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
 
       expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
       expect(sent.at(-1)?.content).toBe('This approval request is no longer pending.')
-      // Witnesses that each entry came from the fallback write: an async send,
-      // the logged fallback, then a synchronous resend.
+      // Witness: each entry came from the answer to one async send.
       expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1]?.async === true)).toEqual([
         true,
-        false,
         true,
-        false,
-      ])
-      // The fallback logs through logCaughtError (safeLog.ts): one JSON line
-      // with the error's summary, not the raw error.
-      expect(
-        consoleError.mock.calls
-          .filter(call => String(call[0]).includes('"msg":"progress_flow_failed"'))
-          .map(call => JSON.parse(String(call[0])))
-      ).toEqual([
-        { level: 'error', msg: 'progress_flow_failed', ...caughtErrorSummary(statusPostErrors[0]) },
-        { level: 'error', msg: 'progress_flow_failed', ...caughtErrorSummary(statusPostErrors[1]) },
       ])
       // No progress stream opened, so no entry came from deliverApprovalPrompt.
       expect(fetchStub).not.toHaveBeenCalled()

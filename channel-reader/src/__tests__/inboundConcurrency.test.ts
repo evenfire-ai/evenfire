@@ -1037,7 +1037,7 @@ describe('ChannelReader inbound concurrency, auth ordering, retries & revocation
     await reader.handleMessages([msg])
     expect(adapter.sendMessage).toHaveBeenCalledWith(
       'C1',
-      expect.stringContaining('Host is restarting'),
+      "I couldn't confirm that this request started. Please wait a few minutes before sending it again.",
       undefined,
       undefined,
       undefined

@@ -131,8 +131,8 @@ interface PendingApprovalState {
   promptMessageId?: string
   /**
    * The tool's display name from mcp-host's `suspended` event, named in the
-   * decision confirmation. Absent on the synchronous paths, whose
-   * `waiting_approval` payload carries no tool name.
+   * decision confirmation. Absent when mcp-host answered the send itself with
+   * `waiting_approval`, which carries no tool name.
    */
   toolDisplayName?: string
   startResultPollingFallback?: () => void
@@ -218,6 +218,12 @@ function logHostRefusal(
 }
 
 const WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT = 'Workflow result could not be downloaded.'
+
+/** mcp-host may have created the task: the answer was lost or asks for a retry. */
+const CREATE_UNCONFIRMED_TEXT =
+  "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
+const CREATE_REFUSED_TEXT =
+  "I couldn't process this message. If it keeps happening, contact your admin."
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -749,7 +755,7 @@ function mcpHostSessionOf(msg: Message): string {
   return JSON.stringify([msg.sender, msg.channelType, msg.channelId, msg.threadId ?? ''])
 }
 
-/** The prompt for a synchronous waiting approval; `msg` is the message it answers. */
+/** The prompt for a send answered with a waiting approval; `msg` is the message it answers. */
 function renderedApprovalPrompt(
   msg: Message,
   approval: {
@@ -2946,55 +2952,9 @@ export class ChannelReader {
               suppressPermanentDedupe = true
             }
           } catch (err) {
+            // mcp-host may already run this message, so it is not sent again: a
+            // second submit is answered as a duplicate or starts a second run.
             logCaughtError('error', 'progress_flow_failed', err)
-            // Fall back to synchronous
-            const response = await this.rpcClient.sendMessage(runtimeMsg, { traceContext })
-            if (response.success && response.status === 'waiting_approval' && response.approval) {
-              const { taskId, requestId, userId } = response.approval
-              console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
-              const actionToken = newToolApprovalActionToken()
-              const entry: PendingApprovalState = {
-                taskId,
-                requestId,
-                userId,
-                channelType: msg.channelType,
-                channelId: msg.channelId,
-                originalMessage: msg,
-                createdAt: new Date(),
-                actionToken,
-                ...lastingGrantState(response.approval),
-              }
-              this.storePendingApproval(msg, entry)
-              const prompt = renderedApprovalPrompt(msg, response.approval, actionToken)
-              const promptMessageId = await this.sendReply(
-                msg,
-                prompt.notification,
-                undefined,
-                prompt.options
-              )
-              if (promptMessageId) entry.promptMessageId = promptMessageId
-            } else if (response.success && response.response) {
-              console.log('[Main] mcp-host response:')
-              console.log(`[Main]   Model: ${response.model}`)
-              console.log(
-                `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
-              )
-              if (response.usage) {
-                console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)
-              }
-              await this.sendReply(msg, response.response, response.attachments)
-            } else {
-              console.error(
-                `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-              )
-              if (response.error?.retryable) {
-                suppressPermanentDedupe = true
-                await this.sendReply(
-                  msg,
-                  `Unable to reach the assistant right now (${response.error.message || 'temporary error'}). Please try again shortly.`
-                )
-              }
-            }
           }
         } else {
           // Email (or adapterless unit test): synchronous flow
@@ -3028,9 +2988,9 @@ export class ChannelReader {
             }
             await this.sendReply(msg, response.response, response.attachments)
           } else {
-            console.error(
-              `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
-            )
+            logHostRefusal('error', 'create_refused', response.error, {
+              channelType: msg.channelType,
+            })
             if (response.error?.retryable) {
               suppressPermanentDedupe = true
             }
@@ -3508,7 +3468,7 @@ export class ChannelReader {
     const response = await this.rpcClient.sendMessage(msg, { async: true, traceContext })
 
     if (!response.taskId) {
-      console.log('[Main] No taskId returned from async send, falling back to sync')
+      console.log('[Main] No taskId returned from async send, using its answer')
       if (response.success && response.status === 'waiting_approval' && response.approval) {
         const { taskId, requestId, userId } = response.approval
         console.log(`[Main] Tool approval needed (task: ${taskId}, request: ${requestId})`)
@@ -3540,13 +3500,13 @@ export class ChannelReader {
           await this.sendReply(msg, response.response, response.attachments)
         }
       } else if (response.error) {
-        console.error(
-          `[Main] Failed to process message: ${response.error?.message ?? 'unknown error'}`
+        logHostRefusal('error', 'create_refused', response.error, {
+          channelType: msg.channelType,
+        })
+        await this.sendReply(
+          msg,
+          response.error.retryable ? CREATE_UNCONFIRMED_TEXT : CREATE_REFUSED_TEXT
         )
-        const replyText = response.error.retryable
-          ? `Unable to process your request right now (${response.error.message || 'temporary error'}). Please try again shortly.`
-          : `Error: ${response.error.message || 'Unable to process your request.'}`
-        await this.sendReply(msg, replyText)
         if (response.error.retryable) {
           return 'retryable_error'
         }
@@ -3559,14 +3519,28 @@ export class ChannelReader {
     const responseChannelId = this.replyChannelId(msg)
 
     // 2. Send initial processing message and capture messageId for editing.
-    const statusMessageId = await adapter.sendMessage(
-      responseChannelId,
-      '\u23f3 Processing your request...',
-      this.replyTargetMessageId(msg)
-    )
+    // Without it the run goes on unseen: every later text edits this message.
+    let statusMessageId: string | undefined
+    try {
+      statusMessageId = await adapter.sendMessage(
+        responseChannelId,
+        '\u23f3 Processing your request...',
+        this.replyTargetMessageId(msg),
+        undefined,
+        { runId: taskId }
+      )
+    } catch (err) {
+      logCaughtError('error', 'run_start_failed', err, { taskId, channelType: msg.channelType })
+      return 'ok'
+    }
 
     if (!statusMessageId) {
-      console.log('[Main] No messageId returned from initial status message; cannot edit-in-place')
+      logCaughtError(
+        'error',
+        'run_start_failed',
+        new Error('the status message was posted without a message id'),
+        { taskId, channelType: msg.channelType }
+      )
       return 'ok'
     }
 
@@ -4310,7 +4284,7 @@ export class ChannelReader {
 
     // A progress run on Slack, Teams or Telegram starts the result loop when it
     // starts. A loop that stopped at its deadline restarts here; a running loop
-    // keeps reading. Entries from the synchronous paths have no loop.
+    // keeps reading. An entry from a send answered without a task id has no loop.
     pending.startResultPollingFallback?.()
   }
 

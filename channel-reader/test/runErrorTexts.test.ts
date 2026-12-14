@@ -1,7 +1,7 @@
 /**
- * The texts a user sees when a run or a workflow result download fails. Each is
- * fixed and chosen by `retryable`; the Host's message is logged and reaches no
- * chat call.
+ * The texts a user sees when mcp-host refuses a message, and when a run or a
+ * workflow result download fails. Each is fixed and chosen by `retryable`; the
+ * Host's message is logged and reaches no chat call.
  *
  * Mocks only at the boundary: the Host client, the progress stream factory and
  * the channel adapter.
@@ -39,6 +39,9 @@ const TRY_AGAIN =
   "⚠️ Sorry, I couldn't finish this request because of a temporary problem. Please try again."
 const ASK_ADMIN =
   "⚠️ Sorry, I couldn't finish this request. If it keeps happening, contact your admin."
+const START_UNCONFIRMED =
+  "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
+const NOT_PROCESSED = "I couldn't process this message. If it keeps happening, contact your admin."
 const DOWNLOAD_FAILED = 'Workflow result could not be downloaded.'
 const WORKFLOW_RUN_ID = '11111111-2222-4333-8444-555555555555'
 
@@ -119,6 +122,31 @@ describe('run error texts', () => {
       await run.terminal('timeout')
 
       expect(run.fake.lastApplied()?.content).toBe(TRY_AGAIN)
+    })
+
+    // A redelivery is submitted again only after a retryable refusal.
+    it.each([
+      [true, START_UNCONFIRMED, 2],
+      [false, NOT_PROCESSED, 1],
+      [undefined, NOT_PROCESSED, 1],
+    ])('a send refused with retryable %s', async (retryable, text, submits) => {
+      const fake = new FakeAdapter(channelType)
+      const { reader, rpc } = buildReader(ChannelReader, [fake.adapter])
+      rpc.sendMessage.mockResolvedValue({
+        success: false,
+        error: { code: 'host_draining', message: HOST_TEXT, retryable },
+      })
+      const message = channelMessage(channelType, 'run the tool')
+
+      await reader.handleMessages([message])
+
+      expect(fake.sent.map(sent => sent.content)).toEqual([text])
+      expect(logged('create_refused')).toEqual([
+        expect.objectContaining({ channelType, errorCode: 'host_draining', message: HOST_TEXT }),
+      ])
+
+      await reader.handleMessages([message])
+      expect(rpc.sendMessage).toHaveBeenCalledTimes(submits)
     })
   })
 

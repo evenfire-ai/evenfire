@@ -610,9 +610,10 @@ export class RPCClient {
             console.log(`[RPC] Message processed successfully by ${result.model}`)
           }
         } else {
-          console.error(
-            `[RPC] Message processing failed: ${result.error?.message ?? 'unknown error'}`
-          )
+          logCaughtError('error', 'create_refused', result.error?.message || 'no error message', {
+            channelType: message.channelType,
+            errorCode: result.error?.code ?? null,
+          })
         }
 
         return result

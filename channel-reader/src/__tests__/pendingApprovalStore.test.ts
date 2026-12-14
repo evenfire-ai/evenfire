@@ -926,17 +926,17 @@ describe('S12: two prompts of two sessions in one slot', () => {
     expect(decisions(h)).toEqual([['approve', 'approval-1']])
   })
 
-  it('Telegram: a reply to the prompt the synchronous fallback posted decides that prompt', async () => {
+  it('Telegram: a reply to the prompt of an answer without a task id decides that prompt', async () => {
     const h = await harness()
     const first = buildThrough(BOT_A, firstTrigger())
     if (!first) throw new Error('the trigger was dropped by the producer')
-    // The asynchronous send fails, so the reader falls back to the
-    // synchronous send, which answers with the waiting approval.
-    vi.mocked(h.rpc.sendMessage)
-      .mockRejectedValueOnce(new Error('async send refused'))
-      .mockResolvedValueOnce(waitingApproval('task-1', 'approval-1', first.sender))
-    const fallback = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
-    const prompt1 = fallback.find(reply => reply.content === SERVER_TEXT)
+    // mcp-host answers the send with the waiting approval itself, so the
+    // prompt is a new message and not an edit of a status message.
+    vi.mocked(h.rpc.sendMessage).mockResolvedValueOnce(
+      waitingApproval('task-1', 'approval-1', first.sender)
+    )
+    const answers = await deliverAndCollect(h, () => h.reader.handleMessages([first]))
+    const prompt1 = answers.find(reply => reply.content === SERVER_TEXT)
     expect(prompt1?.messageId).toBeDefined()
     await triggerTelegram(h, BOT_A, secondTrigger(), 'task-2', 'approval-2')
     expect(storedEntries(h)).toBe(2)

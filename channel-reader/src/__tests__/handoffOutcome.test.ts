@@ -415,8 +415,9 @@ function quietLogs(): void {
   vi.spyOn(console, 'error').mockImplementation(() => undefined)
 }
 
-const UNABLE_TO_PROCESS = (message: string): string =>
-  `Unable to process your request right now (${message}). Please try again shortly.`
+const START_UNCONFIRMED =
+  "I couldn't confirm that this request started. Please wait a few minutes before sending it again."
+const NOT_PROCESSED = "I couldn't process this message. If it keeps happening, contact your admin."
 const NO_PENDING_APPROVAL =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
 const DECISION_NOT_RECORDED =
@@ -716,7 +717,7 @@ describe('create outcomes inside the job', () => {
   const httpRows: CreateRow[] = [429, 502, 503, 504, 400, 401, 404, 500].map(status => ({
     name: `${status}`,
     create: async () => json(status, { error: 'unavailable' }),
-    reply: UNABLE_TO_PROCESS(`HTTP ${status}: `),
+    reply: START_UNCONFIRMED,
     marked: false,
   }))
 
@@ -728,7 +729,7 @@ describe('create outcomes inside the job', () => {
       create: async () => {
         throw new TypeError('fetch failed')
       },
-      reply: UNABLE_TO_PROCESS('fetch failed'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     {
@@ -736,7 +737,7 @@ describe('create outcomes inside the job', () => {
       create: async () => {
         throw new DOMException('The operation was aborted due to timeout', 'TimeoutError')
       },
-      reply: UNABLE_TO_PROCESS('The operation was aborted due to timeout'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     {
@@ -746,7 +747,7 @@ describe('create outcomes inside the job', () => {
           success: false,
           error: { code: 'LLM_API_CALL_FAILED', message: 'model overloaded', retryable: true },
         }),
-      reply: UNABLE_TO_PROCESS('model overloaded'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     {
@@ -756,7 +757,7 @@ describe('create outcomes inside the job', () => {
           success: false,
           error: { code: 'LLM_API_CALL_FAILED', message: 'model overloaded', retryable: true },
         }),
-      reply: UNABLE_TO_PROCESS('model overloaded'),
+      reply: START_UNCONFIRMED,
       marked: false,
     },
     // R205c: a body that says it is not retryable ends the event.
@@ -767,7 +768,7 @@ describe('create outcomes inside the job', () => {
           success: false,
           error: { code: 'INVALID_REQUEST', message: 'message refused', retryable: false },
         }),
-      reply: 'Error: message refused',
+      reply: NOT_PROCESSED,
       marked: true,
     },
   ]
@@ -824,9 +825,7 @@ describe('create outcomes inside the job', () => {
       await drained
       // Liveness witness: the loop retried before it gave up.
       expect(host.createCount).toBeGreaterThan(1)
-      expect(sent.map(reply => reply.content)).toEqual([
-        UNABLE_TO_PROCESS('The assistant host is restarting. Please try again in a moment.'),
-      ])
+      expect(sent.map(reply => reply.content)).toEqual([START_UNCONFIRMED])
       expect(entries.has(entryKey('ev-draining'))).toBe(false)
     } finally {
       vi.useRealTimers()
