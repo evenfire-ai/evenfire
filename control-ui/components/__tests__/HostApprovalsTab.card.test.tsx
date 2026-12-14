@@ -2035,6 +2035,36 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(noticeSentences()).toEqual([LEFT_ALLOW_ALL_SENTENCE, manifestBannerText(null)])
         tab.unmount()
       })
+
+      it('security m-4 through the re-read: a save decided by step 13 keeps the manifest warning its own read showed', async () => {
+        // The PUT is applied but its answer is lost; the re-read then shows the
+        // ownership the write moved, as the recorded Control UI-edited Host.
+        const { fake, tab } = await showTab(undefined, { foo: fooFrom('host-server-side-applied') })
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        void put.arrived.then(() => put.dropResponse())
+        // The save's fresh read is the next GET of foo; its re-read is the second.
+        const reread = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        const edited = fooFrom('host-control-ui-edited')
+        void reread.arrived.then(() =>
+          reread.respondWith(200, {
+            ...edited,
+            spec: {
+              ...edited.spec,
+              approval: { ...(edited.spec.approval as Block), modeCeiling: 'auto' },
+            },
+          })
+        )
+        await clickSave()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        await settle()
+
+        expect(writes(fake).map(entry => [entry.applied, entry.delivered])).toEqual([[true, false]])
+        expect(reads(fake), 'the fresh read and the re-read').toHaveLength(2)
+        expect(noticeSentences()).toEqual([LEFT_ALLOW_ALL_SENTENCE, manifestBannerText(null)])
+        tab.unmount()
+      })
     })
 
     describe('each stop shows its message with focus on the banner, draft kept', () => {

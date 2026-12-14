@@ -732,11 +732,14 @@ export type SettingsSaveInput = {
  *   are the approval codes of the answer's `warnings`
  *   (`approvalWarningCodesOf`), in answer order; always `[]` after a read,
  *   which carries none, so a save whose answer was lost shows none.
- *   `manifestBefore` is set, with `via: 'response'` only, when the read the
- *   answered PUT was built on showed a manifest managing `spec.approval`: the
- *   apiserver moves a field's ownership to the manager whose Update changed
- *   it, so the answer can show no Apply ownership after the card's write
- *   (as the switch's `manifestBefore`).
+ *   `manifestBefore` is set when a PUT of this save was applied or may have
+ *   been (`via: 'response'`, and `via: 'reread'` after the step-13 re-read)
+ *   and the read that PUT was built on showed a manifest managing
+ *   `spec.approval`: the apiserver moves a field's ownership to the manager
+ *   whose Update changed it, so the answer or the re-read can show no Apply
+ *   ownership after the card's write (as the switch's `manifestBefore`). The
+ *   step-4 read follows no applied write of this save (an earlier attempt's
+ *   PUT met a 409), so it carries its own signal and no `manifestBefore`.
  * - `conflict`: a setting the card owns changed since the base (step 4).
  * - `created_elsewhere`: the block appeared or disappeared since the base
  *   (step 3, `APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
@@ -912,15 +915,29 @@ function cardSettingValues(settings: CardSettings): Record<string, unknown> {
 }
 
 /**
+ * The manifest signal of `fresh`, the read a PUT of this save was built on,
+ * for a `saved` that PUT decides: set only when that read showed a manifest.
+ */
+function manifestBeforeOf(fresh: HostResource): { manifestBefore?: ManifestSignal } {
+  const manifestBefore = manifestSignal(fresh)
+  return manifestBefore.managed ? { manifestBefore } : {}
+}
+
+/**
  * The card save's step 13 (`rereadHolding`): saved from the re-read, with no
- * warnings (a warning in the lost answer is not shown), or maybe.
+ * warnings (a warning in the lost answer is not shown) and the manifest
+ * signal of `fresh`, the read the PUT that may have landed was built on; or
+ * maybe.
  */
 async function decideSettingsFromReread(
   clock: ApprovalClock,
-  input: SettingsSaveInput
+  input: SettingsSaveInput,
+  fresh: HostResource
 ): Promise<SettingsSaveOutcome> {
   const stored = await rereadHolding(clock, input.host, block => holdsSettings(block, input.draft))
-  if (stored) return { kind: 'saved', stored, via: 'reread', warnings: [] }
+  if (stored) {
+    return { kind: 'saved', stored, via: 'reread', warnings: [], ...manifestBeforeOf(fresh) }
+  }
   return { kind: 'maybe', message: MAYBE_MESSAGE }
 }
 
@@ -941,7 +958,7 @@ async function putSettings(
   // Steps 11 and 12.
   if (after.step === 'stop') return after.outcome
   // Step 13.
-  if (after.step === 'reread') return decideSettingsFromReread(clock, input)
+  if (after.step === 'reread') return decideSettingsFromReread(clock, input, fresh)
 
   // Step 9: against the draft, not the request, so a fault in step 5 is not
   // reported as saved. A CRD default counts as stored.
@@ -958,13 +975,12 @@ async function putSettings(
   // Step 10, with the answer's approval warnings: `stored` is without them.
   // The read the PUT was built on gives the manifest signal the answer may no
   // longer show, as for the switch.
-  const manifestBefore = manifestSignal(fresh)
   return {
     kind: 'saved',
     stored: after.stored,
     via: 'response',
     warnings: approvalWarningCodesOf(after.answer),
-    ...(manifestBefore.managed ? { manifestBefore } : {}),
+    ...manifestBeforeOf(fresh),
   }
 }
 
