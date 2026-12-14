@@ -1138,6 +1138,14 @@ export interface ChatMetadata {
    * moves `updatedAt` removes it. Only main sets it.
    */
   updatedAtFromServer?: true
+  /**
+   * The server took a turn of this chat: a stored message carries the task the
+   * server created or the server's turn number. A chat started here without it
+   * (a first send that failed or was withdrawn) has nothing on the server to
+   * list it, so the lists keep it as a local draft. Set by main and never
+   * cleared.
+   */
+  serverAcknowledged?: true
 }
 
 /** Fields a new index entry starts with; ignored when the entry already exists. */

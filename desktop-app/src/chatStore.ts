@@ -175,6 +175,13 @@ function visibleMessageCount(messages: ChatMessage[]): number {
   )
 }
 
+/** The same sign of a server answer that `removeMessages` refuses to drop a turn for. */
+function hasServerAcknowledgedTurn(messages: ChatMessage[]): boolean {
+  return messages.some(
+    message => Boolean(message.task_id) || messageServerTurnNumber(message) !== undefined
+  )
+}
+
 function pageEntry(file: string, messages: ChatMessage[]): ChatPageEntry {
   const serverTurns = messages
     .map(messageServerTurnNumber)
@@ -250,6 +257,9 @@ function parseChatIndex(raw: string): ParsedChatIndex {
     if (metadata.origin !== undefined && metadata.origin !== 'local') delete metadata.origin
     if (metadata.updatedAtFromServer !== undefined && metadata.updatedAtFromServer !== true) {
       delete metadata.updatedAtFromServer
+    }
+    if (metadata.serverAcknowledged !== undefined && metadata.serverAcknowledged !== true) {
+      delete metadata.serverAcknowledged
     }
   }
   // One malformed tombstone must not condemn the whole catalog (and with it every
@@ -2314,6 +2324,7 @@ export class ChatStore {
         chat.messageCount = displayMessageCount
         Object.assign(chat, aggregate)
       }
+      if (hasServerAcknowledgedTurn(messages)) chat.serverAcknowledged = true
       if (options.touchUpdatedAt !== false) {
         chat.updatedAt = new Date().toISOString()
         delete chat.updatedAtFromServer
@@ -2432,6 +2443,7 @@ export class ChatStore {
           chat.messageCount = (chat.messageCount ?? 0) + visibleMessageCount(newMessages)
           chat.errorCount = (chat.errorCount ?? 0) + (delta.errorCount ?? 0)
           chat.toolCallCount = (chat.toolCallCount ?? 0) + (delta.toolCallCount ?? 0)
+          if (hasServerAcknowledgedTurn(newMessages)) chat.serverAcknowledged = true
           chat.updatedAt = new Date().toISOString()
           delete chat.updatedAtFromServer
           await this.saveIndex(agentRef, index)
