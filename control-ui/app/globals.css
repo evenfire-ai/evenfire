@@ -5622,6 +5622,143 @@ td.cu-registry-description {
   border-bottom: none;
 }
 
+/* The card's edit view: the highest-mode and policy radio groups. */
+.cu-host-approvals-tab__card-group {
+  display: grid;
+  gap: var(--cu-space-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: none;
+}
+
+.cu-host-approvals-tab__card-legend {
+  margin-bottom: var(--cu-space-1);
+  padding: 0;
+  color: var(--cu-text-muted);
+  font-size: var(--cu-font-size-sm);
+}
+
+/* One radio: its label, the line beside it, and a mode's Details under the line. */
+.cu-host-approvals-tab__card-option {
+  display: grid;
+  grid-template-columns: minmax(11rem, 16rem) minmax(0, 1fr);
+  gap: var(--cu-space-05) var(--cu-space-3);
+  align-items: start;
+}
+
+.cu-host-approvals-tab__card-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--cu-space-2);
+  font-weight: var(--cu-font-weight-medium);
+  line-height: var(--cu-line-height-normal);
+  cursor: pointer;
+}
+
+.cu-host-approvals-tab__card-option-line {
+  color: var(--cu-text-soft);
+  font-size: var(--cu-font-size-sm);
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approvals-tab__card-details {
+  display: grid;
+  grid-column: 2;
+  gap: var(--cu-space-2);
+}
+
+.cu-host-approvals-tab__card-details > summary {
+  width: fit-content;
+  color: var(--cu-link);
+  font-size: var(--cu-font-size-sm);
+  cursor: pointer;
+}
+
+.cu-host-approvals-tab__card-details > summary:focus-visible {
+  outline: 2px solid var(--cu-focus);
+  outline-offset: 2px;
+}
+
+/* The channel table (the shared embedded DataTable): each channel type's
+   switch and, under "Only listed people", its list, with the switch note and
+   the how-to link under it. */
+.cu-host-approvals-tab__card-channels {
+  display: grid;
+  gap: var(--cu-space-2);
+  justify-items: start;
+  min-width: 0;
+}
+
+/* Rows hold text areas, so each cell starts at the top of its row. The
+   channel names are row headers, padded and ruled as the shared cells are. */
+.cu-host-approvals-tab__card-table tbody td,
+.cu-host-approvals-tab__card-table tbody th[scope='row'] {
+  vertical-align: top;
+}
+
+.cu-host-approvals-tab__card-table tbody th[scope='row'] {
+  padding: var(--cu-space-2) var(--cu-space-3);
+  border-bottom: 1px solid var(--cu-border-subtle);
+  font-weight: var(--cu-font-weight-medium);
+  text-align: left;
+}
+
+.cu-host-approvals-tab__card-table tbody tr:last-child th[scope='row'] {
+  border-bottom: 0;
+}
+
+.cu-host-approvals-tab__card-listed {
+  display: grid;
+  gap: var(--cu-space-1);
+  min-width: 0;
+}
+
+/* A channel blocked for listed people outside this page, with Unblock. */
+.cu-host-approvals-tab__card-blocked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--cu-space-1) var(--cu-space-2);
+  margin: 0;
+  color: var(--cu-warning);
+  font-size: var(--cu-font-size-sm);
+  line-height: var(--cu-line-height-normal);
+}
+
+.cu-host-approvals-tab__card-blocked p {
+  margin: 0;
+}
+
+/* The errors and hints of a list the admin changed. */
+.cu-host-approvals-tab__card-messages {
+  display: grid;
+  gap: var(--cu-space-05);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Cancel and Save, below the Result lines and the channel settings note. */
+.cu-host-approvals-tab__card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--cu-space-2);
+  padding-top: var(--cu-space-3);
+  border-top: 1px solid var(--cu-border-subtle);
+}
+
+.cu-host-approvals-tab__card-actions .cu-btn--primary {
+  min-width: var(--cu-create-action-min-width);
+}
+
+.cu-host-approvals-tab__card-dirty {
+  margin-right: auto;
+  color: var(--cu-warning);
+  font-size: var(--cu-font-size-sm);
+}
+
 .cu-host-approvals-tab__rows {
   display: grid;
   margin: 0;
@@ -5733,6 +5870,15 @@ td.cu-registry-description {
   .cu-host-approvals-tab__row {
     grid-template-columns: minmax(0, 1fr);
     gap: var(--cu-space-1);
+  }
+
+  /* A radio's line and Details go under its label. */
+  .cu-host-approvals-tab__card-option {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cu-host-approvals-tab__card-details {
+    grid-column: 1;
   }
 }
 

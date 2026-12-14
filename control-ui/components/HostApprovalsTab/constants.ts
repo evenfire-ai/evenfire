@@ -1,15 +1,18 @@
 import {
+  CLUSTER_DEFAULT_TEXT,
   FIRST_SAVE_POLICY_OPTIONS,
   RECONFIRM_NOT_SENT_MESSAGE,
 } from '@components/HostApprovalSection/constants'
 import type { ApprovalCeiling, FirstSavePolicy } from '@components/HostApprovalSection/types'
 import type {
   EffectiveApproval,
+  HighestMode,
   MessagingChannel,
   SessionChannelType,
 } from '@lib/approvalEffective'
 import {
   APPROVAL_CREATED_ELSEWHERE_MESSAGE,
+  type CardPolicyChoice,
   IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
   TOOLS_CHANGED_MESSAGE,
@@ -109,6 +112,13 @@ export function manualDescription(skip: string): string {
 /** The Skip list of an agent with approval settings and no Skip override. */
 export const NO_SKIP_TEXT = 'none'
 
+/**
+ * The Skip list of an agent with no approval settings of its own: mcp-host
+ * then reads the tools from the cluster default. Manual's "Details" in the
+ * edit view shows it.
+ */
+export const CLUSTER_DEFAULT_SKIP_TEXT = 'any the cluster default sets to Skip, not shown here'
+
 export function neverAskSummary(count: number): string {
   return `Tools that never ask (${count})`
 }
@@ -191,6 +201,96 @@ export function policyText(policy: EffectiveApproval['policy']): string {
   return firstSavePolicyLabel(policy === 'open' ? 'channel_users' : 'cli_only')
 }
 
+// ── Modes and channels: the edit view ──────────────────────────────────────
+
+/**
+ * Each highest mode's one line in the edit view (spec section 6.2). For the
+ * first three, "Details" discloses the full description the read view shows.
+ */
+export const HIGHEST_MODE_LINES: Readonly<Record<HighestMode, string>> = {
+  manual: 'Gated tool calls ask, with exceptions.',
+  auto: 'Read-only shell runs after a model check.',
+  allow_all: 'Gated calls run with no card, including tools set to Required.',
+  fixed_channels_only: 'Desktop and email stay at Manual.',
+}
+
+/** The highest-mode radios, in the order the edit view shows them. */
+export const HIGHEST_MODE_CHOICES: ReadonlyArray<{ value: HighestMode; label: string }> = [
+  { value: 'manual', label: MODE_LABELS.manual },
+  { value: 'auto', label: MODE_LABELS.auto },
+  { value: 'allow_all', label: MODE_LABELS.allow_all },
+  { value: 'fixed_channels_only', label: FIXED_CHANNELS_ONLY_LABEL },
+]
+
+export const DETAILS_LABEL = 'Details'
+
+/**
+ * The policy radios (spec section 6.2): each writes `defaultPolicy`, and the
+ * line under each says who runs above Manual from a channel under it.
+ */
+export const POLICY_CHOICES: ReadonlyArray<{
+  value: CardPolicyChoice
+  label: string
+  description: string
+}> = [
+  {
+    value: 'channel_users',
+    label: firstSavePolicyLabel('channel_users'),
+    description: "No limit by person. Each channel's switch decides.",
+  },
+  {
+    value: 'designated_approvers',
+    label: DESIGNATED_APPROVERS_LABEL,
+    description:
+      "Sessions of the people listed for a channel type may run above Manual where that channel allows it. Everyone else's sessions there run at Manual.",
+  },
+  {
+    value: 'cli_only',
+    label: firstSavePolicyLabel('cli_only'),
+    description:
+      'Every Telegram, Slack, Teams and email chat runs at Manual. Tool approval cards there tell people to approve through the CLI, and workflow cards through the configured approval channel.',
+  },
+]
+
+/** The policy group on an agent with no approval settings of its own, where no radio is checked. */
+export const INHERITED_POLICY_TEXT = `${CLUSTER_DEFAULT_TEXT} Choose one to save.`
+
+/** The policy group for a stored policy that is none of the three, where no radio is checked. */
+export function unknownPolicyChoiceText(value: string): string {
+  return `${policyText({ unknown: value })}. Choose a policy to save.`
+}
+
+/** The channel table's column headers. */
+export const CHANNEL_COLUMN_LABEL = 'Channel'
+export const MAY_RUN_ABOVE_MANUAL_LABEL = 'May run above Manual'
+/** Shown only while "Only listed people" is chosen. */
+export const LISTED_PEOPLE_LABEL = 'Listed people'
+
+/** The hint under each channel's "Listed people" text area. */
+export const LISTED_PEOPLE_HINTS: Readonly<Record<MessagingChannel, string>> = {
+  telegram: 'One Telegram user ID per line.',
+  slack: 'One Slack member ID per line.',
+  teams: 'One Teams user ID per line, as the bot receives it.',
+  email: `One address per line, exactly as the From header has it. Capital letters count. ${EMAIL_APPROVER_NOTE}`,
+}
+
+/** Under the channel table: what each channel's switch does. */
+export const CHANNEL_SWITCH_NOTE =
+  'Telegram, Slack, Teams: on runs chats at the highest mode, for the people the policy allows; off keeps them at Manual. Email: on lets a sender raise their own chat by sending "approval-mode auto" or "approval-mode allow-all", up to the highest mode.'
+
+export const HOW_TO_FIND_IDS_LABEL = 'How to find these IDs'
+
+/**
+ * A channel whose stored `enabled` is false, under "Only listed people": no
+ * control sets `enabled` (decision 18); "Unblock" removes it from the draft.
+ */
+export const BLOCKED_ROW_TEXT = `${BLOCKED_FOR_LISTED_TEXT}. Set outside this page: the people listed here stay at Manual.`
+export const UNBLOCK_LABEL = 'Unblock'
+export const UNBLOCKED_TEXT = 'Unblocked. Save to apply.'
+
+export const CANCEL_LABEL = 'Cancel'
+export const SAVE_LABEL = 'Save'
+
 // ── Set to Manual now ──────────────────────────────────────────────────────
 
 export const SET_MANUAL_LABEL = 'Set to Manual now'
@@ -212,6 +312,8 @@ const APPROVALS_HOW_TO_URL =
 export const HOW_TO_CHANGE_URL = `${APPROVALS_HOW_TO_URL}#approval-modes`
 /** The how-to's kill-switch section, which says what the switch does not stop. */
 export const KILL_SWITCH_HOW_TO_URL = `${APPROVALS_HOW_TO_URL}#kill-switch`
+/** "How to find these IDs", beside the card's listed people: the how-to's section on the policy. */
+export const HOW_TO_FIND_IDS_URL = `${APPROVALS_HOW_TO_URL}#approver-policy`
 
 /** The per-tool section's anchor, which the switch's message links to. */
 export const PER_TOOL_SECTION_ID = 'approval-per-tool-overrides'

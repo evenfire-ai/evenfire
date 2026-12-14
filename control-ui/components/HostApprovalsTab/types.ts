@@ -1,7 +1,7 @@
 import type { ReactNode, Ref } from 'react'
 import type { ToastOptions } from '@components/Toast/types'
 import type { HostResource } from '@lib/api'
-import type { HighestMode, MessagingChannel } from '@lib/approvalEffective'
+import type { HighestMode, MessagingChannel, SessionChannelType } from '@lib/approvalEffective'
 import type { ApprovalDisplayView, ApprovalTabState } from '@lib/hostApprovalDisplay'
 import type {
   CardPolicyChoice,
@@ -107,6 +107,15 @@ export interface ReadRowProps {
   children?: ReactNode
 }
 
+export interface ResultRowProps {
+  /** The approval block the lines read. */
+  block: Record<string, unknown>
+  /** The policy is the cluster default's, which the page cannot show (`resultLineOf`). */
+  policyFromClusterDefault: boolean
+  /** The notes under a chat type's line; none when absent. */
+  notesOf?: (channel: SessionChannelType) => readonly string[]
+}
+
 export interface LoadErrorBannerProps {
   message: string
   /** A load is running: Retry waits for it to settle. */
@@ -159,12 +168,37 @@ export type ModesCardInput = {
   ownBlockCreations: number
 }
 
+/** One message of the "Listed people" parser, on its line (counted from 1, blank lines too). */
+export type ListedPeopleMessage = { line: number; message: string }
+
+/**
+ * A channel's "Listed people" as the card reads them. Only a list the admin
+ * changed is validated (spec section 6.2): an unchanged one has no errors
+ * and no hints.
+ */
+export type ListedPeopleState = {
+  /** What Save sends for the channel: the base list when unchanged, else the entries as typed. */
+  approvers: string[]
+  /** Errors of a changed list; they block Save while "Only listed people" is chosen. */
+  errors: ListedPeopleMessage[]
+  /** Hints of a changed list; they never block Save. */
+  hints: ListedPeopleMessage[]
+}
+
 export type ModesCard = {
   state: ModesCardState
   /** The draft differs from the base on effective values, or a policy was chosen with no block. */
   isDirty: boolean
   /** What Save sends; null while an error, a missing policy or an unknown policy blocks Save. */
   saveInput: SettingsDraft | null
+  /** Each channel's listed people, with the errors and hints the edit view shows. */
+  listed: Record<MessagingChannel, ListedPeopleState>
+  /**
+   * The block the draft stands for: the block Save would build on the base,
+   * with the base's own `defaultPolicy` (or none) while no policy is chosen.
+   * The edit view's Result lines read it.
+   */
+  draftBlock: Record<string, unknown>
   edit(): void
   cancel(): void
   close(editSession: number): void
@@ -199,6 +233,16 @@ export type ModesCardToolsWrite = {
   readGeneration: number | undefined
   /** The answer's generation; undefined when unknown. */
   generation: number | undefined
+}
+
+/** The card's edit view (spec section 6.2, "Edit view"). */
+export type ModesCardEditProps = {
+  card: ModesCard
+  /** The tab's newest load has not settled: the Save release. */
+  loadPending: boolean
+  /** A save of this card runs: Save, Cancel and every control are disabled. */
+  saving: boolean
+  onSave: () => void
 }
 
 /** What the tab passes the Modes and channels card. */

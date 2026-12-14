@@ -30,10 +30,21 @@ import {
   cardSettingsOf,
 } from '@lib/approvalEffective'
 import { generationOf } from '@lib/hostApprovalDisplay'
-import type { CardPolicyChoice, SettingsBase, SettingsDraft } from '@lib/hostApprovalSave'
+import {
+  type CardPolicyChoice,
+  type SettingsBase,
+  type SettingsDraft,
+  buildSettingsBlock,
+} from '@lib/hostApprovalSave'
 import { isPlainObject } from '@lib/unknownValue'
 import { parseListedPeople } from './listedPeople'
-import type { CardDraft, ModesCard, ModesCardInput, ModesCardState } from './types'
+import type {
+  CardDraft,
+  ListedPeopleState,
+  ModesCard,
+  ModesCardInput,
+  ModesCardState,
+} from './types'
 
 export type { CardDraft, ModesCardState } from './types'
 
@@ -105,43 +116,49 @@ function settledOn(
   return { stored, base, draft: draftOf(base), editing, editSession, changedElsewhere: false }
 }
 
-/** A channel's listed people as the draft holds them, and whether they have errors that count. */
-type ListedList = { approvers: string[]; hasErrors: boolean }
+type ListedLists = Record<MessagingChannel, ListedPeopleState>
 
 /**
  * Only a list the admin changed is validated, and a stored list the admin did
  * not change is sent as the base holds it (spec section 6.2). A text equal to
  * the one Edit seeded is the base list, whatever it holds (a blank or repeated
- * entry included). Any other text's errors count only when its entries
- * differ from the base list as a set, and block Save only while "Only listed
- * people" is chosen (`saveInputOf`).
+ * entry included). Any other text is validated only when its entries differ
+ * from the base list as a set; its errors block Save only while "Only listed
+ * people" is chosen (`saveInputOf`), and its hints never do.
  */
-function listedListOf(state: ModesCardState, channel: MessagingChannel): ListedList {
+function listedListOf(state: ModesCardState, channel: MessagingChannel): ListedPeopleState {
   const was = cardSettingsOf(state.base.block).channels[channel].approvers
   const text = state.draft.channels[channel].listedText
-  if (text === seedTextOf(state.base.block, channel)) return { approvers: was, hasErrors: false }
-  const { entries, errors } = parseListedPeople(text, channel)
+  if (text === seedTextOf(state.base.block, channel)) {
+    return { approvers: was, errors: [], hints: [] }
+  }
+  const { entries, errors, hints } = parseListedPeople(text, channel)
   const changed = JSON.stringify([...new Set(entries)].sort()) !== JSON.stringify(was)
-  return { approvers: entries, hasErrors: changed && errors.length > 0 }
+  return changed
+    ? { approvers: entries, errors, hints }
+    : { approvers: entries, errors: [], hints: [] }
 }
 
-function listedListsOf(state: ModesCardState): Record<MessagingChannel, ListedList> {
-  const lists = {} as Record<MessagingChannel, ListedList>
+function listedListsOf(state: ModesCardState): ListedLists {
+  const lists = {} as ListedLists
   for (const channel of MESSAGING_CHANNELS) lists[channel] = listedListOf(state, channel)
   return lists
 }
 
-/** The draft's settings on effective values; a policy not chosen reads as the base's. */
-function draftSettingsOf(
-  state: ModesCardState,
-  lists: Record<MessagingChannel, ListedList>
-): CardSettings {
-  const { draft } = state
-  const channels: Record<string, unknown> = {}
+/** Each channel's switch, `enabled` and listed people as Save sends them. */
+function draftChannelsOf(state: ModesCardState, lists: ListedLists): SettingsDraft['channels'] {
+  const channels = {} as SettingsDraft['channels']
   for (const channel of MESSAGING_CHANNELS) {
-    const { allowModeChange, enabled } = draft.channels[channel]
+    const { allowModeChange, enabled } = state.draft.channels[channel]
     channels[channel] = { allowModeChange, enabled, approvers: lists[channel].approvers }
   }
+  return channels
+}
+
+/** The draft's settings on effective values; a policy not chosen reads as the base's. */
+function draftSettingsOf(state: ModesCardState, lists: ListedLists): CardSettings {
+  const { draft } = state
+  const channels = draftChannelsOf(state, lists)
   const settings = cardSettingsOf({
     ...(draft.highestMode === 'fixed_channels_only' ? {} : { modeCeiling: draft.highestMode }),
     ...(draft.policy === null ? {} : { defaultPolicy: draft.policy }),
@@ -164,24 +181,47 @@ function isDirtyState(state: ModesCardState): boolean {
   return differences.length > 0 || (state.draft.policy !== null && !state.base.blockExists)
 }
 
-function saveInputOf(state: ModesCardState): SettingsDraft | null {
+function saveInputOf(state: ModesCardState, lists: ListedLists): SettingsDraft | null {
   const { draft } = state
   if (draft.policy === null) return null
-  const lists = listedListsOf(state)
   // The lists show, with their errors, only under "Only listed people"; a list
   // hidden by a change of policy is saved as it is (spec section 6.2).
   if (
     draft.policy === 'designated_approvers' &&
-    MESSAGING_CHANNELS.some(channel => lists[channel].hasErrors)
+    MESSAGING_CHANNELS.some(channel => lists[channel].errors.length > 0)
   ) {
     return null
   }
-  const channels = {} as SettingsDraft['channels']
-  for (const channel of MESSAGING_CHANNELS) {
-    const { allowModeChange, enabled } = draft.channels[channel]
-    channels[channel] = { allowModeChange, enabled, approvers: lists[channel].approvers }
+  return {
+    highestMode: draft.highestMode,
+    policy: draft.policy,
+    channels: draftChannelsOf(state, lists),
   }
-  return { highestMode: draft.highestMode, policy: draft.policy, channels }
+}
+
+/**
+ * The block the draft stands for (`ModesCard.draftBlock`): Save's own build
+ * (`buildSettingsBlock`) on the base, so a Result line shows what saving the
+ * draft gives, a malformed stored `channels` included. While no policy is
+ * chosen, the block keeps the base's `defaultPolicy`, an unknown one
+ * included, or has none on an agent with no settings of its own; the build
+ * needs a policy, and the one it is given is taken back out.
+ */
+function draftBlockOf(state: ModesCardState, lists: ListedLists): Record<string, unknown> {
+  const { base, draft } = state
+  const block = buildSettingsBlock(base.block, base, {
+    highestMode: draft.highestMode,
+    policy: draft.policy ?? 'channel_users',
+    channels: draftChannelsOf(state, lists),
+  })
+  if (draft.policy === null) {
+    if (base.block !== undefined && Object.hasOwn(base.block, 'defaultPolicy')) {
+      block.defaultPolicy = base.block.defaultPolicy
+    } else {
+      delete block.defaultPolicy
+    }
+  }
+  return block
 }
 
 function sameDraft(a: CardDraft, b: CardDraft): boolean {
@@ -454,13 +494,17 @@ export function useModesCard(input: ModesCardInput): ModesCard {
     )
   }, [])
 
+  const listed = useMemo(() => listedListsOf(held.card), [held.card])
   const isDirty = useMemo(() => isDirtyState(held.card), [held.card])
-  const saveInput = useMemo(() => saveInputOf(held.card), [held.card])
+  const saveInput = useMemo(() => saveInputOf(held.card, listed), [held.card, listed])
+  const draftBlock = useMemo(() => draftBlockOf(held.card, listed), [held.card, listed])
 
   return {
     state: held.card,
     isDirty,
     saveInput,
+    listed,
+    draftBlock,
     edit,
     cancel,
     close,

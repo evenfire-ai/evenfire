@@ -10,9 +10,9 @@ import {
   cardSettingsOf,
   effectiveApproval,
 } from '@lib/approvalEffective'
-import { skipOverrides } from '@lib/approvalToolCatalog'
 import { getProviderDisplayLabel } from '@lib/llm'
-import { NeverAskList, ReadRow } from './ReadViews'
+import { ModesCardEdit } from './ModesCardEdit'
+import { NeverAskList, ReadRow, ResultRow, manualDescriptionOf } from './ReadViews'
 import {
   ALLOW_ALL_DESCRIPTION,
   AUTO_DESCRIPTION,
@@ -27,15 +27,10 @@ import {
   JUDGE_NOTE,
   MODES_CARD_TITLE,
   MODE_LABELS,
-  NO_SKIP_TEXT,
-  RESULT_CHANNEL_LABELS,
-  RESULT_LABEL,
   WHO_CAN_RAISE_LABEL,
   listedPeopleNote,
-  manualDescription,
   policyText,
 } from './constants'
-import { RESULT_CHANNELS, resultLineOf } from './resultLines'
 import type { ModesCardProps } from './types'
 import { useModesCard } from './useModesCard'
 
@@ -57,14 +52,12 @@ function highestModeRow(block: Block): { value: string; notes: string[]; manualA
         notes: [FIXED_CHANNELS_ONLY_NOTE, FIXED_CHANNEL_ALLOW_ALL_DESCRIPTION],
         manualApplies: true,
       }
-    case 'manual': {
-      const skip = skipOverrides(effectiveApproval(block).tools).join(', ') || NO_SKIP_TEXT
+    case 'manual':
       return {
         value: MODE_LABELS.manual,
-        notes: [manualDescription(skip)],
+        notes: [manualDescriptionOf(block, false)],
         manualApplies: true,
       }
-    }
     case 'auto':
       return { value: MODE_LABELS.auto, notes: [AUTO_DESCRIPTION], manualApplies: false }
     case 'allow_all':
@@ -102,31 +95,18 @@ function listedNotes(
 }
 
 /**
- * The Modes and channels card (spec section 6.2): the highest mode, the
- * shell judge, who can run above Manual from a channel, and the Result line
- * of each chat type.
- *
- * Everything it shows comes from the card's base (`useModesCard`), which takes
- * the block's existence from the settings source, not from the composed Host:
- * in the display state's late-answer window the composed Host can carry an
- * empty block while the settings source has none, and the card then reads as
- * an agent with no approval settings of its own. Only the judge row's provider
- * comes from the Host the card last took.
- *
- * Its heading takes the focus from code only, after a Retry that loads, so
- * keyboard users are not dropped to the page body. Edit opens an edit session
- * of the card's state.
+ * The read view (spec section 6.2, "Read view") of the card's base: the
+ * highest mode, the shell judge, the policy, and each chat type's Result line.
  */
-export function ModesCard({ stored, source, ownBlockCreations, headingRef }: ModesCardProps) {
-  const titleId = useId()
-  const card = useModesCard({ stored, source, ownBlockCreations })
-  const { base, stored: shown } = card.state
-  // With no Host there is nothing to read: the tab shows its skeleton or its
-  // load error instead.
-  if (shown === null) return null
-
-  const block: Block = base.block ?? {}
-  const inheriting = !base.blockExists
+function ReadView({
+  block,
+  inheriting,
+  shown,
+}: {
+  block: Block
+  inheriting: boolean
+  shown: HostResource
+}) {
   const approval = effectiveApproval(block)
   const mode = highestModeRow(block)
   // The judge works in Auto, which a session can reach only under a stored
@@ -136,15 +116,7 @@ export function ModesCard({ stored, source, ownBlockCreations, headingRef }: Mod
   // cluster default, which the page cannot show.
   const listedPolicy = !inheriting && approval.policy === 'designated_approvers'
   return (
-    <section aria-labelledby={titleId} className="cu-host-approvals-tab__group">
-      <div className="cu-host-approvals-tab__card-header">
-        <h3 className="cu-host-approvals-tab__title" id={titleId} ref={headingRef} tabIndex={-1}>
-          {MODES_CARD_TITLE}
-        </h3>
-        <Button size="sm" variant="ghost" onClick={card.edit}>
-          {EDIT_LABEL}
-        </Button>
-      </div>
+    <>
       <dl className="cu-host-approvals-tab__rows">
         <ReadRow label={HIGHEST_MODE_LABEL} notes={mode.notes} value={mode.value}>
           {mode.manualApplies ? <NeverAskList /> : null}
@@ -160,25 +132,71 @@ export function ModesCard({ stored, source, ownBlockCreations, headingRef }: Mod
           label={WHO_CAN_RAISE_LABEL}
           value={inheriting ? CLUSTER_DEFAULT_TEXT : policyText(approval.policy)}
         />
-        <div className="cu-host-approvals-tab__row">
-          <dt className="cu-host-approvals-tab__label">{RESULT_LABEL}</dt>
-          <dd className="cu-host-approvals-tab__detail">
-            <dl className="cu-host-approvals-tab__rows cu-host-approvals-tab__card-result">
-              {RESULT_CHANNELS.map(channel => (
-                <ReadRow
-                  key={channel}
-                  label={RESULT_CHANNEL_LABELS[channel]}
-                  notes={listedNotes(block, channel, listedPolicy)}
-                  value={
-                    resultLineOf(block, channel, { policyFromClusterDefault: inheriting }).text
-                  }
-                />
-              ))}
-            </dl>
-          </dd>
-        </div>
+        <ResultRow
+          block={block}
+          notesOf={channel => listedNotes(block, channel, listedPolicy)}
+          policyFromClusterDefault={inheriting}
+        />
       </dl>
       <p className="cu-host-approvals-tab__note">{CHANNEL_SETTINGS_NOTE}</p>
+    </>
+  )
+}
+
+/**
+ * The Modes and channels card (spec section 6.2): the highest mode, the
+ * shell judge, who can run above Manual from a channel, and the Result line
+ * of each chat type.
+ *
+ * Everything it shows comes from the card's base (`useModesCard`), which takes
+ * the block's existence from the settings source, not from the composed Host:
+ * in the display state's late-answer window the composed Host can carry an
+ * empty block while the settings source has none, and the card then reads as
+ * an agent with no approval settings of its own. Only the judge row's provider
+ * comes from the Host the card last took.
+ *
+ * Its heading takes the focus from code only, after a Retry that loads, so
+ * keyboard users are not dropped to the page body. Edit opens the edit view
+ * (`ModesCardEdit`) on an edit session of the card's state; the heading stays
+ * in both views. Save there is not wired to the save protocol yet: it shows
+ * whether the draft can be saved, and sends nothing.
+ */
+export function ModesCard({
+  stored,
+  source,
+  loadPending,
+  ownBlockCreations,
+  headingRef,
+}: ModesCardProps) {
+  const titleId = useId()
+  const card = useModesCard({ stored, source, ownBlockCreations })
+  const { base, stored: shown, editing } = card.state
+  // With no Host there is nothing to read: the tab shows its skeleton or its
+  // load error instead.
+  if (shown === null) return null
+
+  return (
+    <section aria-labelledby={titleId} className="cu-host-approvals-tab__group">
+      <div className="cu-host-approvals-tab__card-header">
+        <h3 className="cu-host-approvals-tab__title" id={titleId} ref={headingRef} tabIndex={-1}>
+          {MODES_CARD_TITLE}
+        </h3>
+        {editing ? null : (
+          <Button size="sm" variant="ghost" onClick={card.edit}>
+            {EDIT_LABEL}
+          </Button>
+        )}
+      </div>
+      {editing ? (
+        <ModesCardEdit
+          card={card}
+          loadPending={loadPending}
+          saving={false}
+          onSave={() => undefined}
+        />
+      ) : (
+        <ReadView block={base.block ?? {}} inheriting={!base.blockExists} shown={shown} />
+      )}
     </section>
   )
 }

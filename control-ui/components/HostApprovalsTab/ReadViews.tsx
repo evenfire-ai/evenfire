@@ -1,12 +1,34 @@
 'use client'
 
 import React from 'react'
-import { neverAskTools } from '@lib/approvalToolCatalog'
-import { neverAskSummary } from './constants'
-import type { ReadRowProps } from './types'
+import { effectiveApproval } from '@lib/approvalEffective'
+import { neverAskTools, skipOverrides } from '@lib/approvalToolCatalog'
+import {
+  CLUSTER_DEFAULT_SKIP_TEXT,
+  NO_SKIP_TEXT,
+  RESULT_CHANNEL_LABELS,
+  RESULT_LABEL,
+  manualDescription,
+  neverAskSummary,
+} from './constants'
+import { RESULT_CHANNELS, resultLineOf } from './resultLines'
+import type { ReadRowProps, ResultRowProps } from './types'
 
 /** Every tool chat registers that runs without a card (mcp-host's producer fixture). */
 const NEVER_ASK_TOOLS = neverAskTools()
+
+/**
+ * Manual's full description for an agent's block: its Skip list, or on an
+ * agent with no approval settings of its own the cluster default's, which
+ * the page cannot show.
+ */
+export function manualDescriptionOf(
+  block: Record<string, unknown> | undefined,
+  inheriting: boolean
+): string {
+  if (inheriting) return manualDescription(CLUSTER_DEFAULT_SKIP_TEXT)
+  return manualDescription(skipOverrides(effectiveApproval(block).tools).join(', ') || NO_SKIP_TEXT)
+}
 
 /** One row of a read view: a label, its value, and notes under the value. */
 export function ReadRow({ label, value, notes = [], children }: ReadRowProps) {
@@ -47,5 +69,31 @@ export function NeverAskList() {
         ))}
       </ul>
     </details>
+  )
+}
+
+/**
+ * The card's Result row: one line per chat type, from `resultLineOf`, in the
+ * order of `RESULT_CHANNELS`. The read view gives it the base's block, and
+ * each line's notes; the edit view gives it the draft's block, so the lines
+ * follow every change of the draft.
+ */
+export function ResultRow({ block, policyFromClusterDefault, notesOf }: ResultRowProps) {
+  return (
+    <div className="cu-host-approvals-tab__row">
+      <dt className="cu-host-approvals-tab__label">{RESULT_LABEL}</dt>
+      <dd className="cu-host-approvals-tab__detail">
+        <dl className="cu-host-approvals-tab__rows cu-host-approvals-tab__card-result">
+          {RESULT_CHANNELS.map(channel => (
+            <ReadRow
+              key={channel}
+              label={RESULT_CHANNEL_LABELS[channel]}
+              notes={notesOf?.(channel)}
+              value={resultLineOf(block, channel, { policyFromClusterDefault }).text}
+            />
+          ))}
+        </dl>
+      </dd>
+    </div>
   )
 }

@@ -451,9 +451,9 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
           load that lands keeps its result and its focus. */}
       <OffSwitch host={view.host} result={view.switchResult} onSetManual={setManual} />
       {view.snapshot !== null && view.settingsSource !== null ? (
-        // The card shows its read view only, which is never dirty: this tab's
-        // own writes reach it as new data (`stored`, `source`), it starts no
-        // save, and so nothing calls its `onSettled`.
+        // The card's Save is not wired to the save protocol yet: it starts no
+        // save, so nothing calls its `onSettled`. This tab's own writes reach
+        // it as new data (`stored`, `source`) only.
         <ModesCard
           headingRef={headingRef}
           host={view.host}
