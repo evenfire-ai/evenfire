@@ -603,6 +603,16 @@ transitional mode. control-api signs a short-lived edge assertion (RS256, at mos
   ServiceAccount the API server refuses the pods the previous HCC creates, and
   without the Roles a reader pod on that ServiceAccount cannot list
   CommunicationChannels or read their Secrets.
+
+  If your reader image is private and you added `imagePullSecrets` to
+  ServiceAccount `clerum-channel-reader`, they do not carry over: HCC creates
+  each `channel-reader-<HOST>` ServiceAccount without `imagePullSecrets` and
+  sets none on the reader Deployment. Give the nodes read access to the
+  registry before this rollout. Otherwise add the `imagePullSecrets` to every
+  `channel-reader-<HOST>` ServiceAccount, also for each Host created later, and
+  delete the reader pods created before you did: a pod takes them from its
+  ServiceAccount only when it is created. HCC keeps them, because it never
+  updates a reader ServiceAccount that exists.
 - **Key sync after every overlay apply.** From this release every Desktop →
   Host route depends on `CLERUM_AUTH_JWT_PUBLIC_KEY` in `mcp-host-config`;
   before it, only `POST /v1/runtime/compact` and session search did. An
