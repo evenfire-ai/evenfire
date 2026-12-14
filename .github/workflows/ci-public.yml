@@ -148,6 +148,9 @@ jobs:
       - name: Install producer-backed test dependencies
         run: bash scripts/ci/install-test-producer-dependencies.sh desktop-app
 
+      - name: Use Ubuntu package sources for Desktop and Chromium
+        run: bash scripts/ci/use-ubuntu-apt-sources.sh
+
       # keytar is a native Desktop dependency. When its prebuild is unavailable,
       # node-gyp requires libsecret development metadata on Linux.
       - name: Install Desktop native build prerequisite
@@ -827,6 +830,10 @@ jobs:
               printf '%s\n' "$listed" | grep -Fq 'Control UI connector survives provisioning and runtime restarts'
             fi
           done
+
+      - name: Use Ubuntu package sources for Profile UI Chromium
+        if: matrix.service == 'external-rest-api'
+        run: bash scripts/ci/use-ubuntu-apt-sources.sh
 
       - name: Install Profile UI recovery Chromium
         if: matrix.service == 'external-rest-api'
