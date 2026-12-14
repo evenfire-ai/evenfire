@@ -174,6 +174,9 @@ describe('a chat whose first send the server never took (L-F1)', () => {
   })
 
   it('S-16-2e: a first send answered without a task stays listed until the catalog lists it', async () => {
+    // Main's store is bound to the signed-in identity: the mark the listing
+    // proves reaches the disk.
+    clerum.bindAuthority(HOOK_SCOPE)
     const view = await mounted()
     const k = await newChatFirstSend(view, 'answered')
 
@@ -190,6 +193,7 @@ describe('a chat whose first send the server never took (L-F1)', () => {
 
     expect(latestIds(view)).not.toContain(k)
     expect(listIds(view)).not.toContain(k)
+    expect((await indexEntry(k))?.serverAcknowledged).toBe(true)
   })
 
   it('S-16-2h: a session the host created without a turn does not make the failed chat leave', async () => {
