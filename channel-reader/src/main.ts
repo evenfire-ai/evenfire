@@ -16,7 +16,7 @@ import {
   deliverSlackAnswer,
   deliverSlackAnswerOutcome,
 } from './channels/slackDelivery'
-import { channelRunErrorText } from './channels/slackText'
+import { runErrorText } from './channels/slackText'
 import { config } from './config'
 import {
   CredentialsResolver,
@@ -178,6 +178,46 @@ const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
  * longer be decided: unknown, no longer waiting, or expired.
  */
 const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
+/**
+ * The code mcp-host sends when a denied call was cancelled and its request is
+ * used up, but the denial could not be stored.
+ */
+const DENIAL_NOT_SAVED_CODE = 'denial_not_saved'
+
+/** The reply to a tool decision that failed. The cause is logged, never shown. */
+function toolDecisionFailureText(code: string | undefined): string {
+  if (code === APPROVAL_NOT_PENDING_CODE) return 'This approval request is no longer pending.'
+  if (code === DENIAL_NOT_SAVED_CODE) {
+    return "The tool will not be executed, but I couldn't save your denial."
+  }
+  return "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
+}
+
+function logApprovalDecisionRefused(
+  result: { error?: string; code?: string },
+  requestId: string
+): void {
+  logCaughtError('warn', 'approval_decision_refused', result.error ?? 'no error message', {
+    requestId,
+    errorCode: result.code ?? null,
+  })
+}
+
+/** Log the error of an mcp-host answer. Its message reaches no chat. */
+function logHostRefusal(
+  level: 'error' | 'warn',
+  event: string,
+  error: { code?: string; message?: string; retryable?: boolean } | undefined,
+  fields: Record<string, string>
+): void {
+  logCaughtError(level, event, error?.message || 'no error message', {
+    ...fields,
+    errorCode: error?.code ?? null,
+    retryable: error?.retryable ?? null,
+  })
+}
+
+const WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT = 'Workflow result could not be downloaded.'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -1754,9 +1794,13 @@ export class ChannelReader {
     }
     const result = await this.rpcClient.downloadWorkflowResultByRun(message, workflowRunId)
     if (!result.success) {
+      logHostRefusal('warn', 'workflow_result_download_failed', result.error, {
+        channelType: message.channelType,
+        workflowRunId,
+      })
       await adapter.sendMessage(
         message.channelId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
         replyTarget
       )
       return
@@ -2147,9 +2191,13 @@ export class ChannelReader {
     )
     const attachment = result.attachments?.[0]
     if (!result.success || !attachment) {
+      logHostRefusal('warn', 'workflow_result_download_failed', result.error, {
+        channelType: message.channelType,
+        workflowRunId: handoff.workflowRunId,
+      })
       await adapter.sendMessage(
         handoff.providerConversationId,
-        result.error?.message || 'Workflow result could not be downloaded.',
+        WORKFLOW_RESULT_DOWNLOAD_FAILED_TEXT,
         handoff.providerReplyToMessageId || undefined
       )
       return { ok: true }
@@ -3779,11 +3827,8 @@ export class ChannelReader {
                 await sendForRun('', result.attachments)
               }
             } else if (result.error) {
-              const errorText =
-                msg.channelType === 'slack'
-                  ? channelRunErrorText(result.error.message ?? 'unknown error')
-                  : `Error: ${result.error.message ?? 'Unknown error'}`
-              await writeTerminalText(errorText)
+              logHostRefusal('error', 'run_failed', result.error, { taskId })
+              await writeTerminalText(runErrorText(result.error.retryable))
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
               console.log(`[Main] Final error delivered for task ${taskId} via ${msg.channelType}`)
@@ -3999,10 +4044,9 @@ export class ChannelReader {
             acceptProgressUpdates = false
             terminalDeliveryStarted = true
             try {
+              // A run that ran out of time can work on another try.
               await writeTerminalText(
-                terminal.status === 'timeout'
-                  ? channelRunErrorText('timed out')
-                  : 'Request cancelled.'
+                terminal.status === 'timeout' ? runErrorText(true) : 'Request cancelled.'
               )
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
@@ -4013,12 +4057,9 @@ export class ChannelReader {
           } else if (terminal.status === 'failed' && terminal.error) {
             acceptProgressUpdates = false
             terminalDeliveryStarted = true
+            logHostRefusal('error', 'run_failed', terminal.error, { taskId })
             try {
-              await writeTerminalText(
-                msg.channelType === 'slack'
-                  ? channelRunErrorText(terminal.error.message)
-                  : `Error: ${terminal.error.message}`
-              )
+              await writeTerminalText(runErrorText(terminal.error.retryable))
               finalDelivered = true
               this.clearPendingApprovalForTask(msg, taskId)
             } catch (err) {
@@ -4203,14 +4244,15 @@ export class ChannelReader {
         await pending.updateStatusAfterDecision?.(denial)
         await this.sendReply(msg, denial)
       } else {
+        logApprovalDecisionRefused(result, requestId)
         if (result.code === APPROVAL_NOT_PENDING_CODE) {
           this.deletePendingApprovalIfHolds(approvalKey, requestId)
-          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+          await this.sendReply(msg, toolDecisionFailureText(result.code))
         } else if (result.outcomeUnknown && unknownOutcomeCopy === 'neutral') {
           // The pending approval stays stored, so the user can choose again.
           await this.sendReply(msg, TOOL_APPROVAL_UNCONFIRMED_COPY)
         } else {
-          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+          await this.sendReply(msg, toolDecisionFailureText(result.code))
         }
       }
       return
@@ -4237,11 +4279,12 @@ export class ChannelReader {
           pending.channelId
         )
     if (!result.success) {
+      logApprovalDecisionRefused(result, requestId)
       // mcp-host will never decide this request: forget it, so the next
       // command reaches the live request of the slot.
       if (result.code === APPROVAL_NOT_PENDING_CODE) {
         this.deletePendingApprovalIfHolds(approvalKey, requestId)
-        await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        await this.sendReply(msg, toolDecisionFailureText(result.code))
         return
       }
       // A call that threw keeps the pending approval stored, so the user can
@@ -4250,7 +4293,7 @@ export class ChannelReader {
         msg,
         result.outcomeUnknown && unknownOutcomeCopy === 'neutral'
           ? TOOL_APPROVAL_UNCONFIRMED_COPY
-          : `Failed to send approval: ${result.error ?? 'unknown error'}`
+          : toolDecisionFailureText(result.code)
       )
       return
     }

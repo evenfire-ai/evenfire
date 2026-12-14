@@ -46,7 +46,7 @@
  */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText, runErrorText } from '../src/channels/slackText'
+import { runErrorText } from '../src/channels/slackText'
 import {
   type ChannelReaderClass,
   type ChannelType,
@@ -346,31 +346,33 @@ interface Real {
 /** The run being set up or driven: the sleep and log hooks report to it. */
 let current: Real | undefined
 
-function hostErrorText(channel: ChannelType): string {
-  return channel === 'slack' ? channelRunErrorText(HOST_ERROR) : `Error: ${HOST_ERROR}`
-}
-
-/** `onTerminal`'s text for a `failed` event (`src/main.ts:2458-2462`). */
-function failedEventText(channel: ChannelType): string {
-  return channel === 'slack' ? channelRunErrorText(TERMINAL_ERROR) : `Error: ${TERMINAL_ERROR}`
-}
+/**
+ * The run error texts name no cause, so the fixtures keep the sources apart by
+ * `retryable`: a stored Host error is not retryable and a `failed` event is, as
+ * `onTerminal` treats every `timeout` event.
+ */
+const HOST_ERROR_TEXT = runErrorText(false)
+const RETRYABLE_ERROR_TEXT = runErrorText(true)
 
 const CANCELLED_TEXT = 'Request cancelled.'
-const TIMED_OUT = channelRunErrorText('timed out')
 
 /** The text of a `cancelled`, `timeout` or `failed` terminal event. */
 function isEventText(r: Real, content: string): boolean {
   return (
-    content === CANCELLED_TEXT || content === TIMED_OUT || content === failedEventText(r.channel)
+    content === CANCELLED_TEXT ||
+    (content === RETRYABLE_ERROR_TEXT && !isSlackDeliveryErrorText(r, content))
   )
 }
 
 /**
  * The error text `deliverSlackAnswer` writes when the answer could not be
  * posted. No generated failure is permanent, so it always asks for another try.
+ * An event shows the same text, so the open write decides whose it is; an event
+ * that starts during a read's write fails S-h in `Terminal`, and a delivery
+ * during an event's write fails it on its first call, which carries the answer.
  */
 function isSlackDeliveryErrorText(r: Real, content: string): boolean {
-  return r.channel === 'slack' && content === runErrorText(true)
+  return r.channel === 'slack' && content === RETRYABLE_ERROR_TEXT && r.write?.source === 'read'
 }
 
 /**
@@ -380,7 +382,7 @@ function isSlackDeliveryErrorText(r: Real, content: string): boolean {
 function isFinalText(r: Real, content: string): boolean {
   return (
     content.includes(ANSWER) ||
-    content === hostErrorText(r.channel) ||
+    content === HOST_ERROR_TEXT ||
     isEventText(r, content) ||
     isSlackDeliveryErrorText(r, content)
   )
@@ -1183,7 +1185,7 @@ class Terminal implements Cmd {
             error: {
               code: 'model_failure',
               message: TERMINAL_ERROR,
-              retryable: false,
+              retryable: true,
               provider: 'model',
             },
           })

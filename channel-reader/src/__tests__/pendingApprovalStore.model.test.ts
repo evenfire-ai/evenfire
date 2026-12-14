@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import fc from 'fast-check'
-import { channelRunErrorText } from '../channels/slackText'
+import { runErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -71,10 +71,8 @@ const AMBIGUOUS_NOTICE =
 const NOT_WAITING_PROMPT_NOTICE_TELEGRAM =
   'The message you replied to has no approval waiting. Use the buttons on a current ' +
   'approval message, or reply to that message with the command.'
-function refusal(kind: Decision, requestId: string): string {
-  const verb = kind === 'approve' ? 'approval' : 'denial'
-  return `Failed to send ${verb}: No pending approval for request ${requestId}`
-}
+/** The reply to a decision that mcp-host refuses as no longer pending. */
+const NOT_PENDING_REPLY = 'This approval request is no longer pending.'
 
 type Decision = 'approve' | 'deny'
 
@@ -999,11 +997,7 @@ async function runDecision(
   // L1, S-A, S-B, S-D: exactly one decision, for the entry the model holds.
   expect(decided).toEqual([{ kind: decision, requestId: expected.requestId, success }])
   expect(replies.map(r => r.content)).toEqual([
-    success
-      ? typed
-        ? typedAck(decision, expected)
-        : ACK[decision]
-      : refusal(decision, expected.requestId),
+    success ? (typed ? typedAck(decision, expected) : ACK[decision]) : NOT_PENDING_REPLY,
   ])
   bump(model, 'decisionRpcs')
   if (!success) bump(model, 'refusals')
@@ -1656,11 +1650,11 @@ class TerminalCommand implements Cmd {
       })
     )
     await settle(real)
-    // A failed run on Slack shows the run error text (main.ts onTerminal,
-    // channelRunErrorText); the other channels show `Error: <message>`.
+    // A failed run shows the fixed run error text on every channel (main.ts
+    // onTerminal); the Host's message is only logged.
     const text = {
       completed: 'All done.',
-      failed: task.kind === 'slack' ? channelRunErrorText('boom') : 'Error: boom',
+      failed: runErrorText(false),
       cancelled: 'Request cancelled.',
     }[this.status]
     for (const [i, copy] of task.copies.entries()) {
@@ -1854,9 +1848,9 @@ class SecondDecisionWhileTaskAsksAgainCommand implements Cmd {
     expect(replies).toHaveLength(2)
     expect(replies.filter(r => r === ACK.approve)).toHaveLength(1)
     for (const reply of replies.filter(r => r !== ACK.approve)) {
-      expect([refusal('approve', r1), NO_PENDING_REPLY]).toContain(reply)
+      expect([NOT_PENDING_REPLY, NO_PENDING_REPLY]).toContain(reply)
     }
-    expect(replies.filter(r => r === refusal('approve', r1)).length).toBe(decided.length - 1)
+    expect(replies.filter(r => r === NOT_PENDING_REPLY).length).toBe(decided.length - 1)
     for (const copy of task.copies) modelDecide(model, copy.scope, task.id, r1)
     // Two replies; the decided press also edits its copy's status and starts its poll.
     expectIO(model, 2, 1)
@@ -1961,9 +1955,7 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     } else {
       const success = predictedSuccess(model, before)
       expect(decided).toEqual([{ kind: this.decision, requestId: before.requestId, success }])
-      expect(replies).toEqual([
-        success ? typedAck(this.decision, before) : refusal(this.decision, before.requestId),
-      ])
+      expect(replies).toEqual([success ? typedAck(this.decision, before) : NOT_PENDING_REPLY])
       applyDecision(model, before, success, this.decision)
     }
     await recordPrompts(model, real, task, r2)

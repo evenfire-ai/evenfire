@@ -371,9 +371,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
     })
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a', '/approve', true))
     expect(approvedRequestIds(rpc)).toEqual(['approval-shared'])
-    expect(sent.at(-1)?.content).toBe(
-      'Failed to send approval: No pending approval for request approval-shared'
-    )
+    expect(sent.at(-1)?.content).toBe('This approval request is no longer pending.')
 
     // The refusal removed A's entry: the next command finds nothing.
     await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_A, 'approve-a-2', '/approve', true))
@@ -662,9 +660,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
 
       expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
-      expect(sent.at(-1)?.content).toBe(
-        'Failed to send approval: No pending approval for request approval-shared'
-      )
+      expect(sent.at(-1)?.content).toBe('This approval request is no longer pending.')
       // Both entries came from the async path: one stream per delivery,
       // opened on the producer's URL, after an async send.
       expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
@@ -710,9 +706,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       await reader.handleSlackHandoff(slackHandoff(SLACK_BOT_B, 'approve-b', '/approve', true))
 
       expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
-      expect(sent.at(-1)?.content).toBe(
-        'Failed to send approval: No pending approval for request approval-shared'
-      )
+      expect(sent.at(-1)?.content).toBe('This approval request is no longer pending.')
       // Witnesses that each entry came from the fallback write: an async send,
       // the logged fallback, then a synchronous resend.
       expect(vi.mocked(rpc.sendMessage).mock.calls.map(call => call[1]?.async === true)).toEqual([
@@ -815,9 +809,7 @@ describe('pending tool approvals are scoped to the receiving bot', () => {
       ).resolves.toEqual({ ok: true })
 
       expect(approvedRequestIds(rpc)).toEqual(['approval-shared', 'approval-shared'])
-      expect(sent.at(-1)?.content).toBe(
-        'Failed to send approval: No pending approval for request approval-shared'
-      )
+      expect(sent.at(-1)?.content).toBe('This approval request is no longer pending.')
       expect(fetchStub.mock.calls.map(call => String(call[0]))).toEqual([
         progressStreamUrl('task-approval-shared'),
         progressStreamUrl('task-approval-shared'),

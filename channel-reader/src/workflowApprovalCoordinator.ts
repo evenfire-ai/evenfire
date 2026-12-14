@@ -48,6 +48,16 @@ type TeamsThreadTarget = {
   replyToMessageId: string
 }
 
+/** The reply to a workflow decision that failed. The cause is logged, never shown. */
+const WORKFLOW_DECISION_FAILED_TEXT =
+  "I couldn't record your workflow decision. Please try again. If it keeps happening, contact your admin."
+
+function logWorkflowDecisionRefused(error: string | undefined, approvalRequestId: string): void {
+  logCaughtError('warn', 'workflow_decision_refused', error ?? 'no error message', {
+    approvalRequestId,
+  })
+}
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -102,10 +112,8 @@ export class WorkflowApprovalCoordinator {
     }
     const result = await this.rpcClient.sendWorkflowApprovalDecision(decisionPayload)
     if (!result.success) {
-      await this.sendReply(
-        msg,
-        `Failed to record workflow approval: ${result.error ?? 'unknown error'}`
-      )
+      logWorkflowDecisionRefused(result.error, resolvedCommand.approvalRequestId)
+      await this.sendReply(msg, WORKFLOW_DECISION_FAILED_TEXT)
       return
     }
 
@@ -141,10 +149,8 @@ export class WorkflowApprovalCoordinator {
     }
     const result = await this.rpcClient.sendWorkflowApprovalDecision(decisionPayload)
     if (!result.success) {
-      await this.sendReply(
-        msg,
-        `Failed to record workflow approval: ${result.error ?? 'unknown error'}`
-      )
+      logWorkflowDecisionRefused(result.error, command.approvalRequestId)
+      await this.sendReply(msg, WORKFLOW_DECISION_FAILED_TEXT)
       return
     }
 

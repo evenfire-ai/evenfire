@@ -401,7 +401,7 @@ describe('Slack long replies', () => {
     await vi.advanceTimersByTimeAsync(31 * 60 * 1000)
     expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).toContain('Saved answer')
     expect(editMessage.mock.calls.map(call => String(call[2])).join('\n')).not.toContain(
-      "couldn't finish this request (timed out)"
+      "couldn't finish this request"
     )
   }, 30_000)
 

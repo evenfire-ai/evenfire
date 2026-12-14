@@ -17,6 +17,7 @@
  * prompt for another request, and the next poll delivers the answer.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { runErrorText } from '../src/channels/slackText'
 import type { ChannelAdapter } from '../src/types'
 import {
   type ChannelReaderClass,
@@ -221,9 +222,9 @@ describe('telegram runs whose status edits fail', () => {
       await vi.advanceTimersByTimeAsync(POLL)
 
       await expectEditRejected(run)
-      expect(sentContaining(run, TOOL_ERROR)).toBe(1)
+      expect(sentContaining(run, runErrorText(undefined))).toBe(1)
       await vi.advanceTimersByTimeAsync(10 * POLL)
-      expect(sentContaining(run, TOOL_ERROR)).toBe(1)
+      expect(sentContaining(run, runErrorText(undefined))).toBe(1)
     })
 
     it('"Done." for a completed result with no response, logged as delivered after the send', async () => {

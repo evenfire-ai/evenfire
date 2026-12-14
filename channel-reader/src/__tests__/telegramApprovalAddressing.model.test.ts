@@ -128,10 +128,8 @@ type Outcome =
   | 'chat'
   | 'workflow'
 
-/** mcp-host's answer to a second decision of one request (stateMachine.ts:1204-1206, :1230). */
-function refusedReply(requestId: string): string {
-  return `Failed to send approval: No pending approval for request ${requestId}`
-}
+/** The reply when mcp-host refuses a second decision of one request. */
+const REFUSED_REPLY = 'This approval request is no longer pending.'
 
 type Copy = {
   key: string
@@ -656,9 +654,8 @@ function violationsAtRest(model: Model, real: Real): string[] {
       noPending: replies.filter(content => content === NO_PENDING_REPLY).length,
       notWaitingPrompt: replies.filter(content => content === NOT_WAITING_PROMPT_REPLY).length,
       approved: replies.filter(content => content === APPROVED_REPLY).length,
-      refused: replies.filter(
-        content => copy.requestId !== null && content === refusedReply(copy.requestId)
-      ).length,
+      refused: replies.filter(content => copy.requestId !== null && content === REFUSED_REPLY)
+        .length,
       replies: replies.length,
     }
     const reached = copy.outcome !== 'dropped'

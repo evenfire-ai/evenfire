@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { runErrorText } from '../channels/slackText'
 import { buildTelegramOperationalMessage } from '../channels/telegramOperationalMessage'
 import type { SlackMessageHandoff, TeamsMessageHandoff } from '../handoffServer'
 import { ChannelReader, type ChannelReaderOptions } from '../main'
@@ -1023,7 +1024,7 @@ describe('S33: one chat message through bots A and B, one task id', () => {
       ['approve', 'approval-shared'],
     ])
     expect(pressB.map(reply => reply.content)).toEqual([
-      'Failed to send approval: No pending approval for request approval-shared',
+      'This approval request is no longer pending.',
     ])
 
     // B's entry was removed: its button now reaches the handler, which finds
@@ -1121,7 +1122,9 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       approveRouteAnswers.push({ success: true })
 
       const first = await typeApprove(h, stalePrompt)
-      expect(first.map(reply => reply.content)).toEqual([`Failed to send approval: ${error}`])
+      expect(first.map(reply => reply.content)).toEqual([
+        'This approval request is no longer pending.',
+      ])
       const second = await typeApprove(h)
       expect(second.map(reply => reply.content)).toEqual(['Approved. Processing...'])
       expect(decisions(h)).toEqual([
@@ -1153,7 +1156,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
       })
     )
     expect(denial.map(reply => reply.content)).toEqual([
-      'Failed to send denial: No pending approval for request approval-2',
+      'This approval request is no longer pending.',
     ])
     const approval = await typeApprove(h)
     expect(approval.map(reply => reply.content)).toEqual(['Approved. Processing...'])
@@ -1167,14 +1170,11 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     [
       'an answer without the code',
       { success: false, error: 'No pending approval for request approval-2' },
-      'Failed to send approval: No pending approval for request approval-2',
     ],
-    [
-      'a thrown fetch',
-      new Error('connect ECONNREFUSED'),
-      'Failed to send approval: connect ECONNREFUSED',
-    ],
-  ])('control, %s: the entry stays', async (_name, answer, reply) => {
+    ['a thrown fetch', new Error('connect ECONNREFUSED')],
+  ])('control, %s: the entry stays', async (_name, answer) => {
+    const reply =
+      "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
     const h = await harness()
     const stalePrompt = await staleNewerEntry(h)
     approveRouteAnswers.push(answer, answer)
@@ -1243,7 +1243,7 @@ describe('S16: a decision refused as not pending removes its stale entry', () =>
     await press2
     expect(h.replies.slice(repliesBefore).map(reply => reply.content)).toEqual([
       'Approved. Processing...',
-      'Failed to send approval: No pending approval for request approval-1',
+      'This approval request is no longer pending.',
     ])
     expect(storedEntries(h)).toBe(1)
 
@@ -1430,7 +1430,7 @@ describe('S17: after the task asks again, ends or is cancelled, a prompt of anot
             error: { code: 'llm_error', message: 'boom', retryable: false, provider: 'fixture' },
           })
         )
-        await waitForEdit(h, statusMessageId, content => content === 'Error: boom')
+        await waitForEdit(h, statusMessageId, content => content === runErrorText(false))
       },
       afterwards: 'miss',
     },

@@ -419,6 +419,8 @@ const UNABLE_TO_PROCESS = (message: string): string =>
   `Unable to process your request right now (${message}). Please try again shortly.`
 const NO_PENDING_APPROVAL =
   'No pending approval found. Send a message first that triggers a tool requiring approval.'
+const DECISION_NOT_RECORDED =
+  "I couldn't record your decision. Please try again. If it keeps happening, contact your admin."
 const APPROVED = 'Approved. Processing...'
 /** The status message an async task posts first (main.ts handleMessageWithProgress). */
 const PROCESSING = '⏳ Processing your request...'
@@ -1033,7 +1035,7 @@ describe('Slack hand-offs that report their own failures', () => {
     const workflowRunId = '11111111-2222-4333-8444-555555555555'
     const downloadPath = '/v1/runtime/workflow-results/latest'
 
-    // R126: a failed download posts the download's own failure text.
+    // A failed download posts a fixed text; the Host's error goes to the log.
     const failedDownload = await harness()
     failedDownload.host.workflowResult = async () => json(404, { error: 'run fixture not found' })
     await expect(
@@ -1044,7 +1046,9 @@ describe('Slack hand-offs that report their own failures', () => {
     ).resolves.toEqual({ ok: true })
     await flush()
     expect(failedDownload.host.count(downloadPath)).toBe(1)
-    expect(failedDownload.sent.map(reply => reply.content)).toEqual(['run fixture not found'])
+    expect(failedDownload.sent.map(reply => reply.content)).toEqual([
+      'Workflow result could not be downloaded.',
+    ])
     // The click was accepted before its delivery ran, so it keeps its accept
     // mark whatever the delivery's outcome; a user's new click is a new Key.
     expect([...failedDownload.entries.keys()]).toEqual([acceptKey('ev-download-404')])
@@ -1501,7 +1505,7 @@ describe('Slack tool-approval clicks', () => {
   // keep their failure text"; every case goes through the queue.
   it('other callers keep the failure text when an approval call throws', async () => {
     quietLogs()
-    const failure = 'Failed to send approval: fetch failed'
+    const failure = DECISION_NOT_RECORDED
 
     // Case 1: a tool-approval action through the Teams hand-off.
     const teamsHost = new FakeMcpHost()
@@ -1578,9 +1582,7 @@ describe('Slack tool-approval clicks', () => {
     await answered.reader.handleSlackHandoff(slackHandoff('ev-refused', `tool:a:${CLICK_TOKEN}`))
     await answered.reader.flushConversationQueues()
     expect(answered.host.approveCount).toBe(1)
-    expect(answered.sent.map(reply => reply.content)).toEqual([
-      'Failed to send approval: Approval request not found',
-    ])
+    expect(answered.sent.map(reply => reply.content)).toEqual([DECISION_NOT_RECORDED])
 
     // The deny button: a throw gets the same neutral copy.
     const denied = await harness()
@@ -1619,7 +1621,7 @@ describe('Slack tool-approval clicks', () => {
     await notPending.reader.flushConversationQueues()
     expect(notPending.host.approveCount).toBe(1)
     expect(notPending.sent.map(reply => reply.content)).toEqual([
-      'Failed to send approval: No pending approval for request request-fixture',
+      'This approval request is no longer pending.',
       NO_PENDING_APPROVAL,
     ])
 
@@ -1645,8 +1647,7 @@ describe('Slack tool-approval clicks', () => {
     )
     await notSaved.reader.flushConversationQueues()
     expect(notSaved.host.denyCount).toBe(2)
-    const deniedReply =
-      'Failed to send denial: The tool call was cancelled, but the denial could not be saved.'
+    const deniedReply = "The tool will not be executed, but I couldn't save your denial."
     expect(notSaved.sent.map(reply => reply.content)).toEqual([deniedReply, deniedReply])
     // Neither case gets the neutral copy.
     expect([...notPending.sent, ...notSaved.sent].map(reply => reply.content)).not.toContain(
