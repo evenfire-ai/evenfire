@@ -316,7 +316,7 @@ const UNRESOLVED_NOTICE_COPY_TELEGRAM =
  */
 export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
 /**
- * Limiter key prefix for a provider identity with no workspace/tenant scope.
+ * Limiter key scope for a provider identity with no workspace/tenant scope.
  * Only Telegram ever reaches this: Slack and Teams identities always carry a
  * real workspaceId (senderNoticeTarget returns null otherwise), so this literal
  * can never collide with an actual workspace or tenant id.
