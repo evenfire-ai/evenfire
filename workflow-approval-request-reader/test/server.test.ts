@@ -2489,6 +2489,8 @@ describe('Slack bot identity, mentions and per-channel admission', () => {
   }
 
   beforeAll(async () => {
+    // The module cache still holds the instance of the last test that took its own.
+    vi.resetModules()
     ;({ createServer } = await import('../src/server.js'))
     ;({
       handoffSlackEnrollmentToChannelReader,
