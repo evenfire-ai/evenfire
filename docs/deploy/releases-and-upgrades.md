@@ -433,28 +433,29 @@ Read the notes for every release you skip over, not only the target release.
 
 ### Feature-specific notes
 
-| Note                                                                               | Read it when                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| ---------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                      | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md) | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| [GFS permission-store credential lifecycle](gfs-permission-store.md)               | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                              | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| [Snippet runner Node permissions](#snippet-runner-node-permissions)                | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                                                                                                                                                                                                                                            |
-| [rpc-proxy default changes](#rpc-proxy-default-changes)                            | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| [User access foundation upgrade](user-access-foundation-upgrade.md)                | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)          | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                                                                                                                                                                                                                                             |
-| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)              | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                                                                                                                                                                                                                                             |
-| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                    | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change.                                                                                                                                                                                                                        |
-| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)          | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                                                                                                                                                                                                                                                      |
-| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                            | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| [Per-Host channel-reader RBAC](#per-host-channel-reader-rbac)                      | Every cluster. Apply the CRDs and the HCC channels Role, and roll the channel-reader image, before you roll the new host-context-controller image. Managed tenants update MCC's HCC channels Role.                                                                                                                                                                                                                                                                                                                                                 |
-| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                    | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                                                                                                                                                                                                                                         |
-| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)              | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                                                                                                                                                                                                                                             |
-| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                                                                                                                                                                                                                                                |
-| [Channel attachments rollout order](#channel-attachments-rollout-order)            | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                                                                                                                                                                                                                                                  |
-| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)        | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower. |
-| [Approval writes through control-api](#approval-writes-through-control-api) | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422. |
+| Note                                                                                     | Read it when                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Workflow output PVC upgrade](workflow-output-pvc-upgrade.md)                            | You use WorkflowRecipes with `spec.output.destination: pvc`. The default PVC is now one per parent recipe.                                                                                                                                                                                                                    |
+| [Plugin Workload SDK upgrade and policy migration](plugin-workload-sdk-upgrade.md)       | You use the Plugin Workload SDK. It has a required order with the SDK turned off during the upgrade.                                                                                                                                                                                                                          |
+| [GFS permission-store credential lifecycle](gfs-permission-store.md)                     | You run the Global File System. It covers provisioning, rotating, and recovering the `gfs_controller` credential.                                                                                                                                                                                                             |
+| [Host PVC layout upgrade](host-pvc-layout-upgrade.md)                                    | You upgrade from v0.10.x or v0.11.x and have created stateless Hosts. Run the inventory before the upgrade.                                                                                                                                                                                                                   |
+| [Snippet runner Node permissions](#snippet-runner-node-permissions)                      | You run workflow snippets with your own runner image (`CLERUM_SNIPPET_RUNNER_IMAGE`). It must run Node 24.x; Node 25+ blocks its network.                                                                                                                                                                                     |
+| [rpc-proxy default changes](#rpc-proxy-default-changes)                                  | You run rpc-proxy from a ConfigMap without `RPC_PROXY_ARTIFACT_DOWNLOAD_TIMEOUT_MS`, or you set a status or activity stream cap.                                                                                                                                                                                              |
+| [User access foundation upgrade](user-access-foundation-upgrade.md)                      | You upgrade to the release with External REST user sessions. It has a required order: edge before control-api.                                                                                                                                                                                                                |
+| [Changed code defaults](#changed-code-defaults-first-release-after-v0120)                | You run HCC, WRC, control-api, control-ui or the approval reader with a variable unset. The pull Secret and Host memory limit changes restart non-Desktop Host pods once; plan a window.                                                                                                                                      |
+| [LLM catalog seed retirement](llm-catalog-seed-retirement-upgrade.md)                    | You upgrade across migration `0135_llm_retire_seeded_catalog`, use `cost` budgets, or install fresh. Review the kept placeholder prices.                                                                                                                                                                                      |
+| [HCC NetworkPolicy pass bounds](#hcc-networkpolicy-pass-bounds)                          | You upgrade host-context-controller. It can now exit and restart when a NetworkPolicy pass reaches its hard limit, and it refuses to start when `HCC_K8S_REQUEST_TIMEOUT_MS`, `HCC_HOST_K8S_REQUEST_TIMEOUT_MS` or the hard limit is not plain digits, or when a request timeout is not below the hard limit. No RBAC change. |
+| [mcp-host authority staleness floor](#mcp-host-authority-staleness-floor)                | Your `mcp-host-config` sets `HCC_AUTHORITY_MAX_STALENESS_MS` or `CLERUM_CONTEXT_MAPPER_POLL_INTERVAL`, for example as a copy of the minikube file with `60000`.                                                                                                                                                               |
+| [HCC Deployment watch RBAC](#hcc-deployment-watch-rbac)                                  | Every cluster. Apply the updated Role before you roll the new host-context-controller image.                                                                                                                                                                                                                                  |
+| [Per-Host channel-reader RBAC](#per-host-channel-reader-rbac)                            | Every cluster. Apply the CRDs and the HCC channels Role, and roll the channel-reader image, before you roll the new host-context-controller image. Managed tenants update MCC's HCC channels Role.                                                                                                                            |
+| [HCC McpServer verdict changes](#hcc-mcpserver-verdict-changes)                          | You alert, filter or report on HCC's McpServer conditions, NetworkPolicy pass results, Secret informer metrics or log lines.                                                                                                                                                                                                  |
+| [Numeric settings in plain digits](#numeric-settings-in-plain-digits)                    | You set one of twelve HCC or mcp-host numeric variables to anything but plain digits, or `CLERUM_DYNAMIC_TOOLS_THRESHOLD` to an invalid value. The pod no longer starts.                                                                                                                                                      |
+| [Desktop floor for the GFS watch](#desktop-floor-for-the-gfs-watch)                      | You cut the first release that serves the GFS watch. Pass `--minimum-desktop-version` equal to that release, or older Desktop Apps lose live updates.                                                                                                                                                                         |
+| [Channel attachments rollout order](#channel-attachments-rollout-order)                  | You upgrade to the release with channel attachments. Roll mcp-host, then channel-reader, then workflow-approval-request-reader, and give `clerum-channel-reader-config` its two queue keys before or with the channel-reader image.                                                                                           |
+| [File-read hooks and `json_transform`](#file-read-hooks-and-json_transform)              | A `preToolUse` hook enforces your file-read policy by matching `file_read`. It does not see `json_transform {file}` reads.                                                                                                                                                                                                    |
+| [Approval mode in Telegram, Slack and Teams](#approval-mode-in-telegram-slack-and-teams) | A Host has an active Telegram, Slack or Teams channel. Those sessions run at `allow_all` after the mcp-host upgrade unless the Host ceiling or the channel cap is lower.                                                                                                                                                      |
+| [Slack email linking rollout order](#slack-email-linking-rollout-order)                  | You upgrade to the release that links Slack senders by email (migration `0163_external_channel_identities`). Add `users:read.email` to every Slack app first, remove Slack accounts linked to two users, then roll control-api, channel-reader, mcp-host. Each external conversation starts a new session once.               |
+| [Approval writes through control-api](#approval-writes-through-control-api)              | An API client or script changes `spec.approval` through control-api's Host API. A capping change while a Telegram, Slack or Teams channel is active is stored with warnings, and an approval change that carries a field the cluster's Host CRD does not declare is refused with 422.                                         |
 
 #### Snippet runner Node permissions
 
@@ -1011,6 +1012,182 @@ hook enforces your file-read policy by matching `file_read`, extend it to
 `json_transform` calls that carry a `file` argument, or express the policy as
 `file_read` rules before you upgrade. See
 [`file_read` rules cover `json_transform` file reads](../how-to/configure-guardrails.md#file_read-rules-cover-json_transform-file-reads).
+
+### Slack email linking rollout order
+
+This release links a Slack sender to the Evenfire user with the same email,
+except guests, bots and deactivated accounts, adds migrations
+`0163_external_channel_identities`, `0164_delivery_claimed_medium`,
+`0165_external_channel_remembered_senders` and
+`0166_workflow_approval_link_code_unique`, and gives each communication channel
+in a conversation its own agent session. Follow this order.
+
+Before you upgrade:
+
+1. Add the `users:read.email` bot scope to every Slack app that serves a
+   communication channel, reinstall each app, and re-check the bot token stored
+   in each channel, since a reinstall can issue a new one. The steps are in
+   [Turn on email linking](../how-to/connect-slack.md#turn-on-email-linking).
+   The release you run now does not read the scope, so you can add it at any
+   time before the upgrade. After the upgrade, a Slack channel without the scope
+   links nobody new, its edit page shows an error that names the scope, and a
+   pending task of a user you retire is not ended through that channel: it stays
+   pending until the scope is added. Until then, no message from a sender who
+   is not linked is processed, and the app tries to tell them so at most once a
+   minute in each conversation, without naming the scope. Each such message
+   repeats the read of the channel, the read of its bot token Secret and a call
+   to Slack's `auth.test`. Reinstall every Slack app with the scope.
+2. Find Slack accounts linked to two Evenfire users and remove the extra links:
+   [Before upgrading: Slack accounts linked to two users](../how-to/connect-slack.md#before-upgrading-slack-accounts-linked-to-two-users).
+   Migration `0163_external_channel_identities` stops on such an account. The
+   migration Job then fails, the deploy stops before the new control-api image
+   rolls out, and the old control-api keeps serving. Remove the links and deploy
+   again.
+3. Apply every Role, RoleBinding and NetworkPolicy of this release before the
+   images move. host-context-controller moves each per-Host channel-reader and
+   mcp-host Deployment. When it lacks a permission, the Host reconcile fails
+   and it logs `Fleet reconcile failed for Host`; the check after the apply
+   shows whether every Host moved. If you deploy from
+   rendered manifests, `kubectl diff -f <your rendered manifests>` lists every
+   object that is not applied yet. Then check the controller's permissions:
+
+   ```bash
+   SA=system:serviceaccount:control-plane:host-context-controller
+   kubectl auth can-i get deployments.apps/rpc-proxy -n rpc-proxy --as="$SA"
+   kubectl auth can-i watch deployments.apps -n mcp-server --as="$SA"
+   kubectl auth can-i create deployments.apps -n channels --as="$SA"
+   kubectl auth can-i create deployments.apps -n mcp-host --as="$SA"
+   ```
+
+   Each command prints `yes`. For a full check, compare
+   `kubectl auth can-i --list -n <namespace> --as="$SA"` with the Role in
+   `deploy/base/<namespace>/rbac.yaml` for `channels`, `gfs`, `llm-hooks`,
+   `mcp-host`, `mcp-server`, `rpc-proxy`, `sandbox-recipes` and `sandbox-ui`.
+
+Roll the images in this order:
+
+1. control-api. A migration Job applies migrations
+   `0163_external_channel_identities`, `0164_delivery_claimed_medium`,
+   `0165_external_channel_remembered_senders` and
+   `0166_workflow_approval_link_code_unique` before the new image rolls out.
+   control-api runs one replica with the `Recreate` strategy, so the old and the
+   new pod never serve at the same time. The old image can still serve the
+   migrated schema: from the end of the migration Job until the rollout replaces
+   its pod, and after a rollback. A plugin notification that a channel claimed in
+   the 30 seconds before the new control-api serves, or across a rollback, can be
+   sent twice: the new control-api accepts the acknowledgement only for the
+   medium and the channel it recorded when it claimed the delivery, so the
+   channel claims it again.
+
+   Migration `0166_workflow_approval_link_code_unique` lets one unfinished
+   Slack or Teams verification in Profile hold a six-digit code of its medium at
+   a time. Telegram verifications work in another way and are not covered. The
+   migration ends the unfinished verifications that share a code with another
+   one; those users start verification again in Profile. While the old image
+   serves the migrated schema, starting a verification can fail with a server
+   error when the drawn code is still held by an unfinished one, including an
+   expired one; no account is linked to the wrong user, and the user starts
+   again.
+
+2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
+   host-context-controller), and wait until every `channel-reader-<host>`
+   Deployment has rolled.
+3. mcp-host (`CONTEXT_MAPPER_HOST_IMAGE` on host-context-controller), and wait
+   until every Host pod runs it.
+4. control-ui. Before control-api has rolled, the channel edit page cannot read
+   the Slack permission and shows that it cannot verify it.
+
+If you roll control-api back to an image older than this release, a Slack link
+removed while that image serves comes back after you upgrade again: the older
+image disables only the account of the conversation, and the link in
+`external_channel_identities` stays active, so the person's next message restores
+the account. Remove those links again after the upgrade.
+
+When a Slack CommunicationChannel's `spec.hostRef` changes, control-api can
+accept delivery claims, and acknowledgements and failures of plugin
+notifications, from the previous Host for up to 30 seconds, because it keeps
+each channel's Host in memory for that time. Acknowledgements and failures of
+conversational approvals have no such limit: control-api checks the Host that
+asked for the approval, not the channel's current Host. Linking and resolving
+senders reads the Host live.
+
+Deploy channel-reader before mcp-host for this release. With a new mcp-host and
+an old channel-reader, two communication channels of one Host that serve the
+same conversation get separate sessions, but the old channel-reader still
+groups their pending approvals together: when the second channel asks a person
+for an approval, the old channel-reader can drop the first channel's pending
+approval for that person in that conversation. The opposite pair, a new
+channel-reader with the old mcp-host, can keep the first channel's approval
+prompt after that approval has ended, when the second channel asks: for up to
+10 minutes after it was posted, a click on it reaches mcp-host, which refuses
+it because no approval is pending.
+
+The order above still has a window. From the control-api rollout until mcp-host
+has rolled, every Slack notification that channel-reader claims stops: workflow
+approval requests and updates, run results and plugin notifications. control-api
+refuses the old components' delivery claims with
+`communication_channel_ref_required`, and the old mcp-host refuses the new
+channel-reader's claims. The reverse pair stops them too: a new mcp-host answers
+every Slack claim of an old channel-reader with
+`400 communicationChannelRef is required`, which happens when channel-reader is
+rolled back alone or when both roll at the same time. This window is accepted:
+no component accepts the old claim for one more release. It belongs to the
+upgrade that crosses this release, not to later ones. Once both have rolled:
+
+- an approval request is sent only while it is still pending and has not
+  expired, so a request that expires or is decided elsewhere during the window
+  never reaches Slack;
+- an approval update (for example approved or denied) is sent only within
+  5 minutes of the change, so an update older than that is lost;
+- a run result is sent late, if it is less than 7 days old;
+- a plugin notification is sent late, if it is less than 72 hours old.
+
+Keep the time between the control-api and mcp-host rollouts short, and check
+right after the apply that host-context-controller moved every Host:
+
+```bash
+kubectl -n control-plane set env deployment/host-context-controller --list \
+  | grep -E '^CONTEXT_MAPPER_(CHANNEL_READER|HOST|DESKTOP)_IMAGE='
+kubectl -n channels get deployments \
+  -l app=channel-reader,clerum.io/managed-by=host-context-controller \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[?(@.name=="channel-reader")].image,READY:.status.readyReplicas,WANTED:.spec.replicas'
+kubectl -n mcp-host get deployments \
+  -l clerum.io/managed-by=host-context-controller,clerum.io/host \
+  -o custom-columns='NAME:.metadata.name,IMAGE:.spec.template.spec.containers[?(@.name=="mcp-host")].image,READY:.status.readyReplicas,WANTED:.spec.replicas'
+kubectl -n control-plane logs deployment/host-context-controller --since=15m \
+  | grep -c 'Fleet reconcile failed for Host'
+```
+
+- The first command lists the images the controller pins. It shows only
+  variables set on the Deployment itself, not those from `envFrom`. If
+  `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` or `CONTEXT_MAPPER_HOST_IMAGE` is not
+  set at all, the controller uses its built-in default, which is not this
+  release's image: set it.
+- Every `channel-reader-<host>` row shows the pinned channel-reader image, and
+  every Host row shows the pinned mcp-host image, or the desktop image for a
+  desktop Host. READY equals WANTED. A Deployment scaled to 0 (a Host without
+  communication channels, or a suspended stateless Host) shows no READY value, and its
+  image must still match.
+- The last command prints `0`.
+
+Run the mcp-host check in the namespace of your Host resources if it is not
+`mcp-host`.
+
+After the deploy:
+
+- Each Slack, Teams and Telegram conversation starts a new agent session once,
+  with its first message after the deploy. Sessions are not migrated: the new
+  session does not have the earlier turns.
+- The channel attachments of the old session cannot be read from the new
+  session.
+- Workspace files and daily logs are kept, and the new session can read them.
+- A task that was paused for an approval before the deploy continues in its old
+  session once the approval is decided. A new message in that conversation
+  meanwhile goes to the new session.
+- A scheduled job created in a Slack, Teams or Telegram conversation before the
+  deploy keeps running in that conversation's old session: its runs do not see
+  the new session's turns. To move a job to the new session, delete it and
+  create it again from the conversation after the deploy.
 
 ### Approval mode in Telegram, Slack and Teams
 

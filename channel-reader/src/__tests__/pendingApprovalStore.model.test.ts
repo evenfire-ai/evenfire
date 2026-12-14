@@ -766,6 +766,21 @@ function taskOf(model: Model, taskId: string): Task {
   if (!task) throw new Error(`model has no task ${taskId}`)
   return task
 }
+/**
+ * The session of one copy's entry, as channel-reader groups it
+ * (`mcpHostSessionOf`): the task's conversation plus the CommunicationChannel
+ * that delivered the copy, on Telegram, Slack and Teams. Email has no
+ * CommunicationChannel part.
+ */
+function copySession(task: Task, copy: Copy): string {
+  if (task.kind === 'email') return task.session
+  const channelName = copy.bot
+    ? BOTS[copy.bot].channelName
+    : task.kind === 'slack'
+      ? 'slack-a'
+      : 'teams-a'
+  return JSON.stringify([task.session, `channels/${channelName}`])
+}
 /** mcp-host holds one task per session: a session is free once its tasks are resolved. */
 function sessionFree(model: Model, session: string): boolean {
   return model.tasks
@@ -1234,7 +1249,7 @@ async function recordPrompt(
       taskId: task.id,
       requestId,
       slot: copy.slot,
-      session: task.session,
+      session: copySession(task, copy),
       token,
     },
     false
@@ -1894,9 +1909,9 @@ class TypeWhileTaskAsksAgainCommand implements Cmd {
     const { task, copy } = pick(this.eligible(model), this.index)
     const before = countRuleTarget(model, copy.slot)
     // Entries the store of the new prompt leaves beside it in the slot: it
-    // retires the entries of the task's session (modelStore).
+    // retires the entries of the copy's session (modelStore).
     const besideAfter = model.entries.filter(
-      e => e.slot === copy.slot && e.taskId !== task.id && e.session !== task.session
+      e => e.slot === copy.slot && e.taskId !== task.id && e.session !== copySession(task, copy)
     ).length
     const where = {
       topic: copy.update?.is_topic_message ? copy.update.message_thread_id : undefined,
@@ -2179,6 +2194,16 @@ const sharedSlotTypeTaughtArb = fc
   )
   .map(args => new TypeTaughtCommand(...args))
 
+/**
+ * The property's seed. The coverage witnesses below are counts over the
+ * generated runs, so with a fresh random seed on every run they were a lottery:
+ * 11 of 200 seeds left a witness at zero, 10 of them `notWaitingPromptNotices`.
+ * Pinned, a witness miss can only come from a change to the generator or the
+ * store. Seed 1126 reaches every witness at least 7 times. `FC_SEED=<n>`
+ * explores another seed.
+ */
+const SEED = process.env.FC_SEED ? Number(process.env.FC_SEED) : 1126
+
 const COVERAGE_WITNESSES = [
   'slotSharedAcrossSessions',
   'telegramSlotSharedAcrossSessions',
@@ -2324,7 +2349,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
             }
           }
         ),
-        { numRuns: 2000 }
+        { numRuns: 2000, seed: SEED }
       )
     } finally {
       vi.useRealTimers()
@@ -2336,7 +2361,7 @@ describe('pending-approval store: model-based (C6, concurrent-state module)', ()
     expect(runs).toBe(2000)
     // Coverage witnesses: every outcome and gap the invariants cover was reached.
     for (const name of COVERAGE_WITNESSES) {
-      expect(coverage[name] ?? 0, name).toBeGreaterThan(0)
+      expect(coverage[name] ?? 0, `${name} (seed ${SEED})`).toBeGreaterThan(0)
     }
   }, 300_000)
 })

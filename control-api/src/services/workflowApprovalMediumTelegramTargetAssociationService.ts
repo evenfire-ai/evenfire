@@ -1,6 +1,7 @@
-import { pool } from '../db.js'
+import { pool, withTransaction } from '../db.js'
 import type { K8sGateway } from '../k8s.js'
 import { getUserAgents } from './directory/index.js'
+import { disableSlackIdentityKey } from './externalChannelIdentityService.js'
 import type { VerifiedMediumAccount } from './workflowApprovalMediumIdentityService.js'
 import { removeSlackAssociations } from './workflowApprovalMediumSlackVerificationService.js'
 import { removeTeamsAssociations } from './workflowApprovalMediumTeamsVerificationService.js'
@@ -322,6 +323,31 @@ export async function disableVerifiedMediumAccountWithTelegramAssociations(param
       [params.accountId, params.userId]
     )
     return (deleted.rowCount ?? 0) > 0
+  }
+  if (row.medium === 'slack' && row.providerWorkspaceId) {
+    // A user unlink of a Slack row removes the user's Slack key: its identity
+    // (`user_unlink`) and every active row of the key, then each disabled
+    // row's channel association.
+    const providerWorkspaceId = row.providerWorkspaceId
+    const keyRows = await withTransaction(db =>
+      disableSlackIdentityKey(
+        db,
+        { providerScopeId: providerWorkspaceId, providerAccountId: row.providerUserId },
+        'user_unlink'
+      )
+    )
+    if (!keyRows.some(disabledRow => disabledRow.id === params.accountId)) return false
+    for (const disabledRow of keyRows) {
+      if (disabledRow.userId !== params.userId || !disabledRow.providerChannelId) continue
+      await removeSlackAssociations({
+        gateway: params.gateway,
+        userId: params.userId,
+        providerUserId: row.providerUserId,
+        providerWorkspaceId,
+        providerChannelId: disabledRow.providerChannelId,
+      })
+    }
+    return true
   }
   const disabled = await pool.query(
     `UPDATE workflow_approval_medium_accounts
