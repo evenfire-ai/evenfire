@@ -644,9 +644,15 @@ nothing either. On a Host with no `spec.approval` no block is created, so the
 cluster default keeps applying. A per-tool
 save that control-api refuses the same way shows the older-CRD message, with
 the fields it names, and keeps your draft. An API server that ignores strict
-field validation drops the ceiling instead; the page then says "This cluster's
-Host schema is older than this Control UI and did not store: modeCeiling."
-with the command. Upgrade the CRD again, then set the ceiling.
+field validation drops the ceiling instead. On a Host with its own approval
+settings the page then says "This cluster's Host schema is older than this
+Control UI and did not store: modeCeiling." with the command. On a Host with
+no `spec.approval` the drop leaves an empty block, which replaces the cluster
+default: the button reads the Host again and removes that block with one
+versioned write, then shows the older-CRD message above. If it cannot remove
+it, the page says the agent may now have empty approval settings of its own
+and shows the command that removes them. Upgrade the CRD again, then set the
+ceiling.
 
 ### Other things to know
 

@@ -24,12 +24,12 @@ import {
   NEVER_ASK_LISTED_BELOW_TEXT,
   NO_EFFECT_WHEN_OFF_TEXT,
   NO_SKIP_TEXT,
-  OFF_SWITCH_FALLBACK_INTRO,
   PER_TOOL_SECTION_ID,
   SETTING_MANUAL_LABEL,
   SET_MANUAL_LABEL,
   SKIP_TOOLS_TEXT,
   STILL_RUNNING_TEXT,
+  offSwitchCommandLines,
   offSwitchFailedText,
 } from './constants'
 import type { FailedResultProps, OffSwitchProps, SavedResultProps } from './types'
@@ -96,24 +96,37 @@ function ManifestWarning({ outcome }: SavedResultProps) {
 }
 
 /**
+ * A failed run's kubectl command, after its own intro and with the line under
+ * it (`offSwitchCommandLines`, spec §6.3 B1): the merge patch that adds the
+ * block, with its caveat; the command that removes an empty block, with the
+ * reload line; or the how-to's JSON patch.
+ */
+function FailedCommand({ command }: { command: string }) {
+  const { intro, line } = offSwitchCommandLines(command)
+  return (
+    <>
+      <p>{intro}</p>
+      <pre className="cu-code-block">{command}</pre>
+      {line !== null ? <p>{line}</p> : null}
+    </>
+  )
+}
+
+/**
  * Step 6: a failed run's last error and its kubectl command, when the outcome
- * has one: the merge patch that adds the block when the run's last read had
- * none, else the how-to's JSON patch. After control-api's older-CRD 422 it
- * has none (`fallback: null`): on that cluster the command stores nothing
- * either, and the message ends with the older-CRD hint instead, in the same
- * paragraph (`offSwitchFailedText`). An alert, which is announced as it
- * appears.
+ * has one: the command that removes an empty block when the run may have
+ * left one it could not remove, the merge patch that adds the block when the
+ * run's last read had none, else the how-to's JSON patch. After the
+ * older-CRD failure it has none (`fallback: null`): on that cluster the
+ * command stores nothing either, and the message ends with the older-CRD
+ * hint instead, in the same paragraph (`offSwitchFailedText`). An alert,
+ * which is announced as it appears.
  */
 function FailedResult({ outcome }: FailedResultProps) {
   return (
     <div className="cu-banner cu-banner--error cu-host-approvals-tab__switch-result" role="alert">
       <p>{offSwitchFailedText(outcome)}</p>
-      {outcome.fallback !== null ? (
-        <>
-          <p>{OFF_SWITCH_FALLBACK_INTRO}</p>
-          <pre className="cu-code-block">{outcome.fallback}</pre>
-        </>
-      ) : null}
+      {outcome.fallback !== null ? <FailedCommand command={outcome.fallback} /> : null}
     </div>
   )
 }

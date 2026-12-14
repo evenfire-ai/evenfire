@@ -29,7 +29,10 @@ import { HostApprovalsTab } from '../../components/HostApprovalsTab'
 import { OffSwitch } from '../../components/HostApprovalsTab/OffSwitch'
 import {
   CREATED_BLOCK_TEXT,
+  MERGE_PATCH_CAVEAT,
   OLDER_CRD_HINT_TEXT,
+  REMOVE_BLOCK_INTRO,
+  REMOVE_BLOCK_RELOAD_LINE,
   offSwitchContinuationToast,
   offSwitchFailedToast,
 } from '../../components/HostApprovalsTab/constants'
@@ -48,6 +51,7 @@ import {
   APPROVAL_UNCHECKED_SENTENCE,
   IN_FLIGHT_RAISE_MESSAGE,
   __setApprovalClockForTests,
+  emptySettingsMessage,
   isSettingManual,
 } from '../../lib/hostApprovalSave'
 import { subscribeRootToast } from '../../lib/rootToast'
@@ -158,6 +162,17 @@ function noBlockFallback(namespace: string, name: string): string {
   return `kubectl -n ${namespace} patch host ${name} --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
 }
 
+// Spec §6.3 B1 ("Empty settings remain"), verbatim: the command that removes
+// an empty block the switch may have left behind.
+function removeBlockFallback(namespace: string, name: string): string {
+  return `kubectl -n ${namespace} patch host ${name} --type=json -p '[{"op":"remove","path":"/spec/approval"}]'`
+}
+
+/** `message` ending its own sentence, as the tab shows an error. */
+function sentence(message: string): string {
+  return /[.!?]$/.test(message) ? message : `${message}.`
+}
+
 /**
  * Spec §6.3 B1: the created-block result, the message of step 7 with the
  * created-block text after "Running chats apply it at their next tool call."
@@ -228,6 +243,20 @@ function tabFake(
     versionRule: true,
     activeFixedModeChannels,
     failedChannelLists,
+  })
+}
+
+/**
+ * The fake on the v0.12.1 CRD, which lacks modeCeiling, with strict field
+ * validation not applied (spec §6.3 B1, row B16i): the switch's PUT on foo,
+ * which has no approval block, stores `spec.approval: {}`.
+ */
+function strictlessTabFake(): FakeControlApi {
+  return createFakeControlApi({
+    hosts: { foo: seedHost('foo', {}) },
+    crd: 'v0.12.1',
+    versionRule: true,
+    ignoresStrictFieldValidation: true,
   })
 }
 
@@ -958,12 +987,42 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       expect(new Set(puts.map(entry => entry.response?.status))).toEqual(new Set([409]))
       expect(clock.now(), 'the 20 s budget ran out').toBeGreaterThanOrEqual(20_000)
       expect(offSwitchResult()).toHaveAttribute('role', 'alert')
+      // Spec §6.3 B1: under the merge patch, its caveat line.
       expect(resultParagraphs()).toEqual([
         expect.stringMatching(/^Manual was not saved\. /),
         FALLBACK_INTRO,
+        MERGE_PATCH_CAVEAT,
       ])
       expect(fallbackShown()).toBe(noBlockFallback('mcp-host', 'foo'))
       expect(fake.stored('foo').spec, 'nothing stored').not.toHaveProperty('approval')
+      tab.unmount()
+    })
+
+    it('a failed removal of the empty block the switch left shows the empty-settings message, then the removal command between its intro and the reload line', async () => {
+      // The switch's PUT stores {} and the check's removal is answered with
+      // control-api's 403. The merge patch's partner is the test above.
+      const fake = strictlessTabFake()
+      const tab = renderApprovalsTab({ fake, host: 'foo' })
+      await approvalSettingsDriver()
+      const removal = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      await clickSetToManual()
+      await act(async () => {
+        await removal.arrived
+      })
+      await act(async () => {
+        removal.respondWith(PUT_403.status, PUT_403.body)
+      })
+      await waitFor(() => expect(offSwitchResult()).not.toBeNull())
+
+      const failed = `Manual was not saved. ${sentence(emptySettingsMessage(clientMessage(PUT_403)))}`
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([200, 403])
+      expect(offSwitchResult()).toHaveAttribute('role', 'alert')
+      expect(resultParagraphs()).toEqual([failed, REMOVE_BLOCK_INTRO, REMOVE_BLOCK_RELOAD_LINE])
+      expect(fallbackShown()).toBe(removeBlockFallback('mcp-host', 'foo'))
+      expect(text(offSwitchResult())).not.toContain(FALLBACK_INTRO)
+      expect(tab.toasts('error'), 'the root toast').toEqual([failed])
+      expect(fake.stored('foo').spec.approval, 'the empty block is still stored').toEqual({})
+      expect(setToManualButton(), 'it can be pressed again').toHaveTextContent(SET_MANUAL)
       tab.unmount()
     })
 
@@ -1706,6 +1765,52 @@ describe('HostApprovalsTab — Set to Manual now', () => {
       expect(fake.stored('foo').spec.approval, 'nothing stored').toEqual({ modeCeiling: 'auto' })
       tab.unmount()
     })
+
+    it.each([
+      ['the removal command keeps its intro and the reload line', 'remove'],
+      ['the merge patch keeps its caveat', 'merge'],
+    ] as const)(
+      'after the tab was left, the root toast shows each command with its own intro and line: %s',
+      async (_name, command) => {
+        // remove: the switch's PUT stores {} and the check's removal is
+        // answered with control-api's 403. merge: on an agent with no approval
+        // settings, the switch's only PUT is answered with it.
+        const fake = command === 'remove' ? strictlessTabFake() : tabFake(undefined)
+        const tab = renderApprovalsTab({ fake, host: 'foo' })
+        await approvalSettingsDriver()
+        const put = fake.hold({ method: 'PUT', path: FOO, nth: command === 'remove' ? 2 : 1 })
+        await clickSetToManual()
+        await act(async () => {
+          await put.arrived
+        })
+        const emitted: Array<[string, unknown]> = []
+        const unsubscribe = subscribeRootToast((message, options) => {
+          emitted.push([message, options])
+        })
+
+        try {
+          tab.leave()
+          await act(async () => {
+            put.respondWith(PUT_403.status, PUT_403.body)
+          })
+          await waitFor(() => expect(tab.toasts('error')).toHaveLength(1))
+          await settle()
+        } finally {
+          unsubscribe()
+        }
+        const error = clientMessage(PUT_403)
+        const failed =
+          command === 'remove'
+            ? `Manual was not saved for agent foo. ${sentence(emptySettingsMessage(error))} ${REMOVE_BLOCK_INTRO} ${removeBlockFallback('mcp-host', 'foo')} ${REMOVE_BLOCK_RELOAD_LINE}`
+            : `Manual was not saved for agent foo. ${sentence(error)} ${FALLBACK_INTRO} ${noBlockFallback('mcp-host', 'foo')} ${MERGE_PATCH_CAVEAT}`
+        expect(tab.toasts('error')).toEqual([failed])
+        expect(emitted).toEqual([[failed, { tone: 'error', durationMs: 30_000 }]])
+        if (command === 'remove') {
+          expect(tab.toasts('error').join(' ')).not.toContain(FALLBACK_INTRO)
+        }
+        tab.unmount()
+      }
+    )
 
     it('a switch that settles after a kept tab moved to another agent goes to the root toast and shows nothing on that agent', async () => {
       const fake = tabFake(

@@ -13,6 +13,7 @@ import {
   approvalWarningSentences,
   fieldsUnsupportedMessage,
   notStoredMessage,
+  offSwitchCommandOf,
 } from '@lib/hostApprovalSave'
 import type { ContinuationToast, FailedOffSwitch } from './types'
 
@@ -304,8 +305,50 @@ export function offSwitchFailedText(outcome: FailedOffSwitch): string {
   return [lead, asSentence(outcome.message), ...olderCrdHint(outcome)].join(' ')
 }
 
-/** What comes before the how-to's kubectl command. */
+/** What comes before a kubectl command that sets Manual: the how-to's, or the merge patch. */
 export const OFF_SWITCH_FALLBACK_INTRO = 'To set Manual by hand, run:'
+
+/**
+ * Spec §6.3 B1: the line under the merge patch that adds the block. `kubectl
+ * patch` has no strict validation of its own, so on a Host CRD that lacks
+ * modeCeiling the command can store the empty block control-api refuses.
+ */
+export const MERGE_PATCH_CAVEAT =
+  'This command needs a Host CRD that declares modeCeiling. On an older CRD it can leave empty approval settings, which replace the cluster default. Apply the current CRDs first.'
+
+/**
+ * Spec §6.3 B1 ("Empty settings remain"): what comes before the command that
+ * removes an empty block the switch may have left behind.
+ */
+export const REMOVE_BLOCK_INTRO =
+  'To remove the empty approval settings and go back to the cluster default, run:'
+
+/** Spec §6.3 B1: the line under the command that removes an empty block. */
+export const REMOVE_BLOCK_RELOAD_LINE =
+  'Reload this page first: if the agent shows no approval settings of its own, there is nothing to remove.'
+
+/**
+ * A failed switch's command with the intro before it and the line under it,
+ * by what the command does (spec §6.3 B1). The tab and the root toast show
+ * each command this way, so "To set Manual by hand, run:" never precedes the
+ * command that removes an empty block.
+ */
+export function offSwitchCommandLines(command: string): { intro: string; line: string | null } {
+  switch (offSwitchCommandOf(command)) {
+    case 'remove_block':
+      return { intro: REMOVE_BLOCK_INTRO, line: REMOVE_BLOCK_RELOAD_LINE }
+    case 'create_block':
+      return { intro: OFF_SWITCH_FALLBACK_INTRO, line: MERGE_PATCH_CAVEAT }
+    case 'add_ceiling':
+      return { intro: OFF_SWITCH_FALLBACK_INTRO, line: null }
+  }
+}
+
+/** A failed switch's command in a toast: its intro, the command, and its line. */
+function offSwitchCommandParts(command: string): string[] {
+  const { intro, line } = offSwitchCommandLines(command)
+  return [intro, command, ...(line === null ? [] : [line])]
+}
 
 // ── Toasts ─────────────────────────────────────────────────────────────────
 
@@ -418,7 +461,8 @@ export const SWITCH_TOAST_STILL_RUNNING_TEXT = `${STILL_RUNNING_TEXT}: ${SKIP_TO
  * and one whose answer carried approval warnings adds the page's sentence for
  * each code, as the tab's result does (spec §6.3 B1, D11).
  * A failure carries the kubectl fallback when it has one, since no tab shows
- * it, and stays longer than other problems
+ * it, with that command's own intro and line (`offSwitchCommandLines`, spec
+ * §6.3 B1), and stays longer than other problems
  * (`SWITCH_FAILURE_CONTINUATION_DURATION_MS`). The older-CRD failure has none
  * (`fallback: null`): on that cluster the command stores nothing either. It
  * carries the older-CRD hint instead. The failure after a wait for a raise of
@@ -454,7 +498,7 @@ export function offSwitchContinuationToast(
         options: { tone: 'success', durationMs: SWITCH_SUCCESS_CONTINUATION_DURATION_MS },
       }
     case 'failed': {
-      const command = outcome.fallback !== null ? [OFF_SWITCH_FALLBACK_INTRO, outcome.fallback] : []
+      const command = outcome.fallback !== null ? offSwitchCommandParts(outcome.fallback) : []
       const options = {
         tone: 'error',
         durationMs: SWITCH_FAILURE_CONTINUATION_DURATION_MS,

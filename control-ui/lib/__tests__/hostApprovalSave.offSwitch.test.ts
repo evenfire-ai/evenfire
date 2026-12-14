@@ -20,7 +20,11 @@ import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import {
+  MERGE_PATCH_CAVEAT,
   OLDER_CRD_HINT_TEXT,
+  REMOVE_BLOCK_INTRO,
+  REMOVE_BLOCK_RELOAD_LINE,
+  offSwitchContinuationToast,
   offSwitchFailedText,
 } from '../../components/HostApprovalsTab/constants'
 import type { FailedOffSwitch } from '../../components/HostApprovalsTab/types'
@@ -48,6 +52,9 @@ import {
 import { approvalBlockOf, cardSettingsOf } from '../approvalEffective'
 import { cardLooseningLines } from '../approvalLoosening'
 import {
+  EMPTY_BLOCK_CHANGED_AGAIN_ERROR,
+  EMPTY_BLOCK_NO_TIME_ERROR,
+  EMPTY_BLOCK_STILL_STORED_ERROR,
   IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
   type SettingsDraft,
@@ -55,6 +62,7 @@ import {
   __resetHostApprovalSaveForTests,
   __setApprovalClockForTests,
   buildSettingsBlock,
+  emptySettingsMessage,
   fieldsUnsupportedMessage,
   isSettingManual,
   notStoredMessage,
@@ -85,6 +93,10 @@ function fallback(namespace: string, name: string): string {
 // The fallback for a failed run whose last read had no spec.approval (spec
 // §6.3 B1): step 3's merge patch, which adds the block.
 const NO_BLOCK_FALLBACK = `kubectl -n mcp-host patch host foo --type=merge -p '{"spec":{"approval":{"modeCeiling":"manual"}}}'`
+
+// Spec §6.3 B1 ("Empty settings remain"), verbatim: the command that removes
+// an empty block the switch may have left behind.
+const REMOVE_BLOCK_FALLBACK = `kubectl -n mcp-host patch host foo --type=json -p '[{"op":"remove","path":"/spec/approval"}]'`
 
 type SavedManual = Extract<OffSwitchOutcome, { kind: 'saved' }>
 
@@ -937,27 +949,6 @@ describe('Set to Manual now (spec §6.3)', () => {
       expect(storedApproval(fake), 'nothing stored').toBeUndefined()
     })
 
-    it('no block on an apiserver that ignores strict validation: the pruned ceiling leaves an empty block, not stored (outside B0)', async () => {
-      // Characterization. B0's strict field validation is what keeps an older
-      // CRD from storing a block without the ceiling (S13). An apiserver that
-      // ignores it, or an older control-api during a rollout, prunes
-      // `modeCeiling` and stores `spec.approval: {}`; step 5's prune check
-      // then reports the ceiling as not stored.
-      const fake = createFake(undefined, { crd: 'v0.12.1', ignoresStrictFieldValidation: true })
-      const outcome = await setManualNow('foo')
-
-      expect(outcome).toEqual({
-        kind: 'failed',
-        message: notStoredMessage(['modeCeiling']),
-        fallback: NO_BLOCK_FALLBACK,
-        mayHaveSaved: false,
-      })
-      expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
-        [true, { modeCeiling: 'manual' }],
-      ])
-      expect(storedApproval(fake)).toEqual({})
-    })
-
     it.each([
       ['a Manual ceiling', { modeCeiling: 'manual' }],
       [
@@ -988,6 +979,530 @@ describe('Set to Manual now (spec §6.3)', () => {
         expect(storedApproval(fake)).toEqual({ ...approval, modeCeiling: 'manual' })
       }
     )
+  })
+
+  describe('an empty block the switch left behind is removed again (spec §6.3 B1, row B16i, D6c)', () => {
+    // Strict field validation is control-api's (B0). Without it, the v0.12.1
+    // CRD, which lacks modeCeiling, prunes the switch's ceiling, and a PUT on
+    // an agent with no block stores `spec.approval: {}`, which replaces the
+    // cluster default. The fake's `ignoresStrictFieldValidation` models that
+    // write path.
+    function strictlessFake(
+      approval: Record<string, unknown> | undefined,
+      options: { schedule?: FakeControlApiOptions['schedule'] } = {}
+    ): FakeControlApi {
+      return createFake(approval, {
+        ...options,
+        crd: 'v0.12.1',
+        ignoresStrictFieldValidation: true,
+      })
+    }
+
+    /** Removed: the older-CRD failure, with no command (spec §6.3 B1). */
+    const OLDER_CRD_FAILED: OffSwitchOutcome = {
+      kind: 'failed',
+      message: fieldsUnsupportedMessage(['spec.approval.modeCeiling']),
+      fallback: null,
+      mayHaveSaved: false,
+    }
+
+    /** Empty settings remain: the failure with `error`, and the removal command. */
+    function emptySettingsFailed(error: string): OffSwitchOutcome {
+      return {
+        kind: 'failed',
+        message: emptySettingsMessage(error),
+        fallback: REMOVE_BLOCK_FALLBACK,
+        mayHaveSaved: false,
+      }
+    }
+
+    /** Each request of the run for foo, in order: method and answer status. */
+    function hostLog(fake: FakeControlApi): Array<[string, number | undefined]> {
+      return fake.log
+        .filter(entry => entry.path === FOO)
+        .map(entry => [entry.method, entry.response?.status])
+    }
+
+    /** The `metadata.generation` of the Host a logged read answered. */
+    function generationRead(entry: FakeLogEntry): number | undefined {
+      return (entry.response?.body as HostObject).metadata.generation
+    }
+
+    /** The spec a logged PUT sent. */
+    function sentSpec(entry: FakeLogEntry): Record<string, unknown> {
+      return (entry.body as { spec: Record<string, unknown> }).spec
+    }
+
+    /** The version of the Host a logged PUT's answer carried. */
+    function versionAnswered(entry: FakeLogEntry): string | undefined {
+      return (entry.response?.body as HostObject).metadata.resourceVersion
+    }
+
+    /** Runs `act` once, on the `index`th PUT of foo, at `point`. */
+    function onPut(
+      fake: () => FakeControlApi,
+      index: number,
+      point: 'apply' | 'delivery',
+      act: () => void
+    ): FakeControlApiOptions['schedule'] {
+      return async (at, entry) => {
+        if (at === point && entry.kind === 'write' && writes(fake()).indexOf(entry) === index) act()
+      }
+    }
+
+    /** A spec change outside `spec.approval` by another writer: it moves the generation. */
+    function changeContext(fake: FakeControlApi): void {
+      fake.writeExternal('foo', spec => {
+        spec.contextRef = 'ctx-b'
+      })
+    }
+
+    it('U38: the pruned PUT left {}; the check reads, and one PUT without approval at that read version removes it: the older-CRD failure, no command', async () => {
+      const fake = strictlessFake(undefined)
+      const outcome = await drive(setManualNow('foo'))
+
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      const [noBlockRead, check] = reads(fake)
+      const [put, removal] = writes(fake)
+      expect(sentApproval(put), 'the switch PUT').toEqual({ modeCeiling: 'manual' })
+      expect(approvalRead(check), 'the check read finds the pruned block').toEqual({})
+      expect(generationRead(check)).toBe((generationRead(noBlockRead) ?? NaN) + 1)
+      expect(sentSpec(removal), 'the check read spec without approval').toEqual(
+        Object.fromEntries(
+          Object.entries((check.response?.body as HostObject).spec).filter(
+            ([key]) => key !== 'approval'
+          )
+        )
+      )
+      expect(Object.hasOwn(sentSpec(removal), 'approval')).toBe(false)
+      expect(removal.versionSent, 'versioned at the check read').toBe(versionRead(check))
+      expect(fake.stored('foo').spec, 'no block at the end').not.toHaveProperty('approval')
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
+
+    it('U38a: the first PUT answer is lost; the next read finds {}; the check removes it, with the same result', async () => {
+      const fake = strictlessFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await put.arrived
+      put.dropResponse()
+      const outcome = await drive(switching)
+
+      // The lost PUT, the read that finds {}, the run's PUT on that block
+      // (pruned, 2xx), the check's read and the removal.
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      expect(writes(fake)[0].delivered, 'the first answer was lost').toBe(false)
+      expect(approvalRead(reads(fake)[1]), "the run's next read").toEqual({})
+      const removal = writes(fake)[2]
+      expect(Object.hasOwn(sentSpec(removal), 'approval')).toBe(false)
+      expect(removal.versionSent).toBe(versionRead(reads(fake)[2]))
+      expect(fake.stored('foo').spec).not.toHaveProperty('approval')
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
+
+    it('U38b: the first no-block PUT meets 409 and the second, built on a later no-block read, is pruned: the removal is gated on that second read', async () => {
+      const fake = strictlessFake(undefined)
+      const first = fake.hold({ method: 'PUT', path: FOO })
+      const switching = setManualNow('foo')
+      await first.arrived
+      // Another writer changes spec outside approval: the generation moves and
+      // the first PUT meets 409.
+      changeContext(fake)
+      first.deliverNow()
+      const outcome = await drive(switching)
+
+      expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 200, 200])
+      const [firstRead, secondRead, check] = reads(fake)
+      expect(approvalRead(secondRead), 'the later read has no block either').toBeUndefined()
+      const base = generationRead(secondRead) ?? NaN
+      expect(base, 'the later read is a generation above the first').toBe(
+        (generationRead(firstRead) ?? NaN) + 1
+      )
+      // Two above the first read, one above the read the pruned PUT was built on.
+      expect(generationRead(check)).toBe(base + 1)
+      expect(writes(fake)[2].versionSent).toBe(versionRead(check))
+      expect(fake.stored('foo').spec).not.toHaveProperty('approval')
+      expect(fake.stored('foo').spec.contextRef, "the other writer's change").toBe('ctx-b')
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
+
+    it("U38s: a status bump makes the removal answer 409; the re-read shows {} at the same generation and the second removal lands; the PUT answer's version is never used", async () => {
+      let fake: FakeControlApi
+      const afterPut = onPut(
+        () => fake,
+        0,
+        'delivery',
+        () => fake.bumpVersion('foo', 'status')
+      )
+      const atRemoval = onPut(
+        () => fake,
+        1,
+        'apply',
+        () => fake.bumpVersion('foo', 'status')
+      )
+      fake = strictlessFake(undefined, {
+        schedule: async (point, entry) => {
+          await afterPut?.(point, entry)
+          await atRemoval?.(point, entry)
+        },
+      })
+      const outcome = await drive(setManualNow('foo'))
+
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 409],
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      const [put, removal, again] = writes(fake)
+      const [, check, reread] = reads(fake)
+      // The bump after the switch PUT: its answer's version is not the check read's.
+      expect(versionAnswered(put)).not.toBe(versionRead(check))
+      expect(removal.versionSent).toBe(versionRead(check))
+      expect(generationRead(reread), 'only status moved').toBe(generationRead(check))
+      expect(approvalRead(reread)).toEqual({})
+      expect(again.versionSent).toBe(versionRead(reread))
+      expect(fake.stored('foo').spec).not.toHaveProperty('approval')
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
+
+    it.each([
+      [
+        'a block written under a newer CRD, pruned to {} one generation above the read',
+        { modeCeiling: 'auto' },
+      ],
+      ['an empty block', {}],
+    ])(
+      'U38p: on an agent whose block already exists (%s), the pruned PUT is followed by no other PUT: not stored',
+      async (_name, approval) => {
+        const fake = strictlessFake(approval)
+        const outcome = await drive(setManualNow('foo'))
+
+        expect(writes(fake).map(entry => [entry.applied, sentApproval(entry)])).toEqual([
+          [true, { ...approval, modeCeiling: 'manual' }],
+        ])
+        expect(reads(fake), 'no check read').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message: notStoredMessage(['modeCeiling']),
+          fallback: fallback('mcp-host', 'foo'),
+          mayHaveSaved: false,
+        })
+      }
+    )
+
+    describe('U38f: empty settings remain', () => {
+      /** The tab's failure text, and the root toast's, for a failed removal. */
+      function expectTexts(outcome: OffSwitchOutcome, error: string): void {
+        const message = emptySettingsMessage(error)
+        const sentence = /[.!?]$/.test(message) ? message : `${message}.`
+        expect(offSwitchFailedText(outcome as FailedOffSwitch)).toBe(
+          `Manual was not saved. ${sentence}`
+        )
+        const toast = offSwitchContinuationToast('foo', outcome, null).message
+        expect(toast).toBe(
+          `Manual was not saved for agent foo. ${sentence} ${REMOVE_BLOCK_INTRO} ${REMOVE_BLOCK_FALLBACK} ${REMOVE_BLOCK_RELOAD_LINE}`
+        )
+        expect(toast).not.toContain('To set Manual by hand, run:')
+      }
+
+      it('U38f: the removal is answered by an error: {} stays, and the result carries that error and the removal command', async () => {
+        const fake = strictlessFake(undefined)
+        const removal = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+        const switching = setManualNow('foo')
+        await removal.arrived
+        // control-api's 403, recorded on a Host PUT.
+        removal.respondWith(HOST_PUT_403.status, HOST_PUT_403.body)
+        const outcome = await drive(switching)
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+          ['PUT', 403],
+        ])
+        expect(storedApproval(fake), 'the block is still {}').toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(putMessage(HOST_PUT_403)))
+        expectTexts(outcome, putMessage(HOST_PUT_403))
+      })
+
+      it('U38f, fixed text: a removal answered 2xx that leaves {}', async () => {
+        const fake = strictlessFake(undefined)
+        const removal = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+        const switching = setManualNow('foo')
+        await removal.arrived
+        // A 2xx carrying the Host as stored now, still {}: the fake's own
+        // object; only its pairing with this PUT is modelled.
+        removal.respondWith(200, fake.stored('foo'))
+        const outcome = await drive(switching)
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+          ['PUT', 200],
+        ])
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_STILL_STORED_ERROR))
+        expectTexts(outcome, EMPTY_BLOCK_STILL_STORED_ERROR)
+      })
+
+      it('U38f, fixed text: a budget that ends before the removal', async () => {
+        const fake = strictlessFake(undefined)
+        const read = fake.hold({ method: 'GET', path: FOO })
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const check = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        const switching = setManualNow('foo')
+        // Each request takes 7 s, under its 8 s timer: the check's read is
+        // answered 21 s after the press, past the 20 s budget.
+        for (const hold of [read, put, check]) {
+          await hold.arrived
+          clock.advance(7_000)
+          hold.deliverNow()
+        }
+        const outcome = await switching
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+        ])
+        expect(approvalRead(reads(fake)[1]), 'the check found {}').toEqual({})
+        expect(clock.now()).toBeGreaterThan(BUDGET_MS)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_NO_TIME_ERROR))
+        expectTexts(outcome, EMPTY_BLOCK_NO_TIME_ERROR)
+      })
+    })
+
+    describe('U38g: a further change of spec, and a block that holds anything', () => {
+      it('U38g: another writer changes spec after the run PUT: {} two generations above, no removal, the other change intact', async () => {
+        let fake: FakeControlApi
+        const schedule = onPut(
+          () => fake,
+          0,
+          'delivery',
+          () => changeContext(fake)
+        )
+        fake = strictlessFake(undefined, { schedule })
+        const outcome = await drive(setManualNow('foo'))
+
+        expect(hostLog(fake), 'the check read, and no removal').toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+        ])
+        const [noBlockRead, check] = reads(fake)
+        expect(approvalRead(check)).toEqual({})
+        expect(generationRead(check)).toBe((generationRead(noBlockRead) ?? NaN) + 2)
+        expect(storedApproval(fake)).toEqual({})
+        expect(fake.stored('foo').spec.contextRef, "the other writer's change").toBe('ctx-b')
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_CHANGED_AGAIN_ERROR))
+      })
+
+      it("U38g, variant: the generation moves between a removal's 409 and its re-read: no second removal, the same result", async () => {
+        let fake: FakeControlApi
+        const schedule = onPut(
+          () => fake,
+          1,
+          'apply',
+          () => changeContext(fake)
+        )
+        fake = strictlessFake(undefined, { schedule })
+        const outcome = await drive(setManualNow('foo'))
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+          ['PUT', 409],
+          ['GET', 200],
+        ])
+        const [noBlockRead, , reread] = reads(fake)
+        expect(approvalRead(reread)).toEqual({})
+        expect(generationRead(reread)).toBe((generationRead(noBlockRead) ?? NaN) + 2)
+        expect(storedApproval(fake)).toEqual({})
+        expect(fake.stored('foo').spec.contextRef).toBe('ctx-b')
+        // The fixed text, not the 409's formatted error.
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_CHANGED_AGAIN_ERROR))
+      })
+
+      it('U38g, partner: the other writer fills the block, which is never removed: the ordinary failure', async () => {
+        let fake: FakeControlApi
+        const schedule = onPut(
+          () => fake,
+          0,
+          'delivery',
+          () =>
+            fake.writeExternal('foo', spec => {
+              spec.approval = { tools: { http_request: false } }
+            })
+        )
+        fake = strictlessFake(undefined, { schedule })
+        const outcome = await drive(setManualNow('foo'))
+
+        expect(hostLog(fake), 'the check read, and no removal').toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+        ])
+        expect(approvalRead(reads(fake)[1])).toEqual({ tools: { http_request: false } })
+        expect(storedApproval(fake)).toEqual({ tools: { http_request: false } })
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message: notStoredMessage(['modeCeiling']),
+          fallback: NO_BLOCK_FALLBACK,
+          mayHaveSaved: false,
+        })
+      })
+    })
+
+    describe('U38n: no check without a PUT that may have stored, and no empty settings without evidence of pruning', () => {
+      it('U38n: every no-block PUT answered 409 until the budget ends: no check read, no removal, the budget-out failure with the merge patch and its caveat', async () => {
+        const fake: FakeControlApi = strictlessFake(undefined, {
+          schedule: async (point, entry) => {
+            if (point === 'apply' && entry.kind === 'write') fake.bumpVersion('foo', 'status')
+          },
+        })
+        const outcome = await drive(setManualNow('foo'))
+
+        const puts = writes(fake)
+        expect(puts.length, 'the run retried').toBeGreaterThan(1)
+        expect(new Set(puts.map(entry => entry.response?.status))).toEqual(new Set([409]))
+        expect(reads(fake), 'one read per attempt, none for a check').toHaveLength(puts.length)
+        expect(
+          puts.every(entry => Object.hasOwn(sentSpec(entry), 'approval')),
+          'no removal'
+        ).toBe(true)
+        expect(storedApproval(fake), 'nothing stored').toBeUndefined()
+        const last = puts.at(-1)?.response as WireAnswer
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message: putMessage(last),
+          fallback: NO_BLOCK_FALLBACK,
+          mayHaveSaved: false,
+        })
+        const toast = offSwitchContinuationToast('foo', outcome, null).message
+        expect(toast.endsWith(`${NO_BLOCK_FALLBACK} ${MERGE_PATCH_CAVEAT}`), toast).toBe(true)
+      })
+
+      it('U38n: a PUT with no answer, then reads that fail, the check read too: Manual may have been saved, not the empty-settings failure', async () => {
+        const fake = strictlessFake(undefined)
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        const reread = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        const check = fake.hold({ method: 'GET', path: FOO, nth: 3 })
+        const switching = setManualNow('foo')
+        await put.arrived
+        put.dropResponse()
+        // control-api's 403 envelope, recorded on a PUT: a 4xx on the read
+        // ends the run (ruling 35), and the check's own read gets it too.
+        for (const hold of [reread, check]) {
+          void hold.arrived.then(() => hold.respondWith(HOST_PUT_403.status, HOST_PUT_403.body))
+        }
+        const outcome = await drive(switching)
+        const message = await readMessage(fake, HOST_PUT_403)
+
+        expect(hostLog(fake).slice(0, 4), 'the check read ran, and failed').toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 403],
+          ['GET', 403],
+        ])
+        expect(writes(fake), 'no removal').toHaveLength(1)
+        // The lost PUT did store {} on this profile; nothing the run saw said so.
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual({
+          kind: 'failed',
+          message,
+          fallback: NO_BLOCK_FALLBACK,
+          mayHaveSaved: true,
+        })
+        expect(offSwitchFailedText(outcome as FailedOffSwitch)).toMatch(
+          /^Manual may have been saved\. Reload to check\. /
+        )
+      })
+    })
+
+    it('a 422 from a strict replica after a PUT another replica may have stored: the check removes the {} it left', async () => {
+      // A rollout with mixed replicas: the first PUT reaches one without strict
+      // validation, which stores {}, and its answer is lost; the retry reaches
+      // one with it. The 422 is a strict fake's own answer to the same write.
+      const strict = createFakeControlApi({
+        hosts: { foo: seedHost('foo', {}) },
+        crd: 'v0.12.1',
+        versionRule: true,
+      })
+      const seeded = strict.stored('foo')
+      const refused = await strict.fetch(FOO, {
+        method: 'PUT',
+        body: JSON.stringify({
+          metadata: { resourceVersion: seeded.metadata.resourceVersion },
+          spec: { ...seeded.spec, approval: { modeCeiling: 'manual' } },
+        }),
+      })
+      const refusal: WireAnswer = { status: refused.status, body: await refused.json() }
+      expect(refusal.status).toBe(422)
+
+      const fake = strictlessFake(undefined)
+      const put = fake.hold({ method: 'PUT', path: FOO })
+      const retry = fake.hold({ method: 'PUT', path: FOO, nth: 2 })
+      const switching = setManualNow('foo')
+      void retry.arrived.then(() => retry.respondWith(refusal.status, refusal.body))
+      await put.arrived
+      put.dropResponse()
+      const outcome = await drive(switching)
+
+      expect(hostLog(fake)).toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+        ['PUT', 422],
+        ['GET', 200],
+        ['PUT', 200],
+      ])
+      expect(approvalRead(reads(fake)[2]), 'the check read').toEqual({})
+      expect(fake.stored('foo').spec).not.toHaveProperty('approval')
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
+
+    it('another writer removes the {} before the check read: nothing to remove, the older-CRD failure (the agent is as the run found it)', async () => {
+      let fake: FakeControlApi
+      const schedule = onPut(
+        () => fake,
+        0,
+        'delivery',
+        () =>
+          fake.writeExternal('foo', spec => {
+            delete spec.approval
+          })
+      )
+      fake = strictlessFake(undefined, { schedule })
+      const outcome = await drive(setManualNow('foo'))
+
+      expect(hostLog(fake), 'the check read, and no removal').toEqual([
+        ['GET', 200],
+        ['PUT', 200],
+        ['GET', 200],
+      ])
+      expect(approvalRead(reads(fake)[1])).toBeUndefined()
+      expect(fake.stored('foo').spec).not.toHaveProperty('approval')
+      expect(outcome).toEqual(OLDER_CRD_FAILED)
+    })
   })
 
   describe("control-api's approval warnings, read by code (#1828 M2, D11)", () => {

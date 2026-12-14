@@ -1566,8 +1566,12 @@ function toastsDue(w: World, settled: ReadonlyArray<SaveRecord | SwitchRecord>):
           ? `Manual may have been saved for agent ${record.agent}. Reload to check. `
           : `Manual was not saved for agent ${record.agent}. `
       // The kubectl command follows unless the outcome has none: after the
-      // older-CRD 422 (§6.3) it stores nothing on that cluster either.
-      const command = 'To set Manual by hand, run: kubectl'
+      // older-CRD 422 (§6.3) it stores nothing on that cluster either. Each
+      // command keeps its own intro (§6.3 B1, D6c): the one that removes an
+      // empty block never follows "To set Manual by hand, run:".
+      const command = outcome.fallback?.endsWith(`'[{"op":"remove","path":"/spec/approval"}]'`)
+        ? 'To remove the empty approval settings and go back to the cluster default, run: kubectl'
+        : 'To set Manual by hand, run: kubectl'
       due.push({
         owner,
         matches: shown =>
@@ -2110,7 +2114,26 @@ function checkS4(w: World): void {
     const before = ceilingKeyOf(event.before)
     const after = ceilingKeyOf(event.after)
     if (event.owner?.kind === 'switch') {
-      // Every switch PUT applied stores Manual. Under v0.12.1 none is
+      // One switch PUT stores no ceiling: the removal of an empty block the
+      // run may have left on a CRD that prunes modeCeiling (§6.3 B1, D6c).
+      // It turns `{}` back into no block, and its run reports a failure.
+      const removal =
+        isRecord(event.before.spec.approval) &&
+        Object.keys(event.before.spec.approval).length === 0 &&
+        event.after.spec.approval === undefined
+      if (removal) {
+        const owner = event.owner
+        const outcome = w.switches.find(record => record.id === owner.id)?.outcome
+        if (outcome?.kind !== 'failed') {
+          flag(
+            w,
+            'S4',
+            `switch PUT #${event.entry?.seq} removed an empty block, and its run reported ${outcome?.kind}`
+          )
+        }
+        continue
+      }
+      // Every other switch PUT applied stores Manual. Under v0.12.1 none is
       // applied: control-api refuses the modeCeiling the CRD lacks (422,
       // §6.9), and a refused PUT makes no event here.
       if (!manualEverywhere(event.after)) {
