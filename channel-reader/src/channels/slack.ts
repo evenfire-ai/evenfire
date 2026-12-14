@@ -13,6 +13,7 @@ import {
   FetchMessagesOptions,
   Message,
   ProviderAttachmentDescriptorV1,
+  RunStatus,
   SendMessageOptions,
 } from '../types'
 import { readBoundedResponseBytes } from './downloadStream'
@@ -42,6 +43,37 @@ export const SLACK_FILE_INFO_CLIENT_OPTIONS = {
   timeout: SLACK_FILE_INFO_TIMEOUT_MS,
   retryConfig: { retries: 0 },
   rejectRateLimitedCalls: true,
+}
+
+const SLACK_STATUS_TIMEOUT_MS = 5_000
+/**
+ * Options of the client that sets the status of a thread. A status is only
+ * worth showing now, and the text that ends a run can wait for the call in
+ * flight, so the call is tried once and gives up after 5 s.
+ */
+const SLACK_STATUS_CLIENT_OPTIONS = {
+  ...SLACK_WEB_CLIENT_OPTIONS,
+  timeout: SLACK_STATUS_TIMEOUT_MS,
+  retryConfig: { retries: 0 },
+  rejectRateLimitedCalls: true,
+}
+const SLACK_THINKING_STATUS = 'is thinking…'
+const SLACK_THINKING_PHRASES = ['Thinking…', 'Working on it…', 'Still working on it…']
+
+/**
+ * The fields of `assistant.threads.setStatus` for a status. Slack shows only
+ * `loading_messages`, and a generic text without them, so a step sends its text
+ * in both. An empty `status` clears it.
+ */
+function statusFields(status: RunStatus): { status: string; loading_messages?: string[] } {
+  switch (status.kind) {
+    case 'thinking':
+      return { status: SLACK_THINKING_STATUS, loading_messages: SLACK_THINKING_PHRASES }
+    case 'step':
+      return { status: status.text, loading_messages: [status.text] }
+    case 'clear':
+      return { status: '' }
+  }
 }
 
 function markdownBlocks(markdown: string): Array<{ type: 'markdown'; text: string }> {
@@ -228,6 +260,8 @@ export class SlackAdapter implements ChannelAdapter {
   private client: WebClient | null = null
   /** Bounded client for `files.info` only (R2-L1); set and cleared with `client`. */
   private fileInfoClient: WebClient | null = null
+  /** Bounded client for `assistant.threads.setStatus` only; set and cleared with `client`. */
+  private statusClient: WebClient | null = null
   private botToken: string | null = null
   private userCache: Map<string, string> = new Map()
   private channelIdByNameCache: Map<string, string> = new Map()
@@ -235,6 +269,7 @@ export class SlackAdapter implements ChannelAdapter {
   private resetConnectionState(): void {
     this.client = null
     this.fileInfoClient = null
+    this.statusClient = null
     this.botToken = null
     this.userCache.clear()
     this.channelIdByNameCache.clear()
@@ -273,6 +308,7 @@ export class SlackAdapter implements ChannelAdapter {
 
     this.client = new WebClient(token, SLACK_WEB_CLIENT_OPTIONS)
     this.fileInfoClient = new WebClient(token, SLACK_FILE_INFO_CLIENT_OPTIONS)
+    this.statusClient = new WebClient(token, SLACK_STATUS_CLIENT_OPTIONS)
     this.botToken = token
 
     try {
@@ -282,6 +318,7 @@ export class SlackAdapter implements ChannelAdapter {
       logCaughtError('error', 'slack_connect_failed', error)
       this.client = null
       this.fileInfoClient = null
+      this.statusClient = null
       this.botToken = null
     }
   }
@@ -663,6 +700,16 @@ export class SlackAdapter implements ChannelAdapter {
   async sendEphemeral(channelId: string, userId: string, content: string): Promise<void> {
     if (!this.client) throw new Error('slack_not_connected')
     await this.client.chat.postEphemeral({ channel: channelId, user: userId, text: content })
+  }
+
+  /** A refusal, a rate limit or a timeout rejects with the SDK's error, which carries the code. */
+  async setRunStatus(channelId: string, threadTs: string, status: RunStatus): Promise<void> {
+    if (!this.statusClient) throw new Error('slack_not_connected')
+    await this.statusClient.assistant.threads.setStatus({
+      channel_id: channelId,
+      thread_ts: threadTs,
+      ...statusFields(status),
+    })
   }
 
   /**

@@ -422,6 +422,9 @@ export interface SendMessageOptions {
   }>
 }
 
+/** What `ChannelAdapter.setRunStatus` shows: the start, the text of a step, or nothing. */
+export type RunStatus = { kind: 'thinking' } | { kind: 'step'; text: string } | { kind: 'clear' }
+
 /**
  * Channel adapter interface.
  */
@@ -460,6 +463,12 @@ export interface ChannelAdapter {
 
   /** Slack only: post a message visible solely to `userId`. Rejects when it was not posted. */
   sendEphemeral?(channelId: string, userId: string, content: string): Promise<void>
+
+  /**
+   * Slack only: set the status Slack shows in a thread while a run works.
+   * Tried once; rejects when Slack refused it or did not answer in time.
+   */
+  setRunStatus?(channelId: string, threadTs: string, status: RunStatus): Promise<void>
 
   /**
    * Download raw bytes for a single inbound provider attachment descriptor

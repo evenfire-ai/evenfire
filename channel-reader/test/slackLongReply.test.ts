@@ -569,8 +569,8 @@ describe('Slack long replies', () => {
   })
 })
 
-/** What Slack receives for raw `text`. Production has no unescape, so the tests compare this way. */
-function asSent(text: string): string {
+/** The plain text of a message for raw `text`. Production has no unescape to compare with. */
+function asPlainText(text: string): string {
   return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
 
@@ -578,24 +578,102 @@ const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[
 
 describe('Slack answer pieces', () => {
   it.each([
-    { sent: 3_999, markdown: [3_999], plain: [3_999] },
-    { sent: 4_000, markdown: [4_000], plain: [4_000] },
-    { sent: 4_001, markdown: [4_001], plain: [4_000] },
+    { sent: 3_999, plain: [3_999] },
+    { sent: 4_000, plain: [4_000] },
+    { sent: 4_001, plain: [4_000] },
+  ])('cuts a plain text of $sent characters as sent to its limit', ({ sent, plain }) => {
+    // `&` is sent as five characters in the plain text and as itself in the Markdown.
+    const answer = `&${'a'.repeat(sent - 5)}`
+    expect(asPlainText(answer)).toHaveLength(sent)
+
+    const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+
+    expect(messages.map(piece => piece.text.length)).toEqual(plain)
+    expect(messages.map(piece => piece.markdown)).toEqual([answer])
+  })
+
+  it.each([
     { sent: 11_999, markdown: [11_999], plain: [4_000] },
     { sent: 12_000, markdown: [12_000], plain: [4_000] },
     { sent: 12_001, markdown: [12_000, 1], plain: [4_000, 1] },
   ])(
-    'cuts an answer of $sent characters as sent to the block and text limits',
+    'cuts an answer whose Markdown is $sent characters as sent to its limit',
     ({ sent, markdown, plain }) => {
-      // `&` is sent as five characters, so the raw answer is four shorter.
-      const answer = `&${'a'.repeat(sent - 5)}`
-      expect(asSent(answer)).toHaveLength(sent)
+      // The mention is sent with a word joiner, so the raw answer is one character shorter.
+      const rest = 'a'.repeat(sent - '<⁠@U1>'.length)
 
-      const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+      const messages = planSlackReply(`<@U1>${rest}`).filter(piece => piece.kind === 'message')
 
       expect(messages.map(piece => piece.markdown.length)).toEqual(markdown)
       expect(messages.map(piece => piece.text.length)).toEqual(plain)
-      expect(messages.map(piece => piece.markdown).join('')).toBe(asSent(answer))
+      expect(messages.map(piece => piece.markdown).join('')).toBe(`<⁠@U1>${rest}`)
+    }
+  )
+
+  it.each([
+    ['a user', '<@U123>', '<⁠@U123>'],
+    ['a labelled user', '<@U123|sam>', '<⁠@U123|sam>'],
+    ['a channel', '<#C123>', '<⁠#C123>'],
+    ['a labelled channel', '<#C123|general>', '<⁠#C123|general>'],
+    ['everyone here', '<!here>', '<⁠!here>'],
+    ['a user group', '<!subteam^S123>', '<⁠!subteam^S123>'],
+    ['a mention in bold', '**<!channel>**', '**<⁠!channel>**'],
+    ['a mention as link text', '[<@U123>](https://example.com)', '[<⁠@U123>](https://example.com)'],
+    ['a mention in a table', '| <@U123> |\n|---|', '| <⁠@U123> |\n|---|'],
+    ['a mention in inline code', '`<!channel>`', '`<⁠!channel>`'],
+    ['a mention in a fence', '```\n<@U123>\n```', '```\n<⁠@U123>\n```'],
+  ])('makes %s inert in the Markdown', (_name, answer, markdown) => {
+    expect(planSlackReply(answer)).toEqual([
+      { kind: 'message', markdown, text: asPlainText(answer) },
+    ])
+  })
+
+  it.each([
+    '<!-- note -->',
+    '<!DOCTYPE html>',
+    '<!doctype html>',
+    '<# not a channel',
+    '<https://docs.example.com|docs>',
+    'a < b && c > d',
+    '`Map<string, number>`',
+    '```\nif (a < b && c > d) {}\n```',
+  ])('keeps %j as written in the Markdown', answer => {
+    expect(planSlackReply(answer)).toEqual([
+      { kind: 'message', markdown: answer, text: asPlainText(answer) },
+    ])
+  })
+
+  it.each([
+    {
+      name: 'after its @',
+      answer: `${'a'.repeat(11_997)}<@U123>`,
+      markdown: [`${'a'.repeat(11_997)}<⁠@`, 'U123>'],
+    },
+    {
+      name: 'between its < and its @',
+      answer: `${'a'.repeat(11_998)}<@U123>`,
+      markdown: [`${'a'.repeat(11_998)}<`, '@U123>'],
+    },
+    {
+      // The start of a doctype reads as a mention, so the word joiner counts.
+      name: 'inside a lower-case doctype',
+      answer: `${'a'.repeat(11_995)}<!doctype>`,
+      markdown: [`${'a'.repeat(11_995)}<⁠!do`, 'ctype>'],
+    },
+    {
+      name: 'in a run of mentions',
+      answer: '<@U1>'.repeat(4_000),
+      markdown: ['<⁠@U1>'.repeat(2_000), '<⁠@U1>'.repeat(2_000)],
+    },
+  ])(
+    'leaves no live mention and no long piece when the cut falls $name',
+    ({ answer, markdown }) => {
+      const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
+
+      expect(messages.map(piece => piece.markdown)).toEqual(markdown)
+      for (const piece of messages) {
+        expect(piece.markdown.length).toBeLessThanOrEqual(12_000)
+      }
     }
   )
 
@@ -613,18 +691,16 @@ describe('Slack answer pieces', () => {
     expect(messages.map(piece => piece.markdown).join('')).toBe(answer)
   })
 
-  it('splits no escaped character at either limit', () => {
-    // Every `<` is sent as four characters, after one that shifts them off the limits.
-    const answer = `a${'<'.repeat(4_000)}`
+  it('splits no escaped character at the limit of the plain text', () => {
+    // Every `<` is sent as four characters, after one that shifts them off the limit.
+    const answer = `a${'<'.repeat(12_000)}`
     const messages = planSlackReply(answer).filter(piece => piece.kind === 'message')
 
-    expect(messages.map(piece => piece.markdown.length)).toEqual([11_997, 4_004])
-    expect(messages.map(piece => piece.text.length)).toEqual([3_997, 4_000])
+    expect(messages.map(piece => piece.markdown)).toEqual([`a${'<'.repeat(11_999)}`, '<'])
+    expect(messages.map(piece => piece.text.length)).toEqual([3_997, 4])
     for (const piece of messages) {
-      expect(piece.markdown).toMatch(/^a?(&lt;)+$/)
       expect(piece.text).toMatch(/^a?(&lt;)+$/)
     }
-    expect(messages.map(piece => piece.markdown).join('')).toBe(asSent(answer))
   })
 
   it('keeps a code block of 12,000 characters as a message and uploads a longer one', () => {
@@ -644,6 +720,14 @@ describe('Slack answer pieces', () => {
     expect(planSlackReply(`${full}\n\n\n`)).toEqual([
       { kind: 'message', markdown: full, text: full.slice(0, 4_000) },
     ])
+  })
+
+  it('drops the blank space beside a piece that only its word joiner fills', () => {
+    const rest = 'a'.repeat(11_994)
+    const messages = planSlackReply(`<@U1>${rest}\n`).filter(piece => piece.kind === 'message')
+
+    expect(messages.map(piece => piece.markdown)).toEqual([`<⁠@U1>${rest}`])
+    expect(messages[0]?.markdown).toHaveLength(12_000)
   })
 
   it('sends at most eight follow-up messages and uploads the rest', () => {
@@ -1309,8 +1393,9 @@ describe('Slack runs with an approval or a long reply', () => {
     const clientsBefore = slackClients.length
     await slack.connect({ slackBotToken: 'xoxb-fake-test-token' })
     // connect builds the chat client first, then the client that reads file
-    // details (SlackAdapter.connect in src/channels/slack.ts).
-    expect(slackClients.length).toBe(clientsBefore + 2)
+    // details and the one that sends the thread status (SlackAdapter.connect in
+    // src/channels/slack.ts).
+    expect(slackClients.length).toBe(clientsBefore + 3)
     const client = slackClients[clientsBefore]!
     // Production builds a SlackAdapter for every Slack channel (main.ts
     // initializeAdapters: `new SlackAdapter()`).

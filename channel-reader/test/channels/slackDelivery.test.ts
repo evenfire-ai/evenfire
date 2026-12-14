@@ -455,7 +455,7 @@ describe('deliverSlackAnswer', () => {
     expect(result).toBe('delivered')
   })
 
-  it('posts a mention in a later chunk escaped', async () => {
+  it('posts a mention in a later piece inert', async () => {
     const edits: string[] = []
     const posts: string[] = []
     const text = `${'review '.repeat(2_000)}<!here> end`
@@ -478,11 +478,11 @@ describe('deliverSlackAnswer', () => {
     // Liveness: the mention is in a follow-up post, not in the edited first chunk.
     expect(posts.length).toBeGreaterThan(0)
     expect(edits[0]).not.toContain('here')
-    expect(posts.some(value => value.includes('&lt;!here&gt;'))).toBe(true)
+    expect(posts.some(value => value.includes('<⁠!here>'))).toBe(true)
     expect(posts.some(value => value.includes('<!here>'))).toBe(false)
   })
 
-  it('uploads the raw fence and posts escaped text', async () => {
+  it('uploads the raw fence and writes the text before it as it is', async () => {
     const fence = '```\nif (a < b && c > d) {\n' + 'x'.repeat(13_000) + '\n}\n```'
     const edits: string[] = []
     const uploadSnippet = vi.fn(async (_filename: string, _text: string) => undefined)
@@ -500,12 +500,12 @@ describe('deliverSlackAnswer', () => {
     )
 
     expect(result).toBe('delivered')
-    // Liveness: the snippet was uploaded once, and the fence holds characters Slack escapes.
+    // Liveness: the snippet was uploaded once, and the fence holds signs a plain text escapes.
     expect(uploadSnippet).toHaveBeenCalledTimes(1)
     expect(fence).toMatch(/[&<>]/)
     const uploaded = uploadSnippet.mock.calls[0]?.[1] ?? ''
     expect(Buffer.from(uploaded, 'utf8').equals(Buffer.from(fence, 'utf8'))).toBe(true)
-    expect(edits[0]).toContain('x &lt; y')
+    expect(edits[0]).toContain('x < y')
   })
 
   it('reports the failure reason to the log callback and keeps it out of the chat', async () => {
