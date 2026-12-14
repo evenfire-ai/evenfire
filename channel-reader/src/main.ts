@@ -161,6 +161,12 @@ interface ProcessedProviderEvent {
   seenAt: number
 }
 
+/**
+ * What handleApprovalCommand replies when the approve or deny call threw and
+ * its outcome is unknown: the neutral copy, or the failure text.
+ */
+type ToolApprovalUnknownOutcomeCopy = 'neutral' | 'failure'
+
 /** Stale approval entries are cleaned up after this interval. */
 const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /**
@@ -170,7 +176,11 @@ const PENDING_APPROVAL_TTL_MS = 10 * 60 * 1000 // 10 minutes
 const APPROVAL_NOT_PENDING_CODE = 'approval_not_pending'
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
-/** Telegram and Slack can redeliver the same provider event while poll offsets settle. */
+/**
+ * Telegram and Slack can redeliver the same provider event while poll offsets
+ * settle. Also the life of a Slack accept mark (`accepted:` keys): Slack's last
+ * retry of an event comes about 6 minutes after the first delivery.
+ */
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
 /** One "you are not linked" notice per Slack user per conversation per day. */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
@@ -182,6 +192,22 @@ const UNRESOLVED_NOTICE_COPY_TEAMS =
   "I can't accept messages from this Teams account. If you haven't linked it yet on the " +
   'profile UI, open Social channels > Teams and choose Connect Microsoft Teams. ' +
   'If you think you should already have access, contact your admin.'
+/**
+ * Reply to a Slack tool-approval click whose approve or deny call threw:
+ * mcp-host may have applied the choice, so the reply states neither.
+ */
+const TOOL_APPROVAL_UNCONFIRMED_COPY =
+  'I could not confirm whether your choice was applied. If this task continues or ' +
+  'finishes here, it was applied. If it is still waiting for approval, choose again.'
+/**
+ * Reply to a Slack enrollment whose confirm has no known outcome: the call
+ * threw, or the answer is not one of the chain's refusals. The nonce may
+ * already be consumed, so the reply states neither success nor failure.
+ */
+const SLACK_ENROLLMENT_UNCONFIRMED_COPY =
+  'I could not confirm whether this Slack account was linked. On the profile UI, open ' +
+  'Social channels > Slack to check. If it is not linked there, request a new code and ' +
+  'send it again.'
 
 /**
  * Profile UI tab that owns the Connect button for a provider.
@@ -228,10 +254,22 @@ export const UNRESOLVED_NOTICE_GLOBAL_CAP = 50
 /**
  * Limiter key prefix for a provider identity with no workspace/tenant scope.
  * Only Telegram ever reaches this: Slack and Teams identities always carry a
- * real workspaceId (sendUnresolvedSenderNotice returns early otherwise), so
- * this literal can never collide with an actual workspace or tenant id.
+ * real workspaceId (senderNoticeTarget returns null otherwise), so this literal
+ * can never collide with an actual workspace or tenant id.
  */
 const UNRESOLVED_NOTICE_NO_WORKSPACE_KEY = 'no-workspace'
+/** One authorization-unavailable notice per key per minute (see the key in sendAuthorizationUnavailableNotice). */
+const AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS = 60 * 1000
+/** Ceiling on live notice records. Exported so tests assert against the real value. */
+export const AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP = 50
+/**
+ * Sent on Slack, Teams and Telegram alike. It names no product, no link and no
+ * account state: the authorization was not decided, so it must not say that the
+ * sender is unlinked or lacks access.
+ */
+export const AUTHORIZATION_UNAVAILABLE_NOTICE =
+  'Messages and button clicks sent here are not reaching the assistant right now. ' +
+  'Wait a minute, then try again. If this keeps happening, contact your administrator.'
 const SLACK_VERIFICATION_SCAN_INTERVAL_MS = 60 * 1000
 const TOOL_APPROVAL_ACTION_RE = /^tool:([alcsd]):([A-Za-z0-9_-]{16})$/
 const UNKNOWN_TOOL_APPROVAL_RE = /^tool:[A-Za-z]+:[A-Za-z0-9_-]{16}$/
@@ -259,11 +297,13 @@ export const RESTART_QUEUE_DRAIN_TIMEOUT_MS = 10_000 // 10 seconds
 /**
  * The one reply sent when a conversation queue refuses a message or a button
  * click (per-conversation depth or total bound). It is conditional because the
- * refused copy can be the twin of a Slack post that was accepted: a Slack retry
- * served by two workflow-approval-request-reader replicas, or the second copy
- * that a pre-upgrade workflow-approval-request-reader forwards during a rolling
- * upgrade. The provider-event dedupe runs inside the queued job, after the
- * enqueue, and the queue key has no message `ts`.
+ * refused copy can be a copy of a post that is accepted anyway: a Slack copy
+ * refused before its twin was accepted (a refused enqueue writes no accept
+ * mark), a Slack copy that reaches another channel-reader pod during a rollout,
+ * or a Teams or Telegram redelivery, whose provider-event dedupe runs inside the
+ * queued job, after the enqueue. The queue key has no message `ts`. A Slack copy
+ * of a Key this process already accepted is answered ok by the accept mark in
+ * `handleSlackHandoff`, before the queue, and gets no notice.
  */
 export const CONVERSATION_QUEUE_FULL_NOTICE =
   'Too many messages are waiting in this chat. If you get no reply to this message once the current replies arrive, resend it or click the button again.'
@@ -875,7 +915,11 @@ export class ChannelReader {
   /**
    * Recently processed provider events keyed by the stable provider event id
    * (scoped to the receiving CommunicationChannel when the message names one),
-   * or by channel message identity.
+   * or by channel message identity (`provider:` and `message:` keys, written by
+   * the job). Also the Slack accept marks (`accepted:` keys, written when a
+   * Slack message or click hand-off is accepted) and the Slack enrollment marks
+   * (`enrollment:` keys). The poll cycle's sweep removes every kind after
+   * PROVIDER_EVENT_DEDUPE_TTL_MS.
    */
   private processedProviderEvents: Map<string, ProcessedProviderEvent> = new Map()
   /**
@@ -884,6 +928,13 @@ export class ChannelReader {
    * concurrent webhook-retry TOCTOU window (R18).
    */
   private inFlightProviderEvents: Set<string> = new Set()
+  /**
+   * Set while `restart()` tears the adapters down and builds them again, and
+   * resolved and cleared when that rebuild ends, on success and on a throw. A
+   * queued job waits for it before it reads the adapters; a hand-off accepted
+   * meanwhile is enqueued, not refused.
+   */
+  private adapterRebuild: Promise<void> | null = null
   /**
    * Bounded per-conversation FIFO queues keyed by
    * `(channelType, normalizeSessionChannelId(channelType, channelId), sender)`
@@ -925,6 +976,13 @@ export class ChannelReader {
    * trip into the cap logs again instead of staying silent forever.
    */
   private unresolvedNoticeCapLogged = false
+  /**
+   * Authorization-unavailable notice attempts, by limiter key. Expired records
+   * stay until cleanupStaleApprovals removes them. Kept apart from
+   * unresolvedNoticesSent: in one map, an outage notice would suppress the "not
+   * linked" notice for 24 hours, and the reverse.
+   */
+  private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
   /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
@@ -1109,6 +1167,20 @@ export class ChannelReader {
     console.log(`[Main] needsSlack: ${ccsWithSlack.length > 0}`)
     console.log(`[Main] needsTeams: ${ccsWithTeams.length > 0}`)
 
+    // The hand-off server serves only Slack and Teams hand-offs and does not start without
+    // its token (startHandoffServer). The token is optional for a pod without those
+    // channels, so a missing one is reported here, on every run, rather than at start.
+    if ((ccsWithSlack.length > 0 || ccsWithTeams.length > 0) && !config.channelReaderHandoffToken) {
+      console.error(
+        JSON.stringify({
+          level: 'error',
+          msg: 'handoff_token_missing',
+          slackChannels: ccsWithSlack.length,
+          teamsChannels: ccsWithTeams.length,
+        })
+      )
+    }
+
     if (
       ccsWithTelegram.length === 0 &&
       ccsWithEmail.length === 0 &&
@@ -1247,14 +1319,7 @@ export class ChannelReader {
           'slack',
           this.defaultAdapterKeyByChannelType.get('slack') ?? adapterKey
         )
-        const slackVerificationClient = this.rpcClient.confirmSlackLinkSession
-          ? {
-              confirmSlackLinkSession: (
-                params: Parameters<RPCClient['confirmSlackLinkSession']>[0]
-              ) => this.rpcClient.confirmSlackLinkSession!(params),
-            }
-          : null
-        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter(slackVerificationClient)
+        const adapter = this.adapters.get(adapterKey) ?? new SlackAdapter()
         await adapter.connect({
           slackBotToken,
           providerTarget: providerTargetFromChannel(sourceChannel) ?? undefined,
@@ -1730,6 +1795,18 @@ export class ChannelReader {
     return `${msg.channelType}:${normalizeSessionChannelId(msg.channelType, msg.channelId)}:${msg.sender}`
   }
 
+  /**
+   * Whether a Slack or Teams message hand-off may be enqueued. While
+   * restart() rebuilds the adapters it may: its job waits for the rebuild.
+   * Otherwise the adapter that resolves for the message must be able to
+   * deliver; with none, or one that cannot, the hand-off is refused before
+   * anything is queued. An adapter without `canDeliver` counts as unable.
+   */
+  private canEnqueueHandoff(msg: Message): boolean {
+    if (this.adapterRebuild) return true
+    return this.adapterForMessage(msg)?.canDeliver?.() === true
+  }
+
   private enqueueConversationMessage(msg: Message): SlackHandoffResponse {
     const key = this.conversationQueueKey(msg)
     const maxDepth = config.perConversationQueueMaxDepth
@@ -1773,6 +1850,9 @@ export class ChannelReader {
       this.conversationQueues.set(key, state)
     }
     state.queue.push(async () => {
+      // A job dequeued while restart() rebuilds the adapters waits for the
+      // rebuild, so it reads the rebuilt adapters instead of an empty map.
+      if (this.adapterRebuild) await this.adapterRebuild
       await this.handleMessages([msg])
     })
     if (!state.running) {
@@ -1870,7 +1950,8 @@ export class ChannelReader {
   }
 
   /**
-   * The 503 for a handoff whose channel has no adapter of its own. Each one is a
+   * The 503 for a handoff whose channel has no adapter of its own, or one that
+   * cannot deliver (its last connect failed). Each one is a
    * provider event the user gets no answer to, so each one is logged, by
    * provider event and channel only, never the message. The event id of a button
    * press is Slack's trigger id, or its action timestamp. For a payload with
@@ -1881,10 +1962,18 @@ export class ChannelReader {
     handoff: SlackHandoffRequest | TeamsHandoffRequest
   ): SlackHandoffResponse {
     const target = handoff.providerTarget
+    const bound = this.adapterForCommunicationChannelRef(channelType, {
+      namespace: target.communicationChannelNamespace,
+      name: target.communicationChannelName,
+    })
     logCaughtError(
       'warn',
       'provider_handoff_refused_no_adapter',
-      new Error('CommunicationChannel has no adapter of its own'),
+      new Error(
+        bound
+          ? "CommunicationChannel's own adapter cannot deliver"
+          : 'CommunicationChannel has no adapter of its own'
+      ),
       {
         channelType,
         handoffKind: handoff.kind,
@@ -1899,16 +1988,46 @@ export class ChannelReader {
     if (request.kind === 'slack.message' || request.kind === 'slack.attachment-message.v1') {
       const message = this.slackMessageFromHandoff(request)
       if (!message) return { ok: false, status: 400, error: 'invalid_slack_message_handoff' }
-      // Refused before any work: without the channel's own adapter nothing can
-      // send the reply or the workflow result, so the agent must not run.
-      if (!this.adapterForMessage(message)) {
-        return this.refuseHandoffWithoutAdapter('slack', request)
-      }
-      if (request.workflowRunId) {
-        await this.deliverProviderWorkflowResult(message, request.workflowRunId)
+      // The reader keeps no Slack dedupe state: it hands off every delivery of
+      // an event (twins, retries after a lost answer, a click sent twice).
+      // channel-reader accepts a Key once per mark life. The check runs before
+      // the adapter checks, so a repeat of an accepted Key is answered ok even
+      // while the adapter is down, and is never reported as dropped.
+      const acceptKey = this.slackAcceptKey(request)
+      if (this.processedProviderEvents.has(acceptKey)) {
+        console.warn(`[Main] Duplicate provider message ignored: ${acceptKey}`)
         return { ok: true }
       }
-      return this.enqueueConversationMessage(message)
+      if (request.workflowRunId) {
+        // Without the channel's own adapter the result could not be posted:
+        // refuse the hand-off as retryable instead of answering ok for a
+        // delivery that would do nothing.
+        if (!this.adapterForMessage(message)) {
+          return this.refuseHandoffWithoutAdapter('slack', request)
+        }
+        // The delivery posts its own failure text to the user, so the hand-off
+        // is answered at once and the delivery runs detached. The click is
+        // accepted here, so the mark is set before the delivery starts and is
+        // kept whatever the delivery's outcome.
+        this.processedProviderEvents.set(acceptKey, { seenAt: Date.now() })
+        void this.deliverProviderWorkflowResult(message, request.workflowRunId).catch(err =>
+          logCaughtError('error', 'slack_workflow_result_delivery_failed', err)
+        )
+        return { ok: true }
+      }
+      // Refused before any work: without the channel's own adapter nothing can
+      // send the reply, so the agent must not run.
+      if (!this.canEnqueueHandoff(message)) {
+        return this.refuseHandoffWithoutAdapter('slack', request)
+      }
+      // The enqueue is synchronous, so nothing runs between the check above and
+      // the mark. A refused enqueue (429) writes no mark: a later hand-off of
+      // the Key can still be accepted.
+      const response = this.enqueueConversationMessage(message)
+      if (response.ok) {
+        this.processedProviderEvents.set(acceptKey, { seenAt: Date.now() })
+      }
+      return response
     }
 
     if (request.kind === 'slack.enrollment') {
@@ -1924,7 +2043,11 @@ export class ChannelReader {
       if (!message) return { ok: false, status: 400, error: 'invalid_teams_message_handoff' }
       // Refused before any work, as for Slack, and before the conversation is
       // remembered, so a refused handoff leaves no conversation entry behind.
-      if (!this.adapterForMessage(message)) {
+      // Only a message can wait for an adapter rebuild; a result is sent now.
+      const accepted = request.workflowRunId
+        ? this.adapterForMessage(message) !== undefined
+        : this.canEnqueueHandoff(message)
+      if (!accepted) {
         return this.refuseHandoffWithoutAdapter('teams', request)
       }
       this.rememberTeamsConversation(
@@ -2076,29 +2199,85 @@ export class ChannelReader {
     if (!adapter) {
       return this.refuseHandoffWithoutAdapter('slack', handoff)
     }
-    const conversationMetadata =
-      adapter instanceof SlackAdapter
-        ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
-        : {}
+    const confirmSlackLinkSession = this.rpcClient.confirmSlackLinkSession.bind(this.rpcClient)
 
-    const result = await this.rpcClient.confirmSlackLinkSession({
-      nonce: handoff.nonce,
-      providerUserId: handoff.providerUserId,
-      providerWorkspaceId: handoff.providerWorkspaceId,
-      providerChannelId: handoff.providerChannelId,
-      providerChannelType:
-        handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
-      providerChannelTitle:
-        handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
-      providerTarget,
-    })
-    await adapter.sendMessage(
-      handoff.providerChannelId,
-      result.ok
-        ? 'Slack identity confirmed.'
-        : 'Slack verification failed. Check that the code is active and try again.',
-      handoff.responseThreadTs || undefined
-    )
+    // One mark per provider event and receiving CommunicationChannel: "a confirm
+    // call was started for this event". The reader hands an event off again
+    // after a late answer, and a second confirm of the same nonce would be
+    // refused as consumed while the account is linked. A hand-off without an
+    // event id has no mark and confirms every time.
+    const providerEventId = handoff.providerEventId?.trim()
+    const enrollmentKey = providerEventId
+      ? `enrollment:${providerTarget.communicationChannelNamespace}/${providerTarget.communicationChannelName}:${providerEventId}`
+      : null
+    if (enrollmentKey && this.processedProviderEvents.has(enrollmentKey)) {
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'slack_enrollment_duplicate_ignored',
+          communicationChannelNamespace: providerTarget.communicationChannelNamespace,
+          communicationChannelName: providerTarget.communicationChannelName,
+        })
+      )
+      return { ok: true }
+    }
+
+    // The hand-off is accepted once it is valid and has an adapter. The confirm
+    // and the reply run detached: the reply reports the confirm's result to the
+    // user, so answering after the confirm only risks a Slack retry of a nonce
+    // the confirm already consumed.
+    void (async () => {
+      const conversationMetadata =
+        adapter instanceof SlackAdapter
+          ? await adapter.getConversationMetadata(handoff.providerChannelId, handoff.providerUserId)
+          : {}
+
+      // Checked and written with no await before the confirm call: a hand-off
+      // of the same event accepted while this one read the metadata ends here.
+      // A block that fails before this point leaves no mark, so a later
+      // hand-off of the event runs.
+      if (enrollmentKey) {
+        if (this.processedProviderEvents.has(enrollmentKey)) return
+        this.processedProviderEvents.set(enrollmentKey, { seenAt: Date.now() })
+      }
+      const profileUrl = config.profileUiUrl?.trim()
+      const unconfirmedCopy = profileUrl
+        ? `${SLACK_ENROLLMENT_UNCONFIRMED_COPY} ${profileSocialChannelUrl(profileUrl, 'slack')}`
+        : SLACK_ENROLLMENT_UNCONFIRMED_COPY
+      let result: Awaited<ReturnType<typeof confirmSlackLinkSession>>
+      try {
+        result = await confirmSlackLinkSession({
+          nonce: handoff.nonce,
+          providerUserId: handoff.providerUserId,
+          providerWorkspaceId: handoff.providerWorkspaceId,
+          providerChannelId: handoff.providerChannelId,
+          providerChannelType:
+            handoff.providerChannelType ?? conversationMetadata.providerChannelType ?? null,
+          providerChannelTitle:
+            handoff.providerChannelTitle ?? conversationMetadata.providerChannelTitle ?? null,
+          providerTarget,
+        })
+      } catch (err) {
+        // The call threw or timed out, possibly after control-api consumed the
+        // nonce: the outcome is unknown, so the reply says so.
+        logCaughtError('error', 'slack_enrollment_confirm_unanswered', err)
+        await adapter.sendMessage(
+          handoff.providerChannelId,
+          unconfirmedCopy,
+          handoff.responseThreadTs || undefined
+        )
+        return
+      }
+      await adapter.sendMessage(
+        handoff.providerChannelId,
+        result.ok
+          ? 'Slack identity confirmed.'
+          : result.refused
+            ? 'Slack verification failed. Check that the code is active and try again.'
+            : unconfirmedCopy,
+        handoff.responseThreadTs || undefined
+      )
+    })().catch(err => logCaughtError('error', 'slack_enrollment_handoff_failed', err))
     return { ok: true }
   }
 
@@ -2403,16 +2582,32 @@ export class ChannelReader {
         if (msg.providerIdentity && this.rpcClient.authorizeProviderMessage) {
           const authorization = await this.rpcClient.authorizeProviderMessage(msg.providerIdentity)
           if (!authorization.authorized) {
-            // Strictly gate processedProviderEvents caching on `reason === 'unresolved'`
-            // so transient `'error'` / `undefined` failures never suppress retries (R81).
             if (authorization.reason === 'unresolved') {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
               await this.sendUnresolvedSenderNotice(msg)
+              console.warn(
+                `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
+              )
+              continue
             }
+            // The authorization could not be decided: mcp-host unreachable, a non-ok
+            // answer, an unusable body, or mcp-host's own 'error' reason. The message is
+            // not processed, and channel-reader tries to tell the sender, at most once a
+            // minute per key. No `provider:` mark is written, so a repeat of the event is
+            // authorized again. Slack sends no repeat: the hand-off was accepted before
+            // this job ran.
+            const notice = await this.sendAuthorizationUnavailableNotice(msg)
             console.warn(
-              `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
+              JSON.stringify({
+                level: 'warn',
+                msg: 'provider_authorization_undecided',
+                channelType: msg.channelType,
+                channelId: msg.channelId,
+                sender: msg.sender,
+                notice,
+              })
             )
             continue
           }
@@ -2436,9 +2631,12 @@ export class ChannelReader {
           if (providerEventKey) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
+          // A Slack action value comes only from the Slack hand-off; when its
+          // approve or deny call threw, the reply says the outcome is unknown.
           await this.handleApprovalCommand(
             msg,
             toolApprovalAction.command,
+            msg.channelType === 'slack' ? 'neutral' : 'failure',
             toolApprovalAction.actionToken,
             toolApprovalAction.shellAction
           )
@@ -2522,7 +2720,7 @@ export class ChannelReader {
           if (providerEventKey) {
             this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
           }
-          await this.handleApprovalCommand(msg, toolDecision)
+          await this.handleApprovalCommand(msg, toolDecision, 'failure')
           continue
         }
 
@@ -2798,6 +2996,18 @@ export class ChannelReader {
     }
   }
 
+  /**
+   * The accept mark of one Slack message or click hand-off: the receiving
+   * CommunicationChannel and the provider event id, as in the job's
+   * `provider:` key, under its own prefix (the job drops a Key whose
+   * `provider:` entry exists). Called only after `slackMessageFromHandoff`
+   * accepted the body, which guarantees all three values are non-empty.
+   */
+  private slackAcceptKey(handoff: SlackMessageHandoff): string {
+    const target = handoff.providerTarget
+    return `accepted:${target.communicationChannelNamespace}/${target.communicationChannelName}:${handoff.providerEventId.trim()}`
+  }
+
   private providerEventDedupeKey(msg: Message): string | null {
     const providerEventId = msg.providerIdentity?.providerEventId?.trim()
     if (providerEventId) {
@@ -2820,38 +3030,108 @@ export class ChannelReader {
   }
 
   /**
-   * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
-   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
-   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   * Who a sender notice goes to and what scopes its limiter key, or null when
+   * the message cannot get one: another medium, no user or channel id, or a
+   * Slack or Teams identity without its workspace or tenant id.
    */
-  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+  private senderNoticeTarget(
+    msg: Message
+  ): { scope: string; userId: string; channelId: string; conversationId: string } | null {
     if (
       msg.channelType !== 'slack' &&
       msg.channelType !== 'teams' &&
       msg.channelType !== 'telegram'
     )
-      return
+      return null
     const identity = msg.providerIdentity
     const userId = identity?.providerUserId?.trim()
     const workspaceId = identity?.providerWorkspaceId?.trim()
     const channelId = msg.channelId?.trim()
-    if (!userId || !channelId) return
+    if (!userId || !channelId) return null
     // Slack and Teams identities are scoped to a workspace/tenant an admin
-    // controls, and the limiter key below relies on that scope. Telegram has no
+    // controls, and the limiter keys rely on that scope. Telegram has no
     // such concept: every real Telegram message carries providerWorkspaceId: null,
     // so requiring one here would silently drop the notice for every Telegram
     // sender.
-    if (msg.channelType !== 'telegram' && !workspaceId) return
+    if (msg.channelType !== 'telegram' && !workspaceId) return null
+
+    // The SEND targets msg.channelId, which is what replyChannelId hands every
+    // other outbound Slack call; only the limiter identity is provider-scoped.
+    const conversationId = identity?.providerChannelId?.trim() || channelId
+    return {
+      scope: workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY,
+      userId,
+      channelId,
+      conversationId,
+    }
+  }
+
+  /**
+   * Make one attempt to send a notice to the sender of `msg`, and contain its
+   * failure. `attempted` means the adapter call returned, not that the provider
+   * took the notice: SlackAdapter swallows its own failures, so a failed Slack
+   * notice shows only in the adapter's own log line, and Telegram returns
+   * without sending when it has no bot. `send_failed` can occur on Teams and
+   * Telegram only.
+   */
+  private async deliverSenderNotice(
+    msg: Message,
+    target: { userId: string; channelId: string },
+    content: string,
+    noticeName: string
+  ): Promise<'attempted' | 'no_adapter' | 'unsupported' | 'send_failed'> {
+    const { userId, channelId } = target
+    const adapter = this.adapterForMessage(msg)
+    if (!adapter) return 'no_adapter'
+    try {
+      if (msg.channelType === 'teams') {
+        await adapter.sendMessage(
+          channelId,
+          content,
+          msg.replyToMessageId || msg.threadId || msg.messageId
+        )
+      } else if (msg.channelType === 'telegram') {
+        // No reply id: the spec fixes this as sendMessage(channelId, content) for
+        // Telegram, with no threading. Group and supergroup chats do have a
+        // channel-wide audience (see telegramOperationalMessage.ts), so this is
+        // not a threading-is-pointless argument; the copy itself is deliberately
+        // terse so a top-level post leaks nothing meaningful, and threading here
+        // is a possible follow-up.
+        await adapter.sendMessage(channelId, content)
+      } else {
+        if (!adapter.sendEphemeral) return 'unsupported'
+        await adapter.sendEphemeral(channelId, userId, content)
+      }
+      return 'attempted'
+    } catch (error) {
+      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
+      // the ChannelAdapter interface promises nothing, and this runs inside the
+      // per-message loop in handleMessages: an adapter that ever throws would
+      // abort the rest of the batch over a notice that is best-effort by design.
+      console.warn(
+        `[Main] Could not send ${noticeName} notice to ${userId} in ${channelId}: ${
+          error instanceof Error ? error.message : String(error)
+        }`
+      )
+      return 'send_failed'
+    }
+  }
+
+  /**
+   * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
+   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
+   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   */
+  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+    const target = this.senderNoticeTarget(msg)
+    if (!target) return
 
     // Scope the limiter by provider identity: workspace, user and provider
     // conversation. The key leaves out the receiving bot and its
     // CommunicationChannel on purpose (pendingApprovalChannelScope keeps the bot
     // for Telegram and the channel otherwise): the limiter only throttles this
     // notice, so two bots in one conversation send one notice per user per TTL.
-    // The SEND still targets msg.channelId, which is what replyChannelId hands
-    // every other outbound Slack call; only the dedupe identity is provider-scoped.
-    const conversationId = identity?.providerChannelId?.trim() || channelId
-    const key = `${workspaceId ?? UNRESOLVED_NOTICE_NO_WORKSPACE_KEY}:${userId}:${conversationId}`
+    const key = `${target.scope}:${target.userId}:${target.conversationId}`
     if (this.unresolvedNoticesSent.has(key)) return
     if (this.unresolvedNoticesSent.size >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
       // Log only on the transition into the capped state, not on every blocked
@@ -2902,36 +3182,58 @@ export class ChannelReader {
         ? `${baseCopy} ${profileSocialChannelUrl(profileUrl, msg.channelType)}`
         : baseCopy
     }
-    try {
-      if (msg.channelType === 'teams') {
-        await adapter.sendMessage(
-          channelId,
-          content,
-          msg.replyToMessageId || msg.threadId || msg.messageId
-        )
-      } else if (msg.channelType === 'telegram') {
-        // No reply id: the spec fixes this as sendMessage(channelId, content) for
-        // Telegram, with no threading. Group and supergroup chats do have a
-        // channel-wide audience (see telegramOperationalMessage.ts), so this is
-        // not a threading-is-pointless argument; the copy itself is deliberately
-        // terse so a top-level post leaks nothing meaningful, and threading here
-        // is a possible follow-up.
-        await adapter.sendMessage(channelId, content)
-      } else {
-        if (!adapter.sendEphemeral) return
-        await adapter.sendEphemeral(channelId, userId, content)
-      }
-    } catch (error) {
-      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
-      // the ChannelAdapter interface promises nothing, and this runs inside the
-      // per-message loop in handleMessages: an adapter that ever throws would
-      // abort the rest of the batch over a notice that is best-effort by design.
-      console.warn(
-        `[Main] Could not send unresolved-sender notice to ${userId} in ${channelId}: ${
-          error instanceof Error ? error.message : String(error)
-        }`
-      )
+    await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+  }
+
+  /**
+   * Try to tell a Slack, Teams or Telegram sender that their message was not
+   * processed because its authorization could not be decided: at most one notice
+   * per key per AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS, and never past
+   * AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP live records. Returns what
+   * happened to the notice, for the caller's log line.
+   */
+  private async sendAuthorizationUnavailableNotice(
+    msg: Message
+  ): Promise<
+    | 'attempted'
+    | 'suppressed_recent'
+    | 'suppressed_cap'
+    | 'no_adapter'
+    | 'unsupported'
+    | 'send_failed'
+  > {
+    const target = this.senderNoticeTarget(msg)
+    if (!target) return 'unsupported'
+    // Slack sends the notice to the sender alone (ephemeral), so it is limited per
+    // sender. Teams and Telegram post it where others can read it, so it is limited
+    // per Teams channel or chat and per Telegram chat. All threads of a Teams channel
+    // share that limit, and the notice goes to the thread of the first message: a
+    // sender in another thread gets none within the minute. All topics of a Telegram
+    // forum share it too, and the notice is posted outside the sender's topic.
+    const key =
+      msg.channelType === 'slack'
+        ? `${target.scope}:${target.userId}:${target.conversationId}`
+        : `${target.scope}:${target.conversationId}`
+    const now = Date.now()
+    const prior = this.authorizationUnavailableNoticesSent.get(key)
+    if (prior && now - prior.seenAt <= AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
+      return 'suppressed_recent'
     }
+    if (
+      !prior &&
+      this.authorizationUnavailableNoticesSent.size >= AUTHORIZATION_UNAVAILABLE_NOTICE_GLOBAL_CAP
+    ) {
+      return 'suppressed_cap'
+    }
+    // Recorded on attempt, like the unresolved notice: a conversation the provider
+    // keeps rejecting must not get one outbound call per inbound message.
+    this.authorizationUnavailableNoticesSent.set(key, { seenAt: now })
+    return this.deliverSenderNotice(
+      msg,
+      target,
+      AUTHORIZATION_UNAVAILABLE_NOTICE,
+      'authorization-unavailable'
+    )
   }
 
   private pendingApprovalChannelScope(msg: Message): string {
@@ -3837,6 +4139,7 @@ export class ChannelReader {
   private async handleApprovalCommand(
     msg: Message,
     command: ToolApprovalDecision,
+    unknownOutcomeCopy: ToolApprovalUnknownOutcomeCopy,
     actionToken?: string,
     shellAction?: ShellAction
   ): Promise<void> {
@@ -3899,8 +4202,13 @@ export class ChannelReader {
       } else {
         if (result.code === APPROVAL_NOT_PENDING_CODE) {
           this.deletePendingApprovalIfHolds(approvalKey, requestId)
+          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
+        } else if (result.outcomeUnknown && unknownOutcomeCopy === 'neutral') {
+          // The pending approval stays stored, so the user can choose again.
+          await this.sendReply(msg, TOOL_APPROVAL_UNCONFIRMED_COPY)
+        } else {
+          await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
         }
-        await this.sendReply(msg, `Failed to send denial: ${result.error ?? 'unknown error'}`)
       }
       return
     }
@@ -3930,8 +4238,17 @@ export class ChannelReader {
       // command reaches the live request of the slot.
       if (result.code === APPROVAL_NOT_PENDING_CODE) {
         this.deletePendingApprovalIfHolds(approvalKey, requestId)
+        await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+        return
       }
-      await this.sendReply(msg, `Failed to send approval: ${result.error ?? 'unknown error'}`)
+      // A call that threw keeps the pending approval stored, so the user can
+      // choose again.
+      await this.sendReply(
+        msg,
+        result.outcomeUnknown && unknownOutcomeCopy === 'neutral'
+          ? TOOL_APPROVAL_UNCONFIRMED_COPY
+          : `Failed to send approval: ${result.error ?? 'unknown error'}`
+      )
       return
     }
 
@@ -4018,6 +4335,11 @@ export class ChannelReader {
     for (const [key, notice] of this.unresolvedNoticesSent) {
       if (now - notice.seenAt > UNRESOLVED_NOTICE_TTL_MS) {
         this.unresolvedNoticesSent.delete(key)
+      }
+    }
+    for (const [key, notice] of this.authorizationUnavailableNoticesSent) {
+      if (now - notice.seenAt > AUTHORIZATION_UNAVAILABLE_NOTICE_TTL_MS) {
+        this.authorizationUnavailableNoticesSent.delete(key)
       }
     }
     // A later trip into the cap must warn again, so once eviction above drains
@@ -4114,18 +4436,31 @@ export class ChannelReader {
         // bounded so a stuck job cannot block the restart (R1-M4).
         await this.drainConversationQueuesWithTimeout(RESTART_QUEUE_DRAIN_TIMEOUT_MS)
 
-        this.adapterSwapComplete = false
-        await this.shutdownAdapters()
+        // The rebuild promise is set after the drain: set before it, queued jobs
+        // would wait on it while the drain waits on them. It is set with no await
+        // before the teardown starts, and its finally resolves and clears it on
+        // success and on a throw, so a waiting job never waits past the rebuild.
+        let endAdapterRebuild!: () => void
+        this.adapterRebuild = new Promise<void>(resolve => {
+          endAdapterRebuild = resolve
+        })
+        try {
+          this.adapterSwapComplete = false
+          await this.shutdownAdapters()
 
-        this.channels = prepared.effective
-        if (this.channels.length === 0) {
-          console.warn(`[Main] No CommunicationChannels found for hostRef "${config.hostRef}"`)
-        } else {
-          console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
+          this.channels = prepared.effective
+          if (this.channels.length === 0) {
+            console.warn(`[Main] No CommunicationChannels found for hostRef "${config.hostRef}"`)
+          } else {
+            console.log(`[Main] Loaded ${this.channels.length} CommunicationChannel(s)`)
+          }
+
+          await this.initializeAdapters(prepared.resolved)
+          this.adapterSwapComplete = true
+        } finally {
+          this.adapterRebuild = null
+          endAdapterRebuild()
         }
-
-        await this.initializeAdapters(prepared.resolved)
-        this.adapterSwapComplete = true
       }
 
       if (hasRetryableDenial(prepared.denied)) this.scheduleDeniedRetry()

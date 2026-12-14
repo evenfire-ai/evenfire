@@ -486,8 +486,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'ok' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -607,8 +607,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'analyzed' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -775,8 +775,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'ok' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),
@@ -917,8 +917,8 @@ describe('Telegram inbound attachments (X6)', () => {
           return { success: true, status: 'completed' as const, response: 'ok' }
         }),
         getTaskResult: vi.fn(async () => ({ success: true, status: 'completed' as const })),
-        sendApproval: vi.fn(async () => ({ success: true })),
-        sendDenial: vi.fn(async () => ({ success: true })),
+        sendApproval: vi.fn(async () => ({ success: true as const })),
+        sendDenial: vi.fn(async () => ({ success: true as const })),
         sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
         resolveWorkflowApproval: vi.fn(async () => null),
         fetchDeliveries: vi.fn(async () => []),

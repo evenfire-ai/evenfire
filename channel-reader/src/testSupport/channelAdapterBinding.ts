@@ -1,4 +1,5 @@
 import type { ResolvedCredentials } from '../credentials'
+import type { ChannelReader } from '../main'
 import type { CommunicationChannelCRD } from '../types'
 
 /**
@@ -84,4 +85,22 @@ export function channelCredentials(
       ] as const
     })
   )
+}
+
+/**
+ * Builds the adapters of the channels the reader holds as `start()` does: the
+ * reader's own `prepareCredentials` asks its resolver for each channel, then
+ * `initializeAdapters` runs on the effective set.
+ */
+export async function initializeFromResolver(reader: ChannelReader): Promise<void> {
+  const internals = reader as unknown as {
+    channels: CommunicationChannelCRD[]
+    prepareCredentials: (view: CommunicationChannelCRD[]) => Promise<{
+      effective: CommunicationChannelCRD[]
+      resolved: Map<string, ResolvedCredentials>
+    }>
+  }
+  const prepared = await internals.prepareCredentials(internals.channels)
+  internals.channels = prepared.effective
+  await reader.initializeAdapters(prepared.resolved)
 }

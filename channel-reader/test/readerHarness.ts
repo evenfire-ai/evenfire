@@ -66,14 +66,18 @@ export type FakeAdapter = {
   credentials?: Record<string, unknown>
   connect: ReturnType<typeof vi.fn>
   disconnect: ReturnType<typeof vi.fn>
+  /** As SlackAdapter and TeamsAdapter: true from a connect that succeeded on. */
+  canDeliver: () => boolean
   fetchMessages: ReturnType<typeof vi.fn>
   sendMessage: ReturnType<typeof vi.fn>
   editMessage: ReturnType<typeof vi.fn>
 }
 
 function fakeAdapter(channelType: FakeAdapter['channelType']): FakeAdapter {
+  let connected = false
   const adapter: FakeAdapter = {
     channelType,
+    canDeliver: () => connected,
     connect: vi.fn((credentials: Record<string, unknown>) =>
       scheduled(async () => {
         adapter.credentials = credentials
@@ -84,9 +88,11 @@ function fakeAdapter(channelType: FakeAdapter['channelType']): FakeAdapter {
           state.connectFailures.set(token, failures - 1)
           throw new Error('fixture connect failure')
         }
+        connected = true
       }, `connect:${channelType}`)
     ),
     disconnect: vi.fn(async () => {
+      connected = false
       state.events.push(
         `disconnect:${String(adapter.credentials?.telegramBotToken ?? channelType)}`
       )

@@ -303,6 +303,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-status-ts'),
     editMessage: vi.fn(async (_channelId: string, _messageId: string, content: string) => {
@@ -317,6 +318,7 @@ function buildWorld(s: fc.Scheduler, params: KeyParams): World {
     channelType: 'telegram',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async (channelId: string) => {
       const inbox = world.telegramInbox.get(channelId) ?? []
       world.telegramInbox.set(channelId, [])
@@ -1241,6 +1243,7 @@ function buildD22World(s: fc.Scheduler, answers: D22Answer[]): D22World {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-status-ts'),
     editMessage: vi.fn((_channelId: string, _messageId: string, content: string) => {
@@ -1880,6 +1883,7 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     channelType: 'slack',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => 'slack-reply-ts'),
     editMessage: vi.fn(async () => undefined),
@@ -1889,6 +1893,7 @@ function buildQsWorld(s: fc.Scheduler): QsWorld {
     channelType: 'telegram',
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async (channelId: string) => {
       const inbox = w.telegramInbox.get(channelId) ?? []
       w.telegramInbox.set(channelId, [])
