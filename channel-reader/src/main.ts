@@ -63,6 +63,7 @@ import {
   ProviderTargetIdentity,
   SendMessageOptions,
   TelegramProviderChatType,
+  type UnresolvedNoticeReason,
   normalizeSessionChannelId,
 } from './types'
 import { WorkflowApprovalCoordinator } from './workflowApprovalCoordinator'
@@ -234,8 +235,19 @@ const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
  * retry of an event comes about 6 minutes after the first delivery.
  */
 const PROVIDER_EVENT_DEDUPE_TTL_MS = 10 * 60 * 1000 // 10 minutes
-/** One "you are not linked" notice per Slack user per conversation per day. */
+/**
+ * One unresolved-sender notice per day for each cause, app, user and
+ * conversation (see the key in sendUnresolvedSenderNotice).
+ */
 const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
+/** How long a notice that could not be sent holds back the next attempt. */
+const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
+/**
+ * Sent on Slack, Teams and Telegram alike when the sender's account is linked
+ * and only the grant for this conversation is missing.
+ */
+const MISSING_CHANNEL_GRANT_NOTICE_COPY =
+  "You don't have access to me in this conversation. Ask your admin for access."
 const UNRESOLVED_NOTICE_COPY =
   "I can't accept messages from this Slack account. If you haven't linked it yet on the " +
   'profile UI, open Social channels > Slack and choose Connect Slack. ' +
@@ -1019,11 +1031,15 @@ export class ChannelReader {
   private readonly attachmentTransferSlots = new TransferSlots(
     CHANNEL_ATTACHMENT_CONCURRENT_TRANSFERS
   )
-  /** Unresolved-sender notices already sent, keyed by workspace + user + channel. */
-  private unresolvedNoticesSent: Map<string, { seenAt: number }> = new Map()
+  /**
+   * Unresolved-sender notice attempts, keyed by cause + sending app + workspace +
+   * user + conversation. An entry holds back the next notice until `expiresAt`;
+   * from then on it counts as absent, and cleanupStaleApprovals removes it.
+   */
+  private unresolvedNoticesSent: Map<string, { expiresAt: number }> = new Map()
   /**
    * Whether the global-cap warning below has already logged for the current
-   * capped episode. Reset to false once cleanupStaleApprovals' TTL sweep drains
+   * capped episode. Reset to false once cleanupStaleApprovals' sweep drains
    * unresolvedNoticesSent back under UNRESOLVED_NOTICE_GLOBAL_CAP, so a later
    * trip into the cap logs again instead of staying silent forever.
    */
@@ -1582,6 +1598,20 @@ export class ChannelReader {
       })
     }
     return this.adapters.get(message.channelType)
+  }
+
+  /** The key under which `adapters` holds the adapter that adapterForMessage returns. */
+  private adapterKeyForMessage(message: Message): string | undefined {
+    const target = message.providerIdentity?.providerTarget
+    if (target?.communicationChannelNamespace && target.communicationChannelName) {
+      return this.adapterKeysByCommunicationChannel.get(
+        this.communicationChannelAdapterMapKey(message.channelType, {
+          namespace: target.communicationChannelNamespace,
+          name: target.communicationChannelName,
+        })
+      )
+    }
+    return message.channelType
   }
 
   private adapterForRuntimeSource(source: ChannelReaderRuntimeSource): ChannelAdapter | undefined {
@@ -2646,7 +2676,7 @@ export class ChannelReader {
               if (providerEventKey) {
                 this.processedProviderEvents.set(providerEventKey, { seenAt: Date.now() })
               }
-              await this.sendUnresolvedSenderNotice(msg)
+              await this.sendUnresolvedSenderNotice(msg, authorization.noticeReason ?? 'no_match')
               console.warn(
                 `[Main] Ignoring unauthorized ${msg.channelType} message from ${msg.sender} in ${msg.channelId}`
               )
@@ -3082,11 +3112,10 @@ export class ChannelReader {
 
   /**
    * Make one attempt to send a notice to the sender of `msg`, and contain its
-   * failure. `attempted` means the adapter call returned, not that the provider
-   * took the notice: SlackAdapter swallows its own failures, so a failed Slack
-   * notice shows only in the adapter's own log line, and Telegram returns
-   * without sending when it has no bot. `send_failed` can occur on Teams and
-   * Telegram only.
+   * failure. `send_failed` means the adapter call threw, as the Slack one does
+   * when Slack refuses the notice or there is no client. `attempted` means the
+   * call returned, not that the provider took the notice: Telegram returns
+   * without sending when it has no bot.
    */
   private async deliverSenderNotice(
     msg: Message,
@@ -3118,10 +3147,9 @@ export class ChannelReader {
       }
       return 'attempted'
     } catch (error) {
-      // Contain the failure HERE. SlackAdapter swallows its own errors today, but
-      // the ChannelAdapter interface promises nothing, and this runs inside the
-      // per-message loop in handleMessages: an adapter that ever throws would
-      // abort the rest of the batch over a notice that is best-effort by design.
+      // Contain the failure HERE: this runs inside the per-message loop in
+      // handleMessages, so an adapter that throws would abort the rest of the
+      // batch over a notice that is best-effort by design.
       console.warn(
         `[Main] Could not send ${noticeName} notice to ${userId} in ${channelId}: ${
           error instanceof Error ? error.message : String(error)
@@ -3133,38 +3161,21 @@ export class ChannelReader {
 
   /**
    * Tell an unresolved Slack, Teams, or Telegram sender why the agent is ignoring
-   * them, at most once per user per conversation per UNRESOLVED_NOTICE_TTL_MS, and
-   * never past UNRESOLVED_NOTICE_GLOBAL_CAP live notice records in total.
+   * them: at most once per UNRESOLVED_NOTICE_TTL_MS for each cause, app, user and
+   * conversation, and never past UNRESOLVED_NOTICE_GLOBAL_CAP live records in
+   * total. A notice that could not be sent is tried again on the sender's next
+   * message once UNRESOLVED_NOTICE_RETRY_MS have passed.
    */
-  private async sendUnresolvedSenderNotice(msg: Message): Promise<void> {
+  private async sendUnresolvedSenderNotice(
+    msg: Message,
+    cause: UnresolvedNoticeReason
+  ): Promise<void> {
     const target = this.senderNoticeTarget(msg)
     if (!target) return
 
-    // Scope the limiter by provider identity: workspace, user and provider
-    // conversation. The key leaves out the receiving bot and its
-    // CommunicationChannel on purpose (pendingApprovalChannelScope keeps the bot
-    // for Telegram and the channel otherwise): the limiter only throttles this
-    // notice, so two bots in one conversation send one notice per user per TTL.
-    const key = `${target.scope}:${target.userId}:${target.conversationId}`
-    if (this.unresolvedNoticesSent.has(key)) return
-    if (this.unresolvedNoticesSent.size >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
-      // Log only on the transition into the capped state, not on every blocked
-      // send: at the cap, every inbound message from every unresolved sender
-      // across every provider would otherwise emit its own warning, which is
-      // loudest in exactly the misconfiguration this cap exists to contain.
-      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' TTL sweep
-      // drains the map back under the cap, so a later trip logs again.
-      if (!this.unresolvedNoticeCapLogged) {
-        this.unresolvedNoticeCapLogged = true
-        console.warn(
-          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
-            `suppressing further notices until the TTL sweep frees a slot.`
-        )
-      }
-      return
-    }
     const adapter = this.adapterForMessage(msg)
-    if (!adapter) {
+    const adapterKey = this.adapterKeyForMessage(msg)
+    if (!adapter || !adapterKey) {
       const target = msg.providerIdentity?.providerTarget
       logCaughtError(
         'warn',
@@ -3179,14 +3190,45 @@ export class ChannelReader {
       )
       return
     }
-    // Record on ATTEMPT, not on success: a conversation Slack keeps rejecting
-    // must not produce one outbound call per inbound message. A turn with no
-    // adapter is not an attempt, so it records nothing and the notice goes out
-    // once the CommunicationChannel has its adapter again.
-    this.unresolvedNoticesSent.set(key, { seenAt: Date.now() })
+
+    // The cause is in the key because the two causes ask for different steps: a
+    // sender who links the account and still lacks the grant is told so. The
+    // adapter key is in it because each app in a conversation has its own grants
+    // and answers for itself.
+    const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
+    const now = Date.now()
+    const prior = this.unresolvedNoticesSent.get(key)
+    if (prior && prior.expiresAt > now) return
+    let liveNotices = 0
+    for (const notice of this.unresolvedNoticesSent.values()) {
+      if (notice.expiresAt > now) liveNotices += 1
+    }
+    if (liveNotices >= UNRESOLVED_NOTICE_GLOBAL_CAP) {
+      // Log only on the transition into the capped state, not on every blocked
+      // send: at the cap, every inbound message from every unresolved sender
+      // across every provider would otherwise emit its own warning, which is
+      // loudest in exactly the misconfiguration this cap exists to contain.
+      // unresolvedNoticeCapLogged resets once cleanupStaleApprovals' sweep
+      // drains the map back under the cap, so a later trip logs again.
+      if (!this.unresolvedNoticeCapLogged) {
+        this.unresolvedNoticeCapLogged = true
+        console.warn(
+          `[Main] Unresolved-sender notice cap (${UNRESOLVED_NOTICE_GLOBAL_CAP}) reached; ` +
+            `suppressing further notices until a record expires.`
+        )
+      }
+      return
+    }
+    // Recorded before the send, so a second message that arrives while the notice
+    // is being sent gets none. A turn with no adapter is not an attempt: it
+    // returned above without a record, and the notice goes out once the
+    // CommunicationChannel has its adapter again.
+    this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
 
     let content: string
-    if (msg.channelType === 'telegram') {
+    if (cause === 'missing_channel_grant') {
+      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
+    } else if (msg.channelType === 'telegram') {
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
     } else {
       const profileUrl = config.profileUiUrl?.trim()
@@ -3196,7 +3238,13 @@ export class ChannelReader {
         ? `${baseCopy} ${profileSocialChannelUrl(profileUrl, msg.channelType)}`
         : baseCopy
     }
-    await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+    const outcome = await this.deliverSenderNotice(msg, target, content, 'unresolved-sender')
+    if (outcome === 'send_failed') {
+      // The sender saw nothing. The record stays, for a minute only: a
+      // conversation the provider keeps rejecting must not produce one outbound
+      // call per inbound message.
+      this.unresolvedNoticesSent.set(key, { expiresAt: Date.now() + UNRESOLVED_NOTICE_RETRY_MS })
+    }
   }
 
   /**
@@ -3239,7 +3287,7 @@ export class ChannelReader {
     ) {
       return 'suppressed_cap'
     }
-    // Recorded on attempt, like the unresolved notice: a conversation the provider
+    // Recorded on attempt, whatever the send returns: a conversation the provider
     // keeps rejecting must not get one outbound call per inbound message.
     this.authorizationUnavailableNoticesSent.set(key, { seenAt: now })
     return this.deliverSenderNotice(
@@ -4391,7 +4439,7 @@ export class ChannelReader {
       }
     }
     for (const [key, notice] of this.unresolvedNoticesSent) {
-      if (now - notice.seenAt > UNRESOLVED_NOTICE_TTL_MS) {
+      if (notice.expiresAt <= now) {
         this.unresolvedNoticesSent.delete(key)
       }
     }

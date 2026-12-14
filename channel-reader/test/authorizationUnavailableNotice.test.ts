@@ -372,9 +372,8 @@ describe('authorization-unavailable notice', () => {
     expect(h.create).not.toHaveBeenCalled()
   })
 
-  // T6, second half. Slack is left out: SlackAdapter.sendEphemeral swallows its
-  // own failures, so a throwing Slack adapter is a case production cannot produce.
-  it.each(['teams', 'telegram'] as const)(
+  // T6, second half.
+  it.each(MEDIA)(
     'continues with the batch when the adapter refuses the notice (%s)',
     async medium => {
       vi.spyOn(console, 'error').mockImplementation(() => undefined)
