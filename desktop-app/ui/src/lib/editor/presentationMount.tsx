@@ -73,11 +73,11 @@ export class EditorPresentationMount {
     }
   }
 
-  rehost(host: HTMLElement, isCurrent: () => boolean): boolean {
+  rehost(host: HTMLElement, token: symbol, isCurrent: () => boolean): boolean {
     const mount = this.current
-    if (!mount || !host.isConnected) return false
+    if (!mount || mount.token !== token || !host.isConnected) return false
     try {
-      if (!isCurrent()) return false
+      if (!isCurrent() || this.current !== mount || !host.isConnected) return false
       host.append(mount.container)
       if (
         this.current !== mount ||

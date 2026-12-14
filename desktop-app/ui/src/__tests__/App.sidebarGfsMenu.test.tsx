@@ -24,6 +24,7 @@ import { sidebarRowActionOptions } from '@lib/gfsResourceActionSurfaces'
 import { buildGfsResourceActions, getGfsMenuActions } from '@lib/gfsResourceActions'
 import { withPermissionGate } from '@lib/gfsResourceMenuPermissionGate'
 import { gfsRowActionAvailability } from '@lib/gfsRowActionAvailability'
+import { desktopQueryClient } from '@lib/queryClient'
 import { App } from '@/App'
 import {
   accessibleResource,
@@ -498,6 +499,127 @@ describe('App sidebar GFS resource menu', () => {
     await waitFor(() => expect(editor.isConnected).toBe(false))
     expect(document.body.textContent).not.toContain('accepted editor draft')
     expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+  })
+
+  it('restores the current editor under production query and owner notifications', async () => {
+    const user = userEvent.setup()
+    const { bridge } = installBridge(undefined, true)
+    const producer = await createEditorMainProducerFixture(NOTES_ID, 'notes.txt')
+    let releaseContent!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        releaseContent = resolve
+      })
+    )
+    bridge.auth.getSessionState = vi.fn(async () => producer.session)
+    bridge.auth.getRuntimeConfigState = vi.fn(async () =>
+      producer.runtimeConfig.getDesktopRuntimeConfigState()
+    )
+    Object.assign(bridge.gfs, producer.bridge)
+    bridge.window = {
+      showEditorClosePrompt: vi.fn(async () => ({ kind: 'resolve' })),
+      cancelEditorClosePrompt: vi.fn(async () => undefined),
+      getControlsState: vi.fn(async () => ({ platform: 'linux', visible: true })),
+      onControlsStateChange: vi.fn(() => vi.fn()),
+      getVisibility: vi.fn(async () => ({ visible: true, focused: true })),
+      onVisibilityChange: vi.fn(() => vi.fn()),
+    }
+    desktopQueryClient.clear()
+    render(
+      <QueryClientProvider client={desktopQueryClient}>
+        <AgentTaskTrackerProvider>
+          <App />
+        </AgentTaskTrackerProvider>
+      </QueryClientProvider>
+    )
+    await waitForShell()
+    openExplorer()
+    const menu = await openRowMenu('notes.txt')
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    expect(menu.isConnected).toBe(true)
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Edit' }))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledOnce())
+    await act(async () => releaseContent())
+    const editor = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(editor).toHaveProperty('value', producer.text)
+    const documentOwner = editorDocumentOwner(document)
+    const workspace = documentOwner.getWorkspace()!
+    const readInput = producer.bridge.editorRead.mock.calls[0]![0]
+    const admitted = workspace.registry.get({
+      drive: readInput.drive,
+      resourceId: readInput.resourceId,
+    })
+    expect(admitted).toBeTruthy()
+    expect(
+      documentOwner.getLiveEntryForLifecycle(
+        workspace.workspace.identity.workspaceIncarnation,
+        admitted!.id
+      )
+    ).toBe(admitted)
+    fireEvent.change(editor, { target: { value: 'accepted editor draft' } })
+    expect(editor.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(screen.getByRole('button', { name: 'Reload' })).toBeTruthy()
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(editor.isConnected).toBe(false))
+    act(() => {
+      desktopQueryClient.setQueryData(['r7-fixture-notification'], 'updated')
+      const hold = documentOwner.holdCloseDecision(
+        workspace.workspace.identity.workspaceIncarnation,
+        admitted!.id
+      )
+      hold.release()
+    })
+    const editorTab = within(screen.getByRole('toolbar', { name: 'Workspace tabs' })).getByRole(
+      'button',
+      { name: 'Editor' }
+    )
+    await user.click(editorTab)
+    const returned = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(returned.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(producer.bridge.editorRead).toHaveBeenCalledOnce()
+
+    let finishReload!: () => void
+    producer.setHold(
+      new Promise<void>(resolve => {
+        finishReload = resolve
+      })
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2))
+    fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+    await waitFor(() => expect(returned.isConnected).toBe(false))
+    await act(async () => {
+      finishReload()
+      await Promise.resolve()
+    })
+    const prompt = bridge.window.showEditorClosePrompt
+    act(() =>
+      window.dispatchEvent(
+        new CustomEvent('editor:close-resolution-requested', {
+          detail: {
+            target: {
+              workspaceId: workspace.workspace.identity.workspaceIncarnation,
+              entryId: admitted!.id,
+            },
+          },
+        })
+      )
+    )
+    await waitFor(() => expect(prompt).toHaveBeenCalledOnce())
+    await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
+    fireEvent.click(screen.getByRole('button', { name: 'Reveal' }))
+    const revealed = (await screen.findByRole('textbox', {
+      name: /Edit notes.txt/,
+    })) as HTMLTextAreaElement
+    expect(revealed.value).toBe('accepted editor draft')
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(false)
+    expect(producer.bridge.editorRead).toHaveBeenCalledTimes(2)
   })
 
   it('keeps producer-backed invalid UTF-8 text readable and copyable while blocking Save', async () => {

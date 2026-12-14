@@ -166,17 +166,19 @@ it('rehosts the same editor DOM and preserves its active selection when the rout
       ).toBe(true)
     })
     const textarea = firstHost.querySelector('textarea')!
+    const token = mount.currentToken()!
     textarea.focus()
     textarea.setSelectionRange(2, 7)
     firstHost.remove()
     document.body.append(returnedHost)
-    act(() => expect(mount.rehost(returnedHost, current)).toBe(true))
+    act(() => expect(mount.rehost(returnedHost, token!, current)).toBe(true))
     expect(returnedHost.querySelector('textarea')).toBe(textarea)
     expect(textarea.value).toBe('draft text')
     expect(textarea.selectionStart).toBe(2)
     expect(textarea.selectionEnd).toBe(7)
     expect(mount.currentToken()).not.toBeNull()
-    expect(mount.rehost(staleHost, () => false)).toBe(false)
+    expect(mount.rehost(staleHost, Symbol('stale mount'), current)).toBe(false)
+    expect(mount.rehost(staleHost, token, () => false)).toBe(false)
     expect(returnedHost.querySelector('textarea')).toBe(textarea)
     expect(mount.currentToken()).not.toBeNull()
     await act(async () => {

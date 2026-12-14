@@ -249,6 +249,13 @@ it('an applicable expiry of unproven origin conceals every live editor and re-fe
   )
   await waitFor(() => expect(capture.current?.activeWorkspaceTab?.id).toBe('editor-first-test'))
   expect(await screen.findByRole('textbox', { name: 'Edit Editor' })).toBeTruthy()
+  fireEvent.click(screen.getByTestId('nav-sandbox-ui'))
+  await waitFor(() => expect(capture.current?.navItem).toBe('sandbox-ui'))
+  fireEvent.click(screen.getByRole('button', { name: 'Editor' }))
+  await waitFor(() => expect(capture.current?.navItem).toBe('editor'))
+  expect(
+    await screen.findByRole('textbox', { name: 'Edit Editor' }, { timeout: 3000 })
+  ).toHaveProperty('value', 'accepted dirty work')
   const watchedResourceId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
   const watchedRead = vi.fn(async () => ({
     kind: 'content' as const,

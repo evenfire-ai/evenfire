@@ -2443,6 +2443,12 @@ export function App() {
     activeEditorBinding?.isCurrent() &&
     activeEditorEntry.value.reader.presentation().kind === 'visible'
   )
+  const editorPresentationOwner = React.useRef<{
+    token: symbol
+    entry: EditorEntry<DocumentEditorEntry>
+    binding: NonNullable<typeof activeEditorBinding>
+  } | null>(null)
+  const [editorPresentationRecovery, setEditorPresentationRecovery] = React.useState(0)
   const editorPresentationHostRef = React.useRef<HTMLDivElement | null>(null)
   const [editorPresentationHost, setEditorPresentationHost] = React.useState<HTMLDivElement | null>(
     null
@@ -2561,8 +2567,12 @@ export function App() {
       subscribeEditorSignals
     )
     const token = presented ? editorPresentationMount.currentToken() : null
+    if (token) editorPresentationOwner.current = { token, entry, binding }
     return () => {
-      if (token) editorPresentationMount.conceal(token)
+      if (token) {
+        editorPresentationMount.conceal(token)
+        if (editorPresentationOwner.current?.token === token) editorPresentationOwner.current = null
+      }
     }
   }, [
     activeEditorBinding,
@@ -2573,6 +2583,7 @@ export function App() {
     editorAccessState,
     editorPresentationHostRef,
     editorPresentationMount,
+    editorPresentationRecovery,
     editorSignalsSnapshot,
     isEditorTabCurrent,
     startEditorSave,
@@ -2581,10 +2592,23 @@ export function App() {
   React.useLayoutEffect(() => {
     if (!editorPresentationHost || !activeEditorEntry || !activeEditorBinding) return
     const current = () => isEditorTabCurrent(activeEditorEntry, activeEditorBinding)
-    editorPresentationMount.rehost(editorPresentationHost, current)
+    const owner = editorPresentationOwner.current
+    const token = editorPresentationMount.currentToken()
+    if (token) {
+      if (
+        owner?.token === token &&
+        owner.entry === activeEditorEntry &&
+        owner.binding === activeEditorBinding
+      )
+        editorPresentationMount.rehost(editorPresentationHost, token, current)
+      return
+    }
+    if (editorPresentationHost.isConnected && activeEditorVisible && current())
+      setEditorPresentationRecovery(revision => revision + 1)
   }, [
     activeEditorBinding,
     activeEditorEntry,
+    activeEditorVisible,
     editorPresentationHost,
     editorPresentationMount,
     isEditorTabCurrent,
