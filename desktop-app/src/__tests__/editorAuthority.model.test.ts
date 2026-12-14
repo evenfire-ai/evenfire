@@ -529,6 +529,7 @@ type RecoveryModel = {
   rejectedBasis: number | null
   uncertainIfMatch: number | null
   unknownReceipt: { ifMatch: number; text: string; revision: number } | null
+  heldObservation: RecoveryContent | null
   result: unknown
   pending: RecoveryPending | null
   team: 'team-a' | 'team-b'
@@ -567,6 +568,28 @@ const recoveryCoverage = {
   discardWhileRestricted: 0,
 }
 
+/** Match the retained current observation against an exact unknown attempt. */
+function reconcileRecoveryReceipt(model: RecoveryModel): boolean {
+  const observed = model.heldObservation
+  const receipt = model.unknownReceipt
+  if (
+    !model.concealed &&
+    model.pending === null &&
+    observed &&
+    receipt &&
+    receipt.revision === model.revision &&
+    observed.version > receipt.ifMatch &&
+    observed.version >= model.base.version &&
+    observed.version === model.floor &&
+    observed.text === receipt.text
+  ) {
+    model.base = { ...observed }
+    model.unknownReceipt = null
+    return true
+  }
+  return false
+}
+
 /** One coherent observation of the server under the approved draft rules. */
 function observeRecoveryModel(model: RecoveryModel): boolean {
   const observed = { ...model.server }
@@ -575,21 +598,8 @@ function observeRecoveryModel(model: RecoveryModel): boolean {
   model.floor = Math.max(model.floor, observed.version)
   if (observed.version > previousBase.version && observed.text === previousBase.text)
     model.base = observed
-  const receipt = model.unknownReceipt
-  let reconciled = false
-  if (
-    receipt &&
-    model.pending === null &&
-    receipt.revision === model.revision &&
-    observed.version > receipt.ifMatch &&
-    observed.version >= model.base.version &&
-    observed.version === model.floor &&
-    observed.text === receipt.text
-  ) {
-    model.base = observed
-    model.unknownReceipt = null
-    reconciled = true
-  }
+  model.heldObservation = observed
+  const reconciled = reconcileRecoveryReceipt(model)
   if (model.uncertainIfMatch !== null && model.floor > model.uncertainIfMatch)
     model.uncertainIfMatch = null
   return reconciled
@@ -802,6 +812,7 @@ const recoverySettle: RecoveryCommand = {
           model.revision === pending.revision
             ? { ifMatch: pending.ifMatch, text: pending.text, revision: pending.revision }
             : null
+        if (reconcileRecoveryReceipt(model)) recoveryCoverage.reconciledUnknown += 1
       }
       if (pending.recovery && outcome === 'conflict') recoveryCoverage.recoveryConflict += 1
       if (pending.recovery && outcome === 'refused') recoveryCoverage.recoveryRefused += 1
@@ -840,6 +851,7 @@ const recoveryConceal: RecoveryCommand = {
   async run(model, real) {
     expect(real.owner.purgeReadEntries(real.entry.workspaceId)).toBe(true)
     model.concealed = true
+    model.heldObservation = null
     expectRecoveryAligned(model, real)
   },
   toString: () => 'fence the document on expiry',
@@ -984,6 +996,7 @@ it('models recovery Save authority, Save uncertainty and observation fences thro
           rejectedBasis: null,
           uncertainIfMatch: null,
           unknownReceipt: null,
+          heldObservation: null,
           result: null,
           pending: null,
           team: 'team-a',
