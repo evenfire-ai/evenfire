@@ -2846,7 +2846,11 @@ export function App() {
             )}
             {unresolved && !compositionPending && (
               <Button
-                disabled={!activeBinding?.isCurrent() || reader.hasActiveSave()}
+                disabled={
+                  !activeBinding?.isCurrent() ||
+                  reader.hasActiveSave() ||
+                  reader.sourceRestrictionState() !== null
+                }
                 onClick={() => {
                   if (closeCurrent() && activeBinding?.isCurrent())
                     startEditorSave(entry, activeBinding, writeRestricted ? 'recovery' : 'ordinary')

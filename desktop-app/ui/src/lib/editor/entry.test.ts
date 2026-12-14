@@ -5296,3 +5296,48 @@ it('keeps a newer write denial active when an earlier recovery Save succeeds', a
     owner.dispose()
   }
 })
+
+it('R7 readiness: restricted rejected Save preserves a captured Discard decision', async () => {
+  const send = vi.fn()
+  const owner = new EditorEntryReadOwner({
+    read: vi
+      .fn()
+      .mockResolvedValueOnce(content('base', 1))
+      .mockResolvedValueOnce({ kind: 'failure', reason: 'invalid_utf8' }),
+    isCurrent: () => true,
+    canRead: () => true,
+    canExpose: () => true,
+    accepts: () => true,
+    onSessionExpired: () => {},
+  })
+  owner.start()
+  await flush()
+  expect(
+    owner
+      .attachInput(
+        () => true,
+        () => 0
+      )!
+      .accept(0, 'retained dirty work')
+  ).toBe(true)
+  owner.start()
+  await flush()
+  expect(owner.sourceRestrictionState()).toBe('invalid_utf8')
+  const risk = owner.captureSaveRisk()
+  expect(
+    owner.startSave({
+      canSave: () => true,
+      eligibilityRevision: () => 0,
+      canAttribute: () => true,
+      attributionRevision: () => 0,
+      budgetMs: 5000,
+      send,
+    })
+  ).toBe('unavailable')
+  expect(send).not.toHaveBeenCalled()
+  expect(
+    owner.discardVisibleDraft({ riskRevision: risk.revision, warningAcknowledged: true })
+  ).toBe(true)
+  expect(owner.hasUnresolvedText()).toBe(false)
+  owner.dispose()
+})

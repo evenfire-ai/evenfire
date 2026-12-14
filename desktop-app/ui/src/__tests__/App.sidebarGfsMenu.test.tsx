@@ -673,6 +673,9 @@ describe('App sidebar GFS resource menu', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Close Editor' }))
     await screen.findByRole('dialog', { name: 'Resolve editor work before closing' })
     expect(editor.value).toBe('accepted draft')
+    const dialogSave = screen.getByRole('button', { name: 'Save draft' }) as HTMLButtonElement
+    expect(dialogSave.disabled).toBe(true)
+    fireEvent.click(dialogSave)
     fireEvent.click(screen.getByRole('button', { name: 'Discard and close tab' }))
     await waitFor(() =>
       expect(screen.queryByRole('textbox', { name: /Edit notes.txt/ })).toBeNull()

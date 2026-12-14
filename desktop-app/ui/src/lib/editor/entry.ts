@@ -1098,6 +1098,7 @@ export class EditorEntryReadOwner {
   /** Entry-owned conditional Save; current authority and result attribution stay caller supplied. */
   startSave(options: SaveOptions): 'started' | 'busy' | 'unavailable' {
     if (this.activeSave) return 'busy'
+    if (this.sourceRestriction) return 'unavailable'
     const intent = options.intent ?? 'ordinary'
     const admittedRestrictionSequence = this.writeRestrictionSequence
     const admittedRestricted = this.writeRestrictionActive
