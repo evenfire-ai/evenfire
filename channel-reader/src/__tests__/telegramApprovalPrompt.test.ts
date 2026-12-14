@@ -320,8 +320,8 @@ function rpcClient(): NonNullable<ChannelReaderOptions['rpcClient']> {
         },
       } as MessageResponse
     }),
-    sendApproval: vi.fn(async () => ({ success: true })),
-    sendDenial: vi.fn(async () => ({ success: true })),
+    sendApproval: vi.fn(async () => ({ success: true as const })),
+    sendDenial: vi.fn(async () => ({ success: true as const })),
     sendWorkflowApprovalDecision: vi.fn(async () => ({ success: true })),
     resolveWorkflowApproval: vi.fn(async () => ({
       approvalRequestId: '0b9d2f1e-4c3a-4b8e-9f00-5a1c2d3e4f50',
@@ -346,6 +346,7 @@ function fakeAdapter(channelType: ChannelAdapter['channelType']): ChannelAdapter
     channelType,
     connect: vi.fn(async () => undefined),
     disconnect: vi.fn(async () => undefined),
+    canDeliver: () => true,
     fetchMessages: vi.fn(async () => []),
     sendMessage: vi.fn(async () => {
       posts += 1

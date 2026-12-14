@@ -601,34 +601,72 @@ A `{"success":true}` moves the task to `completed` and drains the queue.
 ## Upgrade order
 
 A release that changes the Slack path is deployed in this order: control-api,
-then `workflow-approval-request-reader`, then `channel-reader`, then
-control-ui. control-api goes first because it answers a reader that does not
-ask for the bot identity as before, without reading it. control-ui goes after
-the reader because the Slack app manifest it generates subscribes to
-`app_home_opened`.
+then `channel-reader` on every Host, then `workflow-approval-request-reader`
+(the reader), then control-ui. `channel-reader` runs as the per-Host
+`channel-reader-<host>` Deployments that host-context-controller creates from
+its `CONTEXT_MAPPER_CHANNEL_READER_IMAGE` image.
+
+- control-api goes first because it answers a reader that does not ask for the
+  bot identity as before, without reading it.
+- `channel-reader` goes before the reader because the reader answers Slack only
+  after `channel-reader` has answered it.
+- control-ui goes after the reader because the Slack app manifest it generates
+  subscribes to `app_home_opened`.
 
 A release that also changes the Telegram approval commands deploys `mcp-host`
 after `channel-reader`; see
 [Upgrade order in Connect Telegram](connect-telegram.md#upgrade-order).
 
-Each wrong order leaves a window until the missing service is deployed:
+Each combination of versions below leaves a window until the older service is
+updated. The order above passes only through the third one, and only when the
+reader is from before v0.13.0. The others need a different order or a service
+rolled back on its own; when every service runs v0.13.0 or later, the first one
+is the only one of them that can happen:
 
-- **New reader, old control-api.** The reader asks control-api for the bot's
-  user id for every message or mention from a person, and the old control-api
-  does not send it. The reader answers Slack with
+- **New reader, `channel-reader` from v0.13.0 or earlier.** That
+  `channel-reader` confirms an enrollment, or delivers a workflow result, before
+  it answers the reader. The reader must answer Slack within 2.5 seconds. When
+  `channel-reader` takes longer, the reader answers `503 channel_reader_retry`
+  while `channel-reader` finishes the work. Slack sends the enrollment event
+  again, so the user can get "Slack identity confirmed." and then "Slack
+  verification failed. Check that the code is active and try again." When that
+  `channel-reader` confirms the code but cannot post its message, it answers
+  `500`, and the reader answers Slack with the same `503`: the user can then get
+  only "Slack verification failed. Check that the code is active and try again."
+  although the account is linked. An
+  `@bot verify <code>` in a channel gets both messages every time, however fast
+  `channel-reader` answers: Slack sends that post as two events (`message` and
+  `app_mention`), the new reader hands off both, and that `channel-reader` does
+  not recognise the second one as a repeat. In the same way, a mention whose
+  first event ended in a retryable error can be handled again from the other
+  event. With `channel-reader` from v0.12.1 or earlier, a mention can run twice
+  even when nothing fails: where the app answers only when mentioned, a message
+  that starts with the mention is handed off from both events, and that
+  `channel-reader` can accept the second one while it is still checking the
+  sender of the first. The agent then runs twice and can reply twice.
+  Slack does not send a button click again: it shows the user an error
+  although the result is delivered, and a second click can deliver it twice.
+- **New reader, control-api from before v0.13.0.** The reader asks control-api
+  for the bot's user id for every message or mention from a person, and that
+  control-api does not send it. The reader answers Slack with
   `502 slack_bot_user_id_missing`, so those messages, `verify` codes included,
   do not reach the agent. The `url_verification` challenge, button clicks and
   other events do not ask for the bot identity and keep working.
-- **New `channel-reader`, old reader.** The old reader does not say whether a
-  message mentioned the bot, and `channel-reader` counts that as no mention.
-  A typed approval command in a channel or group DM then decides nothing, even
-  when it mentions the bot, and the commands `channel-reader` recognises get
-  the mention notice (see [Typed approval commands](#typed-approval-commands)).
-  Typed commands in a 1:1 DM and the Approve and Deny buttons keep working.
-- **New control-ui, old reader.** An app created from the new manifest sends
-  `app_home_opened`, and the old reader answers it with
+- **New `channel-reader`, reader from before v0.13.0** (the order above passes
+  through this window). That reader does not say whether a message mentioned the
+  bot, and `channel-reader` counts that as no mention. A typed approval command
+  in a channel or group DM then decides nothing, even when it mentions the bot,
+  and the commands `channel-reader` recognises get the mention notice (see
+  [Typed approval commands](#typed-approval-commands)). Typed commands in a 1:1
+  DM and the Approve and Deny buttons keep working.
+- **New control-ui, reader from before v0.13.0.** An app created from the new
+  manifest sends `app_home_opened`, and that reader answers it with
   `400 invalid_decision_payload`, which Slack retries, until the reader is
   updated.
+
+A reader from v0.13.0 or earlier answers Slack before `channel-reader` answers
+it. When `channel-reader` refuses a hand-off, that reader logs the refusal and
+Slack does not send the event again.
 
 ## Troubleshooting
 
@@ -640,7 +678,7 @@ before it is visible anywhere else:
 kubectl -n channels logs deploy/clerum-workflow-approval-request-reader --since=15m | grep -i slack
 
 # Did the message get accepted, or dropped at the identity gate?
-kubectl -n channels logs deploy/channel-reader-<host> --since=15m | grep -iE "New message from slack|unauthorized"
+kubectl -n channels logs deploy/channel-reader-<host> --since=15m | grep -iE "New message from slack|unauthorized|provider_authorization"
 ```
 
 A silent reader log means Slack never called, or `webhook-proxy` refused the
@@ -666,6 +704,7 @@ you catch a wrong Request URL.
 | Nothing arrives at all                           | Is the Request URL public and verified? Slack pushes, nothing is polled                                                                                                                |
 | Slack cannot verify the Request URL              | The URL must reach `webhook-proxy` (`webhook-ingress`, port 8095) from the internet                                                                                                    |
 | `Ignoring unauthorized slack message`            | The conversation is not confirmed. Run the `verify` flow first, chat is gated on a linked identity                                                                                     |
+| The sender gets "Messages and button clicks sent here are not reaching the assistant right now." | `channel-reader` could not find out whether the sender is authorized, so it did not process the message; the sender has to send it again. Slack shows the notice only to the sender, at most once a minute in each conversation. The log has `provider_authorization_undecided`, with the cause in an earlier line: `provider_authorization_failed` (no usable answer from mcp-host), `provider_authorization_not_ok` (with the HTTP status), or `provider_authorization_body_undecided` (mcp-host answered without a decision: read the mcp-host log) |
 | App answers only when tagged                     | `replyOnlyWhenMentioned` is on by default, and thread replies are not exempt                                                                                                           |
 | Missing message events                           | Subscribe to `message.channels` / `message.groups` / `message.im` / `message.mpim` and `app_mention`                                                                                   |
 | Every file shared with the app is reported as not readable | The app lacks the `files:read` bot scope (apps installed before file attachments). Add it under **OAuth & Permissions → Bot Token Scopes** or re-apply the generated manifest, then **Settings → Install App → Reinstall to Workspace**, and re-check the bot token |

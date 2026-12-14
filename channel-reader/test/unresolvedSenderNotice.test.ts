@@ -1,5 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ChannelReader, type ChannelReaderOptions, UNRESOLVED_NOTICE_GLOBAL_CAP } from '../src/main'
+import {
+  AUTHORIZATION_UNAVAILABLE_NOTICE,
+  ChannelReader,
+  type ChannelReaderOptions,
+  UNRESOLVED_NOTICE_GLOBAL_CAP,
+} from '../src/main'
 import { RPCClient } from '../src/rpcClient'
 import type { ChannelAdapter, Message } from '../src/types'
 
@@ -44,7 +49,7 @@ describe('authorizeProviderMessage response shape', () => {
   // the assertion would hold with the `!response.ok` guard deleted. Only a
   // parseable `reason: 'unresolved'` on a non-2xx proves the status is what
   // suppresses the reason.
-  it('returns reason error when the response is not ok, so callers stay silent and allow retries', async () => {
+  it('returns reason error when the response is not ok, so callers allow retries', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(
@@ -200,7 +205,7 @@ function buildReader(options: BuildReaderOptions = {}) {
     }
   }
 
-  // Deliberately NOT wrapped in `.catch()`: sendUnresolvedSenderNotice has to
+  // Deliberately NOT wrapped in `.catch()`: deliverSenderNotice has to
   // contain a throwing adapter itself, so an escaped throw must surface here as a
   // rejected promise rather than being absorbed by the harness.
   const deliver = async (
@@ -335,24 +340,30 @@ describe('unresolved sender notice', () => {
     expect(sendEphemeral).toHaveBeenCalledTimes(2)
   })
 
-  it('never sends on reason error', async () => {
+  it('sends the authorization-unavailable text, never the unresolved one, on reason error', async () => {
     const { deliver, sendEphemeral } = buildReader({ reason: 'error' })
     await deliver('C1', 'U1')
-    expect(sendEphemeral).not.toHaveBeenCalled()
+    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
   })
 
-  it('never sends when the reason is absent', async () => {
+  it('sends the authorization-unavailable text, never the unresolved one, when the reason is absent', async () => {
     const { deliver, sendEphemeral } = buildReader({ reason: undefined })
     await deliver('C1', 'U1')
-    expect(sendEphemeral).not.toHaveBeenCalled()
+    expect(sendEphemeral.mock.calls).toEqual([['C1', 'U1', AUTHORIZATION_UNAVAILABLE_NOTICE]])
   })
 
   it('never sends for email, the one medium the guard excludes', async () => {
     // Slack, Teams, and Telegram all send now (Telegram via sendMessage, asserted
     // below), so this can no longer be phrased as "non-Slack" -- email is the
-    // only medium sendUnresolvedSenderNotice's top guard still drops.
-    const { deliver, sendEphemeral, sendMessage } = buildReader({ medium: 'email' })
+    // only medium senderNoticeTarget's top guard still drops.
+    const { authorizeProviderMessage, deliver, sendEphemeral, sendMessage } = buildReader({
+      medium: 'email',
+    })
     await deliver('C1', 'U1')
+    // Witness: the message was refused, so the notice guard ran. A real email
+    // message carries no providerIdentity and is never authorized; this fixture
+    // gives it one to reach the guard.
+    expect(authorizeProviderMessage).toHaveBeenCalledTimes(1)
     expect(sendEphemeral).not.toHaveBeenCalled()
     expect(sendMessage).not.toHaveBeenCalled()
   })

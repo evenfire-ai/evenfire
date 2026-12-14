@@ -93,8 +93,9 @@ spec:
     - port: 8080
       targetPort: 8080
 # `channels` and `control-plane` deny all traffic by default, so each hop needs
-# an egress allow on the source and an ingress allow on the target. The four
-# policies follow the fake-telegram ones and are additive.
+# an egress allow on the source and an ingress allow on the target. The six
+# policies cover three hops (control-api to the fake, the fake to the reader,
+# channel-reader to the fake), follow the fake-telegram ones and are additive.
 ---
 # A. control-api (control-plane) -> fake-slack-provider (channels):8080, egress
 apiVersion: networking.k8s.io/v1
@@ -197,4 +198,56 @@ spec:
               app: fake-slack-provider
       ports:
         - port: 8098
+          protocol: TCP
+---
+# E. channel-reader of Host chatllm (channels) -> fake-slack-provider
+# (channels):8080, egress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-channel-reader-to-fake-slack-provider-egress
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  podSelector:
+    matchLabels:
+      app: channel-reader
+      clerum.io/host: chatllm
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: fake-slack-provider
+      ports:
+        - port: 8080
+          protocol: TCP
+---
+# F. fake-slack-provider (channels) <- channel-reader of Host chatllm
+# (channels):8080, ingress
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-fake-slack-provider-ingress-from-channel-reader
+  namespace: channels
+  labels:
+    app: fake-slack-provider
+    clerum.io/minikube-only: "true"
+spec:
+  podSelector:
+    matchLabels:
+      app: fake-slack-provider
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: channel-reader
+              clerum.io/host: chatllm
+      ports:
+        - port: 8080
           protocol: TCP

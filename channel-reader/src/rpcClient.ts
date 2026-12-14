@@ -100,12 +100,28 @@ export interface MessageResponse {
  * routes send it. `code` is `approval_not_pending` when the request can no
  * longer be decided (unknown, no longer waiting, or expired), and
  * `denial_not_saved` when the denied call was cancelled and its request
- * consumed, but the denial could not be stored.
+ * consumed, but the denial could not be stored. `outcomeUnknown` is true only
+ * when the call threw (unreachable mcp-host, a dropped connection, an
+ * unparsable body), so mcp-host may have applied the decision; an answer with
+ * `success: false` is a known failure.
  */
-export interface ApprovalDecisionResult {
-  success: boolean
+export type ApprovalDecisionResult =
+  | { success: true }
+  | { success: false; error?: string; code?: string; outcomeUnknown: boolean }
+
+/** Normalizes a parsed approve or deny answer: its outcome is known. */
+function approvalDecisionResult(body: {
+  success?: boolean
   error?: string
   code?: string
+}): ApprovalDecisionResult {
+  if (body.success === true) return { success: true }
+  return {
+    success: false,
+    ...(body.error !== undefined ? { error: body.error } : {}),
+    ...(body.code !== undefined ? { code: body.code } : {}),
+    outcomeUnknown: false,
+  }
 }
 
 export interface WorkflowApprovalDecisionPayload {
@@ -170,6 +186,36 @@ export type SlackLinkSessionConfirmResponse =
       ok?: false
       error?: string
     }
+
+/**
+ * Codes the Slack link-session confirm chain returns when it refuses a code
+ * before consuming the nonce. control-api returns them from
+ * `confirmMediumLinkSessionFromReader`
+ * (`control-api/src/services/workflowApprovalMediumLinkSessionService.ts`) and
+ * from the route's `validateSession` closure
+ * (`control-api/src/routes/mcp-host/user-approval-requests.routes.ts`), and
+ * mcp-host passes each one through as a 409. Any other non-ok answer (a
+ * control-api 5xx, a dynamic error text, mcp-host's own texts and statuses)
+ * leaves the outcome unknown. Codes the chain returns only for another medium
+ * are not here: channel-reader always confirms with `medium: 'slack'`.
+ */
+export const SLACK_LINK_SESSION_REFUSAL_CODES: ReadonlySet<string> = Object.freeze(
+  new Set([
+    'slack_workspace_id_required',
+    'provider_channel_id_required',
+    'communication_channel_ref_required',
+    'invalid_nonce',
+    'link_session_not_found',
+    'link_session_consumed',
+    'link_session_expired',
+    'link_session_workspace_mismatch',
+    'link_session_channel_mismatch',
+    'medium_identity_already_bound',
+    'invalid_communication_channel_ref',
+    'slack_target_not_ready',
+    'slack_target_not_found',
+  ])
+)
 
 export type TeamsLinkSessionConfirmResponse =
   | {
@@ -512,6 +558,12 @@ export class RPCClient {
           method: 'POST',
           headers: this.runtimeHeaders(message),
           body: JSON.stringify(payload),
+          // An async create only enqueues the task, so it answers quickly; bound
+          // each attempt like the other runtime calls, so that a Host that does
+          // not answer does not block the conversation's queue. The Host may
+          // still run a create that timed out here (#1918). A synchronous create
+          // waits for the whole run and gets no timeout.
+          ...(options?.async === true ? { signal: AbortSignal.timeout(15_000) } : {}),
         })
 
         if (response.status === 503) {
@@ -593,13 +645,40 @@ export class RPCClient {
         }),
         body: JSON.stringify({ providerIdentity: identity }),
       })
-      if (!response.ok) return { authorized: false, reason: 'error' }
+      if (!response.ok) {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_not_ok',
+            medium: identity.medium,
+            status: response.status,
+          })
+        )
+        return { authorized: false, reason: 'error' }
+      }
       const body = (await response.json()) as { authorized?: unknown; reason?: unknown } | null
-      if (!body || typeof body !== 'object') return { authorized: false, reason: 'error' }
+      if (!body || typeof body !== 'object') {
+        console.warn(
+          JSON.stringify({
+            level: 'warn',
+            msg: 'provider_authorization_body_undecided',
+            medium: identity.medium,
+            status: response.status,
+          })
+        )
+        return { authorized: false, reason: 'error' }
+      }
       if (body.authorized === true) return { authorized: true }
-      return body.reason === 'unresolved'
-        ? { authorized: false, reason: 'unresolved' }
-        : { authorized: false, reason: 'error' }
+      if (body.reason === 'unresolved') return { authorized: false, reason: 'unresolved' }
+      console.warn(
+        JSON.stringify({
+          level: 'warn',
+          msg: 'provider_authorization_body_undecided',
+          medium: identity.medium,
+          status: response.status,
+        })
+      )
+      return { authorized: false, reason: 'error' }
     } catch (error) {
       logCaughtError('warn', 'provider_authorization_failed', error)
       return { authorized: false, reason: 'error' }
@@ -640,12 +719,16 @@ export class RPCClient {
           ...(forwardedShellAction ? { shellAction: forwardedShellAction } : {}),
         }),
       })
-      return (await response.json()) as ApprovalDecisionResult
+      return approvalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string; code?: string }
+      )
     } catch (error) {
       logCaughtError('error', 'rpc_approval_failed', error)
+      // The call threw: mcp-host may or may not have applied the approval.
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
       }
     }
   }
@@ -675,12 +758,16 @@ export class RPCClient {
           channelId,
         }),
       })
-      return (await response.json()) as ApprovalDecisionResult
+      return approvalDecisionResult(
+        (await response.json()) as { success?: boolean; error?: string; code?: string }
+      )
     } catch (error) {
       logCaughtError('error', 'rpc_denial_failed', error)
+      // The call threw: mcp-host may or may not have applied the denial.
       return {
         success: false,
         error: error instanceof Error ? error.message : 'Unknown error',
+        outcomeUnknown: true,
       }
     }
   }
@@ -969,7 +1056,7 @@ export class RPCClient {
     providerChannelType?: string | null
     providerChannelTitle?: string | null
     providerTarget: ProviderTargetIdentity
-  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; account?: unknown } | { ok: false; error: string; refused: boolean }> {
     const communicationChannelRef =
       params.providerTarget.communicationChannelNamespace &&
       params.providerTarget.communicationChannelName
@@ -1004,12 +1091,16 @@ export class RPCClient {
         ...(body.account !== undefined ? { account: body.account } : {}),
       }
     }
+    const error =
+      body && typeof body === 'object' && 'error' in body && body.error
+        ? String(body.error)
+        : `slack_verification_failed_${response.status}`
     return {
       ok: false,
-      error:
-        body && typeof body === 'object' && 'error' in body && body.error
-          ? String(body.error)
-          : `slack_verification_failed_${response.status}`,
+      error,
+      // A refusal is a 409 carrying one of the chain's refusal codes; mcp-host
+      // answers every refused confirm with 409, whatever control-api's status.
+      refused: response.status === 409 && SLACK_LINK_SESSION_REFUSAL_CODES.has(error),
     }
   }
 

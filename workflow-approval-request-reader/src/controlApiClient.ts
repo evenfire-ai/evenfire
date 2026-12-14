@@ -1,8 +1,11 @@
 import type { ReaderConfig } from './config.js'
-import { fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
+import { fetchAndReadWithTimeout, fetchWithTimeout, timeoutErrorName } from './httpTimeout.js'
 import { readerLogger } from './logger.js'
 
 const log = readerLogger.child({ module: 'control-api-client' })
+
+/** The `outcome` of a `slack_verify_duration` record. */
+type SlackVerifyOutcome = 'ok' | 'refused_target' | 'refused' | 'deadline' | 'timeout' | 'error'
 
 export type CanApproveResult = {
   canApprove: boolean
@@ -201,6 +204,11 @@ type SlackTargetVerificationParams = {
   signature: string
   rawBody: Buffer
   botIdentity: SlackBotIdentityRequest
+  /**
+   * The longest the verification may take, response body read included. A value of 0
+   * or less sends no request and returns the timeout result.
+   */
+  waitMs: number
 }
 
 /**
@@ -224,90 +232,135 @@ export async function verifySlackTargetSignature(
   if (!cfg.controlApiBaseUrl || !cfg.controlApiToken) {
     return { ok: false, status: 503, error: 'control_api_not_configured' }
   }
-  const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
-  const url = new URL(
-    `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(params.targetId)}/verify-signature`,
-    base
-  )
-
-  let response: Response
+  // P-504: one duration record per verify call that passed the configured check. The
+  // `finally` covers the URL build, so a throw there is recorded with `outcome: error`.
+  const startedAt = Date.now()
+  let outcome: SlackVerifyOutcome = 'error'
+  let refusal: { status: number; error?: string } | null = null
   try {
-    response = await fetchWithTimeout(
-      url.toString(),
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-service-token': 'workflow-approval-reader',
-          Authorization: `Bearer ${cfg.controlApiToken}`,
-        },
-        body: JSON.stringify({
-          timestamp: params.timestamp,
-          signature: params.signature,
-          rawBodyBase64: params.rawBody.toString('base64'),
-          botIdentity: params.botIdentity,
-        }),
-      },
-      cfg.controlApiTimeoutMs
+    const base = cfg.controlApiBaseUrl.replace(/\/+$/, '')
+    const url = new URL(
+      `/api/v1/internal/workflow-approval-reader/slack-targets/${encodeURIComponent(params.targetId)}/verify-signature`,
+      base
     )
-  } catch (err) {
-    log.error('control-api slack target signature verify error', {
-      error: timeoutErrorName(err),
-      targetId: params.targetId,
-    })
-    return { ok: false, status: 504, error: 'slack_target_verify_error' }
-  }
 
-  // An unparseable body reads as {}: ok is then not true, so the request is refused below (the log line says non-2xx for a 2xx without ok too).
-  const body = (await response.json().catch(() => ({}))) as Partial<
-    Extract<SlackTargetVerificationResult, { ok: true }>
-  > & { error?: string; providerError?: string }
-  if (!response.ok || body.ok !== true) {
-    log.warn('control-api slack target signature verify non-2xx', {
-      status: response.status,
-      targetId: params.targetId,
-      error: body.error,
-      providerError: body.providerError,
-    })
-    return {
-      ok: false,
-      status: response.status,
-      error: body.error ?? 'slack_target_verify_failed',
+    if (params.waitMs <= 0) {
+      log.error('control-api slack target signature verify error', {
+        error: 'slack_ack_deadline',
+        targetId: params.targetId,
+      })
+      outcome = 'deadline'
+      return { ok: false, status: 504, error: 'slack_target_verify_error' }
     }
-  }
 
-  const target = {
-    hostRef: readString(body.hostRef),
-    communicationChannelRef: readString(body.communicationChannelRef),
-    providerWorkspaceId: readString(body.providerWorkspaceId),
-    replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
-    replyInThreads: body.replyInThreads === true,
-    channelName: readString(body.channelName),
-    channelNamespace: readString(body.channelNamespace),
-  }
-  // Checked before the identity request is looked at, so every Slack payload needs them.
-  const incomplete = refuseIncompleteTarget('control-api slack target signature verify', params.targetId, {
-    hostRef: target.hostRef,
-    communicationChannelRef: target.communicationChannelRef,
-  })
-  if (incomplete) return incomplete
+    type VerifyBody = Partial<Extract<SlackTargetVerificationResult, { ok: true }>> & {
+      error?: string
+      providerError?: string
+    }
+    let response: Response
+    let body: VerifyBody
+    try {
+      ;({ response, body } = await fetchAndReadWithTimeout(
+        url.toString(),
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-service-token': 'workflow-approval-reader',
+            Authorization: `Bearer ${cfg.controlApiToken}`,
+          },
+          body: JSON.stringify({
+            timestamp: params.timestamp,
+            signature: params.signature,
+            rawBodyBase64: params.rawBody.toString('base64'),
+            botIdentity: params.botIdentity,
+          }),
+        },
+        params.waitMs,
+        async (received, signal) => ({
+          response: received,
+          // A body that is not JSON reads as empty, as before; an abort of the body read
+          // is the timeout and reaches the catch below.
+          body: (await received.json().catch(err => {
+            if (signal.aborted) throw err
+            return {}
+          })) as VerifyBody,
+        })
+      ))
+    } catch (err) {
+      if (timeoutErrorName(err) === 'AbortError') outcome = 'timeout'
+      log.error('control-api slack target signature verify error', {
+        error: timeoutErrorName(err),
+        targetId: params.targetId,
+      })
+      return { ok: false, status: 504, error: 'slack_target_verify_error' }
+    }
+    if (!response.ok || body.ok !== true) {
+      log.warn('control-api slack target signature verify non-2xx', {
+        status: response.status,
+        targetId: params.targetId,
+        error: body.error,
+        providerError: body.providerError,
+      })
+      outcome = 'refused'
+      refusal = { status: response.status }
+      return {
+        ok: false,
+        status: response.status,
+        error: body.error ?? 'slack_target_verify_failed',
+      }
+    }
 
-  // A request that did not ask for the identity does not read one, whatever the body holds.
-  if (params.botIdentity === 'not_required') {
-    return { ok: true, ...target, botUserId: null }
-  }
-
-  // The mention checks compare against this id. Without it the reader cannot tell
-  // which mentions address this target, so it refuses instead of guessing.
-  const botUserId = typeof body.botUserId === 'string' ? body.botUserId.trim() : ''
-  if (!botUserId) {
-    log.error('control-api slack target signature verify returned no bot user id', {
-      targetId: params.targetId,
+    const target = {
+      hostRef: readString(body.hostRef),
+      communicationChannelRef: readString(body.communicationChannelRef),
+      providerWorkspaceId: readString(body.providerWorkspaceId),
+      replyOnlyWhenMentioned: body.replyOnlyWhenMentioned === true,
+      replyInThreads: body.replyInThreads === true,
+      channelName: readString(body.channelName),
+      channelNamespace: readString(body.channelNamespace),
+    }
+    // Checked before the identity request is looked at, so every Slack payload needs them.
+    const incomplete = refuseIncompleteTarget('control-api slack target signature verify', params.targetId, {
+      hostRef: target.hostRef,
+      communicationChannelRef: target.communicationChannelRef,
     })
-    return { ok: false, status: 502, error: 'slack_bot_user_id_missing' }
-  }
+    if (incomplete) {
+      outcome = 'refused_target'
+      refusal = { status: incomplete.status, error: incomplete.error }
+      return incomplete
+    }
 
-  return { ok: true, ...target, botUserId }
+    // A request that did not ask for the identity does not read one, whatever the body holds.
+    if (params.botIdentity === 'not_required') {
+      outcome = 'ok'
+      return { ok: true, ...target, botUserId: null }
+    }
+
+    // The mention checks compare against this id. Without it the reader cannot tell
+    // which mentions address this target, so it refuses instead of guessing.
+    const botUserId = typeof body.botUserId === 'string' ? body.botUserId.trim() : ''
+    if (!botUserId) {
+      log.error('control-api slack target signature verify returned no bot user id', {
+        targetId: params.targetId,
+      })
+      outcome = 'refused_target'
+      refusal = { status: 502, error: 'slack_bot_user_id_missing' }
+      return { ok: false, status: 502, error: 'slack_bot_user_id_missing' }
+    }
+
+    outcome = 'ok'
+    return { ok: true, ...target, botUserId }
+  } finally {
+    log.info('slack_verify_duration', {
+      targetId: params.targetId,
+      botIdentity: params.botIdentity,
+      outcome,
+      durationMs: Date.now() - startedAt,
+      waitMs: params.waitMs,
+      ...refusal,
+    })
+  }
 }
 
 export async function resolveTeamsTarget(
