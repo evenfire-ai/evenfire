@@ -401,6 +401,7 @@ export function EditorWorkspacePage({
     Boolean(rejectedComposition.current) ||
     conflictDecisionOpen ||
     !writeRestriction.active ||
+    sourceRestriction !== null ||
     saveResult === 'saving' ||
     diagnosis?.kind !== 'valid'
   const editingDisabled =
@@ -710,7 +711,7 @@ export function EditorWorkspacePage({
             readOnly={sourceRestriction !== null}
             disabled={
               !isCurrent() ||
-              writeRestriction.active ||
+              (writeRestriction.active && sourceRestriction === null) ||
               compositionOutstanding ||
               compositionRejected ||
               Boolean(rejectedComposition.current) ||
