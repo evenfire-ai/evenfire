@@ -281,3 +281,39 @@ describe('every place a page proves the acknowledgement records it (E27)', () =>
     expect(h.visibleKeys('agent:a')).toEqual([])
   })
 })
+
+describe('rows inserted from the index count the marks of the scope', () => {
+  it('a chat opened after a tail proved it, with the mark not on disk, does not stay as a draft in its agent feed', async () => {
+    h = await createFeedsHarness({
+      agents: ['a'],
+      local: answeredAtOnce(['k']),
+      markFails: () => true,
+    })
+    h.server.setRows([...sessionsOf('a', 60, T0), dbRow('a', 'k', T0 - 3_600_000)])
+    await h.start(['all'])
+    for (let i = 0; i < 3 && markedKeys().length === 0; i += 1) {
+      h.feeds.loadMore('all')
+      await h.settle()
+    }
+    // Liveness witness: the tail proved k, and main could not record it.
+    expect(markedKeys()).toEqual(['a:k'])
+    expect(await onDisk('k')).toBeUndefined()
+
+    // Past the grace, the agent feed's head does not list k.
+    vi.setSystemTime(T0 + 10 * 60_000)
+    h.feeds.mountFeed('agent:a')
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+    expect(h.visibleKeys('agent:a')).not.toContain('a:k')
+
+    // Opened from Latest: the hydration inserts k from its index entry.
+    const entry = (await h.store.getIndex('a')).chats.find(chat => chat.id === 'k')!
+    h.feeds.upsertHydratedEntry('a', entry, entry.title)
+    expect(h.visibleKeys('agent:a')).toContain('a:k')
+    vi.setSystemTime(T0 + 11 * 60_000)
+    h.feeds.requestHead('agent:a', { forced: true })
+    await h.settle()
+
+    expect(h.visibleKeys('agent:a')).not.toContain('a:k')
+  })
+})
