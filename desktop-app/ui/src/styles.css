@@ -16342,6 +16342,7 @@ pre {
 }
 
 .da-gfs-markdown-preview-dialog__body {
+  position: relative;
   min-width: 0;
   min-height: 0;
   overflow: auto;
@@ -16401,13 +16402,17 @@ pre {
 }
 
 .da-gfs-mermaid-viewer {
-  position: fixed;
+  position: absolute;
   inset: 0;
-  z-index: calc(var(--layer-chat-overlay) + 4);
+  z-index: 1;
   display: grid;
-  padding: var(--space-3);
-  background: rgba(var(--overlay-rgb), 0.82);
-  backdrop-filter: blur(12px);
+  padding: var(--space-2);
+  background: rgba(var(--overlay-rgb), 0.72);
+  backdrop-filter: blur(8px);
+}
+
+.da-gfs-markdown-preview-dialog__body:has(.da-gfs-mermaid-viewer) {
+  overflow: hidden;
 }
 
 .da-gfs-mermaid-viewer__dialog {
@@ -16445,8 +16450,21 @@ pre {
 }
 
 .da-gfs-mermaid-viewer__actions {
-  display: inline-flex;
+  display: flex;
   flex: 0 0 auto;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.da-gfs-mermaid-viewer__zoom {
+  min-width: 9rem;
+  display: grid;
+  justify-items: center;
+  gap: var(--space-1);
+}
+
+.da-gfs-mermaid-viewer__zoom-controls {
+  display: inline-flex;
   align-items: center;
   gap: var(--space-2);
 }
@@ -16458,15 +16476,31 @@ pre {
   text-align: center;
 }
 
+.da-gfs-mermaid-viewer__zoom-slider {
+  width: 100%;
+  margin: 0;
+  accent-color: var(--accent-strong);
+  cursor: pointer;
+}
+
+.da-gfs-mermaid-viewer__zoom-slider:focus-visible {
+  outline: 2px solid rgba(var(--focus-rgb), 0.85);
+  outline-offset: 3px;
+}
+
 .da-gfs-mermaid-viewer__viewport {
   min-width: 0;
   min-height: 0;
   overflow: auto;
   overscroll-behavior: contain;
-  touch-action: none;
+  touch-action: auto;
   background: var(--diagram-surface);
-  cursor: grab;
+  cursor: auto;
   user-select: none;
+}
+
+.da-gfs-mermaid-viewer__viewport.is-zoomed {
+  cursor: grab;
 }
 
 .da-gfs-mermaid-viewer__viewport.is-dragging {
@@ -17551,6 +17585,11 @@ pre {
     width: 100%;
     justify-content: flex-end;
     gap: var(--space-1);
+  }
+
+  .da-gfs-mermaid-viewer__zoom {
+    min-width: 7rem;
+    flex: 1 1 7rem;
   }
 
   .da-gfs-manage-dialog__header {

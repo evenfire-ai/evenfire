@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
-import type { PointerEvent as ReactPointerEvent, WheelEvent as ReactWheelEvent } from 'react'
+import type { PointerEvent as ReactPointerEvent } from 'react'
 import { createPortal } from 'react-dom'
 import { Button, IconButton } from '@components/Common'
 import { IconClose } from '@components/SidebarNav/icons'
@@ -31,6 +31,7 @@ const MAX_DIAGRAM_ZOOM = 4
 export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
   const [result, setResult] = useState<GfsMermaidDiagramResult | null>(null)
   const [viewerOpen, setViewerOpen] = useState(false)
+  const [viewerPortalContainer, setViewerPortalContainer] = useState<HTMLElement | null>(null)
   const [zoom, setZoom] = useState(1)
   const [fitScale, setFitScale] = useState(1)
   const [naturalSize, setNaturalSize] = useState<{ width: number; height: number } | null>(null)
@@ -185,11 +186,6 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
     setDragging(false)
   }
 
-  const handleWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
-    event.preventDefault()
-    changeZoom(event.deltaY < 0 ? 'in' : 'out')
-  }
-
   const code = (
     <pre>
       <code className={GFS_MERMAID_LANGUAGE_CLASS}>{source}</code>
@@ -214,6 +210,10 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
           aria-label="Open Mermaid diagram fullscreen"
           className="da-gfs-markdown-mermaid__open"
           onClick={() => {
+            setViewerPortalContainer(
+              triggerRef.current?.closest<HTMLElement>('.da-gfs-markdown-preview-dialog__body') ??
+                document.body
+            )
             zoomModeRef.current = 'fit'
             setZoom(1)
             setViewerOpen(true)
@@ -223,7 +223,7 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
         >
           <img alt="Mermaid diagram" src={current.src} />
         </button>
-        {viewerOpen
+        {viewerOpen && viewerPortalContainer
           ? createPortal(
               <div
                 className="da-gfs-mermaid-viewer"
@@ -246,27 +246,47 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                       <Button onClick={setActualSize} size="sm" variant="outline">
                         100%
                       </Button>
-                      <IconButton
-                        aria-label="Zoom out"
-                        disabled={zoom <= MIN_DIAGRAM_ZOOM}
-                        label="Zoom out"
-                        onClick={() => changeZoom('out')}
-                        size="sm"
-                      >
-                        −
-                      </IconButton>
-                      <output aria-label="Diagram zoom" aria-live="polite">
-                        {Math.round(zoom * 100)}%
-                      </output>
-                      <IconButton
-                        aria-label="Zoom in"
-                        disabled={zoom >= MAX_DIAGRAM_ZOOM}
-                        label="Zoom in"
-                        onClick={() => changeZoom('in')}
-                        size="sm"
-                      >
-                        +
-                      </IconButton>
+                      <div className="da-gfs-mermaid-viewer__zoom">
+                        <div className="da-gfs-mermaid-viewer__zoom-controls">
+                          <IconButton
+                            aria-label="Zoom out"
+                            disabled={zoom <= MIN_DIAGRAM_ZOOM}
+                            label="Zoom out"
+                            onClick={() => changeZoom('out')}
+                            size="sm"
+                          >
+                            −
+                          </IconButton>
+                          <output aria-label="Diagram zoom" aria-live="polite">
+                            {Math.round(zoom * 100)}%
+                          </output>
+                          <IconButton
+                            aria-label="Zoom in"
+                            disabled={zoom >= MAX_DIAGRAM_ZOOM}
+                            label="Zoom in"
+                            onClick={() => changeZoom('in')}
+                            size="sm"
+                          >
+                            +
+                          </IconButton>
+                        </div>
+                        <input
+                          aria-label="Diagram zoom level"
+                          className="da-gfs-mermaid-viewer__zoom-slider"
+                          max={MAX_DIAGRAM_ZOOM * 100}
+                          min={MIN_DIAGRAM_ZOOM * 100}
+                          onChange={event => {
+                            zoomModeRef.current = 'manual'
+                            setZoom(Number(event.currentTarget.value) / 100)
+                          }}
+                          step={1}
+                          type="range"
+                          value={Math.min(
+                            MAX_DIAGRAM_ZOOM * 100,
+                            Math.max(MIN_DIAGRAM_ZOOM * 100, Math.round(zoom * 100))
+                          )}
+                        />
+                      </div>
                       <IconButton
                         aria-label="Close diagram preview"
                         label="Close diagram preview"
@@ -279,14 +299,13 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                     </div>
                   </header>
                   <div
-                    aria-label="Diagram canvas. Use the mouse wheel to zoom and drag to pan."
-                    className={`da-gfs-mermaid-viewer__viewport${dragging ? ' is-dragging' : ''}`}
+                    aria-label="Diagram canvas. Scroll to move around the diagram, hold Shift while scrolling for horizontal movement, and drag to pan."
+                    className={`da-gfs-mermaid-viewer__viewport${zoom > fitScale ? ' is-zoomed' : ''}${dragging ? ' is-dragging' : ''}`}
                     onDoubleClick={fitDiagram}
                     onPointerCancel={handlePanEnd}
                     onPointerDown={handlePanStart}
                     onPointerMove={handlePanMove}
                     onPointerUp={handlePanEnd}
-                    onWheel={handleWheel}
                     ref={viewportRef}
                     role="region"
                     tabIndex={0}
@@ -313,7 +332,7 @@ export function MermaidDiagram({ source }: GfsMermaidDiagramProps) {
                   </div>
                 </section>
               </div>,
-              document.body
+              viewerPortalContainer
             )
           : null}
       </div>
