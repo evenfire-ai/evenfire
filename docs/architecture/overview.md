@@ -296,7 +296,7 @@ spec:
 **Transport Types**:
 
 - `streamableHttp` / `sse`: HTTP-based MCP transport. WRC sets `managed: false` (WRC owns the Deployment).
-- `stdio`: stdin/stdout-based MCP transport. WRC sets `managed: true` (HCC creates Deployment with stdio-bridge sidecar). The sidecar translates stdio to HTTP so MCP Proxy can route to it.
+- `stdio`: stdin/stdout-based MCP transport. WRC sets `managed: true` (HCC creates Deployment with stdio-bridge sidecar). The sidecar serves Streamable HTTP; HCC reports these servers to Hosts and to the proxy inventory as `streamableHttp`.
 
 **`managed` Field Contract**:
 
