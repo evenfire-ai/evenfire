@@ -648,8 +648,9 @@ field validation drops the ceiling instead. On a Host with its own approval
 settings the page then says "This cluster's Host schema is older than this
 Control UI and did not store: modeCeiling." with the command. On a Host with
 no `spec.approval` the drop leaves an empty block, which replaces the cluster
-default: the button reads the Host again and removes that block with one
-versioned write, then shows the older-CRD message above. If it cannot remove
+default: the button reads the Host again and removes that block with a
+versioned write, tried again only after a conflict that only a status change
+caused, then shows the older-CRD message above. If it cannot remove
 it, the page says the agent may now have empty approval settings of its own
 and shows the command that removes them. Upgrade the CRD again, then set the
 ceiling.
