@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import { safeErrorLogMessage } from '../http/errorHandler.js'
 import type { K8sGateway } from '../k8s.js'
 import { rootLogger } from '../observability/logger.js'
@@ -357,6 +358,11 @@ export async function resolveSlackCommunicationChannelTarget(params: {
   return target
 }
 
+/**
+ * Stores the confirmed conversation on the channel. `confirmedAt` is the date of
+ * the first confirmation: a later one keeps it, and writes nothing when it would
+ * change nothing else, because every write reaches the watchers of the channel.
+ */
 export async function addSlackTargetAssociation(
   gateway: K8sGateway,
   target: SlackApprovalTarget,
@@ -397,7 +403,21 @@ export async function addSlackTargetAssociation(
         ...(identity.providerChannelTitle ? { title: identity.providerChannelTitle } : {}),
         userIds: [...userIds],
         confirmedByUserId: identity.userId,
-        confirmedAt,
+        confirmedAt: existing?.confirmedAt ?? confirmedAt,
+      }
+      const nextSettings = {
+        ...settings,
+        workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
+      }
+      if (
+        existing &&
+        isDeepStrictEqual(
+          { ...nextGroup, confirmedAt: undefined },
+          { ...existing, confirmedAt: undefined }
+        ) &&
+        isDeepStrictEqual(nextSettings, settings)
+      ) {
+        return null
       }
       if (existingIndex >= 0) {
         nextGroups[existingIndex] = nextGroup
@@ -407,10 +427,7 @@ export async function addSlackTargetAssociation(
       return {
         spec: {
           ...spec,
-          slackSettings: {
-            ...settings,
-            workspaceId: optionalString(settings.workspaceId) ?? identity.providerWorkspaceId,
-          },
+          slackSettings: nextSettings,
           slack: nextGroups,
         },
       }

@@ -427,9 +427,21 @@ async function teamsBotAccessTokenForTarget(
   return { ok: true, accessToken: token.accessToken }
 }
 
+/** The message a Teams channel thread hangs from: the `;messageid=` of its conversation id. */
+function teamsThreadRootId(conversationId: string): string | null {
+  const match = conversationId.match(/[;?&]messageid=([^;?&]+)/i)
+  if (!match?.[1]) return null
+  try {
+    return decodeURIComponent(match[1])
+  } catch {
+    // Not percent-encoded: the id is compared as Teams sent it, as the reader does.
+    return match[1]
+  }
+}
+
 /**
- * Whether a notice for `conversationId` goes to the card's thread. Same rule as
- * channel-reader: only a group of this channel and tenant with
+ * Whether the channel's setting sends replies for `conversationId` to a thread.
+ * Same rule as channel-reader: only a group of this channel and tenant with
  * `replyInThreads: false` turns threads off; no matching group means threaded.
  */
 function teamsConversationRepliesInThreads(
@@ -594,9 +606,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
 
   /**
    * Posts a new plain-text message for a workflow approval decision notice.
-   * Where it goes follows the channel's Teams reply-in-threads setting for
-   * `conversationId`; the request cannot override it. The activity is built from
-   * `text` and `replyToId` only.
+   * `sourceMessageId` is the message the notice answers: the pressed card, or the
+   * typed message itself. Inside a thread, where it is not the root of
+   * `threadConversationId`, the notice stays in that thread. Otherwise the
+   * channel's Teams reply-in-threads setting for `conversationId` decides, also
+   * when the field is missing. The activity is built from `text` and `replyToId`
+   * only.
    */
   router.post(
     '/internal/workflow-approval-reader/teams-targets/:targetId/send-message',
@@ -612,6 +627,9 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
         const conversationId = String(req.body?.conversationId || '').trim()
         const threadConversationId = String(req.body?.threadConversationId || '').trim()
         const replyToId = String(req.body?.replyToId || '').trim()
+        const sourceMessageIdField: unknown = req.body?.sourceMessageId
+        const sourceMessageId =
+          typeof sourceMessageIdField === 'string' ? sourceMessageIdField.trim() : ''
         const serviceUrl = String(req.body?.serviceUrl || '').trim()
         const text = String(req.body?.text || '').trim()
         if (!conversationId || !serviceUrl || !text) {
@@ -630,8 +648,12 @@ export function createInternalWorkflowApprovalReaderRouter(gateway: K8sGateway):
           return
         }
 
+        const threadRootId = teamsThreadRootId(threadConversationId)
+        const insideThread =
+          sourceMessageId !== '' && threadRootId !== null && threadRootId !== sourceMessageId
         const threaded =
-          replyToId !== '' && teamsConversationRepliesInThreads(resolved, conversationId)
+          replyToId !== '' &&
+          (teamsConversationRepliesInThreads(resolved, conversationId) || insideThread)
         const conversationsRoot = `${serviceBase}/v3/conversations`
         const url = threaded
           ? `${conversationsRoot}/${encodeURIComponent(
