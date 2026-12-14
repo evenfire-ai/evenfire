@@ -398,7 +398,7 @@ const RECONNECT_MAX_DELAY_MS = 2000
 const RECONNECT_ATTEMPT_TIMEOUT_MS = 8000
 // F3: after `waiting`, mcp-host blocks in `progressReporterRegistry.waitFor(taskId,
 // 180_000)` (main.ts) before it can send `open` — and sends NO keepalive until
-// after `open` (routes.ts:1043). So the legitimate pre-`open` wait can be up to
+// after `open` (same route handler). So the legitimate pre-`open` wait can be up to
 // 180s; the 8s establishment bound must NOT police it (that synthesized a false
 // stream-loss terminal while the task was alive → false reconcile → P1/P2). This
 // longer bound matches the server's reporter-wait budget plus margin: the server
@@ -5799,13 +5799,14 @@ export class AppService {
       // cross-team decision still acquires the right team's token) and retry once.
       // Retry-safety (verified): `shouldRefreshRpcToken` fires ONLY on 401 or
       // 403-"missing scope". Every 401/403 reachable on this route is emitted
-      // BEFORE the approval mutation runs — by rpc-proxy's auth middleware
-      // (`requireRpcAuth`/`requireScope`, rpc-proxy/src/middleware/auth.ts:18-48,
-      // ahead of the forward at rpc-proxy/src/routes/rpc.ts:215-250) AND by
-      // mcp-host's pre-dispatch checks (`runtimeEdgeGuard`
-      // mcp-host/src/server/edgeRuntimeAuth.ts:78-97 + the guards in
-      // `handleApprovalRoute` mcp-host/src/server/routes.ts:401, all before
-      // `approvalHandler` at :443). The only POST-mutation responses are 200 or
+      // BEFORE the approval mutation runs — by rpc-proxy ahead of its forward
+      // (`requireRpcAuth` and `requireHostRpcPreflightScope` in
+      // rpc-proxy/src/middleware/auth.ts, then the Host resolution in the approve
+      // and deny handlers of rpc-proxy/src/routes/rpc.ts) AND by mcp-host's
+      // pre-dispatch checks (`runtimeEdgeGuard` in
+      // mcp-host/src/server/edgeRuntimeAuth.ts + the guards in
+      // `handleApprovalRoute` of mcp-host/src/server/routes.ts, all before it
+      // calls `approvalHandler`). The only POST-mutation responses are 200 or
       // 500, neither of which triggers a refresh-retry — so a retried error is
       // always a pre-mutation rejection and the approval is never double-applied.
       if (AppService.shouldRefreshRpcToken(error)) {
