@@ -193,10 +193,16 @@ end
 FONT_STEP = "Install the mcp-host image fonts".freeze
 FONT_RUN = <<~'RUN'.freeze
   set -euo pipefail
-  sudo apt-get update
+  ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+  if [ ! -s "$ubuntu_sources" ]; then
+    echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
+    exit 1
+  fi
+  apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+  sudo apt-get update "${apt_sources[@]}" --error-on=any --no-list-cleanup
   for attempt in 1 2 3; do
     status=0
-    sudo timeout -k 10 150 apt-get install -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
+    sudo timeout -k 10 150 apt-get install "${apt_sources[@]}" -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
     if [ "$status" -eq 0 ]; then
       break
     fi
@@ -209,7 +215,7 @@ FONT_RUN = <<~'RUN'.freeze
     fi
     echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
   done
-  sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+  sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 RUN
 FONT_KILL, FONT_DEADLINE = FONT_RUN[/timeout -k (\d+) (\d+) apt-get/, 0].scan(/\d+/).map(&:to_i)
 FONT_ATTEMPTS = FONT_RUN[/for attempt in ([\d ]+);/, 1].split.length
@@ -668,6 +674,11 @@ mutation 'if on the Test step' 'the Test step has an if:' mcp-host-shards $'    
 mutation 'Test step in another directory' 'Test working-directory is' control-api-shards $'      - name: Test\n        working-directory: control-api\n' $'      - name: Test\n        working-directory: rpc-proxy\n'
 mutation 'file list runs on every shard' 'List test files if is' mcp-host-shards $'      - name: List test files\n        if: matrix.shard == 1\n' $'      - name: List test files\n'
 mutation 'file list upload tolerates a missing file' 'test file list if-no-files-found is' control-api-shards $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: error\n' $'          name: vitest-control-api-files\n          path: ${{ runner.temp }}/files.json\n          if-no-files-found: ignore\n'
+
+# A font install must never depend on other APT sources on the runner.
+mutation 'font step includes unrelated apt sources' 'the font step run is' mcp-host-shards ' -o Dir::Etc::sourceparts=-' ''
+# shellcheck disable=SC2016 # the workflow text holds a literal Bash array expansion.
+mutation 'font install drops the selected sources' 'the font step run is' mcp-host-shards 'sudo apt-get install "${apt_sources[@]}"' 'sudo apt-get install'
 
 # mcp-host font install: a slow apt mirror must fail the step inside its own budget.
 mutation 'font step without a timeout' 'the font step timeout-minutes is nil' mcp-host-shards $'      - name: Install the mcp-host image fonts\n        timeout-minutes: 10\n' $'      - name: Install the mcp-host image fonts\n'

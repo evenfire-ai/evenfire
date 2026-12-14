@@ -323,14 +323,22 @@ jobs:
       # neither times out nor retries a slow transfer, so each download attempt
       # gets a deadline and a new connection, and apt resumes the partial file.
       # Only the deadline is retried. The step timeout bounds the rest.
+      # All three fonts come from Ubuntu. A third-party feed on the runner can fail
+      # during apt-get update even when the Ubuntu archives are healthy.
       - name: Install the mcp-host image fonts
         timeout-minutes: 10
         run: |
           set -euo pipefail
-          sudo apt-get update
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [ ! -s "$ubuntu_sources" ]; then
+            echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
+            exit 1
+          fi
+          apt_sources=(-o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-)
+          sudo apt-get update "${apt_sources[@]}" --error-on=any --no-list-cleanup
           for attempt in 1 2 3; do
             status=0
-            sudo timeout -k 10 150 apt-get install -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
+            sudo timeout -k 10 150 apt-get install "${apt_sources[@]}" -y --no-install-recommends --download-only fonts-dejavu-core fonts-noto-core fonts-noto-cjk || status=$?
             if [ "$status" -eq 0 ]; then
               break
             fi
@@ -343,7 +351,7 @@ jobs:
             fi
             echo "::warning::The font download missed its 150 s deadline (attempt $attempt of 3). Retrying on a new connection."
           done
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
+          sudo apt-get install "${apt_sources[@]}" -y --no-install-recommends fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 
       # Host's native HTTP admission test imports each proxy server. Install the
       # existing locked proxy dependencies on every shard of this otherwise
