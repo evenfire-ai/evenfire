@@ -16,6 +16,10 @@ import {
 } from '../../channel-reader/src/handoffServer.js'
 import { ChannelReader, type ChannelReaderOptions } from '../../channel-reader/src/main.js'
 import type { MessageResponse } from '../../channel-reader/src/rpcClient.js'
+import {
+  adapterTestChannel,
+  channelAdapterKey,
+} from '../../channel-reader/src/testSupport/channelAdapterBinding.js'
 import type { ReaderConfig } from '../src/config.js'
 import {
   BOT_A_USER_ID,
@@ -205,20 +209,33 @@ async function startJoint(params: {
 }): Promise<Joint> {
   const controlApi = await startFakeControlApi({ slackTargets: params.targets })
 
-  const adapter = new SlackAdapter()
-  const clientsBefore = slackApi.clients
-  await adapter.connect({ slackBotToken: SLACK_BOT_TOKEN })
-  // Witness that the Slack stub replaced the Web API client: the adapter built its
-  // clients from it and passed `auth.test`.
-  expect(slackApi.clients).toBeGreaterThan(clientsBefore)
-  expect(adapter.canDeliver()).toBe(true)
+  // Every target of one scenario names the same CommunicationChannel; channel-reader
+  // delivers a hand-off only through the adapter bound to that channel.
+  const channelNames = [...new Set(params.targets.map(target => target.name))]
+  expect(channelNames).toHaveLength(1)
+  const channel = adapterTestChannel('slack', channelNames[0]!, {
+    namespace: NAMESPACE,
+    hostRef: HOST_REF,
+    spec: { slackSettings: { workspaceId: SLACK_TEAM_ID } },
+  })
 
+  const adapter = new SlackAdapter()
   const rpc = rpcStub()
   const channelReader = new ChannelReader({
     rpcClient: rpc,
     notificationDeliveryClient: null,
-    adapters: new Map([['slack', adapter]]),
+    channels: [channel],
+    adapters: new Map([[channelAdapterKey('slack', channel), adapter]]),
   })
+  const clientsBefore = slackApi.clients
+  // Binds the channel to the injected adapter and connects it.
+  await channelReader.initializeAdapters(
+    new Map([[channel.name, { slackBotToken: SLACK_BOT_TOKEN }]])
+  )
+  // Witness that the Slack stub replaced the Web API client: the adapter built its
+  // clients from it and passed `auth.test`.
+  expect(slackApi.clients).toBeGreaterThan(clientsBefore)
+  expect(adapter.canDeliver()).toBe(true)
   const received: ReceivedHandoff[] = []
   let answerHold: ((index: number) => Promise<void>) | null = null
   const handoffServer = createChannelReaderHandoffServer(
