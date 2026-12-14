@@ -1139,7 +1139,7 @@ const MODE_CEILING_FIELD = 'spec.approval.modeCeiling'
  * Spec §6.3 B1 ("Empty settings remain"): the failure of a run that may have
  * left an empty `spec.approval` it could not remove, after "Manual was not
  * saved.", which the tab adds. `error` is the formatted error of the check's
- * last request, or one of the three fixed texts below.
+ * last request, or one of the four fixed texts below.
  */
 export function emptySettingsMessage(error: string): string {
   return `This cluster's Host schema is older than this Control UI and did not store the highest mode. The agent may now have empty approval settings of its own, which replace the cluster default, and Control UI could not remove them: ${error}`
@@ -1153,6 +1153,9 @@ export const EMPTY_BLOCK_NO_TIME_ERROR =
 /** `emptySettingsMessage`'s error when the generation moved further, or could not be read. */
 export const EMPTY_BLOCK_CHANGED_AGAIN_ERROR =
   'the agent was changed again before the removal could be sent.'
+/** `emptySettingsMessage`'s error when the check's read carried no `resourceVersion`. */
+export const EMPTY_BLOCK_NO_VERSION_ERROR =
+  'Control API answered without a version, so the removal could not be sent.'
 
 /**
  * "Manual" is the ceiling of every session channel: a stored `modeCeiling` of
@@ -1615,7 +1618,7 @@ async function checkEmptyBlock(
       return emptySettingsFailed(run, EMPTY_BLOCK_CHANGED_AGAIN_ERROR)
     }
     const version = versionOf(fresh)
-    if (version === undefined) return emptySettingsFailed(run, HOST_RELOAD_TO_SAVE_MESSAGE)
+    if (version === undefined) return emptySettingsFailed(run, EMPTY_BLOCK_NO_VERSION_ERROR)
     if (clock.now() > run.deadline) return emptySettingsFailed(run, EMPTY_BLOCK_NO_TIME_ERROR)
     const spec: Record<string, unknown> = { ...fresh.spec }
     delete spec.approval

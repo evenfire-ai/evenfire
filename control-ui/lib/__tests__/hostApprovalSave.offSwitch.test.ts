@@ -54,6 +54,7 @@ import { cardLooseningLines } from '../approvalLoosening'
 import {
   EMPTY_BLOCK_CHANGED_AGAIN_ERROR,
   EMPTY_BLOCK_NO_TIME_ERROR,
+  EMPTY_BLOCK_NO_VERSION_ERROR,
   EMPTY_BLOCK_STILL_STORED_ERROR,
   IN_FLIGHT_RAISE_MESSAGE,
   type OffSwitchOutcome,
@@ -1360,6 +1361,52 @@ describe('Set to Manual now (spec §6.3)', () => {
         expect(writes(fake), 'no removal').toHaveLength(1)
         expect(storedApproval(fake)).toEqual({})
         expect(outcome).toEqual(emptySettingsFailed(REQUEST_TIMED_OUT_MESSAGE))
+      })
+
+      it('U38e: the check read carries no resourceVersion: the empty-settings failure with the no-version text, and no removal', async () => {
+        const fake = strictlessFake(undefined)
+        const check = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        const switching = setManualNow('foo')
+        await check.arrived
+        const unversioned = fake.stored('foo')
+        delete unversioned.metadata.resourceVersion
+        check.respondWith(200, unversioned)
+        const outcome = await drive(switching)
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+        ])
+        const [noBlockRead, checkRead] = reads(fake)
+        expect(approvalRead(checkRead), 'the check found {}').toEqual({})
+        expect(generationRead(checkRead), 'one generation above').toBe(
+          (generationRead(noBlockRead) ?? NaN) + 1
+        )
+        expect(writes(fake), 'no removal').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_NO_VERSION_ERROR))
+      })
+
+      it('the check read carries no generation: the empty-settings failure with the changed-again text, and no removal (Ruling 18)', async () => {
+        const fake = strictlessFake(undefined)
+        const check = fake.hold({ method: 'GET', path: FOO, nth: 2 })
+        const switching = setManualNow('foo')
+        await check.arrived
+        const unnumbered = fake.stored('foo')
+        delete unnumbered.metadata.generation
+        check.respondWith(200, unnumbered)
+        const outcome = await drive(switching)
+
+        expect(hostLog(fake)).toEqual([
+          ['GET', 200],
+          ['PUT', 200],
+          ['GET', 200],
+        ])
+        expect(approvalRead(reads(fake)[1]), 'the check found {}').toEqual({})
+        expect(writes(fake), 'no removal').toHaveLength(1)
+        expect(storedApproval(fake)).toEqual({})
+        expect(outcome).toEqual(emptySettingsFailed(EMPTY_BLOCK_CHANGED_AGAIN_ERROR))
       })
 
       it('U38t: the budget ends between the pruned 2xx and the check read: no read, the empty-settings failure with the time text', async () => {
