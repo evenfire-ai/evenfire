@@ -132,6 +132,7 @@ export function EditorWorkspacePage({
   } | null>(null)
   const [compositionRejected, setCompositionRejected] = useState(false)
   const previousWriteRestriction = useRef(writeRestriction.active)
+  const previousSourceRestriction = useRef(sourceRestriction)
   const interactionRevision = useRef(0)
   const advanceInteraction = () => {
     interactionRevision.current += 1
@@ -186,13 +187,22 @@ export function EditorWorkspacePage({
   }, [reader, markdown, isCurrent, eligibilityRevision, visible])
 
   useLayoutEffect(() => {
-    const wasRestricted = previousWriteRestriction.current
+    const writeCleared = previousWriteRestriction.current && !writeRestriction.active
+    const sourceCleared = previousSourceRestriction.current !== null && sourceRestriction === null
     previousWriteRestriction.current = writeRestriction.active
-    if (!wasRestricted || writeRestriction.active || !visible || !isCurrent()) return
+    previousSourceRestriction.current = sourceRestriction
+    if (
+      (!writeCleared && !sourceCleared) ||
+      writeRestriction.active ||
+      sourceRestriction !== null ||
+      !visible ||
+      !isCurrent()
+    )
+      return
     input.current?.dispose()
     input.current = reader.attachInput(isCurrent, eligibilityRevision)
     setCapabilitiesReady(Boolean(input.current))
-  }, [reader, isCurrent, eligibilityRevision, visible, writeRestriction.active])
+  }, [reader, isCurrent, eligibilityRevision, visible, writeRestriction.active, sourceRestriction])
 
   useLayoutEffect(() => {
     if (!writeRestriction.active || !composition.current || !compositionBase.current) return

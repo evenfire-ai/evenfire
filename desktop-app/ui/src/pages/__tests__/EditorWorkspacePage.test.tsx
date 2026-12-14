@@ -2202,3 +2202,230 @@ it('rejects delayed formatting after a canceled composition returns to the same 
     owner.destroy()
   }
 })
+
+it('R7 readiness: restriction clearing restores accepted input', async () => {
+  const next = { kind: 'failure', reason: 'invalid_utf8' }
+  const reason = 'invalid_utf8'
+  const message = 'not valid UTF-8'
+  const owner = new EditorDocumentOwner()
+  owner.publish(
+    {
+      authenticated: true,
+      me: { id: 'member' },
+      sessionGeneration: 1,
+      sandboxUiSessionEpoch: 1,
+      editorService: {
+        environmentKey: 'dev',
+        restRouteBase: 'https://service.example.test',
+        configuredRpcOrigin: null,
+      },
+    } as never,
+    owner.capture()
+  )
+  const workspace = owner.getWorkspace()!
+  const baseline = {
+    kind: 'content' as const,
+    text: 'base\nline',
+    version: 1,
+    bytes: new TextEncoder().encode('base\nline'),
+    codec: { bom: false, newline: 'lf' as const },
+    resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
+  }
+  const read = vi
+    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .mockResolvedValueOnce(baseline)
+    .mockResolvedValueOnce(next as EditorReadResult)
+    .mockResolvedValueOnce({ ...baseline, version: 2 })
+  const admitted = owner.admitReadEntry(
+    workspace.workspace.identity.workspaceIncarnation,
+    workspace.registry.begin()!,
+    { drive: 'main', resourceId: 'resource' },
+    () => true,
+    {
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    }
+  )
+  if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+  const entry = admitted.entry as EditorEntry<DocumentEditorEntry>
+  const reader = entry.value.reader
+  const save = vi.fn()
+  let removeGuard: (() => void) | undefined
+  try {
+    await act(async () => {
+      reader.start()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    render(
+      <EditorWorkspacePage
+        entry={entry}
+        name="note.md"
+        isCurrent={() => true}
+        subscribe={owner.subscribe}
+        snapshot={owner.getSnapshot}
+        hasCloseDecisionHold={owner.hasCloseDecisionHold}
+        eligibilityRevision={() => 0}
+        save={save}
+        retry={() => reader.startReload()}
+        resolveConflict={vi.fn()}
+      />
+    )
+    const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    expect(editor.value).toBe('accepted draft')
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
+    const restriction = reader.sourceRestrictionState()!
+    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
+    expect(editor.value).toBe('accepted draft')
+    expect(editor.readOnly).toBe(true)
+    expect(editor.disabled).toBe(false)
+    editor.setSelectionRange(0, editor.value.length)
+    expect(editor.selectionEnd).toBe(editor.value.length)
+    expect(
+      screen.getAllByRole('status').some(status => status.textContent?.includes(message))
+    ).toBe(true)
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(
+      reader.attachInput(
+        () => true,
+        () => 0
+      )
+    ).toBeNull()
+    await act(async () => {
+      reader.start()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(reader.sourceRestrictionState()).toBeNull())
+    expect(editor.value).toBe('accepted draft')
+    expect(editor.readOnly).toBe(false)
+    fireEvent.change(editor, { target: { value: 'accepted draft plus typing' } })
+    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft plus typing' })
+  } finally {
+    removeGuard?.()
+    cleanup()
+    owner.destroy()
+  }
+})
+
+it('R7 readiness: source clearing does not bypass a write restriction', async () => {
+  const next = { kind: 'failure', reason: 'invalid_utf8' }
+  const reason = 'invalid_utf8'
+  const message = 'not valid UTF-8'
+  const owner = new EditorDocumentOwner()
+  owner.publish(
+    {
+      authenticated: true,
+      me: { id: 'member' },
+      sessionGeneration: 1,
+      sandboxUiSessionEpoch: 1,
+      editorService: {
+        environmentKey: 'dev',
+        restRouteBase: 'https://service.example.test',
+        configuredRpcOrigin: null,
+      },
+    } as never,
+    owner.capture()
+  )
+  const workspace = owner.getWorkspace()!
+  const baseline = {
+    kind: 'content' as const,
+    text: 'base\nline',
+    version: 1,
+    bytes: new TextEncoder().encode('base\nline'),
+    codec: { bom: false, newline: 'lf' as const },
+    resource: { drive: 'main', resourceId: 'resource', name: 'note.md' } as never,
+  }
+  const read = vi
+    .fn<(...args: never[]) => Promise<EditorReadResult>>()
+    .mockResolvedValueOnce(baseline)
+    .mockResolvedValueOnce(next as EditorReadResult)
+    .mockResolvedValueOnce({ ...baseline, version: 2 })
+  const admitted = owner.admitReadEntry(
+    workspace.workspace.identity.workspaceIncarnation,
+    workspace.registry.begin()!,
+    { drive: 'main', resourceId: 'resource' },
+    () => true,
+    {
+      read,
+      isCurrent: () => true,
+      canRead: () => true,
+      canExpose: () => true,
+      accepts: () => true,
+      onSessionExpired: () => {},
+    }
+  )
+  if (admitted.kind !== 'admitted') throw new Error('expected editor admission')
+  const entry = admitted.entry as EditorEntry<DocumentEditorEntry>
+  const reader = entry.value.reader
+  const save = vi.fn()
+  let removeGuard: (() => void) | undefined
+  try {
+    await act(async () => {
+      reader.start()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    render(
+      <EditorWorkspacePage
+        entry={entry}
+        name="note.md"
+        isCurrent={() => true}
+        subscribe={owner.subscribe}
+        snapshot={owner.getSnapshot}
+        hasCloseDecisionHold={owner.hasCloseDecisionHold}
+        eligibilityRevision={() => 0}
+        save={save}
+        retry={() => reader.startReload()}
+        resolveConflict={vi.fn()}
+      />
+    )
+    const editor = screen.getByRole('textbox', { name: 'Edit note.md' }) as HTMLTextAreaElement
+    fireEvent.change(editor, { target: { value: 'accepted draft' } })
+    expect(editor.value).toBe('accepted draft')
+    fireEvent.click(screen.getByRole('button', { name: 'Reload' }))
+    await waitFor(() => expect(reader.sourceRestrictionState()).not.toBeNull())
+    const restriction = reader.sourceRestrictionState()!
+    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
+    expect(editor.value).toBe('accepted draft')
+    expect(editor.readOnly).toBe(true)
+    expect(editor.disabled).toBe(false)
+    editor.setSelectionRange(0, editor.value.length)
+    expect(editor.selectionEnd).toBe(editor.value.length)
+    expect(
+      screen.getAllByRole('status').some(status => status.textContent?.includes(message))
+    ).toBe(true)
+    expect((screen.getByRole('button', { name: 'Save' }) as HTMLButtonElement).disabled).toBe(true)
+    expect(
+      reader.attachInput(
+        () => true,
+        () => 0
+      )
+    ).toBeNull()
+    await act(async () => {
+      expect(reader.restrictWrite()).toBe(true)
+      reader.start()
+      await Promise.resolve()
+      await Promise.resolve()
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(reader.sourceRestrictionState()).toBeNull())
+    expect(editor.value).toBe('accepted draft')
+    expect(editor.disabled).toBe(true)
+    fireEvent.change(editor, { target: { value: 'accepted draft plus typing' } })
+    expect(reader.view()).toMatchObject({ kind: 'visible', text: 'accepted draft' })
+  } finally {
+    removeGuard?.()
+    cleanup()
+    owner.destroy()
+  }
+})
