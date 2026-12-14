@@ -354,6 +354,15 @@ describe('readWorkspaceFileForUpload redaction outside the generated documents f
     })
   })
 
+  it('takes the format from the file a link names, not from the link', async () => {
+    write('real.png', Buffer.concat([PNG_SIGNATURE, Buffer.from(`KEY=${SECRET.value}\n`)]))
+    fs.symlinkSync('real.png', join(root, 'x.txt'))
+    expect(await readWorkspaceFileForUpload('x.txt', roots(), [SECRET])).toEqual({
+      ok: false,
+      error: BINARY_WITH_SECRET,
+    })
+  })
+
   it('sends a png without a secret byte for byte', async () => {
     const png = Buffer.concat([PNG_SIGNATURE, Buffer.from('pixels')])
     write('chart.png', png)
