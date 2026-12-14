@@ -437,6 +437,23 @@ describe('adapterPlansEqual', () => {
     expect(adapterPlansEqual(plan(...after), plan(...before))).toBe(false)
   })
 
+  it('is not equal after a key change alone', () => {
+    // Without a Host reference the connect arguments do not name the channel.
+    const unbound = (name: string) =>
+      entry(
+        name,
+        { hostRef: '', slackSettings: { workspaceId: 'T1' } },
+        { slackBotToken: 'fixture-sl' }
+      )
+    const before = plan(unbound('sl-a'))
+    const after = plan(unbound('sl-renamed'))
+    expect(after.adapters.map(planned => planned.connect)).toEqual(
+      before.adapters.map(planned => planned.connect)
+    )
+    expect(adapterPlansEqual(before, plan(unbound('sl-a')))).toBe(true)
+    expect(adapterPlansEqual(before, after)).toBe(false)
+  })
+
   it('is not equal when the provider targets of an adapter change places', () => {
     const before = plan(sl, slack('sl-b', 'fixture-sl'), slack('sl-c', 'fixture-sl'))
     const after = structuredClone(before)
