@@ -106,6 +106,20 @@ export interface AuthorizedCredential {
   credentialRevision: string
 }
 
+/**
+ * Transport a client must use to reach the server. A managed stdio server runs behind the
+ * stdio-bridge sidecar, which serves Streamable HTTP on the transport port and rejects GET,
+ * so clients are told `streamableHttp`. `managed: false` and non-stdio transports pass through.
+ */
+export function toClientFacingMcpTransport(
+  transport: McpServerTransport,
+  managed: boolean | undefined
+): McpServerTransport {
+  return transport.type === 'stdio' && managed !== false
+    ? { ...transport, type: 'streamableHttp' }
+    : { ...transport }
+}
+
 /** Project only the transport keys that are part of the mcp-host wire contract. */
 export function toPublicMcpTransport(transport: McpServerTransport): McpServerTransport {
   return {

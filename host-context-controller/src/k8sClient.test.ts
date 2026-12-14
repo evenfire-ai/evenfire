@@ -730,6 +730,78 @@ describe('MCP authorization store Kubernetes 404 normalization', () => {
     expect(server!.bearerInBody).toBe(true)
     expect(server!.remote).toBe(true)
   })
+
+  it('projects a managed stdio McpServer as streamableHttp from the live object', async () => {
+    const stdioServer = (name: string, spec: Record<string, unknown>) => ({
+      metadata: {
+        name,
+        namespace: 'mcp-server',
+        uid: `${name}-uid`,
+        resourceVersion: '22',
+      },
+      spec: { enabled: true, ...spec },
+    })
+    const objects: Record<string, unknown> = {
+      'mcpservers/stdio-omitted': stdioServer('stdio-omitted', { transport: { type: 'stdio' } }),
+      'mcpservers/stdio-managed': stdioServer('stdio-managed', {
+        transport: { type: 'stdio', port: 3000 },
+        managed: true,
+      }),
+      'mcpservers/stdio-unmanaged': stdioServer('stdio-unmanaged', {
+        transport: { type: 'stdio' },
+        managed: false,
+      }),
+    }
+    mocks.getNamespacedCustomObject.mockImplementation(
+      async ({ plural, name }: { plural: string; name: string }) => objects[`${plural}/${name}`]
+    )
+
+    const store = createMcpAuthorizationStore(provider)
+    const authorityServer = (name: string, transport: McpServerCRD['spec']['transport']) => ({
+      name,
+      namespace: 'mcp-server',
+      metadata: { uid: `${name}-uid`, resourceVersion: '22' },
+      transport,
+      remote: false,
+      bearerInBody: false,
+      enabled: true,
+      status: { deployed: false, ready: false },
+    })
+
+    // Whole-object equality also pins that `managed` is not copied onto the authority object.
+    await expect(store.readMcpServer('stdio-omitted')).resolves.toEqual(
+      authorityServer('stdio-omitted', { type: 'streamableHttp' })
+    )
+    await expect(store.readMcpServer('stdio-managed')).resolves.toEqual(
+      authorityServer('stdio-managed', { type: 'streamableHttp', port: 3000 })
+    )
+    await expect(store.readMcpServer('stdio-unmanaged')).resolves.toEqual(
+      authorityServer('stdio-unmanaged', { type: 'stdio' })
+    )
+  })
+})
+
+describe('McpServerWatcher v1 inventory projection', () => {
+  it('v1 inventory reports a managed stdio McpServer as streamableHttp', () => {
+    const watcher = new McpServerWatcher()
+    ;(watcher as any).servers.set('stdio-managed', {
+      name: 'stdio-managed',
+      namespace: 'mcp-server',
+      spec: { transport: { type: 'stdio' }, enabled: true },
+    })
+    ;(watcher as any).servers.set('stdio-unmanaged', {
+      name: 'stdio-unmanaged',
+      namespace: 'mcp-server',
+      spec: { transport: { type: 'stdio' }, enabled: true, managed: false },
+    })
+
+    expect(watcher.getAllServerInfos().map(({ name, transport }) => ({ name, transport }))).toEqual(
+      [
+        { name: 'stdio-managed', transport: { type: 'streamableHttp' } },
+        { name: 'stdio-unmanaged', transport: { type: 'stdio' } },
+      ]
+    )
+  })
 })
 
 describe('McpServerWatcher startup', () => {

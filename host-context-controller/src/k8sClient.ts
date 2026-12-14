@@ -53,6 +53,7 @@ import type {
   AuthoritySecretMetadata,
   McpAuthorizationStore,
 } from './mcpAuthorization'
+import { toClientFacingMcpTransport } from './mcpAuthorization'
 import {
   confirmAuthoritativeMcpServerAbsence,
   isMcpServerStatusOnlyUpdate,
@@ -3160,17 +3161,10 @@ export class McpServerWatcher implements McpServerProvider {
    * Convert a CRD into curated McpServerInfo (strips deployment internals, adds status).
    */
   private toServerInfo(server: McpServerCRD): McpServerInfo {
-    // Managed stdio servers are deployed with the stdio-bridge sidecar, which
-    // exposes StreamableHTTP on the transport port. Report streamableHttp to
-    // mcp-host so it uses the correct client transport to connect.
-    const transport = { ...server.spec.transport }
-    if (transport.type === 'stdio' && server.spec.managed !== false) {
-      transport.type = 'streamableHttp'
-    }
     return {
       name: server.name,
       description: server.spec.description,
-      transport,
+      transport: toClientFacingMcpTransport(server.spec.transport, server.spec.managed),
       auth: server.spec.auth,
       // Discovery metadata only: the OAuth block is projected verbatim, but
       // mcp-host does NOT read it — per-connection partition dispatch is driven
@@ -5957,7 +5951,7 @@ export function createMcpAuthorizationStore(provider: McpServerProvider): McpAut
           namespace: object.metadata.namespace ?? config.namespace,
           metadata: authorizationMetadata(object.metadata),
           description: object.spec.description,
-          transport: { ...object.spec.transport },
+          transport: toClientFacingMcpTransport(object.spec.transport, object.spec.managed),
           auth: object.spec.auth ? { ...object.spec.auth } : undefined,
           // grantScope drives the inventory authKind derivation (mini-spec 10 §3.1).
           oauth: object.spec.oauth ? { ...object.spec.oauth } : undefined,
