@@ -25,6 +25,14 @@ import { Attachment, ChatMessage, Conversation, PendingApproval, ToolDefinition 
 export interface LoopConfig {
   /** Preserve source identities only for chains whose request contract needs them. */
   imageSourceIdentity?: boolean
+  /** Provider type of the session, for diagnostics only. */
+  providerName?: string
+  /**
+   * Provider that served the latest model call when failover may have moved
+   * the session off its primary; undefined falls back to `providerName`.
+   * For diagnostics only.
+   */
+  servedProviderName?: () => string | undefined
   // Core dependencies
   reasoning: ReasoningPort
   toolRegistry: ToolRegistry

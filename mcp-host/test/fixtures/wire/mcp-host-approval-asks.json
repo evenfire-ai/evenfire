@@ -1,6 +1,6 @@
 {
   "_source": {
-    "commit": "d360bd68578f45e070537f3277982ee2ddd8e115",
+    "commit": "f8c61a4d56e9f62dd2eb2029b377e0646d51aa0e",
     "producer": "mcp-host/src/core/approval/__tests__/approvalProducerFixtures.test.ts",
     "notes": [
       "asks[tool][key] is true when every call of the tool shows a card in that context. Grants are empty.",
@@ -445,6 +445,26 @@
       "manual|true|*|false|*|*|*": true,
       "manual|true|*|true|*|*|*": false
     },
+    "clerum__gfs_create_file_from_workspace": {
+      "allow_all|absent|*|false|*|*|*": false,
+      "allow_all|absent|*|true|*|*|*": false,
+      "allow_all|false|*|false|*|*|*": false,
+      "allow_all|false|*|true|*|*|*": false,
+      "allow_all|true|*|false|*|*|*": false,
+      "allow_all|true|*|true|*|*|*": false,
+      "auto|absent|*|false|*|*|*": false,
+      "auto|absent|*|true|*|*|*": false,
+      "auto|false|*|false|*|*|*": false,
+      "auto|false|*|true|*|*|*": false,
+      "auto|true|*|false|*|*|*": true,
+      "auto|true|*|true|*|*|*": false,
+      "manual|absent|*|false|*|*|*": false,
+      "manual|absent|*|true|*|*|*": false,
+      "manual|false|*|false|*|*|*": false,
+      "manual|false|*|true|*|*|*": false,
+      "manual|true|*|false|*|*|*": true,
+      "manual|true|*|true|*|*|*": false
+    },
     "clerum__gfs_create_folder": {
       "allow_all|absent|*|false|*|*|*": false,
       "allow_all|absent|*|true|*|*|*": false,
@@ -606,6 +626,26 @@
       "manual|true|*|true|*|*|*": false
     },
     "clerum__gfs_write": {
+      "allow_all|absent|*|false|*|*|*": false,
+      "allow_all|absent|*|true|*|*|*": false,
+      "allow_all|false|*|false|*|*|*": false,
+      "allow_all|false|*|true|*|*|*": false,
+      "allow_all|true|*|false|*|*|*": false,
+      "allow_all|true|*|true|*|*|*": false,
+      "auto|absent|*|false|*|*|*": false,
+      "auto|absent|*|true|*|*|*": false,
+      "auto|false|*|false|*|*|*": false,
+      "auto|false|*|true|*|*|*": false,
+      "auto|true|*|false|*|*|*": true,
+      "auto|true|*|true|*|*|*": false,
+      "manual|absent|*|false|*|*|*": false,
+      "manual|absent|*|true|*|*|*": false,
+      "manual|false|*|false|*|*|*": false,
+      "manual|false|*|true|*|*|*": false,
+      "manual|true|*|false|*|*|*": true,
+      "manual|true|*|true|*|*|*": false
+    },
+    "clerum__gfs_write_from_workspace": {
       "allow_all|absent|*|false|*|*|*": false,
       "allow_all|absent|*|true|*|*|*": false,
       "allow_all|false|*|false|*|*|*": false,
@@ -1647,6 +1687,8 @@
     }
   },
   "follows": {
+    "clerum__gfs_create_file_from_workspace": ["clerum__gfs_create_file", "file_read"],
+    "clerum__gfs_write_from_workspace": ["clerum__gfs_write", "file_read"],
     "git_read": ["file_read", "shell_exec"]
   }
 }
