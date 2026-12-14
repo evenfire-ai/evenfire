@@ -949,6 +949,40 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
       tab.unmount()
     })
 
+    describe('the focus stays in the card when the pressed button goes', () => {
+      it('after Edit, the checked highest mode has the focus', async () => {
+        const { tab } = await showTab(SKETCH_BLOCK)
+        const edit = within(card()).getByRole('button', { name: 'Edit' })
+        act(() => edit.focus())
+        expect(edit).toHaveFocus()
+
+        fireEvent.click(edit)
+        expect(within(card()).queryByRole('button', { name: 'Edit' })).toBeNull()
+        expect(radio('Auto')).toBeChecked()
+        expect(radio('Auto')).toHaveFocus()
+        tab.unmount()
+      })
+
+      it("after Unblock, that row's text area has the focus and reads the row's new state", async () => {
+        const { tab } = await showTab({
+          modeCeiling: 'auto',
+          defaultPolicy: 'designated_approvers',
+          channels: { slack: { enabled: false, approvers: ['U0123ABCD'] } },
+        })
+        openEdit()
+        const unblock = within(channelRow('slack')).getByRole('button', { name: UNBLOCK_LABEL })
+        act(() => unblock.focus())
+        expect(unblock).toHaveFocus()
+
+        fireEvent.click(unblock)
+        expect(within(card()).queryByRole('button', { name: UNBLOCK_LABEL })).toBeNull()
+        const area = listedArea('slack')
+        expect(area).toHaveFocus()
+        expect(area).toHaveAccessibleDescription(expect.stringContaining(UNBLOCKED_TEXT))
+        tab.unmount()
+      })
+    })
+
     it.each([
       ['telegram', '123456789\nabc'],
       ['slack', 'U012AB3CD\nu012ab3cd'],

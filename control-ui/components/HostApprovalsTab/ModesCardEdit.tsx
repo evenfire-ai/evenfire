@@ -1,6 +1,6 @@
 'use client'
 
-import React, { type ReactNode, useId } from 'react'
+import React, { type ReactNode, useEffect, useId, useRef } from 'react'
 import {
   DataTable,
   TableCell,
@@ -99,17 +99,26 @@ function ModeDetails({ description, neverAsk }: { description: string; neverAsk:
   )
 }
 
-/** The four highest-mode radios. The first three store `modeCeiling`; the fourth removes it. */
+/**
+ * The four highest-mode radios. The first three store `modeCeiling`; the
+ * fourth removes it. The edit view opens only from Edit, which it replaces,
+ * so when it mounts the checked radio takes the focus: it would otherwise
+ * fall to the page body.
+ */
 function HighestModeGroup({ card, saving }: { card: ModesCard; saving: boolean }) {
   const name = useId()
+  const groupRef = useRef<HTMLFieldSetElement | null>(null)
   const { base, draft } = card.state
   const descriptions: Record<'manual' | 'auto' | 'allow_all', string> = {
     manual: manualDescriptionOf(base.block, !base.blockExists),
     auto: AUTO_DESCRIPTION,
     allow_all: ALLOW_ALL_DESCRIPTION,
   }
+  useEffect(() => {
+    groupRef.current?.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.focus()
+  }, [])
   return (
-    <fieldset className="cu-host-approvals-tab__card-group">
+    <fieldset className="cu-host-approvals-tab__card-group" ref={groupRef}>
       <legend className="cu-host-approvals-tab__card-legend">{HIGHEST_MODE_LABEL}</legend>
       {HIGHEST_MODE_CHOICES.map(({ value, label }) => (
         <Choice
@@ -184,7 +193,9 @@ function distinctMessages(messages: ReadonlyArray<{ message: string }>): string[
  * A channel's "Listed people": its text area, the hint under it, and the
  * errors and hints of a list the admin changed. A channel whose stored
  * `enabled` is false says so, with "Unblock"; after it, "Unblocked. Save to
- * apply." The people stay listed either way.
+ * apply." The people stay listed either way. That state also describes the
+ * text area, which takes the focus from Unblock as the button goes, so the
+ * focus stays in the row and the new state is read there.
  */
 function ListedPeopleCell({
   card,
@@ -199,32 +210,38 @@ function ListedPeopleCell({
   saving: boolean
   storedEnabled: boolean
 }) {
+  const stateId = useId()
   const hintId = useId()
   const messagesId = useId()
+  const cellRef = useRef<HTMLDivElement | null>(null)
   const { draft } = card.state
   const { errors, hints } = card.listed[channel]
   const errorTexts = distinctMessages(errors)
   const hintTexts = distinctMessages(hints)
   const shown = errorTexts.length + hintTexts.length > 0
+  const describedBy = [storedEnabled ? null : stateId, hintId, shown ? messagesId : null]
+    .filter(id => id !== null)
+    .join(' ')
+  function unblock(): void {
+    card.unblock(channel)
+    cellRef.current?.querySelector('textarea')?.focus()
+  }
   return (
-    <div className="cu-host-approvals-tab__card-listed">
+    <div className="cu-host-approvals-tab__card-listed" ref={cellRef}>
       {storedEnabled ? null : draft.channels[channel].enabled ? (
-        <p className="cu-host-approvals-tab__card-blocked">{UNBLOCKED_TEXT}</p>
+        <p className="cu-host-approvals-tab__card-blocked" id={stateId}>
+          {UNBLOCKED_TEXT}
+        </p>
       ) : (
         <div className="cu-host-approvals-tab__card-blocked">
-          <p>{BLOCKED_ROW_TEXT}</p>
-          <Button
-            disabled={saving}
-            size="sm"
-            variant="secondary"
-            onClick={() => card.unblock(channel)}
-          >
+          <p id={stateId}>{BLOCKED_ROW_TEXT}</p>
+          <Button disabled={saving} size="sm" variant="secondary" onClick={unblock}>
             {UNBLOCK_LABEL}
           </Button>
         </div>
       )}
       <TextAreaInput
-        aria-describedby={shown ? `${hintId} ${messagesId}` : hintId}
+        aria-describedby={describedBy}
         aria-invalid={errorTexts.length > 0 ? true : undefined}
         aria-labelledby={labelledBy}
         disabled={saving}
