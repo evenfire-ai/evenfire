@@ -5798,17 +5798,22 @@ export class AppService {
       // 300s RPC token lapsed; clear the cache, re-mint (same `options`/team so a
       // cross-team decision still acquires the right team's token) and retry once.
       // Retry-safety (verified): `shouldRefreshRpcToken` fires ONLY on 401 or
-      // 403-"missing scope". Every 401/403 reachable on this route is emitted
-      // BEFORE the approval mutation runs — by rpc-proxy ahead of its forward
+      // 403-"missing scope". With one exception, every 401/403 reachable on this
+      // route is emitted BEFORE the approval mutation runs — by rpc-proxy ahead
+      // of its first forward
       // (`requireRpcAuth` and `requireHostRpcPreflightScope` in
       // rpc-proxy/src/middleware/auth.ts, then the Host resolution in the approve
       // and deny handlers of rpc-proxy/src/routes/rpc.ts) AND by mcp-host's
       // pre-dispatch checks (`runtimeEdgeGuard` in
       // mcp-host/src/server/edgeRuntimeAuth.ts + the guards in
       // `handleApprovalRoute` of mcp-host/src/server/routes.ts, all before it
-      // calls `approvalHandler`). The only POST-mutation responses are 200 or
-      // 500, neither of which triggers a refresh-retry — so a retried error is
-      // always a pre-mutation rejection and the approval is never double-applied.
+      // calls `approvalHandler`). After the mutation the Host answers 200 or
+      // 500, and rpc-proxy can answer 502, 503 or 504 when that reply is lost:
+      // none of them triggers a refresh-retry. The exception is the authority
+      // re-check of rpc-proxy/src/services/wakeAndHold.ts, which runs after the
+      // connection to the Host failed. If the Host had already applied the
+      // decision, it answers the retry `approval_not_pending`, so the approval is
+      // never double-applied.
       if (AppService.shouldRefreshRpcToken(error)) {
         this.rpcTokenManager.clear()
         const retried = await this.issueRpcTokenForHostRefs(
