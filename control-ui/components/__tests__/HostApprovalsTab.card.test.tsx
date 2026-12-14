@@ -1942,6 +1942,38 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         expect(noticeSentences()).toEqual([])
         tab.unmount()
       })
+
+      it("security m-4: the manifest warning comes from the save's own read when the answer shows no Apply ownership", async () => {
+        // The apiserver moves a field's ownership to the manager whose Update
+        // changed it, so control-api's replace can take `f:approval` from the
+        // Apply entry. The answer here is the recorded Control UI-edited Host
+        // (its managedFields hold Update entries only), at Auto, as the
+        // switch's m-4 test answers it.
+        const { fake, tab } = await showTab(undefined, { foo: fooFrom('host-server-side-applied') })
+        openEdit()
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Allow all'])
+        fireEvent.click(radio('Auto'))
+        const put = fake.hold({ method: 'PUT', path: FOO })
+        await clickSave()
+        await act(async () => {
+          await put.arrived
+        })
+        const edited = fooFrom('host-control-ui-edited')
+        await act(async () => {
+          put.respondWith(200, {
+            ...edited,
+            spec: {
+              ...edited.spec,
+              approval: { ...(edited.spec.approval as Block), modeCeiling: 'auto' },
+            },
+          })
+        })
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        await settle()
+
+        expect(noticeSentences()).toEqual([LEFT_ALLOW_ALL_SENTENCE, manifestBannerText(null)])
+        tab.unmount()
+      })
     })
 
     describe('each stop shows its message with focus on the banner, draft kept', () => {

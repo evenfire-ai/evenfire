@@ -725,6 +725,11 @@ export type SettingsSaveInput = {
  *   are the approval codes of the answer's `warnings`
  *   (`approvalWarningCodesOf`), in answer order; always `[]` after a read,
  *   which carries none, so a save whose answer was lost shows none.
+ *   `manifestBefore` is set, with `via: 'response'` only, when the read the
+ *   answered PUT was built on showed a manifest managing `spec.approval`: the
+ *   apiserver moves a field's ownership to the manager whose Update changed
+ *   it, so the answer can show no Apply ownership after the card's write
+ *   (as the switch's `manifestBefore`).
  * - `conflict`: a setting the card owns changed since the base (step 4).
  * - `created_elsewhere`: the block appeared or disappeared since the base
  *   (step 3, `APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
@@ -758,6 +763,7 @@ export type SettingsSaveOutcome =
       stored: HostResource
       via: 'response' | 'reread'
       warnings: ApprovalWarningCode[]
+      manifestBefore?: ManifestSignal
     }
   | { kind: 'conflict' }
   | { kind: 'created_elsewhere' }
@@ -936,11 +942,15 @@ async function putSettings(
     }
   }
   // Step 10, with the answer's approval warnings: `stored` is without them.
+  // The read the PUT was built on gives the manifest signal the answer may no
+  // longer show, as for the switch.
+  const manifestBefore = manifestSignal(fresh)
   return {
     kind: 'saved',
     stored: after.stored,
     via: 'response',
     warnings: approvalWarningCodesOf(after.answer),
+    ...(manifestBefore.managed ? { manifestBefore } : {}),
   }
 }
 

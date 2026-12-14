@@ -196,7 +196,10 @@ function switchMarkOf(host: string): SwitchMark {
  * approval warning of its answer, then, each under its condition, the two
  * lowering sentences, from the captured base to the stored block. A notice
  * with any sentence adds, on a manifest-managed agent, the manifest warning
- * the switch's result shows (section 6.7).
+ * the switch's result shows (section 6.7), taken the way the switch takes it
+ * (`switchManifestWarning`): the answer's own signal first, since it can show
+ * values, else the one the save's read showed before its write
+ * (`manifestBefore`), which the write may have removed.
  */
 function savedNoticeOf(
   run: ModesCardSaveRun,
@@ -212,7 +215,8 @@ function savedNoticeOf(
     ...(lowerings.leftAllowAll ? [LEFT_ALLOW_ALL_SENTENCE] : []),
   ]
   if (sentences.length === 0) return sentences
-  const manifest = manifestSignal(outcome.stored)
+  const answered = manifestSignal(outcome.stored)
+  const manifest = answered.managed ? answered : (outcome.manifestBefore ?? answered)
   return manifest.managed ? [...sentences, manifestWarningText(manifest.values)] : sentences
 }
 
