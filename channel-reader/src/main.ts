@@ -249,6 +249,16 @@ const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be del
 const CRON_RESULT_RETRY_MS = 60 * 1000
 /** How long mcp-host keeps a scheduled result that nobody acknowledged. */
 const CRON_RESULT_ATTEMPT_TTL_MS = 30 * 60 * 1000
+/** The last delivery attempt of a scheduled result. */
+interface CronResultAttempt {
+  at: number
+  /**
+   * The delivery returned without throwing: what it posts is in the
+   * conversation (an email result posts nothing). Only the acknowledge is
+   * missing.
+   */
+  posted: boolean
+}
 const RESULT_POLL_FALLBACK_INTERVAL_MS = 2 * 1000
 const RESULT_POLL_FALLBACK_TIMEOUT_MS = 30 * 60 * 1000
 /**
@@ -1087,12 +1097,14 @@ export class ChannelReader {
    */
   private authorizationUnavailableNoticesSent: Map<string, { seenAt: number }> = new Map()
   /**
-   * Time of the last delivery attempt of each scheduled result, by result id. A
-   * result missing from one poll answer keeps its entry: only an acknowledge
-   * deletes it, and cleanupStaleApprovals after CRON_RESULT_ATTEMPT_TTL_MS. A
-   * failed poll returns before any entry is read.
+   * The last delivery attempt of each scheduled result, by result id: its time,
+   * and whether the delivery returned, so that a result whose acknowledge failed
+   * is acknowledged again and not posted again. A result missing from one poll
+   * answer keeps its entry: only an acknowledge deletes it, and
+   * cleanupStaleApprovals after CRON_RESULT_ATTEMPT_TTL_MS. A failed poll
+   * returns before any entry is read.
    */
-  private cronResultAttempts: Map<string, number> = new Map()
+  private cronResultAttempts: Map<string, CronResultAttempt> = new Map()
   /** Adapter route key by provider + CommunicationChannel ref. */
   private adapterKeysByCommunicationChannel: Map<string, string> = new Map()
   /** Provider + CommunicationChannel pairs whose missing adapter is already logged for this adapter set. */
@@ -4466,7 +4478,9 @@ export class ChannelReader {
    * results. A result whose origin names its CommunicationChannel goes out only
    * through that channel's adapter; any other result through the adapter of its
    * runtime channel or the medium's default. One that fails is logged and tried
-   * again by a later poll; the results behind it are delivered in this one.
+   * again by a later poll; the results behind it are delivered in this one. A
+   * result whose delivery returned and whose acknowledge failed is acknowledged
+   * again a minute later, and not posted again.
    */
   private async pollCronResults(): Promise<void> {
     let results: CronResult[]
@@ -4491,7 +4505,7 @@ export class ChannelReader {
       try {
         await this.rpcClient.acknowledgeCronResult(result.id, result.origin)
       } catch (err) {
-        // The conversation has the result, and mcp-host offers it again.
+        // The delivery returned: a later poll acknowledges it again and posts nothing.
         logCaughtError('error', 'cron_poll_failed', err, { cronResultId: result.id })
         continue
       }
@@ -4502,13 +4516,21 @@ export class ChannelReader {
 
   /**
    * Deliver one scheduled result. Returns whether to acknowledge it: false when
-   * this poll makes no attempt. Throws when nothing was posted; the result is
-   * then tried again, CRON_RESULT_RETRY_MS later at the earliest.
+   * this poll makes no attempt, and true without posting when an earlier
+   * attempt's delivery returned and only its acknowledge failed. Throws when
+   * nothing was posted; the result is then tried again, CRON_RESULT_RETRY_MS
+   * later at the earliest.
    */
   private async deliverCronResult(result: CronResult): Promise<boolean> {
     const now = Date.now()
-    const lastAttemptAt = this.cronResultAttempts.get(result.id)
-    if (lastAttemptAt !== undefined && now - lastAttemptAt < CRON_RESULT_RETRY_MS) return false
+    const lastAttempt = this.cronResultAttempts.get(result.id)
+    if (lastAttempt !== undefined && now - lastAttempt.at < CRON_RESULT_RETRY_MS) return false
+    // An earlier attempt's delivery returned and its acknowledge failed:
+    // acknowledge again and post nothing. This needs no adapter.
+    if (lastAttempt?.posted) {
+      this.cronResultAttempts.set(result.id, { at: now, posted: true })
+      return true
+    }
 
     const adapter = this.adapterForCronOrigin(result.origin)
     if (!adapter) {
@@ -4518,7 +4540,7 @@ export class ChannelReader {
       return false
     }
 
-    this.cronResultAttempts.set(result.id, now)
+    this.cronResultAttempts.set(result.id, { at: now, posted: false })
     console.log(
       `[Main] Delivering cron result: ${result.cronJobName} → ${result.origin.channelType}:${result.origin.channelId}`
     )
@@ -4542,6 +4564,7 @@ export class ChannelReader {
         )
         break
     }
+    this.cronResultAttempts.set(result.id, { at: now, posted: true })
     return true
   }
 
@@ -4609,7 +4632,7 @@ export class ChannelReader {
 
   /**
    * Remove stale pending approvals, dedupe marks, notice records and the
-   * attempt times of scheduled results mcp-host no longer keeps.
+   * attempt records of scheduled results mcp-host no longer keeps.
    */
   private cleanupStaleApprovals(): void {
     const now = Date.now()
@@ -4634,8 +4657,8 @@ export class ChannelReader {
         this.authorizationUnavailableNoticesSent.delete(key)
       }
     }
-    for (const [id, attemptedAt] of this.cronResultAttempts) {
-      if (now - attemptedAt > CRON_RESULT_ATTEMPT_TTL_MS) {
+    for (const [id, attempt] of this.cronResultAttempts) {
+      if (now - attempt.at > CRON_RESULT_ATTEMPT_TTL_MS) {
         this.cronResultAttempts.delete(id)
       }
     }
