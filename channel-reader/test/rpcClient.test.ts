@@ -90,6 +90,39 @@ describe('RPCClient - sendMessage()', () => {
     expect(body.messageId).toBe('msg-1')
   })
 
+  it('logs an email it sends without its Message-ID', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => undefined)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      mockFetch.mockReturnValueOnce(
+        mockOkResponse({ success: true, status: 'completed', model: 'gpt-4' })
+      )
+
+      const client = new RPCClient('http://mcp-host:8080')
+      await client.sendMessage(
+        makeMessage({
+          channelType: 'email',
+          channelId: 'INBOX',
+          sender: 'sender-email-a@example.com',
+          messageId: 'fixture-message-77@example.com',
+        })
+      )
+
+      const lines = [log, warn, error].flatMap(spy =>
+        spy.mock.calls.map(call => call.map(String).join(' '))
+      )
+      // Liveness witness: sendMessage logged its send and called mcp-host once.
+      expect(lines).toContain('[RPC] Sending email message to mcp-host')
+      expect(mockFetch).toHaveBeenCalledOnce()
+      expect(lines.filter(line => line.includes('fixture-message-77@example.com'))).toEqual([])
+    } finally {
+      log.mockRestore()
+      warn.mockRestore()
+      error.mockRestore()
+    }
+  })
+
   it('forwards stable provider identity to mcp-host for channel workflow tools', async () => {
     mockFetch.mockReturnValueOnce(
       mockOkResponse({ success: true, status: 'completed', model: 'gpt-4' })

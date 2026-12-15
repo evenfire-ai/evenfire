@@ -555,7 +555,7 @@ export class RPCClient {
       ...(options?.traceContext ? { traceContext: options.traceContext } : {}),
     }
 
-    console.log(`[RPC] Sending message to mcp-host: ${message.messageId}`)
+    console.log(`[RPC] Sending ${message.channelType} message to mcp-host`)
 
     const query = options?.async ? '?async=true' : ''
     const startedAt = Date.now()
