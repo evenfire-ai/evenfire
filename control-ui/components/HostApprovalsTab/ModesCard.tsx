@@ -473,12 +473,18 @@ export function ModesCard({
       return
     }
     const notice = outcome.kind === 'saved' ? savedNoticeOf(run, outcome) : []
+    // Step 3: a block-creating write of this tab since Save made the block,
+    // so the admin saves again on it. Decided before the report, so the root
+    // toast of a stop no card shows says so too (Ruling 40).
+    const createdHere =
+      outcome.kind === 'created_elsewhere' && creationsRef.current > run.creationsAtSave
     // The tab hears every save that ends. A raise-guard stop that can no
     // longer ask again is shown by no card: the tab's root toast carries it.
     run.report(outcome, {
       firstSave: !run.input.base.blockExists,
       shown: shownHere && outcome.kind !== 'generation_moved',
       notice,
+      createdHere,
     })
     if (!shownHere) return
     switch (outcome.kind) {
@@ -497,13 +503,7 @@ export function ModesCard({
         setMessage({ outcome, retry: sameSession, createdHere: false })
         return
       case 'created_elsewhere':
-        // Step 3: a block-creating write of this tab since Save made the
-        // block, so the admin saves again on it.
-        setMessage({
-          outcome,
-          retry: false,
-          createdHere: creationsRef.current > run.creationsAtSave,
-        })
+        setMessage({ outcome, retry: false, createdHere })
         return
       case 'conflict':
       case 'reconfirm':

@@ -314,6 +314,14 @@ export type ModesCardSettleInfo = {
    * warning when the notice has any. [] for every other outcome.
    */
   notice: readonly string[]
+  /**
+   * A `created_elsewhere` stop whose block a write of this tab created while
+   * the save ran (`ownBlockCreations` above the count taken at Save, as of
+   * the save's end): its text is `BLOCK_CREATED_SAVE_AGAIN_TEXT`, also in the
+   * root toast (spec section 6.9 steps 3 and 10). False for every other
+   * outcome.
+   */
+  createdHere: boolean
 }
 
 /** One card save, as captured when Save was pressed (spec section 6.9 step 1). */

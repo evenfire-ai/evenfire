@@ -2623,10 +2623,25 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           ],
         ]
         for (const [outcome, notice, message, tone] of cases) {
-          const toast = cardContinuationToast(host, outcome, notice)
+          const toast = cardContinuationToast(host, outcome, { notice, createdHere: false })
           expect(toast.message, outcome.kind).toBe(message)
           expect(toast.options.tone, outcome.kind).toBe(tone)
         }
+        // Ruling 40: a block a write of this tab created while the save ran.
+        expect(
+          cardContinuationToast(
+            host,
+            { kind: 'created_elsewhere' },
+            { notice: [], createdHere: true }
+          )
+        ).toEqual({
+          message: `Modes and channels for agent foo were not saved. ${BLOCK_CREATED_SAVE_AGAIN_TEXT}`,
+          options: cardContinuationToast(
+            host,
+            { kind: 'created_elsewhere' },
+            { notice: [], createdHere: false }
+          ).options,
+        })
         expect(SWITCH_RAN_TOAST).toBe(
           '"Set to Manual now" was pressed while this save ran, so nothing was saved.'
         )
@@ -2811,7 +2826,12 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         })
         await waitFor(() => expect(onSettled).toHaveBeenCalledTimes(1))
         expect(onSettled.mock.calls[0][0].kind).toBe('saved')
-        expect(onSettled.mock.calls[0][1]).toEqual({ firstSave: false, shown: true, notice: [] })
+        expect(onSettled.mock.calls[0][1]).toEqual({
+          firstSave: false,
+          shown: true,
+          notice: [],
+          createdHere: false,
+        })
         expect(editButton(), 'the newer edit session stays open').toBeNull()
         expect(within(card()).getAllByRole('radio').length).toBeGreaterThan(0)
         view.unmount()
@@ -3885,6 +3905,68 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
             true,
             { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+          ])
+          tab.unmount()
+        })
+
+        /** Leaves the tab, delivers the card's held read, and returns the root toasts its end sends. */
+        async function rootToastsAfterLeaving(
+          tab: { leave(): void },
+          cardRead: FakeHold
+        ): Promise<string[]> {
+          const toasts: string[] = []
+          const unsubscribe = subscribeRootToast(message => {
+            toasts.push(message)
+          })
+          try {
+            tab.leave()
+            await act(async () => {
+              cardRead.deliverNow()
+            })
+            await waitFor(() => expect(toasts).not.toHaveLength(0))
+            await settle()
+          } finally {
+            unsubscribe()
+          }
+          return toasts
+        }
+
+        it("Ruling 40: a step-3 stop no card shows names this tab's own creation in the root toast", async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
+          await perToolSaveHere()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+          ])
+
+          const toasts = await rootToastsAfterLeaving(tab, cardRead)
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            "the per-tool PUT, then the card's"
+          ).toEqual([
+            [true, 200],
+            [false, 409],
+          ])
+          expect(toasts).toEqual([
+            `Modes and channels for agent foo were not saved. ${BLOCK_CREATED_SAVE_AGAIN_TEXT}`,
+          ])
+          tab.unmount()
+        })
+
+        it('Ruling 40 partner: a block another writer created still says "created elsewhere" in the root toast', async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
+          fake.writeExternal('foo', spec => {
+            spec.approval = { defaultPolicy: 'cli_only', tools: { http_request: true } }
+          })
+
+          const toasts = await rootToastsAfterLeaving(tab, cardRead)
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            "the card's PUT, refused: the version had moved"
+          ).toEqual([[false, 409]])
+          expect(toasts).toEqual([
+            `Modes and channels for agent foo were not saved. ${APPROVAL_CREATED_ELSEWHERE_MESSAGE}`,
           ])
           tab.unmount()
         })

@@ -1,4 +1,5 @@
 import {
+  BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   FIRST_SAVE_POLICY_OPTIONS,
   RECONFIRM_NOT_SENT_MESSAGE,
@@ -25,7 +26,7 @@ import {
   notStoredMessage,
   offSwitchCommandOf,
 } from '@lib/hostApprovalSave'
-import type { ContinuationToast, FailedOffSwitch } from './types'
+import type { ContinuationToast, FailedOffSwitch, ModesCardSettleInfo } from './types'
 
 /** Shown while the agent has no `spec.approval` of its own. */
 export const INHERITING_BANNER_TEXT =
@@ -626,7 +627,9 @@ export function continuationToast(host: string, outcome: ToolsSaveOutcome): Cont
 /**
  * Why a card save that stopped wrote nothing, in a root toast: the card's own
  * words, except where they point at the card on screen. A conflict says what
- * PR A's continuation says, since no Cancel shows the latest then.
+ * PR A's continuation says, since no Cancel shows the latest then. A block
+ * that a write of this tab created while the save ran is step 3's own case
+ * (`createdHere`, Ruling 40).
  */
 function cardStopReason(
   outcome: Extract<
@@ -634,13 +637,14 @@ function cardStopReason(
     {
       kind: 'conflict' | 'created_elsewhere' | 'unsupported' | 'refused' | 'error' | 'gave_up'
     }
-  >
+  >,
+  createdHere: boolean
 ): string {
   switch (outcome.kind) {
     case 'conflict':
       return TOOLS_CHANGED_MESSAGE
     case 'created_elsewhere':
-      return APPROVAL_CREATED_ELSEWHERE_MESSAGE
+      return createdHere ? BLOCK_CREATED_SAVE_AGAIN_TEXT : APPROVAL_CREATED_ELSEWHERE_MESSAGE
     case 'unsupported':
       return fieldsUnsupportedMessage(outcome.fields)
     case 'refused':
@@ -666,11 +670,15 @@ function cardStopReason(
  *   stopped (`switch_ran`) is `SWITCH_RAN_TOAST` (§6.3 B1): the shorter
  *   forms, after the third opening, as no draft and no result are on
  *   screen then (§11).
+ * - A stop at the inheritance check whose block a write of this tab created
+ *   while the save ran (`createdHere`) gives step 3's own text,
+ *   `BLOCK_CREATED_SAVE_AGAIN_TEXT`, after the refusal opening (§6.9 step
+ *   10; Ruling 40).
  */
 export function cardContinuationToast(
   host: string,
   outcome: SettingsSaveOutcome,
-  notice: readonly string[]
+  { notice, createdHere }: Pick<ModesCardSettleInfo, 'notice' | 'createdHere'>
 ): ContinuationToast {
   switch (outcome.kind) {
     case 'saved': {
@@ -697,7 +705,7 @@ export function cardContinuationToast(
     case 'error':
     case 'gave_up':
       return problem(
-        `Modes and channels for agent ${host} were not saved. ${cardStopReason(outcome)}`
+        `Modes and channels for agent ${host} were not saved. ${cardStopReason(outcome, createdHere)}`
       )
   }
 }

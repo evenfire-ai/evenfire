@@ -393,7 +393,7 @@ export function HostApprovalsTab({ host, onRetry }: HostApprovalsTabProps) {
         // agent. So does a save no card on screen shows (`info.shown`): its
         // card is gone, or its raise-guard stop can no longer ask again.
         if (!mountedRef.current || current.host !== savedHost || !info.shown) {
-          const toast = cardContinuationToast(savedHost, outcome, info.notice)
+          const toast = cardContinuationToast(savedHost, outcome, info)
           emitRootToast(toast.message, toast.options)
           return
         }
