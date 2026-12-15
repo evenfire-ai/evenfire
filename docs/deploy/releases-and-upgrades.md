@@ -1090,8 +1090,10 @@ Roll the images in this order:
    expired one; no account is linked to the wrong user, and the user starts
    again. A Slack code that the old image confirms on the migrated schema links
    only that conversation: after the upgrade, unless email linking links them,
-   the person's other conversations are not linked and they get no approval
-   requests in Slack. They fix both by linking again with a code.
+   the person's other conversations are not linked, and approval requests for
+   workflow runs asked for in a Slack conversation do not reach them in Slack.
+   An approval request that is not tied to a conversation can still be sent to
+   the confirmed conversation. They fix both by linking again with a code.
 
 2. channel-reader (`CONTEXT_MAPPER_CHANNEL_READER_IMAGE` on
    host-context-controller), and wait until every `channel-reader-<host>`
