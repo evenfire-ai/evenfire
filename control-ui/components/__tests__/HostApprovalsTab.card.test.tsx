@@ -3971,6 +3971,49 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
           tab.unmount()
         })
 
+        it("the stop's text follows this tab's own creation when that write's answer comes after the stop (Ruling 41)", async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
+          // This tab's per-tool first save: its PUT applies, and its answer waits.
+          const toolsPut = fake.hold({ method: 'PUT', path: FOO })
+          const driver = await approvalSettingsDriver()
+          await driver.edit()
+          await driver.editTool('http_request', 'required')
+          await driver.save()
+          await act(async () => {
+            await toolsPut.arrived
+          })
+          act(() => toolsPut.applyNow())
+          await waitFor(() => expect(writes(fake)[0]?.applied).toBe(true))
+
+          // The card's save ends first: the tab does not know of its own write yet.
+          await act(async () => {
+            cardRead.deliverNow()
+          })
+          await waitFor(() => expect(cardMessage()).not.toBeNull())
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.delivered, entry.response?.status]),
+            "the per-tool PUT (applied, its answer not delivered), then the card's"
+          ).toEqual([
+            [true, false, 200],
+            [false, true, 409],
+          ])
+          expect(cardMessage()?.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+
+          // The per-tool answer reaches the tab: the stop was this tab's own block.
+          await act(async () => {
+            toolsPut.deliverNow()
+          })
+          await settle()
+          expect(writes(fake)[0].delivered).toBe(true)
+          expect(cardMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          expect(manualDetails(), 'the base has the block').toEqual([
+            manualDescription(NO_SKIP_TEXT),
+          ])
+          expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft is kept').toEqual(['Auto'])
+          tab.unmount()
+        })
+
         it('two switch runs while the save runs, the first creating the block and the second finding Manual: once settled the card has the block, Manual and the later notice', async () => {
           const { fake, tab } = await showTab(undefined)
           const cardRead = await firstSaveHeld(fake, 'Manual', 'Nobody (Desktop only)')

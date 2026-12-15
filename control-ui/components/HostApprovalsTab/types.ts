@@ -317,9 +317,10 @@ export type ModesCardSettleInfo = {
   /**
    * A `created_elsewhere` stop whose block a write of this tab created while
    * the save ran (`ownBlockCreations` above the count taken at Save, as of
-   * the save's end): its text is `BLOCK_CREATED_SAVE_AGAIN_TEXT`, also in the
-   * root toast (spec section 6.9 steps 3 and 10). False for every other
-   * outcome.
+   * the save's end): the root toast then gives `BLOCK_CREATED_SAVE_AGAIN_TEXT`
+   * (spec section 6.9 steps 3 and 10; Ruling 40). The card's own banner reads
+   * the count again at each render (`ModesCardMessage.creationsAtSave`).
+   * False for every other outcome.
    */
   createdHere: boolean
 }
@@ -360,11 +361,14 @@ export type ModesCardMessage = {
   /** An `error` raised in the edit session still open: offer Retry, which is Save. */
   retry: boolean
   /**
-   * A `created_elsewhere` stop whose block a write of this tab created while
-   * the save ran: it shows `BLOCK_CREATED_SAVE_AGAIN_TEXT` (spec section 6.9
-   * step 3). False for every other outcome.
+   * `ownBlockCreations` when the save's Save was pressed. While the banner
+   * shows a `created_elsewhere` stop, a count above it means a write of this
+   * tab created the block, and the banner says to save again
+   * (`BLOCK_CREATED_SAVE_AGAIN_TEXT`, spec section 6.9 step 3). It is read at
+   * each render, so a creating write whose answer comes after the stop still
+   * changes the text (Ruling 41).
    */
-  createdHere: boolean
+  creationsAtSave: number
 }
 
 export type ModesCardDialogProps = {

@@ -233,7 +233,8 @@ function focusInOrLost(root: HTMLElement | null): boolean {
 
 /** The error banner's text for each outcome it shows (spec section 6.9 steps 3–14). */
 function messageBody(
-  { outcome, retry, createdHere }: ModesCardMessage,
+  { outcome, retry, creationsAtSave }: ModesCardMessage,
+  ownBlockCreations: number,
   retryDisabled: boolean,
   onRetry: () => void
 ): React.ReactElement {
@@ -241,8 +242,16 @@ function messageBody(
     case 'conflict':
       return <>{CARD_CONFLICT_MESSAGE}</>
     case 'created_elsewhere':
-      // Step 3: a block this tab created while the save ran is not from elsewhere.
-      return <>{createdHere ? BLOCK_CREATED_SAVE_AGAIN_TEXT : APPROVAL_CREATED_ELSEWHERE_MESSAGE}</>
+      // Step 3: a block this tab created while the save ran is not from
+      // elsewhere. Read now, so a creating write that reached the tab after
+      // the stop still counts (Ruling 41).
+      return (
+        <>
+          {ownBlockCreations > creationsAtSave
+            ? BLOCK_CREATED_SAVE_AGAIN_TEXT
+            : APPROVAL_CREATED_ELSEWHERE_MESSAGE}
+        </>
+      )
     case 'reconfirm':
       // Its edit session ended, so its draft is gone and no dialog can ask.
       return <>{RECONFIRM_NOT_SENT_MESSAGE}</>
@@ -327,8 +336,9 @@ function messageBody(
  *   step 10 under the title until the next Edit; and every other outcome in
  *   its error banner, which takes the focus, with the draft kept. A stop at
  *   the inheritance check after a block-creating write of this tab since Save
- *   (`ownBlockCreations` above the count taken at Save) says to save again
- *   (step 3); the hook applies that write's rule once the save has settled.
+ *   (`ownBlockCreations` above the count taken at Save, read at each render)
+ *   says to save again (step 3); the hook applies that write's rule once the
+ *   save has settled.
  *
  * **This tab's per-tool saves** (spec section 6.9, card state; D3g). Each one
  * that saved reaches the card as `ownToolsWrite`, in the render that seeds its
@@ -475,7 +485,8 @@ export function ModesCard({
     const notice = outcome.kind === 'saved' ? savedNoticeOf(run, outcome) : []
     // Step 3: a block-creating write of this tab since Save made the block,
     // so the admin saves again on it. Decided before the report, so the root
-    // toast of a stop no card shows says so too (Ruling 40).
+    // toast of a stop no card shows says so too (Ruling 40); the card's own
+    // banner reads the count again at each render (Ruling 41).
     const createdHere =
       outcome.kind === 'created_elsewhere' && creationsRef.current > run.creationsAtSave
     // The tab hears every save that ends. A raise-guard stop that can no
@@ -500,11 +511,9 @@ export function ModesCard({
       case 'error':
         // Nothing was written. Retry, offered while this edit session is the
         // open one, is Save: it saves the draft as it is when pressed.
-        setMessage({ outcome, retry: sameSession, createdHere: false })
+        setMessage({ outcome, retry: sameSession, creationsAtSave: run.creationsAtSave })
         return
       case 'created_elsewhere':
-        setMessage({ outcome, retry: false, createdHere })
-        return
       case 'conflict':
       case 'reconfirm':
       case 'switch_ran':
@@ -513,7 +522,7 @@ export function ModesCard({
       case 'refused':
       case 'maybe':
       case 'gave_up':
-        setMessage({ outcome, retry: false, createdHere: false })
+        setMessage({ outcome, retry: false, creationsAtSave: run.creationsAtSave })
         return
     }
     // Every kind returns above: a new kind fails to compile here.
@@ -626,7 +635,7 @@ export function ModesCard({
           role="alert"
           tabIndex={-1}
         >
-          {messageBody(message, saving || saveDisabled, handleSave)}
+          {messageBody(message, ownBlockCreations, saving || saveDisabled, handleSave)}
         </div>
       ) : null}
       {editing ? (
