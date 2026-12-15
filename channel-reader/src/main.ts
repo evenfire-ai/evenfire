@@ -2992,8 +2992,13 @@ export class ChannelReader {
           } else if (response.success && response.response) {
             console.log('[Main] mcp-host response:')
             console.log(`[Main]   Model: ${response.model}`)
+            // The answer's length only: its text is the person's content.
             console.log(
-              `[Main]   Response: ${response.response.substring(0, 200)}${response.response.length > 200 ? '...' : ''}`
+              JSON.stringify({
+                level: 'info',
+                msg: 'sync_answer_received',
+                responseLength: response.response.length,
+              })
             )
             if (response.usage) {
               console.log(`[Main]   Tokens: ${response.usage.totalTokens}`)

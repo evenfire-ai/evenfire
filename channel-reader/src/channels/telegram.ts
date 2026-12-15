@@ -33,7 +33,6 @@ import {
   handleTelegramVerificationCommand,
   isTelegramVerifyCommand,
   parseTelegramVerifyCommand,
-  redactTelegramVerificationText,
   sleep,
   telegramStartFailureMessage,
 } from './telegramVerification'
@@ -922,10 +921,18 @@ export class TelegramAdapter implements ChannelAdapter {
     const chatHandle = chatRecord.username || null
     const senderIsBot = (ctx.from as { is_bot?: boolean } | undefined)?.is_bot === true
     const hasSenderChat = Boolean(rawMsg.sender_chat)
-    const logText = redactTelegramVerificationText(text)
 
+    // Ids and sizes only: the message text and the sender's username are personal data.
     console.log(
-      `[Telegram] Message received - chat: ${chatId} (${chatType}), sender: ${senderId ?? 'missing'} (@${senderUsername}), text: "${logText.substring(0, 50)}...", attachments: ${attachments.length}`
+      JSON.stringify({
+        level: 'info',
+        msg: 'telegram_message_received',
+        chatId,
+        chatType,
+        senderId,
+        textLength: text.length,
+        attachmentCount: attachments.length,
+      })
     )
 
     if (text && isTelegramVerifyCommand(text)) {
