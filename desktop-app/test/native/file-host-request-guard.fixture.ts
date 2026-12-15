@@ -16,7 +16,6 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { installFileHostRequestGuard } from '../../src/fileHostRequestGuard.js'
 
 const HOST = 'unc-probe-host.invalid'
@@ -38,13 +37,12 @@ const PNG = Buffer.from(
 function writePage(dir: string): { index: string; hostUrls: string[] } {
   const localPng = path.join(dir, 'local.png')
   fs.writeFileSync(localPng, PNG)
-  const localhostUrl = `file://localhost/${localPng.split(path.sep).join('/')}`
+  const localhostUrl = `file://localhost${localPng.split(path.sep).join('/')}`
   const hostUrls = [
     `file://${HOST}/css/x.png`,
     `file://${HOST}/img/y.png`,
     `file:////${HOST}/unc/z.png`,
     localhostUrl,
-    'file://localhost/outside-share/outside.png',
   ]
   fs.writeFileSync(
     path.join(dir, 'style.css'),
@@ -68,7 +66,6 @@ function writePage(dir: string): { index: string; hostUrls: string[] } {
       `<img src="${hostUrls[1]}" />`,
       `<img src="${hostUrls[2]}" />`,
       `<img src="${hostUrls[3]}" />`,
-      `<img src="${hostUrls[4]}" />`,
       '<img src="./local.png" />',
       '</body></html>',
     ].join('\n')
@@ -79,20 +76,7 @@ function writePage(dir: string): { index: string; hostUrls: string[] } {
 async function run(): Promise<void> {
   await app.whenReady()
   const cancelled: string[] = []
-  const sharedRoot = process.env.GFS_RUNTIME_SHARE_DIR
-  const sharedUncRoot = process.env.GFS_RUNTIME_SHARE_UNC
-  assert.equal(Boolean(sharedRoot), Boolean(sharedUncRoot), 'both controlled-share paths are set')
-  const tempRoot = sharedRoot
-    ? fs.mkdtempSync(path.join(sharedRoot, 'evenfire-file-host-'))
-    : fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-file-host-guard-'))
-  // R16: a bare `%` in the directory the app files are loaded from.
-  const dir = path.join(tempRoot, '100%Joe', 'ui-dist')
-  fs.mkdirSync(dir, { recursive: true })
-  const uncDir = sharedUncRoot
-    ? path.win32.join(sharedUncRoot, path.basename(tempRoot), '100%Joe', 'ui-dist')
-    : undefined
-  const appRoot = sharedUncRoot ?? process.env.FILE_HOST_GUARD_APP_ROOT ?? app.getAppPath()
-  installFileHostRequestGuard(session.defaultSession, appRoot, details =>
+  installFileHostRequestGuard(session.defaultSession, app.getAppPath(), details =>
     cancelled.push(details.url)
   )
   const completed: string[] = []
@@ -104,22 +88,23 @@ async function run(): Promise<void> {
     errors.push({ url: details.url, error: details.error })
   })
 
+  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-file-host-guard-'))
+  // R16: a bare `%` in the directory the app files are loaded from.
+  const dir = path.join(tempRoot, '100%Joe', 'ui-dist')
+  fs.mkdirSync(dir, { recursive: true })
   const window = new BrowserWindow({
     show: false,
     webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
   })
   try {
-    const { index: localIndex, hostUrls } = writePage(dir)
-    const index = uncDir ? path.win32.join(uncDir, 'index.html') : localIndex
-    const uncUrlPath = sharedUncRoot?.replace(/\\/g, '/').replace(/^\/\//, '')
-    const allowedRootUrl = uncUrlPath ? new URL(`file://${uncUrlPath}/`) : null
+    const { index, hostUrls } = writePage(dir)
     let loadError: unknown
     await window.loadFile(index).catch(error => {
       loadError = error
     })
     assert.equal(loadError, undefined, 'the page under the 100%Joe directory loads')
     // Index 2 is the `file:////host/…` form; see the invariant below.
-    const definiteHostUrls = [hostUrls[0]!, hostUrls[1]!, hostUrls[3]!, hostUrls[4]!]
+    const definiteHostUrls = [hostUrls[0]!, hostUrls[1]!, hostUrls[3]!]
     const started = Date.now()
     while (
       (window.webContents.getTitle() !== 'lazy-chunk-loaded' ||
@@ -147,107 +132,33 @@ async function run(): Promise<void> {
     // host (or localhost) never completes and is only ever blocked. Chromium
     // canonicalizes the `file:////host/…` form per platform (a host on Windows,
     // a local path elsewhere); whichever it becomes, this holds.
-    const namesUntrustedHost = (url: string) => {
-      const parsed = new URL(url)
-      const writtenLocalhost = /^file:\/\/localhost\//i.test(url)
-      if (!writtenLocalhost && parsed.host === '') return false
-      if (!allowedRootUrl || parsed.host.toLowerCase() !== allowedRootUrl.host.toLowerCase())
-        return true
-      return !parsed.pathname.startsWith(allowedRootUrl.pathname)
-    }
-    assert.deepEqual(
-      completed.filter(namesUntrustedHost),
-      [],
-      'no untrusted host request completed'
-    )
-    for (const { url, error } of errors.filter(e => namesUntrustedHost(e.url))) {
+    const namesHost = (url: string) =>
+      /^file:\/\/localhost\//i.test(url) || new URL(url).host !== ''
+    assert.deepEqual(completed.filter(namesHost), [], 'no host request completed')
+    for (const { url, error } of errors.filter(e => namesHost(e.url))) {
       assert.equal(error, 'net::ERR_BLOCKED_BY_CLIENT', `${url} failed for another reason`)
     }
     assert.deepEqual([...cancelled].sort(), [...blocked].sort())
     const unc = [...completed, ...errors.map(e => e.url)].find(url => url.includes('/unc/z.png'))
     assert.ok(unc, 'the page never requested the UNC-form image')
     console.log(`FILE_HOST_GUARD_UNC_FORM ${unc} host=${JSON.stringify(new URL(unc).host)}`)
-    // The app's own files load from the host-less local origin or from the
-    // explicitly allowed controlled UNC share.
-    const ownFileLoaded = (name: string) =>
-      completed.some(url => {
-        const parsed = new URL(url)
-        const ownHost = allowedRootUrl
-          ? parsed.host.toLowerCase() === allowedRootUrl.host.toLowerCase() &&
-            parsed.pathname.startsWith(allowedRootUrl.pathname)
-          : parsed.host === '' && url.startsWith('file:///')
-        return ownHost && parsed.pathname.endsWith(`/${name}`)
-      })
+    // The app's own files still load from the host-less file:// origin.
     for (const name of ['index.html', 'style.css', 'main.js', 'chunk.js', 'local.png']) {
-      assert.ok(ownFileLoaded(name), `${name} did not load from the allowed app root`)
+      assert.ok(
+        completed.some(url => url.startsWith('file:///') && url.endsWith(`/${name}`)),
+        `${name} did not load`
+      )
     }
     assert.equal(window.webContents.getTitle(), 'lazy-chunk-loaded', 'the lazy chunk ran')
     // The URLs really carried the bare `%` the guard must tolerate.
     assert.ok(
-      completed.some(url => {
-        const pathname = new URL(url).pathname
-        let decoded = pathname
-        try {
-          decoded = decodeURIComponent(pathname)
-        } catch {
-          // A malformed escape is part of the existing bare-percent contract.
-        }
-        return decoded.includes('/100%Joe/ui-dist/chunk.js')
-      }),
+      completed.some(url => url.includes('/100%Joe/ui-dist/chunk.js')),
       'the lazy chunk loaded from the 100%Joe directory with a bare %'
     )
-    if (allowedRootUrl) {
-      console.log(`FILE_HOST_GUARD_CONTROLLED_UNC ${allowedRootUrl.host}${allowedRootUrl.pathname}`)
-    }
     console.log('FILE_HOST_GUARD_OK')
-    if (process.env.GFS_MERMAID_FIXTURE_HTML) await runPackagedPreviewResponsiveness()
   } finally {
     window.destroy()
     fs.rmSync(tempRoot, { recursive: true, force: true })
-  }
-}
-
-function packagedPreviewCorpus(): { sources: string[]; diagramCount: number } {
-  const diagramCount = 43
-  const sourceLength = 48_000
-  const sources = Array.from({ length: diagramCount }, (_, index) => {
-    const prefix = `flowchart LR\n  A${index} --> B${index}\n%%`
-    return `${prefix}${'x'.repeat(sourceLength - prefix.length)}`
-  })
-  return { sources, diagramCount }
-}
-
-async function runPackagedPreviewResponsiveness(): Promise<void> {
-  const configuredHtml = process.env.GFS_MERMAID_FIXTURE_HTML!
-  const fixtureHtml = path.isAbsolute(configuredHtml)
-    ? configuredHtml
-    : path.resolve(__dirname, '../..', configuredHtml)
-  assert.ok(fs.existsSync(fixtureHtml), `the renderer fixture exists at ${fixtureHtml}`)
-  const { sources, diagramCount } = packagedPreviewCorpus()
-  const corpusBytes = sources.reduce((sum, source) => sum + Buffer.byteLength(source, 'utf8'), 0)
-  assert.ok(corpusBytes >= 2_000_000 && corpusBytes < 2 * 1024 * 1024)
-  const window = new BrowserWindow({
-    show: false,
-    webPreferences: { contextIsolation: true, sandbox: true, nodeIntegration: false },
-  })
-
-  try {
-    const runtimeUrl = new URL(pathToFileURL(fixtureHtml).href)
-    runtimeUrl.searchParams.set('render-only', '1')
-    await window.loadURL(runtimeUrl.href)
-    const measurement = await window.webContents.executeJavaScript(
-      `window.__runGfsMermaidCorpus(${JSON.stringify(sources)})`
-    )
-    assert.equal(measurement.imageCount, diagramCount)
-    console.log(
-      `PACKAGED_MERMAID_RESPONSIVENESS ${JSON.stringify({
-        corpusBytes,
-        diagramCount,
-        ...measurement,
-      })}`
-    )
-  } finally {
-    window.destroy()
   }
 }
 

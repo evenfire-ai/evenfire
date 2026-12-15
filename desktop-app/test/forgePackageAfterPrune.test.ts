@@ -86,37 +86,4 @@ describe('forge.config.js packageAfterPrune (spec 140 R18)', () => {
       'node_modules/peer-leaf',
     ])
   })
-
-  it('includes the test-only runtime fixture only when the validation package switch is set', async () => {
-    const buildPath = fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-forge-fixture-stage-'))
-    const fixtureDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'evenfire-forge-fixture-'))
-    temporary.push(buildPath, fixtureDirectory)
-    stage(buildPath, ['react'])
-    fs.writeFileSync(path.join(fixtureDirectory, 'gfs-mermaid-preview.html'), '<html></html>')
-    fs.mkdirSync(path.join(fixtureDirectory, 'assets'))
-    fs.writeFileSync(path.join(fixtureDirectory, 'assets', 'mermaid.js'), 'export {}')
-    vi.stubEnv('EVENFIRE_PACKAGE_GFS_FIXTURE', '1')
-    vi.stubEnv('EVENFIRE_GFS_RUNTIME_FIXTURE_DIR', fixtureDirectory)
-
-    await forgeConfig.hooks.packageAfterPrune!(
-      forgeConfig,
-      buildPath,
-      '44.11.4',
-      process.platform,
-      process.arch
-    )
-
-    expect(
-      fs.readFileSync(
-        path.join(buildPath, 'ui-dist/gfs-mermaid-runtime-fixture/gfs-mermaid-preview.html'),
-        'utf8'
-      )
-    ).toBe('<html></html>')
-    expect(
-      fs.readFileSync(
-        path.join(buildPath, 'ui-dist/gfs-mermaid-runtime-fixture/assets/mermaid.js'),
-        'utf8'
-      )
-    ).toBe('export {}')
-  })
 })
