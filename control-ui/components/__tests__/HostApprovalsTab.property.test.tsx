@@ -259,16 +259,16 @@ vi.mock('../../lib/hostApprovalSave', async importOriginal => {
 // Modes and channels card (plan Task 20, seed 101, 10 cores) and 36 fixed
 // examples, N = 75 took 64.7-65.6 s there, N = 60 61.7-64.0 s, N = 55
 // 57.4-58.1 s (within 2 s of the limit) and N = 50 51.8-52.5 s; with 42
-// examples (the Task 20 review; it ends with 43), N = 50 took 44.4-55.6 s in
-// 3 runs. Alone, N = 75 takes 22-28 s. APPROVAL_MODEL_RUNS=100 runs the
-// spec's N.
+// examples, N = 50 took 44.4-55.6 s in 3 runs, and with the 47 of the second
+// review round 54.4-56.0 s in 3 runs. Alone, N = 75 takes 22-28 s.
+// APPROVAL_MODEL_RUNS=100 runs the spec's N.
 const NUM_RUNS = Number(process.env.APPROVAL_MODEL_RUNS ?? 50)
 const MAX_COMMANDS = 60
 /**
  * The per-test timeout, per run: about twice the slowest mean time per run
  * measured inside the whole control-ui run (0.67 s with the card: 64.0 s over
  * 96 runs at N = 60; PR A's was 0.68 s, 78.4 s over 116 runs; single runs
- * there took up to 2.5 s). About 126 s at N = 50 with 43 examples, and it
+ * there took up to 2.5 s). About 131 s at N = 50 with 47 examples, and it
  * grows with APPROVAL_MODEL_RUNS.
  */
 const TIMEOUT_MS_PER_RUN = 1_350
