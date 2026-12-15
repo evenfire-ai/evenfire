@@ -164,7 +164,7 @@ describe('MessageArtifactActions', () => {
     expect(pendingHtml).toHaveLength(2)
 
     await act(async () => {
-      pendingHtml[1]('<html><body>current html</body></html>')
+      pendingHtml[1]!('<html><body>current html</body></html>')
       await new Promise(done => setTimeout(done, 0))
     })
     expect(screen.getByRole('dialog', { name: 'Artifact preview: a.html' })).toBeTruthy()
@@ -177,7 +177,7 @@ describe('MessageArtifactActions', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Back to chat' }))
 
     await act(async () => {
-      pendingHtml[0]('<html><body>obsolete html</body></html>')
+      pendingHtml[0]!('<html><body>obsolete html</body></html>')
       await new Promise(done => setTimeout(done, 0))
     })
     expect(screen.queryByRole('dialog', { name: 'Artifact preview: a.html' })).toBeNull()
