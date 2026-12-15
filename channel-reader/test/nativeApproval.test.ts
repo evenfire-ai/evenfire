@@ -548,3 +548,22 @@ describe.each(WITHOUT_STATUS_MESSAGE)(
     })
   }
 )
+
+describe('a prompt that is an edit of the status message', () => {
+  it.each(['slack', 'teams', 'telegram'] as const)(
+    'on %s, carries the notification, escaped as plain text on Slack only (R1-L6)',
+    async channelType => {
+      const run = await startRun(ChannelReader, { channelType })
+      run.host.answer = () => waitingAnswer(A, { notification: MENTION_NOTIFICATION })
+      await run.suspended(A)
+      await settle()
+
+      // Witness: the prompt is an edit of the status message, not a post of its own.
+      expect(prompted(run)).toEqual([])
+      expect(run.fake.promptEdits()).toHaveLength(1)
+      const edit = run.fake.promptEdits()[0]
+      if (channelType === 'slack') expectEscapedSlackPrompt(edit)
+      else expect(edit?.content).toBe(MENTION_NOTIFICATION)
+    }
+  )
+})

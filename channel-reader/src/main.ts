@@ -3853,16 +3853,19 @@ export class ChannelReader {
           params.shellCard,
           params.notificationRendered
         )
+        // Slack reads mention markup in plain text, posted or edited; its blocks
+        // keep the notification as it is.
+        const promptText =
+          msg.channelType === 'slack' ? escapeSlackText(notification) : notification
         if (statusMessageId !== undefined) {
-          await editStatus(notification, 'status', promptOptions)
+          await editStatus(promptText, 'status', promptOptions)
           return
         }
         promptPost = (async () => {
           try {
             const promptMessageId = await adapter.sendMessage(
               responseChannelId,
-              // Slack reads mention markup in plain text; its blocks keep the notification as it is.
-              msg.channelType === 'slack' ? escapeSlackText(notification) : notification,
+              promptText,
               replyTarget,
               undefined,
               { ...promptOptions, runId: taskId }
