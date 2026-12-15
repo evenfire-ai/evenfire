@@ -489,8 +489,9 @@ also makes `git_read` card. See
 When `spec.subAgents.enabled` is `true` on the Host, the agent can start up to
 four helpers in one call with `clerum__spawn_agent`, in a chat on a channel or
 the Desktop. At most eight helpers run on a Host at once. Each helper runs a
-short task with its own context and returns one answer. The spawn call itself
-shows no card in any mode.
+short task with its own context and returns one answer. By default, the spawn
+call itself shows no card. A `spec.approval.tools` entry or a guardrail `ask`
+rule that names `clerum__spawn_agent` can still card it.
 
 A helper follows the chat's approval mode, with one difference. When a helper
 makes a call that would show a card, the call does not run and no card is shown
@@ -500,6 +501,12 @@ make the call itself. The person then sees the normal card. In `allow_all`, a
 helper's calls run as the chat's own do. A helper cannot start helpers or
 workflows, change schedules, write long-term memory, or use the browser or
 desktop.
+
+A person's EvenDrive (GFS) file downloads run one at a time by default
+(`MCP_HOST_GFS_CALLER_DOWNLOAD_CONCURRENCY`, see
+[GFS large-file Host downloads](../operations/gfs-large-file-host-downloads.md)).
+Helpers that read files at the same moment can get a `download_busy` error; a
+retry succeeds once the other download ends.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
