@@ -3746,6 +3746,28 @@ function checkS4card(w: World): void {
     }
   }
   count(w.stats, 'checks', 'S4unfenced', unfencedRaises(w).length)
+  // Spec A6's named case: a card save after a switch from a base other than
+  // Manual (B1b), whether or not it sent a PUT. None of its PUTs may land a
+  // raise; most stop at the base check with no PUT.
+  for (const save of w.cardSaves) {
+    if (manualEverywhere({ spec: { approval: save.press.base.block } })) continue
+    const after = w.switches.some(record => {
+      const point = record.agent === save.agent ? switchPoint(w, record) : null
+      return point !== null && point.step > save.press.base.step && point.step < save.startStep
+    })
+    if (!after) continue
+    count(w.stats, 'checks', 'S4cardAfterSwitch')
+    for (const put of cardPuts(w, save)) {
+      const event = applyEvent(w, put)
+      if (event && raisedAboveManual(blockOf(event.before), blockOf(event.after))) {
+        flag(
+          w,
+          'S4',
+          `card save #${save.id}'s PUT #${put.seq} raised an outcome above Manual from a base other than Manual, after a switch`
+        )
+      }
+    }
+  }
 }
 
 /**
@@ -4120,7 +4142,8 @@ function checkS13(w: World): void {
 
 /**
  * The card's events read off the history (spec §7 PR B A2): F3 a switch write
- * between a card save's read and its PUT; F4 a switch write between the
+ * (this tab's, or another admin's write of Manual) between a card save's read
+ * and its PUT; F4 a switch write between the
  * card's base and its save's read, from a base other than Manual; F5a and F5b
  * from a base of Manual, the ceiling raised and a switch bringing it back, or
  * a switch run that found Manual; F6 another writer's change of a card
@@ -4179,10 +4202,14 @@ function countCardEvents(w: World): void {
       const from = read ? w.arrivedAt.get(read.seq) : undefined
       const to = w.appliedAt.get(put.seq)
       if (from === undefined || to === undefined) continue
+      // A switch of this browser tab, or another admin's write of Manual.
       const between = w.timeline.some(
         event =>
           event.agent === save.agent &&
-          event.owner?.kind === 'switch' &&
+          (event.owner?.kind === 'switch' ||
+            (event.kind === 'external' &&
+              !manualEverywhere(event.before) &&
+              manualEverywhere(event.after))) &&
           event.step > from &&
           event.step < to
       )
