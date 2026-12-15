@@ -333,16 +333,20 @@ describeRealPostgres('llm-model reductor ↔ host referencer serialization (R1-H
     gateway.blockChannelList = true
     const app = mod.createApp(gateway)
 
-    const hostDone = request(app)
-      .post('/api/v1/admin/hosts')
-      .set('Cookie', COOKIE)
-      .send({
-        metadata: { name: 'race-host-channel' },
-        spec: {
-          model: { provider: PROVIDER, name: MODEL },
-          approval: { modeCeiling: 'manual' },
-        },
-      })
+    // An async IIFE subscribes to the supertest thenable, which is what sends
+    // the request. A bare `request().send()` does not start until it is awaited,
+    // so the channel-list barrier would never be entered.
+    const hostDone = (async () =>
+      request(app)
+        .post('/api/v1/admin/hosts')
+        .set('Cookie', COOKIE)
+        .send({
+          metadata: { name: 'race-host-channel' },
+          spec: {
+            model: { provider: PROVIDER, name: MODEL },
+            approval: { modeCeiling: 'manual' },
+          },
+        }))()
     // Fail here if the create never reaches the list, instead of sitting until
     // the test limit. The route's own abort is 10s, so this wait stays under it.
     await finishWithin(gateway.channelListEntered.promise, 5_000, 'channel list')
