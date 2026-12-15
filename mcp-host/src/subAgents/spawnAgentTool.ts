@@ -261,13 +261,29 @@ export class SpawnAgentTool implements Tool {
     }
 
     const started = validated.tasks.slice(0, admitted)
-    const settled = await Promise.all(
+    // allSettled, so one entry that throws (a progress line that fails, as
+    // `run` itself catches the helper's own rejection) cannot settle the
+    // spawn while its siblings keep running.
+    const outcomes = await Promise.allSettled(
       started.map(async task => {
         const result = await run(task)
         progress(task, result.status)
         return result
       })
     )
+    const settled = outcomes.map((outcome, index): HelperResult => {
+      if (outcome.status === 'fulfilled') return outcome.value
+      logger.warn(
+        {
+          event: 'helper_settle_failed',
+          task_id: deps.taskId,
+          helper_key: `${seq}-${started[index]!.index}`,
+          ...errorLogFields(outcome.reason),
+        },
+        'Helper entry could not settle'
+      )
+      return { ...emptyResult(started[index]!.label, 'failed'), reason: 'error' }
+    })
     const refused = validated.tasks.slice(admitted).map(task => {
       progress(task, 'refused')
       return emptyResult(task.label, 'refused', HOST_CAP_TEXT)

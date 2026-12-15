@@ -291,6 +291,38 @@ describe('SpawnAgentTool.execute', () => {
     }
   })
 
+  it('a progress line that throws for one helper waits for the sibling and makes only that entry failed/error', async () => {
+    let releaseSecond!: () => void
+    const secondGate = new Promise<void>(resolve => {
+      releaseSecond = resolve
+    })
+    const { tool } = make({
+      startHelper: async task => {
+        if (task.index === 1) await secondGate
+        return result(task.label)
+      },
+    })
+    const onOutput = vi.fn((line: string) => {
+      if (line === '1 helper-1  completed\n') throw new Error('progress sink closed')
+    })
+    let settled = false
+    const pending = tool.execute(tasks(2), ctx({ onOutput })).finally(() => {
+      settled = true
+    })
+    await vi.waitFor(() => expect(onOutput).toHaveBeenCalledWith('1 helper-1  completed\n'))
+    await new Promise(resolve => setTimeout(resolve, 0))
+    // The second helper is still running, so the spawn has not settled.
+    expect(settled).toBe(false)
+    releaseSecond()
+    const out = await pending
+    const results = parse(out.content).results!
+    expect(results.map(r => [r.label, r.status, r.reason])).toEqual([
+      ['helper-1', 'failed', 'error'],
+      ['helper-2', 'completed', undefined],
+    ])
+    expect(out.content).not.toContain('progress sink closed')
+  })
+
   it('invalid entry on a full host -> invalid_task, not host_cap', async () => {
     const capacity = new HelperCapacity()
     capacity.admit(8)
