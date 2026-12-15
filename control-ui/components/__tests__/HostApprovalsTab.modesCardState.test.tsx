@@ -75,13 +75,23 @@ function tabWith(name: string, generation: number, approval?: Block): ApprovalTa
   return tab
 }
 
-/** What the tab passes the card for `shown`; `switchEvent` comes with a switch run's stored Host. */
+/**
+ * What the tab passes the card for `shown`; `switchEvent` comes with a switch
+ * run's stored Host; `saving` says a save of the card runs.
+ */
 function propsOf(
   shown: ApprovalDisplayView,
   ownBlockCreations = 0,
-  switchEvent: CardProps['switchEvent'] = null
+  switchEvent: CardProps['switchEvent'] = null,
+  saving = false
 ): CardProps {
-  return { stored: shown.host, source: shown.settingsSource, ownBlockCreations, switchEvent }
+  return {
+    stored: shown.host,
+    source: shown.settingsSource,
+    ownBlockCreations,
+    saving,
+    switchEvent,
+  }
 }
 
 function renderCard(initial: CardProps) {
@@ -743,6 +753,65 @@ describe("useModesCard — outcomes of this tab's own writes", () => {
     expect(result.current.state.base.block).toEqual({
       defaultPolicy: 'cli_only',
       tools: { http_request: true },
+    })
+  })
+  it("§6.9 step 3: a block-creating write while a save runs is held, and its rule applies once no save runs, with the write's own Host", () => {
+    const tab = tabWith('foo', 3)
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    act(() => result.current.edit())
+    act(() => result.current.setHighestMode('auto'))
+    act(() => result.current.setPolicy('channel_users'))
+    const base = result.current.state.base
+
+    // This tab's per-tool first save stores "Nobody (Desktop only)" while the card's save runs.
+    const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
+    expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
+    rerender(propsOf(view(tab), 1, null, true))
+    expect(result.current.state.base, 'held while the save runs').toEqual(base)
+    // A newer load brings another writer's change before the save settles.
+    rerender(
+      propsOf(
+        load(tab, at(6, host('foo', { defaultPolicy: 'designated_approvers' }))),
+        1,
+        null,
+        true
+      )
+    )
+    expect(result.current.state.base).toEqual(base)
+
+    rerender(propsOf(view(tab), 1, null, false))
+    expect(result.current.state.base, "the write's Host, not the newer load's").toEqual({
+      block: { defaultPolicy: 'cli_only' },
+      blockExists: true,
+      generation: 4,
+    })
+    expect(result.current.state.draft.policy, 'the chosen policy stays').toBe('channel_users')
+    expect(result.current.state.draft.highestMode).toBe('auto')
+    expect(result.current.isDirty).toBe(true)
+  })
+
+  it('§6.9 step 3 partner: a held write does nothing to a card whose save closed it', () => {
+    const tab = tabWith('foo', 3)
+    const { result, rerender } = renderCard(propsOf(view(tab)))
+    act(() => result.current.edit())
+    act(() => result.current.setHighestMode('auto'))
+    act(() => result.current.setPolicy('channel_users'))
+
+    const written = at(4, host('foo', { defaultPolicy: 'cli_only', tools: { http_request: true } }))
+    expect(tab.applyWrite(['tools', 'settings'], written)).toBe(true)
+    rerender(propsOf(view(tab), 1, null, true))
+    // A newer load lands before the save settles, and the save closes the card.
+    const newer = load(tab, at(6, host('foo', { defaultPolicy: 'designated_approvers' })))
+    rerender(propsOf(newer, 1, null, true))
+    act(() => result.current.close(result.current.state.editSession))
+    rerender(propsOf(newer, 1, null, false))
+
+    expect(result.current.state.editing).toBe(false)
+    expect(result.current.isDirty).toBe(false)
+    expect(result.current.state.base, "the newer load's, not the held write's").toEqual({
+      block: { defaultPolicy: 'designated_approvers' },
+      blockExists: true,
+      generation: 6,
     })
   })
 })

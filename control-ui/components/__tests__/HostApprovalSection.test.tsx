@@ -642,6 +642,7 @@ describe('HostApprovalSection — saving', () => {
       kind: 'saved',
       stored: fake.stored('foo'),
       via: 'response',
+      readGeneration: 1,
     })
     expect(within(section()).queryByRole('button', { name: 'Save' })).toBeNull()
     expect(sectionButton('Edit')).toBeEnabled()

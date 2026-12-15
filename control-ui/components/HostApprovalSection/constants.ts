@@ -418,6 +418,15 @@ export const FIRST_SAVE_POLICY_OPTIONS: ReadonlyArray<{ value: FirstSavePolicy; 
 ]
 
 /**
+ * Spec section 6.9 step 3: a save whose inheritance check found the block
+ * that a write of this tab instance created while the save ran (the switch,
+ * the card's first save or the per-tool first save). It shows in place of
+ * `APPROVAL_CREATED_ELSEWHERE_MESSAGE`, and the draft is kept.
+ */
+export const BLOCK_CREATED_SAVE_AGAIN_TEXT =
+  'This agent now has its own approval settings. Save again.'
+
+/**
  * A save the write found looser than the admin confirmed (`reconfirm`),
  * when the loosening dialog cannot ask again: the section has unmounted, shows
  * another agent, or the save's edit session is no longer the open one. Nothing

@@ -2097,7 +2097,12 @@ describe('Set to Manual now (spec §6.3)', () => {
 
       const [firstToolsPut, switchPut, toolsRetry] = writes(fake)
       expect(switched).toEqual(savedManual(switchPut.response?.body))
-      expect(saved).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(saved).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 2,
+      })
       // The per-tool PUT carried the version of a read before the switch's
       // write, so it met a 409; its retry read again and copied Manual.
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 200, 200])

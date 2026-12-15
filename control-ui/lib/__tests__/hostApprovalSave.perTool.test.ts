@@ -222,7 +222,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       put.deliverNow()
       const outcome = await saving
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 2,
+      })
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 200])
       // Every PUT carries the version of its own fresh read.
       expect(writes(fake).map(entry => entry.versionSent)).toEqual(reads(fake).map(versionRead))
@@ -239,7 +244,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       put.deliverNow()
       const outcome = await saving
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(writes(fake).map(entry => entry.response?.status)).toEqual([409, 200])
       expect(reads(fake)).toHaveLength(2)
       expect(writes(fake).map(entry => entry.versionSent)).toEqual(reads(fake).map(versionRead))
@@ -254,7 +264,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       await otherHold.arrived
       const outcome = await saveTools(toolsSave())
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(
         reads(fake).filter(entry => entry.arrived),
         'GET /hosts/foo arrivals'
@@ -370,7 +385,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       const fake = createFake(null)
       const outcome = await saveTools(firstSave())
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(storedApproval(fake)).toEqual({
         defaultPolicy: 'cli_only',
         tools: { system_info: true },
@@ -381,7 +401,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       const fake = createFake(undefined)
       const outcome = await saveTools(firstSave())
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(writes(fake)).toHaveLength(1)
       expect(sentApproval(writes(fake)[0])).toEqual({
         defaultPolicy: 'cli_only',
@@ -413,7 +438,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       expect(writes(fake), 'PUTs before confirming').toEqual([])
       const confirmed = asked.kind === 'reconfirm' ? asked.items : []
       const saved = await saveTools({ ...input, confirmedItems: confirmed })
-      expect(saved).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(saved).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(storedApproval(fake)).toEqual({
         defaultPolicy: 'channel_users',
         tools: { shell_exec: false },
@@ -497,7 +527,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       })
       const outcome = await saveTools(toolsSave())
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(sentApproval(writes(fake)[0]), 'what the PUT sent').toEqual({
         channels: { telegram: { enabled: true } },
         tools: DRAFT_TOOLS,
@@ -521,7 +556,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       const outcome = await saving
 
       expect(warnings, 'recorded warnings').not.toHaveLength(0)
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
     })
   })
 
@@ -535,6 +575,7 @@ describe('per-tool save protocol (spec §6.4)', () => {
         stored: fake.stored('foo'),
         via: 'response',
         approvalWarnings: ['approval_policy_restricted'],
+        readGeneration: 1,
       })
       expect(storedApproval(fake)).toMatchObject({ defaultPolicy: 'cli_only' })
     })
@@ -548,6 +589,7 @@ describe('per-tool save protocol (spec §6.4)', () => {
         stored: fake.stored('foo'),
         via: 'response',
         approvalWarnings: ['approval_channels_unchecked'],
+        readGeneration: 1,
       })
       expect(storedApproval(fake)).toMatchObject({ defaultPolicy: 'cli_only' })
     })
@@ -556,7 +598,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       const fake = createFake({ tools: { ...BASE_TOOLS } }, { activeFixedModeChannels: ['foo'] })
       const outcome = await saveTools(toolsSave())
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 1,
+      })
       expect(outcome, 'no approvalWarnings key').not.toHaveProperty('approvalWarnings')
       expect(writes(fake)[0].response?.body, "control-api's answer").not.toHaveProperty('warnings')
       expect(storedApproval(fake)).toEqual({ tools: DRAFT_TOOLS })
@@ -701,7 +748,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
       expect(writes(fake), 'PUTs before confirming').toEqual([])
       const confirmed = asked.kind === 'reconfirm' ? asked.items : []
       const saved = await saveTools({ ...input, confirmedItems: confirmed })
-      expect(saved).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(saved).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 2,
+      })
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'auto', tools: {} })
     })
 
@@ -717,7 +769,12 @@ describe('per-tool save protocol (spec §6.4)', () => {
         toolsSave({ base: { shell_exec: true }, draftTools: {}, confirmedItems: confirmed })
       )
 
-      expect(outcome).toEqual({ kind: 'saved', stored: fake.stored('foo'), via: 'response' })
+      expect(outcome).toEqual({
+        kind: 'saved',
+        stored: fake.stored('foo'),
+        via: 'response',
+        readGeneration: 2,
+      })
       expect(storedApproval(fake)).toEqual({ modeCeiling: 'manual', tools: {} })
     })
   })

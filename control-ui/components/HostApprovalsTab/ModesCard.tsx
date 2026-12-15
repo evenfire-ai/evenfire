@@ -2,6 +2,7 @@
 
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import {
+  BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   RECONFIRM_NOT_SENT_MESSAGE,
 } from '@components/HostApprovalSection/constants'
@@ -232,7 +233,7 @@ function focusInOrLost(root: HTMLElement | null): boolean {
 
 /** The error banner's text for each outcome it shows (spec section 6.9 steps 3–14). */
 function messageBody(
-  { outcome, retry }: ModesCardMessage,
+  { outcome, retry, createdHere }: ModesCardMessage,
   retryDisabled: boolean,
   onRetry: () => void
 ): React.ReactElement {
@@ -240,7 +241,8 @@ function messageBody(
     case 'conflict':
       return <>{CARD_CONFLICT_MESSAGE}</>
     case 'created_elsewhere':
-      return <>{APPROVAL_CREATED_ELSEWHERE_MESSAGE}</>
+      // Step 3: a block this tab created while the save ran is not from elsewhere.
+      return <>{createdHere ? BLOCK_CREATED_SAVE_AGAIN_TEXT : APPROVAL_CREATED_ELSEWHERE_MESSAGE}</>
     case 'reconfirm':
       // Its edit session ended, so its draft is gone and no dialog can ask.
       return <>{RECONFIRM_NOT_SENT_MESSAGE}</>
@@ -323,7 +325,17 @@ function messageBody(
  *   root toast. The card that ran it, still showing its agent, then shows a
  *   success as the read view of that edit session only, with the notice of
  *   step 10 under the title until the next Edit; and every other outcome in
- *   its error banner, which takes the focus, with the draft kept.
+ *   its error banner, which takes the focus, with the draft kept. A stop at
+ *   the inheritance check after a block-creating write of this tab since Save
+ *   (`ownBlockCreations` above the count taken at Save) says to save again
+ *   (step 3); the hook applies that write's rule once the save has settled.
+ *
+ * **This tab's per-tool saves** (spec section 6.9, card state; D3g). Each one
+ * that saved reaches the card as `ownToolsWrite`, in the render that seeds its
+ * stored Host, and the card takes each once, by its number: the base
+ * generation follows it only when its read had the base generation
+ * (`applyOwnToolsWrite`). A per-tool first save also counts as a
+ * block-creating write.
  *
  * **"Set to Manual now" of this tab** (spec section 6.3 B1, D5, D5s). A run
  * that stored Manual or found it reaches the card as a switch event, in the
@@ -335,9 +347,11 @@ function messageBody(
  * writer's change, "changed elsewhere" shows instead (Ruling 37). A card in
  * the read view takes nothing from it. While a
  * save runs, the save keeps the input it captured at Save, and the card
- * holds the event: once the save has settled, either way, the same rule
- * applies if the card is still in Edit. A failed run sends no event, so the
- * card never says that Manual was set after one.
+ * holds the events, in order: once the save has settled, either way, the same
+ * rule applies to each if the card is still in Edit. Held events are not
+ * merged, so a run that created the block keeps its effect when a later run
+ * found Manual. A failed run sends no event, so the card never says that
+ * Manual was set after one.
  */
 export function ModesCard({
   host,
@@ -347,37 +361,49 @@ export function ModesCard({
   ownBlockCreations,
   headingRef,
   switchEvent,
+  ownToolsWrite,
   onSettled,
 }: ModesCardProps) {
   const titleId = useId()
-  const card = useModesCard({ stored, source, ownBlockCreations, switchEvent })
+  const [saving, setSaving] = useState(false)
+  const card = useModesCard({ stored, source, ownBlockCreations, saving, switchEvent })
   const { state, isDirty, saveInput } = card
   const { base, stored: shown, editing } = state
-  const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState<ModesCardMessage | null>(null)
   const [dialog, setDialog] = useState<ModesCardDialogState | null>(null)
 
   // The switch events this card has taken, by number: one it mounts with is
-  // not new. An event that comes while a save runs is held until the save has
-  // settled (D5s). Both are taken while rendering, after the hook has taken
-  // the event's stored Host as new data, so no frame shows that data without
-  // the event's notice. The tab unmounts the card when it shows another agent,
-  // so every event a card takes is of its own agent.
+  // not new. Events that come while a save runs are held, in order, until the
+  // save has settled (D5s). Both are taken while rendering, after the hook has
+  // taken the event's stored Host as new data, so no frame shows that data
+  // without the event's notice. The tab unmounts the card when it shows
+  // another agent, so every event a card takes is of its own agent. The held
+  // list is set from this render's value, not by an updater, so a render
+  // React runs twice holds an event once.
   const [switchTaken, setSwitchTaken] = useState(switchEvent?.seq ?? 0)
-  const [heldSwitch, setHeldSwitch] = useState<ModesCardSwitchEvent | null>(null)
+  const [heldSwitches, setHeldSwitches] = useState<readonly ModesCardSwitchEvent[]>([])
   const newSwitch = switchEvent !== null && switchEvent.seq !== switchTaken ? switchEvent : null
   if (newSwitch !== null) setSwitchTaken(newSwitch.seq)
   if (saving) {
-    if (newSwitch !== null) setHeldSwitch(newSwitch)
+    if (newSwitch !== null) setHeldSwitches([...heldSwitches, newSwitch])
   } else {
-    const due = newSwitch ?? heldSwitch
-    if (due !== null) {
-      if (heldSwitch !== null) setHeldSwitch(null)
+    const due = newSwitch === null ? heldSwitches : [...heldSwitches, newSwitch]
+    if (due.length > 0) {
+      if (heldSwitches.length > 0) setHeldSwitches([])
       // D5: the admin never confirms a dialog that lists a raise the draft no
       // longer holds. The dialog gives the focus back to its opener.
       if (dialog !== null) setDialog(null)
-      card.applySwitchOutcome(due.stored, due.created, due.kind)
+      for (const event of due) card.applySwitchOutcome(event.stored, event.created, event.kind)
     }
+  }
+
+  // This tab's per-tool saves, taken once each by number, in the render that
+  // brings the stored Host each seeded (D3g); one the card mounts with is not
+  // new. The hook compares the save's read generation with the base's.
+  const [toolsTaken, setToolsTaken] = useState(ownToolsWrite?.seq ?? 0)
+  if (ownToolsWrite !== null && ownToolsWrite.seq !== toolsTaken) {
+    setToolsTaken(ownToolsWrite.seq)
+    card.applyOwnToolsWrite(ownToolsWrite.readGeneration, ownToolsWrite.generation)
   }
   // Step 10's notice: in this component, not the card's state, so no load
   // clears it; the next Edit does.
@@ -392,10 +418,12 @@ export function ModesCard({
   // when a render commits, so a render React never commits does not move them.
   const hostRef = useRef(host)
   const stateRef = useRef(state)
+  const creationsRef = useRef(ownBlockCreations)
   useLayoutEffect(() => {
     hostRef.current = host
     stateRef.current = state
-  }, [host, state])
+    creationsRef.current = ownBlockCreations
+  }, [host, state, ownBlockCreations])
 
   useEffect(() => {
     mountedRef.current = true
@@ -466,10 +494,18 @@ export function ModesCard({
       case 'error':
         // Nothing was written. Retry, offered while this edit session is the
         // open one, is Save: it saves the draft as it is when pressed.
-        setMessage({ outcome, retry: sameSession })
+        setMessage({ outcome, retry: sameSession, createdHere: false })
+        return
+      case 'created_elsewhere':
+        // Step 3: a block-creating write of this tab since Save made the
+        // block, so the admin saves again on it.
+        setMessage({
+          outcome,
+          retry: false,
+          createdHere: creationsRef.current > run.creationsAtSave,
+        })
         return
       case 'conflict':
-      case 'created_elsewhere':
       case 'reconfirm':
       case 'switch_ran':
       case 'not_stored':
@@ -477,7 +513,7 @@ export function ModesCard({
       case 'refused':
       case 'maybe':
       case 'gave_up':
-        setMessage({ outcome, retry: false })
+        setMessage({ outcome, retry: false, createdHere: false })
         return
     }
     // Every kind returns above: a new kind fails to compile here.
@@ -526,6 +562,7 @@ export function ModesCard({
       editSession: state.editSession,
       // The callback of this render names this save's agent.
       report: onSettled,
+      creationsAtSave: ownBlockCreations,
     }
     // A first save always asks (D4f): the cluster default it replaces cannot be read.
     if (lines.length > 0 || !state.base.blockExists) {

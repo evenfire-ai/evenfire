@@ -27,6 +27,7 @@ import { readFileSync } from 'node:fs'
 import { STATUS_CODES } from 'node:http'
 import { resolve } from 'node:path'
 import {
+  BLOCK_CREATED_SAVE_AGAIN_TEXT,
   CLUSTER_DEFAULT_TEXT,
   LOOSENING_CANCEL_LABEL,
   LOOSENING_CONFIRM_LABEL,
@@ -63,6 +64,7 @@ import {
   HOW_TO_FIND_IDS_LABEL,
   HOW_TO_FIND_IDS_URL,
   INHERITED_POLICY_TEXT,
+  INHERITING_BANNER_TEXT,
   JUDGE_NOTE,
   LEFT_ALLOW_ALL_SENTENCE,
   LISTED_ID_HINTS,
@@ -76,6 +78,7 @@ import {
   MODES_SAVED_TOAST,
   MODE_LABELS,
   NOW_COLUMN_LABEL,
+  NO_SKIP_TEXT,
   POLICY_CHOICES,
   RESULT_LABEL,
   RESULT_LISTED_BLOCKED,
@@ -3405,6 +3408,519 @@ describe('HostApprovalsTab — the Modes and channels card', () => {
         [true, { modeCeiling: 'manual', channels: { slack: { allowModeChange: false } } }],
       ])
       tab.unmount()
+    })
+
+    describe("this tab's own writes and the open card (§6.9 card state and step 3; D3g, D12)", () => {
+      /** The Manual option's description in the edit view: it reads whether the card's base inherits. */
+      function manualDetails(root: HTMLElement = card()): string[] {
+        const option = within(root)
+          .getByRole('radio', { name: 'Manual' })
+          .closest('.cu-host-approvals-tab__card-option')
+        return Array.from(option?.querySelectorAll(':scope > details > p') ?? []).map(
+          node => node.textContent ?? ''
+        )
+      }
+
+      /**
+       * This tab's per-tool section saves http_request as Required, which
+       * loosens nothing; a first save answers its dialog with "Nobody (Desktop
+       * only)" (the driver's choice). Returns once the section shows its read
+       * view again and the loads the save started have landed.
+       */
+      async function perToolSaveHere(): Promise<void> {
+        const driver = await approvalSettingsDriver()
+        await driver.edit()
+        await driver.editTool('http_request', 'required')
+        await driver.save()
+        await waitFor(() =>
+          expect(
+            within(perToolSection() as HTMLElement).queryByRole('button', { name: 'Edit' })
+          ).not.toBeNull()
+        )
+        await settle()
+      }
+
+      /** A spec change outside the card, written elsewhere, then the Host-changed notice it sends. */
+      async function contextRefChangedElsewhere(fake: FakeControlApi): Promise<void> {
+        fake.writeExternal('foo', spec => {
+          spec.contextRef = 'ctx-b'
+        })
+        await act(async () => {
+          notifyHostChanged('foo')
+        })
+        await settle()
+      }
+
+      it('U3g (B1e, D3g) a raise and a switch in a second instance reach the dirty card through the notice load; Save stops at the raise guard, asks again at once, and lands once confirmed', async () => {
+        const { fake, first, second, firstCard } = await twoTabs({ modeCeiling: 'manual' })
+        fireEvent.click(within(firstCard).getByRole('button', { name: 'Edit' }))
+        fireEvent.click(within(firstCard).getByRole('radio', { name: 'Auto' }))
+
+        // The second instance raises the ceiling, then its switch brings it back.
+        const secondCard = cardIn(second.container)
+        fireEvent.click(within(secondCard).getByRole('button', { name: 'Edit' }))
+        fireEvent.click(within(secondCard).getByRole('radio', { name: 'Allow all' }))
+        await act(async () => {
+          fireEvent.click(within(secondCard).getByRole('button', { name: SAVE_LABEL }))
+        })
+        const loadsBefore = detailLoads(fake).length
+        await confirmDialog()
+        await waitFor(() =>
+          expect(within(secondCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+        )
+        await settle()
+        await pressSwitchIn(second.container)
+        await waitFor(() => expect(switchResultIn(second.container)).not.toBeNull())
+        await settle()
+        expect(
+          writes(fake).map(entry => [entry.applied, sent(entry)]),
+          "the second instance's raise, then its switch"
+        ).toEqual([
+          [true, { modeCeiling: 'allow_all' }],
+          [true, { modeCeiling: 'manual' }],
+        ])
+        expect(
+          detailLoads(fake)
+            .slice(loadsBefore)
+            .map(entry => entry.delivered),
+          'each notice loads both instances'
+        ).toEqual([true, true, true, true])
+        expect(
+          (within(firstCard).getByRole('radio', { name: 'Auto' }) as HTMLInputElement).checked,
+          'the draft is still Auto'
+        ).toBe(true)
+
+        await act(async () => {
+          fireEvent.click(within(firstCard).getByRole('button', { name: SAVE_LABEL }))
+        })
+        expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+        await confirmDialog()
+        await waitFor(() => expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible())
+        const guard = within(shownDialog()).getByText(RAISE_GUARD_LINE)
+        const table = within(shownDialog()).getByRole('table')
+        expect(guard.compareDocumentPosition(table) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(writes(fake), 'the stop sent no PUT').toHaveLength(2)
+        await settle()
+        expect(writes(fake), 'no PUT between the stop and the confirm').toHaveLength(2)
+
+        await confirmDialog()
+        await waitFor(() =>
+          expect(within(firstCard).queryByRole('button', { name: 'Edit' })).not.toBeNull()
+        )
+        expect(
+          writes(fake)
+            .slice(2)
+            .map(entry => [entry.applied, sent(entry)])
+        ).toEqual([[true, { modeCeiling: 'auto' }]])
+        first.unmount()
+        second.unmount()
+      })
+
+      describe('U25 (B2g, D3g) an unrelated spec change elsewhere reaches the dirty card through its notice load', () => {
+        it('a save that raises stops at the raise guard and lands after the new confirm', async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          const loadsBefore = detailLoads(fake).length
+          await contextRefChangedElsewhere(fake)
+          expect(
+            detailLoads(fake)
+              .slice(loadsBefore)
+              .map(entry => entry.delivered),
+            'the notice load reached the card'
+          ).toEqual([true])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Auto'])
+
+          await clickSave()
+          expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+          await confirmDialog()
+          await waitFor(() =>
+            expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible()
+          )
+          expect(writes(fake), 'the stop sent no PUT').toEqual([])
+          await confirmDialog()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'auto' }],
+          ])
+          expect(fake.stored('foo').spec.contextRef, "the other writer's change").toBe('ctx-b')
+          tab.unmount()
+        })
+
+        it('a save that raises nothing lands at once, with no dialog', async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'auto' })
+          openEdit()
+          fireEvent.click(channelSwitch('slack'))
+          const loadsBefore = detailLoads(fake).length
+          await contextRefChangedElsewhere(fake)
+          expect(
+            detailLoads(fake)
+              .slice(loadsBefore)
+              .map(entry => entry.delivered),
+            'the notice load reached the card'
+          ).toEqual([true])
+
+          await clickSave()
+          expect(cardDialog(), 'no dialog').toBeNull()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(cardMessage()).toBeNull()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'auto', channels: { slack: { allowModeChange: false } } }],
+          ])
+          tab.unmount()
+        })
+      })
+
+      describe("U36 (B2h, D3g) this instance's own per-tool save, then the card's raise", () => {
+        it("the per-tool save's read had the base generation: the raise lands with no stop (one dialog, one confirm, one card PUT)", async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          // Dirty before the per-tool save: a clean card would take the
+          // generation from the load the save starts, with or without m6.
+          expect(shownDirty()).toBe(true)
+          await perToolSaveHere()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual', tools: { http_request: true } }],
+          ])
+          expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft is still Auto').toEqual(['Auto'])
+
+          await clickSave()
+          expect(dialogRows()[0]).toMatchObject({ channel: 'Desktop' })
+          expect(within(shownDialog()).queryByText(RAISE_GUARD_LINE)).toBeNull()
+          await confirmDialog()
+          // The save ends in the read view, or in a raise-guard stop's dialog.
+          await waitFor(() => expect(editButton() ?? cardDialog()).not.toBeNull())
+          expect(screen.queryByText(RAISE_GUARD_LINE), 'no raise-guard stop').toBeNull()
+          expect(writes(fake), "the card's PUT followed the confirm").toHaveLength(2)
+          expect(cardDialog(), 'no second dialog').toBeNull()
+          expect(editButton()).not.toBeNull()
+          expect(cardMessage()).toBeNull()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual', tools: { http_request: true } }],
+            [true, { modeCeiling: 'auto', tools: { http_request: true } }],
+          ])
+          expect(reads(fake), "the per-tool save's read and the card's one read").toHaveLength(2)
+          tab.unmount()
+        })
+
+        it("partner: another writer's raise and its switch back came before the per-tool save; the card's raise still stops at the raise guard", async () => {
+          const { fake, tab } = await showTab({ modeCeiling: 'manual' })
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fake.writeExternal('foo', spec => {
+            ;(spec.approval as Block).modeCeiling = 'auto'
+          })
+          fake.writeExternal('foo', spec => {
+            ;(spec.approval as Block).modeCeiling = 'manual'
+          })
+          await perToolSaveHere()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual', tools: { http_request: true } }],
+          ])
+
+          await clickSave()
+          await confirmDialog()
+          await waitFor(() =>
+            expect(within(shownDialog()).getByText(RAISE_GUARD_LINE)).toBeVisible()
+          )
+          expect(writes(fake), 'the per-tool PUT only').toHaveLength(1)
+          await confirmDialog()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])[1]).toEqual([
+            true,
+            { modeCeiling: 'auto', tools: { http_request: true } },
+          ])
+          tab.unmount()
+        })
+      })
+
+      describe("U8 (B4s, S11, D7) on an inheriting agent with the card in Edit, this tab's switch creates the block", () => {
+        it('the inheriting banner goes, and with no policy chosen "Everyone" is checked', async () => {
+          const { fake, tab } = await showTab(undefined)
+          expect(screen.getByText(INHERITING_BANNER_TEXT)).toBeVisible()
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(channelSwitch('slack'))
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual([])
+          // The load the switch's notice starts is held, so what shows comes
+          // from the switch's own write.
+          const noticeLoad = fake.hold({ method: 'GET', path: FOO_DETAIL })
+          await clickSetToManual()
+          await switchEnded()
+
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+          ])
+          expect(
+            detailLoads(fake).map(entry => entry.delivered),
+            'the first load, and the held notice load'
+          ).toEqual([true, false])
+          expect(screen.queryByText(INHERITING_BANNER_TEXT)).toBeNull()
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          expect(channelSwitch('slack').checked, 'the rest of the draft stays').toBe(false)
+
+          await act(async () => {
+            noticeLoad.deliverNow()
+          })
+          await settle()
+          expect(screen.queryByText(INHERITING_BANNER_TEXT)).toBeNull()
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
+          tab.unmount()
+        })
+
+        it('with "Nobody (Desktop only)" chosen first it stays checked, and the next Save sends Manual and cli_only', async () => {
+          const { fake, tab } = await showTab(undefined)
+          openEdit()
+          fireEvent.click(radio('Auto'))
+          fireEvent.click(radio('Nobody (Desktop only)'))
+          await clickSetToManual()
+          await switchEnded()
+
+          expect(screen.queryByText(INHERITING_BANNER_TEXT)).toBeNull()
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          await clickSave()
+          expect(cardDialog(), 'no longer a first save, and nothing rises').toBeNull()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+            [true, { modeCeiling: 'manual', defaultPolicy: 'cli_only' }],
+          ])
+          tab.unmount()
+        })
+      })
+
+      it('U27 (B4s, O-1, D12) a dirty card on an inheriting agent: this tab\'s per-tool first save with "Nobody (Desktop only)" ends inheriting, the draft stays Auto, and the next Save lands', async () => {
+        const { fake, tab } = await showTab(undefined)
+        openEdit()
+        fireEvent.click(radio('Auto'))
+        expect(within(group(WHO_CAN_RAISE_LABEL)).getByText(INHERITED_POLICY_TEXT)).toBeVisible()
+        await perToolSaveHere()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+        ])
+
+        expect(within(group(WHO_CAN_RAISE_LABEL)).queryByText(INHERITED_POLICY_TEXT)).toBeNull()
+        expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
+        expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Auto'])
+        await clickSave()
+        expect(dialogRows()[0]).toEqual({
+          channel: 'Desktop',
+          now: resultLineOf({ defaultPolicy: 'cli_only' }, 'rpc').text,
+          after: resultLineOf({ defaultPolicy: 'cli_only', modeCeiling: 'auto' }, 'rpc').text,
+          added: null,
+        })
+        await confirmDialog()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(cardMessage(), 'no conflict').toBeNull()
+        expect(writes(fake)).toHaveLength(2)
+        expect(storedApproval(fake)).toEqual({
+          defaultPolicy: 'cli_only',
+          modeCeiling: 'auto',
+          tools: { http_request: true },
+        })
+        tab.unmount()
+      })
+
+      it('M-B1-3 (O-1) a clean card on an inheriting agent: this tab\'s per-tool first save leaves it clean with "Nobody (Desktop only)" checked and no "changed elsewhere"; after Slack off, Save lands with cli_only', async () => {
+        const { fake, tab } = await showTab(undefined)
+        openEdit()
+        expect(shownDirty()).toBe(false)
+        await perToolSaveHere()
+
+        expect(shownDirty()).toBe(false)
+        expect(saveButton()).toBeDisabled()
+        expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
+        expect(editNotices(), "this tab's own write is not from elsewhere").toEqual([])
+
+        fireEvent.click(channelSwitch('slack'))
+        await clickSave()
+        expect(cardDialog(), 'Slack off raises nothing').toBeNull()
+        await waitFor(() => expect(editButton()).not.toBeNull())
+        expect(cardMessage(), 'no conflict').toBeNull()
+        expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+          [true, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+          [
+            true,
+            {
+              defaultPolicy: 'cli_only',
+              tools: { http_request: true },
+              channels: { slack: { allowModeChange: false } },
+            },
+          ],
+        ])
+        tab.unmount()
+      })
+
+      describe("§6.9 step 3: the block appears while the card's first save runs", () => {
+        /**
+         * An inheriting agent; the card's draft is `mode` with `policy`. Save,
+         * confirm the first-save dialog, and hold the save's read, which the
+         * fake answers from the Host as it is when the read arrives. Returns
+         * the held read. Its PUT then carries that read's version.
+         */
+        async function firstSaveHeld(
+          fake: FakeControlApi,
+          mode: string,
+          policy: string
+        ): Promise<FakeHold> {
+          openEdit()
+          fireEvent.click(radio(mode))
+          fireEvent.click(radio(policy))
+          await clickSave()
+          const cardRead = fake.hold({ method: 'GET', path: FOO })
+          await confirmDialog()
+          await act(async () => {
+            await cardRead.arrived
+          })
+          return cardRead
+        }
+
+        it('card created by this tab while saving (per-tool first save): the card says to save again, keeps its draft, takes the block once the save has settled, and its next Save lands', async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
+          await perToolSaveHere()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { defaultPolicy: 'cli_only', tools: { http_request: true } }],
+          ])
+          // The rule waits for the save to settle: the running save's card still inherits.
+          expect(manualDetails()).toEqual([manualDescription(CLUSTER_DEFAULT_SKIP_TEXT)])
+
+          await act(async () => {
+            cardRead.deliverNow()
+          })
+          await waitFor(() => expect(cardMessage()).not.toBeNull())
+          expect(cardMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          expect(cardMessage()).toHaveFocus()
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Auto'])
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Everyone'])
+          // Its PUT carried the version of a read before the block, met a 409,
+          // and the retry's read found the block (step 3).
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            "the per-tool PUT, then the card's"
+          ).toEqual([
+            [true, 200],
+            [false, 409],
+          ])
+          await settle()
+          expect(manualDetails(), 'the base has the block now').toEqual([
+            manualDescription(NO_SKIP_TEXT),
+          ])
+
+          await clickSave()
+          await confirmDialog()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(cardMessage()).toBeNull()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
+            true,
+            { defaultPolicy: 'channel_users', modeCeiling: 'auto', tools: { http_request: true } },
+          ])
+          tab.unmount()
+        })
+
+        it('partner: a block another writer created while the save ran stops it as created elsewhere, and the card still inherits', async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Auto', 'Everyone')
+          fake.writeExternal('foo', spec => {
+            spec.approval = { defaultPolicy: 'cli_only', tools: { http_request: true } }
+          })
+          await act(async () => {
+            notifyHostChanged('foo')
+          })
+          await settle()
+
+          await act(async () => {
+            cardRead.deliverNow()
+          })
+          await waitFor(() => expect(cardMessage()).not.toBeNull())
+          expect(cardMessage()?.textContent).toBe(APPROVAL_CREATED_ELSEWHERE_MESSAGE)
+          await settle()
+          expect(manualDetails()).toEqual([manualDescription(CLUSTER_DEFAULT_SKIP_TEXT)])
+          expect(checkedIn(HIGHEST_MODE_LABEL), 'the draft is kept').toEqual(['Auto'])
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            "the card's PUT, refused: the version had moved"
+          ).toEqual([[false, 409]])
+          tab.unmount()
+        })
+
+        it('card created by this tab while saving (switch): the card says to save again; once settled it takes the block, Manual and the switch notice, and its next Save lands', async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Manual', 'Nobody (Desktop only)')
+          await clickSetToManual()
+          await switchEnded()
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])).toEqual([
+            [true, { modeCeiling: 'manual' }],
+          ])
+          // Both rules wait for the save to settle.
+          expect(manualDetails()).toEqual([manualDescription(CLUSTER_DEFAULT_SKIP_TEXT)])
+          expect(editNotices()).toEqual([])
+
+          await act(async () => {
+            cardRead.deliverNow()
+          })
+          await waitFor(() => expect(cardMessage()).not.toBeNull())
+          // The save raises nothing, so the switch check lets its PUT go; the
+          // PUT meets a 409 and the retry's read finds the block (step 3).
+          expect(
+            writes(fake).map(entry => [entry.applied, entry.response?.status]),
+            "the switch's PUT, then the card's"
+          ).toEqual([
+            [true, 200],
+            [false, 409],
+          ])
+          expect(cardMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          await settle()
+          expect(editNotices()).toEqual([SWITCH_NOTICES.saved])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          expect(checkedIn(WHO_CAN_RAISE_LABEL)).toEqual(['Nobody (Desktop only)'])
+          expect(manualDetails()).toEqual([manualDescription(NO_SKIP_TEXT)])
+
+          await clickSave()
+          expect(cardDialog(), 'no longer a first save, and nothing rises').toBeNull()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
+            true,
+            { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+          ])
+          tab.unmount()
+        })
+
+        it('two switch runs while the save runs, the first creating the block and the second finding Manual: once settled the card has the block, Manual and the later notice', async () => {
+          const { fake, tab } = await showTab(undefined)
+          const cardRead = await firstSaveHeld(fake, 'Manual', 'Nobody (Desktop only)')
+          await clickSetToManual()
+          await switchEnded()
+          await clickSetToManual()
+          await switchEnded()
+          expect(
+            writes(fake).map(entry => [entry.applied, sent(entry)]),
+            'the second run found Manual'
+          ).toEqual([[true, { modeCeiling: 'manual' }]])
+
+          await act(async () => {
+            cardRead.deliverNow()
+          })
+          await waitFor(() => expect(cardMessage()).not.toBeNull())
+          expect(cardMessage()?.textContent).toBe(BLOCK_CREATED_SAVE_AGAIN_TEXT)
+          await settle()
+          expect(editNotices()).toEqual([SWITCH_NOTICES.already])
+          expect(checkedIn(HIGHEST_MODE_LABEL)).toEqual(['Manual'])
+          expect(manualDetails(), 'the block exists').toEqual([manualDescription(NO_SKIP_TEXT)])
+
+          await clickSave()
+          expect(cardDialog()).toBeNull()
+          await waitFor(() => expect(editButton()).not.toBeNull())
+          expect(writes(fake).map(entry => [entry.applied, sent(entry)])[2]).toEqual([
+            true,
+            { modeCeiling: 'manual', defaultPolicy: 'cli_only' },
+          ])
+          tab.unmount()
+        })
+      })
     })
   })
 })

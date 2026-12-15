@@ -72,6 +72,12 @@ export interface ApprovalsTabView {
    * as it was.
    */
   switchEvent: ModesCardSwitchEvent | null
+  /**
+   * The last per-tool save of this tab that saved while the tab showed this
+   * agent, as the Modes and channels card takes it (spec section 6.9, card
+   * state; D3g). Null until one does.
+   */
+  ownToolsWrite: ModesCardToolsWrite | null
 }
 
 /** A load's end, as the tab applies it. */
@@ -184,9 +190,16 @@ export type ModesCardInput = {
   source: ApprovalDisplayView['settingsSource']
   /**
    * Block-creating writes of this tab instance so far: the card's own first
-   * saves and the "Set to Manual now" runs that created the block.
+   * saves, the per-tool first saves and the "Set to Manual now" runs that
+   * created the block.
    */
   ownBlockCreations: number
+  /**
+   * A save of this card runs. A block-creating write of this tab that comes
+   * meanwhile is held, with its stored Host, and its rule applies once the
+   * save has settled (spec section 6.9 step 3).
+   */
+  saving: boolean
   /**
    * The card's `switchEvent`. A new one comes in the render that brings its
    * stored Host as new data, which tells this tab's own change from another
@@ -255,11 +268,19 @@ export type ModesCardSwitchEvent = {
   created: boolean
 }
 
-/** A per-tool save of this tab answered by its PUT (spec section 6.9, card state, D3g). */
+/**
+ * A per-tool save of this tab that saved (spec section 6.9, card state, D3g).
+ * Only one answered by its PUT carries a read generation, so only that one can
+ * move the card's base generation.
+ */
 export type ModesCardToolsWrite = {
   /** Grows with each save, so the card tells one save from the next. */
   seq: number
-  /** The generation of the fresh read whose PUT answered; undefined when unknown. */
+  /**
+   * The generation of the fresh read whose PUT answered
+   * (`ToolsSaveOutcome`'s `readGeneration`); undefined for a save decided by
+   * a re-read, or a read with no generation.
+   */
   readGeneration: number | undefined
   /** The answer's generation; undefined when unknown. */
   generation: number | undefined
@@ -304,6 +325,11 @@ export type ModesCardSaveRun = {
   editSession: number
   /** The `onSettled` of the render where Save was pressed. */
   report: ModesCardProps['onSettled']
+  /**
+   * `ownBlockCreations` when Save was pressed: a count above it when the save
+   * stops at the inheritance check means this tab created the block meanwhile.
+   */
+  creationsAtSave: number
 }
 
 /**
@@ -325,6 +351,12 @@ export type ModesCardMessage = {
   outcome: Exclude<SettingsSaveOutcome, { kind: 'saved' | 'generation_moved' }>
   /** An `error` raised in the edit session still open: offer Retry, which is Save. */
   retry: boolean
+  /**
+   * A `created_elsewhere` stop whose block a write of this tab created while
+   * the save ran: it shows `BLOCK_CREATED_SAVE_AGAIN_TEXT` (spec section 6.9
+   * step 3). False for every other outcome.
+   */
+  createdHere: boolean
 }
 
 export type ModesCardDialogProps = {
@@ -357,14 +389,15 @@ export type ModesCardProps = {
   loadPending: boolean
   /**
    * Block-creating writes of this tab instance so far: the card's own first
-   * saves and the "Set to Manual now" runs that created the block.
+   * saves, the per-tool first saves and the "Set to Manual now" runs that
+   * created the block.
    */
   ownBlockCreations: number
   /** The card's heading, which the tab focuses after a Retry that loads. */
   headingRef?: Ref<HTMLHeadingElement>
   /** The last switch run of this tab that stored Manual or found it; null before one. */
   switchEvent: ModesCardSwitchEvent | null
-  /** The last per-tool save of this tab answered by its PUT; null before one. */
+  /** The last per-tool save of this tab that saved; null before one. */
   ownToolsWrite: ModesCardToolsWrite | null
   /**
    * Every card save that ends: not a stop whose dialog asks again in the same

@@ -18,7 +18,10 @@
  * outcome, a block-creating write, a raise-guard stop, and a per-tool save
  * answered by its PUT. In one render the new data is taken first, then the
  * rule for a block-creating write, which changes only a card still dirty;
- * the card applies a switch outcome after both (`applySwitchOutcome`).
+ * the card applies a switch outcome and a per-tool save after both
+ * (`applySwitchOutcome`, `applyOwnToolsWrite`). While a save of the card
+ * runs, a block-creating write is held with the Host it stored, and its rule
+ * applies once the save has settled (spec section 6.9 step 3).
  *
  * The card in Edit has one notice: "changed elsewhere" for new data that
  * changed a clean card and came with no write of this tab, or the switch's
@@ -63,10 +66,18 @@ export type { CardDraft, ModesCardState } from './types'
 type Source = ModesCardInput['source']
 
 /**
+ * What the rule for a block-creating write reads: the Host the card took with
+ * that write, and its settings source's generation.
+ */
+type CreationData = { stored: HostResource | null; generation: number | undefined }
+
+/**
  * The card's state, the source that came with its `stored`, the block
  * creations taken, the number of the last switch event seen, and whether that
  * event's stored Host brought a clean open card another writer's change
  * (Ruling 37): its outcome then leaves "changed elsewhere" in place.
+ * `heldCreation` is a block-creating write that came while a save of the
+ * card ran, with its data; its rule waits for the save to settle.
  */
 type Held = {
   card: ModesCardState
@@ -74,6 +85,7 @@ type Held = {
   creations: number
   switchSeq: number
   switchForeign: boolean
+  heldCreation: CreationData | null
 }
 
 /** Telegram, email, Slack and Teams: the channels whose settings the card owns. */
@@ -349,22 +361,23 @@ function switchOnlyMoved(before: CardDraft, after: CardDraft, created: boolean):
 
 /**
  * A write of this instance created the block (spec section 6.9, "When a write
- * of this instance creates the block"; owner decision O-1). The render that
- * brings the counter usually brings the write's stored Host as `stored` and
- * `source`. In the display state's late-answer window it brings a newer load
- * instead: the write's answer was older than the load already shown, which
- * found no block. A dirty card then still takes existence from this write
- * while its source has no block, so its next Save stops at the inheritance
- * check and writes nothing (spec section 6.9 step 3).
+ * of this instance creates the block"; owner decision O-1). `from` is the data
+ * that came with the write: the render that brings the counter usually brings
+ * the write's stored Host as `stored` and `source`. In the display state's
+ * late-answer window it brings a newer load instead: the write's answer was
+ * older than the load already shown, which found no block. A dirty card then
+ * still takes existence from this write while its source has no block, so its
+ * next Save stops at the inheritance check and writes nothing (spec section
+ * 6.9 step 3).
  * A card that is still dirty after taking that data moves three things in its
  * base: existence, the generation, and `defaultPolicy` (the stored one, or
  * none). Every other base setting stays. The draft keeps every value, except
  * that a policy not chosen takes the stored one.
  */
-function takeOwnBlockCreation(held: Held): Held {
+function takeOwnBlockCreation(held: Held, from: CreationData): Held {
   const { card } = held
   if (!isDirtyState(card)) return held
-  const storedBlock = approvalBlockOf(card.stored)
+  const storedBlock = approvalBlockOf(from.stored)
   const block: Record<string, unknown> = { ...(card.base.block ?? {}) }
   if (
     storedBlock !== undefined &&
@@ -382,10 +395,26 @@ function takeOwnBlockCreation(held: Held): Held {
     ...held,
     card: {
       ...card,
-      base: { block, blockExists: true, generation: held.source.generation },
+      base: { block, blockExists: true, generation: from.generation },
       draft,
     },
   }
+}
+
+/**
+ * The rule for a block-creating write, or for one held while a save ran, once
+ * no save of the card runs (spec section 6.9 step 3). A write that comes while
+ * a save runs is held with its data, in place of an earlier one: every
+ * block-creating write leaves the block existing, and the later one's Host is
+ * the newer of this tab's own writes.
+ */
+function takeCreations(held: Held, ownWrite: boolean, saving: boolean): Held {
+  const from: CreationData | null = ownWrite
+    ? { stored: held.card.stored, generation: held.source.generation }
+    : held.heldCreation
+  if (from === null) return held
+  if (saving) return { ...held, heldCreation: from }
+  return takeOwnBlockCreation({ ...held, heldCreation: null }, from)
 }
 
 function advance(held: Held, input: ModesCardInput): Held {
@@ -403,7 +432,7 @@ function advance(held: Held, input: ModesCardInput): Held {
   if (held.card.stored !== input.stored || !sameSource(held.source, input.source)) {
     next = takeData(next, input.stored, input.source, ownWrite, switchEvent)
   }
-  if (ownWrite) next = takeOwnBlockCreation(next)
+  next = takeCreations(next, ownWrite, input.saving)
   return next.creations === input.ownBlockCreations
     ? next
     : { ...next, creations: input.ownBlockCreations }
@@ -457,7 +486,7 @@ function withBase(held: Held, change: (card: ModesCardState) => ModesCardState):
  * no frame shows the old data with the new input.
  */
 export function useModesCard(input: ModesCardInput): ModesCard {
-  const { stored, source, ownBlockCreations, switchEvent } = input
+  const { stored, source, ownBlockCreations, saving, switchEvent } = input
   const [held, setHeld] = useState<Held>(() => ({
     card: settledOn(stored, source, false, 0),
     source,
@@ -465,14 +494,18 @@ export function useModesCard(input: ModesCardInput): ModesCard {
     // An event the card mounts with is not new.
     switchSeq: switchEvent?.seq ?? 0,
     switchForeign: false,
+    heldCreation: null,
   }))
   if (
     held.card.stored !== stored ||
     !sameSource(held.source, source) ||
     held.creations !== ownBlockCreations ||
-    (switchEvent !== null && switchEvent.seq !== held.switchSeq)
+    (switchEvent !== null && switchEvent.seq !== held.switchSeq) ||
+    (held.heldCreation !== null && !saving)
   ) {
-    setHeld(previous => advance(previous, { stored, source, ownBlockCreations, switchEvent }))
+    setHeld(previous =>
+      advance(previous, { stored, source, ownBlockCreations, saving, switchEvent })
+    )
   }
 
   const edit = useCallback(() => {

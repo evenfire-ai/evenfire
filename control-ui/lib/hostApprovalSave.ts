@@ -247,7 +247,11 @@ export type ToolsSaveInput = {
  *   when there is one: the write capped Telegram, Slack or Teams sessions
  *   (a first save choosing `cli_only`), and the caller shows step 10's
  *   sentence for each (`approvalWarningSentences`). A read carries no
- *   warnings, so a save whose answer was lost shows none.
+ *   warnings, so a save whose answer was lost shows none. `readGeneration`
+ *   is the `metadata.generation` of the fresh read whose PUT answered, set
+ *   only with `via: 'response'` and only when that read had one: the
+ *   Modes and channels card compares it with its base generation (spec
+ *   section 6.9, card state; D3g).
  * - `conflict`: `tools` changed since the base (`TOOLS_CHANGED_MESSAGE`).
  * - `created_elsewhere`: the block appeared or disappeared since the base
  *   (`APPROVAL_CREATED_ELSEWHERE_MESSAGE`).
@@ -277,6 +281,7 @@ export type ToolsSaveOutcome =
       stored: HostResource
       via: 'response' | 'reread'
       approvalWarnings?: ApprovalWarningCode[]
+      readGeneration?: number
     }
   | { kind: 'conflict' }
   | { kind: 'created_elsewhere' }
@@ -646,12 +651,16 @@ export async function saveTools(input: ToolsSaveInput): Promise<ToolsSaveOutcome
       }
     }
     // Step 10, with the answer's approval warnings: `stored` is without them.
+    // The generation of this attempt's read, which the PUT's version came
+    // from, tells the card whether anything changed `spec` before this write.
     const approvalWarnings = approvalWarningCodesOf(after.answer)
+    const readGeneration = generationOf(fresh)
     return {
       kind: 'saved',
       stored: after.stored,
       via: 'response',
       ...(approvalWarnings.length > 0 ? { approvalWarnings } : {}),
+      ...(readGeneration === undefined ? {} : { readGeneration }),
     }
   }
   return { kind: 'gave_up', message: GAVE_UP_MESSAGE }
