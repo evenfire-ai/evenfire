@@ -684,6 +684,18 @@ describe('Teams attachments', () => {
     expect(logged('cron_result_deliver_failed')).toHaveLength(1)
     expect(logged('attachment_failure_notice_failed')).toHaveLength(1)
   })
+
+  it('of a result with no text that fail while their notice is posted are acknowledged once (T-L4-5)', async () => {
+    const h = await setup([scheduled('teams', '', { attachments: [DOCUMENT] })])
+    teamsRefuses = text => text.includes('result.txt')
+    await h.poll()
+
+    // Witness: the attachment was tried and failed, then the notice was posted, with no blank before them.
+    expect(teamsPosts).toEqual([expect.stringContaining('result.txt'), ATTACHMENTS_FAILED])
+    expect(logged('attachment_delivery_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    expect(logged('attachment_failure_notice_failed')).toEqual([])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
 })
 
 describe('Telegram attachments', () => {
