@@ -1525,13 +1525,22 @@ describe('helper sub-agents stage 1', () => {
     } finally {
       vi.useRealTimers()
     }
-    const helperEvents = harness.governedEvents.filter(e => e.sourceEventId.includes(':helper:'))
+    // Helper ids carry the marker inside control-api's grammar:
+    // task:<id>:llm:h<key>-… and task:<id>:tool:h<key>-…
+    const helperEvents = harness.governedEvents.filter(e =>
+      /^task:[^:]+:(llm|tool):h\d+-\d+-[^:]+$/.test(e.sourceEventId)
+    )
     const toolEvents = helperEvents.filter(e => e.eventType === 'tool_call')
     const llmEvents = helperEvents.filter(e => e.eventType === 'llm_call')
     expect(toolEvents).toHaveLength(2)
     expect(new Set(toolEvents.map(e => e.sourceEventId)).size).toBe(2)
+    expect(toolEvents.map(e => e.sourceEventId).sort()).toEqual([
+      `task:${harness.currentTaskId}:tool:h1-0-same-call`,
+      `task:${harness.currentTaskId}:tool:h1-1-same-call`,
+    ])
     expect(llmEvents).toHaveLength(4)
     expect(new Set(llmEvents.map(e => e.sourceEventId)).size).toBe(4)
+    for (const event of helperEvents) expect(event.payload).not.toHaveProperty('helper')
     expect(new Set(harness.governedEvents.map(e => e.sourceEventId)).size).toBe(
       harness.governedEvents.length
     )

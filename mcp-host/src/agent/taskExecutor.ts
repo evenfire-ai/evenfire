@@ -348,47 +348,6 @@ function requestCarriesImage(messages: readonly ChatMessage[]): boolean {
   return messages.some(message => message.contentParts?.some(part => part.type === 'image'))
 }
 
-/**
- * The governed payload of a helper event: the typed fields the parent's own
- * event of that kind carries, with the model on `llm_call` as the parent's
- * `llm_call` has it. The helper marker stays in the source event id
- * (`task:<id>:helper:<key>:…`): control-api rejects a payload key outside its
- * allowlist (`assertSafeEventPayload`, SAFE_METADATA_KEYS), so the emitter's
- * `helper` field is not forwarded.
- */
-function helperGovernedPayload(
-  kind: 'llm_call' | 'tool_call',
-  payload: Record<string, unknown>,
-  model: string
-): {
-  status?: string
-  tool_name?: string
-  tool_kind?: 'internal_tool' | 'mcp_server_tool' | 'workflow'
-  tool_source_ref?: string
-  model?: string
-  attempt?: number
-} {
-  const status = typeof payload.status === 'string' ? { status: payload.status } : {}
-  if (kind === 'llm_call') {
-    return {
-      ...status,
-      model,
-      ...(typeof payload.attempt === 'number' ? { attempt: payload.attempt } : {}),
-    }
-  }
-  const toolKind = payload.tool_kind
-  return {
-    ...status,
-    ...(typeof payload.tool_name === 'string' ? { tool_name: payload.tool_name } : {}),
-    ...(toolKind === 'internal_tool' || toolKind === 'mcp_server_tool' || toolKind === 'workflow'
-      ? { tool_kind: toolKind }
-      : {}),
-    ...(typeof payload.tool_source_ref === 'string'
-      ? { tool_source_ref: payload.tool_source_ref }
-      : {}),
-  }
-}
-
 export interface TaskExecutorDeps {
   conversationManager: ConversationManager
   llmProvider: SingleTurnProvider
@@ -2545,11 +2504,13 @@ export class TaskExecutor {
       createTokenCounter: () => this.createHelperTokenCounter(),
       consumeParentIteration: () => this.executionBudget.consumeIteration(),
       governed: {
+        // The emitter's payload already holds only allowlisted keys; `model`
+        // is added on `llm_call`, as on the parent's own `llm_call`.
         record: (kind, key, payload, at) =>
           this.enqueueGovernedRunEvent(
             kind,
             key,
-            helperGovernedPayload(kind, payload, this.deps.modelName),
+            kind === 'llm_call' ? { ...payload, model: this.deps.modelName } : payload,
             at
           ),
       },

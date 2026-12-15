@@ -1134,10 +1134,11 @@ describe('buildHelperLoop over the parent executor', () => {
     const tool = events.filter(event => event.eventType === 'tool_call')
     expect(llm.length).toBe(2)
     expect(tool.length).toBe(1)
-    for (const event of [...llm, ...tool]) {
-      expect(event.sourceEventId.startsWith(`task:${task.id}:helper:k1:`)).toBe(true)
-      expect(event.payload).not.toHaveProperty('helper')
+    for (const event of llm) {
+      expect(event.sourceEventId.startsWith(`task:${task.id}:llm:hk1-`)).toBe(true)
     }
+    expect(tool[0]!.sourceEventId).toMatch(new RegExp(`^task:${task.id}:tool:hk1-[^:]+$`))
+    for (const event of [...llm, ...tool]) expect(event.payload).not.toHaveProperty('helper')
     expect(llm[0]!.payload).toEqual({ status: 'succeeded', attempt: 1, model: 'claude-test' })
     expect(tool[0]!.payload).toEqual({
       status: 'succeeded',
