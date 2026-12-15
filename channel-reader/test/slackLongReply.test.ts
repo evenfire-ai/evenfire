@@ -894,6 +894,7 @@ describe('Slack answer delivery without edit', () => {
     const outcome = await deliverSlackAnswerOutcome(
       {
         taskId: 'task-thread',
+        retryWhenNothingPosted: false,
         post: async (content, fallbackText) => {
           const ts = await slack.sendMessage(
             'D123',
@@ -1618,7 +1619,8 @@ describe('Slack answers sent by the reader as Markdown blocks', () => {
     attachments,
     cronJobId: 'cron-1',
     cronJobName: 'report',
-    timestamp: '2026-11-16T04:43:00.000Z',
+    // A result as mcp-host stores it: its age decides whether a failed post is told.
+    timestamp: new Date().toISOString(),
   })
 
   afterEach(() => {
@@ -1738,6 +1740,27 @@ describe('Slack answers sent by the reader as Markdown blocks', () => {
     )
   })
 
+  // R1-H1: the reply of a create has no retry, so a refused first piece is
+  // told with the error text and the attachments do not follow.
+  it('a create whose first piece Slack refuses once ends in the error text (T-H1-6)', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const [first] = messagesOf(THREE_PIECES)
+    const h = await slackReader({})
+    h.rpc.sendMessage.mockResolvedValueOnce({
+      ...completedResult(THREE_PIECES),
+      attachments: [IMAGE],
+    } as never)
+    h.client.chat.postMessage.mockRejectedValueOnce(slackRefusal('internal_error'))
+
+    await progressHandle(h.instance).handleMessageWithProgress(slackMessage('report'), h.adapter)
+
+    expect(h.posts().map(post => post.text)).toEqual([first!.text, runErrorText(true)])
+    // Witness: the refusal was logged by the reply path.
+    expect(jsonLines(errors, 'slack_api_error')).toContainEqual(
+      expect.objectContaining({ op: 'chat.postMessage', messageId: '1710000000.000001' })
+    )
+  })
+
   it('a scheduled result posts every piece and the attachments, then is acknowledged', async () => {
     const answer = `${TABLE}\n\n${THREE_PIECES}`
     const pieces = messagesOf(answer)
@@ -1765,8 +1788,8 @@ describe('Slack answers sent by the reader as Markdown blocks', () => {
 
     await pollCronResults(h.instance)
 
-    // The answer and then the error text were tried.
-    expect(h.posts().map(post => post.text)).toEqual(['A short report.', runErrorText(true)])
+    // Only the answer was tried: a result under 10 minutes old gets no error text (R1-H1).
+    expect(h.posts().map(post => post.text)).toEqual(['A short report.'])
     expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
     expect(jsonLines(errors, 'cron_result_deliver_failed')).toHaveLength(1)
     expect(jsonLines(errors, 'slack_api_error')).toContainEqual(

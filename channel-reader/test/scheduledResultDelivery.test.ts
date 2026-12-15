@@ -166,7 +166,7 @@ async function connectedAdapter(medium: Medium): Promise<ChannelAdapter> {
 function scheduled(
   medium: Medium,
   response: string,
-  options: { id?: string; attachments?: Attachment[] } = {}
+  options: { id?: string; attachments?: Attachment[]; timestamp?: string } = {}
 ) {
   return {
     id: options.id ?? 'result-1',
@@ -175,9 +175,14 @@ function scheduled(
     ...(options.attachments ? { attachments: options.attachments } : {}),
     cronJobId: 'job-1',
     cronJobName: 'Nightly report',
-    timestamp: '2026-11-16T04:43:00.000Z',
+    // The time mcp-host stored the result. Its age decides whether a Slack
+    // result of which nothing was posted is told (R1-H1).
+    timestamp: options.timestamp ?? new Date().toISOString(),
   }
 }
+
+/** A result stored 11 minutes ago: past the silent retries of a Slack result. */
+const old = (): string => new Date(Date.now() - 11 * MINUTE).toISOString()
 
 async function setup(results: Array<ReturnType<typeof scheduled>>, only?: ChannelAdapter) {
   const medium = results[0]!.origin.channelType
@@ -253,18 +258,92 @@ describe('scheduled results on Slack', () => {
     expect(h.acknowledged()).toEqual(['result-1'])
   })
 
-  // T-S22-1 (R182): the post of a short result throws once and the error text
-  // is then posted. The error text counts as posted, so the result is
-  // acknowledged once and not posted again.
-  it('a short result whose post fails once ends in the error text and is acknowledged once (T-S22-1)', async () => {
+  // T-H1-1 (R1-H1, reverses R182): the post of a short result throws once.
+  // Nothing of it is in the channel and the code can clear, so no error text
+  // is posted and the result is not acknowledged; the attempt a minute later
+  // posts it and acknowledges it.
+  it.each(['internal_error', 'invalid_blocks'])(
+    'a short result whose post fails once (%s) is not told and is posted a minute later (T-H1-1)',
+    async code => {
+      vi.useFakeTimers()
+      const h = await setup([scheduled('slack', 'All good.')])
+      providers.slack.postMessage.mockRejectedValueOnce(slackRefusal(code))
+      await h.poll()
+
+      // Witness: the post was tried; nothing else was written.
+      expect(slackPosts()).toEqual(['All good.'])
+      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+      expect(logged('cron_result_deliver_failed')).toMatchObject([
+        { cronResultId: 'result-1', message: 'slack_cron_result_unposted' },
+      ])
+
+      vi.advanceTimersByTime(MINUTE)
+      await h.poll()
+      expect(slackPosts()).toEqual(['All good.', 'All good.'])
+      expect(h.acknowledged()).toEqual(['result-1'])
+      expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  // T-H1-2 (R1-H1): Slack refuses the result's block every time. It is tried
+  // once a minute without a word while it is under 10 minutes old; the attempt
+  // at 10 minutes tells the error text, which has no block, and acknowledges.
+  it('a result Slack always refuses is tried without a word for 10 minutes, then told and acknowledged (T-H1-2)', async () => {
+    vi.useFakeTimers()
     const h = await setup([scheduled('slack', 'All good.')])
+    let ids = 0
+    providers.slack.postMessage.mockImplementation(async (args: { blocks?: unknown }) => {
+      if (args.blocks) throw slackRefusal('invalid_blocks')
+      return { ok: true, ts: `1710000002.00000${++ids}` }
+    })
+    await h.poll()
+    for (let elapsed = POLL; elapsed < 10 * MINUTE; elapsed += POLL) {
+      vi.advanceTimersByTime(POLL)
+      await h.poll()
+    }
+
+    // At 9 min 58 s: the attempts at 0, 60, ..., 540 s.
+    expect(slackPosts()).toEqual(Array.from({ length: 10 }, () => 'All good.'))
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+
+    vi.advanceTimersByTime(POLL)
+    await h.poll()
+    expect(slackPosts()).toHaveLength(12)
+    expect(slackPosts().slice(-2)).toEqual(['All good.', runErrorText(true)])
+    expect(h.acknowledged()).toEqual(['result-1'])
+  })
+
+  // T-H1-3 (R1-H1): the edges of the 10 minutes. A timestamp that does not
+  // parse is told at once.
+  it.each([
+    {
+      age: '10 min - 1 ms',
+      stamp: () => new Date(Date.now() - (10 * MINUTE - 1)).toISOString(),
+      told: false,
+    },
+    {
+      age: 'exactly 10 min',
+      stamp: () => new Date(Date.now() - 10 * MINUTE).toISOString(),
+      told: true,
+    },
+    { age: 'not a date', stamp: () => 'not-a-date', told: true },
+  ])('a result $age old whose post fails once is told: $told (T-H1-3)', async ({ stamp, told }) => {
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-11-16T04:43:00.000Z'))
+    const h = await setup([scheduled('slack', 'All good.', { timestamp: stamp() })])
     providers.slack.postMessage.mockRejectedValueOnce(slackRefusal())
     await h.poll()
 
-    // Witness: the error text was posted after the refused result.
-    expect(slackPosts()).toEqual(['All good.', runErrorText(true)])
-    expect(h.acknowledged()).toEqual(['result-1'])
-    expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    if (told) {
+      expect(slackPosts()).toEqual(['All good.', runErrorText(true)])
+      expect(h.acknowledged()).toEqual(['result-1'])
+      expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+    } else {
+      // Witness: the post was tried.
+      expect(slackPosts()).toEqual(['All good.'])
+      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+      expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    }
   })
 
   it('a result that Slack took in part is acknowledged even when the error text fails', async () => {
@@ -292,24 +371,27 @@ describe('scheduled results on Slack', () => {
     ])
   })
 
-  it.each(['internal_error', 'channel_not_found'])(
-    'a result that cannot be posted (%s) is not acknowledged',
-    async code => {
-      const h = await setup([scheduled('slack', 'All good.')])
-      providers.slack.postMessage.mockRejectedValue(slackRefusal(code))
-      await h.poll()
+  it.each([
+    // A code that can clear: no error text for a result under 10 minutes old (R1-H1).
+    { code: 'internal_error', posts: () => ['All good.'] },
+    // A permanent code: the error text is still tried.
+    { code: 'channel_not_found', posts: () => ['All good.', runErrorText(false)] },
+  ])('a result that cannot be posted ($code) is not acknowledged', async ({ code, posts }) => {
+    const h = await setup([scheduled('slack', 'All good.')])
+    providers.slack.postMessage.mockRejectedValue(slackRefusal(code))
+    await h.poll()
 
-      expect(slackPosts()[0]).toBe('All good.')
-      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
-      expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'result-1' }])
-    }
-  )
+    expect(slackPosts()).toEqual(posts())
+    expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+    expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+  })
 
   it('a result sent while Slack is disconnected is not acknowledged', async () => {
     const h = await setup([scheduled('slack', 'All good.')], new SlackAdapter())
     await h.poll()
 
-    expect(h.sendMessage).toHaveBeenCalled()
+    // Only the result: no error text for a result under 10 minutes old (R1-H1).
+    expect(h.sendMessage).toHaveBeenCalledTimes(1)
     expect(slackPosts()).toEqual([])
     expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
   })
@@ -327,16 +409,17 @@ describe('scheduled results on Slack', () => {
     expect(h.acknowledged()).toEqual(['result-1'])
   })
 
-  it('the attachments also follow a posted error text, and none follow a result not posted', async () => {
+  // T-H1-4 (R1-H1)
+  it('the attachments also follow the error text of a result older than 10 minutes, and none follow a result not posted (T-H1-4)', async () => {
     const h = await setup([
-      scheduled('slack', 'First.', { id: 'told', attachments: [PHOTO] }),
+      scheduled('slack', 'First.', { id: 'told', attachments: [PHOTO], timestamp: old() }),
       scheduled('slack', 'Second.', { id: 'unposted', attachments: [DOCUMENT] }),
     ])
     h.sendMessage
       .mockRejectedValueOnce(slackRefusal())
       .mockResolvedValueOnce('1710000001.000001')
       .mockResolvedValueOnce('1710000001.000002')
-      .mockRejectedValue(slackRefusal())
+      .mockRejectedValueOnce(slackRefusal())
     await h.poll()
 
     expect(h.sendMessage.mock.calls.map(call => [call[1], call[3]])).toEqual([
@@ -344,7 +427,6 @@ describe('scheduled results on Slack', () => {
       [runErrorText(true), undefined],
       ['', [PHOTO]],
       ['Second.', undefined],
-      [runErrorText(true), undefined],
     ])
     expect(h.acknowledged()).toEqual(['told'])
   })
@@ -369,8 +451,21 @@ describe('scheduled results on Slack', () => {
       expect(h.acknowledged()).toEqual(['result-1'])
     })
 
-    it('are told as an error when the upload fails, and acknowledged', async () => {
+    // T-H1-5 (R1-H1): nothing of the result landed, as for a failed post.
+    it('are not told and not acknowledged when the upload fails under 10 minutes (T-H1-5)', async () => {
       const h = await setup([scheduled('slack', FENCE)])
+      providers.slack.uploadV2.mockRejectedValue(slackRefusal())
+      await h.poll()
+
+      // Witness: the upload was tried.
+      expect(providers.slack.uploadV2).toHaveBeenCalledTimes(1)
+      expect(slackPosts()).toEqual([])
+      expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
+      expect(logged('cron_result_deliver_failed')).toMatchObject([{ cronResultId: 'result-1' }])
+    })
+
+    it('are told as an error when the upload fails 10 minutes after the run, and acknowledged (T-H1-5)', async () => {
+      const h = await setup([scheduled('slack', FENCE, { timestamp: old() })])
       providers.slack.uploadV2.mockRejectedValue(slackRefusal())
       await h.poll()
 
@@ -379,12 +474,14 @@ describe('scheduled results on Slack', () => {
     })
 
     it('are not acknowledged when the error text fails as well', async () => {
-      const h = await setup([scheduled('slack', FENCE)])
+      const h = await setup([scheduled('slack', FENCE, { timestamp: old() })])
       providers.slack.uploadV2.mockRejectedValue(slackRefusal())
       providers.slack.postMessage.mockRejectedValue(slackRefusal())
       await h.poll()
 
       expect(providers.slack.uploadV2).toHaveBeenCalledTimes(1)
+      // Witness: the error text was tried.
+      expect(slackPosts()).toEqual([runErrorText(true)])
       expect(h.rpc.acknowledgeCronResult).not.toHaveBeenCalled()
     })
   })
@@ -509,9 +606,8 @@ describe('one failed result', () => {
         scheduled(medium, 'second', { id: 'behind' }),
       ])
       teamsRefuses = text => text === 'first'
-      providers.slack.postMessage
-        .mockRejectedValueOnce(slackRefusal())
-        .mockRejectedValueOnce(slackRefusal())
+      // One refusal: a result under 10 minutes old gets no error text (R1-H1).
+      providers.slack.postMessage.mockRejectedValueOnce(slackRefusal())
       providers.telegram.sendMessage.mockRejectedValueOnce(new Error('telegram refused'))
       await h.poll()
 
