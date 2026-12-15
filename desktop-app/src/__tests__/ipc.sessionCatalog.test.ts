@@ -174,6 +174,36 @@ describe('chat tombstone channels', () => {
     )
   })
 
+  // A corrupt index can hold a tombstone with an empty chat id. The ack channel
+  // refuses an empty id for the whole batch, so listing it would block every
+  // other owed hide on every pass.
+  it('acknowledges the rest of the listed batch when the index holds an empty chat id', async () => {
+    await bindChatStoreForUser('user-a', 'test-env', { teamId: 'team-a' })
+    const store = requireChatStore()
+    for (const chatId of ['chat-1', 'chat-2']) {
+      await store.createChat('agent-b', chatId)
+      await store.deleteChat('agent-b', chatId, SCOPE)
+    }
+    const indexFile = path.join(base, 'test-env', 'user-a', 'agent-b', 'index.json')
+    const index = JSON.parse(await fs.readFile(indexFile, 'utf-8'))
+    index.deletedChatTombstones.find(
+      (tombstone: { chatId: string }) => tombstone.chatId === 'chat-1'
+    ).chatId = ''
+    await fs.writeFile(indexFile, JSON.stringify(index))
+
+    try {
+      const listed = await handler('chat:listUnackedTombstones')(trusted, { scope: SCOPE })
+      await handler('chat:ackTombstones')(trusted, { scope: SCOPE, acks: listed })
+
+      await expect(
+        handler('chat:listUnackedTombstones')(trusted, { scope: SCOPE })
+      ).resolves.toEqual([])
+    } finally {
+      // The temp base is shared by the whole file: leave no agent behind for other tests.
+      await fs.rm(path.dirname(indexFile), { recursive: true, force: true })
+    }
+  })
+
   it.each([
     [{ scope: SCOPE, acks: [{ agent: 'agent-a', chatId: 'c', rejectedCode: 'nope' }] }],
     [{ scope: SCOPE, acks: [{ agent: '', chatId: 'c' }] }],

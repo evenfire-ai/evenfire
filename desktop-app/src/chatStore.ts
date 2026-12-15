@@ -1875,8 +1875,9 @@ export class ChatStore {
    * acknowledged yet, read from the same view every save persists. Empty when
    * `scope` is not the bound identity: a pass started before an identity change
    * has nothing to send. An unreadable agent is skipped until it reads again.
-   * A chat id longer than the catalog accepts is left out: it can never be
-   * hidden there, and the acknowledgement channel refuses it.
+   * A chat id that is empty (a corrupt index) or longer than the catalog
+   * accepts is left out: it can never be hidden there, and the acknowledgement
+   * channel refuses it, which would reject every other ack of the batch.
    */
   async listUnackedTombstones(scope: ChatAuthorityScope): Promise<ChatTombstoneKey[]> {
     const current = this.authorityScope
@@ -1891,7 +1892,8 @@ export class ChatStore {
         ackedByChat.set(tombstone.chatId, (ackedByChat.get(tombstone.chatId) ?? false) || acked)
       }
       for (const [chatId, acked] of ackedByChat) {
-        if (!acked && codePointLength(chatId) <= MAX_CHAT_ID) unacked.push({ agent, chatId })
+        if (acked || chatId.length === 0 || codePointLength(chatId) > MAX_CHAT_ID) continue
+        unacked.push({ agent, chatId })
       }
     }
     return unacked
