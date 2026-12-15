@@ -1,5 +1,6 @@
 /**
- * E2E -- Approvals tab: per-tool overrides, the off switch and the version rule
+ * E2E -- Approvals tab: per-tool overrides, the off switch, the version rule and the
+ * Modes and channels card
  *
  * Drives the Approvals tab of the agent page (`/hosts/<name>/approval-settings`):
  *   HAT0. Sign in through the UI (session cookie); the old `/approvals` link redirects.
@@ -17,6 +18,7 @@
  *         each Result line the dialog listed under "After save".
  *   HAT7. Two synchronous clicks on the card's Save, and on its dialog's confirm, send
  *         one PUT each: counted in the browser and in control-api's Host write events.
+ *         Both put the Host's highest mode back as they found it.
  *
  * Auth: the admin session cookie set by the UI sign-in. API calls go through
  * `page.request` and the Control UI proxy (`/control-api`), so they reuse that cookie.
@@ -135,6 +137,22 @@ async function setModeCeiling(page: Page, ceiling: 'manual' | 'auto'): Promise<v
     return {
       ...spec,
       approval: { defaultPolicy: 'channel_users', ...spec.approval, modeCeiling: ceiling },
+    }
+  })
+  expect(status).toBe(200)
+}
+
+/**
+ * Put `modeCeiling` back as a test found it: the value it read before changing it, or
+ * no key when the Host had none. A versioned write that keeps the rest of the block.
+ */
+async function restoreModeCeiling(page: Page, original: unknown): Promise<void> {
+  const { status } = await putWithVersion(page, host => {
+    const spec = host.spec ?? {}
+    const { modeCeiling: _changed, ...approval } = spec.approval ?? {}
+    return {
+      ...spec,
+      approval: original === undefined ? approval : { ...approval, modeCeiling: original },
     }
   })
   expect(status).toBe(200)
@@ -286,7 +304,7 @@ async function clickTwiceSynchronously(
   }, target)
 }
 
-test.describe('Approvals tab E2E -- per-tool overrides, off switch, version rule', () => {
+test.describe('Approvals tab E2E -- per-tool overrides, off switch, version rule, card', () => {
   test.describe.configure({ mode: 'serial' })
 
   let page: Page
@@ -410,82 +428,96 @@ test.describe('Approvals tab E2E -- per-tool overrides, off switch, version rule
 
   test('HAT6. A card raise asks in its dialog; the confirm stores Auto as shown', async () => {
     await resetApprovalTools(page)
-    await setModeCeiling(page, 'manual')
-    const before = await readHost(page)
-    await openApprovalsTab(page)
-    await editCardHighestMode(page, 'Auto')
+    // The ceiling this test found: put back when it ends, even when an assertion fails.
+    const foundCeiling = (await readHost(page)).spec?.approval?.modeCeiling
+    try {
+      await setModeCeiling(page, 'manual')
+      const before = await readHost(page)
+      await openApprovalsTab(page)
+      await editCardHighestMode(page, 'Auto')
 
-    await modesCard(page).locator(CARD_SAVE).click()
-    const dialog = looseningDialog(page)
-    await expect(dialog).toBeVisible({ timeout: 10_000 })
-    const shown = await dialogAfterSaveLines(page)
-    // Manual to Auto raises Desktop at least, and nothing is sent before the confirm.
-    expect(Object.keys(shown)).toContain('Desktop')
-    expect((await readHost(page)).spec?.approval?.modeCeiling, 'before the confirm').toBe('manual')
-    await dialog.getByRole('button', { name: 'Save these changes', exact: true }).click()
+      await modesCard(page).locator(CARD_SAVE).click()
+      const dialog = looseningDialog(page)
+      await expect(dialog).toBeVisible({ timeout: 10_000 })
+      const shown = await dialogAfterSaveLines(page)
+      // Manual to Auto raises Desktop at least, and nothing is sent before the confirm.
+      expect(Object.keys(shown)).toContain('Desktop')
+      expect((await readHost(page)).spec?.approval?.modeCeiling, 'before the confirm').toBe(
+        'manual'
+      )
+      await dialog.getByRole('button', { name: 'Save these changes', exact: true }).click()
 
-    await expect(page.getByText('Modes and channels saved.').first()).toBeVisible({
-      timeout: 20_000,
-    })
-    await expect(modesCard(page).locator('[data-card-action="edit"]')).toBeVisible()
+      await expect(page.getByText('Modes and channels saved.').first()).toBeVisible({
+        timeout: 20_000,
+      })
+      await expect(modesCard(page).locator('[data-card-action="edit"]')).toBeVisible()
 
-    const stored = await readHost(page)
-    expect(stored.spec?.approval?.modeCeiling).toBe('auto')
-    // Only the highest mode changed: the policy and the channels are as before.
-    expect(stored.spec?.approval?.defaultPolicy).toEqual(before.spec?.approval?.defaultPolicy)
-    expect(stored.spec?.approval?.channels).toEqual(before.spec?.approval?.channels)
-    // The read view shows each Result line the dialog listed under "After save".
-    const lines = await cardResultLines(page)
-    for (const [channel, after] of Object.entries(shown)) {
-      expect(lines[channel], `${channel} Result line`).toBe(after)
+      const stored = await readHost(page)
+      expect(stored.spec?.approval?.modeCeiling).toBe('auto')
+      // Only the highest mode changed: the policy and the channels are as before.
+      expect(stored.spec?.approval?.defaultPolicy).toEqual(before.spec?.approval?.defaultPolicy)
+      expect(stored.spec?.approval?.channels).toEqual(before.spec?.approval?.channels)
+      // The read view shows each Result line the dialog listed under "After save".
+      const lines = await cardResultLines(page)
+      for (const [channel, after] of Object.entries(shown)) {
+        expect(lines[channel], `${channel} Result line`).toBe(after)
+      }
+    } finally {
+      await restoreModeCeiling(page, foundCeiling)
     }
   })
 
   test('HAT7. Two synchronous clicks on card Save, then on its confirm: one PUT each', async () => {
     await resetApprovalTools(page)
-    await setModeCeiling(page, 'auto')
-    const namespace = (await readHost(page)).metadata?.namespace ?? 'mcp-host'
-    const editButton = modesCard(page).locator('[data-card-action="edit"]')
+    // The ceiling this test found: put back when it ends, even when an assertion fails.
+    const foundCeiling = (await readHost(page)).spec?.approval?.modeCeiling
+    try {
+      await setModeCeiling(page, 'auto')
+      const namespace = (await readHost(page)).metadata?.namespace ?? 'mcp-host'
+      const editButton = modesCard(page).locator('[data-card-action="edit"]')
 
-    // Save: Auto to Manual lowers, so no dialog stands between Save and the write.
-    await openApprovalsTab(page)
-    await editCardHighestMode(page, 'Manual')
-    let sequence = await latestHostEventSequence(page, namespace)
-    let puts = recordHostPuts(page)
-    const saveClicks = await clickTwiceSynchronously(page, { selector: CARD_SAVE })
-    expect(saveClicks).toEqual({ matches: 1, enabledAfterClicks: true })
-    await expect(editButton).toBeVisible({ timeout: 30_000 })
-    await expect(looseningDialog(page)).toHaveCount(0)
-    expect((await readHost(page)).spec?.approval?.modeCeiling).toBe('manual')
-    // A second save would start at once; leave it time to show up in both counts.
-    await page.waitForTimeout(2_000)
-    expect(puts.stop(), 'browser PUTs after two clicks on Save').toEqual([200])
-    expect(
-      await hostWriteAttemptsAfter(page, namespace, sequence),
-      'control-api Host write attempts after two clicks on Save'
-    ).toBe(1)
+      // Save: Auto to Manual lowers, so no dialog stands between Save and the write.
+      await openApprovalsTab(page)
+      await editCardHighestMode(page, 'Manual')
+      let sequence = await latestHostEventSequence(page, namespace)
+      let puts = recordHostPuts(page)
+      const saveClicks = await clickTwiceSynchronously(page, { selector: CARD_SAVE })
+      expect(saveClicks).toEqual({ matches: 1, enabledAfterClicks: true })
+      await expect(editButton).toBeVisible({ timeout: 30_000 })
+      await expect(looseningDialog(page)).toHaveCount(0)
+      expect((await readHost(page)).spec?.approval?.modeCeiling).toBe('manual')
+      // A second save would start at once; leave it time to show up in both counts.
+      await page.waitForTimeout(2_000)
+      expect(puts.stop(), 'browser PUTs after two clicks on Save').toEqual([200])
+      expect(
+        await hostWriteAttemptsAfter(page, namespace, sequence),
+        'control-api Host write attempts after two clicks on Save'
+      ).toBe(1)
 
-    // Confirm: Manual to Auto raises, so Save opens the dialog, and its confirm sends.
-    await openApprovalsTab(page)
-    await editCardHighestMode(page, 'Auto')
-    await modesCard(page).locator(CARD_SAVE).click()
-    await expect(looseningDialog(page)).toBeVisible({ timeout: 10_000 })
-    sequence = await latestHostEventSequence(page, namespace)
-    puts = recordHostPuts(page)
-    const confirmClicks = await clickTwiceSynchronously(page, {
-      selector: '[role="alertdialog"] button',
-      text: 'Save these changes',
-    })
-    expect(confirmClicks).toEqual({ matches: 1, enabledAfterClicks: true })
-    await expect(editButton).toBeVisible({ timeout: 30_000 })
-    expect((await readHost(page)).spec?.approval?.modeCeiling).toBe('auto')
-    await page.waitForTimeout(2_000)
-    expect(puts.stop(), 'browser PUTs after two clicks on the confirm').toEqual([200])
-    expect(
-      await hostWriteAttemptsAfter(page, namespace, sequence),
-      'control-api Host write attempts after two clicks on the confirm'
-    ).toBe(1)
+      // Confirm: Manual to Auto raises, so Save opens the dialog, and its confirm sends.
+      await openApprovalsTab(page)
+      await editCardHighestMode(page, 'Auto')
+      await modesCard(page).locator(CARD_SAVE).click()
+      await expect(looseningDialog(page)).toBeVisible({ timeout: 10_000 })
+      sequence = await latestHostEventSequence(page, namespace)
+      puts = recordHostPuts(page)
+      const confirmClicks = await clickTwiceSynchronously(page, {
+        selector: '[role="alertdialog"] button',
+        text: 'Save these changes',
+      })
+      expect(confirmClicks).toEqual({ matches: 1, enabledAfterClicks: true })
+      await expect(editButton).toBeVisible({ timeout: 30_000 })
+      expect((await readHost(page)).spec?.approval?.modeCeiling).toBe('auto')
+      await page.waitForTimeout(2_000)
+      expect(puts.stop(), 'browser PUTs after two clicks on the confirm').toEqual([200])
+      expect(
+        await hostWriteAttemptsAfter(page, namespace, sequence),
+        'control-api Host write attempts after two clicks on the confirm'
+      ).toBe(1)
 
-    await resetApprovalTools(page)
+      await resetApprovalTools(page)
+    } finally {
+      await restoreModeCeiling(page, foundCeiling)
+    }
   })
 })
