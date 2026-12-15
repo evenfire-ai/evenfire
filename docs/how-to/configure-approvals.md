@@ -765,7 +765,8 @@ kubectl -n <namespace> patch host <name> --type=json \
 The patch needs `spec.approval` to exist, and sets `modeCeiling` whether or not
 the block already has one. The page shows it when its last read found
 `spec.approval`, including a block another writer created while the button
-ran, and the merge patch above when that read found none. If the JSON patch
+ran, or when no read of the button answered, and the merge patch above when
+its last read found none. If the JSON patch
 fails because the block is gone, run the merge patch above: it creates the
 block, and on a Host that has one it sets only `modeCeiling` and keeps the
 rest.
