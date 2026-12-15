@@ -265,8 +265,9 @@ const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 /** How long a notice that could not be sent holds back the next attempt. */
 const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
 /**
- * Sent on Slack, Teams and Telegram alike when the sender's account is linked
- * and only the grant for this conversation is missing.
+ * Sent when mcp-host answers `missing_channel_grant`, which it does for every
+ * `communication_channel_access_denied` of control-api: a known person without
+ * access to this conversation, or a Host or channel that does not serve it.
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."

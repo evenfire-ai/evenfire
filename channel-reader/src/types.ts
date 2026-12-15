@@ -137,7 +137,8 @@ export interface ProviderTargetIdentity {
 
 /**
  * Why mcp-host refused an unresolved sender: no account is linked to this
- * provider identity, or the account has no grant for this conversation.
+ * provider identity, or control-api denied access to this conversation: the
+ * person has no grant for it, or the Host or channel does not serve it.
  */
 export type UnresolvedNoticeReason = 'no_match' | 'missing_channel_grant'
 
