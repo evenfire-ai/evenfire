@@ -844,8 +844,9 @@ function listedPeopleCount(count: number): string {
 
 /**
  * The Modes and channels card's "Listed people" (spec section 6.2): the error
- * for an entry with whitespace or a Unicode format or separator character, and
- * the one for a repeated entry. Either blocks Save for a list the admin changed.
+ * for an entry with whitespace, or a Unicode format, separator, control or
+ * default-ignorable character (`listedPeople.ts`), and the one for a repeated
+ * entry. Either blocks Save for a list the admin changed.
  */
 export const LISTED_ID_SPACES_ERROR = 'An ID cannot contain spaces or invisible characters.'
 export const LISTED_ID_REPEAT_ERROR = 'This ID is listed twice.'
