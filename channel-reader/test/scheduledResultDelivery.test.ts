@@ -246,6 +246,20 @@ describe('scheduled results on Slack', () => {
     expect(h.acknowledged()).toEqual(['result-1'])
   })
 
+  // T-S22-1 (R182): the post of a short result throws once and the error text
+  // is then posted. The error text counts as posted, so the result is
+  // acknowledged once and not posted again.
+  it('a short result whose post fails once ends in the error text and is acknowledged once (T-S22-1)', async () => {
+    const h = await setup([scheduled('slack', 'All good.')])
+    providers.slack.postMessage.mockRejectedValueOnce(slackRefusal())
+    await h.poll()
+
+    // Witness: the error text was posted after the refused result.
+    expect(slackPosts()).toEqual(['All good.', runErrorText(true)])
+    expect(h.acknowledged()).toEqual(['result-1'])
+    expect(h.rpc.acknowledgeCronResult).toHaveBeenCalledTimes(1)
+  })
+
   it('a result that Slack took in part is acknowledged even when the error text fails', async () => {
     const h = await setup([scheduled('slack', `${'review '.repeat(4_500)}end`)])
     providers.slack.postMessage
