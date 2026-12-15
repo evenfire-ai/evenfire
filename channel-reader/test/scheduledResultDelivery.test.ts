@@ -52,7 +52,7 @@ const CHANNEL: Record<Medium, string> = {
   telegram: '424242',
   email: 'person@example.com',
 }
-const ATTACHMENTS_FAILED = 'Generated document attachments could not be delivered.'
+const ATTACHMENTS_FAILED = 'One or more attachments could not be delivered.'
 const SERVICE_URL = 'https://smba.trafficmanager.net/amer/'
 const MINUTE = 60 * 1000
 const POLL = 2 * 1000
@@ -598,7 +598,10 @@ describe('Telegram attachments', () => {
     await h.poll()
 
     expect(providers.telegram.sendDocument).toHaveBeenCalledTimes(1)
-    expect(telegramPosts()).toEqual(['All good.', ATTACHMENTS_FAILED])
+    expect(telegramPosts()).toEqual([
+      'All good.',
+      'Generated document attachments could not be delivered.',
+    ])
     expect(h.sendMessage).toHaveBeenCalledTimes(2)
     expect(logged('attachment_delivery_failed')).toEqual([])
     expect(h.acknowledged()).toEqual(['result-1'])

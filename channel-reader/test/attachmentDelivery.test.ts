@@ -31,7 +31,7 @@ beforeAll(async () => {
 
 const POLL = 2_000
 const ANSWER = 'The report is ready'
-const ATTACHMENTS_FAILED = 'Generated document attachments could not be delivered.'
+const ATTACHMENTS_FAILED = 'One or more attachments could not be delivered.'
 const ATTACHMENT: Attachment = {
   id: 'artifact-1',
   kind: 'file',

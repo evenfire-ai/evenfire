@@ -603,6 +603,18 @@ describe('unresolved notice global cap', () => {
 
 const NOTICE_MEDIA = ['slack', 'teams', 'telegram'] as const
 const NO_GRANT_COPY = "You don't have access to me in this conversation. Ask your admin for access."
+const TELEGRAM_COPY =
+  "I can't accept messages from this account. If you think that is wrong, contact your administrator."
+/**
+ * The missing-grant notice of each medium. Telegram sends its unresolved copy:
+ * control-api can deny a grant there after it found a linked account, and a
+ * group reads the notice (R1-L9).
+ */
+const NO_GRANT_TEXT = {
+  slack: NO_GRANT_COPY,
+  teams: NO_GRANT_COPY,
+  telegram: TELEGRAM_COPY,
+}
 const LINK_COPY_START = {
   slack: "I can't accept messages from this Slack account.",
   teams: "I can't accept messages from this Teams account.",
@@ -704,11 +716,11 @@ describe.each(NOTICE_MEDIA)('unresolved notice cause and limiter on %s', medium 
     vi.restoreAllMocks()
   })
 
-  it('says that the grant is missing when mcp-host says so', async () => {
+  it('sends the missing-grant notice of the medium when mcp-host says so', async () => {
     const h = buildTwoAppReader(medium)
     h.host.body = NO_GRANT
     await h.deliver()
-    expect(h.texts()).toEqual([`app-a: ${NO_GRANT_COPY}`])
+    expect(h.texts()).toEqual([`app-a: ${NO_GRANT_TEXT[medium]}`])
   })
 
   it.each([
@@ -733,7 +745,7 @@ describe.each(NOTICE_MEDIA)('unresolved notice cause and limiter on %s', medium 
     await h.deliver()
     expect(h.texts()).toEqual([
       expect.stringContaining(`app-a: ${LINK_COPY_START[medium]}`),
-      `app-a: ${NO_GRANT_COPY}`,
+      `app-a: ${NO_GRANT_TEXT[medium]}`,
     ])
   })
 
@@ -752,7 +764,10 @@ describe.each(NOTICE_MEDIA)('unresolved notice cause and limiter on %s', medium 
     await h.deliver('app-b')
     await h.deliver('app-a')
     await h.deliver('app-b')
-    expect(h.texts()).toEqual([`app-a: ${NO_GRANT_COPY}`, `app-b: ${NO_GRANT_COPY}`])
+    expect(h.texts()).toEqual([
+      `app-a: ${NO_GRANT_TEXT[medium]}`,
+      `app-b: ${NO_GRANT_TEXT[medium]}`,
+    ])
   })
 
   it('tries a failed notice again after 60 seconds and not before', async () => {
@@ -831,6 +846,46 @@ describe.each(NOTICE_MEDIA)('unresolved notice cause and limiter on %s', medium 
     h.adapters.set(key, adapter)
     await h.deliver()
     expect(h.send).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('the missing-grant notice in a conversation others read (R1-L9)', () => {
+  const NO_MATCH = '{"authorized":false,"reason":"unresolved","noticeReason":"no_match"}'
+  const NO_GRANT =
+    '{"authorized":false,"reason":"unresolved","noticeReason":"missing_channel_grant"}'
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+    vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  /** The notices for an unlinked sender (U1) and for a linked sender with no grant (U2). */
+  async function noticesForBothCauses(medium: 'teams' | 'telegram'): Promise<string[]> {
+    const h = buildTwoAppReader(medium)
+    h.host.body = NO_MATCH
+    await h.deliver('app-a', 'U1')
+    h.host.body = NO_GRANT
+    await h.deliver('app-a', 'U2')
+    // Witness: both senders got a notice.
+    expect(h.send).toHaveBeenCalledTimes(2)
+    return h.send.mock.calls.map(([, content]) => content)
+  }
+
+  it('on Telegram, tells a linked sender with no grant what it tells an unlinked one', async () => {
+    const [unlinked, noGrant] = await noticesForBothCauses('telegram')
+    expect(unlinked).toEqual(TELEGRAM_COPY)
+    expect(noGrant).toEqual(TELEGRAM_COPY)
+  })
+
+  it('on Teams, keeps the missing-grant text, which control-api sends before any account lookup', async () => {
+    const [unlinked, noGrant] = await noticesForBothCauses('teams')
+    expect(unlinked?.startsWith(LINK_COPY_START.teams)).toBe(true)
+    expect(noGrant).toEqual(NO_GRANT_COPY)
   })
 })
 

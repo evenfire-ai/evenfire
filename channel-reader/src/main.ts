@@ -244,7 +244,10 @@ const CREATE_REFUSED_TEXT =
   "I couldn't process this message. If it keeps happening, contact your admin."
 const STILL_SYNCING_TEXT = 'Final response is still syncing.'
 const ANSWER_BELOW_TEXT = 'The answer is in the following message.'
-const ATTACHMENTS_FAILED_TEXT = 'Generated document attachments could not be delivered.'
+// Sent after a failed attachment send, which may have delivered some of them
+// already (Telegram sends each photo and document on its own), and may carry
+// photos as well as documents.
+const ATTACHMENTS_FAILED_TEXT = 'One or more attachments could not be delivered.'
 /** Shortest time between two delivery attempts of one scheduled result. */
 const CRON_RESULT_RETRY_MS = 60 * 1000
 /** How long mcp-host keeps a scheduled result that nobody acknowledged. */
@@ -275,9 +278,12 @@ const UNRESOLVED_NOTICE_TTL_MS = 24 * 60 * 60 * 1000 // 24 hours
 /** How long a notice that could not be sent holds back the next attempt. */
 const UNRESOLVED_NOTICE_RETRY_MS = 60 * 1000
 /**
- * Sent when mcp-host answers `missing_channel_grant`, which it does for every
- * `communication_channel_access_denied` of control-api: a known person without
- * access to this conversation, or a Host or channel that does not serve it.
+ * Sent on Slack and Teams when mcp-host answers `missing_channel_grant`, which it
+ * does for every `communication_channel_access_denied` of control-api: a known
+ * person without access to this conversation, or a Host or channel that does not
+ * serve it. Telegram sends UNRESOLVED_NOTICE_COPY_TELEGRAM instead: there
+ * control-api can deny access after it found a linked account, so this text
+ * could tell a group that the sender's account is linked.
  */
 const MISSING_CHANNEL_GRANT_NOTICE_COPY =
   "You don't have access to me in this conversation. Ask your admin for access."
@@ -868,7 +874,8 @@ function renderedApprovalPrompt(
   const shellCard = readShellCard(approval.shellCard)
   const notification = approvalPromptText(approval.notification, shellCard, msg)
   return {
-    notification,
+    // Slack reads mention markup in plain text; its blocks keep the notification as it is.
+    notification: msg.channelType === 'slack' ? escapeSlackText(notification) : notification,
     options: toolApprovalMessageOptions(
       msg.channelType,
       notification,
@@ -3187,8 +3194,9 @@ export class ChannelReader {
       return
     }
 
-    // The cause is in the key because the two causes ask for different steps: a
-    // sender who links the account and still lacks the grant is told so. The
+    // The cause is in the key because on Slack and Teams the two causes ask for
+    // different steps: a sender who links the account and still lacks the grant
+    // is told so. Telegram sends one text for both causes. The
     // adapter key is in it because each app in a conversation has its own grants
     // and answers for itself.
     const key = [cause, adapterKey, target.scope, target.userId, target.conversationId].join(':')
@@ -3222,10 +3230,12 @@ export class ChannelReader {
     this.unresolvedNoticesSent.set(key, { expiresAt: now + UNRESOLVED_NOTICE_TTL_MS })
 
     let content: string
-    if (cause === 'missing_channel_grant') {
-      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
-    } else if (msg.channelType === 'telegram') {
+    if (msg.channelType === 'telegram') {
+      // Both causes: on Telegram control-api can report a missing grant after it
+      // found a linked account, and a group reads the notice.
       content = UNRESOLVED_NOTICE_COPY_TELEGRAM
+    } else if (cause === 'missing_channel_grant') {
+      content = MISSING_CHANNEL_GRANT_NOTICE_COPY
     } else {
       const profileUrl = config.profileUiUrl?.trim()
       const baseCopy =
@@ -3700,10 +3710,9 @@ export class ChannelReader {
       // message, where the prompt is a message of its own. Never rejects.
       let promptPost: Promise<void> = Promise.resolve()
 
-      // A terminal text of a native run lands below a prompt that is being
-      // posted, and after the status call in flight, which would show over it.
-      // A run without a status message does not wait here: only its Slack
-      // answer waits for the prompt post.
+      // A terminal text of a native run, or of a run without a status message,
+      // lands below a prompt that is being posted. A native run's text also
+      // waits for the status call in flight, which would show over it.
       const nativeThreadSettled = async (): Promise<void> => {
         await nativeStatus?.settled()
         await promptPost
@@ -3720,15 +3729,11 @@ export class ChannelReader {
       // that edit fails; on Teams and Telegram the status message then points to
       // it. A native run and a run without a status message have no status
       // message: the text is posted as a new message (in the thread, for a
-      // native run). A failed send rejects; Telegram may already have sent some
-      // chunks.
+      // native run), below a prompt still being posted. A failed send rejects;
+      // Telegram may already have sent some chunks.
       const writeTerminalText = async (text: string): Promise<void> => {
-        if (nativeStatus) {
+        if (nativeStatus || statusMessageId === undefined) {
           await nativeThreadSettled()
-          await sendForRun(text)
-          return
-        }
-        if (statusMessageId === undefined) {
           await sendForRun(text)
           return
         }
@@ -3858,16 +3863,19 @@ export class ChannelReader {
           params.shellCard,
           params.notificationRendered
         )
+        // Slack reads mention markup in plain text, posted or edited; its blocks
+        // keep the notification as it is.
+        const promptText =
+          msg.channelType === 'slack' ? escapeSlackText(notification) : notification
         if (statusMessageId !== undefined) {
-          await editStatus(notification, 'status', promptOptions)
+          await editStatus(promptText, 'status', promptOptions)
           return
         }
         promptPost = (async () => {
           try {
             const promptMessageId = await adapter.sendMessage(
               responseChannelId,
-              // Slack reads mention markup in plain text; its blocks keep the notification as it is.
-              msg.channelType === 'slack' ? escapeSlackText(notification) : notification,
+              promptText,
               replyTarget,
               undefined,
               { ...promptOptions, runId: taskId }

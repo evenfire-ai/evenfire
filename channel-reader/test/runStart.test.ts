@@ -23,6 +23,7 @@ import {
   settle,
   startRun,
   streams,
+  waitingAnswer,
 } from './approvalRunHarness'
 
 vi.mock('../src/progressClient', async () => {
@@ -247,6 +248,30 @@ describe.each(['slack', 'teams', 'telegram'] as const)(
         expect(laterPosts(run)).toHaveLength(2)
         expect(run.fake.edits).toEqual([])
         expect(logged('status_edit_failed')).toEqual([])
+      })
+
+      it('posts the cancelled text below an approval prompt still being posted (R1-L1)', async () => {
+        const run = await runWithoutStatusMessage(channelType, plan)
+        run.host.answer = () => waitingAnswer('approval-A')
+        const promptGate = run.fake.holdNextPost()
+        const suspended = run.suspended('approval-A')
+        await settle()
+        // Witness: the prompt post was made and has not ended.
+        expect(run.fake.callLines(run.fake.calls.slice(1))).toEqual(['prompt'])
+        expect(run.fake.ended).toEqual([])
+
+        const terminal = run.terminal('cancelled')
+        await settle()
+        // The cancelled text waits for the prompt post.
+        expect(run.fake.callLines(run.fake.calls.slice(1))).toEqual(['prompt'])
+
+        promptGate.resolve()
+        await suspended
+        await terminal
+        await settle()
+        // The chat shows the prompt first and the cancelled text below it.
+        expect(run.fake.callLines(run.fake.ended)).toEqual(['prompt', 'post:Request cancelled.'])
+        expect(run.fake.edits).toEqual([])
       })
     })
   }
